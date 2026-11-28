@@ -423,6 +423,11 @@ pub struct BindingStatus {
     /// Pictures analysed per second.
     #[serde(default)]
     pub fps: f32,
+    /// The rate the plugin wants to analyse this camera at, when it has one
+    /// (pictures per second). A hosted plugin that delivers under 80 % of it
+    /// for 2 minutes is reported to NeuroWatch Cloud as short of video.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_fps: Option<f32>,
     #[serde(default)]
     pub frames: u64,
     /// The plugin's decoder, if it decodes.
@@ -539,6 +544,7 @@ mod tests {
                 state: BindingState::Running,
                 detail: None,
                 fps: 5.0,
+                target_fps: None,
                 frames: 10,
                 decoder: Some("avdec_h264".into()),
                 figures: vec![],

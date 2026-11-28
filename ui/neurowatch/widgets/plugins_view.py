@@ -73,6 +73,7 @@ from neurowatch.models.analytics import (
 from neurowatch.models.camera import CameraConfig
 from neurowatch.models.events import Event, clock_text, duration_text, label
 from neurowatch.models.plugins import (
+    HOSTED_BADGE,
     PluginBinding,
     PluginConnectionNotice,
     PluginsConfig,
@@ -80,6 +81,7 @@ from neurowatch.models.plugins import (
     binding_decoding,
     binding_text,
     connection_notices,
+    group_status,
     parse_status,
     server_text,
 )
@@ -597,6 +599,7 @@ class PluginsView(QWidget):
         if self._snapshot is None or not isinstance(result, dict):
             return
         previous = self._snapshot.status
+        result = group_status(self._snapshot.config, result)
         self._snapshot.status = result
         self._update_connection_messages()
         if self._selection is not None and self._selection[1] is None:
@@ -1517,6 +1520,8 @@ class PluginsView(QWidget):
             "authorizing": "Checking authorization",
             "connected": "Connected",
         }.get(state, "Not reachable")
+        if status is not None and status.hosted in HOSTED_BADGE:
+            word = HOSTED_BADGE[status.hosted]
         return (word, tone)
 
     def _server_detail(self, server: PluginServer) -> tuple[str, str]:

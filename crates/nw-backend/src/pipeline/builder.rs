@@ -4,7 +4,7 @@ use anyhow::Context as _;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use gstreamer::prelude::*;
 use nw_core::camera::{CameraConfig, Transport};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -226,6 +226,80 @@ pub(crate) fn recording_location_at(storage_path: &str, cam_id: &str, epoch_ms: 
     )
 }
 
+/// Where a run's segment `fragment` is written, given the run's `location`
+/// pattern (`<camera>/<YYYY-MM-DD>/<name>_%05d.mkv`, the folder of the day
+/// the run started) and `today` (`YYYY-MM-DD`, local): in **today's** folder.
+/// A run lasting days used to write them all into the folder of its first
+/// day, so folder names no longer said what they held, and the index pass,
+/// which reads recent folders by name, missed three days of a Raspberry Pi's
+/// recordings until its disk filled (2026-11-26). A location not under a
+/// dated folder is kept as it is.
+pub(crate) fn segment_path(location: &str, fragment: u32, today: &str) -> String {
+    let pattern = Path::new(location);
+    let file = pattern
+        .file_name()
+        .map(|name| {
+            name.to_string_lossy()
+                .replace("%05d", &format!("{fragment:05}"))
+        })
+        .unwrap_or_default();
+    let started = pattern.parent();
+    let dated = started
+        .and_then(|dir| dir.file_name())
+        .map(|name| name.to_string_lossy())
+        .is_some_and(|name| is_date_stamp(&name));
+    let folder = match (started, dated) {
+        (Some(dir), true)
+            if is_date_stamp(today) && dir.file_name().is_some_and(|name| name != today) =>
+        {
+            dir.parent()
+                .map_or_else(|| dir.to_path_buf(), |camera| camera.join(today))
+        }
+        (Some(dir), _) => dir.to_path_buf(),
+        (None, _) => PathBuf::new(),
+    };
+    folder.join(file).to_string_lossy().into_owned()
+}
+
+fn is_date_stamp(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+}
+
+/// Make a recording pipeline's segment writer put each segment into the
+/// folder of the day it is written (`segment_path`, through splitmuxsink's
+/// `format-location`). The folder is made on the day's first segment; if it
+/// cannot be, the segment goes where the run started (never lost).
+pub(crate) fn file_segments_by_day(pipeline: &gstreamer::Pipeline) {
+    use gstreamer::prelude::*;
+    let Some(mux) = pipeline.by_name(RECORDING_MUX) else {
+        return;
+    };
+    let Some(location) = mux.property::<Option<String>>("location") else {
+        return;
+    };
+    mux.connect("format-location", false, move |args| {
+        let fragment = args
+            .get(1)
+            .and_then(|value| value.get::<u32>().ok())
+            .unwrap_or(0);
+        let today = crate::app_state::current_local_date_stamp();
+        let mut path = segment_path(&location, fragment, &today);
+        if let Some(folder) = Path::new(&path).parent() {
+            if !folder.is_dir() && std::fs::create_dir_all(folder).is_err() {
+                path = segment_path(&location, fragment, "");
+            }
+        }
+        Some(path.to_value())
+    });
+}
+
 /// The recording's segment writer; its `audio_0` pad takes a camera's audio.
 pub(crate) const RECORDING_MUX: &str = "recording_mux";
 /// The RTSP source of a recording, so its audio track can be linked too.
@@ -393,7 +467,7 @@ mod tests {
 
     use super::{
         encoded_recording_pipeline, is_local_file_url, recording_location, recording_tail,
-        select_pipeline, HwAccelKind, RECORDING_MUX,
+        segment_path, select_pipeline, HwAccelKind, RECORDING_MUX,
     };
 
     #[test]
@@ -522,6 +596,53 @@ mod tests {
         )
         .unwrap();
         assert!(!rtmp.contains("media=audio"));
+    }
+
+    /// The real segment writer follows the day (2026-11-26): a run whose
+    /// folder is dated in the past writes its segments into today's folder.
+    #[test]
+    fn a_real_recording_run_writes_into_todays_folder() {
+        gstreamer::init().unwrap();
+        let camera = std::env::temp_dir()
+            .join(format!("nw-rec-day-{}", uuid::Uuid::new_v4().simple()))
+            .join("cam-1");
+        let started = camera.join("2000-01-01");
+        fs::create_dir_all(&started).unwrap();
+        let location = recording_location(started.to_str().unwrap(), "cam-1");
+        let description = format!(
+            "videotestsrc name=camera_source num-buffers=30 is-live=true \
+               ! video/x-raw,width=160,height=120,framerate=30/1 \
+               ! x264enc name=camera_encoder key-int-max=15 tune=zerolatency \
+               ! h264parse ! {tail}",
+            tail = super::recording_tail(&location, 1, false)
+        );
+        let pipeline = super::build(&description).unwrap();
+        super::file_segments_by_day(&pipeline);
+        pipeline.set_state(gstreamer::State::Playing).unwrap();
+        let bus = pipeline.bus().unwrap();
+        loop {
+            let message = bus
+                .timed_pop(gstreamer::ClockTime::from_seconds(20))
+                .expect("finished");
+            match message.view() {
+                gstreamer::MessageView::Eos(_) => break,
+                gstreamer::MessageView::Error(error) => panic!("{}", error.error()),
+                _ => {}
+            }
+        }
+        pipeline.set_state(gstreamer::State::Null).unwrap();
+        let today = camera.join(crate::app_state::current_local_date_stamp());
+        let written: Vec<_> = fs::read_dir(&today)
+            .expect("today's folder was made")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(written.len(), 1, "the segment is in today's folder");
+        assert_eq!(
+            fs::read_dir(&started).unwrap().count(),
+            0,
+            "nothing in the run's first day's folder"
+        );
+        let _ = fs::remove_dir_all(camera.parent().unwrap());
     }
 
     #[test]
@@ -685,6 +806,51 @@ mod tests {
         assert_eq!(segments.len(), 1);
         assert!(segments[0].metadata().unwrap().len() > 1000);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Regression (2026-11-26): a run that lasts days writes each segment
+    /// into the folder of the day it is written, not of the day it started.
+    #[test]
+    fn a_long_run_writes_each_segment_into_its_own_days_folder() {
+        // Paths, not strings: Windows joins with a backslash.
+        let same = |got: String, want: &str| {
+            assert_eq!(std::path::Path::new(&got), std::path::Path::new(want))
+        };
+        let location = "/rec/cam-1/2026-11-23/cam-1_1795489705136_0_%05d.mkv";
+        // The first day: where the run started.
+        same(
+            segment_path(location, 7, "2026-11-23"),
+            "/rec/cam-1/2026-11-23/cam-1_1795489705136_0_00007.mkv",
+        );
+        // Two days later: that day's folder, same run name.
+        same(
+            segment_path(location, 2689, "2026-11-25"),
+            "/rec/cam-1/2026-11-25/cam-1_1795489705136_0_02689.mkv",
+        );
+        // No day known (a folder that can't be made): where it started.
+        same(
+            segment_path(location, 3, ""),
+            "/rec/cam-1/2026-11-23/cam-1_1795489705136_0_00003.mkv",
+        );
+        // Not under a dated folder: as it was.
+        same(
+            segment_path("/rec/cam-1/cam-1_1_0_%05d.mkv", 1, "2026-11-25"),
+            "/rec/cam-1/cam-1_1_0_00001.mkv",
+        );
+    }
+
+    /// A Windows recording location (backslashes, then the `/` the run's
+    /// name is joined with) moves to the new day's folder the same way.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_location_moves_to_the_new_days_folder() {
+        let location = r"C:\Users\u\Videos\neurowatch\cam-1\2026-11-23/cam-1_1_0_%05d.mkv";
+        assert_eq!(
+            std::path::Path::new(&segment_path(location, 4, "2026-11-24")),
+            std::path::Path::new(
+                r"C:\Users\u\Videos\neurowatch\cam-1\2026-11-24\cam-1_1_0_00004.mkv"
+            )
+        );
     }
 
     #[test]

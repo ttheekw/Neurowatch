@@ -856,6 +856,17 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 impl AppConfig {
+    /// The ids of every camera of this recorder, those held over the free
+    /// edition's limit included: what a plugin binding may name (a binding on
+    /// a held camera stays, inactive, until the camera runs).
+    pub fn all_camera_ids(&self) -> Vec<&str> {
+        self.cameras
+            .iter()
+            .chain(&self.cameras_over_limit)
+            .map(|camera| camera.id.as_str())
+            .collect()
+    }
+
     /// Load from disk, or return default config if the file does not exist yet.
     pub fn load_or_default(path: &Path) -> anyhow::Result<Self> {
         if !path.exists() {

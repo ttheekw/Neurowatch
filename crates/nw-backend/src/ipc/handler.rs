@@ -603,8 +603,7 @@ impl RpcHandler {
             st.config.cameras_over_limit.remove(held);
             st.config
                 .plugins
-                .bindings
-                .retain(|binding| binding.camera_id != id);
+                .camera_removed(&id, crate::plugin_host::unix_now());
             st.save_config()
                 .map_err(|e| RpcError::internal(e.to_string()))?;
             return Ok(json!({ "removed": true }));
@@ -622,8 +621,7 @@ impl RpcHandler {
         st.config.cameras.remove(idx);
         st.config
             .plugins
-            .bindings
-            .retain(|binding| binding.camera_id != id);
+            .camera_removed(&id, crate::plugin_host::unix_now());
         // A camera held over the limit takes the freed place.
         for camera in crate::edition::apply(&mut st.config) {
             tracing::info!(cam_id = %camera.id, "Camera runs again: within the camera limit");
@@ -2328,6 +2326,35 @@ mod tests {
             !on_disk.contains("cam-gone"),
             "removed camera must not be persisted, got {on_disk}"
         );
+    }
+
+    #[tokio::test]
+    async fn removing_a_camera_keeps_its_hosted_settings_for_its_return() {
+        let (state, handler, cfg_path) = handler_with_config(
+            "remove-hosted",
+            config_with_camera("cam-back", "rtsp://example.invalid/a"),
+        );
+        state.write().await.config.plugins = serde_json::from_value(json!({
+            "servers": [
+                {"id": "hosted.nw.counter", "address": "quic:v1.example.test:443",
+                 "managed": {"service": "nw.counter", "instance": "v1.example.test"}},
+                {"id": "motion", "address": "unix:/tmp/nw-remove-test.sock"}],
+            "bindings": [
+                {"server": "hosted.nw.counter", "camera_id": "cam-back", "config": {"lane": 4}},
+                {"server": "motion", "camera_id": "cam-back"}]
+        }))
+        .unwrap();
+
+        let response = dispatch(&handler, "camera.remove", json!({"id": "cam-back"})).await;
+        let bindings = state.read().await.config.plugins.bindings.clone();
+        teardown(&state, &cfg_path).await;
+
+        assert_eq!(response["result"], json!({ "removed": true }));
+        assert_eq!(bindings.len(), 1, "an ordinary plugin's binding goes");
+        assert_eq!(bindings[0].server, "hosted.nw.counter");
+        assert!(bindings[0].withdrawn && !bindings[0].enabled);
+        assert!(bindings[0].withdrawn_at.is_some());
+        assert_eq!(bindings[0].config, json!({"lane": 4}));
     }
 
     #[tokio::test]

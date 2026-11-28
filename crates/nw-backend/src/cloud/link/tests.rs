@@ -1020,6 +1020,47 @@ fn diagnostics_challenge() -> Value {
 }
 
 #[tokio::test]
+async fn a_hosted_health_report_is_signed_over_the_exact_report_text() {
+    let node_id = "6ba7b812-9dad-11d1-80b4-00c04fd430c8";
+    let mut challenge = diagnostics_challenge();
+    challenge["operation"] = json!("hosted_health");
+    let (endpoint, captured, server) = serve_scripted(vec![
+        (201, Some(challenge.clone())),
+        (200, Some(json!({"accepted": true}))),
+        (201, Some(challenge)),
+        (200, Some(json!({"accepted": false}))),
+    ]);
+    let dir = temp_dir("hosted-health-push");
+    let mut node = CloudNode::open(dir.clone()).unwrap();
+    node.install_linked_for_test(&endpoint, TENANT, node_id, 3)
+        .unwrap();
+    let report = json!({"troubles": [{"service": "nw.counter", "camera_id": "cam-1",
+        "kind": "lost_video", "lost_percent": 7, "since_ms": 1}]});
+
+    node.push_hosted_health(&report).await.unwrap();
+    // A portal that does not accept it is an error to retry, never a success.
+    assert!(node.push_hosted_health(&report).await.is_err());
+    server.join().unwrap();
+
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests[0]["operation"], "hosted_health");
+    let sent = &requests[1];
+    assert_eq!(sent["challenge"], "server-one-time-challenge");
+    assert_eq!(
+        serde_json::from_str::<Value>(sent["report_json"].as_str().unwrap()).unwrap(),
+        report
+    );
+    assert!(sent.get("snapshot_json").is_none());
+    let public = URL_SAFE_NO_PAD.encode(node.lock().unwrap().key.verifying_key().as_bytes());
+    assert!(verify_signed(
+        &public,
+        sent["signature"].as_str().unwrap(),
+        &without_signature(sent)
+    ));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn a_diagnostics_report_is_signed_over_the_exact_snapshot_text() {
     let node_id = "6ba7b812-9dad-11d1-80b4-00c04fd430c8";
     let (endpoint, captured, server) = serve_scripted(vec![
@@ -2104,6 +2145,7 @@ fn a_camera_status_change_is_reported_within_seconds_but_not_more_than_every_ten
             transcode: None,
             formats: None,
             hardware: None,
+            held: false,
         }]
     };
     let reported = (snap("connecting"), start);
@@ -2142,6 +2184,7 @@ fn a_camera_still_connecting_is_reported_once_it_settles_or_after_a_while() {
             transcode: None,
             formats: None,
             hardware: None,
+            held: false,
         }]
     };
     let reported = (Vec::new(), start);

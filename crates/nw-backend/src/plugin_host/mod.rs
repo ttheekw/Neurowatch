@@ -15,6 +15,7 @@ mod diagnostics;
 pub(crate) mod discovery;
 pub mod event_box;
 pub mod history;
+mod hosted_health;
 pub mod lag;
 pub(crate) mod legacy_motion;
 pub mod overlays;
@@ -25,8 +26,9 @@ mod tests;
 pub(crate) mod web;
 
 pub use crate::streams::decoded::SharedSource;
-pub use config::{Managed, PluginBinding, PluginServer, PluginsConfig};
+pub use config::{Managed, PluginBinding, PluginServer, PluginsConfig, KEEP_HIDDEN_SECS};
 pub use diagnostics::{PluginPictures, PluginStreamConsumer};
+pub use hosted_health::Trouble as HostedTrouble;
 pub use overlays::OverlayStore;
 
 use crate::app_state::AppState;
@@ -57,10 +59,87 @@ pub struct ServerStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refusal: Option<messages::Refusal>,
     pub bindings: BTreeMap<String, BindingView>,
+    /// Why a hosted plugin is not reachable (see [`HostedPhase::reason`]); only
+    /// on a hosted server in `error`, so a client words it for the customer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hosted: Option<&'static str>,
     /// Unreachable without a break since then (retries included); cleared
     /// once the plugin answers. See [`PluginHost::offline`].
     #[serde(skip)]
     pub unreachable_since: Option<Instant>,
+}
+
+/// Now, in unix seconds (what `hidden_at` and `withdrawn_at` hold).
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// Where the portal check for hosted plugins stands (`cloud::services`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HostedPhase {
+    /// No check has finished since the recorder started.
+    #[default]
+    Waiting,
+    /// The last check worked.
+    Ready,
+    /// The portal could not be reached; tickets and settings stay as they are.
+    PortalUnreachable,
+    /// The portal refused this recorder: it was removed from NeuroWatch Cloud.
+    Removed,
+}
+
+impl HostedPhase {
+    /// What a hosted plugin in `error` is waiting on, as a client words it:
+    /// `waiting`, `portal_unreachable`, `removed`, else `instance` (the
+    /// hosted instance itself: unreachable, refused, key mismatch).
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::PortalUnreachable => "portal_unreachable",
+            Self::Removed => "removed",
+            Self::Ready => "instance",
+        }
+    }
+}
+
+/// A service the portal named that this recorder could not use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HostedProblem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    pub detail: String,
+}
+
+/// Hosted services as the last portal check left them.
+#[derive(Debug, Clone)]
+pub struct HostedStatus {
+    pub phase: HostedPhase,
+    pub problems: Vec<HostedProblem>,
+    started: Instant,
+}
+
+impl Default for HostedStatus {
+    fn default() -> Self {
+        Self {
+            phase: HostedPhase::default(),
+            problems: Vec::new(),
+            started: Instant::now(),
+        }
+    }
+}
+
+/// A hosted plugin is not reported offline before the first portal check has
+/// finished, or this long after the recorder started.
+pub const HOSTED_GRACE: Duration = Duration::from_secs(120);
+
+impl HostedStatus {
+    /// Whether an unreachable hosted plugin may count as offline yet.
+    fn offline_counts(&self) -> bool {
+        matches!(self.phase, HostedPhase::Ready | HostedPhase::Removed)
+            || self.started.elapsed() >= HOSTED_GRACE
+    }
 }
 
 /// A plugin unreachable this long is offline: the tray, the status bar and
@@ -177,6 +256,10 @@ pub struct PluginHost {
     queries: Arc<Mutex<HashMap<String, std::sync::mpsc::SyncSender<Query>>>>,
     /// The portal's latest ticket for each hosted plugin server.
     tickets: Arc<Mutex<HashMap<String, String>>>,
+    /// The last portal check for hosted plugins.
+    hosted: Arc<Mutex<HostedStatus>>,
+    /// Hosted plugins' trouble for the portal (C10).
+    health: Arc<Mutex<hosted_health::HostedHealth>>,
     /// Bindings to plugins over the network losing video (`lagging`).
     lag: Arc<Mutex<lag::LagWatch>>,
 }
@@ -207,6 +290,40 @@ impl PluginHost {
                     .collect()
             },
         )
+    }
+
+    /// Record how the portal check for hosted plugins went.
+    pub fn set_hosted(&self, phase: HostedPhase, problems: Vec<HostedProblem>) {
+        if let Ok(mut hosted) = self.hosted.lock() {
+            hosted.phase = phase;
+            hosted.problems = problems;
+        }
+    }
+
+    /// The last portal check for hosted plugins.
+    pub fn hosted(&self) -> HostedStatus {
+        self.hosted.lock().map(|h| h.clone()).unwrap_or_default()
+    }
+
+    /// The last portal check for hosted plugins, for `plugins.status`:
+    /// `phase` (`waiting`, `ready`, `portal_unreachable`, `removed`), a
+    /// plain-language `message` for the phases that need one, and the
+    /// `problems` (entries the recorder skipped).
+    pub fn hosted_report(&self) -> Value {
+        let hosted = self.hosted();
+        let (phase, message) = match hosted.phase {
+            HostedPhase::Waiting => ("waiting", Some("Waiting for NeuroWatch Cloud")),
+            HostedPhase::Ready => ("ready", None),
+            HostedPhase::PortalUnreachable => (
+                "portal_unreachable",
+                Some("NeuroWatch Cloud can't be reached. Retrying; we're on it"),
+            ),
+            HostedPhase::Removed => (
+                "removed",
+                Some("This recorder was removed from NeuroWatch Cloud"),
+            ),
+        };
+        serde_json::json!({"phase": phase, "message": message, "problems": hosted.problems})
     }
 
     /// Hosted services' tickets, from the portal's latest answer.
@@ -274,13 +391,26 @@ impl PluginHost {
         let Ok(status) = self.status.lock() else {
             return vec![];
         };
+        let hosted_counts = self.hosted().offline_counts();
+        // One entry per hosted plugin: its parts (C9) are one plugin to people.
+        let mut hosted_seen: Vec<&str> = Vec::new();
         order
             .iter()
             .filter(|server| server.enabled)
+            .filter(|server| server.managed.is_none() || hosted_counts)
             .filter_map(|server| {
                 let status = status.get(&server.id)?;
                 let since = status.unreachable_since?;
-                (since.elapsed() >= after).then(|| OfflinePlugin {
+                if since.elapsed() < after {
+                    return None;
+                }
+                if let Some(managed) = &server.managed {
+                    if hosted_seen.contains(&managed.service.as_str()) {
+                        return None;
+                    }
+                    hosted_seen.push(&managed.service);
+                }
+                Some(OfflinePlugin {
                     id: server.id.clone(),
                     name: server.shown_name(
                         status
@@ -300,18 +430,40 @@ impl PluginHost {
         let (Ok(status), Ok(mut lag)) = (self.status.lock(), self.lag.lock()) else {
             return vec![];
         };
-        lag.lagging(order, &status, Instant::now())
+        let now = Instant::now();
+        let lagging = lag.lagging(order, &status, now);
+        // The same look feeds the hosted health report (C10).
+        if let Ok(mut health) = self.health.lock() {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_millis() as i64);
+            health.observe(
+                hosted_health::samples(order, &status, &lagging),
+                now,
+                now_ms,
+            );
+        }
+        lagging
+    }
+
+    /// The hosted plugins' open troubles, whole (`cloud::hosted_health`).
+    pub fn hosted_troubles(&self) -> Vec<hosted_health::Trouble> {
+        self.health
+            .lock()
+            .map(|health| health.troubles())
+            .unwrap_or_default()
     }
 
     /// Every configured plugin's status, in config order.
     pub fn status(&self, order: &[PluginServer]) -> Vec<ServerStatus> {
+        let reason = self.hosted().phase.reason();
         let Ok(status) = self.status.lock() else {
             return vec![];
         };
         order
             .iter()
             .map(|server| {
-                status.get(&server.id).cloned().unwrap_or(ServerStatus {
+                let mut shown = status.get(&server.id).cloned().unwrap_or(ServerStatus {
                     id: server.id.clone(),
                     address: server.address.clone(),
                     state: if server.enabled {
@@ -320,7 +472,11 @@ impl PluginHost {
                         "disabled"
                     },
                     ..Default::default()
-                })
+                });
+                if server.managed.is_some() && server.enabled && shown.state == "error" {
+                    shown.hosted = Some(reason);
+                }
+                shown
             })
             .collect()
     }
@@ -447,7 +603,7 @@ impl PluginHost {
                 .filter(|(id, run)| {
                     wanted
                         .get(id.as_str())
-                        .is_none_or(|server| *server != &run.server)
+                        .is_none_or(|server| !same_session(server, &run.server))
                 })
                 .map(|(id, _)| id.clone())
                 .collect();
@@ -563,6 +719,18 @@ impl PluginHost {
             entry.track_reachability();
         }
     }
+}
+
+/// Whether a session started for `running` still fits `wanted`. A hosted
+/// plugin's catalog name, and when it was hidden, do not change the connection:
+/// a rename updates the label in place and never restarts the session.
+pub(crate) fn same_session(wanted: &PluginServer, running: &PluginServer) -> bool {
+    let mut wanted = wanted.clone();
+    if let (Some(a), Some(b)) = (wanted.managed.as_mut(), running.managed.as_ref()) {
+        a.label.clone_from(&b.label);
+        a.hidden_at = b.hidden_at;
+    }
+    wanted == *running
 }
 
 async fn stop(run: Running) {

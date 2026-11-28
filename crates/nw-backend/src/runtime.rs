@@ -152,10 +152,28 @@ async fn run() -> anyhow::Result<()> {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut passes: u32 = 0;
+        let mut was_stuck = false;
         loop {
             tick.tick().await;
             indexer.index_segments().await;
+            // Never clean up on an index that has fallen behind a camera
+            // that is recording (2026-11-26).
+            indexer.catch_up().await;
             retention.run_once(&retention_state).await;
+            // Cleanup deletes only what the index knows. Over the threshold
+            // with nothing to delete, or once an hour anyway, the whole tree
+            // is read again, so recordings the recent scan missed are found
+            // (2026-11-26: a run writing into an old date folder for three
+            // days was never indexed, and the disk filled).
+            let stuck = retention.stuck().clone();
+            let now_stuck = !stuck.is_empty();
+            if (now_stuck && (!was_stuck || passes.is_multiple_of(FULL_RESCAN_WHILE_STUCK)))
+                || passes.is_multiple_of(FULL_RESCAN_EVERY)
+            {
+                indexer.rescan_all();
+            }
+            was_stuck = now_stuck;
+            retention_state.write().await.cleanup_stuck = stuck;
             // Old events: every 10 minutes is plenty.
             if passes.is_multiple_of(20) {
                 events::prune_old(&retention_state).await;
@@ -416,6 +434,11 @@ const RESTART_EXIT_CODE: i32 = crate::supervise::RESTART_EXIT_CODE;
 /// detached copy (same program, arguments, environment and log handles)
 /// starts, and this one exits. Under [`crate::supervise`] it exits with
 /// [`RESTART_EXIT_CODE`] and the supervisor starts it again.
+/// Index passes (30 s each) between full rescans of every recording folder.
+const FULL_RESCAN_EVERY: u32 = 120;
+/// While cleanup is stuck over the threshold: a full rescan this often.
+const FULL_RESCAN_WHILE_STUCK: u32 = 20;
+
 fn restart_in_place() -> ! {
     if crate::supervise::supervised() {
         tracing::info!("Restarting: the supervisor starts the backend again");

@@ -76,6 +76,10 @@ pub struct AppState {
     recording_unsupported: HashSet<CameraId>,
     /// Recording locations' readiness (`crate::storage_guard`).
     pub storage: Arc<crate::storage_guard::StorageGuard>,
+    /// Recording locations over the disk threshold where cleanup found
+    /// nothing more to delete (`recording::retention`): recording there stops
+    /// when the disk is full, so health and diagnostics say so.
+    pub cleanup_stuck: std::collections::HashSet<std::path::PathBuf>,
     /// Cameras asked to record whose location is missing, with why.
     storage_blocked: HashMap<CameraId, String>,
     /// The archive tier's mover (`recording::archive`).
@@ -177,6 +181,7 @@ impl AppState {
             live_audio: None,
             recording_unsupported: HashSet::new(),
             storage: Arc::default(),
+            cleanup_stuck: std::collections::HashSet::new(),
             storage_blocked: HashMap::new(),
             archive: Arc::default(),
             stream_health: Arc::new(StreamHealthRegistry::new()),
@@ -1299,7 +1304,7 @@ impl AppState {
         self.recording_intervals.since(camera_id)
     }
 
-    fn recording_pipeline_ready(&self, camera_id: &str) -> bool {
+    pub(crate) fn recording_pipeline_ready(&self, camera_id: &str) -> bool {
         self.ingest
             .get(camera_id)
             .is_some_and(|ingest| ingest.state_rx.borrow().as_str() == "recording_ready")
@@ -1456,14 +1461,11 @@ pub fn expand_user_path(path: &str) -> PathBuf {
     }
 }
 
+/// Today's local date, `YYYY-MM-DD` (a recording folder's name). Read
+/// thread-safely (`local_time`): `now_local` fails once the process has
+/// threads, and the folder was then named by the UTC date (2026-11-26).
 pub(crate) fn current_local_date_stamp() -> String {
-    let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
-    format!(
-        "{:04}-{:02}-{:02}",
-        now.year(),
-        u8::from(now.month()),
-        now.day()
-    )
+    crate::local_time::date_stamp(OffsetDateTime::now_utc())
 }
 
 #[cfg(test)]

@@ -162,23 +162,9 @@ pub fn local_time(ms: i64) -> String {
     )
 }
 
-#[cfg(unix)]
+/// The local time zone's offset at `at` (`crate::local_time`).
 fn local_offset(at: time::OffsetDateTime) -> Option<time::UtcOffset> {
-    #[allow(clippy::useless_conversion)]
-    let when: libc::time_t = at.unix_timestamp().try_into().ok()?;
-    let mut calendar = std::mem::MaybeUninit::<libc::tm>::uninit();
-    // SAFETY: valid time_t and writable tm storage; localtime_r initializes
-    // tm on success and keeps no shared static buffer.
-    if unsafe { libc::localtime_r(&when, calendar.as_mut_ptr()) }.is_null() {
-        return None;
-    }
-    let calendar = unsafe { calendar.assume_init() };
-    time::UtcOffset::from_whole_seconds(i32::try_from(calendar.tm_gmtoff).ok()?).ok()
-}
-
-#[cfg(not(unix))]
-fn local_offset(_at: time::OffsetDateTime) -> Option<time::UtcOffset> {
-    time::UtcOffset::current_local_offset().ok()
+    crate::local_time::offset_at(at)
 }
 
 /// The alert an event sends.

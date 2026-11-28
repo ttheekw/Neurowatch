@@ -42,6 +42,8 @@ pub struct HealthSnapshot {
     /// Recording locations in use that are missing, with why
     /// (`crate::storage_guard`).
     pub missing_storage: Vec<(PathBuf, String)>,
+    /// Over the disk threshold, and cleanup has nothing more to delete.
+    pub cleanup_stuck: Vec<PathBuf>,
     /// Enabled analytics plugins and their connection.
     pub plugins: Vec<PluginHealth>,
     /// Cameras whose Cloud Backup is failing (`cloud::backup::FAIL_AFTER`),
@@ -167,10 +169,18 @@ impl HealthTracker {
                 continue;
             };
             let used_percent = total.saturating_sub(available).saturating_mul(100) / total.max(1);
-            let low = available < DISK_LOW_BYTES || used_percent >= DISK_FULL_PERCENT;
-            let recovered = available > DISK_OK_BYTES && used_percent < DISK_OK_PERCENT;
+            // Cleanup can't free more here: recording stops when it's full,
+            // so this is said before it happens, whatever the numbers.
+            let stuck = snapshot.cleanup_stuck.contains(root);
+            let low = stuck || available < DISK_LOW_BYTES || used_percent >= DISK_FULL_PERCENT;
+            let recovered = !stuck && available > DISK_OK_BYTES && used_percent < DISK_OK_PERCENT;
             if low || (self.open.contains_key(&key) && !recovered) {
-                let detail = format!("{} free on {}", human_bytes(available), root.display());
+                let mut detail = format!("{} free on {}", human_bytes(available), root.display());
+                if stuck {
+                    detail.push_str(
+                        ": no older recordings left to delete, recording stops when it is full",
+                    );
+                }
                 wanted.insert(
                     key.clone(),
                     spec(key, None, EventKind::DiskLow, Some(detail)),
@@ -309,7 +319,7 @@ fn human_bytes(bytes: u64) -> String {
 }
 
 async fn snapshot(state: &Arc<RwLock<AppState>>) -> HealthSnapshot {
-    let (cameras, roots, missing_storage, plugins, backup, plugin_lagging) = {
+    let (cameras, roots, missing_storage, plugins, backup, plugin_lagging, cleanup_stuck) = {
         let st = state.read().await;
         let backup = st.backup.report().cameras;
         let backup_stream_changed = backup
@@ -387,6 +397,7 @@ async fn snapshot(state: &Arc<RwLock<AppState>>) -> HealthSnapshot {
             .collect();
         roots.retain(|root| st.storage.is_ready(root));
         let plugin_lagging = st.plugins.lagging(&st.config.plugins.servers);
+        let cleanup_stuck: Vec<PathBuf> = st.cleanup_stuck.iter().cloned().collect();
         (
             cameras,
             roots,
@@ -394,6 +405,7 @@ async fn snapshot(state: &Arc<RwLock<AppState>>) -> HealthSnapshot {
             plugins,
             (backup_failing, backup_stream_changed),
             plugin_lagging,
+            cleanup_stuck,
         )
     };
     let (backup_failing, backup_stream_changed) = backup;
@@ -412,6 +424,7 @@ async fn snapshot(state: &Arc<RwLock<AppState>>) -> HealthSnapshot {
         cameras,
         drives,
         missing_storage,
+        cleanup_stuck,
         plugins,
         backup_failing,
         backup_stream_changed,
@@ -510,6 +523,7 @@ mod tests {
             drives: vec![],
             missing_storage: vec![],
             plugins: vec![],
+            cleanup_stuck: vec![],
             backup_failing: vec![],
             backup_stream_changed: vec![],
             plugin_lagging: vec![],
@@ -572,6 +586,45 @@ mod tests {
         );
     }
 
+    /// Regression (2026-11-26): cleanup over the threshold with nothing left to
+    /// delete was only a log line; recording stopped when the disk filled and
+    /// nobody was told. Now it is the disk-low event, said before it happens.
+    #[test]
+    fn cleanup_with_nothing_left_to_delete_raises_disk_low_before_the_disk_is_full() {
+        let gib: u64 = 1 << 30;
+        let root = PathBuf::from("/srv/rec");
+        let mut tracker = HealthTracker::default();
+        let roomy = HealthSnapshot {
+            drives: vec![(root.clone(), Some((100 * gib, 20 * gib)))],
+            ..HealthSnapshot::default()
+        };
+        assert!(
+            tracker.observe(&roomy).is_empty(),
+            "20 GB free and cleanup fine: nothing"
+        );
+        let stuck = HealthSnapshot {
+            cleanup_stuck: vec![root.clone()],
+            ..roomy.clone()
+        };
+        let changes = tracker.observe(&stuck);
+        let [HealthChange::Start(spec)] = changes.as_slice() else {
+            panic!("one event: {changes:?}");
+        };
+        assert_eq!(spec.kind, EventKind::DiskLow);
+        assert!(spec
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("no older recordings left to delete"));
+        tracker.started(spec, 7);
+        let changes = tracker.observe(&roomy);
+        assert_eq!(
+            changes,
+            vec![HealthChange::End(7)],
+            "cleanup working again: it ends"
+        );
+    }
+
     #[test]
     fn a_missing_location_is_one_event_that_explains_its_cameras_failures() {
         let missing = |cameras: Vec<CameraHealth>, gone: bool| HealthSnapshot {
@@ -586,6 +639,7 @@ mod tests {
                 vec![]
             },
             plugins: vec![],
+            cleanup_stuck: vec![],
             backup_failing: vec![],
             backup_stream_changed: vec![],
             plugin_lagging: vec![],
@@ -626,6 +680,7 @@ mod tests {
             drives: vec![(PathBuf::from("/rec"), Some((50 * GB, available)))],
             missing_storage: vec![],
             plugins: vec![],
+            cleanup_stuck: vec![],
             backup_failing: vec![],
             backup_stream_changed: vec![],
             plugin_lagging: vec![],

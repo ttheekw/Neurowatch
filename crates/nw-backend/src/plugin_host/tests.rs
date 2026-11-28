@@ -342,7 +342,9 @@ fn a_plugin_receives_the_cameras_video_and_its_events_reach_the_hub() {
             wall_layers: None,
             own_decoder: false,
             withdrawn: false,
+            withdrawn_at: None,
         }],
+        hosted_org: None,
     };
     let shown = &host.cameras(&config)[&fixture.camera.id][0];
     assert_eq!(
@@ -696,6 +698,99 @@ fn a_plugin_is_offline_after_staying_unreachable_until_it_answers() {
 }
 
 #[test]
+fn a_hosted_plugin_is_not_offline_before_the_first_portal_check_and_says_why() {
+    let host = PluginHost::default();
+    let hosted = |enabled| super::PluginServer {
+        id: "hosted.nw.counter".into(),
+        address: "quic:v1.example.test:443".into(),
+        enabled,
+        approval: None,
+        credential_revision: 0,
+        plugin_id: None,
+        managed: Some(super::Managed {
+            service: "nw.counter".into(),
+            instance: "v1.example.test".into(),
+            label: None,
+            fallback: None,
+            hidden_at: None,
+        }),
+    };
+    let servers = [hosted(true)];
+    host.set_server(
+        "hosted.nw.counter",
+        "quic:v1.example.test:443",
+        "error",
+        Some("Waiting for NeuroWatch to provide this service".into()),
+    );
+    // Before the first check (and inside the 2 minutes): not offline, and the
+    // reason says it is waiting for the portal.
+    assert!(host.offline(&servers, Duration::ZERO).is_empty());
+    assert_eq!(host.status(&servers)[0].hosted, Some("waiting"));
+    // The portal can't be reached: still not an alert, and not the plugin's fault.
+    host.set_hosted(super::HostedPhase::PortalUnreachable, vec![]);
+    assert!(host.offline(&servers, Duration::ZERO).is_empty());
+    assert_eq!(host.status(&servers)[0].hosted, Some("portal_unreachable"));
+    // The first check worked: now an unreachable instance is offline, "ours".
+    host.set_hosted(super::HostedPhase::Ready, vec![]);
+    assert_eq!(host.offline(&servers, Duration::ZERO).len(), 1);
+    assert_eq!(host.status(&servers)[0].hosted, Some("instance"));
+    // A connected one carries no reason.
+    host.set_server("hosted.nw.counter", "quic:x", "connected", None);
+    assert_eq!(host.status(&servers)[0].hosted, None);
+}
+
+#[test]
+fn the_parts_of_a_hosted_plugin_are_one_offline_alert() {
+    let host = PluginHost::default();
+    host.set_hosted(super::HostedPhase::Ready, vec![]);
+    let part = |id: &str| super::PluginServer {
+        id: id.into(),
+        address: format!("quic:{id}.example.test:443"),
+        enabled: true,
+        approval: None,
+        credential_revision: 0,
+        plugin_id: None,
+        managed: Some(super::Managed {
+            service: "nw.counter".into(),
+            instance: "pool".into(),
+            label: Some("Vehicle counting".into()),
+            fallback: None,
+            hidden_at: None,
+        }),
+    };
+    let servers = [part("hosted.nw.counter"), part("hosted.nw.counter.1")];
+    for server in &servers {
+        host.set_server(&server.id, &server.address, "error", Some("down".into()));
+    }
+    let offline = host.offline(&servers, Duration::ZERO);
+    assert_eq!(offline.len(), 1, "one plugin, not one per part");
+    assert_eq!(offline[0].name, "Vehicle counting");
+}
+
+#[test]
+fn a_new_catalog_name_does_not_restart_a_running_session() {
+    let server = |label: &str| super::PluginServer {
+        id: "hosted.nw.counter".into(),
+        address: "quic:v1.example.test:443".into(),
+        enabled: true,
+        approval: None,
+        credential_revision: 0,
+        plugin_id: None,
+        managed: Some(super::Managed {
+            service: "nw.counter".into(),
+            instance: "v1.example.test".into(),
+            label: Some(label.into()),
+            fallback: None,
+            hidden_at: None,
+        }),
+    };
+    assert!(super::same_session(&server("New"), &server("Old")));
+    let mut moved = server("Old");
+    moved.address = "quic:v2.example.test:443".into();
+    assert!(!super::same_session(&moved, &server("Old")));
+}
+
+#[test]
 fn desktop_stream_consumers_name_only_active_current_plugin_bindings() {
     use nw_analytics_protocol::messages::StreamChoice;
     use nw_core::camera::CameraConfig;
@@ -992,6 +1087,145 @@ fn a_hosted_plugin_gets_the_ticket_before_any_camera() {
             })
     });
     assert!(ended);
+    stop.store(true, Ordering::Release);
+    drop(plugin);
+    thread.join().unwrap();
+}
+
+#[test]
+fn a_renewed_ticket_retries_a_camera_the_plugin_refused_at_once() {
+    let dir = std::env::temp_dir().join(format!("nw-plugin-renew-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join("cloud-node")).unwrap();
+    let path = dir.join("p.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let host = PluginHost::default();
+    host.set_tickets(HashMap::from([(
+        "hosted".to_owned(),
+        "first.sig".to_owned(),
+    )]));
+    let key = nw_analytics_sdk::identity::SigningKey::from_bytes(&[3; 32]);
+    crate::cloud::link::ProtectedKeyStore::open(dir.join("cloud-node/node.key"))
+        .and_then(|store| store.load_or_generate())
+        .unwrap();
+    let context = Context {
+        fallback: None,
+        managed: true,
+        tickets: Arc::clone(&host.tickets),
+        server_id: "hosted".into(),
+        address: Address::Unix(path),
+        node: NodeInfo {
+            name: "Test".into(),
+            version: "0".into(),
+        },
+        streams: Arc::new(StreamHubs::default()),
+        events: Arc::new(EventHub::new(Arc::new(Mutex::new(
+            crate::db::connection::open_in_memory().unwrap(),
+        )))),
+        status: Arc::clone(&host.status),
+        overlays: Arc::clone(&host.overlays),
+        approval: Some(nw_analytics_protocol::auth::Approval {
+            public_key: nw_analytics_sdk::identity::public_key(&key),
+            permissions: vec!["video".into(), "events".into(), "overlays".into()],
+        }),
+        config_path: dir.join("config.json"),
+        queries: Arc::clone(&host.queries),
+    };
+    let camera = nw_core::camera::CameraConfig::new("Camera", "rtsp://example.invalid");
+    let desired = Arc::new(Mutex::new(Desired {
+        bindings: vec![DesiredBinding {
+            camera,
+            config: json!({}),
+            stream: None,
+            moving: false,
+            own_decoder: false,
+        }],
+    }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || session::run(context, desired, stop))
+    };
+    let (conn, _) = listener.accept().unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut plugin = FakePlugin { conn };
+    let ok = |value: Value| Ok::<_, nw_analytics_protocol::rpc::RpcError>(value);
+
+    let Message::Request { id, params, .. } = plugin.message() else {
+        panic!("hello expected");
+    };
+    let mut signed = serde_json::from_value(manifest()).unwrap();
+    nw_analytics_sdk::identity::sign_manifest(
+        &mut signed,
+        &key,
+        params["challenge"].as_str().unwrap(),
+        "",
+    )
+    .unwrap();
+    plugin.send(Message::reply(
+        id,
+        ok(serde_json::to_value(signed).unwrap()),
+    ));
+    let Message::Request { id, .. } = plugin.message() else {
+        panic!("authenticate expected");
+    };
+    plugin.send(Message::reply(id, ok(json!({"authorized": true}))));
+    let Message::Request { id, .. } = plugin.message() else {
+        panic!("entitlement expected");
+    };
+    plugin.send(Message::reply(
+        id,
+        ok(json!({"cameras": 8, "expires_at_ms": 1})),
+    ));
+    // The camera is not on the first ticket: refused, which waits 30 s.
+    let Message::Request {
+        id, method: name, ..
+    } = plugin.message()
+    else {
+        panic!("attach expected");
+    };
+    assert_eq!(name, method::ATTACH);
+    plugin.send(Message::reply(
+        id,
+        Err::<Value, _>(nw_analytics_protocol::rpc::RpcError::new(
+            -32000,
+            "This camera is not on your ticket",
+        )),
+    ));
+    std::thread::sleep(Duration::from_millis(300));
+    // The portal's renewal names it: it is attached again at once.
+    host.set_tickets(HashMap::from([(
+        "hosted".to_owned(),
+        "second.sig".to_owned(),
+    )]));
+    let started = Instant::now();
+    let mut attached = false;
+    for _ in 0..6 {
+        let Message::Request {
+            id,
+            method: name,
+            params,
+        } = plugin.message()
+        else {
+            continue;
+        };
+        if name == method::ENTITLEMENT {
+            assert_eq!(params["ticket"], "second.sig");
+            plugin.send(Message::reply(
+                id,
+                ok(json!({"cameras": 8, "expires_at_ms": 1})),
+            ));
+        } else if name == method::ATTACH {
+            attached = true;
+            break;
+        } else {
+            plugin.send(Message::reply(id, ok(json!({}))));
+        }
+    }
+    assert!(attached, "attached again after the renewal");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "not after the 30 s refusal wait"
+    );
     stop.store(true, Ordering::Release);
     drop(plugin);
     thread.join().unwrap();

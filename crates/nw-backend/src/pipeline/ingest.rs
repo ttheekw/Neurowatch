@@ -195,7 +195,11 @@ impl IngestSupervisor {
                     (self.metadata_interval, false)
                 }
                 Attempt::Failed { reason, delivered } => {
-                    if delivered {
+                    // The file could not be written (a full disk): not the
+                    // camera's fault. Its video reaching the tap is no
+                    // success, and its answering must not end the wait.
+                    let storage = super::supervisor::storage_write_failed(&reason);
+                    if delivered && !storage {
                         self.failures = 0;
                     }
                     let attempt = self.failures;
@@ -204,7 +208,11 @@ impl IngestSupervisor {
                     tracing::warn!(cam_id = %self.cam_id, attempt = self.failures, reason = %super::sanitize_credentials(&reason), "Ingest attempt failed");
                     self.publish_state(status);
                     self.notify_state(status, Some(&super::sanitize_credentials(&reason)));
-                    (retry_delay(attempt, &reason, &self.cam_id), true)
+                    if storage {
+                        (super::supervisor::STORAGE_RETRY, false)
+                    } else {
+                        (retry_delay(attempt, &reason, &self.cam_id), true)
+                    }
                 }
             };
             if !self.rest(wait, after_failure) {
@@ -326,7 +334,11 @@ impl IngestSupervisor {
         self.announce_attempt();
         self.segment_opened = false;
         let attempt = match builder::build(&description) {
-            Ok(pipeline) => self.run_recording(&pipeline),
+            Ok(pipeline) => {
+                // Each segment into the folder of the day it is written (a run can last days).
+                builder::file_segments_by_day(&pipeline);
+                self.run_recording(&pipeline)
+            }
             Err(error) => failed(error.to_string()),
         };
         if with_audio && !self.segment_opened && matches!(attempt, Attempt::Failed { .. }) {

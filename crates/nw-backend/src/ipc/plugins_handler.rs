@@ -6,8 +6,10 @@
 //!   plugins.get    — {} → {servers, bindings}
 //!   plugins.set    — {servers, bindings} → the saved settings; validated
 //!                    (addresses, ids, bound cameras exist); applied within a second
-//!   plugins.status — {} → {plugins: [ServerStatus]}: connection, manifest,
-//!                    and per bound camera the node's and the plugin's state
+//!   plugins.status — {} → {plugins: [ServerStatus], hosted}: connection, manifest,
+//!                    and per bound camera the node's and the plugin's state;
+//!                    `hosted` is the portal check for hosted plugins
+//!                    (`phase`, `message`, skipped `problems`)
 //!   plugins.cameras — {} → {cameras: {camera_id: [CameraAnalytics]}}: which
 //!                    plugins analyse each camera, their drawing layers (viewer)
 //!   plugins.overlays — {after?, timeout_ms? (≤ 10000), camera_ids?} →
@@ -105,7 +107,7 @@ impl PluginsHandler {
                     let st = self.state.read().await;
                     (st.config.plugins.servers.clone(), Arc::clone(&st.plugins))
                 };
-                Ok(json!({ "plugins": host.status(&servers) }))
+                Ok(json!({ "plugins": host.status(&servers), "hosted": host.hosted_report() }))
             }
             _ => Err(RpcError::method_not_found()),
         }
@@ -377,6 +379,28 @@ impl PluginsHandler {
                 binding.enabled = false;
             }
         }
+        // Which hosted plugin covers a camera is the portal's to say: a
+        // hosted binding cannot be taken away here (a withdrawn one, which no
+        // client lists, is simply kept with its settings).
+        let mut kept_withdrawn = Vec::new();
+        for current in st
+            .config
+            .plugins
+            .bindings
+            .iter()
+            .filter(|binding| hosted.contains(&binding.server))
+        {
+            let sent = next.bindings.iter_mut().find(|binding| {
+                binding.server == current.server && binding.camera_id == current.camera_id
+            });
+            match sent {
+                Some(binding) => binding.withdrawn_at = current.withdrawn_at,
+                None if current.withdrawn => kept_withdrawn.push(current.clone()),
+                None => return Err(RpcError::invalid_params(UNBIND_HOSTED)),
+            }
+        }
+        next.bindings.extend(kept_withdrawn);
+        next.hosted_org = st.config.plugins.hosted_org.clone();
         for server in next
             .servers
             .iter_mut()
@@ -398,7 +422,7 @@ impl PluginsHandler {
                 });
             }
         }
-        next.validate(st.config.cameras.iter().map(|camera| camera.id.as_str()))
+        next.validate(st.config.all_camera_ids())
             .map_err(RpcError::invalid_params)?;
         let previous = std::mem::replace(&mut st.config.plugins, next);
         if let Err(error) = st.save_config() {
@@ -477,7 +501,7 @@ impl PluginsHandler {
         };
         let mut next = state.config.plugins.clone();
         next.servers.push(server.clone());
-        next.validate(state.config.cameras.iter().map(|camera| camera.id.as_str()))
+        next.validate(state.config.all_camera_ids())
             .map_err(RpcError::invalid_params)?;
         let previous = std::mem::replace(&mut state.config.plugins, next);
         if let Err(error) = state.save_config() {
@@ -487,6 +511,10 @@ impl PluginsHandler {
         Ok(json!(server))
     }
 }
+
+/// Why a hosted plugin's camera cannot be unbound here.
+const UNBIND_HOSTED: &str =
+    "Choose cameras for hosted plugins under Subscription in NeuroWatch Cloud";
 
 /// Hosted plugins need no approval or credential here, and take none.
 fn refuse_managed(state: &crate::app_state::AppState, id: &str) -> Result<(), RpcError> {
@@ -591,6 +619,91 @@ mod tests {
             )
             .await;
         assert!(refused.is_err());
+    }
+
+    async fn with_hosted_camera(handler: &PluginsHandler) {
+        let mut state = handler.state.write().await;
+        state.config.plugins = serde_json::from_value(json!({
+            "servers": [{"id": "hosted.nw.counter", "address": "quic:v1.example.test:443",
+                "managed": {"service": "nw.counter", "instance": "v1.example.test"}}],
+            "bindings": [
+                {"server": "hosted.nw.counter", "camera_id": "cam-1", "config": {"lane": 2}},
+                {"server": "hosted.nw.counter", "camera_id": "gone", "enabled": false,
+                 "withdrawn": true, "withdrawn_at": 5}]
+        }))
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_hosted_camera_cannot_be_unbound_here_or_by_the_portal() {
+        let (handler, path) = handler();
+        with_hosted_camera(&handler).await;
+        let before = handler.dispatch("plugins.get", &json!({})).await.unwrap();
+        // A client that leaves the hosted binding out is unbinding it.
+        let unbind = json!({"servers": [], "bindings": []});
+        let refused = handler.dispatch("plugins.set", &unbind).await.unwrap_err();
+        assert_eq!(
+            refused.message,
+            "Choose cameras for hosted plugins under Subscription in NeuroWatch Cloud"
+        );
+        assert_eq!(
+            handler.dispatch("plugins.get", &json!({})).await.unwrap(),
+            before,
+            "nothing changed"
+        );
+        // Sent back (as the desktop does, without the withdrawn one), its
+        // settings may change and the withdrawn one is kept with its time.
+        let edit = json!({"servers": [], "bindings": [
+            {"server": "hosted.nw.counter", "camera_id": "cam-1", "config": {"lane": 9}}]});
+        let saved = handler.dispatch("plugins.set", &edit).await.unwrap();
+        let bindings = saved["bindings"].as_array().unwrap();
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings[0]["config"]["lane"], 9);
+        assert_eq!(bindings[1]["camera_id"], "gone");
+        assert_eq!(bindings[1]["withdrawn_at"], 5);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn a_binding_on_a_camera_held_over_the_limit_is_valid() {
+        let (handler, path) = handler();
+        {
+            let mut state = handler.state.write().await;
+            let mut held = CameraConfig::new("Held", "rtsp://127.0.0.1:1/held");
+            held.id = "held-1".into();
+            state.config.cameras_over_limit.push(held);
+        }
+        let settings = json!({
+            "servers": [{"id": "motion", "address": "unix:/tmp/nw-held-test.sock"}],
+            "bindings": [{"server": "motion", "camera_id": "held-1"}]
+        });
+        assert!(handler.dispatch("plugins.set", &settings).await.is_ok());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn plugins_status_says_how_the_portal_check_went() {
+        let (handler, path) = handler();
+        let status = handler
+            .dispatch("plugins.status", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(status["hosted"]["phase"], "waiting");
+        assert_eq!(status["hosted"]["message"], "Waiting for NeuroWatch Cloud");
+        handler.state.read().await.plugins.set_hosted(
+            crate::plugin_host::HostedPhase::Removed,
+            vec![crate::plugin_host::HostedProblem {
+                service: Some("nw.counter".into()),
+                detail: "skipped".into(),
+            }],
+        );
+        let status = handler
+            .dispatch("plugins.status", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(status["hosted"]["phase"], "removed");
+        assert_eq!(status["hosted"]["problems"][0]["service"], "nw.counter");
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

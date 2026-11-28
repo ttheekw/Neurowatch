@@ -47,6 +47,7 @@ from neurowatch.models.plugins import (
     address_problem,
     chosen_first,
     form_fields,
+    group_status,
     parse_status,
     server_id_problem,
     shape_summary,
@@ -115,9 +116,8 @@ def load(rpc: PluginsRpc) -> Snapshot:
         if isinstance(c, dict) and "id" in c
     ]
     config = rpc("plugins.get", {})
-    return Snapshot(
-        PluginsConfig.from_dict(config), cameras, parse_status(rpc("plugins.status", {}))
-    )
+    parsed = PluginsConfig.from_dict(config)
+    return Snapshot(parsed, cameras, group_status(parsed, parse_status(rpc("plugins.status", {}))))
 
 
 class Job(Worker):

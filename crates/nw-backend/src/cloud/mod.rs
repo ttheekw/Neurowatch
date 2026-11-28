@@ -12,6 +12,7 @@ pub mod backup;
 pub mod backup_sound;
 pub mod cloud_handler;
 pub mod encoded_replay;
+pub mod hosted_health;
 pub mod link;
 pub mod live_publish;
 pub mod media_publish;
@@ -280,31 +281,46 @@ fn start(cloud: Cloud, services: Services) -> RunningCloud {
         let codecs = Arc::clone(&inventory_codecs);
         Box::pin(async move {
             let st = state.read().await;
+            // Held cameras (over the free edition's limit) are reported too,
+            // marked `held`, after the running ones: the portal neither
+            // tickets nor charges them.
+            let held = &st.config.cameras_over_limit;
+            let all: Vec<_> = st.config.cameras.iter().chain(held).cloned().collect();
+            let runs =
+                |camera: &nw_core::camera::CameraConfig| !held.iter().any(|h| h.id == camera.id);
             let mut cameras = link::camera_inventory_with_live(
-                &st.config.cameras,
+                &all,
                 &st.supervisor_states(),
                 |camera| {
-                    Some(
+                    runs(camera).then(|| {
                         codecs
                             .live_streams_described(camera, st.camera_main_codec(&camera.id))
                             .into_iter()
                             .map(|(representation, codec)| {
                                 (representation.code(), codec.map(|c| c.code()))
                             })
-                            .collect(),
-                    )
+                            .collect()
+                    })
                 },
                 |camera| {
-                    Some(
+                    runs(camera).then(|| {
                         st.streams
                             .video_formats(camera)
                             .into_iter()
                             .map(|(stream, format)| (stream, link::StreamVideo::from(format)))
-                            .collect(),
-                    )
+                            .collect()
+                    })
                 },
                 |camera| st.identities.get(&camera.id),
             );
+            if !held.is_empty() {
+                let reported = link::reported_camera_ids(&all);
+                let held_ids = held
+                    .iter()
+                    .filter_map(|camera| reported.get(&camera.id).cloned())
+                    .collect();
+                link::mark_held(&mut cameras, &held_ids);
+            }
             // Which encoder a transcode of an H.265 stream would use (the
             // registry is only looked at: nothing is opened).
             link::report_transcode(
@@ -401,8 +417,15 @@ fn start(cloud: Cloud, services: Services) -> RunningCloud {
         let state = Arc::clone(&diagnostics_state);
         let aggregator = Arc::clone(&diagnostics_aggregator);
         Box::pin(async move {
-            let (hwaccel, reported_ids, storage_path, stream_connections) = {
+            let (hwaccel, reported_ids, storage_path, stream_connections, cleanup) = {
                 let st = state.read().await;
+                let root = app_state::expand_user_path(&st.config.recording.storage_path);
+                // How full the recording drive is kept (cleanup deletes the
+                // oldest above it), and whether cleanup is stuck there.
+                let cleanup = (
+                    st.config.recording.disk_threshold_percent,
+                    st.cleanup_stuck.contains(&root),
+                );
                 let mut streams = st.streams.diagnostics(&st.config.cameras);
                 // Plugin names, paths and decoders per stream, as the desktop shows them.
                 crate::streams::diagnostics::with_plugins(
@@ -415,6 +438,7 @@ fn start(cloud: Cloud, services: Services) -> RunningCloud {
                     link::reported_camera_ids(&st.config.cameras),
                     app_state::expand_user_path(&st.config.recording.storage_path),
                     streams,
+                    cleanup,
                 )
             };
             let (system, drives) = tokio::task::spawn_blocking(move || {
@@ -432,6 +456,7 @@ fn start(cloud: Cloud, services: Services) -> RunningCloud {
                 system,
                 &drives,
             );
+            link::with_cleanup(&mut snapshot, cleanup.0, cleanup.1);
             let streams = stream_connections
                 .into_iter()
                 .filter_map(|mut row| {
@@ -506,6 +531,11 @@ fn start(cloud: Cloud, services: Services) -> RunningCloud {
     let (backup_stop, backup_stopped) = tokio::sync::watch::channel(false);
     // Hosted plugin services follow the portal, and stop with the backup.
     tokio::spawn(services::run_loop(
+        node.shared(),
+        Arc::clone(&state),
+        backup_stopped.clone(),
+    ));
+    tokio::spawn(hosted_health::run_loop(
         node.shared(),
         Arc::clone(&state),
         backup_stopped.clone(),

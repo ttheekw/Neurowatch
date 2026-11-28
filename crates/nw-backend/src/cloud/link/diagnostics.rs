@@ -93,6 +93,22 @@ fn measured_opt(value: Option<f32>) -> Option<f32> {
     value.filter(|v| v.is_finite() && *v >= 0.0)
 }
 
+/// Say on the recording drive how full cleanup keeps it (`cleanup_percent`,
+/// the recording's `disk_threshold_percent`; 0: off) and whether it is stuck
+/// there (`cleanup_stuck`: over it with nothing left to delete). A drive kept
+/// at its threshold is working as set, not full (2026-11-26).
+pub fn with_cleanup(snapshot: &mut Value, threshold_percent: u8, stuck: bool) {
+    if let Some(drives) = snapshot.get_mut("drives").and_then(Value::as_array_mut) {
+        for drive in drives
+            .iter_mut()
+            .filter(|drive| drive["recording"] == json!(true))
+        {
+            drive["cleanup_percent"] = json!(threshold_percent);
+            drive["cleanup_stuck"] = json!(stuck);
+        }
+    }
+}
+
 /// Build the cloud snapshot. `reported_ids` maps each local camera id to the
 /// id the inventory reports it under; cameras without one are left out.
 pub fn diagnostics_snapshot(
@@ -313,6 +329,21 @@ mod tests {
             snapshot["gpu"]["metrics"]["decoder_utilization_percent"],
             Value::Null
         );
+    }
+
+    #[test]
+    fn the_recording_drive_says_how_full_cleanup_keeps_it() {
+        let mut snapshot = json!({"drives": [
+            {"mount_point": "/", "recording": false},
+            {"mount_point": "/srv/nvr", "recording": true}]});
+        with_cleanup(&mut snapshot, 90, true);
+        assert_eq!(
+            snapshot["drives"][0].get("cleanup_percent"),
+            None,
+            "only the recording drive"
+        );
+        assert_eq!(snapshot["drives"][1]["cleanup_percent"], json!(90));
+        assert_eq!(snapshot["drives"][1]["cleanup_stuck"], json!(true));
     }
 
     #[test]

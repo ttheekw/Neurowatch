@@ -18,6 +18,7 @@ pub mod edition;
 pub mod events;
 pub mod export;
 pub mod ipc;
+pub mod local_time;
 pub mod logging;
 pub mod mqtt;
 pub mod onvif_events;

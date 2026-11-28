@@ -371,6 +371,7 @@ async fn websocket_real_portal_contract() {
             },
         )])),
         hardware: None,
+        held: false,
     };
     assert!(node.push_inventory(vec![camera]).await.unwrap());
     assert!(node.push_coverage(vec![]).await.unwrap());

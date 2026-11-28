@@ -1292,6 +1292,27 @@ pub(crate) fn refused_credentials(reason: &str) -> bool {
 }
 
 /// The wait before the next connection attempt after a failure for `reason`.
+/// How long a recording waits after it could not write its file (a full or
+/// read-only disk): the camera is fine, so its answering must not cut the
+/// wait short, and a retry every second only left empty files behind
+/// (2026-11-26: a Raspberry Pi with a full card made 2 381 of them).
+pub(crate) const STORAGE_RETRY: Duration = Duration::from_secs(30);
+
+/// Whether a recording failed because its file could not be written, not
+/// because of the camera.
+pub(crate) fn storage_write_failed(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    reason.contains("no space left on device")
+        // Windows words it its own way (ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL).
+        || reason.contains("not enough space on the disk")
+        || reason.contains("the disk is full")
+        || reason.contains("disk quota exceeded")
+        || reason.contains("read-only file system")
+        || (reason.contains("could not open file") && reason.contains(".mkv"))
+        || reason.contains("could not write to resource")
+        || reason.contains("error while writing to file")
+}
+
 pub(crate) fn retry_delay(attempt: u32, reason: &str, cam_id: &CameraId) -> Duration {
     let base = if refused_credentials(reason) {
         REFUSED_RETRY
@@ -1478,6 +1499,31 @@ fn normalize_codec(raw: &str) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Regression (2026-11-26): a full disk made every camera retry about
+    /// every second (the camera answered, so the backoff ended at once, and
+    /// video had reached the tap, so it counted as delivered).
+    #[test]
+    fn a_recording_that_cannot_write_its_file_is_a_storage_failure() {
+        use super::{storage_write_failed, STORAGE_RETRY};
+        assert!(storage_write_failed(
+            "Could not open file \"/home/u/Videos/neurowatch/c/2026-11-23/c_1_3727_00000.mkv\" for writing."
+        ));
+        assert!(storage_write_failed(
+            "system error: No space left on device"
+        ));
+        assert!(storage_write_failed(
+            "Error while writing to file \"/rec/x.mkv\"."
+        ));
+        assert!(storage_write_failed(
+            "There is not enough space on the disk. (os error 112)"
+        ));
+        assert!(!storage_write_failed("No video received from camera"));
+        assert!(!storage_write_failed(
+            "Could not open resource for reading and writing."
+        ));
+        assert!(STORAGE_RETRY >= Duration::from_secs(30));
+    }
+
     use std::time::{Duration, Instant};
 
     use nw_core::camera::CameraId;

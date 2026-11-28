@@ -139,6 +139,10 @@ class PluginBinding:
         return out
 
 
+#: A hosted pool's part n >= 1 (``hosted.<service>.<n>``).
+_PART_ID = re.compile(r"^(hosted\..+)\.(\d+)$")
+
+
 @dataclass
 class PluginsConfig:
     servers: list[PluginServer] = field(default_factory=list)
@@ -189,21 +193,45 @@ class PluginsConfig:
             "bindings": [b.to_dict() for b in self.bindings],
         }
 
+    def primary_of(self, server_id: str) -> str:
+        """The server a hosted plugin is shown as: a pool's parts
+        (``hosted.<service>.<n>``) are one plugin to people, shown as the
+        first part (``hosted.<service>``); any other server is itself."""
+        match = _PART_ID.match(server_id)
+        if match is None:
+            return server_id
+        by_id = {s.id: s for s in self.servers}
+        part, primary = by_id.get(server_id), by_id.get(match.group(1))
+        if part is None or part.managed is None or primary is None or primary.managed is None:
+            return server_id
+        return primary.id
+
+    def parts_of(self, server: str) -> list[str]:
+        """``server`` and, for a hosted plugin, its other parts."""
+        return [s.id for s in self.servers if self.primary_of(s.id) == self.primary_of(server)]
+
     def bindings_of(self, server: str) -> list[PluginBinding]:
-        return [b for b in self.bindings if b.server == server]
+        parts = self.parts_of(server)
+        return [b for b in self.bindings if b.server in parts]
 
     def shown_servers(self) -> list[PluginServer]:
         """Plugins to list: not a hosted one NeuroWatch no longer provides
-        (kept switched off only so its camera settings return with it)."""
-        return [s for s in self.servers if s.managed is None or s.enabled]
+        (kept switched off only so its camera settings return with it), and
+        one entry for a pool's parts."""
+        return [
+            s
+            for s in self.servers
+            if (s.managed is None or s.enabled) and self.primary_of(s.id) == s.id
+        ]
 
     def shown_bindings_of(self, server: str) -> list[PluginBinding]:
         """A plugin's cameras to list: not those a hosted plugin no longer covers."""
         return [b for b in self.bindings_of(server) if not b.withdrawn]
 
     def binding(self, server: str, camera_id: str) -> PluginBinding | None:
+        parts = self.parts_of(server)
         return next(
-            (b for b in self.bindings if b.server == server and b.camera_id == camera_id), None
+            (b for b in self.bindings if b.server in parts and b.camera_id == camera_id), None
         )
 
     def without_server(self, server: str) -> PluginsConfig:
@@ -333,6 +361,29 @@ class ServerStatus:
     detail: str = ""
     manifest: Manifest | None = None
     bindings: dict[str, BindingStatus] = field(default_factory=dict)
+    #: Why a hosted plugin in ``error`` is unreachable (``waiting``,
+    #: ``portal_unreachable``, ``removed``, ``instance``); empty for any other
+    #: plugin. The backend sets it, the words are ours (``HOSTED_TEXT``).
+    hosted: str = ""
+
+
+#: What a hosted plugin that can't be reached says, by the backend's reason.
+#: Never "Not reachable … Is the plugin running?": the customer runs nothing.
+#: The portal's own page uses the same words.
+HOSTED_TEXT: dict[str, str] = {
+    "waiting": "Waiting for NeuroWatch Cloud",
+    "portal_unreachable": ("NeuroWatch Cloud can't be reached. Retrying; we're on it"),
+    "instance": "Being set up on NeuroWatch's side; we're on it",
+    "removed": "This recorder was removed from NeuroWatch Cloud",
+}
+
+#: The short state word for the same reasons (the plugin page's badge).
+HOSTED_BADGE: dict[str, str] = {
+    "waiting": "Waiting",
+    "portal_unreachable": "Retrying",
+    "instance": "Being set up",
+    "removed": "Removed",
+}
 
 
 @dataclass(frozen=True)
@@ -351,6 +402,8 @@ def connection_notices(
     before = {notice.server: notice for notice in previous}
     notices: list[PluginConnectionNotice] = []
     for server in config.servers:
+        if config.primary_of(server.id) != server.id:
+            continue  # a part of a hosted plugin: its plugin speaks for it
         status = statuses.get(server.id)
         if not server.enabled or status is None or status.state in ("disabled", "pending_approval"):
             continue
@@ -371,6 +424,13 @@ def connection_notices(
                         server.id, f"{name} disconnected. The recorder keeps trying.", "error"
                     )
                 )
+        elif status.hosted in HOSTED_TEXT:
+            # Ours to fix, not the customer's: a calm note, never "keeps trying".
+            notices.append(
+                PluginConnectionNotice(
+                    server.id, f"{name}: {HOSTED_TEXT[status.hosted]}.", "warning"
+                )
+            )
         else:
             verb = "disconnected" if old else "unavailable"
             if old is not None and old.text.startswith(f"{name} unavailable"):
@@ -382,6 +442,50 @@ def connection_notices(
                 )
             )
     return notices
+
+
+#: How bad each connection state is, for the worst of a plugin's parts.
+_STATE_RANK = {
+    "connected": 0,
+    "connecting": 1,
+    "authorizing": 2,
+    "pending_approval": 3,
+    "error": 4,
+}
+
+
+def group_status(
+    config: PluginsConfig, statuses: dict[str, ServerStatus]
+) -> dict[str, ServerStatus]:
+    """``statuses`` with a hosted plugin's parts folded into the one shown
+    (``PluginsConfig.primary_of``): the worst part's state and words, every
+    part's cameras."""
+    parts: dict[str, list[ServerStatus]] = {}
+    for server in config.servers:
+        primary = config.primary_of(server.id)
+        status = statuses.get(server.id)
+        if primary != server.id and server.enabled and status is not None:
+            parts.setdefault(primary, []).append(status)
+    if not parts:
+        return statuses
+    merged = dict(statuses)
+    for primary, others in parts.items():
+        own = statuses.get(primary)
+        group = ([own] if own is not None else []) + others
+        worst = max(group, key=lambda st: _STATE_RANK.get(st.state, 4))
+        bindings: dict[str, BindingStatus] = {}
+        for status in group:
+            bindings.update(status.bindings)
+        manifest = next((st.manifest for st in group if st.manifest is not None), None)
+        merged[primary] = ServerStatus(
+            id=primary,
+            state=worst.state,
+            detail=worst.detail,
+            manifest=manifest,
+            bindings=bindings,
+            hosted=worst.hosted,
+        )
+    return merged
 
 
 def parse_status(result: object) -> dict[str, ServerStatus]:
@@ -421,6 +525,7 @@ def parse_status(result: object) -> dict[str, ServerStatus]:
             detail=str(raw.get("detail") or ""),
             manifest=Manifest.from_dict(raw.get("manifest")),
             bindings=bindings,
+            hosted=str(raw.get("hosted") or ""),
         )
     return statuses
 
@@ -441,6 +546,9 @@ def server_text(server: PluginServer, status: ServerStatus | None) -> tuple[str,
             return ("Connected.", "success")
         by = f" by {manifest.vendor}" if manifest.vendor else ""
         return (f"Connected · {manifest.name or manifest.id} {manifest.version}{by}", "success")
+    if status.hosted in HOSTED_TEXT:
+        tone = "info" if status.hosted == "waiting" else "warning"
+        return (HOSTED_TEXT[status.hosted], tone)
     detail = f": {status.detail}" if status.detail else ""
     return (f"Not reachable{detail}. Is the plugin running? The recorder keeps trying.", "error")
 

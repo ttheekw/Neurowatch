@@ -212,6 +212,22 @@ pub fn scan_and_record(
             continue;
         }
 
+        // An empty segment long untouched holds nothing: a run that failed
+        // before writing (a full disk) leaves one per attempt. Removed, so
+        // retries can't litter the folder (2026-11-26: 2 381 on a Pi).
+        if size_bytes == 0
+            && meta
+                .modified()
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age >= EMPTY_SEGMENT_AGE)
+        {
+            let _ = conn.execute("DELETE FROM segments WHERE path = ?1", [&path_str]);
+            if std::fs::remove_file(&path).is_ok() {
+                tracing::debug!(cam_id = %cam_id, path = %path_str, "Removed an empty recording segment");
+            }
+            continue;
+        }
         if !is_matroska_segment(&path) {
             let removed = conn
                 .execute("DELETE FROM segments WHERE path = ?1", [&path_str])
@@ -304,9 +320,22 @@ pub fn scan_camera_tree(
     }
 }
 
+/// A date folder changed within this long is rescanned whatever its name:
+/// a recording run writes into the folder of the day it **started**, so a run
+/// that lasts days keeps adding files to an "old" folder (2026-11-26: a
+/// Raspberry Pi recorded three days into `2026-11-23`; skipping that folder
+/// by its name hid every new segment from the index, cleanup deleted all the
+/// indexed footage and then the disk filled). A folder's modification time
+/// changes whenever a file is created or removed in it.
+/// An empty `.mkv` untouched this long is removed (nothing is writing it).
+pub const EMPTY_SEGMENT_AGE: std::time::Duration = std::time::Duration::from_secs(600);
+
+pub const RECENTLY_CHANGED: std::time::Duration = std::time::Duration::from_secs(2 * 24 * 3600);
+
 /// Like [`scan_camera_tree`], but only date folders named `since_day`
-/// (`YYYY-MM-DD`) or later, plus files directly under the camera root. Lets a
-/// frequent caller pick up new segments without re-reading the whole archive.
+/// (`YYYY-MM-DD`) or later, or changed within [`RECENTLY_CHANGED`], plus
+/// files directly under the camera root. Lets a frequent caller pick up new
+/// segments without re-reading the whole archive.
 pub fn scan_camera_tree_since(
     db: &Arc<Mutex<Connection>>,
     cam_id: &CameraId,
@@ -318,20 +347,34 @@ pub fn scan_camera_tree_since(
     let Ok(entries) = std::fs::read_dir(camera_root) else {
         return;
     };
+    let now = std::time::SystemTime::now();
     for entry in entries.flatten() {
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        if is_dir && entry.file_name().to_string_lossy().as_ref() >= since_day {
+        if !is_dir {
+            continue;
+        }
+        let named_recent = entry.file_name().to_string_lossy().as_ref() >= since_day;
+        // Unknown modification time: scanned, never skipped.
+        let changed_recently = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .map(|modified| {
+                now.duration_since(modified)
+                    .map_or(true, |age| age <= RECENTLY_CHANGED)
+            })
+            .unwrap_or(true);
+        if named_recent || changed_recently {
             scan_and_record(db, cam_id, &entry.path(), segment_duration_ms);
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs::{self, File};
     use std::io::Write;
     use std::sync::{Arc, Mutex};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use rusqlite::Connection;
 
@@ -650,6 +693,11 @@ mod tests {
         .expect("schema");
         let db = Arc::new(Mutex::new(conn));
 
+        // The older folder is old by its time too (nothing written there lately).
+        set_modified(
+            &cam_root.join("2026-03-06"),
+            Duration::from_secs(3 * 24 * 3600),
+        );
         scan_camera_tree_since(&db, &"cam-r".to_owned(), &cam_root, 60_000, "2026-03-07");
 
         let paths: Vec<String> = db
@@ -663,6 +711,108 @@ mod tests {
             .unwrap();
         assert_eq!(paths.len(), 1, "{paths:?}");
         assert!(paths[0].contains("2026-03-07"));
+        let _ = fs::remove_dir_all(cam_root.parent().unwrap());
+    }
+
+    /// Make `dir` (or a file) look last changed `ago` in the past.
+    pub(crate) fn set_modified(dir: &std::path::Path, ago: Duration) {
+        let when = SystemTime::now() - ago;
+        // Windows opens a folder only with backup semantics, and setting its
+        // times needs write-attributes access.
+        #[cfg(windows)]
+        let handle = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(dir)
+                .expect("open folder")
+        };
+        #[cfg(not(windows))]
+        let handle = File::open(dir).expect("open folder");
+        handle
+            .set_times(fs::FileTimes::new().set_modified(when).set_accessed(when))
+            .expect("set folder time");
+    }
+
+    fn segment_db() -> Arc<Mutex<Connection>> {
+        let conn = Connection::open_in_memory().expect("db");
+        conn.execute_batch(
+            "CREATE TABLE segments (id INTEGER PRIMARY KEY, camera_id TEXT NOT NULL,
+             start_ts INTEGER NOT NULL, end_ts INTEGER, path TEXT NOT NULL UNIQUE,
+             size_bytes INTEGER DEFAULT 0, local_deleted INTEGER NOT NULL DEFAULT 0,
+             timing_exact INTEGER NOT NULL DEFAULT 0);",
+        )
+        .expect("schema");
+        Arc::new(Mutex::new(conn))
+    }
+
+    /// Regression (2026-11-26, a Raspberry Pi): a recording run writes into
+    /// the folder of the day it started. After two days the incremental scan
+    /// skipped that folder by its name, so nothing new was indexed; cleanup
+    /// then deleted every indexed recording and the disk filled.
+    #[test]
+    fn empty_segments_long_untouched_are_removed_and_fresh_ones_kept() {
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("nw-segscan-empty-{now_ns}"));
+        fs::create_dir_all(&dir).expect("create dir");
+        let old = dir.join("cam-e_1_3727_00000.mkv");
+        let fresh = dir.join("cam-e_2_3728_00000.mkv");
+        File::create(&old).expect("old empty");
+        File::create(&fresh).expect("fresh empty");
+        let when = SystemTime::now() - Duration::from_secs(3600);
+        File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        let db = segment_db();
+
+        scan_and_record(&db, &"cam-e".to_owned(), &dir, 60_000);
+
+        assert!(
+            !old.exists(),
+            "an empty segment untouched for an hour is removed"
+        );
+        assert!(fresh.exists(), "one just made may still be written: kept");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_long_run_still_writing_into_an_old_date_folder_is_indexed() {
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let cam_root = std::env::temp_dir()
+            .join(format!("nw-segscan-longrun-{now_ns}"))
+            .join("cam-l");
+        let started = cam_root.join("2026-11-23");
+        fs::create_dir_all(&started).expect("create dirs");
+        // The run started three days ago and is still writing there now.
+        let mut file =
+            File::create(started.join("cam-l_1795489705136_0_02689.mkv")).expect("segment");
+        file.write_all(&[0x1A, 0x45, 0xDF, 0xA3, 0, 0, 0, 0])
+            .expect("matroska magic");
+        let db = segment_db();
+
+        scan_camera_tree_since(&db, &"cam-l".to_owned(), &cam_root, 60_000, "2026-11-24");
+
+        let count: i64 = db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM segments", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            count, 1,
+            "a folder named before the window but written to now is scanned"
+        );
         let _ = fs::remove_dir_all(cam_root.parent().unwrap());
     }
 

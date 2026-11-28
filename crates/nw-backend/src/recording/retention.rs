@@ -28,6 +28,12 @@ pub struct Retention {
 }
 
 impl Retention {
+    /// Locations over the threshold with nothing more to delete, after the
+    /// last pass.
+    pub fn stuck(&self) -> &HashSet<PathBuf> {
+        &self.stuck
+    }
+
     pub async fn run_once(&mut self, state: &Arc<RwLock<AppState>>) {
         let (db, hub, threshold, roots, quotas, event_policies, offline, archive_quota) = {
             let st = state.read().await;

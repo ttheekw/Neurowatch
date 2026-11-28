@@ -62,13 +62,39 @@ type ResolvedPlaylist = ((i64, i64, String, i64), Vec<PlaybackSegment>);
 pub struct PlaybackHandler {
     /// Cameras whose whole archive [`Self::index_segments`] has already read.
     archive_indexed: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// When [`Self::catch_up`] last read a camera's whole tree (ms).
+    caught_up: std::sync::Mutex<std::collections::HashMap<String, i64>>,
     state: Arc<RwLock<AppState>>,
+}
+
+/// How far a recording camera's newest indexed footage may lag before
+/// [`PlaybackHandler::catch_up`] reads its whole tree: three segments, and
+/// at least ten minutes.
+pub(crate) fn index_behind_ms(segment_minutes: u32) -> i64 {
+    (i64::from(segment_minutes) * 3 * 60_000).max(600_000)
+}
+
+/// A camera's newest indexed start and how many of its present segments
+/// started before `before_ms`.
+fn indexed_so_far(
+    conn: &rusqlite::Connection,
+    camera_id: &str,
+    before_ms: i64,
+) -> (Option<i64>, i64) {
+    conn.query_row(
+        "SELECT MAX(start_ts), COALESCE(SUM(start_ts < ?2), 0) FROM segments \
+         WHERE camera_id = ?1 AND local_deleted = 0",
+        rusqlite::params![camera_id, before_ms],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap_or((None, 0))
 }
 
 impl PlaybackHandler {
     pub fn new(state: Arc<RwLock<AppState>>) -> Self {
         Self {
             archive_indexed: std::sync::Mutex::new(std::collections::HashSet::new()),
+            caught_up: std::sync::Mutex::new(std::collections::HashMap::new()),
             state,
         }
     }
@@ -442,6 +468,94 @@ impl PlaybackHandler {
     /// Runs on its own schedule, not inside the coverage report: the report
     /// has a few-second budget, and a first pass over a large archive does not
     /// fit in it (the report was then dropped on every tick).
+    /// Read every camera's whole tree again on the next [`Self::index_segments`]
+    /// (not only the recent date folders): cleanup can only delete what the
+    /// index knows, so when it is stuck, or once an hour, nothing may be missed.
+    pub fn rescan_all(&self) {
+        if let Ok(mut indexed) = self.archive_indexed.lock() {
+            indexed.clear();
+        }
+    }
+
+    /// Before cleanup (2026-11-26). Cleanup deletes only what the index
+    /// knows, so it must not run on an index that has fallen behind: a camera
+    /// recording now whose newest indexed footage is older than
+    /// [`index_behind_ms`] has files the regular pass missed. Its whole tree
+    /// is read again now (at most once per that span), and recordings found
+    /// that way are logged as a warning: a pass that misses files is a bug to
+    /// find, not only to heal.
+    pub async fn catch_up(&self) {
+        let (cameras, segment_minutes) = {
+            let st = self.state.read().await;
+            let cameras: Vec<String> = st
+                .config
+                .cameras
+                .iter()
+                .map(|cam| cam.id.clone())
+                .filter(|id| st.recording_pipeline_ready(id))
+                .collect();
+            (cameras, st.config.recording.segment_minutes.max(1))
+        };
+        let now_ms = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+        self.catch_up_cameras(&cameras, now_ms, segment_minutes)
+            .await;
+    }
+
+    /// [`Self::catch_up`] for `cameras` (those recording) at `now_ms`:
+    /// each camera whose tree was read again and the segments that found.
+    pub(crate) async fn catch_up_cameras(
+        &self,
+        cameras: &[String],
+        now_ms: i64,
+        segment_minutes: u32,
+    ) -> Vec<(String, i64)> {
+        let behind_ms = index_behind_ms(segment_minutes);
+        // Files newer than two segments may simply have opened since the
+        // regular pass: only older ones count as missed.
+        let missed_before = now_ms - i64::from(segment_minutes) * 2 * 60_000;
+        let db = Arc::clone(&self.state.read().await.db);
+        let count = |camera_id: String| {
+            let db = Arc::clone(&db);
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    db.lock()
+                        .map(|conn| indexed_so_far(&conn, &camera_id, missed_before))
+                        .unwrap_or((None, 0))
+                })
+                .await
+                .unwrap_or((None, 0))
+            }
+        };
+        let mut found = Vec::new();
+        for camera_id in cameras {
+            let due = self.caught_up.lock().map_or(true, |last| {
+                last.get(camera_id)
+                    .is_none_or(|at| now_ms - at >= behind_ms)
+            });
+            if !due {
+                continue;
+            }
+            let (newest, before) = count(camera_id.clone()).await;
+            if newest.is_some_and(|start| now_ms - start < behind_ms) {
+                continue;
+            }
+            if let Ok(mut last) = self.caught_up.lock() {
+                last.insert(camera_id.clone(), now_ms);
+            }
+            self.scan_segments(camera_id, None).await;
+            let (_, after) = count(camera_id.clone()).await;
+            if after > before {
+                tracing::warn!(
+                    camera_id = %camera_id,
+                    missed = after - before,
+                    "The recording index had fallen behind: found recordings the regular index pass missed"
+                );
+                found.push((camera_id.clone(), after - before));
+            }
+        }
+        found
+    }
+
     pub async fn index_segments(&self) {
         let camera_ids: Vec<String> = {
             let st = self.state.read().await;
@@ -964,6 +1078,68 @@ mod tests {
         let mut cam = CameraConfig::new("Camera", "rtsp://example.invalid/stream");
         cam.id = id.to_owned();
         cam
+    }
+
+    /// Regression (2026-11-26): cleanup deleted only what the index knew
+    /// while a camera's newest recordings sat unindexed, until the disk
+    /// filled. Whatever the regular pass misses, a recording camera whose
+    /// newest indexed footage is old has its whole tree read before cleanup.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_recording_camera_the_index_fell_behind_is_read_again_before_cleanup() {
+        use crate::recording::segment_tracker::tests::set_modified;
+        let (mut config, root) = isolated_config("catch-up");
+        config.cameras.push(camera("cam-c"));
+        let folder = root.join("global").join("cam-c").join("2020-01-01");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_millis() as i64;
+        let segment = |start_ms: i64, ago: Duration| {
+            let path = folder.join(format!("cam-c_{start_ms}_0_00000.mkv"));
+            std::fs::write(&path, [MATROSKA_HEADER.as_slice(), &[0; 4]].concat()).expect("segment");
+            set_modified(&path, ago);
+        };
+        let fixture = fixture(config, &root);
+        let rows = || -> i64 {
+            fixture
+                .db
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM segments", [], |row| row.get(0))
+                .unwrap()
+        };
+        segment(now_ms - 7_260_000, Duration::from_secs(7_200));
+        fixture.handler.index_segments().await;
+        assert_eq!(rows(), 1, "the first pass reads the whole tree");
+
+        // A newer file the regular pass does not read (an old folder,
+        // untouched for days): the index falls behind.
+        segment(now_ms - 3_660_000, Duration::from_secs(3_600));
+        set_modified(&folder, Duration::from_secs(5 * 24 * 3600));
+        fixture.handler.index_segments().await;
+        assert_eq!(rows(), 1, "the regular pass misses it (the case guarded)");
+
+        let found = fixture
+            .handler
+            .catch_up_cameras(&["cam-c".to_owned()], now_ms, 1)
+            .await;
+        assert_eq!(found, vec![("cam-c".to_owned(), 1)]);
+        assert_eq!(rows(), 2, "found before cleanup runs");
+        // Read again at most once per span.
+        assert!(fixture
+            .handler
+            .catch_up_cameras(&["cam-c".to_owned()], now_ms + 1_000, 1)
+            .await
+            .is_empty());
+        // An index that is current is not read again.
+        assert!(fixture
+            .handler
+            .catch_up_cameras(&["cam-c".to_owned()], now_ms - 3_600_000, 1)
+            .await
+            .is_empty());
+        assert_eq!(super::index_behind_ms(1), 600_000);
+        assert_eq!(super::index_behind_ms(10), 1_800_000);
     }
 
     #[tokio::test(flavor = "current_thread")]

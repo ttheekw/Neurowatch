@@ -42,12 +42,12 @@ pub mod sealed;
 pub mod services;
 mod websocket;
 pub use clock::CloudClock;
-pub use diagnostics::{diagnostics_snapshot, SystemInfo, MAX_DIAGNOSTICS_BYTES};
+pub use diagnostics::{diagnostics_snapshot, with_cleanup, SystemInfo, MAX_DIAGNOSTICS_BYTES};
 pub use exports::{ExportSource, SegmentLookup, EXPORT_PULL_OPERATION, EXPORT_REPORT_OPERATION};
 #[cfg(test)]
 pub use inventory::camera_inventory;
 pub use inventory::{
-    camera_coverage, camera_inventory_with_live, report_transcode, reported_camera_ids,
+    camera_coverage, camera_inventory_with_live, mark_held, report_transcode, reported_camera_ids,
     CameraCoverage, CameraSnapshot, StreamVideo, TranscodeSupport, MAX_COVERAGE_RANGES,
 };
 
@@ -1441,6 +1441,21 @@ impl CloudNode {
         Ok(self.lock()?.report())
     }
 
+    /// Which link this is (organisation, node, epoch) while linked: it
+    /// changes on unlinking and linking again.
+    pub fn link_identity(&self) -> Option<(String, String, u64)> {
+        let inner = self.lock().ok()?;
+        let status = &inner.persisted.status;
+        if status.phase != LinkPhase::Linked {
+            return None;
+        }
+        Some((
+            status.tenant_id.clone()?,
+            status.node_id.clone()?,
+            status.auth_epoch?,
+        ))
+    }
+
     /// Note a successful signed request, for [`CloudStatusReport::cloud_reachable`].
     fn mark_contact(&self) {
         if let Ok(mut inner) = self.lock() {
@@ -1854,6 +1869,7 @@ impl CloudNode {
                     "export-reports" => EXPORT_REPORT_OPERATION,
                     "backup-tickets" => backup::BACKUP_TICKET_OPERATION,
                     "service-tickets" => services::SERVICE_TICKETS_OPERATION,
+                    "hosted-health" => services::HOSTED_HEALTH_OPERATION,
                     "departures" => DEPARTURE_OPERATION,
                     "unlink-indications" => UNLINK_OPERATION,
                     _ => return Err(CloudError::Invalid("unsupported control operation".into())),
@@ -1999,7 +2015,19 @@ impl CloudNode {
             strip(&mut cameras);
         }
         let carries = cameras.iter().any(|camera| camera.hardware.is_some());
+        let carries_held = cameras.iter().any(|camera| camera.held);
         match self.send_inventory(&cameras).await {
+            // A portal older than `held` refuses the field: report only the
+            // cameras that run, as before.
+            Err(CloudError::Network(message))
+                if carries_held && message.starts_with("HTTP 422") =>
+            {
+                tracing::info!(
+                    "The portal does not take held cameras yet; reporting the running ones"
+                );
+                cameras.retain(|camera| !camera.held);
+                self.send_inventory(&cameras).await
+            }
             Err(CloudError::Network(message)) if carries && message.starts_with("HTTP 422") => {
                 tracing::info!(
                     "The portal does not take camera hardware yet; reporting cameras without it"

@@ -763,6 +763,7 @@ impl Session<'_> {
         if !self.authenticated {
             return Ok(());
         }
+        let mut renewed = false;
         if self.context.managed {
             let latest = self.latest_ticket();
             if latest.is_none() {
@@ -770,6 +771,8 @@ impl Session<'_> {
             }
             if latest != self.presented {
                 self.present_ticket()?;
+                // A renewed ticket may now cover a camera it refused.
+                renewed = true;
             }
         }
         let now = Instant::now();
@@ -811,7 +814,7 @@ impl Session<'_> {
                         });
                     }
                 }
-                Phase::Refused { until } => attach_again = now >= *until || configure,
+                Phase::Refused { until } => attach_again = now >= *until || configure || renewed,
                 Phase::Active { pump, retry_at } => {
                     if restart_media {
                         *pump = None;

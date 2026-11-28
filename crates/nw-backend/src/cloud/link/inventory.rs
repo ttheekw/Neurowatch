@@ -84,6 +84,11 @@ pub struct CameraSnapshot {
     /// Which physical camera this is, when known (`camera_identity`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hardware: Option<crate::camera_identity::CameraHardware>,
+    /// Over the free edition's camera limit: kept but not run, so not
+    /// ticketed or charged. Left out when false (the signed payload then
+    /// matches what a portal without the field expects).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 /// Build the cloud snapshot from local config and supervisor states.
@@ -125,6 +130,7 @@ pub fn camera_inventory_with_live(
                 transcode: None,
                 formats: formats(camera).filter(|streams| !streams.is_empty()),
                 hardware: hardware(camera).filter(|found| !found.is_empty()),
+                held: false,
             })
         })
         .collect();
@@ -132,6 +138,17 @@ pub fn camera_inventory_with_live(
         .into_iter()
         .filter_map(|index| listed.get_mut(index).and_then(Option::take))
         .collect()
+}
+
+/// Report `held` cameras (by local id) after the running ones, marked
+/// `held`: `cameras` came from [`camera_inventory_with_live`] over the
+/// running cameras followed by the held ones. The running ones keep their
+/// order, so the portal's plan still serves the first of them.
+pub fn mark_held(cameras: &mut [CameraSnapshot], held_reported_ids: &HashSet<String>) {
+    for camera in cameras.iter_mut() {
+        camera.held = held_reported_ids.contains(&camera.camera_id);
+    }
+    cameras.sort_by_key(|camera| camera.held);
 }
 
 /// Says on every camera with an H.265 stream that this recorder can
@@ -346,5 +363,36 @@ mod status_tests {
         assert_eq!(cloud_status(Some("unauthorized")), "error");
         assert_eq!(cloud_status(Some("offline")), "offline");
         assert_eq!(cloud_status(Some("recording_ready")), "streaming");
+    }
+
+    #[test]
+    fn held_cameras_are_reported_last_and_marked_and_the_field_is_absent_when_false() {
+        use super::{camera_inventory, mark_held, reported_camera_ids, CameraConfig, HashMap};
+        let camera = |id: &str| {
+            let mut camera = CameraConfig::new(id, format!("rtsp://cam.invalid/{id}"));
+            camera.id = id.into();
+            camera
+        };
+        // Two running, one held that sorts between them in configuration order.
+        let all = vec![camera("run-1"), camera("run-2"), camera("held-1")];
+        let held: std::collections::HashSet<String> = ["held-1"]
+            .iter()
+            .filter_map(|id| reported_camera_ids(&all).get(*id).cloned())
+            .collect();
+        let mut cameras = camera_inventory(&all, &HashMap::new());
+        mark_held(&mut cameras, &held);
+        let order: Vec<(&str, bool)> = cameras
+            .iter()
+            .map(|c| (c.camera_id.as_str(), c.held))
+            .collect();
+        assert_eq!(
+            order,
+            [("run-1", false), ("run-2", false), ("held-1", true)]
+        );
+        // The portal signs and compares what is sent: `held` is present only
+        // when true, so a recorder under the limit sends the same JSON as before.
+        let sent = serde_json::to_value(&cameras).unwrap();
+        assert!(sent[0].get("held").is_none() && sent[1].get("held").is_none());
+        assert_eq!(sent[2]["held"], true);
     }
 }

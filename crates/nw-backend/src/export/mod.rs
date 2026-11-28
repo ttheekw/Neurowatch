@@ -180,27 +180,9 @@ pub fn default_file_name(camera_name: &str, start_ms: i64) -> String {
     )
 }
 
-/// The local time zone's offset at `at`. Not `UtcOffset::local_offset_at`
-/// on Unix: it refuses to answer in a process with more than one thread.
+/// The local time zone's offset at `at` (`crate::local_time`).
 fn local_offset(at: time::OffsetDateTime) -> Option<time::UtcOffset> {
-    #[cfg(unix)]
-    {
-        let seconds = at.unix_timestamp() as libc::time_t;
-        let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
-        // SAFETY: `localtime_r` is the thread-safe variant; it fills `tm`
-        // completely when it returns non-null, and only then is it read.
-        let tm = unsafe {
-            if libc::localtime_r(&seconds, tm.as_mut_ptr()).is_null() {
-                return None;
-            }
-            tm.assume_init()
-        };
-        time::UtcOffset::from_whole_seconds(i32::try_from(tm.tm_gmtoff).ok()?).ok()
-    }
-    #[cfg(not(unix))]
-    {
-        time::UtcOffset::local_offset_at(at).ok()
-    }
+    crate::local_time::offset_at(at)
 }
 
 /// The file a request writes, checked: absolute, `.mp4`, in an existing

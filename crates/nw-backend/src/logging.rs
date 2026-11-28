@@ -13,6 +13,12 @@
 //!   [`crate::debug_monitor`] (resources, stalls). [`apply`] switches it on
 //!   and off at once, without a restart.
 //!
+//! * **Service log file** under systemd (2026-11-26): there the service log
+//!   goes to the journal, which some machines keep only briefly (a Raspberry
+//!   Pi kept one hour, so a recording failure overnight left no trace), so
+//!   the same lines also go to `<state>/logs/service.log` ([`service_log_path`]),
+//!   at most [`SERVICE_LOG_FILES`] files of [`SERVICE_LOG_MAX_BYTES`] each.
+//!
 //! A `GST_DEBUG` set in the environment leaves GStreamer's logging to it.
 
 use std::fs::{File, OpenOptions};
@@ -32,6 +38,17 @@ use crate::config::DebugConfig;
 pub const DEBUG_LOG_MAX_BYTES: u64 = 25 * 1024 * 1024;
 /// Debug log files kept: the current one and its rotated predecessors.
 pub const DEBUG_LOG_FILES: usize = 4;
+/// Largest service log file (under systemd) before it is rotated.
+pub const SERVICE_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+/// Service log files kept under systemd: 50 MB at most.
+pub const SERVICE_LOG_FILES: usize = 5;
+
+/// Whether the service log also goes to its own file: when standard output
+/// is the systemd journal (`JOURNAL_STREAM` set), which may keep little.
+/// Elsewhere the service manager already writes standard output to the file.
+pub fn service_file_wanted(journal_stream: Option<&std::ffi::OsStr>) -> bool {
+    journal_stream.is_some_and(|value| !value.is_empty())
+}
 
 static EXTENDED: AtomicBool = AtomicBool::new(false);
 static CONTROL: OnceLock<Control> = OnceLock::new();
@@ -60,11 +77,30 @@ pub fn init(debug: &DebugConfig) {
         .map(|value| normalize_env_filter(&value))
         .and_then(|value| EnvFilter::try_new(value).ok())
         .unwrap_or_else(|| EnvFilter::new(default_log_filter()));
+    let file_filter = std::env::var("RUST_LOG")
+        .ok()
+        .map(|value| normalize_env_filter(&value))
+        .and_then(|value| EnvFilter::try_new(value).ok())
+        .unwrap_or_else(|| EnvFilter::new(default_log_filter()));
     let service = if std::env::var("NW_LOG_JSON").is_ok() {
         fmt::layer().json().with_filter(service_filter).boxed()
     } else {
         fmt::layer().pretty().with_filter(service_filter).boxed()
     };
+    let mut layers = vec![service];
+    if service_file_wanted(std::env::var_os("JOURNAL_STREAM").as_deref()) {
+        let mut file =
+            RotatingFile::new(service_log_path(), SERVICE_LOG_MAX_BYTES, SERVICE_LOG_FILES);
+        if file.open().is_ok() {
+            layers.push(
+                fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(DebugWriter(Arc::new(Mutex::new(file))))
+                    .with_filter(file_filter)
+                    .boxed(),
+            );
+        }
+    }
     let debug_file = Arc::new(Mutex::new(RotatingFile::new(
         debug_log_path(),
         DEBUG_LOG_MAX_BYTES,
@@ -78,8 +114,9 @@ pub fn init(debug: &DebugConfig) {
         .with_writer(DebugWriter(Arc::clone(&debug_file)))
         .with_filter(debug_filter)
         .boxed();
+    layers.push(debug_layer);
     if tracing_subscriber::registry()
-        .with(vec![service, debug_layer])
+        .with(layers)
         .try_init()
         .is_err()
     {
@@ -176,6 +213,11 @@ pub fn extended_filter(gst_level: &str) -> String {
 /// manager's (`ui/neurowatch/service/paths.py`).
 pub fn debug_log_path() -> PathBuf {
     state_dir().join("logs").join("backend-debug.log")
+}
+
+/// `<state>/logs/service.log`: the service log's own file under systemd.
+pub fn service_log_path() -> PathBuf {
+    state_dir().join("logs").join("service.log")
 }
 
 fn state_dir() -> PathBuf {
@@ -516,6 +558,20 @@ impl<'a> MakeWriter<'a> for DebugWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression (2026-11-26): under systemd the service log went only to the
+    /// journal, which a Raspberry Pi kept for an hour: a recording failure
+    /// overnight left nothing to read. It now has its own file there too.
+    #[test]
+    fn under_systemd_the_service_log_also_has_its_own_file() {
+        assert!(service_file_wanted(Some(std::ffi::OsStr::new("8:12345"))));
+        assert!(
+            !service_file_wanted(None),
+            "the service manager writes the file itself"
+        );
+        assert!(!service_file_wanted(Some(std::ffi::OsStr::new(""))));
+        assert!(service_log_path().ends_with("logs/service.log"));
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()

@@ -204,6 +204,16 @@ impl Trust {
         self.list.as_ref().map(|list| list.sequence)
     }
 
+    /// Whether the held list names key `kid` for `purpose` (a ticket whose
+    /// `kid` is not here may be signed by a key published since: C7).
+    pub fn lists_key(&self, kid: &str, purpose: &str) -> bool {
+        self.list.as_ref().is_some_and(|list| {
+            list.keys
+                .iter()
+                .any(|k| k.kid == kid && k.purpose == purpose)
+        })
+    }
+
     /// The keys accepted for `purpose` now: none once the list has expired.
     pub fn keys(&self, purpose: &str, now_ms: i64) -> Vec<VerifyingKey> {
         match &self.list {
