@@ -2,8 +2,15 @@
 //! [`crate::onvif_events`]).
 //!
 //! Methods:
-//!   events.list        — {camera_ids?, kinds?, from_ms?, to_ms?, before_ms?, before_id?,
-//!                         unacknowledged?, ongoing?, search?, limit?} → {events: [EventRecord]}, newest first
+//!   events.list        — {camera_ids?, kinds?, choices?, from_ms?, to_ms?, before_ms?, before_id?,
+//!                         unacknowledged?, ongoing?, search?, limit?} → {events: [EventRecord]}, newest first.
+//!                         `choices` (`kind:<kind>`: events of that kind no plugin raised,
+//!                         `plugin:<id>` / `plugin:*`: a plugin's, any plugin's) replaces `kinds`.
+//!                         An event a plugin raised carries `plugin: {id, name}` (its `detail` is
+//!                         the plugin's label); one stored by an older recorder as person, vehicle
+//!                         or animal reads as kind `object`, `legacy: true`, `detail` "Person" …
+//!   events.sources     — {} → {groups, kinds, cameras: {id: {onvif, onvif_assumed, plugins}}}
+//!                         (what a rule or a filter can name: [`crate::event_sources`])
 //!   events.get         — {id} → EventRecord + current matching zone_names
 //!   events.open        — {} → {events: [EventRecord]} still going on
 //!   events.wait        — {after?, boot?, timeout_ms?} → {boot, seq, reset, notices: [EventNotice]}
@@ -34,6 +41,7 @@ use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
 use crate::app_state::AppState;
+use crate::event_sources;
 use crate::events::{self, store, EventHub, NewEvent};
 use crate::onvif_events;
 
@@ -58,6 +66,25 @@ fn bookmark_note(value: &Value) -> Result<Option<String>, RpcError> {
     let note: String = text.chars().filter(|c| !c.is_control()).take(500).collect();
     let note = note.trim();
     Ok((!note.is_empty()).then(|| note.to_owned()))
+}
+
+/// Give an event record a plugin raised its `plugin: {id, name}` (the name
+/// the plugin is known by, else its id); its `detail` stays the plugin's label.
+fn name_plugin(event: &mut Value, names: &HashMap<String, String>) {
+    if event["source"] != "plugin" {
+        return;
+    }
+    let Some(id) = event["topic"].as_str().map(str::to_owned) else {
+        return;
+    };
+    let name: String = names
+        .get(&id)
+        .unwrap_or(&id)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    event["plugin"] = json!({"id": id, "name": name});
 }
 
 fn ids(params: &Value) -> Result<Vec<i64>, RpcError> {
@@ -95,6 +122,7 @@ impl EventsHandler {
     pub async fn dispatch(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
         match method {
             "events.list" => self.list(params).await,
+            "events.sources" => Ok(event_sources::answer(&*self.state.read().await)),
             "events.get" => self.get(params).await,
             "events.open" => self.open().await,
             "events.wait" => self.wait(params).await,
@@ -220,10 +248,19 @@ impl EventsHandler {
         let kinds = strings(&params["kinds"], "kinds")?
             .iter()
             .map(|name| {
-                EventKind::parse(name)
+                // person, vehicle and animal (removed kinds) find what older
+                // recorders stored under them: objects.
+                EventKind::parse_any(name)
                     .ok_or_else(|| RpcError::invalid_params(format!("Unknown event kind '{name}'")))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let choices = strings(&params["choices"], "choices")?
+            .iter()
+            .map(|text| store::Choice::parse(text).map_err(RpcError::invalid_params))
+            .collect::<Result<Vec<_>, _>>()?;
+        if choices.len() > 64 {
+            return Err(RpcError::invalid_params("At most 64 'choices'"));
+        }
         let before = match (params["before_ms"].as_i64(), params["before_id"].as_i64()) {
             (Some(ts), Some(id)) => Some((ts, id)),
             (None, None) => None,
@@ -236,6 +273,7 @@ impl EventsHandler {
         let filter = store::Filter {
             cameras: strings(&params["camera_ids"], "camera_ids")?,
             kinds,
+            choices,
             from_ms: params["from_ms"].as_i64(),
             to_ms: params["to_ms"].as_i64(),
             before,
@@ -262,7 +300,18 @@ impl EventsHandler {
         // The writer may not have stored the newest changes yet.
         self.flush_events().await?;
         let events = self.with_db(move |conn| store::list(conn, &filter)).await?;
+        let names = self.plugin_names().await;
+        let mut events = to_value(&events)?;
+        for event in events.as_array_mut().into_iter().flatten() {
+            name_plugin(event, &names);
+        }
         Ok(json!({ "events": events }))
+    }
+
+    /// Plugin id → name, for the events a plugin raised.
+    async fn plugin_names(&self) -> HashMap<String, String> {
+        let st = self.state.read().await;
+        st.plugins.plugin_names(&st.config.plugins)
     }
 
     async fn get(&self, params: &Value) -> Result<Value, RpcError> {
@@ -297,6 +346,7 @@ impl EventsHandler {
                 .unwrap_or_default()
         };
         answer["zone_names"] = to_value(&names)?;
+        name_plugin(&mut answer, &self.plugin_names().await);
         Ok(answer)
     }
 
@@ -360,7 +410,12 @@ impl EventsHandler {
     }
 
     async fn open(&self) -> Result<Value, RpcError> {
-        Ok(json!({ "events": self.hub().await.open_events() }))
+        let names = self.plugin_names().await;
+        let mut events = to_value(&self.hub().await.open_events())?;
+        for event in events.as_array_mut().into_iter().flatten() {
+            name_plugin(event, &names);
+        }
+        Ok(json!({ "events": events }))
     }
 
     async fn wait(&self, params: &Value) -> Result<Value, RpcError> {
@@ -370,11 +425,16 @@ impl EventsHandler {
         let result = hub
             .wait(params["boot"].as_str(), params["after"].as_u64(), timeout)
             .await;
+        let names = self.plugin_names().await;
+        let mut notices = to_value(&result.notices)?;
+        for notice in notices.as_array_mut().into_iter().flatten() {
+            name_plugin(&mut notice["event"], &names);
+        }
         Ok(json!({
             "boot": result.boot,
             "seq": result.seq,
             "reset": result.reset,
-            "notices": result.notices,
+            "notices": notices,
         }))
     }
 
@@ -1006,6 +1066,281 @@ mod tests {
             .dispatch("events.list", &json!({"kinds": ["nope"]}))
             .await
             .is_err());
+    }
+
+    fn plugin_status(
+        manifest_id: &str,
+        name: &str,
+        kinds: Value,
+    ) -> crate::plugin_host::ServerStatus {
+        crate::plugin_host::ServerStatus {
+            id: "detect".into(),
+            state: "connected",
+            manifest: Some(
+                serde_json::from_value(json!({
+                    "id": manifest_id, "name": name, "vendor": "V", "version": "1", "protocol": 1,
+                    "media": {"video": {"stream": "main", "codecs": ["h264"]}},
+                    "event_kinds": kinds,
+                }))
+                .unwrap(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn sources_list_the_groups_kinds_and_each_cameras_own_choices() {
+        let (handler, state, _dir) = handler();
+        {
+            let mut st = state.write().await;
+            st.config.cameras[0].motion.source = MotionSource::Onvif;
+            st.config.plugins = serde_json::from_value(json!({
+                "servers": [{"id": "detect", "address": "unix:/tmp/d.sock"},
+                            {"id": "count", "address": "unix:/tmp/c.sock"}],
+                "bindings": [{"server": "detect", "camera_id": "cam-1"},
+                             {"server": "count", "camera_id": "cam-1"}]
+            }))
+            .unwrap();
+            st.plugins.set_status_for_test(
+                "detect",
+                plugin_status(
+                    "neurowatch-detect",
+                    "NeuroWatch Detect",
+                    json!([{"id": "person", "label": "Person"}]),
+                ),
+            );
+            st.plugins
+                .set_status_for_test("count", plugin_status("nw.counter", "Counting", json!([])));
+        }
+        // Subscribed, the camera not asked yet: every camera kind, assumed.
+        handler.onvif_for_test().await.update("cam-1", |status| {
+            status.state = onvif_events::SubscriptionState::Subscribed;
+        });
+        let answer = handler
+            .dispatch("events.sources", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            answer["groups"],
+            json!([
+                {"id": "camera", "label": "On the camera"},
+                {"id": "plugins", "label": "From plugins"},
+                {"id": "recorder", "label": "Recorder problems"},
+                {"id": "cloud", "label": "NeuroWatch Cloud"}
+            ])
+        );
+        let kinds = answer["kinds"].as_array().unwrap();
+        let kind = |name: &str| kinds.iter().find(|k| k["kind"] == name).cloned();
+        assert_eq!(
+            kind("motion"),
+            Some(json!({"kind": "motion", "label": "Motion", "group": "camera"}))
+        );
+        assert_eq!(kind("line_crossing").unwrap()["label"], "Line crossed");
+        assert_eq!(kind("camera_offline").unwrap()["group"], "recorder");
+        assert_eq!(kind("backup_failed").unwrap()["group"], "cloud");
+        assert_eq!(kind("backup_stream_changed").unwrap()["group"], "cloud");
+        for hidden in [
+            "object",
+            "person",
+            "vehicle",
+            "animal",
+            "recorder_offline",
+            "backend_started",
+            "bookmark",
+        ] {
+            assert!(kind(hidden).is_none(), "{hidden}");
+        }
+        assert_eq!(
+            answer["cameras"]["cam-1"],
+            json!({
+                "onvif": ["motion", "intrusion", "line_crossing", "tamper", "digital_input", "camera_event"],
+                "onvif_assumed": true,
+                // A counting plugin declares no event kind: never offered.
+                "plugins": [{"id": "neurowatch-detect", "name": "NeuroWatch Detect"}]
+            })
+        );
+        // The camera answered GetEventProperties: only what it supports.
+        handler.onvif_for_test().await.set_declared(
+            "cam-1",
+            "http://cam/events",
+            vec![EventKind::Motion, EventKind::Tamper],
+        );
+        let answer = handler
+            .dispatch("events.sources", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            answer["cameras"]["cam-1"]["onvif"],
+            json!(["motion", "tamper"])
+        );
+        assert_eq!(answer["cameras"]["cam-1"]["onvif_assumed"], false);
+        // Without ONVIF events there is no such group.
+        state.write().await.config.cameras[0].motion.source = MotionSource::Off;
+        let answer = handler
+            .dispatch("events.sources", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(answer["cameras"]["cam-1"]["onvif"], json!([]));
+        assert_eq!(answer["cameras"]["cam-1"]["onvif_assumed"], false);
+    }
+
+    #[tokio::test]
+    async fn listing_by_choices_and_the_plugin_each_event_names() {
+        let (handler, _state, _dir) = handler();
+        let hub = handler.hub_for_test().await;
+        let plugin_event = |plugin: &str, label: &str| {
+            NewEvent::new(Some("cam-1".into()), EventKind::Object, EventSource::Plugin)
+                .topic(plugin.to_owned())
+                .detail(label.to_owned())
+        };
+        hub.instant(
+            NewEvent::new(Some("cam-1".into()), EventKind::Motion, EventSource::Onvif),
+            10,
+        );
+        hub.instant(plugin_event("nw.detect", "Forklift"), 20);
+        hub.instant(plugin_event("nw.other", "Dog"), 30);
+        let list = |params: Value| {
+            let handler = &handler;
+            async move {
+                let answer = handler.dispatch("events.list", &params).await.unwrap();
+                answer["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|e| {
+                        (
+                            e["kind"].as_str().unwrap().to_owned(),
+                            e["detail"].as_str().map(str::to_owned),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        let all = list(json!({})).await;
+        assert_eq!(all.len(), 3);
+        assert_eq!(
+            list(json!({"choices": ["kind:motion"]})).await,
+            [("motion".to_owned(), None)]
+        );
+        assert_eq!(
+            list(json!({"choices": ["plugin:nw.detect"]})).await,
+            [("object".to_owned(), Some("Forklift".to_owned()))]
+        );
+        assert_eq!(list(json!({"choices": ["plugin:*"]})).await.len(), 2);
+        assert_eq!(
+            list(json!({"choices": ["plugin:*", "kind:motion"]}))
+                .await
+                .len(),
+            3
+        );
+        // Choices replace `kinds`.
+        assert_eq!(
+            list(json!({"choices": ["plugin:nw.other"], "kinds": ["motion"]})).await,
+            [("object".to_owned(), Some("Dog".to_owned()))]
+        );
+        // Old callers keep `kinds`; the removed kinds find objects.
+        assert_eq!(list(json!({"kinds": ["motion"]})).await.len(), 1);
+        assert_eq!(list(json!({"kinds": ["person"]})).await.len(), 2);
+        for bad in [
+            json!({"choices": ["motion"]}),
+            json!({"choices": ["plugin:Bad Id"]}),
+            json!({"choices": "kind:motion"}),
+        ] {
+            assert!(
+                handler.dispatch("events.list", &bad).await.is_err(),
+                "{bad}"
+            );
+        }
+        // A plugin's event names the plugin; its detail stays the plugin's label.
+        let answer = handler
+            .dispatch("events.list", &json!({"choices": ["plugin:nw.detect"]}))
+            .await
+            .unwrap();
+        let event = &answer["events"][0];
+        assert_eq!(
+            event["plugin"],
+            json!({"id": "nw.detect", "name": "nw.detect"})
+        );
+        assert_eq!(event["detail"], "Forklift");
+        let id = event["id"].as_i64().unwrap();
+        let got = handler
+            .dispatch("events.get", &json!({"id": id}))
+            .await
+            .unwrap();
+        assert_eq!(got["plugin"]["id"], "nw.detect");
+        // Events that no plugin raised carry no plugin.
+        let answer = handler
+            .dispatch("events.list", &json!({"choices": ["kind:motion"]}))
+            .await
+            .unwrap();
+        assert!(answer["events"][0].get("plugin").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_plugin_of_an_event_is_named_as_the_plugin_is_known() {
+        let (handler, state, _dir) = handler();
+        {
+            let mut st = state.write().await;
+            st.config.plugins = serde_json::from_value(json!({
+                "servers": [{"id": "detect", "address": "unix:/tmp/d.sock"}], "bindings": []
+            }))
+            .unwrap();
+            st.plugins.set_status_for_test(
+                "detect",
+                plugin_status(
+                    "nw.detect",
+                    "NeuroWatch Detect",
+                    json!([{"id": "x", "label": "X"}]),
+                ),
+            );
+        }
+        let hub = handler.hub_for_test().await;
+        hub.instant(
+            NewEvent::new(Some("cam-1".into()), EventKind::Object, EventSource::Plugin)
+                .topic("nw.detect".to_owned())
+                .detail("Forklift".to_owned()),
+            5,
+        );
+        let answer = handler.dispatch("events.list", &json!({})).await.unwrap();
+        assert_eq!(
+            answer["events"][0]["plugin"],
+            json!({"id": "nw.detect", "name": "NeuroWatch Detect"})
+        );
+        let open = handler.dispatch("events.open", &json!({})).await.unwrap();
+        assert!(open["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e.get("plugin").is_none() || e["plugin"]["id"] == "nw.detect"));
+    }
+
+    #[tokio::test]
+    async fn a_legacy_record_reads_as_an_object_named_by_its_old_kind() {
+        let (handler, state, _dir) = handler();
+        {
+            let st = state.read().await;
+            let conn = st.db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO events (id, ts, last_ts, camera_id, event_type, source, topic, acknowledged, kept, detection) \
+                 VALUES (9, 5, 5, 'cam-1', 'person', 'plugin', 'nw.detect', 0, 0, 0)",
+                [],
+            )
+            .unwrap();
+        }
+        let answer = handler.dispatch("events.list", &json!({})).await.unwrap();
+        let event = &answer["events"][0];
+        assert_eq!(event["kind"], "object");
+        assert_eq!(event["legacy"], true);
+        assert_eq!(event["detail"], "Person");
+        assert_eq!(event["plugin"]["id"], "nw.detect");
+        // By plugin or by kind object, an old row is found like a new one.
+        for params in [
+            json!({"choices": ["plugin:nw.detect"]}),
+            json!({"kinds": ["object"]}),
+        ] {
+            let found = handler.dispatch("events.list", &params).await.unwrap();
+            assert_eq!(found["events"].as_array().unwrap().len(), 1, "{params}");
+        }
     }
 
     #[tokio::test]

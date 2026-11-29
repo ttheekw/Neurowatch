@@ -23,7 +23,7 @@ The same comparison is on the website: [neurowatch.app/compare](https://neurowat
 | **Desktop video wall** | ✅ Multi-monitor walls with drag-and-drop layouts, paging and hardware decoding | ❌ Web interface | ❌ Web interface | ✅ Desktop client | ❌ Web interface | ❌ Web interface | ❌ Web interface | 🟡 Through its apps and smart-home apps | ✅ Windows console |
 | **Watch from anywhere without opening ports** | ✅ Optional cloud portal; the recorder connects out | 🟡 Your own VPN or reverse proxy, or Home Assistant's remote access | 🟡 Remote access is yours to set up | 🟡 Clients reach the server through a forwarded port or VPN | 🟡 Remote access is yours to set up | ✅ With a subscription | 🟡 Remote access is yours to set up | ✅ Through its cloud and smart-home apps | 🟡 A forwarded port or VPN |
 | **AI object detection** | 🟡 People, cars, dogs and the other everyday objects its model knows (80 kinds), with the free Detect plugin, on the processor, each kind with its own confidence. It runs as its own program, so recording never waits on it; no face recognition | ✅ Its main feature, with many accelerators, plus face recognition | 🟡 Through plugins | ❌ Motion detection | 🟡 Through an add-on | 🟡 Through a separate AI server | ✅ Objects and faces | 🟡 Through plugins | 🟡 Through a separate AI server |
-| **Home Assistant or MQTT** | ✅ MQTT with Home Assistant discovery: Motion and Object sensors, camera status and event pictures | ✅ Built for it | 🟡 Through add-ons | ❌ No | 🟡 Through add-ons | ✅ MQTT | ✅ Home Assistant and MQTT | ✅ Home Assistant, Apple Home, Google Home, Alexa | ✅ MQTT |
+| **Home Assistant or MQTT** | ✅ MQTT with Home Assistant discovery: a Motion sensor and one per plugin that raises events, camera status and event pictures | ✅ Built for it | 🟡 Through add-ons | ❌ No | 🟡 Through add-ons | ✅ MQTT | ✅ Home Assistant and MQTT | ✅ Home Assistant, Apple Home, Google Home, Alexa | ✅ MQTT |
 | **Mobile app** | ❌ A web portal that works on phones; no app store app yet | 🟡 Web interface, or through the Home Assistant app | 🟡 Paid app | ✅ Yes | ✅ zmNinja | ✅ Yes | ❌ Web interface | ✅ Yes | ✅ Yes |
 | **Maturity** | New, in beta since 2026 | Since 2019, very active | Since 2016 | Many years; open source since 2019 | Since 2002 | Successor to iSpy | Since 2020 | Several years | Many years |
 
@@ -33,7 +33,7 @@ The same comparison is on the website: [neurowatch.app/compare](https://neurowat
 - **A real video wall.** Watch every camera in a desktop window, across several monitors, with layouts you arrange with the mouse, paging and auto-scroll. Most open-source recorders show cameras only in a browser.
 - **It keeps recording on its own.** Recording carries on after you close the window, starts with the computer, reconnects cameras that drop and restarts itself if it ever stops unexpectedly. A tray icon shows when something needs attention.
 - **Recording comes first.** Recording is the one job that must never fail, so detection runs beside it, not inside it. Motion and object detection are separate programs: if one crashes, falls behind or is updated, recording carries on, and a detector that falls behind skips pictures instead of holding up the camera. Detection can even run on another computer.
-- **Works with Home Assistant.** Point it at your MQTT broker and every camera appears in Home Assistant by itself, with Motion and Object sensors, whether it is online and its latest event picture. Other automation systems can read the same MQTT topics.
+- **Works with Home Assistant.** Point it at your MQTT broker and every camera appears in Home Assistant by itself, with a Motion sensor and one sensor for each plugin that raises events, whether it is online and its latest event picture. Other automation systems can read the same MQTT topics.
 - **Light on the computer.** Recording, watching in a browser and exporting clips never decode the video, except to convert H.265 for a browser that can't play it. The recorder decodes only the cameras on screen, on the graphics card where it can, and motion analysis reuses those pictures instead of decoding again.
 - **Watch from anywhere, if you want to.** Link the recorder to NeuroWatch Cloud with a one-time code and watch live or recorded video in a browser, H.264 and H.265 alike. The recorder connects out, so no ports are opened, and camera passwords are sealed for the recorder.
 - **Your footage stays safe.** It refuses to record into an empty folder when a drive or network share is missing, archives older footage to a NAS and checks every copy, keeps bookmarked footage from cleanup, and can back cameras up off-site with a key only you hold.
@@ -117,7 +117,7 @@ For many people, yes, but they suit different needs. Frigate is the stronger cho
 
 ### Does NeuroWatch work with Home Assistant?
 
-Yes. In Settings → Home Assistant, enter your MQTT broker (for example the Mosquitto add-on) and each camera appears in Home Assistant by itself: Motion and Object sensors, whether the camera is online, and its latest event picture, plus a problem sensor for the recorder. Any other MQTT system can read the same topics, including every event as JSON.
+Yes. In Settings → Home Assistant, enter your MQTT broker (for example the Mosquitto add-on) and each camera appears in Home Assistant by itself: a Motion sensor and one sensor for each plugin that raises events, whether the camera is online, and its latest event picture, plus a problem sensor for the recorder. Any other MQTT system can read the same topics, including every event as JSON.
 
 ### Why is object detection a separate plugin in NeuroWatch?
 
@@ -141,7 +141,7 @@ With NeuroWatch, yes: link the recorder to NeuroWatch Cloud with a one-time code
 
 ### What can't NeuroWatch do that others can?
 
-Its object detection is basic: the Detect plugin reports people, cars and the other everyday objects its model knows, on the processor, with no face recognition, trainable models or AI accelerators (Frigate and Viseron lead there). It has no app store mobile app, no macOS version and no email alerts, and Home Assistant cannot yet control it, only read its sensors and events. It is also new and in beta, while ZoneMinder, Bluecherry and Blue Iris have been used for many years.
+Its object detection is basic: the Detect plugin reports people, cars and the other everyday objects its model knows, on the processor, with no face recognition, trainable models or AI accelerators (Frigate and Viseron lead there). It has no app store mobile app and no macOS version; email alerts come from NeuroWatch Cloud only, not from the recorder itself, and Home Assistant cannot yet control it, only read its sensors and events. It is also new and in beta, while ZoneMinder, Bluecherry and Blue Iris have been used for many years.
 
 ### Who wrote this comparison?
 

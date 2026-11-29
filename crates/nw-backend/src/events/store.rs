@@ -111,11 +111,85 @@ pub fn get(conn: &Connection, id: i64) -> rusqlite::Result<Option<EventRecord>> 
     .optional()
 }
 
+/// Alerts (never detections) stored with an id above `after_id` that started
+/// at or after `since_ms`, oldest first, at most `limit`: what a cloud notice
+/// cursor has not yet covered. Events a plugin raised (source `plugin`) come
+/// back when `plugins` is set; all others when their kind is one of `kinds`.
+pub fn alerts_after(
+    conn: &Connection,
+    after_id: i64,
+    since_ms: i64,
+    kinds: &[EventKind],
+    plugins: bool,
+    limit: u32,
+) -> rusqlite::Result<Vec<EventRecord>> {
+    if kinds.is_empty() && !plugins {
+        return Ok(Vec::new());
+    }
+    let mut alternatives = Vec::new();
+    if !kinds.is_empty() {
+        let marks = vec!["?"; kinds.len()].join(", ");
+        alternatives.push(format!("(source <> 'plugin' AND event_type IN ({marks}))"));
+    }
+    if plugins {
+        alternatives.push("(source = 'plugin' AND topic IS NOT NULL)".to_owned());
+    }
+    let mut statement = conn.prepare(&format!(
+        "SELECT {COLUMNS} FROM events WHERE id > ?1 AND ts >= ?2 AND detection = 0 \
+         AND ({}) ORDER BY id ASC LIMIT {}",
+        alternatives.join(" OR "),
+        limit.min(MAX_LIST * 4)
+    ))?;
+    let mut values: Vec<rusqlite::types::Value> = vec![after_id.into(), since_ms.into()];
+    values.extend(kinds.iter().map(|k| k.as_str().to_owned().into()));
+    let rows = statement.query_map(rusqlite::params_from_iter(values), from_row)?;
+    rows.collect()
+}
+
+/// One entry of `events.list`'s `choices` (the same list of choices rules
+/// use): a kind of event that is not a plugin's, or a plugin's events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Choice {
+    /// `kind:<kind>`: events of that kind that no plugin raised.
+    Kind(EventKind),
+    /// `plugin:<id>`: events the plugin raised; `plugin:*`: any plugin's.
+    Plugin(String),
+}
+
+impl Choice {
+    /// Parse `kind:<kind>`, `plugin:<id>` or `plugin:*`.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        if let Some(name) = text.strip_prefix("kind:") {
+            return EventKind::parse_any(name)
+                .map(Self::Kind)
+                .ok_or_else(|| format!("Unknown event kind '{name}'"));
+        }
+        match text.strip_prefix("plugin:") {
+            Some(id) if id == "*" || valid_plugin_id(id) => Ok(Self::Plugin(id.to_owned())),
+            _ => Err(format!(
+                "A choice is 'kind:<kind>', 'plugin:<id>' or 'plugin:*', not '{text}'"
+            )),
+        }
+    }
+}
+
+/// A plugin's id as rules, notices and the inventory carry it:
+/// 1 to 64 of `a-z 0-9 . _ -`.
+pub fn valid_plugin_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
 /// Which events `events.list` returns.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Filter {
     pub cameras: Vec<String>,
     pub kinds: Vec<EventKind>,
+    /// When not empty, replaces `kinds`: any of these (see [`Choice`]).
+    pub choices: Vec<Choice>,
     /// Events going on at any time in `[from_ms, to_ms]`.
     pub from_ms: Option<i64>,
     pub to_ms: Option<i64>,
@@ -149,12 +223,30 @@ pub fn list(conn: &Connection, filter: &Filter) -> rusqlite::Result<Vec<EventRec
             .collect();
         clauses.push(format!("camera_id IN ({})", marks.join(", ")));
     }
-    if !filter.kinds.is_empty() {
-        let marks: Vec<String> = filter
-            .kinds
-            .iter()
-            .map(|k| bind(k.as_str().to_owned().into()))
-            .collect();
+    if !filter.choices.is_empty() {
+        let mut alternatives = Vec::new();
+        for choice in &filter.choices {
+            alternatives.push(match choice {
+                Choice::Kind(kind) => {
+                    let mark = bind(kind.as_str().to_owned().into());
+                    format!("(event_type = {mark} AND source <> 'plugin')")
+                }
+                Choice::Plugin(id) if id == "*" => "source = 'plugin'".to_owned(),
+                Choice::Plugin(id) => {
+                    let mark = bind(id.clone().into());
+                    format!("(source = 'plugin' AND topic = {mark})")
+                }
+            });
+        }
+        clauses.push(format!("({})", alternatives.join(" OR ")));
+    } else if !filter.kinds.is_empty() {
+        // `object` also finds what older recorders stored as person, vehicle
+        // or animal.
+        let mut names: Vec<String> = filter.kinds.iter().map(|k| k.as_str().to_owned()).collect();
+        if filter.kinds.contains(&EventKind::Object) {
+            names.extend(EventKind::LEGACY.iter().map(|(name, _)| (*name).to_owned()));
+        }
+        let marks: Vec<String> = names.into_iter().map(|name| bind(name.into())).collect();
         clauses.push(format!("event_type IN ({})", marks.join(", ")));
     }
     if let Some(to) = filter.to_ms {
@@ -290,8 +382,17 @@ fn bbox_json(record: &EventRecord) -> Option<String> {
 }
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<EventRecord> {
-    let kind: String = row.get(4)?;
+    let stored_kind: String = row.get(4)?;
     let source: String = row.get(5)?;
+    // An older recorder stored what plugins found as person, vehicle, animal:
+    // they read as objects named by their old kind.
+    let (kind, legacy_detail) = match EventKind::parse(&stored_kind) {
+        Some(kind) => (kind, None),
+        None => match EventKind::parse_legacy(&stored_kind) {
+            Some((kind, detail)) => (kind, Some(detail)),
+            None => (EventKind::CameraEvent, None),
+        },
+    };
     let zones: Option<String> = row.get(8)?;
     let bbox: Option<String> = row.get(9)?;
     Ok(EventRecord {
@@ -299,7 +400,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<EventRecord> {
         start_ms: row.get(1)?,
         end_ms: row.get(2)?,
         camera_id: row.get(3)?,
-        kind: EventKind::parse(&kind).unwrap_or(EventKind::CameraEvent),
+        kind,
         source: EventSource::parse(&source).unwrap_or(EventSource::System),
         topic: row.get(6)?,
         score: row.get::<_, Option<f64>>(7)?.map(|s| s as f32),
@@ -308,10 +409,14 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<EventRecord> {
             .unwrap_or_default(),
         bbox: bbox.and_then(|b| serde_json::from_str(&b).ok()),
         thumbnail: row.get(10)?,
-        detail: row.get(11)?,
+        detail: match legacy_detail {
+            Some(name) => Some(name.to_owned()),
+            None => row.get(11)?,
+        },
         acknowledged: row.get(12)?,
         kept: row.get(13)?,
         detection: row.get(14)?,
+        legacy: legacy_detail.is_some(),
     })
 }
 
@@ -342,6 +447,7 @@ mod tests {
             acknowledged: false,
             kept: false,
             detection: false,
+            legacy: false,
         }
     }
 
@@ -591,5 +697,220 @@ mod tests {
         )
         .unwrap();
         assert!(unacknowledged.is_empty());
+    }
+    /// A row as an older recorder stored it (`kind` can be a removed name).
+    fn raw(
+        conn: &Connection,
+        id: i64,
+        kind: &str,
+        source: &str,
+        topic: Option<&str>,
+        detail: Option<&str>,
+    ) {
+        conn.execute(
+            "INSERT INTO events (id, ts, end_ts, last_ts, camera_id, event_type, source, topic, \
+             detail, acknowledged, kept, detection) VALUES (?1, ?1, ?1, ?1, 'cam', ?2, ?3, ?4, ?5, 0, 0, 0)",
+            params![id, kind, source, topic, detail],
+        )
+        .expect("insert");
+    }
+
+    #[test]
+    fn rows_stored_as_person_vehicle_animal_read_as_legacy_objects() {
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        raw(
+            &conn,
+            1,
+            "person",
+            "plugin",
+            Some("nw.detect"),
+            Some("person"),
+        );
+        raw(&conn, 2, "vehicle", "plugin", Some("nw.detect"), None);
+        raw(&conn, 3, "animal", "plugin", Some("nw.detect"), Some("Dog"));
+        raw(
+            &conn,
+            4,
+            "object",
+            "plugin",
+            Some("nw.detect"),
+            Some("Forklift"),
+        );
+        raw(&conn, 5, "motion", "onvif", None, None);
+        raw(&conn, 6, "no_such_kind", "system", None, None);
+        let read = |id| get(&conn, id).unwrap().unwrap();
+        for (id, detail) in [(1, "Person"), (2, "Vehicle"), (3, "Animal")] {
+            let record = read(id);
+            assert_eq!(record.kind, EventKind::Object, "{id}");
+            assert!(record.legacy, "{id}");
+            assert_eq!(record.detail.as_deref(), Some(detail), "{id}");
+            assert_eq!(record.source, EventSource::Plugin);
+            assert_eq!(record.topic.as_deref(), Some("nw.detect"));
+            let json = serde_json::to_value(&record).unwrap();
+            assert_eq!(
+                (json["kind"].as_str(), json["legacy"].as_bool()),
+                (Some("object"), Some(true))
+            );
+        }
+        // A current plugin event is not legacy, and `legacy` stays out of its JSON.
+        let current = read(4);
+        assert!(!current.legacy && current.detail.as_deref() == Some("Forklift"));
+        assert!(serde_json::to_value(&current)
+            .unwrap()
+            .get("legacy")
+            .is_none());
+        assert!(!read(5).legacy);
+        assert_eq!(
+            read(6).kind,
+            EventKind::CameraEvent,
+            "unknown kinds still read as camera events"
+        );
+    }
+
+    #[test]
+    fn old_rows_still_count_as_activity_and_are_found_as_objects() {
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        raw(&conn, 1, "person", "plugin", Some("nw.detect"), None);
+        raw(&conn, 2, "vehicle", "plugin", Some("nw.detect"), None);
+        raw(
+            &conn,
+            3,
+            "object",
+            "plugin",
+            Some("nw.detect"),
+            Some("Forklift"),
+        );
+        raw(&conn, 4, "tamper", "onvif", None, None);
+        let activity: i64 = conn
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM events WHERE event_type IN {}",
+                    EventKind::ACTIVITY_SQL
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(activity, 3);
+        let ids = |kinds: Vec<EventKind>| -> Vec<i64> {
+            let mut ids: Vec<i64> = list(
+                &conn,
+                &Filter {
+                    kinds,
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(ids(vec![EventKind::Object]), [1, 2, 3]);
+        assert_eq!(ids(vec![EventKind::Tamper]), [4]);
+        assert_eq!(
+            ids(vec![EventKind::Tamper, EventKind::Object]),
+            [1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn choices_match_plugin_events_by_plugin_and_other_events_by_kind() {
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        raw(&conn, 1, "motion", "onvif", None, None);
+        raw(&conn, 2, "motion", "plugin", Some("nw.motion"), None);
+        raw(
+            &conn,
+            3,
+            "object",
+            "plugin",
+            Some("nw.detect"),
+            Some("Forklift"),
+        );
+        raw(&conn, 4, "person", "plugin", Some("nw.detect"), None);
+        raw(&conn, 5, "tamper", "onvif", None, None);
+        raw(&conn, 6, "object", "plugin", Some("nw.other"), Some("Dog"));
+        let ids = |choices: &[&str]| -> Vec<i64> {
+            let choices = choices.iter().map(|c| Choice::parse(c).unwrap()).collect();
+            let filter = Filter {
+                choices,
+                kinds: vec![EventKind::Tamper],
+                limit: 50,
+                ..Default::default()
+            };
+            let mut ids: Vec<i64> = list(&conn, &filter).unwrap().iter().map(|r| r.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        // Camera motion: the camera's, not the Motion plugin's. Choices replace `kinds`.
+        assert_eq!(ids(&["kind:motion"]), [1]);
+        assert_eq!(ids(&["plugin:nw.motion"]), [2]);
+        assert_eq!(ids(&["plugin:nw.detect"]), [3, 4], "legacy rows too");
+        assert_eq!(ids(&["plugin:*"]), [2, 3, 4, 6]);
+        assert_eq!(ids(&["kind:motion", "plugin:nw.other"]), [1, 6]);
+        assert_eq!(ids(&["kind:tamper", "plugin:nw.detect"]), [3, 4, 5]);
+        // A plugin's events are not found by their kind.
+        assert!(ids(&["kind:object"]).is_empty());
+        // Parsing.
+        assert_eq!(
+            Choice::parse("kind:motion"),
+            Ok(Choice::Kind(EventKind::Motion))
+        );
+        assert_eq!(Choice::parse("plugin:*"), Ok(Choice::Plugin("*".into())));
+        for bad in [
+            "motion",
+            "kind:nope",
+            "plugin:",
+            "plugin:Bad Id",
+            "plugin:a b",
+            "x:y",
+            "",
+        ] {
+            assert!(Choice::parse(bad).is_err(), "{bad}");
+        }
+        // The removed kinds, as a client might still name them, find old objects.
+        assert_eq!(
+            Choice::parse("kind:person"),
+            Ok(Choice::Kind(EventKind::Object))
+        );
+    }
+
+    #[test]
+    fn missed_alerts_include_plugin_events_when_asked_and_never_detections() {
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        raw(&conn, 1, "motion", "onvif", None, None);
+        raw(&conn, 2, "motion", "plugin", Some("nw.motion"), None);
+        raw(
+            &conn,
+            3,
+            "object",
+            "plugin",
+            Some("nw.detect"),
+            Some("Forklift"),
+        );
+        raw(&conn, 4, "tamper", "onvif", None, None);
+        conn.execute("UPDATE events SET detection = 1 WHERE id = 3", [])
+            .unwrap();
+        raw(&conn, 5, "object", "plugin", Some("nw.detect"), Some("Dog"));
+        let ids = |kinds: &[EventKind], plugins: bool| -> Vec<i64> {
+            alerts_after(&conn, 0, 0, kinds, plugins, 50)
+                .unwrap()
+                .iter()
+                .map(|r| r.id)
+                .collect()
+        };
+        assert_eq!(
+            ids(&[EventKind::Motion], false),
+            [1],
+            "the plugin's motion is not the camera's"
+        );
+        assert_eq!(ids(&[], true), [2, 5]);
+        assert_eq!(
+            ids(&[EventKind::Motion, EventKind::Tamper], true),
+            [1, 2, 4, 5]
+        );
+        assert!(ids(&[], false).is_empty());
     }
 }

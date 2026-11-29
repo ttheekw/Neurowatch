@@ -1302,3 +1302,110 @@ fn a_hosted_plugin_unreachable_over_quic_is_reached_over_its_fallback_at_once() 
     stop.store(true, Ordering::Release);
     thread.join().unwrap();
 }
+
+#[test]
+fn only_event_raising_plugins_bound_and_enabled_on_a_camera_are_offered() {
+    let host = PluginHost::default();
+    let config: super::PluginsConfig = serde_json::from_value(json!({
+        "servers": [
+            {"id": "detect", "address": "unix:/tmp/d.sock"},
+            {"id": "count", "address": "unix:/tmp/c.sock"},
+            {"id": "motion", "address": "unix:/tmp/m.sock"},
+            {"id": "off", "address": "unix:/tmp/o.sock", "enabled": false},
+            {"id": "silent", "address": "unix:/tmp/s.sock"}
+        ],
+        "bindings": [
+            {"server": "detect", "camera_id": "cam-1"},
+            {"server": "count", "camera_id": "cam-1"},
+            {"server": "motion", "camera_id": "cam-1"},
+            {"server": "motion", "camera_id": "cam-2", "enabled": false},
+            {"server": "detect", "camera_id": "cam-2", "enabled": false},
+            {"server": "off", "camera_id": "cam-1"},
+            {"server": "silent", "camera_id": "cam-3"},
+            {"server": "detect", "camera_id": "cam-3"}
+        ]
+    }))
+    .unwrap();
+    let manifest = |id: &str, name: &str, kinds: Value| -> Value {
+        let mut value = manifest();
+        value["id"] = json!(id);
+        value["name"] = json!(name);
+        value["event_kinds"] = kinds;
+        value
+    };
+    {
+        let mut status = host.status.lock().unwrap();
+        for (server, manifest) in [
+            (
+                "detect",
+                manifest(
+                    "nw.detect",
+                    "NeuroWatch Detect",
+                    json!([{"id": "person", "label": "Person"}]),
+                ),
+            ),
+            // Declares no event kind: never offered (a counting plugin).
+            ("count", manifest("nw.counter", "Counting", json!([]))),
+            (
+                "motion",
+                manifest(
+                    "nw.motion",
+                    &"M".repeat(80),
+                    json!([{"id": "motion", "label": "Motion"}]),
+                ),
+            ),
+            (
+                "off",
+                manifest("nw.off", "Off", json!([{"id": "x", "label": "X"}])),
+            ),
+            (
+                "silent",
+                manifest("Not Valid!", "Bad id", json!([{"id": "x", "label": "X"}])),
+            ),
+        ] {
+            status.insert(
+                server.into(),
+                super::ServerStatus {
+                    id: server.into(),
+                    state: "connected",
+                    manifest: Some(serde_json::from_value(manifest).unwrap()),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    let offered = host.event_plugins(&config);
+    let ids = |camera: &str| -> Vec<&str> {
+        offered
+            .get(camera)
+            .map(|plugins| plugins.iter().map(|p| p.id.as_str()).collect())
+            .unwrap_or_default()
+    };
+    assert_eq!(ids("cam-1"), ["nw.detect", "nw.motion"]);
+    assert_eq!(offered["cam-1"][0].name, "NeuroWatch Detect");
+    assert_eq!(
+        offered["cam-1"][1].name.chars().count(),
+        64,
+        "names are clipped"
+    );
+    // Disabled bindings and servers, no event kinds and an invalid id: nothing.
+    assert!(ids("cam-2").is_empty());
+    assert_eq!(ids("cam-3"), ["nw.detect"]);
+    // A plugin that has not connected has no manifest yet: not offered.
+    host.status.lock().unwrap().remove("detect");
+    assert_eq!(ids_of(&host.event_plugins(&config), "cam-1"), ["nw.motion"]);
+    // Names by plugin id, for events a plugin raised.
+    let names = host.plugin_names(&config);
+    assert_eq!(names["nw.counter"], "Counting");
+    assert!(!names.contains_key("nw.detect"));
+}
+
+fn ids_of(
+    offered: &std::collections::BTreeMap<String, Vec<super::EventPlugin>>,
+    camera: &str,
+) -> Vec<String> {
+    offered
+        .get(camera)
+        .map(|plugins| plugins.iter().map(|p| p.id.clone()).collect())
+        .unwrap_or_default()
+}

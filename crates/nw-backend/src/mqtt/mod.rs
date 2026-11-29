@@ -1,5 +1,5 @@
 //! MQTT and Home Assistant: NeuroWatch publishes its cameras' sensors
-//! (motion, person, vehicle, animal, object, online), the latest event picture, a
+//! (motion, online, and one per event-raising plugin), the latest event picture, a
 //! recorder problem sensor and every event to an MQTT broker, and announces
 //! them to Home Assistant through MQTT discovery. Topics are in [`discovery`].
 //!
@@ -164,7 +164,7 @@ impl MqttService {
             discovery: config.discovery,
             sensors: Sensors::default(),
             announced: BTreeSet::new(),
-            cameras: BTreeMap::new(),
+            wanted: Wanted::default(),
         };
         let mut notices = hub.subscribe();
         let mut connected = false;
@@ -240,6 +240,44 @@ impl MqttService {
     }
 }
 
+/// What the recorder wants announced: its cameras (id → name), the plugins
+/// that raise events on each (bound), and the plugins' names.
+#[derive(Default, PartialEq)]
+struct Wanted {
+    cameras: BTreeMap<String, String>,
+    bound: BTreeMap<String, BTreeSet<String>>,
+    plugin_names: BTreeMap<String, String>,
+}
+
+impl Wanted {
+    async fn read(state: &Arc<RwLock<AppState>>) -> Self {
+        let st = state.read().await;
+        let cameras = st
+            .config
+            .cameras
+            .iter()
+            .map(|c| (c.id.clone(), c.name.clone()))
+            .collect();
+        let mut bound: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (camera, plugins) in st.plugins.event_plugins(&st.config.plugins) {
+            bound.insert(
+                camera,
+                plugins.into_iter().map(|plugin| plugin.id).collect(),
+            );
+        }
+        let plugin_names = st
+            .plugins
+            .plugin_names(&st.config.plugins)
+            .into_iter()
+            .collect();
+        Self {
+            cameras,
+            bound,
+            plugin_names,
+        }
+    }
+}
+
 /// What has been published on this connection, to publish only changes.
 struct Publisher {
     client: AsyncClient,
@@ -247,22 +285,17 @@ struct Publisher {
     discovery: bool,
     sensors: Sensors,
     announced: BTreeSet<(String, Sensor)>,
-    /// Camera id → name, as announced.
-    cameras: BTreeMap<String, String>,
+    /// What was announced: cameras (id → name) and the plugins bound to them.
+    wanted: Wanted,
 }
 
 impl Publisher {
     /// Everything, after a (re)connection: availability, discovery, states.
     async fn announce(&mut self, state: &Arc<RwLock<AppState>>, hub: &Arc<EventHub>) {
-        let (cameras, site, db) = {
+        let (wanted, site, db) = {
+            let wanted = Wanted::read(state).await;
             let st = state.read().await;
-            let cameras: BTreeMap<String, String> = st
-                .config
-                .cameras
-                .iter()
-                .map(|c| (c.id.clone(), c.name.clone()))
-                .collect();
-            (cameras, st.config.site_name.clone(), Arc::clone(&st.db))
+            (wanted, st.config.site_name.clone(), Arc::clone(&st.db))
         };
         self.sensors = Sensors::from_open(&hub.open_events());
         let seen = seen_sensors(db).await;
@@ -281,36 +314,85 @@ impl Publisher {
         )
         .await;
         self.announced.clear();
-        self.cameras.clear();
-        for (camera, name) in &cameras {
-            self.camera(camera, name, &seen).await;
+        self.wanted = Wanted::default();
+        self.wanted.plugin_names = wanted.plugin_names.clone();
+        for (camera, name) in &wanted.cameras {
+            self.camera(camera, name, &seen, wanted.bound.get(camera))
+                .await;
         }
-        self.cameras = cameras;
+        self.wanted = wanted;
     }
 
-    /// A camera's sensors (always-on ones, and those it has reported), its
-    /// picture entity and their states.
-    async fn camera(&mut self, camera: &str, name: &str, seen: &BTreeSet<(String, Sensor)>) {
+    /// A camera's sensors (always-on ones, its plugins' and those it has
+    /// reported), its picture entity and their states. What an older
+    /// recorder announced for person, vehicle, animal and object is removed.
+    async fn camera(
+        &mut self,
+        camera: &str,
+        name: &str,
+        seen: &BTreeSet<(String, Sensor)>,
+        bound: Option<&BTreeSet<String>>,
+    ) {
         if self.discovery {
             let (topic, document) = self.topics.picture_config(camera, name);
             send(&self.client, topic, true, document.to_string()).await;
         }
-        for sensor in Sensor::ALL {
-            let wanted = sensor.always()
-                || seen.contains(&(camera.to_owned(), sensor))
-                || self.sensors.is_on(camera, sensor) && sensor != Sensor::Online;
-            if wanted {
-                self.sensor(camera, name, sensor).await;
-            }
+        for topic in self.topics.legacy_topics(camera) {
+            send(&self.client, topic, true, Vec::<u8>::new()).await;
+        }
+        for sensor in Sensor::FIXED {
+            self.sensor(camera, name, sensor).await;
+        }
+        let mut plugins: BTreeSet<String> = bound.cloned().unwrap_or_default();
+        plugins.extend(
+            seen.iter()
+                .filter(|(c, _)| c == camera)
+                .filter_map(|(_, sensor)| match sensor {
+                    Sensor::Plugin(id) => Some(id.clone()),
+                    _ => None,
+                }),
+        );
+        plugins.extend(
+            self.sensors
+                .open_plugin_sensors()
+                .into_iter()
+                .filter(|(c, _)| c == camera)
+                .map(|(_, id)| id),
+        );
+        for id in plugins {
+            self.sensor(camera, name, Sensor::Plugin(id)).await;
         }
     }
 
     async fn sensor(&mut self, camera: &str, name: &str, sensor: Sensor) {
         if self.discovery {
-            let (topic, document) = self.topics.sensor_config(camera, name, sensor);
+            let plugin_name = match &sensor {
+                Sensor::Plugin(id) => self.wanted.plugin_names.get(id).map(String::as_str),
+                _ => None,
+            };
+            let (topic, document) = self
+                .topics
+                .sensor_config(camera, name, &sensor, plugin_name);
             send(&self.client, topic, true, document.to_string()).await;
         }
+        self.publish_state(camera, &sensor).await;
+        self.announced.insert((camera.to_owned(), sensor));
+    }
+
+    /// A sensor's retained state; a plugin sensor's attributes go first, so
+    /// an automation on the state change reads the label.
+    async fn publish_state(&self, camera: &str, sensor: &Sensor) {
         let on = self.sensors.is_on(camera, sensor);
+        if matches!(sensor, Sensor::Plugin(_)) {
+            let label = on.then(|| self.sensors.label(camera, sensor)).flatten();
+            send(
+                &self.client,
+                self.topics.attributes(camera, sensor),
+                true,
+                discovery::attributes(label).to_string(),
+            )
+            .await;
+        }
         send(
             &self.client,
             self.topics.state(camera, sensor),
@@ -318,7 +400,6 @@ impl Publisher {
             payload(on),
         )
         .await;
-        self.announced.insert((camera.to_owned(), sensor));
     }
 
     async fn event(
@@ -327,38 +408,41 @@ impl Publisher {
         event: &nw_core::event::EventRecord,
         phase: EventPhase,
     ) {
-        if phase == EventPhase::Update {
-            return;
-        }
         let camera_name = match event.camera_id.as_deref() {
-            Some(camera) => self.cameras.get(camera).cloned(),
+            Some(camera) => self.wanted.cameras.get(camera).cloned(),
             None => None,
         };
-        let message = discovery::event_message(event, phase, camera_name.as_deref());
-        send(
-            &self.client,
-            self.topics.events(),
-            false,
-            message.to_string(),
-        )
-        .await;
+        // An update is not published as an event of its own, but it can raise
+        // a plugin's detection to an alert, which turns its sensor ON.
+        if phase != EventPhase::Update {
+            let message = discovery::event_message(event, phase, camera_name.as_deref());
+            send(
+                &self.client,
+                self.topics.events(),
+                false,
+                message.to_string(),
+            )
+            .await;
+        }
         for (sensor, on) in self.sensors.apply(event, phase) {
+            let _ = on;
             match sensor {
-                None => send(&self.client, self.topics.problem(), true, payload(on)).await,
+                None => {
+                    send(
+                        &self.client,
+                        self.topics.problem(),
+                        true,
+                        payload(self.sensors.problem()),
+                    )
+                    .await
+                }
                 Some((camera, sensor)) => {
-                    if !self.announced.contains(&(camera.clone(), sensor)) {
+                    if !self.announced.contains(&(camera.clone(), sensor.clone())) {
                         let name = camera_name.clone().unwrap_or_else(|| camera.clone());
                         // Announced the first time the camera reports it.
                         self.sensor(&camera, &name, sensor).await;
                     } else {
-                        let on = self.sensors.is_on(&camera, sensor);
-                        send(
-                            &self.client,
-                            self.topics.state(&camera, sensor),
-                            true,
-                            payload(on),
-                        )
-                        .await;
+                        self.publish_state(&camera, &sensor).await;
                     }
                 }
             }
@@ -380,58 +464,122 @@ impl Publisher {
         }
     }
 
-    /// Announce cameras added or renamed, and remove deleted ones from Home
-    /// Assistant.
+    /// Announce cameras added or renamed and plugins that began to raise
+    /// events on a camera, and remove deleted cameras (and plugins no longer
+    /// on a camera) from Home Assistant.
     async fn cameras_changed(&mut self, state: &Arc<RwLock<AppState>>) {
-        let current: BTreeMap<String, String> = state
-            .read()
-            .await
-            .config
-            .cameras
-            .iter()
-            .map(|c| (c.id.clone(), c.name.clone()))
-            .collect();
-        if current == self.cameras {
+        let current = Wanted::read(state).await;
+        if current == self.wanted {
             return;
         }
         let db = Arc::clone(&state.read().await.db);
         let seen = seen_sensors(db).await;
-        for (camera, name) in &current {
-            if self.cameras.get(camera) != Some(name) {
+        self.wanted.plugin_names = current.plugin_names.clone();
+        for (camera, name) in &current.cameras {
+            if self.wanted.cameras.get(camera) != Some(name) {
                 self.announced.retain(|(c, _)| c != camera);
-                self.camera(camera, name, &seen).await;
+                self.camera(camera, name, &seen, current.bound.get(camera))
+                    .await;
+                continue;
+            }
+            // Plugins that are new on the camera.
+            for id in current.bound.get(camera).into_iter().flatten() {
+                let sensor = Sensor::Plugin(id.clone());
+                if !self.announced.contains(&(camera.clone(), sensor.clone())) {
+                    self.sensor(camera, name, sensor).await;
+                }
             }
         }
-        for camera in self.cameras.keys().filter(|c| !current.contains_key(*c)) {
+        // Plugin sensors of a camera that no plugin raises events on any more,
+        // that nothing reported lately and that no alert holds open.
+        let open = self.sensors.open_plugin_sensors();
+        let gone: Vec<(String, Sensor)> = self
+            .announced
+            .iter()
+            .filter(|(camera, sensor)| match sensor {
+                Sensor::Plugin(id) => {
+                    current.cameras.contains_key(camera)
+                        && !current
+                            .bound
+                            .get(camera)
+                            .is_some_and(|ids| ids.contains(id))
+                        && !seen.contains(&(camera.clone(), sensor.clone()))
+                        && !open.contains(&(camera.clone(), id.clone()))
+                }
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        for (camera, sensor) in gone {
+            self.remove_sensor(&camera, &sensor).await;
+        }
+        for camera in self
+            .wanted
+            .cameras
+            .keys()
+            .filter(|c| !current.cameras.contains_key(*c))
+            .cloned()
+            .collect::<Vec<_>>()
+        {
             if self.discovery {
-                for topic in self.topics.camera_config_topics(camera) {
+                for topic in self.topics.camera_config_topics(&camera) {
                     send(&self.client, topic, true, Vec::<u8>::new()).await;
                 }
             }
-            for sensor in Sensor::ALL {
+            for sensor in Sensor::FIXED {
                 send(
                     &self.client,
-                    self.topics.state(camera, sensor),
+                    self.topics.state(&camera, &sensor),
                     true,
                     Vec::<u8>::new(),
                 )
                 .await;
             }
+            let plugin_sensors: Vec<Sensor> = self
+                .announced
+                .iter()
+                .filter(|(c, s)| *c == camera && matches!(s, Sensor::Plugin(_)))
+                .map(|(_, s)| s.clone())
+                .collect();
+            for sensor in plugin_sensors {
+                self.remove_sensor(&camera, &sensor).await;
+            }
             send(
                 &self.client,
-                self.topics.picture(camera),
+                self.topics.picture(&camera),
                 true,
                 Vec::<u8>::new(),
             )
             .await;
         }
-        self.announced.retain(|(c, _)| current.contains_key(c));
-        self.cameras = current;
+        self.announced
+            .retain(|(c, _)| current.cameras.contains_key(c));
+        self.wanted = current;
+    }
+
+    /// Take a sensor out of Home Assistant and clear what was retained for it.
+    async fn remove_sensor(&mut self, camera: &str, sensor: &Sensor) {
+        if self.discovery {
+            send(
+                &self.client,
+                self.topics.sensor_config_topic(camera, sensor),
+                true,
+                Vec::<u8>::new(),
+            )
+            .await;
+        }
+        for topic in [
+            self.topics.state(camera, sensor),
+            self.topics.attributes(camera, sensor),
+        ] {
+            send(&self.client, topic, true, Vec::<u8>::new()).await;
+        }
+        self.announced.remove(&(camera.to_owned(), sensor.clone()));
     }
 }
 
-/// Sensors each camera reported recently (person, vehicle, animal, object): those
-/// are announced at connection even before their next event.
+/// Plugin sensors each camera had alerts from recently: announced at
+/// connection even before their next event, and while the plugin is not bound.
 async fn seen_sensors(
     db: Arc<std::sync::Mutex<rusqlite::Connection>>,
 ) -> BTreeSet<(String, Sensor)> {
@@ -441,8 +589,9 @@ async fn seen_sensors(
             return BTreeSet::new();
         };
         let Ok(mut statement) = conn.prepare(
-            "SELECT DISTINCT camera_id, event_type FROM events \
-             WHERE camera_id IS NOT NULL AND event_type IN ('person','vehicle','animal','object') AND ts >= ?1",
+            "SELECT DISTINCT camera_id, topic FROM events \
+             WHERE camera_id IS NOT NULL AND source = 'plugin' AND topic IS NOT NULL \
+             AND detection = 0 AND ts >= ?1",
         ) else {
             return BTreeSet::new();
         };
@@ -451,7 +600,8 @@ async fn seen_sensors(
         });
         rows.map(|rows| {
             rows.filter_map(Result::ok)
-                .filter_map(|(camera, kind)| Some((camera, Sensor::from_kind_name(&kind)?)))
+                .filter(|(_, plugin)| crate::events::store::valid_plugin_id(plugin))
+                .map(|(camera, plugin)| (camera, Sensor::Plugin(plugin)))
                 .collect()
         })
         .unwrap_or_default()
@@ -678,34 +828,49 @@ mod tests {
         .await;
         assert_eq!(service.status().state, "connected");
 
-        let event = hub.start(crate::events::NewEvent::new(
-            Some("cam-1".into()),
-            nw_core::event::EventKind::Person,
-            nw_core::event::EventSource::Plugin,
-        ));
+        let event = hub.start(
+            crate::events::NewEvent::new(
+                Some("cam-1".into()),
+                nw_core::event::EventKind::Object,
+                nw_core::event::EventSource::Plugin,
+            )
+            .topic("nw.detect".to_owned())
+            .detail("Person".to_owned()),
+        );
         until(
             &mut seen,
             &mut log,
-            &format!("{prefix}/cam-1/person"),
+            &format!("{prefix}/cam-1/plugin_nw_detect"),
             |p| p == "ON",
         )
         .await;
-        let person_config =
+        until(
+            &mut seen,
+            &mut log,
+            &format!("{prefix}/cam-1/plugin_nw_detect/attributes"),
+            |p| p.contains("Person"),
+        )
+        .await;
+        let plugin_config =
+            format!("{prefix}-ha/binary_sensor/neurowatch_{prefix}_cam-1_plugin_nw_detect/config");
+        until(&mut seen, &mut log, &plugin_config, |_| true).await;
+        // What an older recorder announced for people is taken away.
+        let old_config =
             format!("{prefix}-ha/binary_sensor/neurowatch_{prefix}_cam-1_person/config");
-        until(&mut seen, &mut log, &person_config, |_| true).await;
+        until(&mut seen, &mut log, &old_config, str::is_empty).await;
         let started = until(&mut seen, &mut log, &format!("{prefix}/events"), |p| {
             p.contains("\"start\"")
         })
         .await;
         assert!(
-            started.contains("\"person\"") && started.contains("Front door"),
+            started.contains("nw.detect") && started.contains("Front door"),
             "{started}"
         );
         hub.end(event.id);
         until(
             &mut seen,
             &mut log,
-            &format!("{prefix}/cam-1/person"),
+            &format!("{prefix}/cam-1/plugin_nw_detect"),
             |p| p == "OFF",
         )
         .await;

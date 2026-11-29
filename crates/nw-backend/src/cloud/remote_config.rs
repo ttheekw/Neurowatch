@@ -178,6 +178,11 @@ impl RemoteConfig {
                     notices.retain(|notice| !of_hidden(&notice["event"]));
                 }
             }
+            "events.sources" => {
+                if let Some(cameras) = answer["cameras"].as_object_mut() {
+                    cameras.retain(|camera, _| !hidden.contains(camera));
+                }
+            }
             "events.activity" => {
                 if let Some(cameras) = answer["cameras"].as_object_mut() {
                     cameras.retain(|camera, _| !hidden.contains(camera));
@@ -277,6 +282,9 @@ impl RemoteConfig {
                 }
                 Ok(answer)
             }
+            // What a rule or a filter can name (the camera's own kinds, the
+            // plugins bound to each camera, the recorder's and cloud's kinds).
+            "events.sources" => self.call("events.sources", json!({})).await,
             "events.get" => {
                 let mut answer = self
                     .call("events.get", json!({"id":params.get("id")}))
@@ -810,6 +818,8 @@ fn trim_event(event: &mut Value) {
                 "acknowledged",
                 "kept",
                 "detection",
+                "plugin",
+                "legacy",
             ]
             .contains(&key.as_str())
         });
@@ -1315,6 +1325,55 @@ mod tests {
             .execute("events.get", &json!({"id": shown.id}))
             .await
             .is_ok());
+        // The choices a rule can name: the cameras past the plan are not listed.
+        let sources = remote.execute("events.sources", &json!({})).await.unwrap();
+        assert!(sources["cameras"].get("late").is_none());
+        assert!(sources["cameras"].get("first").is_some());
+        done(&state, &path).await;
+    }
+
+    #[tokio::test]
+    async fn event_choices_are_relayed_only_sealed_and_a_plugins_events_keep_their_plugin() {
+        use crate::events::NewEvent;
+        use nw_core::event::{EventKind, EventSource};
+        let (remote, state, path) = remote("portal-sources");
+        let sources = remote
+            .execute_from_portal("events.sources", &json!({}), true)
+            .await
+            .unwrap();
+        assert_eq!(sources["groups"][0]["id"], "camera");
+        assert!(sources["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k["kind"] == "camera_offline"));
+        assert!(
+            remote
+                .execute_from_portal("events.sources", &json!({}), false)
+                .await
+                .is_err(),
+            "event requests need the sealed envelope"
+        );
+        // events.list takes `choices`, and an event a plugin raised keeps `plugin`.
+        let hub = Arc::clone(&state.read().await.events);
+        hub.instant(
+            NewEvent::new(Some("a".into()), EventKind::Object, EventSource::Plugin)
+                .topic("nw.detect".to_owned())
+                .detail("Forklift".to_owned()),
+            5,
+        );
+        hub.instant(
+            NewEvent::new(Some("a".into()), EventKind::Motion, EventSource::Onvif),
+            6,
+        );
+        let listed = remote
+            .execute_from_portal("events.list", &json!({"choices": ["plugin:*"]}), true)
+            .await
+            .unwrap();
+        let events = listed["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["plugin"]["id"], "nw.detect");
+        assert_eq!(events[0]["detail"], "Forklift");
         done(&state, &path).await;
     }
 

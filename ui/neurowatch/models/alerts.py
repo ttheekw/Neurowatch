@@ -11,6 +11,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from neurowatch.models.event_sources import DEAD_KINDS
+
 KEPT_SECRET = "••••••••"
 DEFAULT_NTFY_SERVER = "https://ntfy.sh"
 DEFAULT_COOLDOWN_SEC = 60
@@ -20,10 +22,6 @@ KIND_CHOICES: tuple[tuple[str, str], ...] = (
     ("motion", "Motion"),
     ("intrusion", "Intrusion"),
     ("line_crossing", "Line crossed"),
-    ("person", "Person detected"),
-    ("vehicle", "Vehicle detected"),
-    ("animal", "Animal detected"),
-    ("object", "Object detected by a plugin"),
     ("tamper", "Camera tampering"),
     ("digital_input", "Alarm input"),
     ("camera_event", "Other camera events"),
@@ -140,6 +138,8 @@ class Rule:
     schedule: list[Window] = field(default_factory=list)
     cooldown_sec: int = DEFAULT_COOLDOWN_SEC
     enabled: bool = True
+    #: Plugin ids whose events send this rule, or ``"*"`` for any plugin.
+    plugins: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> Rule:
@@ -160,10 +160,11 @@ class Rule:
             ],
             cooldown_sec=int(raw.get("cooldown_sec", DEFAULT_COOLDOWN_SEC)),
             enabled=bool(raw.get("enabled", True)),
+            plugins=[str(p) for p in raw.get("plugins") or []],
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        raw: dict[str, Any] = {
             "id": self.id,
             "name": self.name.strip(),
             "enabled": self.enabled,
@@ -175,6 +176,10 @@ class Rule:
             "cooldown_sec": self.cooldown_sec,
             "channels": list(self.channels),
         }
+        # Left out when empty: a recorder without plugin choices never sees it.
+        if self.plugins:
+            raw["plugins"] = list(self.plugins)
+        return raw
 
 
 @dataclass
@@ -246,7 +251,7 @@ def channel_problem(channel: Channel) -> str | None:
 def rule_problem(rule: Rule) -> str | None:
     if not rule.name.strip():
         return "Give the rule a name."
-    if not rule.kinds:
+    if not rule.kinds and not rule.plugins:
         return "Choose at least one kind of event."
     if not rule.channels:
         return "Choose at least one channel to send to."
@@ -288,9 +293,22 @@ def cooldown_text(seconds: int) -> str:
     return f"at most every {seconds} s"
 
 
-def rule_summary(rule: Rule, camera_names: dict[str, str], channel_names: dict[str, str]) -> str:
+def rule_summary(
+    rule: Rule,
+    camera_names: dict[str, str],
+    channel_names: dict[str, str],
+    plugin_names: dict[str, str] | None = None,
+) -> str:
     """One line: what, where, when → to whom."""
-    what = ", ".join(KIND_LABELS.get(k, k) for k in rule.kinds) or "No events"
+    plugin_names = plugin_names or {}
+    named = [KIND_LABELS.get(k, k) for k in rule.kinds if k not in DEAD_KINDS]
+    named += [
+        "Any plugin that raises events" if p == "*" else plugin_names.get(p, p)
+        for p in rule.plugins
+    ]
+    if any(k in DEAD_KINDS for k in rule.kinds) and "*" not in rule.plugins:
+        named.append("Any plugin that raises events")  # the recorder reads them so
+    what = ", ".join(named) or "No events"
     where = (
         ", ".join(camera_names.get(c, c) for c in rule.cameras) if rule.cameras else "every camera"
     )

@@ -11,14 +11,15 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
+#: Kinds stored before plugin events had their own record: they read as a
+#: plugin event, "(older event)".
+LEGACY_KINDS: dict[str, str] = {"person": "Person", "vehicle": "Vehicle", "animal": "Animal"}
+
 EVENT_LABELS: dict[str, str] = {
     "motion": "Motion",
     "intrusion": "Intrusion",
     "line_crossing": "Line crossed",
-    "person": "Person",
-    "vehicle": "Vehicle",
-    "animal": "Animal",
-    "object": "Object",
+    "object": "Plugin event",
     "tamper": "Tampering",
     "digital_input": "Alarm input",
     "camera_event": "Camera event",
@@ -45,9 +46,7 @@ END_LABELS: dict[str, str] = {
     "plugin_lagging": "Plugin keeping up again",
 }
 #: Kinds a tile shows as movement in the picture.
-ACTIVITY_KINDS = frozenset(
-    {"motion", "intrusion", "line_crossing", "person", "vehicle", "animal", "object"}
-)
+ACTIVITY_KINDS = frozenset({"motion", "intrusion", "line_crossing", "object"})
 PLAYBACK_KINDS = frozenset(EVENT_LABELS) - {
     "disk_low",
     "storage_missing",
@@ -69,9 +68,6 @@ EVENT_COLORS = {
     "motion": "#f97316",
     "intrusion": "#f97316",
     "line_crossing": "#f97316",
-    "person": "#f97316",
-    "vehicle": "#f97316",
-    "animal": "#f97316",
     "object": "#f97316",
     "tamper": "#a855f7",
     "digital_input": "#06b6d4",
@@ -112,9 +108,6 @@ def label(kind: str) -> str:
 #: Kinds as nouns in a sentence ("It reports motion and line crossing").
 _KIND_NOUNS: dict[str, str] = {
     "line_crossing": "line crossing",
-    "person": "people",
-    "vehicle": "vehicles",
-    "animal": "animals",
     "object": "objects",
     "tamper": "tampering",
     "digital_input": "alarm inputs",
@@ -152,19 +145,34 @@ class Event:
     kept: bool = False
     #: A plugin marked it a detection: recorded and listed, never an alert.
     detection: bool = False
+    #: The plugin that raised it (``plugin {id, name}``), for a plugin event.
+    plugin_id: str | None = None
+    plugin_name: str | None = None
+    #: Stored as person/vehicle/animal before plugin events had their own record.
+    legacy: bool = False
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> Event | None:
         try:
+            kind = str(raw.get("kind") or "")
+            detail = raw["detail"] if isinstance(raw.get("detail"), str) else None
+            legacy = raw.get("legacy") is True
+            if kind in LEGACY_KINDS:
+                legacy = True
+                detail = detail or LEGACY_KINDS[kind]
+                kind = "object"
+            plugin = raw.get("plugin")
+            plugin_id = plugin.get("id") if isinstance(plugin, dict) else None
+            plugin_name = plugin.get("name") if isinstance(plugin, dict) else None
             return cls(
                 id=int(raw["id"]),
-                kind=str(raw.get("kind") or ""),
+                kind=kind,
                 camera_id=raw["camera_id"] if isinstance(raw.get("camera_id"), str) else None,
                 start_ms=int(raw.get("start_ms") or 0),
                 end_ms=int(raw["end_ms"]) if isinstance(raw.get("end_ms"), (int, float)) else None,
                 source=str(raw.get("source") or ""),
                 topic=raw["topic"] if isinstance(raw.get("topic"), str) else None,
-                detail=raw["detail"] if isinstance(raw.get("detail"), str) else None,
+                detail=detail,
                 acknowledged=bool(raw.get("acknowledged", False)),
                 score=_fraction(raw.get("score")),
                 zones=tuple(
@@ -180,6 +188,11 @@ class Event:
                 has_image=isinstance(raw.get("thumbnail"), str) and bool(raw["thumbnail"]),
                 kept=raw.get("kept") is True,
                 detection=raw.get("detection") is True,
+                plugin_id=plugin_id if isinstance(plugin_id, str) and plugin_id else None,
+                plugin_name=(
+                    plugin_name if isinstance(plugin_name, str) and plugin_name.strip() else None
+                ),
+                legacy=legacy,
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -200,18 +213,40 @@ class Event:
             return self.detail.strip()
         return label(self.kind)
 
+    def _plugin_text(self) -> str:
+        """``Car (NeuroWatch Detect)``; ``Person (older event)`` for a stored one."""
+        what = (self.detail or "").strip() or "Plugin event"
+        if self.legacy:
+            return f"{what} (older event)"
+        name = self.plugin_name or self.plugin_id
+        return f"{what} ({name})" if name else what
+
     def describe(self, camera_name: str | None = None) -> str:
         """What happened, with the detail when it adds something."""
         if self.kind == "backend_started" and self.detail:
             return f"{self.detail} started"  # "NeuroWatch 0.1.0 started"
-        if self.kind == "object" and self.detail:
-            return self.detail  # "Car": the plugin's own name for what it found
+        if self.kind == "object":
+            return self._plugin_text()
         parts = [self.label]
         if self.detail and self.detail != camera_name:
             parts.append(self.detail)
         elif self.kind == "camera_event" and self.topic:
             parts.append(self.topic)
         return " · ".join(parts)
+
+
+def matches_choices(event: Event, choices: Iterable[str]) -> bool:
+    """The recorder's ``choices`` filter: ``kind:<kind>`` matches events that
+    are not a plugin's, ``plugin:<id>`` / ``plugin:*`` a plugin's."""
+    is_plugin = event.kind == "object" or event.plugin_id is not None
+    for choice in choices:
+        what, _, name = choice.partition(":")
+        if what == "plugin":
+            if is_plugin and (name == "*" or event.plugin_id == name):
+                return True
+        elif not is_plugin and event.kind == name:
+            return True
+    return False
 
 
 def _fraction(value: Any) -> float | None:

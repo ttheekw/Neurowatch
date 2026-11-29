@@ -31,13 +31,22 @@ from neurowatch.models.alerts import (
     DAY_NAMES,
     DEFAULT_NTFY_SERVER,
     KEPT_SECRET,
-    KIND_CHOICES,
+    KIND_LABELS,
     SECRETS,
     Channel,
     Rule,
     Window,
     channel_problem,
     rule_problem,
+)
+from neurowatch.models.event_sources import (
+    ANY_PLUGIN,
+    ANY_PLUGIN_LABEL,
+    DEAD_KINDS,
+    GROUP_PLUGINS,
+    GROUP_RECORDER,
+    UNAVAILABLE_NOTE,
+    EventSources,
 )
 from neurowatch.theme import (
     apply_dialog_theme,
@@ -272,9 +281,16 @@ class RuleDialog(QDialog):
         cameras: list[tuple[str, str]],
         channels: list[Channel],
         parent: QWidget | None = None,
+        sources: EventSources | None = None,
     ) -> None:
         super().__init__(parent)
         self.rule = copy.deepcopy(rule)
+        # Kinds that left NeuroWatch read as "any plugin", as the recorder does.
+        if any(k in DEAD_KINDS for k in self.rule.kinds):
+            self.rule.kinds = [k for k in self.rule.kinds if k not in DEAD_KINDS]
+            if ANY_PLUGIN not in self.rule.plugins:
+                self.rule.plugins.append(ANY_PLUGIN)
+        self._sources = sources or EventSources.fallback()
         self.setWindowTitle("Alert Rule")
         self.setMinimumSize(560, 520)
         apply_dialog_theme(self)
@@ -301,14 +317,9 @@ class RuleDialog(QDialog):
         layout.addWidget(self._enabled)
 
         layout.addWidget(self._heading("When these happen"))
-        grid = QGridLayout()
         self._kinds: dict[str, QCheckBox] = {}
-        for index, (kind, label) in enumerate(KIND_CHOICES):
-            box = QCheckBox(label)
-            box.setChecked(kind in rule.kinds)
-            self._kinds[kind] = box
-            grid.addWidget(box, index // 2, index % 2)
-        layout.addLayout(grid)
+        self._plugin_boxes: dict[str, QCheckBox] = {}
+        self._build_choices(layout)
 
         layout.addWidget(self._heading("On these cameras"))
         self._all_cameras = QRadioButton("Every camera (and recorder-wide events)")
@@ -329,7 +340,10 @@ class RuleDialog(QDialog):
         layout.addLayout(camera_grid)
         (self._some_cameras if rule.cameras else self._all_cameras).setChecked(True)
         self._some_cameras.toggled.connect(self._sync_cameras)
+        for box in self._cameras.values():
+            box.toggled.connect(lambda _on: self._refresh_choices())
         self._sync_cameras()
+        self._refresh_choices()
 
         layout.addWidget(self._heading("At these times (the recorder's clock)"))
         self._always = QRadioButton("Any time")
@@ -405,6 +419,102 @@ class RuleDialog(QDialog):
     def _sync_cameras(self) -> None:
         for box in self._cameras.values():
             box.setEnabled(self._some_cameras.isChecked())
+        if hasattr(self, "_choice_groups"):
+            self._refresh_choices()
+
+    # -- what the rule watches, by source ---------------------------------
+
+    def _build_choices(self, layout: QVBoxLayout) -> None:
+        sources, rule = self._sources, self.rule
+        #: group id → (heading, grid, boxes in order)
+        self._choice_groups: dict[str, tuple[QLabel, QGridLayout, list[QCheckBox]]] = {}
+        #: box → (text, group id, plugin id or kind)
+        self._choice_info: dict[QCheckBox, tuple[str, str]] = {}
+        order = [gid for gid, _ in sources.groups]
+        labels = dict(sources.groups)
+        if sources.knows_plugins or rule.plugins:
+            if GROUP_PLUGINS not in labels:
+                order.append(GROUP_PLUGINS)
+            labels.setdefault(GROUP_PLUGINS, "From plugins")
+        for gid in order:
+            heading = QLabel(labels[gid])
+            set_label_role(heading, "sectionLabel")
+            grid = QGridLayout()
+            layout.addWidget(heading)
+            layout.addLayout(grid)
+            self._choice_groups[gid] = (heading, grid, [])
+
+        def add(gid: str, text: str, checked: bool) -> QCheckBox:
+            box = QCheckBox(text)
+            box.setChecked(checked)
+            box.toggled.connect(lambda _on: self._refresh_choices())
+            self._choice_groups[gid][2].append(box)
+            self._choice_info[box] = (text, gid)
+            return box
+
+        for entry in sources.kinds:
+            if entry.group in self._choice_groups and entry.group != GROUP_PLUGINS:
+                self._kinds[entry.kind] = add(entry.group, entry.label, entry.kind in rule.kinds)
+        # A kind the list no longer offers stays, so saving does not drop it.
+        extra_group = GROUP_RECORDER if GROUP_RECORDER in self._choice_groups else order[-1]
+        for kind in rule.kinds:
+            if kind not in self._kinds:
+                self._kinds[kind] = add(extra_group, KIND_LABELS.get(kind, kind), True)
+        if GROUP_PLUGINS in self._choice_groups:
+            self._plugin_boxes[ANY_PLUGIN] = add(
+                GROUP_PLUGINS, ANY_PLUGIN_LABEL, ANY_PLUGIN in rule.plugins
+            )
+            ids = {p.id: p.name for p in sources.plugins_on([])}
+            for plugin_id in rule.plugins:
+                ids.setdefault(plugin_id, sources.plugin_name(plugin_id))
+            for plugin_id, name in sorted(ids.items(), key=lambda i: i[1].lower()):
+                if plugin_id != ANY_PLUGIN:
+                    self._plugin_boxes[plugin_id] = add(
+                        GROUP_PLUGINS, name, plugin_id in rule.plugins
+                    )
+
+    def _chosen_cameras(self) -> list[str]:
+        if not self._some_cameras.isChecked():
+            return []
+        return [cid for cid, box in self._cameras.items() if box.isChecked()]
+
+    def _refresh_choices(self) -> None:
+        """Offer what the chosen cameras can raise; a choice they cannot stays,
+        greyed, only if the rule already has it."""
+        if getattr(self, "_refreshing", False):
+            return
+        self._refreshing = True
+        try:
+            cameras = self._chosen_cameras()
+            sources = self._sources
+            group_of = {k.kind: k.group for k in sources.kinds}
+            available_plugins = {p.id for p in sources.plugins_on(cameras)}
+            for heading, grid, boxes in self._choice_groups.values():
+                while grid.count():
+                    grid.takeAt(0)
+                shown = 0
+                for box in boxes:
+                    text, _gid = self._choice_info[box]
+                    kind = next((k for k, b in self._kinds.items() if b is box), None)
+                    plugin = next((p for p, b in self._plugin_boxes.items() if b is box), None)
+                    if kind is not None:
+                        ok = sources.kind_available(
+                            kind, group_of.get(kind, GROUP_RECORDER), cameras
+                        )
+                    else:
+                        ok = plugin == ANY_PLUGIN or plugin in available_plugins
+                    visible = ok or box.isChecked()
+                    box.setVisible(visible)
+                    box.setText(text if ok else f"{text} ({UNAVAILABLE_NOTE})")
+                    box.setProperty("unavailable", not ok)
+                    box.style().unpolish(box)
+                    box.style().polish(box)
+                    if visible:
+                        grid.addWidget(box, shown // 2, shown % 2)
+                        shown += 1
+                heading.setVisible(shown > 0)
+        finally:
+            self._refreshing = False
 
     def _sync_hours(self) -> None:
         on = self._hours.isChecked()
@@ -430,6 +540,7 @@ class RuleDialog(QDialog):
         rule.name = self._name.text().strip()
         rule.enabled = self._enabled.isChecked()
         rule.kinds = [kind for kind, box in self._kinds.items() if box.isChecked()]
+        rule.plugins = [pid for pid, box in self._plugin_boxes.items() if box.isChecked()]
         rule.cameras = (
             [cid for cid, box in self._cameras.items() if box.isChecked()]
             if self._some_cameras.isChecked()

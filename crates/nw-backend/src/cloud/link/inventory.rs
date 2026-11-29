@@ -15,6 +15,25 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use nw_core::camera::CameraConfig;
 use serde::Serialize;
 
+/// The operating system's timezone as an IANA name ("Asia/Colombo"), for the
+/// inventory's `timezone`; `None` when it cannot be read or is not a plain
+/// name of at most 64 characters. Reads `/etc/localtime` or the registry:
+/// cheap, and not cached so a changed zone follows on the next report.
+pub fn system_timezone() -> Option<String> {
+    iana_time_zone::get_timezone()
+        .ok()
+        .filter(|name| is_timezone_name(name))
+}
+
+/// A plausible IANA name: 1 to 64 characters of letters, digits and `/ _ + -`.
+pub(crate) fn is_timezone_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'+' | b'-'))
+}
+
 /// Matches the cloud's `MAX_CAMERAS`.
 pub const MAX_REPORTED_CAMERAS: usize = 256;
 const MAX_NAME_CHARS: usize = 64;
@@ -89,6 +108,11 @@ pub struct CameraSnapshot {
     /// matches what a portal without the field expects).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
+    /// What a rule can name on this camera: the kinds its own ONVIF events
+    /// offer and the plugins bound to it that raise events (`event_sources`).
+    /// Left out until known, and when the portal refused it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_sources: Option<crate::event_sources::CameraSources>,
 }
 
 /// Build the cloud snapshot from local config and supervisor states.
@@ -131,6 +155,7 @@ pub fn camera_inventory_with_live(
                 formats: formats(camera).filter(|streams| !streams.is_empty()),
                 hardware: hardware(camera).filter(|found| !found.is_empty()),
                 held: false,
+                event_sources: None,
             })
         })
         .collect();
@@ -149,6 +174,17 @@ pub fn mark_held(cameras: &mut [CameraSnapshot], held_reported_ids: &HashSet<Str
         camera.held = held_reported_ids.contains(&camera.camera_id);
     }
     cameras.sort_by_key(|camera| camera.held);
+}
+
+/// Set each camera's `event_sources`: `sources` is keyed by the camera's
+/// reported id (a camera it has no entry for reports none).
+pub fn report_event_sources(
+    cameras: &mut [CameraSnapshot],
+    mut sources: HashMap<String, crate::event_sources::CameraSources>,
+) {
+    for camera in cameras {
+        camera.event_sources = sources.remove(&camera.camera_id);
+    }
 }
 
 /// Says on every camera with an H.265 stream that this recorder can
@@ -207,6 +243,10 @@ fn cloud_status(state: Option<&str>) -> &'static str {
         Some("offline") => "offline",
         _ => "stopped",
     }
+}
+
+pub(crate) fn is_opaque_camera_id(id: &str) -> bool {
+    is_opaque_id(id)
 }
 
 fn is_opaque_id(id: &str) -> bool {

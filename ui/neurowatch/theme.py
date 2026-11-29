@@ -635,6 +635,9 @@ QCheckBox:focus, QRadioButton:focus {{
 QCheckBox:disabled, QRadioButton:disabled {{
     color: {c.text_disabled};
 }}
+QCheckBox[unavailable="true"] {{
+    color: {c.text_disabled};
+}}
 QCheckBox::indicator, QRadioButton::indicator {{
     width: 16px;
     height: 16px;

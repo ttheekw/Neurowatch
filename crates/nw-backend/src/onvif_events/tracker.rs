@@ -52,6 +52,29 @@ pub fn classify(topic: &str) -> Option<EventKind> {
         .then_some(EventKind::CameraEvent)
 }
 
+/// The camera kinds a camera offers, in the order they are listed.
+pub const CAMERA_KINDS: [EventKind; 6] = [
+    EventKind::Motion,
+    EventKind::Intrusion,
+    EventKind::LineCrossing,
+    EventKind::Tamper,
+    EventKind::DigitalInput,
+    EventKind::CameraEvent,
+];
+
+/// The kinds a camera's declared topics (`GetEventProperties`) make, in
+/// [`CAMERA_KINDS`] order.
+pub fn kinds_of_topics<'a>(topics: impl IntoIterator<Item = &'a String>) -> Vec<EventKind> {
+    let found: std::collections::HashSet<EventKind> = topics
+        .into_iter()
+        .filter_map(|topic| classify(topic))
+        .collect();
+    CAMERA_KINDS
+        .into_iter()
+        .filter(|kind| found.contains(kind))
+        .collect()
+}
+
 /// Data items that carry an event's state, in order of preference.
 const STATE_ITEMS: &[&str] = &[
     "IsMotion",

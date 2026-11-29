@@ -37,6 +37,7 @@ pub fn required_role(method: &str) -> Role {
         "view.update",
         "view.release",
         "events.list",
+        "events.sources",
         "events.get",
         "events.open",
         "events.wait",
@@ -183,7 +184,7 @@ pub fn filter_result(session: &Session, method: &str, mut result: Value) -> Resu
                 map.retain(|id, _| session.sees(id));
             }
         }
-        "motion.status" | "plugins.cameras" => {
+        "motion.status" | "plugins.cameras" | "events.sources" => {
             if let Some(map) = result.get_mut("cameras").and_then(Value::as_object_mut) {
                 map.retain(|id, _| session.sees(id));
             }

@@ -124,9 +124,6 @@ pub fn label(kind: EventKind) -> &'static str {
         EventKind::Motion => "Motion",
         EventKind::Intrusion => "Intrusion",
         EventKind::LineCrossing => "Line crossed",
-        EventKind::Person => "Person detected",
-        EventKind::Vehicle => "Vehicle detected",
-        EventKind::Animal => "Animal detected",
         EventKind::Object => "Object detected",
         EventKind::Tamper => "Camera tampering",
         EventKind::DigitalInput => "Alarm input",
@@ -331,7 +328,7 @@ impl AlertService {
         let camera = event.camera_id.as_deref();
         let mut out: Vec<(AlertChannel, Alert)> = Vec::new();
         for rule in &config.rules {
-            if !rule.fires_for(event.kind, camera) {
+            if !rule.fires_for(event) {
                 continue;
             }
             // A rule with hours needs the clock; without it, stay quiet.
@@ -407,6 +404,7 @@ impl AlertService {
             acknowledged: false,
             kept: false,
             detection: false,
+            legacy: false,
         };
         let alert = Alert {
             title: format!("Test alert · {site}"),
@@ -513,12 +511,12 @@ const MAX_WATCHED_DETECTIONS: usize = 4096;
 /// started). A detection that never upgrades, and an alert that already
 /// fired, never route again.
 #[derive(Debug, Default)]
-struct DetectionWatch {
+pub(crate) struct DetectionWatch {
     detections: std::collections::HashSet<i64>,
 }
 
 impl DetectionWatch {
-    fn should_route(&mut self, notice: &nw_core::event::EventNotice) -> bool {
+    pub(crate) fn should_route(&mut self, notice: &nw_core::event::EventNotice) -> bool {
         let event = &notice.event;
         match notice.phase {
             EventPhase::Start => {
@@ -595,6 +593,7 @@ mod tests {
             acknowledged: false,
             kept: false,
             detection: false,
+            legacy: false,
         }
     }
 
@@ -630,7 +629,7 @@ mod tests {
     }
 
     fn notice(phase: EventPhase, id: i64, detection: bool) -> nw_core::event::EventNotice {
-        let mut found = event(EventKind::Person, Some("cam-1"));
+        let mut found = event(EventKind::Object, Some("cam-1"));
         found.id = id;
         found.detection = detection;
         nw_core::event::EventNotice {

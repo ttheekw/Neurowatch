@@ -271,6 +271,7 @@ impl EventHub {
             acknowledged: false,
             kept: event.kept,
             detection: event.detection,
+            legacy: false,
         };
         self.lock().open.insert(record.id, record.clone());
         self.write(Write::Insert(record.clone(), start_ms));

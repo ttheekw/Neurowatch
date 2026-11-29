@@ -36,6 +36,7 @@ from neurowatch.models.alerts import (
     new_id,
     rule_summary,
 )
+from neurowatch.models.event_sources import EventSources
 from neurowatch.theme import (
     apply_dialog_theme,
     set_button_variant,
@@ -80,6 +81,7 @@ class AlertsDialog(QDialog):
         self._cameras = cameras
         self._settings = AlertSettings()
         self._saved = AlertSettings()
+        self._sources = EventSources.fallback()
         self._workers: set[_Calls] = set()
         self.setWindowTitle("Alert Notifications")
         self.setMinimumSize(620, 520)
@@ -187,7 +189,11 @@ class AlertsDialog(QDialog):
         self._sync_buttons()
         resize_window(self, QSize(720, 600))
         self._run(
-            [("settings", "alerts.get", {}), ("history", "alerts.history", {"limit": 50})],
+            [
+                ("settings", "alerts.get", {}),
+                ("history", "alerts.history", {"limit": 50}),
+                ("sources", "events.sources", {}),
+            ],
             self._loaded,
         )
 
@@ -234,6 +240,8 @@ class AlertsDialog(QDialog):
             self._note(f"Could not read the alert settings: {settings}", "error")
             self._save.setEnabled(False)
             return
+        # An older recorder has no events.sources: today's kinds, minus the dead ones.
+        self._sources = EventSources.parse(results.get("sources")) or EventSources.fallback()
         self._settings = AlertSettings.from_dict(settings)
         self._saved = copy.deepcopy(self._settings)
         self._note("")
@@ -289,12 +297,17 @@ class AlertsDialog(QDialog):
     def _names(self) -> tuple[dict[str, str], dict[str, str]]:
         return dict(self._cameras), {c.id: c.name for c in self._settings.channels}
 
+    def _plugin_names(self) -> dict[str, str]:
+        return {p.id: p.name for cam in self._sources.cameras.values() for p in cam.plugins}
+
     def _render(self) -> None:
         cameras, channels = self._names()
         self._rules.blockSignals(True)
         self._rules.clear()
         for rule in self._settings.rules:
-            item = QListWidgetItem(f"{rule.name}\n{rule_summary(rule, cameras, channels)}")
+            item = QListWidgetItem(
+                f"{rule.name}\n{rule_summary(rule, cameras, channels, self._plugin_names())}"
+            )
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Checked if rule.enabled else Qt.CheckState.Unchecked)
             item.setToolTip("Tick to turn the rule on; double-click to edit")
@@ -376,7 +389,7 @@ class AlertsDialog(QDialog):
             kinds=["motion"],
             channels=[self._settings.channels[0].id] if len(self._settings.channels) == 1 else [],
         )
-        dialog = RuleDialog(rule, self._cameras, self._settings.channels, self)
+        dialog = RuleDialog(rule, self._cameras, self._settings.channels, self, self._sources)
         if run_dialog(dialog) == QDialog.DialogCode.Accepted:
             rule = dialog.rule
             rule.id = new_id(rule.name or "rule", taken)
@@ -389,7 +402,13 @@ class AlertsDialog(QDialog):
         row = self._rules.currentRow()
         if not 0 <= row < len(self._settings.rules):
             return
-        dialog = RuleDialog(self._settings.rules[row], self._cameras, self._settings.channels, self)
+        dialog = RuleDialog(
+            self._settings.rules[row],
+            self._cameras,
+            self._settings.channels,
+            self,
+            self._sources,
+        )
         if run_dialog(dialog) == QDialog.DialogCode.Accepted:
             self._settings.rules[row] = dialog.rule
             self._render()

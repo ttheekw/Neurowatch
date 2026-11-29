@@ -9,7 +9,7 @@ SETTINGS = {
     ],
     "rules": [
         {"id": "night", "name": "Night motion", "enabled": True, "kinds": ["motion", "tamper"],
-         "cameras": ["cam-1"], "cooldown_sec": 300, "channels": ["phone"],
+         "cameras": ["cam-1"], "cooldown_sec": 300, "channels": ["phone"], "plugins": ["neurowatch-detect"],
          "schedule": [{"days": [0, 1, 2, 3, 4, 5, 6], "start": "22:00", "end": "06:00"}]}
     ],
 }
@@ -37,7 +37,7 @@ def test_summaries_ids_and_problems_read_naturally():
     settings = AlertSettings.from_dict(SETTINGS)
     assert channel_summary(settings.channels[0]) == "ntfy push · ntfy.sh/gate · with picture"
     assert rule_summary(settings.rules[0], {"cam-1": "Gate"}, {"phone": "My phone"}) == (
-        "Motion, Camera tampering · Gate · 22:00–06:00 daily · at most every 5 min → My phone"
+        "Motion, Camera tampering, neurowatch-detect · Gate · 22:00–06:00 daily · at most every 5 min → My phone"
     )
     assert new_id("My Phone!", {"my-phone"}) == "my-phone-2"
     assert channel_problem(Channel("x", "", "ntfy")) == "Give the channel a name."
@@ -46,6 +46,7 @@ def test_summaries_ids_and_problems_read_naturally():
         "Enter the chat id."
     )
     assert rule_problem(Rule("r", "R", [], ["phone"])) == "Choose at least one kind of event."
+    assert rule_problem(Rule("r", "R", [], ["phone"], plugins=["*"])) is None
     assert rule_problem(Rule("r", "R", ["motion"], [])) == "Choose at least one channel to send to."
     orphaned = settings.remove_channel("phone")
     assert orphaned == ["Night motion"] and settings.rules[0].channels == []

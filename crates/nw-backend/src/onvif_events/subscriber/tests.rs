@@ -813,3 +813,123 @@ async fn the_manager_starts_subscribers_stores_the_found_endpoint_and_forgets_re
         .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn event_properties_reply() -> String {
+    soap(
+        r#"<tev:GetEventPropertiesResponse xmlns:wstop="http://docs.oasis-open.org/wsn/t-1"><wstop:TopicSet>
+            <tns1:RuleEngine>
+              <CellMotionDetector><Motion wstop:topic="true"/></CellMotionDetector>
+              <LineDetector><Crossed wstop:topic="true"/></LineDetector>
+            </tns1:RuleEngine>
+            <tns1:Device><Trigger><DigitalInput wstop:topic="true"/></Trigger></tns1:Device>
+            <tns1:Monitoring><ProcessorUsage wstop:topic="true"/></tns1:Monitoring>
+        </wstop:TopicSet></tev:GetEventPropertiesResponse>"#,
+    )
+}
+
+#[tokio::test]
+async fn the_camera_is_asked_which_events_it_sends_once_and_its_answer_is_kept() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let camera = {
+        let asked = Arc::clone(&asked);
+        fake_camera(move |port| {
+            Arc::new(move |body| {
+                basics(port, body, true, &|body| {
+                    if body.contains("<tev:GetEventProperties") {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        (200, event_properties_reply())
+                    } else if body.contains("<tev:CreatePullPointSubscription>") {
+                        (200, subscription_reply(port))
+                    } else if body.contains("<tev:PullMessages>") {
+                        (200, pull_reply(""))
+                    } else {
+                        (500, String::new())
+                    }
+                })
+            })
+        })
+        .await
+    };
+    let running = Running::start(camera_for(camera.port), None);
+    eventually("subscribed", || {
+        running.state() == Some(SubscriptionState::Subscribed)
+    })
+    .await;
+    // Processor usage is not an event worth offering; the rest are, in the usual order.
+    assert_eq!(
+        running.events.declared_kinds(&running.id),
+        Some(vec![
+            EventKind::Motion,
+            EventKind::LineCrossing,
+            EventKind::DigitalInput
+        ])
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let events = Arc::clone(&running.events);
+    let id = running.id.clone();
+    running.finish().await;
+    // The same address is not asked again by a new session of the subscriber...
+    assert!(events.declared_from(
+        &id,
+        &format!("http://127.0.0.1:{}/onvif/events", camera.port)
+    ));
+    // ...and the manager forgetting the camera (its address changed) asks anew.
+    events.forget(&id);
+    assert_eq!(events.declared_kinds(&id), None);
+}
+
+#[tokio::test]
+async fn a_camera_that_does_not_answer_leaves_its_kinds_to_what_it_is_subscribed_to() {
+    let camera = fake_camera(|port| {
+        Arc::new(move |body| {
+            basics(port, body, true, &|body| {
+                if body.contains("<tev:CreatePullPointSubscription>") {
+                    (200, subscription_reply(port))
+                } else if body.contains("<tev:PullMessages>") {
+                    (200, pull_reply(""))
+                } else {
+                    // GetEventProperties: a fault, and a reply with no topics.
+                    (500, String::new())
+                }
+            })
+        })
+    })
+    .await;
+    let running = Running::start(camera_for(camera.port), None);
+    eventually("subscribed", || {
+        running.state() == Some(SubscriptionState::Subscribed)
+    })
+    .await;
+    assert_eq!(running.events.declared_kinds(&running.id), None);
+    let (kinds, assumed) = crate::event_sources::onvif_kinds(
+        true,
+        running.events.declared_kinds(&running.id),
+        running.state() == Some(SubscriptionState::Subscribed),
+    );
+    assert!(assumed);
+    assert_eq!(kinds.len(), 6);
+    running.finish().await;
+
+    // A reply that cannot be read is no answer either.
+    let camera = fake_camera(|port| {
+        Arc::new(move |body| {
+            basics(port, body, true, &|body| {
+                if body.contains("<tev:GetEventProperties") {
+                    (200, soap("<tev:GetEventPropertiesResponse/>"))
+                } else if body.contains("<tev:CreatePullPointSubscription>") {
+                    (200, subscription_reply(port))
+                } else {
+                    (200, pull_reply(""))
+                }
+            })
+        })
+    })
+    .await;
+    let running = Running::start(camera_for(camera.port), None);
+    eventually("subscribed", || {
+        running.state() == Some(SubscriptionState::Subscribed)
+    })
+    .await;
+    assert_eq!(running.events.declared_kinds(&running.id), None);
+    running.finish().await;
+}

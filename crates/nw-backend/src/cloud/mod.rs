@@ -12,6 +12,7 @@ pub mod backup;
 pub mod backup_sound;
 pub mod cloud_handler;
 pub mod encoded_replay;
+pub mod event_notices;
 pub mod hosted_health;
 pub mod link;
 pub mod live_publish;
@@ -313,8 +314,17 @@ fn start(cloud: Cloud, services: Services) -> RunningCloud {
                 },
                 |camera| st.identities.get(&camera.id),
             );
+            // What a rule can name on each camera (its own event kinds, the
+            // plugins that raise events on it): ids and names only.
+            let reported = link::reported_camera_ids(&all);
+            link::report_event_sources(
+                &mut cameras,
+                crate::event_sources::cameras(&st)
+                    .into_iter()
+                    .filter_map(|(local, sources)| Some((reported.get(&local)?.clone(), sources)))
+                    .collect(),
+            );
             if !held.is_empty() {
-                let reported = link::reported_camera_ids(&all);
                 let held_ids = held
                     .iter()
                     .filter_map(|camera| reported.get(&camera.id).cloned())
@@ -531,6 +541,12 @@ fn start(cloud: Cloud, services: Services) -> RunningCloud {
     let (backup_stop, backup_stopped) = tokio::sync::watch::channel(false);
     // Hosted plugin services follow the portal, and stop with the backup.
     tokio::spawn(services::run_loop(
+        node.shared(),
+        Arc::clone(&state),
+        backup_stopped.clone(),
+    ));
+    // Email alerts: the events an email rule asks for, as kind, camera and time.
+    tokio::spawn(event_notices::run_loop(
         node.shared(),
         Arc::clone(&state),
         backup_stopped.clone(),

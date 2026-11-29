@@ -17,7 +17,7 @@ Every event has a start and, once over, an end. Open events are touched every mi
 ## Event kinds
 
 - **From cameras (ONVIF):** motion, intrusion, line crossing, tampering, digital inputs, and other camera topics as generic camera events.
-- **From plugins:** motion, or an object named by the plugin's model, such as "Person" or "Car". Each kind a plugin declares is its own event kind.
+- **From plugins:** events from plugins, each carrying the plugin and the plugin's own label (its own classes, such as "Car"). NeuroWatch names no classes itself: the plugin's settings choose them. Only a plugin's alerts reach alert rules, never its detections.
 - **From the recorder:** camera offline, recording failing, disk low, recording storage missing, plugin offline, recorder started.
 - **From people:** bookmarks, which can keep the footage they cover from being cleaned up.
 
@@ -73,14 +73,16 @@ sequenceDiagram
 <a id="alerts"></a>
 ## Alerts
 
-Rules choose event kinds, cameras, weekly hours and a cooldown. Channels are the desktop, ntfy, Telegram and webhooks; external ones work without the cloud and can include the event picture, waiting up to 8 seconds for it. Each channel sends at most 20 alerts a minute, through one bounded delivery queue, and the last 100 deliveries are kept for checking.
+Rules choose events by source: on the camera (only the kinds its ONVIF events support, or all of them while it doesn't say), from plugins (any plugin that raises events, or one by name), recorder problems and NeuroWatch Cloud; then cameras, weekly hours and a cooldown. A choice a camera no longer has stays in the rule, shown as not available. Channels are the desktop, ntfy, Telegram and webhooks; external ones work without the cloud and can include the event picture, waiting up to 8 seconds for it. Each channel sends at most 20 alerts a minute, through one bounded delivery queue, and the last 100 deliveries are kept for checking.
 
-> **Not done or not measured.** Email alerts are not implemented. Desktop notifications need the desktop app running; the other channels are sent by the recorder, headless included.
+> **Not done or not measured.** Desktop notifications need the desktop app running; the other channels are sent by the recorder, headless included.
+
+Email alerts are sent by NeuroWatch Cloud, not the recorder, and are set up in the portal: on the recorder's Settings page or from Email alerts on the Events page. A rule picks events by the same sources, cameras and the people who get it (anyone with access to the recorder), and the same email is sent at most once every 15 minutes or a longer time you choose. Each recorder can send 10 emails a day free (each person counts), and 20, 40, 70 or 100 a day for USD 1 to 4 a month, counted by the recorder's local day. For these rules only, the recorder tells the cloud the event kind (for a plugin's event, the plugin and its label), camera and time; nothing else about the event leaves the recorder. When a recorder goes offline the email goes at once; when it is back and has stayed up for the rule's wait, one email says so and lists what it missed.
 
 <a id="mqtt"></a>
 ## MQTT and Home Assistant
 
-With a broker configured, each camera appears in Home Assistant by discovery, with sensors such as Motion, Person and Object, Online, and a picture of the last event; the recorder appears too, with a Problem sensor. Other MQTT systems can read the same topics: `neurowatch/<camera>/person` and the others are `ON` or `OFF`, `neurowatch/events` carries every event as JSON, and `neurowatch/status` says whether the recorder is online. Recorders sharing a broker each get their own topic prefix.
+With a broker configured, each camera appears in Home Assistant by discovery, with a Motion sensor, one sensor for each plugin that raises events (its label as an attribute), Online, and a picture of the last event; the recorder appears too, with a Problem sensor. Other MQTT systems can read the same topics: `neurowatch/<camera>/motion` and the others are `ON` or `OFF`, `neurowatch/events` carries every event as JSON, and `neurowatch/status` says whether the recorder is online. Recorders sharing a broker each get their own topic prefix.
 
 ---
 

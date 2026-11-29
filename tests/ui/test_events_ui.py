@@ -65,7 +65,7 @@ def test_activity_names_what_is_going_on_each_once_in_order():
     car = Event.from_dict(_event(1, "object", detail="Car"))
     motion = Event.from_dict(_event(2))
     second_car = Event.from_dict(_event(3, "object", detail="Car"))
-    person = Event.from_dict(_event(4, "person", "cam-b"))
+    person = Event.from_dict(_event(4, "object", "cam-b", detail="Person"))
     for event in (car, motion, second_car, person):
         assert event is not None
         tracker.apply("start", event, now=0)
@@ -342,9 +342,9 @@ def test_events_tab_filters_new_events_by_camera_and_kind(qtbot):
     assert _ids(view) == [2]
     assert view._filter_params()["camera_ids"] == ["cam-b"]
     view._kind_filter.blockSignals(True)
-    view._kind_filter.setCurrentIndex(3)  # bookmarks
+    view._kind_filter.setCurrentIndex(view._kind_filter.findText("Bookmark added"))
     view._kind_filter.blockSignals(False)
-    assert view._filter_params()["kinds"] == ["bookmark"]
+    assert view._filter_params()["kinds"] == ["bookmark"]  # an older recorder: kinds
 
 
 def test_double_clicking_an_event_asks_to_play_it(qtbot):
@@ -513,7 +513,7 @@ def test_event_search_debounces_and_clearing_filters_resets_all_fields(qtbot, mo
     qtbot.waitUntil(lambda: bool(calls))
     assert len(calls) == 1 and calls[0]["search"] == "gate"
     view._camera_filter.setCurrentIndex(1)
-    view._kind_filter.setCurrentIndex(1)
+    view._kind_filter.setCurrentIndex(view._kind_filter.findText("Motion"))
     view._state_filter.setCurrentIndex(1)
     view._range_filter.setCurrentIndex(1)
     view._clear_filters()

@@ -51,14 +51,12 @@ pub enum EventKind {
     DigitalInput,
     /// Another camera event, named by its ONVIF topic.
     CameraEvent,
-    /// A person in view (an object-detection plugin).
-    Person,
-    /// A car, bus, lorry, motorbike or bicycle in view (an object-detection plugin).
-    Vehicle,
-    /// An animal in view (an object-detection plugin).
-    Animal,
-    /// Something else a detection plugin was asked to find, named by the
-    /// plugin: its class's label is the event's `detail` ("Forklift").
+    /// A plugin raised this (an object-detection plugin's class, named by
+    /// the plugin: its label is the event's `detail`, "Forklift"). Never
+    /// offered as a choice: rules and filters name the plugin instead.
+    /// `person`, `vehicle` and `animal` were kinds of their own until
+    /// 2026-11-28; stored history with those names reads as this kind (see
+    /// [`EventKind::parse_legacy`]).
     Object,
     CameraOffline,
     RecordingFailed,
@@ -83,16 +81,13 @@ pub enum EventKind {
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 20] = [
+    pub const ALL: [EventKind; 17] = [
         Self::Motion,
         Self::Intrusion,
         Self::LineCrossing,
         Self::Tamper,
         Self::DigitalInput,
         Self::CameraEvent,
-        Self::Person,
-        Self::Vehicle,
-        Self::Animal,
         Self::Object,
         Self::CameraOffline,
         Self::RecordingFailed,
@@ -106,6 +101,14 @@ impl EventKind {
         Self::Bookmark,
     ];
 
+    /// Names an older recorder stored for what plugins found, with the
+    /// detail each reads as now (`Object`, detail "Person").
+    pub const LEGACY: [(&'static str, &'static str); 3] = [
+        ("person", "Person"),
+        ("vehicle", "Vehicle"),
+        ("animal", "Animal"),
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Motion => "motion",
@@ -114,9 +117,6 @@ impl EventKind {
             Self::Tamper => "tamper",
             Self::DigitalInput => "digital_input",
             Self::CameraEvent => "camera_event",
-            Self::Person => "person",
-            Self::Vehicle => "vehicle",
-            Self::Animal => "animal",
             Self::Object => "object",
             Self::CameraOffline => "camera_offline",
             Self::RecordingFailed => "recording_failed",
@@ -135,24 +135,33 @@ impl EventKind {
         Self::ALL.into_iter().find(|kind| kind.as_str() == name)
     }
 
+    /// A kind removed on 2026-11-28 (`person`, `vehicle`, `animal`) as stored
+    /// history has it: [`Self::Object`] and the detail it reads as.
+    pub fn parse_legacy(name: &str) -> Option<(Self, &'static str)> {
+        Self::LEGACY
+            .iter()
+            .find(|(legacy, _)| *legacy == name)
+            .map(|(_, detail)| (Self::Object, *detail))
+    }
+
+    /// [`Self::parse`], else [`Self::parse_legacy`] (the kind only).
+    pub fn parse_any(name: &str) -> Option<Self> {
+        Self::parse(name).or_else(|| Self::parse_legacy(name).map(|(kind, _)| kind))
+    }
+
     /// Something seen happening on a camera: what tiles flag, event
     /// pictures are taken for and event-based recording keeps.
     pub fn is_activity(self) -> bool {
         matches!(
             self,
-            Self::Motion
-                | Self::Intrusion
-                | Self::LineCrossing
-                | Self::Person
-                | Self::Vehicle
-                | Self::Animal
-                | Self::Object
+            Self::Motion | Self::Intrusion | Self::LineCrossing | Self::Object
         )
     }
 
-    /// [`Self::is_activity`] kinds as an SQL list: `('motion', …)`.
+    /// [`Self::is_activity`] kinds as an SQL list: `('motion', …)`, with the
+    /// [`Self::LEGACY`] names old history was stored under.
     pub const ACTIVITY_SQL: &'static str =
-        "('motion','intrusion','line_crossing','person','vehicle','animal','object')";
+        "('motion','intrusion','line_crossing','object','person','vehicle','animal')";
 }
 
 /// Who reported an event.
@@ -234,6 +243,10 @@ pub struct EventRecord {
     /// alert rules. `false` (alert) for every other event.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub detection: bool,
+    /// Stored by an older recorder as `person`, `vehicle` or `animal`: read
+    /// as kind `object` with that name as the `detail`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy: bool,
 }
 
 /// What changed about an event.
@@ -271,11 +284,33 @@ mod tests {
     }
 
     #[test]
+    fn removed_kinds_read_as_objects_named_by_their_old_kind() {
+        assert_eq!(EventKind::parse("person"), None);
+        assert_eq!(
+            EventKind::parse_legacy("person"),
+            Some((EventKind::Object, "Person"))
+        );
+        assert_eq!(
+            EventKind::parse_legacy("animal"),
+            Some((EventKind::Object, "Animal"))
+        );
+        assert_eq!(EventKind::parse_legacy("object"), None);
+        assert_eq!(EventKind::parse_any("vehicle"), Some(EventKind::Object));
+        assert_eq!(EventKind::parse_any("motion"), Some(EventKind::Motion));
+        assert_eq!(EventKind::parse_any("nope"), None);
+    }
+
+    #[test]
     fn the_activity_sql_list_is_the_activity_kinds() {
         let names: Vec<String> = EventKind::ALL
             .into_iter()
             .filter(|kind| kind.is_activity())
             .map(|kind| format!("'{}'", kind.as_str()))
+            .chain(
+                EventKind::LEGACY
+                    .iter()
+                    .map(|(name, _)| format!("'{name}'")),
+            )
             .collect();
         assert_eq!(EventKind::ACTIVITY_SQL, format!("({})", names.join(",")));
     }

@@ -105,10 +105,20 @@ struct Running {
     stop: watch::Sender<bool>,
 }
 
+/// What a camera said it can send (`GetEventProperties`), asked once per
+/// camera address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Declared {
+    /// The camera's event service address the answer came from.
+    service: String,
+    kinds: Vec<nw_core::event::EventKind>,
+}
+
 /// Subscribers and their status.
 #[derive(Default)]
 pub struct OnvifEvents {
     status: Mutex<HashMap<CameraId, OnvifStatus>>,
+    declared: Mutex<HashMap<CameraId, Declared>>,
     kick: Notify,
 }
 
@@ -126,7 +136,7 @@ impl OnvifEvents {
         self.status.lock().ok()?.get(camera_id).cloned()
     }
 
-    fn update(&self, camera_id: &str, change: impl FnOnce(&mut OnvifStatus)) {
+    pub(crate) fn update(&self, camera_id: &str, change: impl FnOnce(&mut OnvifStatus)) {
         if let Ok(mut status) = self.status.lock() {
             change(status.entry(camera_id.to_owned()).or_default());
         }
@@ -135,6 +145,46 @@ impl OnvifEvents {
     fn forget(&self, camera_id: &str) {
         if let Ok(mut status) = self.status.lock() {
             status.remove(camera_id);
+        }
+        // The camera's address or settings changed (or it left): ask again.
+        if let Ok(mut declared) = self.declared.lock() {
+            declared.remove(camera_id);
+        }
+    }
+
+    /// The event kinds the camera declared it can send, `None` while it has
+    /// not answered (or its answer could not be read).
+    pub fn declared_kinds(&self, camera_id: &str) -> Option<Vec<nw_core::event::EventKind>> {
+        self.declared
+            .lock()
+            .ok()?
+            .get(camera_id)
+            .map(|declared| declared.kinds.clone())
+    }
+
+    /// Whether the camera's event service `service` was already asked.
+    fn declared_from(&self, camera_id: &str, service: &str) -> bool {
+        self.declared.lock().is_ok_and(|declared| {
+            declared
+                .get(camera_id)
+                .is_some_and(|d| d.service == service)
+        })
+    }
+
+    pub(crate) fn set_declared(
+        &self,
+        camera_id: &str,
+        service: &str,
+        kinds: Vec<nw_core::event::EventKind>,
+    ) {
+        if let Ok(mut declared) = self.declared.lock() {
+            declared.insert(
+                camera_id.to_owned(),
+                Declared {
+                    service: service.to_owned(),
+                    kinds,
+                },
+            );
         }
     }
 

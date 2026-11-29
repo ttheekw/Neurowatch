@@ -372,6 +372,7 @@ async fn websocket_real_portal_contract() {
         )])),
         hardware: None,
         held: false,
+        event_sources: None,
     };
     assert!(node.push_inventory(vec![camera]).await.unwrap());
     assert!(node.push_coverage(vec![]).await.unwrap());
@@ -1014,5 +1015,80 @@ async fn the_backup_plan_check_goes_over_the_websocket() {
     assert_eq!(assignment.ticket, "claims.signature");
     server.await.unwrap();
     node.close_websocket().await;
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn event_notice_operations_have_their_own_websocket_methods_and_wake_topic() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (node, dir) = events_node(&format!("http://{}/", listener.local_addr().unwrap()));
+    let public = URL_SAFE_NO_PAD.encode(node.lock().unwrap().key.verifying_key().to_bytes());
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        handshake_with(&mut ws, &public, json!({"events": true})).await;
+        for (operation, reply) in [
+            (
+                EVENT_NOTICE_DEMAND_OPERATION,
+                json!({"generation": "g2", "cameras": {"cam-1": ["motion"]}, "min_gap_sec": 900}),
+            ),
+            (
+                EVENT_NOTICES_OPERATION,
+                json!({"accepted": 1, "through_id": 77}),
+            ),
+        ] {
+            let challenge = read_request(&mut ws).await;
+            assert_eq!(challenge["method"], "challenge");
+            assert_eq!(challenge["body"]["operation"], operation);
+            respond(
+                &mut ws,
+                &challenge,
+                201,
+                json!({"protocol_version":1,"audience":NODE_AUDIENCE,"operation":operation,
+                "challenge":"notice-once",
+                "expires_at":fmt_time(OffsetDateTime::now_utc()+TimeDuration::seconds(120)).unwrap()}),
+            )
+            .await;
+            let request = read_request(&mut ws).await;
+            assert_eq!(request["method"], operation);
+            if operation == EVENT_NOTICE_DEMAND_OPERATION {
+                assert_eq!(request["known"], "g1", "the generation the node holds");
+            }
+            respond(&mut ws, &request, 200, reply).await;
+        }
+        send_event(&mut ws, EVENT_NOTICE_DEMAND_OPERATION).await;
+        while let Some(Ok(message)) = ws.next().await {
+            if matches!(message, Message::Close(_)) {
+                break;
+            }
+        }
+    });
+    let demand = node
+        .pull_event_notice_demand(Duration::ZERO, "g1")
+        .await
+        .unwrap();
+    assert_eq!(demand.generation, "g2");
+    // Connecting woke every loop once, the demand loop included.
+    assert!(woken(&node.signals.event_notices, Duration::from_millis(200)).await);
+    assert!(woken(&node.signals.thumbnails, Duration::from_millis(200)).await);
+    let receipt = node
+        .push_event_notices(&[event_notices::EventNoticeOut {
+            id: 77,
+            kind: "motion",
+            source: "camera",
+            plugin: None,
+            label: None,
+            camera_id: Some("cam-1".into()),
+            started_at_ms: 1,
+            live: true,
+        }])
+        .await
+        .unwrap();
+    assert_eq!(receipt.through_id, 77);
+    // The portal's demand-changed event wakes the demand loop and no other.
+    assert!(woken(&node.signals.event_notices, Duration::from_secs(2)).await);
+    assert!(!woken(&node.signals.thumbnails, Duration::from_millis(100)).await);
+    node.close_websocket().await;
+    server.abort();
     fs::remove_dir_all(dir).unwrap();
 }

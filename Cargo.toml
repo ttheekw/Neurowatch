@@ -48,6 +48,8 @@ tracing-subscriber  = { version = "0.3",  features = ["env-filter", "json"] }
 uuid                = { version = "1",    features = ["v4", "serde"] }
 # At least 0.3.47 (RUSTSEC-2026-0009, stack exhaustion when parsing); needs Rust 1.88.
 time                = { version = "0.3.47", features = ["parsing"] }
+# The OS timezone as an IANA name, reported in the cloud inventory.
+iana-time-zone      = "0.1"
 # GStreamer (0.24 targets GStreamer >= 1.24; system has 1.24.2)
 gstreamer           = "0.24"
 gstreamer-app       = "0.24"

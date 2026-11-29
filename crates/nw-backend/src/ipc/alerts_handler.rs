@@ -1,7 +1,8 @@
 //! IPC handler for `alerts.*` ([`crate::alerts`]).
 //!
 //! Methods:
-//!   alerts.get     — {} → {channels, rules} (secrets as `KEPT_SECRET`)
+//!   alerts.get     — {} → {channels, rules} (secrets as `KEPT_SECRET`); a rule has
+//!                    `kinds` and `plugins` (plugin ids, or "*" for any plugin)
 //!   alerts.set     — {channels, rules} → the saved settings, masked; a secret
 //!                    sent as `KEPT_SECRET` keeps the stored one
 //!   alerts.test    — {channel_id} or {channel} → {ok, error?} after sending a test alert
@@ -57,6 +58,9 @@ impl AlertsHandler {
     }
 
     async fn set(&self, params: &Value) -> Result<Value, RpcError> {
+        if let Some(rules) = params.get("rules") {
+            crate::alerts::config::refuse_removed_kinds(rules).map_err(RpcError::invalid_params)?;
+        }
         let changes: AlertsConfig = serde_json::from_value(json!({
             "channels": params.get("channels").cloned().unwrap_or(json!([])),
             "rules": params.get("rules").cloned().unwrap_or(json!([])),
@@ -93,7 +97,7 @@ impl AlertsHandler {
                         .map_err(|e| RpcError::invalid_params(format!("Invalid channel: {e}")))?;
                     let probe = AlertsConfig {
                         channels: vec![channel],
-                        rules: Vec::new(),
+                        ..AlertsConfig::default()
                     };
                     stored
                         .replaced_by(probe)

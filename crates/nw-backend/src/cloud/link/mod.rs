@@ -26,6 +26,8 @@ pub const PUBLISH_DIRECTIVES_OPERATION: &str = "publish_directives";
 pub const COVERAGE_OPERATION: &str = "recording_coverage";
 pub const THUMBNAIL_DEMAND_OPERATION: &str = "thumbnail_demand";
 pub const THUMBNAIL_BATCH_OPERATION: &str = "thumbnail_batch";
+pub const EVENT_NOTICE_DEMAND_OPERATION: &str = "event_notice_demand";
+pub const EVENT_NOTICES_OPERATION: &str = "event_notices";
 pub const DEPARTURE_OPERATION: &str = "departure";
 pub const CONFIG_PULL_OPERATION: &str = "config_pull";
 pub const CONFIG_RESULT_OPERATION: &str = "config_result";
@@ -36,6 +38,7 @@ mod clock;
 mod diagnostics;
 #[cfg(windows)]
 mod dpapi;
+pub mod event_notices;
 mod exports;
 mod inventory;
 pub mod sealed;
@@ -47,8 +50,9 @@ pub use exports::{ExportSource, SegmentLookup, EXPORT_PULL_OPERATION, EXPORT_REP
 #[cfg(test)]
 pub use inventory::camera_inventory;
 pub use inventory::{
-    camera_coverage, camera_inventory_with_live, mark_held, report_transcode, reported_camera_ids,
-    CameraCoverage, CameraSnapshot, StreamVideo, TranscodeSupport, MAX_COVERAGE_RANGES,
+    camera_coverage, camera_inventory_with_live, mark_held, report_event_sources, report_transcode,
+    reported_camera_ids, CameraCoverage, CameraSnapshot, StreamVideo, TranscodeSupport,
+    MAX_COVERAGE_RANGES,
 };
 
 /// Supplies the current allowlisted camera inventory to the scheduler.
@@ -1109,6 +1113,10 @@ struct Persisted {
     /// successful authenticated pull.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_directive_acknowledgements: Vec<String>,
+    /// The highest event id the cloud has taken as an email-alert notice
+    /// (`event_notices` reply `through_id`). Cleared with the link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_notice_cursor: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1232,6 +1240,7 @@ impl Inner {
             pending: None,
             pending_unlink: self.persisted.pending_unlink.clone(),
             pending_directive_acknowledgements: Vec::new(),
+            event_notice_cursor: None,
         };
         persist_state(&self.dir, &candidate)?;
         self.persisted = candidate;
@@ -1256,6 +1265,7 @@ impl Inner {
 pub(crate) struct CloudSignals {
     directives: tokio::sync::Notify,
     thumbnails: tokio::sync::Notify,
+    event_notices: tokio::sync::Notify,
     config: tokio::sync::Notify,
     diagnostics: tokio::sync::Notify,
     exports: tokio::sync::Notify,
@@ -1270,6 +1280,7 @@ impl CloudSignals {
         let (notify, name) = match topic {
             PUBLISH_DIRECTIVES_OPERATION => (&self.directives, PUBLISH_DIRECTIVES_OPERATION),
             THUMBNAIL_DEMAND_OPERATION => (&self.thumbnails, THUMBNAIL_DEMAND_OPERATION),
+            EVENT_NOTICE_DEMAND_OPERATION => (&self.event_notices, EVENT_NOTICE_DEMAND_OPERATION),
             CONFIG_PULL_OPERATION => (&self.config, CONFIG_PULL_OPERATION),
             DIAGNOSTICS_REPORT_OPERATION => (&self.diagnostics, DIAGNOSTICS_REPORT_OPERATION),
             EXPORT_PULL_OPERATION => (&self.exports, EXPORT_PULL_OPERATION),
@@ -1289,6 +1300,7 @@ impl CloudSignals {
         for notify in [
             &self.directives,
             &self.thumbnails,
+            &self.event_notices,
             &self.config,
             &self.diagnostics,
             &self.exports,
@@ -1330,6 +1342,10 @@ pub struct CloudNode {
     /// Until when inventories leave out camera hardware: a portal from before
     /// 2026-11-17 refuses a whole inventory that carries it (HTTP 422).
     hardware_refused_until: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    /// The same for the recorder's timezone (portals from before 2026-11-28).
+    timezone_refused_until: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    /// The same for each camera's `event_sources` (portals before 2026-11-28).
+    event_sources_refused_until: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
 }
 
 /// How long inventories leave camera hardware out after a portal refused it,
@@ -1393,6 +1409,8 @@ impl CloudNode {
             services: Arc::default(),
             served_cameras: ServedCameras::default(),
             hardware_refused_until: Arc::default(),
+            timezone_refused_until: Arc::default(),
+            event_sources_refused_until: Arc::default(),
         })
     }
     /// The cameras the portal serves, shared with the portal relay, which
@@ -1504,6 +1522,8 @@ impl CloudNode {
         };
         claim.signature = sign_value(&inner.key, &claim.signed_payload())?;
         let mut candidate = inner.persisted.clone();
+        // A new link starts its own history of email-alert notices.
+        candidate.event_notice_cursor = None;
         candidate.status = CloudStatus {
             phase: LinkPhase::AwaitingClaim,
             endpoint: Some(input.endpoint),
@@ -1724,6 +1744,7 @@ impl CloudNode {
             pending: None,
             pending_unlink: Some(pending_unlink),
             pending_directive_acknowledgements: Vec::new(),
+            event_notice_cursor: None,
         };
         persist_state(&inner.dir, &candidate)?;
         inner.persisted = candidate;
@@ -1862,6 +1883,8 @@ impl CloudNode {
                     "publish-directives" => PUBLISH_DIRECTIVES_OPERATION,
                     "thumbnail-demands" => THUMBNAIL_DEMAND_OPERATION,
                     "thumbnail-batches" => THUMBNAIL_BATCH_OPERATION,
+                    "event-notice-demands" => EVENT_NOTICE_DEMAND_OPERATION,
+                    "event-notices" => EVENT_NOTICES_OPERATION,
                     "pull" => CONFIG_PULL_OPERATION,
                     "config-results" => CONFIG_RESULT_OPERATION,
                     "diagnostics-reports" => DIAGNOSTICS_REPORT_OPERATION,
@@ -2000,49 +2023,91 @@ impl CloudNode {
     }
 
     /// Report the allowlisted camera inventory; `Ok(false)` if the cloud kept a newer one.
-    /// A portal that refuses camera hardware (older than the field) gets the
-    /// inventory without it, and none for [`HARDWARE_RETRY_AFTER`].
-    pub async fn push_inventory(&self, mut cameras: Vec<CameraSnapshot>) -> Result<bool> {
+    /// A portal that refuses an optional field (HTTP 422) gets the inventory
+    /// without it: the newest field is dropped first (the recorder's
+    /// cameras' event sources, then the timezone, then `held`, then camera
+    /// hardware), and each of them but `held` stays out for
+    /// [`HARDWARE_RETRY_AFTER`].
+    pub async fn push_inventory(&self, cameras: Vec<CameraSnapshot>) -> Result<bool> {
+        self.push_inventory_in(cameras, inventory::system_timezone())
+            .await
+    }
+
+    async fn push_inventory_in(
+        &self,
+        mut cameras: Vec<CameraSnapshot>,
+        mut timezone: Option<String>,
+    ) -> Result<bool> {
         let strip =
             |cameras: &mut Vec<CameraSnapshot>| cameras.iter_mut().for_each(|c| c.hardware = None);
-        let refused = self
-            .hardware_refused_until
-            .lock()
-            .ok()
-            .and_then(|until| *until)
-            .is_some_and(|until| std::time::Instant::now() < until);
-        if refused {
+        let strip_sources = |cameras: &mut Vec<CameraSnapshot>| {
+            cameras.iter_mut().for_each(|c| c.event_sources = None)
+        };
+        let refused = |until: &std::sync::Mutex<Option<std::time::Instant>>| {
+            until
+                .lock()
+                .ok()
+                .and_then(|until| *until)
+                .is_some_and(|until| std::time::Instant::now() < until)
+        };
+        let refuse = |until: &std::sync::Mutex<Option<std::time::Instant>>| {
+            if let Ok(mut until) = until.lock() {
+                *until = Some(std::time::Instant::now() + HARDWARE_RETRY_AFTER);
+            }
+        };
+        if refused(&self.hardware_refused_until) {
             strip(&mut cameras);
         }
-        let carries = cameras.iter().any(|camera| camera.hardware.is_some());
-        let carries_held = cameras.iter().any(|camera| camera.held);
-        match self.send_inventory(&cameras).await {
-            // A portal older than `held` refuses the field: report only the
-            // cameras that run, as before.
-            Err(CloudError::Network(message))
-                if carries_held && message.starts_with("HTTP 422") =>
-            {
+        if refused(&self.timezone_refused_until) {
+            timezone = None;
+        }
+        if refused(&self.event_sources_refused_until) {
+            strip_sources(&mut cameras);
+        }
+        loop {
+            let outcome = self.send_inventory(&cameras, timezone.as_deref()).await;
+            let unprocessable = matches!(
+                &outcome,
+                Err(CloudError::Network(message)) if message.starts_with("HTTP 422")
+            );
+            if !unprocessable {
+                return outcome;
+            }
+            if cameras.iter().any(|camera| camera.event_sources.is_some()) {
+                tracing::info!(
+                    "The portal does not take the cameras' event sources yet; reporting without them"
+                );
+                refuse(&self.event_sources_refused_until);
+                strip_sources(&mut cameras);
+            } else if timezone.take().is_some() {
+                tracing::info!(
+                    "The portal does not take the recorder's timezone yet; reporting without it"
+                );
+                refuse(&self.timezone_refused_until);
+            } else if cameras.iter().any(|camera| camera.held) {
+                // A portal older than `held` refuses the field: report only
+                // the cameras that run, as before.
                 tracing::info!(
                     "The portal does not take held cameras yet; reporting the running ones"
                 );
                 cameras.retain(|camera| !camera.held);
-                self.send_inventory(&cameras).await
-            }
-            Err(CloudError::Network(message)) if carries && message.starts_with("HTTP 422") => {
+            } else if cameras.iter().any(|camera| camera.hardware.is_some()) {
                 tracing::info!(
                     "The portal does not take camera hardware yet; reporting cameras without it"
                 );
-                if let Ok(mut until) = self.hardware_refused_until.lock() {
-                    *until = Some(std::time::Instant::now() + HARDWARE_RETRY_AFTER);
-                }
+                refuse(&self.hardware_refused_until);
                 strip(&mut cameras);
-                self.send_inventory(&cameras).await
+            } else {
+                return outcome;
             }
-            other => other,
         }
     }
 
-    async fn send_inventory(&self, cameras: &[CameraSnapshot]) -> Result<bool> {
+    async fn send_inventory(
+        &self,
+        cameras: &[CameraSnapshot],
+        timezone: Option<&str>,
+    ) -> Result<bool> {
         let (endpoint, key, status) = {
             let i = self.lock()?;
             (
@@ -2072,6 +2137,11 @@ impl CloudNode {
             "cameras": cameras,
             "signature": ""
         });
+        // Optional, left out when unknown: the recorder's IANA timezone, for
+        // the portal's quota day and the times in its emails.
+        if let Some(timezone) = timezone {
+            snapshot["timezone"] = Value::String(timezone.to_owned());
+        }
         snapshot["signature"] = Value::String(sign_value(&key, &without_signature(&snapshot))?);
         let response = self
             .control_post_json(

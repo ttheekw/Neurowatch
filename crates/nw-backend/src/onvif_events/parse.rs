@@ -62,6 +62,47 @@ pub fn services(reply: &str, device: Ipv4Addr) -> Option<Services> {
     })
 }
 
+/// Most topics read from one `GetEventProperties` reply.
+const MAX_TOPICS: usize = 512;
+
+/// The topics a camera says it can send (the `GetEventProperties` reply):
+/// every element of its `TopicSet` marked `topic="true"` (or describing its
+/// messages), as a path without prefixes, e.g.
+/// `RuleEngine/CellMotionDetector/Motion`.
+pub fn event_properties(reply: &str) -> Result<Vec<String>, String> {
+    let doc = roxmltree::Document::parse(reply).map_err(|e| e.to_string())?;
+    let set = doc
+        .descendants()
+        .find(|n| n.is_element() && local(n) == "TopicSet")
+        .ok_or_else(|| "the camera's reply lists no topics".to_owned())?;
+    let mut topics = Vec::new();
+    for node in set.descendants().filter(|n| n.is_element() && *n != set) {
+        let marked = node
+            .attributes()
+            .any(|a| a.name() == "topic" && a.value().eq_ignore_ascii_case("true"));
+        let described = node
+            .children()
+            .any(|c| c.is_element() && local(&c) == "MessageDescription");
+        if !(marked || described) {
+            continue;
+        }
+        let mut path: Vec<&str> = node
+            .ancestors()
+            .take_while(|n| *n != set)
+            .map(|n| local(&n))
+            .collect();
+        path.reverse();
+        let topic = normalize_topic(&path.join("/"));
+        if !topic.is_empty() && !topics.contains(&topic) {
+            topics.push(topic);
+        }
+        if topics.len() >= MAX_TOPICS {
+            break;
+        }
+    }
+    Ok(topics)
+}
+
 /// A pull-point subscription: where to pull, and how to address it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subscription {
@@ -252,6 +293,30 @@ mod tests {
         assert_eq!(list[0].source[1], ("Rule".into(), "MyMotion".into()));
         assert_eq!(list[0].data, [("IsMotion".into(), "true".into())]);
         assert_eq!(list[1].operation, Operation::None);
+    }
+
+    #[test]
+    fn event_properties_list_the_marked_topics_without_prefixes() {
+        let reply = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tev="http://www.onvif.org/ver10/events/wsdl" xmlns:wstop="http://docs.oasis-open.org/wsn/t-1" xmlns:tns1="http://www.onvif.org/ver10/topics" xmlns:tt="http://www.onvif.org/ver10/schema"><s:Body><tev:GetEventPropertiesResponse>
+            <wstop:TopicSet>
+              <tns1:RuleEngine>
+                <CellMotionDetector><Motion wstop:topic="true"><tt:MessageDescription IsProperty="true"><tt:Source/><tt:Data/></tt:MessageDescription></Motion></CellMotionDetector>
+                <LineDetector><Crossed wstop:topic="true"/></LineDetector>
+              </tns1:RuleEngine>
+              <tns1:Device><Trigger><DigitalInput wstop:topic="true"/></Trigger></tns1:Device>
+              <tns1:VideoSource><GlobalSceneChange><ImagingService wstop:topic="true"/></GlobalSceneChange></tns1:VideoSource>
+            </wstop:TopicSet></tev:GetEventPropertiesResponse></s:Body></s:Envelope>"#;
+        assert_eq!(
+            event_properties(reply).unwrap(),
+            [
+                "RuleEngine/CellMotionDetector/Motion",
+                "RuleEngine/LineDetector/Crossed",
+                "Device/Trigger/DigitalInput",
+                "VideoSource/GlobalSceneChange/ImagingService",
+            ]
+        );
+        assert!(event_properties("<a/>").is_err());
+        assert!(event_properties("not xml").is_err());
     }
 
     #[test]

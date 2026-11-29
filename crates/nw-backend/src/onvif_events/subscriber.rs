@@ -32,6 +32,8 @@ const CREATE: &str = "<tev:CreatePullPointSubscription>\
 const PULL: &str = "<tev:PullMessages><tev:Timeout>PT10S</tev:Timeout>\
     <tev:MessageLimit>64</tev:MessageLimit></tev:PullMessages>";
 const PULL_TIMEOUT: Duration = Duration::from_secs(25);
+const EVENT_PROPERTIES: &str = "<tev:GetEventProperties/>";
+const PROPERTIES_TIMEOUT: Duration = Duration::from_secs(10);
 const RENEW: &str = "<wsnt:Renew><wsnt:TerminationTime>PT120S</wsnt:TerminationTime></wsnt:Renew>";
 const RENEW_EVERY: Duration = Duration::from_secs(60);
 const UNSUBSCRIBE: &str = "<wsnt:Unsubscribe/>";
@@ -287,6 +289,40 @@ impl Session<'_> {
         }
     }
 
+    /// Ask the camera which events it can send, once per event service
+    /// address (a changed address restarts the subscriber, which asks again).
+    /// A camera that does not answer leaves the choices to what it is
+    /// subscribed to: every camera kind (`event_sources`, `onvif_assumed`).
+    async fn ask_event_properties(
+        &self,
+        client: &SoapClient,
+        events_url: &str,
+        creds: Option<&Credentials>,
+    ) {
+        if self.events.declared_from(&self.cam.id, events_url) {
+            return;
+        }
+        let options = CallOptions {
+            timeout: Some(PROPERTIES_TIMEOUT),
+            ..CallOptions::default()
+        };
+        let kinds = client
+            .call_with(events_url, EVENT_PROPERTIES, creds, &options)
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|reply| parse::event_properties(&reply))
+            .map(|topics| super::tracker::kinds_of_topics(&topics));
+        match kinds {
+            Ok(kinds) => {
+                tracing::info!(cam_id = %self.cam.id, count = kinds.len(), "Camera events: the camera's event kinds read");
+                self.events.set_declared(&self.cam.id, events_url, kinds);
+            }
+            Err(error) => {
+                tracing::info!(cam_id = %self.cam.id, %error, "Camera events: the camera did not list its event kinds; offering all");
+            }
+        }
+    }
+
     async fn subscribe(
         &mut self,
         stop: &mut watch::Receiver<bool>,
@@ -312,6 +348,8 @@ impl Session<'_> {
         };
         let creds = super::credentials(self.cam);
         let client = detected.client;
+        self.ask_event_properties(&client, &events_url, creds.as_ref())
+            .await;
         if self.push_failed.is_none() {
             if let Some(listener) = self.push.clone() {
                 match self

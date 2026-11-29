@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 /// The id of the Motion server from the bundled era (kept: bindings name it).
 pub const ID: &str = "nw-motion-bundled";
 /// Motion's manifest id.
-const PLUGIN_ID: &str = "nw.motion";
+pub const PLUGIN_ID: &str = "nw.motion";
 
 /// Where the bundled copy listened: one address per configuration file.
 fn bundled_address(config: &Path) -> String {

@@ -879,6 +879,7 @@ impl AppConfig {
             .with_context(|| format!("Invalid JSON in config: {}", path.display()))?;
         let motion_migrated = crate::plugin_host::legacy_motion::migrate_document(&mut document)
             .map_err(anyhow::Error::msg)?;
+        let alerts_migrated = crate::alerts::config::migrate_document(&mut document);
         let mut config: Self = serde_json::from_value(document)
             .with_context(|| format!("Invalid JSON in config: {}", path.display()))?;
         // Fullscreen was previously persisted but ignored by the UI. Since it
@@ -917,7 +918,7 @@ impl AppConfig {
             );
         }
         let plugins_changed = crate::plugin_host::legacy_motion::migrate(&mut config, path);
-        if old_version < 4 || plugins_changed || motion_migrated {
+        if old_version < 4 || plugins_changed || motion_migrated || alerts_migrated {
             config.version = 4;
             if let Err(e) = config.save(path) {
                 tracing::warn!(error = %e, "Failed to write migrated v4 config");

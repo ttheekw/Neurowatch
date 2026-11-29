@@ -170,6 +170,15 @@ pub struct OfflinePlugin {
     pub detail: Option<String>,
 }
 
+/// A plugin that raises events, as a rule or an inventory names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EventPlugin {
+    /// The plugin's manifest id (`nw.detect`): the `topic` of its events.
+    pub id: String,
+    /// The name people know it by (at most 64 characters).
+    pub name: String,
+}
+
 /// One binding, as the node sees it.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct BindingView {
@@ -495,6 +504,68 @@ impl PluginHost {
                     })
             })
         })
+    }
+
+    /// Record a server's status (what a connected plugin would have reported).
+    #[cfg(test)]
+    pub(crate) fn set_status_for_test(&self, server: &str, status: ServerStatus) {
+        if let Ok(mut all) = self.status.lock() {
+            all.insert(server.to_owned(), status);
+        }
+    }
+
+    /// Per camera, the enabled plugins bound to it that raise events (their
+    /// manifest declares at least one event kind), in config order: the
+    /// plugins a rule, a filter or an inventory can name for that camera. A
+    /// plugin that has not connected yet (no manifest known) is not listed.
+    pub fn event_plugins(&self, config: &PluginsConfig) -> BTreeMap<String, Vec<EventPlugin>> {
+        let status = self.status.lock().map(|s| s.clone()).unwrap_or_default();
+        let mut cameras: BTreeMap<String, Vec<EventPlugin>> = BTreeMap::new();
+        for binding in config.bindings.iter().filter(|b| b.enabled) {
+            let Some(server) = config
+                .servers
+                .iter()
+                .find(|s| s.id == binding.server && s.enabled)
+            else {
+                continue;
+            };
+            let Some(manifest) = status.get(&server.id).and_then(|s| s.manifest.as_ref()) else {
+                continue;
+            };
+            if manifest.event_kinds.is_empty()
+                || !crate::events::store::valid_plugin_id(&manifest.id)
+            {
+                continue;
+            }
+            let plugins = cameras.entry(binding.camera_id.clone()).or_default();
+            if plugins.iter().any(|plugin| plugin.id == manifest.id) {
+                continue;
+            }
+            plugins.push(EventPlugin {
+                id: manifest.id.clone(),
+                name: server
+                    .shown_name(Some(&manifest.name))
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(64)
+                    .collect(),
+            });
+        }
+        cameras
+    }
+
+    /// The name people know each connected plugin by, by manifest id (for
+    /// events a plugin raised: their `topic` holds the id).
+    pub fn plugin_names(&self, config: &PluginsConfig) -> HashMap<String, String> {
+        let status = self.status.lock().map(|s| s.clone()).unwrap_or_default();
+        config
+            .servers
+            .iter()
+            .filter_map(|server| {
+                let manifest = status.get(&server.id)?.manifest.as_ref()?;
+                Some((manifest.id.clone(), server.shown_name(Some(&manifest.name))))
+            })
+            .collect()
     }
 
     /// Per camera, the enabled plugins bound to it (in config order).

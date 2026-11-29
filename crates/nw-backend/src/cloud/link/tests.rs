@@ -2146,6 +2146,7 @@ fn a_camera_status_change_is_reported_within_seconds_but_not_more_than_every_ten
             formats: None,
             hardware: None,
             held: false,
+            event_sources: None,
         }]
     };
     let reported = (snap("connecting"), start);
@@ -2185,6 +2186,7 @@ fn a_camera_still_connecting_is_reported_once_it_settles_or_after_a_while() {
             formats: None,
             hardware: None,
             held: false,
+            event_sources: None,
         }]
     };
     let reported = (Vec::new(), start);
@@ -3311,4 +3313,526 @@ fn a_config_result_is_sent_as_text_unless_it_is_too_large_or_failed() {
         MAX_CONFIG_ERROR_CHARS
     );
     assert!(!refused["signature"].as_str().unwrap().is_empty());
+}
+
+// ---- Email alerts: event notice demand and notices, the cursor, the timezone ----
+
+fn notice_out(
+    id: i64,
+    kind: &'static str,
+    camera: Option<&str>,
+    live: bool,
+) -> event_notices::EventNoticeOut {
+    event_notices::EventNoticeOut {
+        id,
+        kind,
+        source: "camera",
+        plugin: None,
+        label: None,
+        camera_id: camera.map(str::to_owned),
+        started_at_ms: 1_764_300_000_000 + id,
+        live,
+    }
+}
+
+#[tokio::test]
+async fn the_event_notice_demand_is_signed_read_and_bounded() {
+    let (endpoint, seen) = serve_routes(|path, _| {
+        if path.contains("event-notice-demands") {
+            return (
+                200,
+                json!({"generation": "a1b2c3", "cameras": {"cam-1": ["intrusion", "person", "motion", "nonsense"]},
+                       "camera_plugins": {"cam-1": ["nw.detect"]}, "all_camera_plugins": ["nw.motion"],
+                       "all_cameras": ["camera_offline", "bookmark", "backend_started"],
+                       "recorder_kinds": ["disk_low"], "min_gap_sec": 60}),
+            );
+        }
+        (404, json!({}))
+    });
+    let (node, dir) = linked_export_node(&endpoint, "event-demand");
+    let public = URL_SAFE_NO_PAD.encode(node.lock().unwrap().key.verifying_key().to_bytes());
+    let demand = node
+        .pull_event_notice_demand(Duration::from_secs(7), "old-generation")
+        .await
+        .unwrap();
+    assert_eq!(demand.generation, "a1b2c3");
+    use nw_core::event::EventKind;
+    assert!(demand.wants(Some("cam-1"), EventKind::Intrusion, None));
+    assert!(demand.wants(Some("cam-1"), EventKind::Motion, None));
+    assert!(!demand.wants(Some("cam-2"), EventKind::Intrusion, None));
+    assert!(demand.wants(Some("cam-2"), EventKind::CameraOffline, None));
+    assert!(demand.wants(None, EventKind::DiskLow, None));
+    assert!(!demand.wants(Some("cam-1"), EventKind::Bookmark, None));
+    assert!(!demand.wants(None, EventKind::BackendStarted, None));
+    // Plugins are asked for by id: per camera, or on any camera.
+    assert!(demand.wants(Some("cam-1"), EventKind::Object, Some("nw.detect")));
+    assert!(!demand.wants(Some("cam-2"), EventKind::Object, Some("nw.detect")));
+    assert!(demand.wants(Some("cam-2"), EventKind::Motion, Some("nw.motion")));
+    assert!(!demand.wants(Some("cam-1"), EventKind::Object, Some("nw.other")));
+    assert_eq!(
+        demand.min_gap,
+        Duration::from_secs(900),
+        "the gap is never under 15 minutes"
+    );
+    let (path, body) = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(path, _)| path.contains("event-notice-demands"))
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        path,
+        "/v1/nodes/6ba7b812-9dad-11d1-80b4-00c04fd430c8/event-notice-demands?wait=7&known=old-generation"
+    );
+    assert_eq!(body["audience"], NODE_AUDIENCE);
+    assert_eq!(body["challenge"], "routes-challenge-00000001");
+    assert!(verify_signed(
+        &public,
+        body["signature"].as_str().unwrap(),
+        &without_signature(&body)
+    ));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_malformed_event_notice_demand_is_refused() {
+    let replies = StdArc::new(StdMutex::new(vec![
+        json!([]),
+        json!({"cameras": {"../etc": ["motion"]}}),
+        json!({"cameras": {"cam-1": "motion"}}),
+        json!({"all_cameras": [7]}),
+        json!({"generation": "x".repeat(65)}),
+        json!({"min_gap_sec": -1}),
+        json!({}),
+    ]));
+    let queue = StdArc::clone(&replies);
+    let (endpoint, _) = serve_routes(move |_, _| (200, queue.lock().unwrap().remove(0)));
+    let (node, dir) = linked_export_node(&endpoint, "event-demand-bad");
+    for _ in 0..6 {
+        assert!(node
+            .pull_event_notice_demand(Duration::ZERO, "")
+            .await
+            .is_err());
+    }
+    let empty = node
+        .pull_event_notice_demand(Duration::ZERO, "")
+        .await
+        .unwrap();
+    assert!(empty.is_empty(), "an empty demand reports nothing");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn event_notices_are_signed_carry_only_five_fields_and_say_how_far_the_cloud_got() {
+    let (endpoint, seen) = serve_routes(|path, body| {
+        if path.ends_with("/event-notices") {
+            let count = body["notices"].as_array().map_or(0, Vec::len);
+            let last = body["notices"][count - 1]["id"].as_i64().unwrap_or(0);
+            return (200, json!({"accepted": count, "through_id": last}));
+        }
+        (404, json!({}))
+    });
+    let (node, dir) = linked_export_node(&endpoint, "event-notices");
+    let public = URL_SAFE_NO_PAD.encode(node.lock().unwrap().key.verifying_key().to_bytes());
+    let batch = vec![
+        {
+            let mut plugin = notice_out(1234, "object", Some("cam-1"), true);
+            plugin.source = "plugin";
+            plugin.plugin = Some("nw.detect".into());
+            plugin.label = Some("Person".into());
+            plugin
+        },
+        {
+            let mut problem = notice_out(1235, "disk_low", None, false);
+            problem.source = "recorder";
+            problem
+        },
+    ];
+    let receipt = node.push_event_notices(&batch).await.unwrap();
+    assert_eq!((receipt.accepted, receipt.through_id), (2, 1235));
+    let (path, body) = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(p, _)| p.ends_with("/event-notices"))
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        path,
+        "/v1/nodes/6ba7b812-9dad-11d1-80b4-00c04fd430c8/event-notices"
+    );
+    assert_eq!(
+        body["notices"],
+        json!([
+            {"id": 1234, "kind": "object", "source": "plugin", "plugin": "nw.detect", "label": "Person",
+             "camera_id": "cam-1", "started_at_ms": 1_764_300_001_234_i64, "live": true},
+            {"id": 1235, "kind": "disk_low", "source": "recorder", "plugin": null, "label": null,
+             "camera_id": null, "started_at_ms": 1_764_300_001_235_i64, "live": false},
+        ])
+    );
+    assert!(verify_signed(
+        &public,
+        body["signature"].as_str().unwrap(),
+        &without_signature(&body)
+    ));
+    // Nothing, or more than 50, never reaches the cloud.
+    assert!(node.push_event_notices(&[]).await.is_err());
+    let many: Vec<_> = (1..=51)
+        .map(|n| notice_out(n, "motion", Some("c"), true))
+        .collect();
+    assert!(node.push_event_notices(&many).await.is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_bad_event_notice_reply_is_refused() {
+    let replies = StdArc::new(StdMutex::new(vec![
+        json!({"accepted": 9, "through_id": 5}),
+        json!({"accepted": 1}),
+        json!({"accepted": 1, "through_id": -4}),
+        json!({"accepted": "one", "through_id": 5}),
+    ]));
+    let queue = StdArc::clone(&replies);
+    let (endpoint, _) = serve_routes(move |_, _| (200, queue.lock().unwrap().remove(0)));
+    let (node, dir) = linked_export_node(&endpoint, "event-notices-bad");
+    for _ in 0..4 {
+        assert!(node
+            .push_event_notices(&[notice_out(5, "motion", Some("c"), true)])
+            .await
+            .is_err());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_event_notice_cursor_is_durable_and_cleared_by_an_unlink() {
+    let dir = temp_dir("event-cursor");
+    let mut node = CloudNode::open(dir.clone()).unwrap();
+    // Not linked: nothing to remember.
+    node.set_event_notice_cursor(40).unwrap();
+    assert_eq!(node.event_notice_cursor(), None);
+    node.install_linked_for_test(
+        "http://127.0.0.1:9/",
+        "6ba7b811-9dad-11d1-80b4-00c04fd430c8",
+        "6ba7b812-9dad-11d1-80b4-00c04fd430c8",
+        7,
+    )
+    .unwrap();
+    assert_eq!(node.event_notice_cursor(), None);
+    node.set_event_notice_cursor(1236).unwrap();
+    assert_eq!(node.event_notice_cursor(), Some(1236));
+    drop(node);
+    let mut node = CloudNode::open(dir.clone()).unwrap();
+    assert_eq!(
+        node.event_notice_cursor(),
+        Some(1236),
+        "kept across a restart"
+    );
+    node.unlink_local().unwrap();
+    assert_eq!(node.event_notice_cursor(), None);
+    drop(node);
+    let node = CloudNode::open(dir.clone()).unwrap();
+    assert_eq!(node.event_notice_cursor(), None, "cleared for good");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn inventory_routes(
+    refuse: impl Fn(&Value) -> bool + Send + Sync + 'static,
+) -> (String, SeenRequests) {
+    serve_routes(move |path, body| {
+        if path.ends_with("/inventory-snapshots") {
+            if refuse(body) {
+                return (422, json!({"code": "validation"}));
+            }
+            return (
+                200,
+                json!({"node_id": "6ba7b812-9dad-11d1-80b4-00c04fd430c8", "accepted": true}),
+            );
+        }
+        (404, json!({}))
+    })
+}
+
+fn inventory_bodies(seen: &SeenRequests) -> Vec<Value> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|(path, _)| path.ends_with("/inventory-snapshots"))
+        .map(|(_, body)| body.clone())
+        .collect()
+}
+
+fn snapshot_of(id: &str, held: bool) -> inventory::CameraSnapshot {
+    inventory::CameraSnapshot {
+        camera_id: id.into(),
+        name: id.into(),
+        status: "streaming",
+        recording: true,
+        live: None,
+        transcode: None,
+        formats: None,
+        hardware: None,
+        held,
+        event_sources: None,
+    }
+}
+
+#[tokio::test]
+async fn the_inventory_carries_the_recorders_timezone_only_when_known() {
+    let (endpoint, seen) = inventory_routes(|_| false);
+    let (node, dir) = linked_export_node(&endpoint, "inventory-timezone");
+    assert!(node
+        .push_inventory_in(vec![], Some("Asia/Colombo".into()))
+        .await
+        .unwrap());
+    assert!(node.push_inventory_in(vec![], None).await.unwrap());
+    let bodies = inventory_bodies(&seen);
+    assert_eq!(bodies[0]["timezone"], "Asia/Colombo");
+    assert!(bodies[1].get("timezone").is_none(), "{}", bodies[1]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn only_plain_iana_names_are_reported_as_the_timezone() {
+    for good in [
+        "Asia/Colombo",
+        "UTC",
+        "America/Argentina/Buenos_Aires",
+        "Etc/GMT+5",
+    ] {
+        assert!(inventory::is_timezone_name(good), "{good}");
+    }
+    for bad in ["", "Not A Zone", "Europe/Zürich", &"x".repeat(65), "a\nb"] {
+        assert!(!inventory::is_timezone_name(bad), "{bad:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_portal_that_refuses_the_timezone_gets_none_for_six_hours() {
+    let (endpoint, seen) = inventory_routes(|body| body.get("timezone").is_some());
+    let (node, dir) = linked_export_node(&endpoint, "inventory-timezone-422");
+    // The first report is retried without the timezone and accepted.
+    assert!(node
+        .push_inventory_in(vec![], Some("Asia/Colombo".into()))
+        .await
+        .unwrap());
+    let bodies = inventory_bodies(&seen);
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].get("timezone").is_some());
+    assert!(bodies[1].get("timezone").is_none());
+    // Then it is not offered again: one request, without it.
+    assert!(node
+        .push_inventory_in(vec![], Some("Asia/Colombo".into()))
+        .await
+        .unwrap());
+    let bodies = inventory_bodies(&seen);
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[2].get("timezone").is_none());
+    // After the pause the portal is asked again.
+    *node.timezone_refused_until.lock().unwrap() =
+        Some(std::time::Instant::now() - Duration::from_secs(1));
+    assert!(node
+        .push_inventory_in(vec![], Some("Asia/Colombo".into()))
+        .await
+        .unwrap());
+    assert!(inventory_bodies(&seen)[3].get("timezone").is_some());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn the_inventory_fallbacks_drop_the_newest_field_first_and_combine() {
+    // A portal from before the timezone and before held cameras.
+    let (endpoint, seen) = inventory_routes(|body| {
+        body.get("timezone").is_some()
+            || body["cameras"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|camera| camera.get("held").is_some()))
+    });
+    let (node, dir) = linked_export_node(&endpoint, "inventory-fallbacks");
+    let cameras = vec![snapshot_of("cam-1", false), snapshot_of("cam-2", true)];
+    assert!(node
+        .push_inventory_in(cameras, Some("Asia/Colombo".into()))
+        .await
+        .unwrap());
+    let bodies = inventory_bodies(&seen);
+    assert_eq!(bodies.len(), 3, "full, without the timezone, without held");
+    assert!(bodies[0].get("timezone").is_some());
+    assert_eq!(bodies[0]["cameras"].as_array().unwrap().len(), 2);
+    assert!(bodies[1].get("timezone").is_none());
+    assert_eq!(bodies[1]["cameras"].as_array().unwrap().len(), 2);
+    assert!(bodies[2].get("timezone").is_none());
+    assert_eq!(bodies[2]["cameras"].as_array().unwrap().len(), 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_refusal_nothing_can_explain_is_returned_not_retried_forever() {
+    let (endpoint, seen) = inventory_routes(|_| true);
+    let (node, dir) = linked_export_node(&endpoint, "inventory-always-422");
+    assert!(node
+        .push_inventory_in(vec![snapshot_of("cam-1", false)], Some("UTC".into()))
+        .await
+        .is_err());
+    assert_eq!(
+        inventory_bodies(&seen).len(),
+        2,
+        "with, then without the timezone"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn with_event_sources(mut camera: inventory::CameraSnapshot) -> inventory::CameraSnapshot {
+    camera.event_sources = Some(crate::event_sources::CameraSources {
+        onvif: vec!["motion", "tamper"],
+        onvif_assumed: false,
+        plugins: vec![crate::event_sources::EventPlugin {
+            id: "nw.detect".into(),
+            name: "NeuroWatch Detect".into(),
+        }],
+    });
+    camera
+}
+
+#[tokio::test]
+async fn the_inventory_carries_each_cameras_event_sources_exactly_as_the_contract_names_them() {
+    let (endpoint, seen) = inventory_routes(|_| false);
+    let (node, dir) = linked_export_node(&endpoint, "inventory-event-sources");
+    let cameras = vec![
+        with_event_sources(snapshot_of("cam-1", false)),
+        snapshot_of("cam-2", false),
+    ];
+    assert!(node.push_inventory_in(cameras, None).await.unwrap());
+    let bodies = inventory_bodies(&seen);
+    assert_eq!(
+        bodies[0]["cameras"][0]["event_sources"],
+        json!({"onvif": ["motion", "tamper"], "onvif_assumed": false,
+               "plugins": [{"id": "nw.detect", "name": "NeuroWatch Detect"}]})
+    );
+    assert!(
+        bodies[0]["cameras"][1].get("event_sources").is_none(),
+        "unknown is left out"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn event_sources_are_set_by_the_reported_camera_id() {
+    let mut cameras = vec![snapshot_of("cam-1", false), snapshot_of("camera-2", false)];
+    let sources = |plugin: &str| crate::event_sources::CameraSources {
+        onvif: vec![],
+        onvif_assumed: false,
+        plugins: vec![crate::event_sources::EventPlugin {
+            id: plugin.into(),
+            name: plugin.into(),
+        }],
+    };
+    inventory::report_event_sources(
+        &mut cameras,
+        std::collections::HashMap::from([
+            ("camera-2".to_owned(), sources("nw.b")),
+            ("elsewhere".to_owned(), sources("nw.c")),
+        ]),
+    );
+    assert!(cameras[0].event_sources.is_none());
+    assert_eq!(
+        cameras[1].event_sources.as_ref().unwrap().plugins[0].id,
+        "nw.b"
+    );
+}
+
+#[tokio::test]
+async fn a_portal_that_refuses_event_sources_gets_the_inventory_without_them_for_six_hours() {
+    let (endpoint, seen) = inventory_routes(|body| {
+        body["cameras"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|camera| camera.get("event_sources").is_some()))
+    });
+    let (node, dir) = linked_export_node(&endpoint, "inventory-event-sources-422");
+    let cameras = vec![with_event_sources(snapshot_of("cam-1", false))];
+    assert!(node
+        .push_inventory_in(cameras.clone(), Some("Asia/Colombo".into()))
+        .await
+        .unwrap());
+    let bodies = inventory_bodies(&seen);
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[1]["cameras"][0].get("event_sources").is_none());
+    assert_eq!(
+        bodies[1]["timezone"], "Asia/Colombo",
+        "the timezone was not what it refused"
+    );
+    // Within the pause it is not even tried.
+    assert!(node.push_inventory_in(cameras.clone(), None).await.unwrap());
+    assert_eq!(inventory_bodies(&seen).len(), 3);
+    assert!(inventory_bodies(&seen)[2]["cameras"][0]
+        .get("event_sources")
+        .is_none());
+    // After the pause the portal is asked again.
+    *node.event_sources_refused_until.lock().unwrap() =
+        Some(std::time::Instant::now() - Duration::from_secs(1));
+    assert!(node.push_inventory_in(cameras, None).await.unwrap());
+    let bodies = inventory_bodies(&seen);
+    assert!(bodies[3]["cameras"][0].get("event_sources").is_some());
+    assert_eq!(bodies.len(), 5, "refused again, then without");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_422_drops_event_sources_first_then_the_timezone_then_held_then_hardware() {
+    // A portal from before all four: it refuses whichever of them it sees.
+    let (endpoint, seen) = inventory_routes(|body| {
+        body.get("timezone").is_some()
+            || body["cameras"].as_array().is_some_and(|cameras| {
+                cameras.iter().any(|camera| {
+                    camera.get("event_sources").is_some()
+                        || camera.get("held").is_some()
+                        || camera.get("hardware").is_some()
+                })
+            })
+    });
+    let (node, dir) = linked_export_node(&endpoint, "inventory-drop-order");
+    let mut running = with_event_sources(snapshot_of("cam-1", false));
+    running.hardware = Some(crate::camera_identity::CameraHardware {
+        mac: Some("aa:bb:cc:dd:ee:ff".into()),
+        ..Default::default()
+    });
+    let held = with_event_sources(snapshot_of("cam-2", true));
+    assert!(node
+        .push_inventory_in(vec![running, held], Some("Asia/Colombo".into()))
+        .await
+        .unwrap());
+    let bodies = inventory_bodies(&seen);
+    assert_eq!(bodies.len(), 5, "full, then each field dropped in turn");
+    let state = |body: &Value| {
+        let cameras = body["cameras"].as_array().unwrap();
+        (
+            cameras.iter().any(|c| c.get("event_sources").is_some()),
+            body.get("timezone").is_some(),
+            cameras.iter().any(|c| c.get("held").is_some()),
+            cameras.iter().any(|c| c.get("hardware").is_some()),
+            cameras.len(),
+        )
+    };
+    assert_eq!(state(&bodies[0]), (true, true, true, true, 2));
+    assert_eq!(
+        state(&bodies[1]),
+        (false, true, true, true, 2),
+        "event_sources first"
+    );
+    assert_eq!(
+        state(&bodies[2]),
+        (false, false, true, true, 2),
+        "then the timezone"
+    );
+    assert_eq!(
+        state(&bodies[3]),
+        (false, false, false, true, 1),
+        "then held"
+    );
+    assert_eq!(
+        state(&bodies[4]),
+        (false, false, false, false, 1),
+        "then hardware"
+    );
+    fs::remove_dir_all(dir).unwrap();
 }

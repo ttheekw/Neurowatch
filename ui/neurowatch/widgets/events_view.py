@@ -30,13 +30,8 @@ from PySide6.QtWidgets import (
 
 from neurowatch.ipc.sync_client import SyncIpcClient
 from neurowatch.models.camera import CameraConfig
-from neurowatch.models.events import (
-    ACTIVITY_KINDS,
-    EVENT_LABELS,
-    SYSTEM_KINDS,
-    Event,
-    zone_names,
-)
+from neurowatch.models.event_sources import EventSources
+from neurowatch.models.events import Event, matches_choices, zone_names
 from neurowatch.theme import (
     active_colors,
     events_stylesheet,
@@ -62,13 +57,10 @@ PLAY_LEAD_MS = 5_000
 #: Below this width the filters wrap and the details go under the list.
 NARROW_WIDTH = 1100
 
-#: Filter choices: (label, kinds sent to events.list; empty: all).
-KIND_FILTERS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("All events", ()),
-    ("Motion and analytics", (*sorted(ACTIVITY_KINDS), "tamper", "digital_input", "camera_event")),
-    ("Camera and recording problems", tuple(sorted(SYSTEM_KINDS - {"backend_started"}))),
-    ("Bookmarks", ("bookmark",)),
-    *((text, (kind,)) for kind, text in EVENT_LABELS.items() if kind != "bookmark"),
+#: Kinds the event list offers besides the recorder's choices (``events.sources``).
+_EXTRA_FILTERS: tuple[tuple[str, str], ...] = (
+    ("bookmark", "Bookmarks"),
+    ("backend_started", "NeuroWatch started"),
 )
 
 
@@ -93,6 +85,10 @@ def _as_dict(event: Event) -> dict[str, Any]:
         raw["bbox"] = list(event.bbox)
     if event.has_image:
         raw["thumbnail"] = "saved"
+    if event.plugin_id:
+        raw["plugin"] = {"id": event.plugin_id, "name": event.plugin_name or event.plugin_id}
+    if event.legacy:
+        raw["legacy"] = True
     return raw
 
 
@@ -203,8 +199,10 @@ class EventsView(QWidget):
         self._camera_filter.setAccessibleName("Filter by camera")
         self._kind_filter = QComboBox()
         self._kind_filter.setAccessibleName("Filter by event type")
-        for text, kinds in KIND_FILTERS:
-            self._kind_filter.addItem(text, kinds)
+        self._sources = EventSources.fallback()
+        #: The recorder answered events.sources: it understands ``choices``.
+        self._sources_known = False
+        self._fill_kind_filter()
         self._state_filter = QComboBox()
         self._state_filter.setAccessibleName("Filter by event status")
         for text, value in (("Any status", None), ("Ongoing", True), ("Finished", False)):
@@ -431,14 +429,60 @@ class EventsView(QWidget):
         self._camera_filter.blockSignals(False)
         self._render()
 
+    def _fill_kind_filter(self) -> None:
+        """All events, then each source group's choices under a heading."""
+        chosen = self._kind_filter.currentData()
+        combo = self._kind_filter
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("All events", ())
+        group = None
+        choices = self._sources.filter_choices()
+        listed = {c for _g, _t, c in choices}
+        choices += [
+            ("Other", text, f"kind:{kind}")
+            for kind, text in _EXTRA_FILTERS
+            if f"kind:{kind}" not in listed
+        ]
+        for heading, text, choice in choices:
+            if heading != group:
+                group = heading
+                combo.addItem(heading, None)
+                item = combo.model().item(combo.count() - 1)  # type: ignore[attr-defined]
+                item.setEnabled(False)
+            combo.addItem(text, (choice,))
+        index = combo.findData(chosen) if chosen else 0
+        combo.setCurrentIndex(max(index, 0))
+        combo.blockSignals(False)
+
+    def _fetch_sources(self) -> None:
+        worker = _CallWorker(self._endpoint, "events.sources", {}, 0)
+        self._ack_workers.add(worker)
+        worker.done.connect(lambda _generation, result: self._on_sources(result))
+        worker.finished.connect(lambda: self._ack_workers.discard(worker))
+        worker.start()
+
+    def _on_sources(self, result: object) -> None:
+        # A recorder without events.sources keeps today's kinds, minus the dead ones.
+        parsed = EventSources.parse(result)
+        self._sources_known = parsed is not None
+        sources = parsed or EventSources.fallback()
+        if sources == self._sources:
+            return
+        self._sources = sources
+        self._fill_kind_filter()
+
     def _filter_params(self) -> dict[str, Any]:
         params: dict[str, Any] = {"limit": PAGE_SIZE}
         camera = self._camera_filter.currentData()
         if isinstance(camera, str):
             params["camera_ids"] = [camera]
-        kinds = self._kind_filter.currentData()
-        if kinds:
-            params["kinds"] = list(kinds)
+        choices = self._kind_filter.currentData()
+        if choices:
+            if self._sources_known:
+                params["choices"] = list(choices)
+            else:
+                params["kinds"] = [c.removeprefix("kind:") for c in choices]
         query = self._search.text().strip()
         if query:
             params["search"] = query
@@ -460,9 +504,9 @@ class EventsView(QWidget):
 
     def _matches(self, event: Event) -> bool:
         camera = self._camera_filter.currentData()
-        kinds = self._kind_filter.currentData()
+        choices = self._kind_filter.currentData()
         if (isinstance(camera, str) and event.camera_id != camera) or (
-            kinds and event.kind not in kinds
+            choices and not matches_choices(event, choices)
         ):
             return False
         ongoing = self._state_filter.currentData()
@@ -497,6 +541,7 @@ class EventsView(QWidget):
 
     def reload(self) -> None:
         self._search_timer.stop()
+        self._fetch_sources()
         self._load(self._filter_params(), append=False)
 
     def _load_older(self) -> None:

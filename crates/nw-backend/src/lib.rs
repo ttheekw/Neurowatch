@@ -15,6 +15,7 @@ pub mod db;
 pub mod debug_monitor;
 pub mod discovery;
 pub mod edition;
+pub mod event_sources;
 pub mod events;
 pub mod export;
 pub mod ipc;

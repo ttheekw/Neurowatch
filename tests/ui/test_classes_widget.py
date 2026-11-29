@@ -100,8 +100,8 @@ def test_object_events_read_as_their_class() -> None:
         {"id": 1, "kind": "object", "start_ms": 1, "detail": "Car", "source": "plugin"}
     )
     assert event is not None
-    assert event.label == "Object" == label("object")
+    assert event.label == "Plugin event" == label("object")
     assert event.describe("Front door") == "Car"
     assert "object" in ACTIVITY_KINDS
-    assert kinds_text(["person", "object"]) == "people and objects"
-    assert "object" in KIND_LABELS
+    assert kinds_text(["motion", "object"]) == "motion and objects"
+    assert "object" not in KIND_LABELS  # never offered in a rule

@@ -155,7 +155,7 @@ People, cars, animals and other objects are found by a second free plugin, **[Ne
 | Video decoder | Automatic | A hardware decoder where one works, else the processor |
 | Watched areas | whole picture | Areas to watch or ignore; an object counts where it stands, at the bottom of its box |
 
-**4. Use it.** Each ticked kind is its own event, alert and recording trigger: the **Events** tab shows "Car", "Dog" and so on, [alerts](#alert-notifications) can send "Car detected · Driveway", recording can keep only the moments something was found, and [Home Assistant](#home-assistant-and-mqtt) gets an **Object** sensor per camera, whose events name what was found.
+**4. Use it.** Each ticked kind is its own event, alert and recording trigger: the **Events** tab shows "Car", "Dog" and so on, [alerts](#alert-notifications) can send "Car detected · Driveway", recording can keep only the moments something was found, and [Home Assistant](#home-assistant-and-mqtt) gets a sensor for NeuroWatch Detect on each camera it watches, whose `label` says what was found.
 
 - **What to expect:** the built-in model is small. It is good on people and vehicles at normal camera distances in daylight, and weaker on small, distant or night-time objects. Raise that kind's confidence or use watched areas where it reports things that are not there. A larger model with its own list of kinds can be used instead; see its [models guide](https://github.com/ttheekw/Neurowatch-Detector/blob/main/models/README.md).
 - **On another computer:** [download NeuroWatch Detect](https://github.com/ttheekw/Neurowatch-Detector#download) there and start it as its [remote mode instructions](https://github.com/ttheekw/Neurowatch-Detector#remote-mode-optional) show, then add it in **Plugins → Add Plugin… → URL**, as for NeuroWatch Motion above.
@@ -174,14 +174,14 @@ People, cars, animals and other objects are found by a second free plugin, **[Ne
 ### Alert notifications
 
 - Open **≡ → Alert Notifications…** to add channels for **This computer**, **ntfy push**, **Telegram** or a **Webhook**. External channels can include an event picture and work without linking NeuroWatch Cloud.
-- Choose which events and cameras send alerts, set active weekly hours and a cooldown, send a test, and check delivery history.
+- Choose which events and cameras send alerts, set active weekly hours and a cooldown, send a test, and check delivery history. Events are chosen by where they come from: **On the camera** (motion, intrusion, line crossed, tampering, alarm input; only what the camera says it supports), **From plugins** (any plugin that raises events, or one by name; the plugin's own settings decide which objects it reports), **Recorder problems** and **NeuroWatch Cloud**. Rules saved before this change keep working: a rule for person, vehicle, animal or object now fires for any plugin, and a rule for motion fires for the camera's motion and for the Motion plugin. Rules you save afterwards choose the Motion plugin separately from the camera's motion.
 - Desktop notifications need the desktop app running. ntfy, Telegram and webhook deliveries run in the recorder, including headless mode. Email delivery is not implemented.
 
 ### Home Assistant and MQTT
 
 - Open **Settings → Home Assistant**, enter your MQTT broker (for Home Assistant, the Mosquitto broker add-on's address, user name and password), press **Test Connection**, then **Save**.
-- Each camera then appears in Home Assistant by itself: **Motion**, **Person**, **Vehicle**, **Animal** and **Object** sensors, **Online**, and a **Last event** picture (Object is reported by [NeuroWatch Detect](#object-detection), whose events name what it found). The recorder appears too, with a **Problem** sensor (recording failing, a drive full or missing, a plugin or Cloud Backup failing). Use them in automations like any other sensor.
-- Not using Home Assistant? Any MQTT system can read the same topics: `neurowatch/<camera>/person` and the others are `ON` or `OFF`, `neurowatch/events` carries every event as JSON, and `neurowatch/status` says whether the recorder is online. Give each recorder on the same broker its own topic prefix.
+- Each camera then appears in Home Assistant by itself: **Motion** (any motion, the camera's or the Motion plugin's), **Online**, a **Last event** picture and one sensor for each plugin that raises events on that camera (for example NeuroWatch Detect), named after the plugin. A plugin's sensor is on while one of its alerts is open, and its `label` attribute says what it found (for example Person or Forklift; [NeuroWatch Detect](#object-detection) reports what you ticked). The **Person**, **Vehicle**, **Animal** and **Object** sensors of earlier versions are removed from Home Assistant when the recorder connects: change automations that used them to the plugin's sensor and its `label`. The recorder appears too, with a **Problem** sensor (recording failing, a drive full or missing, a plugin or Cloud Backup failing). Use them in automations like any other sensor.
+- Not using Home Assistant? Any MQTT system can read the same topics: `neurowatch/<camera>/motion`, `…/online` and `…/plugin_<plugin id>` are `ON` or `OFF` (the plugin's `…/attributes` holds its `label`), `neurowatch/events` carries every event as JSON, and `neurowatch/status` says whether the recorder is online. Give each recorder on the same broker its own topic prefix.
 
 ### Local accounts and permissions
 
@@ -220,7 +220,7 @@ NeuroWatch Cloud is an optional online service for browser access. Its plans are
 - Then watch live video and recordings from a web browser, with camera thumbnails.
 - Manage it from the web portal, with or without a screen: add and edit cameras, turn recording on or off, and choose the recording drive. The desktop app shows changes made there at once. You can also see the same diagnostics as in the desktop app.
 - Camera addresses and passwords you enter in the portal are encrypted between your browser and your recorder, so the cloud only passes them along and can't read them.
-- Linking sends camera names and status, recording availability and requested thumbnails to the cloud. Live viewing, playback, diagnostics and clip exports send the data needed for those features; a clip export uploads the requested MP4.
+- Linking sends camera names and status, recording availability, the recorder's time zone and requested thumbnails to the cloud. If you set up email alerts in NeuroWatch Cloud, the recorder also sends the kind, camera, time and number of the events those rules ask for (no pictures or detail text). Live viewing, playback, diagnostics and clip exports send the data needed for those features; a clip export uploads the requested MP4.
 - Without linking, NeuroWatch does not send recorder data to NeuroWatch Cloud. External alerts, if configured, send data to the destinations you choose independently.
 
 ### Status and diagnostics
@@ -488,8 +488,9 @@ From a copy of this repository, `scripts/docker.sh headless` or `scripts/docker.
 
 ## Privacy and responsible use
 
-- Recordings are stored on your own drives. Linking NeuroWatch Cloud sends camera names and status, recording availability and requested thumbnails, and supports remote video, diagnostics and clip exports. Exported clips are uploaded for download through the portal.
+- Recordings are stored on your own drives. Linking NeuroWatch Cloud sends camera names and status, recording availability, the recorder's time zone and requested thumbnails, and supports remote video, diagnostics and clip exports. Exported clips are uploaded for download through the portal.
 - **Cloud Backup** (optional, per camera, paid in the portal) is the one feature that stores your video in the cloud. It sends only cameras with a plan, as they record. Footage stays on the backup server for the package's instant-playback time, then in archive storage for its archive days. Clips you keep, and footage held after a recorder goes offline without warning, are kept 7 days. Video is encrypted in transit and at rest by the storage provider, but not end to end.
+- **Email alerts** (optional, set up in NeuroWatch Cloud, which sends the email): for events an email rule asks for, the recorder sends the cloud each event's kind, camera, start time and number, and nothing else (no picture, detail text or camera-supplied text). With no email rules it sends none.
 - External alerts do not require a cloud link. ntfy, Telegram and webhook channels send event details and, if enabled, pictures to their configured destinations.
 - Camera addresses can contain passwords. NeuroWatch stores them in its settings file (`~/.config/neurowatch/config.json` on Linux), so keep your computer account secure and don't share that file.
 - **Use NeuroWatch lawfully.** Video surveillance is regulated in many places. You are responsible for following the rules that apply to you, for example privacy and data-protection law, notices and signage, consent, and how long you keep footage. Don't record people where they expect privacy, and don't use NeuroWatch for anything unlawful. The NeuroWatch authors don't operate your local installation; optional cloud access and external alerts transmit data as described above.
