@@ -806,7 +806,8 @@ class AddEditCameraDialog(QDialog):
         self._bulk_record.setChecked(True)
         use_row.addWidget(self._bulk_record)
         note = QLabel(
-            "Not listed? Look a camera up by address on ONVIF, or enter its URL on Advanced."
+            "Not listed? On the Camera tab, choose Automatic (ONVIF) to look it up by address, "
+            "or Stream URLs to enter its address yourself."
         )
         note.setWordWrap(True)
         set_label_role(note, "hint")

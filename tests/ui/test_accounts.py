@@ -77,7 +77,7 @@ def test_menus_offer_only_what_the_account_may_do(qtbot):
     bar = TitleBar()
     qtbot.addWidget(bar)
     labels = [a.text() for a in bar._build_file_menu().actions() if not a.isSeparator()]
-    assert labels == ["Diagnostics", "Change Password…", "Sign Out (guard)", "About Neurowatch"]
+    assert labels == ["Diagnostics", "Change Password…", "Sign Out (guard)", "About NeuroWatch"]
     bar.apply_role()
     assert bar._tab_btns["settings"].isHidden()
     assert bar._tab_btns["plugins"].isHidden(), "plugins are configured by administrators"

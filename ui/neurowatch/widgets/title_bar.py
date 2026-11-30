@@ -354,7 +354,7 @@ class TitleBar(QWidget):
             menu.addAction(
                 f"Sign Out ({user.get('username', '')})", lambda: self.sign_out_requested.emit()
             )
-        menu.addAction("About Neurowatch", lambda: self.about_requested.emit())
+        menu.addAction("About NeuroWatch", lambda: self.about_requested.emit())
         return menu
 
     def apply_role(self) -> None:

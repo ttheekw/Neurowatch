@@ -37,7 +37,7 @@ The same comparison is on the website: [neurowatch.app/compare](https://neurowat
 - **Light on the computer.** Recording, watching in a browser and exporting clips never decode the video, except to convert H.265 for a browser that can't play it. The recorder decodes only the cameras on screen, on the graphics card where it can, and motion analysis reuses those pictures instead of decoding again.
 - **Watch from anywhere, if you want to.** Link the recorder to NeuroWatch Cloud with a one-time code and watch live or recorded video in a browser, H.264 and H.265 alike. The recorder connects out, so no ports are opened, and camera passwords are sealed for the recorder.
 - **Your footage stays safe.** It refuses to record into an empty folder when a drive or network share is missing, archives older footage to a NAS and checks every copy, keeps bookmarked footage from cleanup, and can back cameras up off-site with a key only you hold.
-- **Open source with a permissive licence.** Apache-2.0, business use included, with no contributor agreement. Free for up to 16 cameras, and the Unlimited edition is currently free with sign-up.
+- **Open source with a permissive licence.** Apache-2.0, business use included, with no contributor agreement. Local recording is free and Apache-licensed, and it will stay that way. Free for up to 16 cameras, and the Unlimited edition is currently free with sign-up.
 
 ## NeuroWatch beside each one
 

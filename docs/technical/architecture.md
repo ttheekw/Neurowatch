@@ -85,6 +85,21 @@ Shutdown (a signal, or `system.shutdown`) stops cameras and finishes the open re
 
 > **Trade-off.** A restart reconnects every camera, so a crash still costs a few seconds of recording. The supervisor makes that a gap rather than an outage.
 
+<a id="logs"></a>
+## Logs and troubleshooting
+
+The service writes its log to `service.log`. `neurowatch service status` shows whether it is running.
+
+*Where the log is*
+
+| System | Log |
+|---|---|
+| Linux | `~/.local/state/neurowatch/logs/service.log`; with the user service, also `journalctl --user -u neurowatch-backend` |
+| Windows | `%LOCALAPPDATA%\Neurowatch\logs\service.log` |
+| Docker | `docker logs neurowatch` |
+
+Settings → Debug → **Write an extended debug log** turns on detailed logging at once, with no restart, and writes `backend-debug.log` in the same folder; its **Open Folder** button opens that folder. To report a bug, turn it on, make the problem happen again, and attach `service.log` and `backend-debug.log` to an issue on [GitHub](https://github.com/ttheekw/Neurowatch/issues), with what you did and what happened. Read them first and remove anything you don't want to share, such as camera addresses.
+
 ---
 
 Previous: [Overview](overview.md) · Next: [Stream engine and buffers](stream-engine.md) · [All pages](README.md)

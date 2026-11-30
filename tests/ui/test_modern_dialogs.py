@@ -289,7 +289,7 @@ def test_title_bar_file_menu_is_themed_and_accessible(qtbot):
         "Users && Permissions…",  # "&&": a single "&" underlines the next letter
         "Diagnostics",
         "Example…",
-        "About Neurowatch",
+        "About NeuroWatch",
     ]
     for label in labels:
         # A lone "&" marks a shortcut letter: "Users & Permissions" showed "Users _Permissions".

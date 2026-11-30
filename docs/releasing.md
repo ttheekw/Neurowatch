@@ -133,8 +133,12 @@ by SHA-256; Python runtime dependencies come from `uv.lock` and Cargo uses
 
 1. Update the application version in the workspace `Cargo.toml` and
    `pyproject.toml` and `ui/neurowatch/__init__.py` and refresh the corresponding
-   lockfiles. GitHub writes the release notes from the merged pull requests;
-   edit them on the release page if needed. For a stable release, complete the
+   lockfiles. Add the version's section to [`CHANGELOG.md`](../CHANGELOG.md)
+   (`## 0.2.1 (date)`, breaking changes first): the release notes are that section
+   and a link to the downloads page (`scripts/release_notes.py`), followed by
+   GitHub's list of merged pull requests. The release fails at once without a
+   section, and a test checks the current version has one. Never write a price
+   into the notes: the downloads page states it. For a stable release, complete the
    qualification record from the non-publishing workflow on this exact commit
    if you can. The tag sets the artifact filenames; it does not rewrite the
    application version.

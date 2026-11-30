@@ -65,7 +65,7 @@ The desktop app is a separate Python package (`ui/neurowatch`), with its own lin
 <a id="licence"></a>
 ## Licence
 
-The recorder, its desktop app and the free plugins are Apache-2.0. Contributions come in under the same licence, with no separate agreement to sign. New dependencies must be compatible with it: no GPL or AGPL code, and LGPL libraries only as separate, replaceable libraries (PySide6, GStreamer, an LGPL build of FFmpeg). The free edition's 16-camera limit is a build option, not a licence check: anyone building from source can change it.
+The recorder, its desktop app and the free plugins are Apache-2.0. Contributions come in under the same licence, with no separate agreement to sign. New dependencies must be compatible with it: no GPL or AGPL code, and LGPL libraries only as separate, replaceable libraries (PySide6, GStreamer, an LGPL build of FFmpeg). The free edition's 16-camera limit is a build option, not a licence check: anyone building from source can change it. Local recording is free and Apache-licensed, and it will stay that way.
 
 Source code: [github.com/ttheekw/Neurowatch](https://github.com/ttheekw/Neurowatch).
 

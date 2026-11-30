@@ -85,7 +85,7 @@ NeuroWatch is **free and open source** ([Apache-2.0](LICENSE)), including its Ne
 
 ### Cameras
 - **Search Network** finds ONVIF cameras on your network, shows their model and whether they're ready, need a password, or are already added. Then add them in a few clicks.
-- Or add one by its address on the **Camera** tab, two ways: **Automatic (ONVIF)** asks the camera for its streams (enter its address, username and password, then **Load Streams**, and pick the main and grid stream from the lists), or **Stream URLs** for any camera by its stream address: RTSP/RTSPS, RTMP, MJPEG over HTTP(S), USB cameras, or a video file.
+- Or add one by its address on the **Camera** tab, two ways: **Automatic (ONVIF)** asks the camera for its streams (enter its address, username and password, then **Load Streams**, and pick the main and grid stream from the lists), or **Stream URLs** for any camera by its stream address: RTSP/RTSPS, RTMP, MJPEG over HTTP(S), USB cameras (Linux only, V4L2; not supported on Windows), or a video file.
 - **Edit Camera** opens on the same tab with the camera's saved streams to choose from. Its password is kept unless you type a new one.
 - **Several streams per camera:** NeuroWatch records the best-quality stream and shows a lighter one in the grid. You can pick another stream for any tile from its right-click menu.
 - Test a camera before saving it, and see each camera's live status, codec and resolution on its tile.
@@ -175,7 +175,7 @@ People, cars, animals and other objects are found by a second free plugin, **[Ne
 
 - Open **≡ → Alert Notifications…** to add channels for **This computer**, **ntfy push**, **Telegram** or a **Webhook**. External channels can include an event picture and work without linking NeuroWatch Cloud.
 - Choose which events and cameras send alerts, set active weekly hours and a cooldown, send a test, and check delivery history. Events are chosen by where they come from: **On the camera** (motion, intrusion, line crossed, tampering, alarm input; only what the camera says it supports), **From plugins** (any plugin that raises events, or one by name; the plugin's own settings decide which objects it reports), **Recorder problems** and **NeuroWatch Cloud**. Rules saved before this change keep working: a rule for person, vehicle, animal or object now fires for any plugin, and a rule for motion fires for the camera's motion and for the Motion plugin. Rules you save afterwards choose the Motion plugin separately from the camera's motion.
-- Desktop notifications need the desktop app running. ntfy, Telegram and webhook deliveries run in the recorder, including headless mode. Email delivery is not implemented.
+- Desktop notifications need the desktop app running. ntfy, Telegram and webhook deliveries run in the recorder, including headless mode. The recorder itself sends no email: email alerts are sent by NeuroWatch Cloud for a linked recorder (10 a day free), set up in the portal.
 
 ### Home Assistant and MQTT
 
@@ -230,7 +230,7 @@ NeuroWatch Cloud is an optional online service for browser access. Its plans are
 - Light and dark themes.
 
 ### Coming later
-Email alerts, a local web interface, a multi-site desktop dashboard and native mobile apps remain planned.
+A local web interface, a multi-site desktop dashboard and native mobile apps remain planned.
 
 ---
 
@@ -306,7 +306,7 @@ The Windows installer installs for your account and adds a Start Menu shortcut. 
 **System requirements**
 - **64-bit PC (x86_64):** Ubuntu 22.04 or newer, Debian 12 or newer, or a similarly recent distribution; or Windows 10/11.
 - **64-bit ARM (arm64):** Ubuntu 24.04 or newer, Debian 13 or newer, 64-bit Raspberry Pi OS based on Debian 13 (Trixie; Bookworm is too old), or a similarly recent distribution. 32-bit systems are not supported.
-- **Raspberry Pi:** the ARM64 package has not been tested on Pi hardware; decoder support and performance depend on the model. See [Raspberry Pi requirements](docs/system-requirements.md#raspberry-pi).
+- **Raspberry Pi:** Tested by us on a Raspberry Pi 3 B+ (1 GB, Raspberry Pi OS 64-bit Trixie): v0.1.6 ran headless with four 1080p cameras recording. Newer versions and other Pi models are not tested yet. Decoder support and performance depend on the model. See [Raspberry Pi requirements](docs/system-requirements.md#raspberry-pi).
 - macOS is not supported.
 - To decode video on your graphics card, install its driver (on Linux, the Intel/AMD video acceleration driver or the NVIDIA driver). Without it, video is decoded on the processor.
 - The release checks cover package installation on Ubuntu 22.04/24.04,
@@ -472,9 +472,9 @@ From a copy of this repository, `scripts/docker.sh headless` or `scripts/docker.
 
 ## Troubleshooting
 
-**No picture from any camera.** Check each camera with **Test** in its settings, and make sure this computer can reach it.
+**No picture from any camera.** Check each camera with **Test Connection** in its settings, and make sure this computer can reach it.
 
-**One camera shows no picture.** Check its address and password with **Test** in the camera's settings. Make sure the camera is reachable from this computer. TCP (the default) works through most networks; UDP doesn't always.
+**One camera shows no picture.** Check its address and password with **Test Connection** in the camera's settings. Make sure the camera is reachable from this computer. TCP (the default) works through most networks; UDP doesn't always.
 
 **The tray icon doesn't appear (Ubuntu/GNOME).** GNOME needs the *AppIndicator* extension to show tray icons. Ubuntu includes it. On other GNOME desktops, install "AppIndicator and KStatusNotifierItem Support". NeuroWatch keeps recording either way.
 
@@ -506,6 +506,8 @@ NeuroWatch is free, open-source software provided **as is, without any warranty*
 ## Licensing
 
 This is a summary, not legal advice; the licence texts govern.
+
+**Local recording is free and Apache-licensed, and it will stay that way.**
 
 - **The NeuroWatch app is open source** under the [Apache License 2.0](LICENSE): live view, recording, playback, export and headless mode, free for any use, including business use. The free downloads run up to 16 cameras; NeuroWatch Unlimited, available for USD 0 after sign-up on the [downloads page](https://neurowatch.app/downloads), has no software camera limit. Capacity depends on your hardware.
 - **You may use, change and share it**, also in your own products, open or closed. When you share it, keep the [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) files and mark the files you changed. The licence includes a patent grant from contributors.

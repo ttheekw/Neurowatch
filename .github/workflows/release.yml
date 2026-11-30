@@ -37,6 +37,13 @@ jobs:
             echo 'Expected vMAJOR.MINOR.PATCH, optionally followed by -rc.1'; exit 1;
           }
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # Every release's notes are its CHANGELOG.md section: fail here, before
+      # an hour of builds, when the version has none.
+      - name: Check the changelog has this version
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: python3 scripts/release_notes.py "$RELEASE_TAG"
 
   # Two editions of every package: free (runs up to 16 cameras; published on
   # GitHub Releases) and unlimited (the `unlimited` feature; sold through
@@ -351,6 +358,7 @@ jobs:
       # this job gets it.
       id-token: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Gather the free packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -412,11 +420,14 @@ jobs:
             gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" dist/release/*
             exit 0
           fi
+          # The version's CHANGELOG.md section and a link to the downloads
+          # page, which states the prices (never written into the notes).
+          python3 scripts/release_notes.py "$RELEASE_TAG" > "$RUNNER_TEMP/release-notes.md"
           gh release create "$RELEASE_TAG" \
             --repo "${GITHUB_REPOSITORY}" \
             --verify-tag \
             --title "NeuroWatch $RELEASE_TAG" \
-            --notes "Download NeuroWatch (free, up to 16 cameras) or NeuroWatch Unlimited (USD 50 once, no software camera limit; capacity depends on hardware; support response within 24 hours) at https://neurowatch.app/downloads?version=$RELEASE_TAG" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
             --generate-notes \
             --latest \
             dist/release/*

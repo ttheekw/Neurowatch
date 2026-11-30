@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -898,7 +900,13 @@ def test_readme_download_links_open_the_downloads_page_at_a_published_package(
     assert ("linux", "x86_64", "deb") in linked
     # Version-free copies stay on GitHub for older links; the release stays Latest.
     job = workflow[workflow.index("  publish:") :]
-    assert '--notes "' in job and "neurowatch.app/downloads?version=$RELEASE_TAG" in job
+    # Notes come from CHANGELOG.md (scripts/release_notes.py); no price is
+    # written into them (2026-11-30: "USD 50 once" was wrong on the site's offer).
+    assert 'scripts/release_notes.py "$RELEASE_TAG"' in job and "--notes-file" in job
+    assert "USD" not in job and '--notes "' not in job
+    version_job = workflow[workflow.index("  version:") : workflow.index("  package-linux:")]
+    # A missing changelog fails before the builds.
+    assert 'scripts/release_notes.py "$RELEASE_TAG"' in version_job
     assert "--latest" in job and "--prerelease" not in job
     assert job.index("Add version-free download names") < job.index("Generate SHA256SUMS")
 
@@ -1158,3 +1166,43 @@ def test_linux_packages_add_only_the_installing_user_to_the_device_groups() -> N
     assert users() == []  # nobody invoked it with sudo: no account is added
     assert users(SUDO_USER="alice") == ["alice"]
     assert users(SUDO_USER="root") == []
+
+
+def _release_notes():
+    path = ROOT / "scripts" / "release_notes.py"
+    spec = importlib.util.spec_from_file_location("release_notes", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _app_version() -> str:
+    return tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+
+
+def test_every_release_has_its_changelog_section_and_notes_name_no_price() -> None:
+    """The version being built has a CHANGELOG.md section (the release fails
+    without one), and the notes link to the downloads page, which states the
+    prices, instead of writing one (2026-11-30)."""
+    release_notes = _release_notes()
+    version = _app_version()
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    notes = release_notes.notes(f"v{version}", changelog)
+    assert release_notes.section(changelog, version) in notes
+    assert f"https://neurowatch.app/downloads?version=v{version}" in notes
+    assert "USD" not in notes and "$" not in notes
+    # A prerelease uses its version's section; a version with none is refused.
+    assert release_notes.version_of(f"v{version}-rc.1") == version
+    with pytest.raises(LookupError):
+        release_notes.notes("v99.0.0", changelog)
+    with pytest.raises(ValueError):
+        release_notes.version_of("latest")
+
+
+def test_the_changelog_names_the_home_assistant_breaking_change() -> None:
+    """0.1.12 removed the Person/Vehicle/Animal/Object sensors: its notes say so."""
+    section = _release_notes().section(
+        (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), "0.1.12"
+    )
+    assert section and "Breaking change: Home Assistant" in section and "label" in section
