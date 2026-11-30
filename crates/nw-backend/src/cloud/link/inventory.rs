@@ -17,12 +17,15 @@ use serde::Serialize;
 
 /// The operating system's timezone as an IANA name ("Asia/Colombo"), for the
 /// inventory's `timezone`; `None` when it cannot be read or is not a plain
-/// name of at most 64 characters. Reads `/etc/localtime` or the registry:
+/// name of at most 64 characters. Reads `/etc/localtime`, or on Windows the
+/// zone's id through Win32 (`windows_zone`, never WinRT: that crashed 0.1.12):
 /// cheap, and not cached so a changed zone follows on the next report.
 pub fn system_timezone() -> Option<String> {
-    iana_time_zone::get_timezone()
-        .ok()
-        .filter(|name| is_timezone_name(name))
+    #[cfg(windows)]
+    let name = super::windows_zone::current();
+    #[cfg(not(windows))]
+    let name = iana_time_zone::get_timezone().ok();
+    name.filter(|name| is_timezone_name(name))
 }
 
 /// A plausible IANA name: 1 to 64 characters of letters, digits and `/ _ + -`.

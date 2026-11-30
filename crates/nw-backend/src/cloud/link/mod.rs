@@ -44,6 +44,7 @@ mod inventory;
 pub mod sealed;
 pub mod services;
 mod websocket;
+mod windows_zone;
 pub use clock::CloudClock;
 pub use diagnostics::{diagnostics_snapshot, with_cleanup, SystemInfo, MAX_DIAGNOSTICS_BYTES};
 pub use exports::{ExportSource, SegmentLookup, EXPORT_PULL_OPERATION, EXPORT_REPORT_OPERATION};

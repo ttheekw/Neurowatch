@@ -34,7 +34,6 @@ thiserror          = { workspace = true }
 tracing            = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid               = { workspace = true }
-iana-time-zone     = { workspace = true }
 gstreamer          = { workspace = true }
 gstreamer-app      = { workspace = true }
 gstreamer-video    = { workspace = true }
@@ -83,8 +82,14 @@ livekit            = { git = "https://github.com/livekit/rust-sdks", rev = "5a65
 
 # Windows frame rings use named pagefile-backed sections (no /dev/shm); the
 # performance readings use the CPU time, memory and network adapter counters.
+# Not on Windows: there it reads the zone through WinRT, whose cached factory
+# outlived Windows.Globalization.dll and crashed the backend (2026-11-30;
+# `cloud/link/windows_zone.rs` reads it through Win32 instead).
+[target.'cfg(not(windows))'.dependencies]
+iana-time-zone     = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
-windows-sys        = { version = "0.60", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows-sys        = { version = "0.60", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time"] }
 
 [build-dependencies]
 # Host dependency; build.rs compiles resources only for Windows targets.
