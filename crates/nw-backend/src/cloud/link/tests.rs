@@ -923,6 +923,31 @@ fn camera_inventory_reports_each_streams_size_and_measured_rates() {
     assert!(!text.contains("rtsp") && !text.contains("192.168") && !text.contains("hunter2"));
 }
 
+/// Regression (2026-11-30): a stream that barely delivered measured 0.04
+/// fps, which rounded to 0.0 and was sent; the portal refused every
+/// inventory of that recorder, so its cameras' status went unknown. A rate
+/// that rounds to nothing is left out.
+#[test]
+fn a_rate_that_rounds_to_nothing_is_left_out() {
+    use crate::streams::VideoFormat;
+    let fps = |measured: Option<f64>| {
+        StreamVideo::from(VideoFormat {
+            width: Some(1920),
+            height: Some(1080),
+            fps: measured,
+            video_bps: Some(0),
+        })
+        .fps
+    };
+    assert_eq!(fps(Some(0.04)), None);
+    assert_eq!(fps(Some(0.0)), None);
+    assert_eq!(fps(Some(f64::NAN)), None);
+    assert_eq!(fps(Some(0.05)), Some(0.1));
+    assert_eq!(fps(Some(24.987)), Some(25.0));
+    assert_eq!(fps(Some(1000.04)), Some(1000.0));
+    assert_eq!(fps(Some(1000.06)), None);
+}
+
 #[test]
 fn camera_inventory_says_which_physical_camera_each_one_is() {
     use crate::camera_identity::CameraHardware;

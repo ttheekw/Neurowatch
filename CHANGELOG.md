@@ -13,6 +13,11 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   said the recorder's events were unavailable. It came from how the recorder read
   the computer's time zone; it now reads it a way that cannot crash. Linux and
   Raspberry Pi were not affected.
+- **Fixed: NeuroWatch Cloud could stop showing a recorder's camera status**
+  ("unknown") after one of its cameras kept dropping in and out: the recorder
+  sent a frame rate of 0, and the cloud turned down its whole camera list each
+  time. It now leaves out a rate it hasn't really measured (the cloud accepts
+  it too, so older recorders recover as well).
 - The menu entry is now **≡ → About NeuroWatch** (it read "About Neurowatch").
 - New `SECURITY.md`: report security problems privately (Security → Report a
   vulnerability), not in a public issue.

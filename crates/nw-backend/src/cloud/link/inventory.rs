@@ -68,10 +68,14 @@ impl From<crate::streams::VideoFormat> for StreamVideo {
         Self {
             width: format.width.filter(|w| (1..=16_384).contains(w)),
             height: format.height.filter(|h| (1..=16_384).contains(h)),
+            // Rounded first, then checked: 0.04 fps (a stream that barely
+            // delivered) rounded to 0.0, which portals before 2026-11-30
+            // refused, and with it the whole inventory, on every report.
             fps: format
                 .fps
-                .filter(|fps| fps.is_finite() && *fps > 0.0 && *fps <= 1000.0)
-                .map(|fps| (fps * 10.0).round() / 10.0),
+                .filter(|fps| fps.is_finite())
+                .map(|fps| (fps * 10.0).round() / 10.0)
+                .filter(|fps| *fps > 0.0 && *fps <= 1000.0),
             bitrate_bps: format.video_bps.filter(|bps| *bps <= 10_000_000_000),
         }
     }
