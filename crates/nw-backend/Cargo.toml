@@ -58,7 +58,7 @@ sha1               = "0.10"
 
 # NeuroWatch Cloud (src/cloud).
 # Node signatures. Pinned to 2.1.x for the Rust 1.75 MSRV.
-ed25519-dalek      = { version = "=2.1.1", default-features = false, features = ["std"] }
+ed25519-dalek      = { version = "=3.0.0", default-features = false, features = ["alloc"] }
 rustls             = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots       = "1"
 # MQTT and Home Assistant (src/mqtt). TLS with this crate's own rustls setup.
@@ -68,7 +68,7 @@ futures-util       = { version = "0.3", features = ["sink"] }
 # Streams a clip file into an upload (web portal export).
 tokio-util         = { version = "0.7", features = ["io"] }
 # Sealed web-portal requests: X25519 (via the node identity key), HKDF-SHA256, AES-256-GCM.
-curve25519-dalek   = "4.1"
+curve25519-dalek   = "5.1"
 hmac               = "0.12"
 sha2               = "0.10"
 md-5               = "0.10"

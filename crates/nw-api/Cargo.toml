@@ -39,7 +39,7 @@ hmac               = "0.12"
 subtle             = "2"
 getrandom          = "0.2"
 # Verify-only node signatures. Pinned to 2.1.x for the workspace Rust 1.75 MSRV.
-ed25519-dalek      = { version = "=2.1.1", default-features = false, features = ["std"] }
+ed25519-dalek      = { version = "=3.0.0", default-features = false, features = ["alloc"] }
 livekit-api        = { version = "0.8.0", default-features = false, features = ["access-token"] }
 
 [dev-dependencies]
