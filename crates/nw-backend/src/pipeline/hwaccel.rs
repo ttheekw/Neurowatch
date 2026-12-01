@@ -854,6 +854,8 @@ pub fn color_converter(kind: HwAccelKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    // Some of these serve only the Linux tests below.
+    #[cfg_attr(not(unix), allow(unused_imports))]
     use super::{
         blocked_nodes, is_decoder_name, needs_restart, openable, plan, prefer_over_software,
         render_nodes, resolve_h264_decoder, restart_needed, v4l2_decoder_nodes, DecoderFamily,

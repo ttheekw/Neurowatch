@@ -451,8 +451,11 @@ fn nvdec_missing(gpu: &RenderGpu, facts: &Facts<'_>) -> MissingDriver {
 
 #[cfg(test)]
 mod tests {
+    // Some of these serve only the Linux tests below.
+    #[cfg_attr(not(unix), allow(unused_imports))]
     use std::path::{Path, PathBuf};
 
+    #[cfg_attr(not(unix), allow(unused_imports))]
     use super::{
         classify, installed_va_drivers, read_render_gpus, va_driver_dirs, Cause, Facts, RenderGpu,
         Vendor, NVDEC_LIBRARY_MISSING, VAAPI_DRIVER_MISSING,

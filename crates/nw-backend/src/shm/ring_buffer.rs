@@ -615,7 +615,9 @@ mod tests {
     }
 
     /// A link planted at a camera's ring name is never followed: the writer
-    /// replaces it with its own file (vulnerability checklist R5).
+    /// replaces it with its own file (vulnerability checklist R5). Unix only:
+    /// Windows rings are named sections, not files.
+    #[cfg(unix)]
     #[test]
     fn a_planted_link_is_replaced_not_followed() {
         let key = CameraId::from(format!("test-ring-link-{}", std::process::id()));

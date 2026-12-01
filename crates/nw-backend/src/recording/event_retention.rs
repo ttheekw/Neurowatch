@@ -404,6 +404,7 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
         let folder = cam.join("folder.mkv");
         std::fs::create_dir(&folder).unwrap();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut paths = vec![
             cam.join("gone.mkv").to_string_lossy().into_owned(),
             folder.to_string_lossy().into_owned(),

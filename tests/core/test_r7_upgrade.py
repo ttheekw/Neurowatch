@@ -50,6 +50,11 @@ def test_r7_the_previous_releases_data_keeps_recording_and_stays_linked(
     box.config_path.write_text(json.dumps(document, indent=2))
     node_dir = box.config_path.parent / "cloud-node"
     shutil.copytree(FIXTURE / "cloud-node", node_dir)
+    # As a 0.2.1 install leaves them: git keeps no permissions, and the recorder
+    # (rightly) refuses a key other users could read, so it would never link.
+    node_dir.chmod(0o700)
+    for item in node_dir.iterdir():
+        item.chmod(0o600)
     for state in node_dir.glob("*.json"):
         state.write_text(state.read_text().replace("@CLOUD@", cloud.url))
     key_before = (node_dir / "node.key").read_bytes()
