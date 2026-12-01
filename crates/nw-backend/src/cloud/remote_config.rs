@@ -35,6 +35,7 @@ use tokio::sync::RwLock;
 
 use crate::app_state::AppState;
 use crate::ipc::handler::RpcHandler;
+use nw_core::json::ValueExt;
 
 pub struct RemoteConfig {
     rpc: RpcHandler,
@@ -163,37 +164,42 @@ impl RemoteConfig {
             return Ok(answer);
         }
         let of_hidden = |event: &Value| {
-            event["camera_id"]
+            event
+                .at("camera_id")
                 .as_str()
                 .is_some_and(|camera| hidden.contains(camera))
         };
         match method {
             "events.list" => {
-                if let Some(events) = answer["events"].as_array_mut() {
+                if let Some(events) = answer.get_mut("events").and_then(Value::as_array_mut) {
                     events.retain(|event| !of_hidden(event));
                 }
             }
             "events.wait" => {
-                if let Some(notices) = answer["notices"].as_array_mut() {
-                    notices.retain(|notice| !of_hidden(&notice["event"]));
+                if let Some(notices) = answer.get_mut("notices").and_then(Value::as_array_mut) {
+                    notices.retain(|notice| !of_hidden(notice.at("event")));
                 }
             }
             "events.sources" => {
-                if let Some(cameras) = answer["cameras"].as_object_mut() {
+                if let Some(cameras) = answer.get_mut("cameras").and_then(Value::as_object_mut) {
                     cameras.retain(|camera, _| !hidden.contains(camera));
                 }
             }
             "events.activity" => {
-                if let Some(cameras) = answer["cameras"].as_object_mut() {
+                if let Some(cameras) = answer.get_mut("cameras").and_then(Value::as_object_mut) {
                     cameras.retain(|camera, _| !hidden.contains(camera));
                 }
-                if let Some(cameras) = answer["plugins"]["cameras"].as_object_mut() {
+                if let Some(cameras) = answer
+                    .get_mut("plugins")
+                    .and_then(|inner| inner.get_mut("cameras"))
+                    .and_then(Value::as_object_mut)
+                {
                     cameras.retain(|camera, _| !hidden.contains(camera));
                 }
             }
             "events.get" | "events.bookmark" | "events.update_bookmark" => {
                 let event = if answer.get("event").is_some() {
-                    &answer["event"]
+                    answer.at("event")
                 } else {
                     &answer
                 };
@@ -212,15 +218,17 @@ impl RemoteConfig {
                 let principal = params
                     .get("_portal_viewer")
                     .ok_or("Authenticated portal viewer context is missing")?;
-                let id = principal["id"]
+                let id = principal
+                    .at("id")
                     .as_str()
                     .filter(|id| uuid::Uuid::parse_str(id).is_ok())
                     .ok_or("Invalid portal viewer")?;
-                let tenant = principal["tenant_id"]
+                let tenant = principal
+                    .at("tenant_id")
                     .as_str()
                     .filter(|id| uuid::Uuid::parse_str(id).is_ok())
                     .ok_or("Invalid portal tenant")?;
-                let role = match principal["role"].as_str() {
+                let role = match principal.at("role").as_str() {
                     Some("owner" | "admin") => "admin",
                     Some("viewer") => "viewer",
                     _ => return Err("Invalid portal viewer role".into()),
@@ -260,24 +268,27 @@ impl RemoteConfig {
                     .clamp(1, 200);
                 request.insert("limit".into(), limit.into());
                 let mut answer = self.call("events.list", Value::Object(request)).await?;
-                if let Some(events) = answer["events"].as_array_mut() {
+                if let Some(events) = answer.get_mut("events").and_then(Value::as_array_mut) {
                     for event in events {
                         trim_event(event);
                     }
                 }
-                answer["boot"] = cursor["boot"].clone();
-                answer["seq"] = cursor["seq"].clone();
+                answer.set("boot", cursor.at("boot").clone());
+                answer.set("seq", cursor.at("seq").clone());
                 Ok(answer)
             }
             "events.wait" => {
                 let mut answer = self.call("events.wait", json!({"boot":params.get("boot"), "after":params.get("after"), "timeout_ms":0})).await?;
-                if let Some(notices) = answer["notices"].as_array_mut() {
+                if let Some(notices) = answer.get_mut("notices").and_then(Value::as_array_mut) {
                     notices.truncate(200);
                     for notice in notices.iter_mut() {
-                        trim_event(&mut notice["event"]);
+                        if let Some(event) = notice.get_mut("event") {
+                            trim_event(event);
+                        }
                     }
                     if let Some(last) = notices.last() {
-                        answer["seq"] = last["seq"].clone();
+                        let seq = last.at("seq").clone();
+                        answer.set("seq", seq);
                     }
                 }
                 Ok(answer)
@@ -299,7 +310,7 @@ impl RemoteConfig {
                 // role travels outside the browser's envelope).
                 if params.get("plugins") == Some(&Value::Bool(true)) && portal_manager(params) {
                     if let Ok(plugins) = self.call("plugins.cameras", json!({})).await {
-                        answer["plugins"] = plugins;
+                        answer.set("plugins", plugins);
                     }
                 }
                 Ok(answer)
@@ -313,11 +324,11 @@ impl RemoteConfig {
                         .call("events.get", json!({"id":params.get("id")}))
                         .await?;
                     let event = if event.get("event").is_some() {
-                        &event["event"]
+                        event.at("event")
                     } else {
                         &event
                     };
-                    self.check_shown(event["camera_id"].as_str()).await?;
+                    self.check_shown(event.at("camera_id").as_str()).await?;
                 }
                 self.call("events.thumbnail", json!({"id":params.get("id")}))
                     .await
@@ -358,7 +369,7 @@ impl RemoteConfig {
                     .and_then(Value::as_i64)
                     .ok_or("Missing 'id'")?;
                 let event = self.call("events.get", json!({"id": id})).await?;
-                if event["kind"] != "bookmark" {
+                if event.at("kind") != "bookmark" {
                     return Err("only bookmarks can be deleted from the web portal".into());
                 }
                 self.call("events.delete", json!({"ids": [id]})).await
@@ -456,11 +467,12 @@ impl RemoteConfig {
             .dispatch(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
             .await;
         match response.get("error") {
-            Some(error) => Err(error["message"]
+            Some(error) => Err(error
+                .at("message")
                 .as_str()
                 .unwrap_or("request failed")
                 .to_owned()),
-            None => Ok(response["result"].clone()),
+            None => Ok(response.at("result").clone()),
         }
     }
 
@@ -469,9 +481,9 @@ impl RemoteConfig {
         let policies = self.call("recording.policy_status", json!({})).await?;
         if let Some(cameras) = cameras.as_array_mut() {
             for camera in cameras {
-                let id = camera["id"].as_str().unwrap_or_default().to_owned();
+                let id = camera.at("id").as_str().unwrap_or_default().to_owned();
                 if let Some(policy) = policies.get(&id) {
-                    camera["recording_policy_status"] = policy.clone();
+                    camera.set("recording_policy_status", policy.clone());
                 }
             }
         }
@@ -501,7 +513,7 @@ impl RemoteConfig {
             for row in rows {
                 let (id, kind, detail) = row.map_err(|e| e.to_string())?;
                 let entry = if kind == "object" { json!({"kind":kind,"detail":detail}) } else { json!({"kind":kind}) };
-                if let Some(going_on) = cameras.get_mut(&id).and_then(|camera| camera["going_on"].as_array_mut()) {
+                if let Some(going_on) = cameras.get_mut(&id).and_then(|camera| camera.get_mut("going_on").and_then(Value::as_array_mut)) {
                     if !going_on.contains(&entry) && going_on.len() < GOING_ON_PER_CAMERA { going_on.push(entry); }
                 }
             }
@@ -537,11 +549,12 @@ impl RemoteConfig {
                     continue;
                 };
                 let event = if event.get("event").is_some() {
-                    &event["event"]
+                    event.at("event")
                 } else {
                     &event
                 };
-                if event["camera_id"]
+                if event
+                    .at("camera_id")
                     .as_str()
                     .is_some_and(|camera| hidden.contains(camera))
                 {
@@ -552,7 +565,7 @@ impl RemoteConfig {
                 Ok(picture) => picture,
                 Err(_) => json!({ "available": false }),
             };
-            let size = picture["jpeg_b64"].as_str().map_or(0, str::len);
+            let size = picture.at("jpeg_b64").as_str().map_or(0, str::len);
             if !images.is_empty() && used + size > THUMBNAIL_BYTES {
                 more.push(id);
                 continue;
@@ -606,7 +619,7 @@ impl RemoteConfig {
             let answer = self
                 .call("events.acknowledge", json!({"ids":ids,"acknowledged":true}))
                 .await?;
-            changed += answer["changed"].as_u64().unwrap_or(0);
+            changed += answer.at("changed").as_u64().unwrap_or(0);
         }
         Ok(json!({"changed":changed}))
     }
@@ -639,14 +652,24 @@ impl RemoteConfig {
         let mut answer = self.call(method, Value::Object(request)).await?;
         match method {
             "camera.discovery.interfaces" => {
-                for iface in answer["interfaces"].as_array_mut().into_iter().flatten() {
+                for iface in answer
+                    .get_mut("interfaces")
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
                     if let Some(fields) = iface.as_object_mut() {
                         fields.remove("address");
                     }
                 }
             }
             "camera.discovery.profiles" => {
-                for stream in answer["streams"].as_array_mut().into_iter().flatten() {
+                for stream in answer
+                    .get_mut("streams")
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
                     if let Some(fields) = stream.as_object_mut() {
                         fields.remove("url");
                     }
@@ -664,9 +687,9 @@ impl RemoteConfig {
         // where there is a desktop to show them on.
         let headless = self.state.read().await.headless();
         Ok(json!({
-            "site_name": config["site_name"],
-            "recording": config["recording"],
-            "events": config["events"],
+            "site_name": config.at("site_name"),
+            "recording": config.at("recording"),
+            "events": config.at("events"),
             "headless": headless,
         }))
     }
@@ -707,7 +730,7 @@ impl RemoteConfig {
         if !camera.contains_key("id") {
             camera.insert("id".into(), uuid::Uuid::new_v4().to_string().into());
         }
-        check_camera_id(&camera["id"])?;
+        check_camera_id(camera.get("id").unwrap_or(&Value::Null))?;
         check_network_addresses(&Value::Object(camera.clone()))?;
         if local_storage_path(&camera).is_some() {
             return Err(not_remote("a per-camera recording folder"));
@@ -846,10 +869,12 @@ fn trim_event(event: &mut Value) {
 }
 
 fn trim_event_detail(event: &mut Value) {
-    let score = event["score"]
+    let score = event
+        .at("score")
         .as_f64()
         .filter(|score| (0.0..=1.0).contains(score));
-    let zones: Vec<String> = event["zones"]
+    let zones: Vec<String> = event
+        .at("zones")
         .as_array()
         .map(|zones| {
             zones
@@ -864,12 +889,13 @@ fn trim_event_detail(event: &mut Value) {
     let names: serde_json::Map<String, Value> = zones
         .iter()
         .filter_map(|id| {
-            event["zone_names"][id]
+            event.at("zone_names")[id]
                 .as_str()
                 .map(|name| (id.clone(), Value::String(name.chars().take(128).collect())))
         })
         .collect();
-    let bbox = event["bbox"]
+    let bbox = event
+        .at("bbox")
         .as_array()
         .filter(|bbox| {
             bbox.len() == 4
@@ -881,10 +907,10 @@ fn trim_event_detail(event: &mut Value) {
         })
         .cloned();
     trim_event(event);
-    event["score"] = json!(score);
-    event["zones"] = json!(zones);
-    event["zone_names"] = Value::Object(names);
-    event["bbox"] = json!(bbox);
+    event.set("score", json!(score));
+    event.set("zones", json!(zones));
+    event.set("zone_names", Value::Object(names));
+    event.set("bbox", json!(bbox));
 }
 
 /// A PTZ request from the portal: only the fields its method takes, and an

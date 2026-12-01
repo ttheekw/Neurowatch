@@ -46,7 +46,7 @@ pub async fn check(address: Ipv4Addr, port: u16) -> Option<RtspDevice> {
             if n == 0 {
                 break;
             }
-            reply.extend_from_slice(&buf[..n]);
+            reply.extend_from_slice(buf.get(..n).unwrap_or_default());
             if reply.windows(4).any(|w| w == b"\r\n\r\n") {
                 break;
             }

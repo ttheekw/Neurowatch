@@ -5,7 +5,7 @@ const DAY: usize = 1440;
 const WEEK: usize = DAY * 7;
 
 pub fn minute_of_day(value: &str) -> Result<usize, &'static str> {
-    if value.len() != 5 || value.as_bytes()[2] != b':' {
+    if value.len() != 5 || value.as_bytes().get(2) != Some(&b':') {
         return Err("Use HH:MM times");
     }
     let (hour, minute) = value.split_at(2);
@@ -48,10 +48,13 @@ fn grid(rules: &[ScheduleRule]) -> Result<Vec<Option<RecordingMode>>, &'static s
             let start = if end == start { 0 } else { start };
             for offset in 0..duration {
                 let i = (usize::from(*day) * DAY + start + offset) % WEEK;
-                if slots[i].is_some() {
+                let Some(slot) = slots.get_mut(i) else {
+                    return Err("Schedule windows overlap");
+                };
+                if slot.is_some() {
                     return Err("Schedule windows overlap");
                 }
-                slots[i] = Some(rule.mode);
+                *slot = Some(rule.mode);
             }
         }
     }
@@ -177,8 +180,9 @@ pub fn next_change(
     }
     let slots = grid(rules)?;
     let current = usize::from(day) * DAY + minute;
-    let mode = slots[current].unwrap_or(default);
-    Ok((1..=WEEK).find(|offset| slots[(current + offset) % WEEK].unwrap_or(default) != mode))
+    let at = |index: usize| slots.get(index).copied().flatten().unwrap_or(default);
+    let mode = at(current);
+    Ok((1..=WEEK).find(|offset| at((current + offset) % WEEK) != mode))
 }
 
 pub fn effective_mode(
@@ -193,7 +197,11 @@ pub fn effective_mode(
     if rules.is_empty() {
         return Ok(default);
     }
-    Ok(grid(rules)?[usize::from(weekday) * DAY + minute].unwrap_or(default))
+    Ok(grid(rules)?
+        .get(usize::from(weekday) * DAY + minute)
+        .copied()
+        .flatten()
+        .unwrap_or(default))
 }
 
 /// Conservative closed boundaries keep adjacent files when an event lands

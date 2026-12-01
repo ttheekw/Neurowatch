@@ -82,7 +82,11 @@ fn run(hubs: &StreamHubs, source: &CameraConfig, label: &str, stop: &AtomicBool)
         if started.elapsed() > Duration::from_secs(60) {
             failures = 0;
         }
-        let wait = BACKOFF[failures.min(BACKOFF.len() - 1)];
+        let wait = BACKOFF
+            .get(failures)
+            .or(BACKOFF.last())
+            .copied()
+            .unwrap_or(Duration::from_secs(30));
         failures += 1;
         let until = Instant::now() + wait;
         while Instant::now() < until {

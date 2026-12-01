@@ -9,6 +9,9 @@ repository.workspace   = true
 publish.workspace      = true
 rust-version.workspace = true
 
+# The hosted server is not linked into the recorder: no crash-pattern lints.
+[lints]
+
 [lib]
 name = "nw_api"
 path = "src/lib.rs"

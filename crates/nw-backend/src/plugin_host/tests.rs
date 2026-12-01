@@ -1,5 +1,14 @@
 //! A session against a fake plugin on a Unix socket, fed by a local camera
 //! file through a real stream hub.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented
+)] // test code
 use super::session::{self, Context};
 use super::{Desired, DesiredBinding, PluginHost};
 use crate::events::EventHub;

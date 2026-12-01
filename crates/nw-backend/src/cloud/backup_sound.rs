@@ -86,13 +86,16 @@ impl SoundPath {
             SoundPath::Aac { adts: true, format } => {
                 let mut frames = Vec::new();
                 let mut at = 0;
-                while let Some((header, length, config)) = adts_header(&map[at..]) {
+                while let Some((header, length, config)) = map.get(at..).and_then(adts_header) {
                     if format.is_none() {
                         *format = Some(config);
                     }
+                    let Some(data) = map.get(at + header..at + length) else {
+                        break;
+                    };
                     frames.push(SoundFrame {
                         time_us: unit.arrived_us,
-                        data: map[at + header..at + length].to_vec(),
+                        data: data.to_vec(),
                     });
                     at += length;
                 }
@@ -116,21 +119,24 @@ fn aac_format(config: &[u8], rate: u32, channels: u8) -> TrackFormat {
 
 /// ADTS frame at the start of `data`: (header length, frame length, format).
 fn adts_header(data: &[u8]) -> Option<(usize, usize, TrackFormat)> {
-    if data.len() < 7 || data[0] != 0xff || data[1] & 0xf0 != 0xf0 {
+    let [sync, flags, second, third, fourth, fifth, ..] = *data else {
+        return None;
+    };
+    if sync != 0xff || flags & 0xf0 != 0xf0 {
         return None;
     }
-    let header = if data[1] & 1 == 1 { 7 } else { 9 };
+    let header = if flags & 1 == 1 { 7 } else { 9 };
     let length =
-        (usize::from(data[3] & 3) << 11) | (usize::from(data[4]) << 3) | usize::from(data[5] >> 5);
+        (usize::from(third & 3) << 11) | (usize::from(fourth) << 3) | usize::from(fifth >> 5);
     if length <= header || length > data.len() {
         return None;
     }
     const RATES: [u32; 13] = [
         96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
     ];
-    let object = u16::from(data[2] >> 6) + 1;
-    let index = (data[2] >> 2) & 0xf;
-    let channels = (u16::from(data[2] & 1) << 2) | u16::from(data[3] >> 6);
+    let object = u16::from(second >> 6) + 1;
+    let index = (second >> 2) & 0xf;
+    let channels = (u16::from(second & 1) << 2) | u16::from(third >> 6);
     let rate = *RATES.get(usize::from(index))?;
     let config = ((object << 11) | (u16::from(index) << 7) | (channels << 3)).to_be_bytes();
     Some((header, length, aac_format(&config, rate, channels as u8)))

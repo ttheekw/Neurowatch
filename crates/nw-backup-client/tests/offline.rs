@@ -3,6 +3,15 @@
 //! meanwhile (in memory, then in the outage folder across a restart). The
 //! sessions themselves are tested against the real ingest in its own
 //! repository.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented
+)] // test code
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

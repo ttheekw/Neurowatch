@@ -19,6 +19,7 @@ use crate::pipeline;
 use crate::playback::handler::PlaybackHandler;
 use crate::stats::PerformanceAggregator;
 use crate::viewer::ViewerManager;
+use nw_core::json::ValueExt;
 
 /// Desktop view leases: default, shortest and longest lifetimes.
 const VIEW_LEASE_DEFAULT_MS: u64 = 10_000;
@@ -26,7 +27,8 @@ const VIEW_LEASE_MIN_MS: u64 = 2_000;
 const VIEW_LEASE_MAX_MS: u64 = 60_000;
 
 fn view_client_id(params: &Value) -> Result<String, RpcError> {
-    params["client_id"]
+    params
+        .at("client_id")
         .as_str()
         .filter(|id| !id.is_empty() && id.len() <= 128)
         .map(str::to_owned)
@@ -193,9 +195,9 @@ impl RpcHandler {
     }
 
     pub async fn dispatch_from(&self, req: &Value, transport: IpcTransport) -> Value {
-        let method = req["method"].as_str().unwrap_or("");
-        let params = &req["params"];
-        let id = &req["id"];
+        let method = req.at("method").as_str().unwrap_or("");
+        let params = &req.at("params");
+        let id = &req.at("id");
 
         tracing::debug!(method = %method, "IPC command received");
 
@@ -223,7 +225,8 @@ impl RpcHandler {
             m if m.starts_with("camera.discovery.") => self.discovery_dispatch(m, params).await,
             m if m.starts_with("ptz.") => {
                 async {
-                    let id = params["camera_id"]
+                    let id = params
+                        .at("camera_id")
                         .as_str()
                         .ok_or_else(|| RpcError::invalid_params("Missing camera_id"))?;
                     let (camera, ptz, hub) = {
@@ -277,7 +280,7 @@ impl RpcHandler {
                 tracing::warn!(method = %method, code = e.code, error = %e.message, "IPC error response sent");
                 let mut error = json!({"code": e.code, "message": e.message});
                 if let Some(data) = &e.data {
-                    error["data"] = data.clone();
+                    error.set("data", data.clone());
                 }
                 json!({"jsonrpc":"2.0","id":id,"error":error})
             }
@@ -289,11 +292,11 @@ impl RpcHandler {
     /// left out of what it returns (see [`crate::accounts::access`]).
     pub async fn dispatch_gated(&self, mut req: Value, transport: IpcTransport) -> Value {
         use crate::accounts::access;
-        let method = req["method"].as_str().unwrap_or("").to_owned();
-        if let Some(params) = req["params"].as_object_mut() {
+        let method = req.at("method").as_str().unwrap_or("").to_owned();
+        if let Some(params) = req.get_mut("params").and_then(Value::as_object_mut) {
             params.remove("_nw_web_viewer");
         }
-        let id = req["id"].clone();
+        let id = req.at("id").clone();
         let refuse = |code: i64, message: String| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
         // Status reads need no sign-in (the tray shows them), but a signed-in
         // camera-limited user sees only their own cameras in them.
@@ -301,14 +304,16 @@ impl RpcHandler {
         let session = {
             let st = self.state.read().await;
             if st.config.accounts.enabled && access::open(&method) {
-                status_viewer = req["session"]
+                status_viewer = req
+                    .at("session")
                     .as_str()
                     .and_then(|token| st.sessions.session(&st.config.accounts, token));
                 None
             } else if !st.config.accounts.enabled {
                 None
             } else {
-                match req["session"]
+                match req
+                    .at("session")
                     .as_str()
                     .and_then(|token| st.sessions.session(&st.config.accounts, token))
                 {
@@ -318,7 +323,7 @@ impl RpcHandler {
             }
         };
         if (method == "plugins.pages" || method.starts_with("plugins.web."))
-            && !req["params"].is_object()
+            && !req.at("params").is_object()
         {
             return refuse(-32602, "Plugin page parameters must be an object".into());
         }
@@ -338,14 +343,18 @@ impl RpcHandler {
                 format!("Your account ({}) may not do this", session.role.label()),
             );
         }
-        if let Err(message) = access::check_cameras(&session, &method, &mut req["params"]) {
+        if let Err(message) = access::check_cameras(
+            &session,
+            &method,
+            req.get_mut("params").unwrap_or(&mut Value::Null),
+        ) {
             return refuse(NOT_ALLOWED, message);
         }
         if matches!(method.as_str(), "talk.stop" | "talk.renew") && !session.cameras.is_empty() {
             // The session being stopped or renewed belongs to a camera: a
             // limited user may touch only talks on their own cameras.
             let talk = Arc::clone(&self.state.read().await.talk);
-            let client = req["params"]["client_id"].as_str().unwrap_or("");
+            let client = req.at("params").at("client_id").as_str().unwrap_or("");
             if let Some((camera_id, talker)) = talk.status() {
                 if talker == client && !session.sees(&camera_id) {
                     return refuse(NOT_ALLOWED, format!("you may not use camera '{camera_id}'"));
@@ -354,20 +363,20 @@ impl RpcHandler {
         }
         if let Err(error) = self
             .events
-            .authorize_ids(&session, &method, &req["params"])
+            .authorize_ids(&session, &method, req.at("params"))
             .await
         {
             return refuse(i64::from(error.code), error.message);
         }
         if let Err(error) = self
             .export
-            .authorize_job(&session, &method, &req["params"])
+            .authorize_job(&session, &method, req.at("params"))
             .await
         {
             return refuse(i64::from(error.code), error.message);
         }
         if method == "plugins.pages" || method.starts_with("plugins.web.") {
-            req["params"]["_nw_web_viewer"] = json!(crate::plugin_host::web::Viewer {
+            let viewer = json!(crate::plugin_host::web::Viewer {
                 user: format!("local:{}", session.username),
                 role: match session.role {
                     crate::accounts::Role::Admin => "admin",
@@ -376,8 +385,11 @@ impl RpcHandler {
                 }
                 .into(),
                 cameras: session.cameras.clone(),
-                session: req["session"].as_str().map(str::to_owned),
+                session: req.at("session").as_str().map(str::to_owned),
             });
+            if let Some(params) = req.get_mut("params") {
+                params.set("_nw_web_viewer", viewer);
+            }
         }
         let mut response = self.dispatch_from(&req, transport).await;
         if let Some(result) = response.get_mut("result") {
@@ -398,7 +410,8 @@ impl RpcHandler {
     async fn talk_dispatch(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
         let talk = Arc::clone(&self.state.read().await.talk);
         let client = || {
-            params["client_id"]
+            params
+                .at("client_id")
                 .as_str()
                 .filter(|id| !id.is_empty() && id.len() <= 64)
                 .ok_or_else(|| RpcError::invalid_params("Missing 'client_id'"))
@@ -406,14 +419,15 @@ impl RpcHandler {
         match method {
             "talk.start" => {
                 let client_id = client()?;
-                let source = match params["source"].as_str().unwrap_or("microphone") {
+                let source = match params.at("source").as_str().unwrap_or("microphone") {
                     "microphone" => crate::talk::TalkSource::Microphone,
                     "tone" => crate::talk::TalkSource::Tone,
                     _ => return Err(RpcError::invalid_params("'source' is microphone or tone")),
                 };
                 let (camera, headless) = {
                     let st = self.state.read().await;
-                    let id = params["camera_id"]
+                    let id = params
+                        .at("camera_id")
                         .as_str()
                         .ok_or_else(|| RpcError::invalid_params("Missing 'camera_id'"))?;
                     let camera = st
@@ -439,7 +453,8 @@ impl RpcHandler {
             "talk.probe" => {
                 let camera = {
                     let st = self.state.read().await;
-                    let id = params["camera_id"]
+                    let id = params
+                        .at("camera_id")
                         .as_str()
                         .ok_or_else(|| RpcError::invalid_params("Missing 'camera_id'"))?;
                     st.config
@@ -592,7 +607,8 @@ impl RpcHandler {
     }
 
     async fn camera_remove(&self, params: &Value) -> Result<Value, RpcError> {
-        let id = params["id"]
+        let id = params
+            .at("id")
             .as_str()
             .ok_or_else(|| RpcError::invalid_params("Missing 'id'"))?
             .to_string();
@@ -676,7 +692,8 @@ impl RpcHandler {
     }
 
     async fn camera_test(&self, params: &Value) -> Result<Value, RpcError> {
-        let url = params["url"]
+        let url = params
+            .at("url")
             .as_str()
             .ok_or_else(|| RpcError::invalid_params("Missing 'url'"))?;
 
@@ -686,9 +703,9 @@ impl RpcHandler {
         // other test reads the stream's format without decoding.
         self.test_stream(
             url,
-            params["username"].as_str(),
-            params["password_b64"].as_str(),
-            params["preview"].as_bool().unwrap_or(false),
+            params.at("username").as_str(),
+            params.at("password_b64").as_str(),
+            params.at("preview").as_bool().unwrap_or(false),
         )
         .await
     }
@@ -767,9 +784,15 @@ impl RpcHandler {
         // Settings a client does not edit here (`motion.configure`, the ONVIF
         // service found later) stay unless the request carries them.
         if params.get("motion").is_none() {
-            cam.motion = st.config.cameras[idx].motion.clone();
+            if let Some(old) = st.config.cameras.get(idx) {
+                cam.motion = old.motion.clone();
+            }
         }
-        let old = &st.config.cameras[idx];
+        let old = st
+            .config
+            .cameras
+            .get(idx)
+            .ok_or_else(|| RpcError::invalid_params("Camera not found"))?;
         // The wall layout (`camera.set_positions`) places cameras; editing one
         // never moves it (the camera dialog sends none, which put the edited
         // camera last on the wall).
@@ -783,10 +806,15 @@ impl RpcHandler {
             for (key, value) in changes {
                 if key == "local" && value.is_object() {
                     for (key, value) in value.as_object().into_iter().flatten() {
-                        recording["local"][key] = value.clone();
+                        if let Some(local) = recording
+                            .as_object_mut()
+                            .map(|fields| fields.entry("local").or_insert(Value::Null))
+                        {
+                            local.set(key, value.clone());
+                        }
                     }
                 } else {
-                    recording[key] = value.clone();
+                    recording.set(key, value.clone());
                 }
             }
         }
@@ -801,7 +829,7 @@ impl RpcHandler {
         } else if let (Some(endpoint), Some(saved)) = (cam.onvif.as_mut(), old.onvif.as_ref()) {
             // Clients that do not know the setting (older desktops, portals)
             // send an `onvif` object without it: they keep the user's choice.
-            if params["onvif"].get("allow_password_text").is_none() {
+            if params.at("onvif").get("allow_password_text").is_none() {
                 endpoint.allow_password_text = saved.allow_password_text;
             }
         }
@@ -831,7 +859,9 @@ impl RpcHandler {
             // A policy-only edit needs the scheduler, not a new connection.
             // Persist first so a failed Save leaves memory and ingest alone.
             let mut next = st.config.clone();
-            next.cameras[idx] = cam.clone();
+            if let Some(slot) = next.cameras.get_mut(idx) {
+                *slot = cam.clone();
+            }
             next.save(&st.config_path)
                 .map_err(|e| RpcError::internal(e.to_string()))?;
             st.config = next;
@@ -841,7 +871,9 @@ impl RpcHandler {
         tracing::info!(cam_id = %cam.id, name = %cam.name, "Camera updated");
         st.stop_supervisor(&cam.id);
         st.clear_live_stream(&cam.id);
-        st.config.cameras[idx] = cam.clone();
+        if let Some(slot) = st.config.cameras.get_mut(idx) {
+            *slot = cam.clone();
+        }
         st.spawn_supervisor(&cam);
         st.save_config()
             .map_err(|e| RpcError::internal(e.to_string()))?;
@@ -850,10 +882,11 @@ impl RpcHandler {
 
     /// Legacy main/sub switch; `camera.set_stream` also selects listed streams.
     async fn camera_set_quality(&self, params: &Value) -> Result<Value, RpcError> {
-        let id = params["id"]
+        let id = params
+            .at("id")
             .as_str()
             .ok_or_else(|| RpcError::invalid_params("Missing 'id'"))?;
-        let selector = if params["sub"].as_bool().unwrap_or(false) {
+        let selector = if params.at("sub").as_bool().unwrap_or(false) {
             nw_core::camera::SUB_STREAM
         } else {
             nw_core::camera::MAIN_STREAM
@@ -868,10 +901,12 @@ impl RpcHandler {
     /// Live-view stream for one camera: `{"id", "stream"}` where `stream` is
     /// `"main"`, `"sub"` or a stream id from the camera's `streams`.
     async fn camera_set_stream(&self, params: &Value) -> Result<Value, RpcError> {
-        let id = params["id"]
+        let id = params
+            .at("id")
             .as_str()
             .ok_or_else(|| RpcError::invalid_params("Missing 'id'"))?;
-        let stream = params["stream"]
+        let stream = params
+            .at("stream")
             .as_str()
             .ok_or_else(|| RpcError::invalid_params("Missing 'stream'"))?;
 
@@ -899,7 +934,8 @@ impl RpcHandler {
     /// live on this computer's audio output, for as long as the lease.
     async fn view_update(&self, params: &Value) -> Result<Value, RpcError> {
         let client_id = view_client_id(params)?;
-        let cameras = params["camera_ids"]
+        let cameras = params
+            .at("camera_ids")
             .as_array()
             .ok_or_else(|| RpcError::invalid_params("Missing 'camera_ids'"))?
             .iter()
@@ -907,12 +943,13 @@ impl RpcHandler {
             .collect::<Option<std::collections::HashSet<_>>>()
             .ok_or_else(|| RpcError::invalid_params("'camera_ids' must be strings"))?;
         let ttl = std::time::Duration::from_millis(
-            params["ttl_ms"]
+            params
+                .at("ttl_ms")
                 .as_u64()
                 .unwrap_or(VIEW_LEASE_DEFAULT_MS)
                 .clamp(VIEW_LEASE_MIN_MS, VIEW_LEASE_MAX_MS),
         );
-        let listen = match &params["audio_camera_id"] {
+        let listen = match &params.at("audio_camera_id") {
             Value::Null => None,
             Value::String(id) if !id.is_empty() => Some(id.clone()),
             _ => {
@@ -1039,18 +1076,26 @@ impl RpcHandler {
         };
         let mut value =
             serde_json::to_value(snap).map_err(|e| RpcError::internal(e.to_string()))?;
-        value["video_acceleration"] = acceleration_json(hwaccel);
+        value.set("video_acceleration", acceleration_json(hwaccel));
         // Additive runtime details, like desktop_decoders below. Keep the
         // shared snapshot's existing Rust construction contract compatible
         // with external extensions as well as older JSON consumers.
         // Analytics processes own their decoding; only desktop views decode here.
-        value["desktop_decoders"] = json!(views + self.viewer_manager.session_count());
+        value.set(
+            "desktop_decoders",
+            json!(views + self.viewer_manager.session_count()),
+        );
         crate::streams::diagnostics::with_plugins(&mut streams, &plugin_consumers);
-        value["stream_connections"] =
-            serde_json::to_value(streams).map_err(|e| RpcError::internal(e.to_string()))?;
+        value.set(
+            "stream_connections",
+            serde_json::to_value(streams).map_err(|e| RpcError::internal(e.to_string()))?,
+        );
         // Per binding (with the camera's local id) for the desktop; the rows carry them per stream.
-        value["plugin_stream_consumers"] = serde_json::to_value(plugin_consumers)
-            .map_err(|e| RpcError::internal(e.to_string()))?;
+        value.set(
+            "plugin_stream_consumers",
+            serde_json::to_value(plugin_consumers)
+                .map_err(|e| RpcError::internal(e.to_string()))?,
+        );
         Ok(value)
     }
 
@@ -1060,11 +1105,12 @@ impl RpcHandler {
             .ok_or_else(|| RpcError::invalid_params("Expected array"))?;
         let mut st = self.state.write().await;
         for entry in entries {
-            let id = entry["id"]
+            let id = entry
+                .at("id")
                 .as_str()
                 .ok_or_else(|| RpcError::invalid_params("Missing 'id' in entry"))?;
             if let Some(cam) = st.config.cameras.iter_mut().find(|c| c.id == id) {
-                let wp = &entry["wall_position"];
+                let wp = &entry.at("wall_position");
                 if wp.is_object() {
                     let field = |key: &str, default: u32| {
                         wp[key]
@@ -1096,7 +1142,7 @@ impl RpcHandler {
 /// are left out of answers.
 impl RpcHandler {
     async fn discovery_dispatch(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
-        let from_portal = params["_portal"].as_bool().unwrap_or(false);
+        let from_portal = params.at("_portal").as_bool().unwrap_or(false);
         let text = |key: &str| {
             params[key]
                 .as_str()
@@ -1161,8 +1207,8 @@ impl RpcHandler {
             "camera.discovery.profiles" => {
                 let credentials = text("username").map(|username| discovery::onvif::Credentials {
                     username: username.to_owned(),
-                    password: decode_password(params["password_b64"].as_str()),
-                    allow_password_text: params["allow_password_text"].as_bool() == Some(true),
+                    password: decode_password(params.at("password_b64").as_str()),
+                    allow_password_text: params.at("allow_password_text").as_bool() == Some(true),
                 });
                 let cameras = self.state.read().await.config.cameras.clone();
                 let (candidate, streams, main, sub) = self
@@ -1202,7 +1248,7 @@ impl RpcHandler {
                         text("name"),
                     )
                     .map_err(failed)?;
-                camera.recording.local.enabled = params["record"].as_bool().unwrap_or(false);
+                camera.recording.local.enabled = params.at("record").as_bool().unwrap_or(false);
                 let added = self.add_camera(camera).await?;
                 self.discovery.forget_credentials(candidate_id);
                 Ok(added)
@@ -1215,8 +1261,14 @@ impl RpcHandler {
 /// What a failed camera test tells the operator: a refused password in plain
 /// words (GStreamer says "Unauthorized: ../gst/rtsp/gstrtspsrc.c(7071): …").
 fn test_failure_message(error: String) -> String {
+    let lower = error.to_ascii_lowercase();
     if pipeline::supervisor::refused_credentials(&error) {
         "The camera refused the username or password. Check them and try again.".into()
+    } else if lower.contains("failed to connect")
+        || lower.contains("could not open resource for reading and writing")
+        || lower.contains("connection refused")
+    {
+        "Nothing answered at that address. Check the camera's address and port, and that it is switched on and on this network.".into()
     } else {
         error
     }
@@ -1275,23 +1327,32 @@ fn acceleration_value(
         return value;
     }
     if gpu_pending {
-        value["reason"] = json!(crate::pipeline::hwaccel::GPU_NOT_ACCESSIBLE);
-        value["reason_code"] = json!("GPU_NOT_ACCESSIBLE");
+        value.set(
+            "reason",
+            json!(crate::pipeline::hwaccel::GPU_NOT_ACCESSIBLE),
+        );
+        value.set("reason_code", json!("GPU_NOT_ACCESSIBLE"));
     } else if let Some(missing) = missing_driver {
-        value["reason"] = json!(missing.reason);
-        value["reason_code"] = json!(missing.reason_code);
-        value["cause"] = json!(missing.cause.id());
-        value["gpu"] = json!({
-            "vendor": missing.vendor.name(),
-            "kernel_driver": missing.kernel_driver,
-            "render_node": missing.render_node.display().to_string(),
-            "va_driver": missing.va_driver,
-        });
-        value["suggested_packages"] = json!({
-            "deb": missing.packages.deb,
-            "rpm": missing.packages.rpm,
-            "arch": missing.packages.arch,
-        });
+        value.set("reason", json!(missing.reason));
+        value.set("reason_code", json!(missing.reason_code));
+        value.set("cause", json!(missing.cause.id()));
+        value.set(
+            "gpu",
+            json!({
+                "vendor": missing.vendor.name(),
+                "kernel_driver": missing.kernel_driver,
+                "render_node": missing.render_node.display().to_string(),
+                "va_driver": missing.va_driver,
+            }),
+        );
+        value.set(
+            "suggested_packages",
+            json!({
+                "deb": missing.packages.deb,
+                "rpm": missing.packages.rpm,
+                "arch": missing.packages.arch,
+            }),
+        );
     }
     value
 }
@@ -1300,13 +1361,19 @@ fn acceleration_value(
 /// and the hardware decoders Settings can offer (additive fields).
 fn add_decoder_choice(value: &mut Value) {
     use crate::pipeline::hwaccel;
-    value["decoder_preference"] = json!(hwaccel::applied_preference().unwrap_or_default().id());
-    value["available_decoders"] = hwaccel::available_decoders()
-        .iter()
-        .map(|family| json!({ "id": family.preference().id(), "label": family.label() }))
-        .collect();
+    value.set(
+        "decoder_preference",
+        json!(hwaccel::applied_preference().unwrap_or_default().id()),
+    );
+    value.set(
+        "available_decoders",
+        hwaccel::available_decoders()
+            .iter()
+            .map(|family| json!({ "id": family.preference().id(), "label": family.label() }))
+            .collect(),
+    );
     if let Some(warning) = hwaccel::preference_warning() {
-        value["decoder_preference_warning"] = json!(warning);
+        value.set("decoder_preference_warning", json!(warning));
     }
 }
 
@@ -2986,5 +3053,12 @@ mod test_message_tests {
             "The camera refused the username or password. Check them and try again."
         );
         assert_eq!(test_failure_message("timed out".into()), "timed out");
+    }
+
+    #[test]
+    fn an_address_nothing_answers_on_is_said_in_plain_words() {
+        // GStreamer's rtspsrc on a closed port.
+        let raw = "Could not open resource for reading and writing.: ../gst/rtsp/gstrtspsrc.c(8273): gst_rtspsrc_retrieve_sdp (): Failed to connect. (Generic error)";
+        assert!(test_failure_message(raw.into()).starts_with("Nothing answered at that address."));
     }
 }

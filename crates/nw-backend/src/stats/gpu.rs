@@ -186,14 +186,14 @@ impl GpuMetricsSource for CachedGpuSource {
 pub(crate) fn parse_nvidia_smi(csv: &str) -> Option<GpuMetrics> {
     let first_line = csv.lines().next()?;
     let cols: Vec<&str> = first_line.split(',').map(|s| s.trim()).collect();
-    if cols.len() < 5 {
+    let [name, utilization, used, total, decoder, ..] = cols.as_slice() else {
         return None;
-    }
-    let name = cols[0].to_owned();
-    let utilization_percent = cols[1].parse::<f32>().ok();
-    let memory_used_bytes = cols[2].parse::<u64>().ok().map(|mib| mib * 1024 * 1024);
-    let memory_total_bytes = cols[3].parse::<u64>().ok().map(|mib| mib * 1024 * 1024);
-    let decoder_utilization_percent = cols[4].parse::<f32>().ok();
+    };
+    let name = (*name).to_owned();
+    let utilization_percent = utilization.parse::<f32>().ok();
+    let memory_used_bytes = used.parse::<u64>().ok().map(|mib| mib * 1024 * 1024);
+    let memory_total_bytes = total.parse::<u64>().ok().map(|mib| mib * 1024 * 1024);
+    let decoder_utilization_percent = decoder.parse::<f32>().ok();
     Some(GpuMetrics {
         name,
         source: "nvidia-smi".into(),

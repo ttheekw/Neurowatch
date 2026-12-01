@@ -197,7 +197,10 @@ impl Outbox {
             .map(|(&s, _)| s)
             .collect();
         for seq in in_memory {
-            if self.disk + self.entries[&seq].bytes as u64 > self.budget.disk_bytes {
+            let Some(entry) = self.entries.get(&seq) else {
+                continue;
+            };
+            if self.disk + entry.bytes as u64 > self.budget.disk_bytes {
                 break;
             }
             if let Err(error) = self.spill(seq) {
@@ -406,7 +409,11 @@ impl Outbox {
                 self.give_up(seq, GapReason::OutageFull);
                 continue;
             }
-            while self.disk + self.entries[&seq].bytes as u64 > self.budget.disk_bytes {
+            while self
+                .entries
+                .get(&seq)
+                .is_some_and(|entry| self.disk + entry.bytes as u64 > self.budget.disk_bytes)
+            {
                 let Some(&first) = self.entries.keys().next() else {
                     break;
                 };

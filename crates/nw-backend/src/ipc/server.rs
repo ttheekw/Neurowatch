@@ -10,6 +10,7 @@ use super::handler::IpcTransport;
 use super::handler::RpcHandler;
 use super::token;
 use crate::stats::IpcMetricsRecorder;
+use nw_core::json::ValueExt;
 
 /// With extended debug logging on, requests slower than this are reported:
 /// the desktop app gives up on a reply after a few seconds.
@@ -281,7 +282,7 @@ where
         if line.len() + take > limit {
             anyhow::bail!("IPC request line longer than {limit} bytes");
         }
-        line.extend_from_slice(&chunk[..take]);
+        line.extend_from_slice(chunk.get(..take).unwrap_or_default());
         reader.consume(take + usize::from(found));
         if found {
             break;
@@ -326,8 +327,9 @@ where
             _ => transport,
         };
         // Long polls (`timeout_ms`, e.g. `events.wait`) take long on purpose.
-        let method = (crate::logging::extended() && request["params"]["timeout_ms"].is_null())
-            .then(|| request["method"].as_str().unwrap_or("?").to_owned());
+        let method = (crate::logging::extended()
+            && request.at("params").at("timeout_ms").is_null())
+        .then(|| request.at("method").as_str().unwrap_or("?").to_owned());
         let started = std::time::Instant::now();
         let (response, idle) =
             crate::stats::ipc_metrics::measure_handler(handler.dispatch_gated(request, transport))

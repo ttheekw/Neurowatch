@@ -7,7 +7,9 @@ use crate::messages::Codec;
 pub fn picture_size(codec: Codec, access_unit: &[u8]) -> Option<(u32, u32)> {
     nal_units(access_unit).find_map(|nal| match codec {
         Codec::H264 if nal.first()? & 0x1f == 7 => h264_size(nal),
-        Codec::H265 if nal.len() > 2 && (nal[0] >> 1) & 0x3f == 33 => h265_size(nal),
+        Codec::H265 if nal.len() > 2 && nal.first().is_some_and(|b| (b >> 1) & 0x3f == 33) => {
+            h265_size(nal)
+        }
         _ => None,
     })
 }
@@ -17,10 +19,10 @@ pub fn nal_units(stream: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut rest = stream;
     std::iter::from_fn(move || loop {
         let start = find_start(rest)?;
-        rest = &rest[start..];
-        let end = find_start_code(rest).map_or(rest.len(), |(at, _)| at);
-        let nal = &rest[..end];
-        rest = &rest[end..];
+        let after = rest.get(start..)?;
+        let end = find_start_code(after).map_or(after.len(), |(at, _)| at);
+        let (nal, tail) = after.split_at_checked(end)?;
+        rest = tail;
         let nal = trim_trailing_zeros(nal);
         if !nal.is_empty() {
             return Some(nal);
@@ -36,7 +38,7 @@ fn find_start(stream: &[u8]) -> Option<usize> {
 /// (index, length) of the next 3- or 4-byte start code.
 fn find_start_code(stream: &[u8]) -> Option<(usize, usize)> {
     let at = stream.windows(3).position(|w| w == [0, 0, 1])?;
-    Some(if at > 0 && stream[at - 1] == 0 {
+    Some(if at > 0 && stream.get(at - 1) == Some(&0) {
         (at - 1, 4)
     } else {
         (at, 3)
@@ -45,7 +47,7 @@ fn find_start_code(stream: &[u8]) -> Option<(usize, usize)> {
 
 fn trim_trailing_zeros(nal: &[u8]) -> &[u8] {
     let end = nal.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-    &nal[..end]
+    nal.get(..end).unwrap_or(nal)
 }
 
 /// An SPS's RBSP: emulation prevention bytes (00 00 03) removed.

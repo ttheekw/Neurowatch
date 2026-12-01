@@ -118,3 +118,11 @@ Thumbs.db
 /ui/neurowatch/resources/themes/
 /ui/neurowatch/resources/icons/.gitkeep
 /docs/changelog/
+
+# The core tests' frozen fixture: footage and the throwaway key of a fake node,
+# written by a real 0.2.1 recorder (tests/core/README.md).
+!tests/core/fixtures/**/*.mkv
+!tests/core/fixtures/**/*.key
+
+# Test and CI output (tests/core, CI summaries)
+/reports/

@@ -3,9 +3,11 @@
 
     scripts/release_notes.py v0.2.1 [--changelog CHANGELOG.md]
 
-A prerelease tag (v0.2.1-rc.1) uses its version's section (0.2.1). Exits with an
-error when the changelog has no section for the version, so no release goes out
-without one. Prices are never written here: the downloads page states them.
+A release candidate tag (v0.2.1-rc.1) uses its version's section (0.2.1) and
+says it is a candidate: it is not on the downloads page, only attached to its
+GitHub prerelease. Exits with an error when the changelog has no section for
+the version, so no release goes out without one. Prices are never written
+here: the downloads page states them.
 """
 
 from __future__ import annotations
@@ -49,6 +51,14 @@ def notes(tag: str, changelog: str) -> str:
     if changes is None:
         raise LookupError(
             f"CHANGELOG.md has no section for {version} (add '## {version} (date)' before tagging)"
+        )
+    if tag.strip().lstrip("v") != version:
+        return (
+            f"**Release candidate of NeuroWatch {version}**, for testing before the release. "
+            "It is not on the downloads page and not offered as an update; its files are "
+            "attached below. The release itself follows on the same code once it has been "
+            "checked on real devices.\n\n"
+            f"{changes}\n"
         )
     return (
         f"{changes}\n\n"

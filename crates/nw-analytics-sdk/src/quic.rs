@@ -98,7 +98,10 @@ pub(crate) fn certificate_key(cert: &CertificateDer<'_>) -> Result<String, rustl
             "analytics identity must be Ed25519".into(),
         ));
     }
-    Ok(identity::hex(&bytes[12..]))
+    bytes
+        .get(12..)
+        .map(identity::hex)
+        .ok_or_else(|| rustls::Error::General("analytics identity must be Ed25519".into()))
 }
 fn transport() -> quinn::TransportConfig {
     let mut config = quinn::TransportConfig::default();
@@ -166,15 +169,17 @@ async fn read_frame(
     stream: &mut RecvStream,
     budget: &Arc<Semaphore>,
 ) -> io::Result<Option<Inbound>> {
-    let mut header = [0; 5];
-    match stream.read_exact(&mut header[..4]).await {
+    let mut prefix = [0; 4];
+    match stream.read_exact(&mut prefix).await {
         Ok(()) => {}
         Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
         Err(e) => return Err(error(e)),
     }
-    let len = u32::from_le_bytes(header[..4].try_into().map_err(error)?) as usize;
-    stream.read_exact(&mut header[4..]).await.map_err(error)?;
-    let limit = match header[4] {
+    let len = u32::from_le_bytes(prefix) as usize;
+    let mut kind = [0; 1];
+    stream.read_exact(&mut kind).await.map_err(error)?;
+    let header = [prefix[0], prefix[1], prefix[2], prefix[3], kind[0]];
+    let limit = match kind[0] {
         1 => frame::MAX_MESSAGE_BYTES + 1,
         2 => frame::MAX_MEDIA_BYTES + 41,
         _ => 0,
@@ -186,9 +191,13 @@ async fn read_frame(
         .acquire_many_owned((len + 4) as u32)
         .await
         .map_err(error)?;
-    let mut bytes = vec![0; len + 4];
-    bytes[..5].copy_from_slice(&header);
-    stream.read_exact(&mut bytes[5..]).await.map_err(error)?;
+    let mut bytes = Vec::with_capacity(len + 4);
+    bytes.extend_from_slice(&header);
+    bytes.resize(len + 4, 0);
+    let rest = bytes
+        .get_mut(header.len()..)
+        .ok_or_else(|| error("invalid analytics frame length"))?;
+    stream.read_exact(rest).await.map_err(error)?;
     let frame = frame::read_frame(&mut bytes.as_slice())?;
     Ok(Some(Inbound { frame, permit }))
 }
@@ -293,8 +302,9 @@ impl Receivers {
     }
     fn control(&mut self, value: &serde_json::Value) -> bool {
         self.prune();
-        let Some(binding) = value["params"]["binding"]
-            .as_u64()
+        let Some(binding) = value
+            .pointer("/params/binding")
+            .and_then(serde_json::Value::as_u64)
             .and_then(|binding| u32::try_from(binding).ok())
         else {
             return true;
@@ -872,8 +882,11 @@ impl Read for QuicIo {
         let Some((chunk, at)) = slot.as_mut() else {
             return Ok(0);
         };
-        let count = bytes.len().min(chunk.bytes.len() - *at);
-        bytes[..count].copy_from_slice(&chunk.bytes[*at..*at + count]);
+        let pending = chunk.bytes.get(*at..).unwrap_or_default();
+        let count = bytes.len().min(pending.len());
+        if let (Some(target), Some(source)) = (bytes.get_mut(..count), pending.get(..count)) {
+            target.copy_from_slice(source);
+        }
         *at += count;
         if *at == chunk.bytes.len() {
             *slot = None;

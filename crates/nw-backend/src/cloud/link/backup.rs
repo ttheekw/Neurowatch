@@ -9,6 +9,7 @@
 //! windows and limits. `ca_pem` (a development ingest's private CA) is
 //! honoured by debug builds only, as the cloud address is.
 use ed25519_dalek::SigningKey;
+use nw_core::json::ValueExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use time::Duration as TimeDuration;
@@ -232,7 +233,10 @@ impl CloudNode {
             "issued_at":fmt_time(issued)?,"expires_at":fmt_time(issued+TimeDuration::seconds(60))?,
             "challenge":challenge,"signature":""
         });
-        proof["signature"] = Value::String(sign_value(&key, &without_signature(&proof))?);
+        proof.set(
+            "signature",
+            Value::String(sign_value(&key, &without_signature(&proof))?),
+        );
         let url = endpoint.join(&format!("v1/nodes/{node_id}/backup-tickets"))?;
         let response = self
             .control_post_json(&endpoint, &client, url, &proof)

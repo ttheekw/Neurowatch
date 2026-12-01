@@ -180,20 +180,22 @@ impl RingWriter {
             };
             // The file's size was checked/set above; only this writer can resize it.
             let mut map = unsafe { MmapOptions::new().len(HEADER + size).map_mut(&file) }?;
-            map[..8].copy_from_slice(MAGIC);
-            map[8..24].copy_from_slice(&id);
-            map[56..60].copy_from_slice(&layout.width.to_le_bytes());
-            map[60..64].copy_from_slice(&layout.height.to_le_bytes());
-            map[64..68].copy_from_slice(
+            put(&mut map, 0, MAGIC)?;
+            put(&mut map, 8, &id)?;
+            put(&mut map, 56, &layout.width.to_le_bytes())?;
+            put(&mut map, 60, &layout.height.to_le_bytes())?;
+            put(
+                &mut map,
+                64,
                 &(match layout.format {
                     RawFormat::Rgb24 => 1u32,
                     RawFormat::Nv12 => 2,
                     RawFormat::Gray8 => 3,
                 })
                 .to_le_bytes(),
-            );
-            map[68..72].copy_from_slice(&(size as u32).to_le_bytes());
-            map[72..76].copy_from_slice(&layout.color.unwrap_or(0).to_le_bytes());
+            )?;
+            put(&mut map, 68, &(size as u32).to_le_bytes())?;
+            put(&mut map, 72, &layout.color.unwrap_or(0).to_le_bytes())?;
             Ok(Self {
                 map,
                 readonly,
@@ -227,13 +229,15 @@ impl RingWriter {
         strides: [usize; 2],
     ) -> Result<(), RingError> {
         let sizes = plane_sizes(self.layout)?;
-        for (index, (width, height)) in sizes.iter().enumerate() {
+        for ((width, height), (stride, plane)) in
+            sizes.iter().zip(strides.iter().zip(planes.iter()))
+        {
             if *height > 0
-                && (strides[index] < *width
+                && (stride < width
                     || (height - 1)
-                        .checked_mul(strides[index])
+                        .checked_mul(*stride)
                         .and_then(|size| size.checked_add(*width))
-                        .is_none_or(|size| size > planes[index].len()))
+                        .is_none_or(|size| size > plane.len()))
             {
                 return Err(RingError::Invalid);
             }
@@ -242,15 +246,21 @@ impl RingWriter {
         let sequence = unsafe { self.map.as_mut_ptr().add(GENERATION).cast::<AtomicU64>() };
         let previous = u64::from_le(unsafe { (*sequence).load(Ordering::Relaxed) });
         unsafe { (*sequence).swap(previous.wrapping_add(1).to_le(), Ordering::AcqRel) };
-        self.map[32..40].copy_from_slice(&identity.seq.to_le_bytes());
-        self.map[40..48].copy_from_slice(&identity.time_us.to_le_bytes());
-        self.map[48..56].copy_from_slice(&identity.pts_ns.unwrap_or(u64::MAX).to_le_bytes());
+        put(&mut self.map, 32, &identity.seq.to_le_bytes())?;
+        put(&mut self.map, 40, &identity.time_us.to_le_bytes())?;
+        put(
+            &mut self.map,
+            48,
+            &identity.pts_ns.unwrap_or(u64::MAX).to_le_bytes(),
+        )?;
         let mut at = HEADER;
-        for (index, (width, height)) in sizes.into_iter().enumerate() {
+        for ((width, height), (stride, plane)) in
+            sizes.into_iter().zip(strides.into_iter().zip(planes))
+        {
             for row in 0..height {
-                self.map[at..at + width].copy_from_slice(
-                    &planes[index][row * strides[index]..row * strides[index] + width],
-                );
+                let start = row * stride;
+                let source = plane.get(start..start + width).ok_or(RingError::Invalid)?;
+                put(&mut self.map, at, source)?;
                 at += width;
             }
         }
@@ -259,20 +269,23 @@ impl RingWriter {
     }
 }
 
-fn word(map: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([map[at], map[at + 1], map[at + 2], map[at + 3]])
+/// Copy `bytes` into the map at `at`; `Invalid` when it does not fit.
+fn put(map: &mut [u8], at: usize, bytes: &[u8]) -> Result<(), RingError> {
+    map.get_mut(at..at.checked_add(bytes.len()).ok_or(RingError::Invalid)?)
+        .ok_or(RingError::Invalid)?
+        .copy_from_slice(bytes);
+    Ok(())
 }
-fn wide(map: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes([
-        map[at],
-        map[at + 1],
-        map[at + 2],
-        map[at + 3],
-        map[at + 4],
-        map[at + 5],
-        map[at + 6],
-        map[at + 7],
-    ])
+fn word(map: &[u8], at: usize) -> Result<u32, RingError> {
+    map.get(at..at + 4)
+        .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+        .map(u32::from_le_bytes)
+        .ok_or(RingError::Invalid)
+}
+fn wide(map: &[u8], at: usize) -> Option<u64> {
+    map.get(at..at + 8)
+        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+        .map(u64::from_le_bytes)
 }
 
 pub fn descriptor_id(file: &File) -> Result<String, RingError> {
@@ -288,10 +301,10 @@ pub fn descriptor_id(file: &File) -> Result<String, RingError> {
     file.seek(SeekFrom::Start(0))?;
     let mut header = [0u8; 24];
     file.read_exact(&mut header)?;
-    if &header[..8] != MAGIC {
+    if !header.starts_with(MAGIC) {
         return Err(RingError::Invalid);
     }
-    Ok(token(&header[8..24]))
+    Ok(token(header.get(8..24).ok_or(RingError::Invalid)?))
 }
 
 pub struct RingReader {
@@ -329,21 +342,21 @@ impl RingReader {
         // Descriptor is read-only, regular, bounded, and has a full immutable header.
         let map = unsafe { MmapOptions::new().map(&file) }?;
         let layout = RawLayout {
-            width: word(&map, 56),
-            height: word(&map, 60),
-            format: match word(&map, 64) {
+            width: word(&map, 56)?,
+            height: word(&map, 60)?,
+            format: match word(&map, 64)? {
                 1 => RawFormat::Rgb24,
                 2 => RawFormat::Nv12,
                 3 => RawFormat::Gray8,
                 _ => return Err(RingError::Invalid),
             },
-            color: match word(&map, 72) {
+            color: match word(&map, 72)? {
                 0 => None,
                 color => Some(color),
             },
         };
         let size = picture_bytes(layout)?;
-        if map.len() != HEADER + size || word(&map, 68) as usize != size {
+        if map.len() != HEADER + size || word(&map, 68)? as usize != size {
             return Err(RingError::Invalid);
         }
         Ok(Self {
@@ -361,13 +374,13 @@ impl RingReader {
         if before == 0 || before == self.last || before & 1 != 0 {
             return None;
         }
-        let pts = wide(&self.map, 48);
+        let pts = wide(&self.map, 48)?;
         let identity = PictureIdentity {
-            seq: wide(&self.map, 32),
-            time_us: wide(&self.map, 40) as i64,
+            seq: wide(&self.map, 32)?,
+            time_us: wide(&self.map, 40)? as i64,
             pts_ns: (pts != u64::MAX).then_some(pts),
         };
-        let data = self.map[HEADER..].to_vec();
+        let data = self.map.get(HEADER..)?.to_vec();
         fence(Ordering::Acquire);
         if u64::from_le(sequence.load(Ordering::Acquire)) != before {
             return None;

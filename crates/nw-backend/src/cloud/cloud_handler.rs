@@ -1,5 +1,6 @@
 //! Local JSON-RPC facade for the optional cloud node link.
 
+use nw_core::json::ValueExt;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
@@ -160,10 +161,13 @@ impl CloudHandler {
             .as_ref()
             .map(|publisher| publisher.status())
             .unwrap_or_default();
-        value["media_publish"] = json!({
-            "enabled": self.publisher.is_some(),
-            "sessions": sessions,
-        });
+        value.set(
+            "media_publish",
+            json!({
+                "enabled": self.publisher.is_some(),
+                "sessions": sessions,
+            }),
+        );
         Ok(value)
     }
 }
@@ -188,7 +192,11 @@ fn cloud_error(e: CloudError) -> RpcError {
         CloudError::Invalid(_) | CloudError::State => invalid(e),
         // Nothing the caller sent is wrong: this installation has no cloud.
         CloudError::NotConfigured => internal(e),
-        CloudError::Store(_) | CloudError::Network(_) | CloudError::Refused(_) => internal(e),
+        CloudError::Store(_)
+        | CloudError::Network(_)
+        | CloudError::Refused(_)
+        | CloudError::Declined(_)
+        | CloudError::NotOffered(_) => internal(e),
     }
 }
 

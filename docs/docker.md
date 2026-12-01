@@ -283,8 +283,9 @@ configuration and Qt aborts ("Could not initialize GLX").
 - `publish` waits for these checks like the package checks.
 - `publish-docker` (after `publish`) joins the architectures into
   `:<version>`, `:latest`, `:<version>-headless`, `:headless`,
-  `:<version>-gui` and `:gui`. Every release, betas included, moves `latest`
-  (as the GitHub Release is marked Latest). It checks every tag's manifest with
+  `:<version>-gui` and `:gui`. Only a stable release moves `latest`, `headless`
+  and `gui` (as only it is marked Latest on GitHub); a release candidate
+  (`vX.Y.Z-rc.N`) gets its `:<version>` tags only. It checks every tag's manifest with
   an empty Docker configuration to verify anonymous access.
 
 Manual workflow runs build and check the images without pushing. Only the free

@@ -379,7 +379,7 @@ fn va_missing(gpu: &RenderGpu, drivers: &[&'static str], facts: &Facts<'_>) -> M
     } else {
         // Installed, yet no decoder: the wrong Intel driver for the card's
         // age, a Mesa built without H.264/H.265, or one too old for the card.
-        let tried = present[0];
+        let tried = present.first().copied().unwrap_or_default();
         let (hint, packages) = match (intel, present.as_slice()) {
             (true, ["iHD"]) => (format!("{OLDER_INTEL}."), intel_i965()),
             (true, ["i965"]) => (format!("{NEWER_INTEL}."), intel_media()),

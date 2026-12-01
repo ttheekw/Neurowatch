@@ -1440,14 +1440,22 @@ fn copy_plane(
         return Err(PublishError::InvalidFrame);
     }
     if stride == width && destination.len() >= width * rows {
-        destination[..width * rows].copy_from_slice(&source[..width * rows]);
-        return Ok(());
+        if let (Some(to), Some(from)) = (
+            destination.get_mut(..width * rows),
+            source.get(..width * rows),
+        ) {
+            to.copy_from_slice(from);
+            return Ok(());
+        }
     }
     for row in 0..rows {
         let to = destination
             .get_mut(row * stride..row * stride + width)
             .ok_or(PublishError::InvalidFrame)?;
-        to.copy_from_slice(&source[row * width..(row + 1) * width]);
+        let from = source
+            .get(row * width..(row + 1) * width)
+            .ok_or(PublishError::InvalidFrame)?;
+        to.copy_from_slice(from);
     }
     Ok(())
 }
@@ -1528,7 +1536,10 @@ impl PublishedVideoTrack for LiveKitPublishedTrack {
     }
 
     fn capture_encoded(&self, unit: &EncodedAccessUnit) -> Result<(), PublishError> {
-        let guard = self.session.lock().expect("livekit session poisoned");
+        let guard = self
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(session) = guard.as_ref() else {
             return Err(PublishError::Transport);
         };
@@ -1753,7 +1764,7 @@ impl PublishedVideoTrack for LiveKitPublishedTrack {
             let session = self
                 .session
                 .lock()
-                .expect("livekit session poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
             let Some(session) = session else {
                 return;
@@ -2415,7 +2426,7 @@ fn overlay_message(
             largest.items.truncate(keep);
         } else {
             let drop: std::collections::HashSet<usize> =
-                bulk[bulk.len() / 2..].iter().copied().collect();
+                bulk.iter().skip(bulk.len() / 2).copied().collect();
             let mut index = 0;
             largest.items.retain(|_| {
                 index += 1;
@@ -2479,7 +2490,10 @@ impl<C: GrantConsumer, B: MediaBridge> LiveKitPublisher<C, B> {
     }
 
     pub fn state(&self) -> PublisherState {
-        *self.state.lock().expect("publisher state poisoned")
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub async fn publish(
@@ -2511,16 +2525,19 @@ impl<C: GrantConsumer, B: MediaBridge> LiveKitPublisher<C, B> {
         if self
             .consumed
             .lock()
-            .expect("grant set poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(&grant.grant_id)
         {
             return Err(PublishError::Replay);
         }
-        *self.state.lock().expect("publisher state poisoned") = PublisherState::Authorizing;
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = PublisherState::Authorizing;
         self.consumer.consume(&directive.grant).await?;
         self.consumed
             .lock()
-            .expect("grant set poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(grant.grant_id.clone());
         // The control plane minted this token for this room alone: publish,
         // data for the viewer, and (live only) the viewer's talk track.
@@ -2528,7 +2545,10 @@ impl<C: GrantConsumer, B: MediaBridge> LiveKitPublisher<C, B> {
             .bridge
             .publish(&self.config, &grant, &directive.publisher_token)
             .await;
-        *self.state.lock().expect("publisher state poisoned") = match result {
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = match result {
             Err(PublishError::MediaBridgeUnavailable) => PublisherState::Unavailable,
             _ => PublisherState::Disconnected,
         };
@@ -2544,11 +2564,14 @@ impl<C: GrantConsumer, B: MediaBridge> LiveKitPublisher<C, B> {
 /// checks the publisher token.
 fn read_grant(token: &str) -> Result<MediaGrant, PublishError> {
     let parts: Vec<_> = token.split('.').collect();
-    if parts.len() != 3 || parts[0] != "nwg1" {
+    let [prefix, payload, _] = parts.as_slice() else {
+        return Err(PublishError::InvalidDirective);
+    };
+    if *prefix != "nwg1" {
         return Err(PublishError::InvalidDirective);
     }
     let raw = URL_SAFE_NO_PAD
-        .decode(parts[1])
+        .decode(payload)
         .map_err(|_| PublishError::InvalidDirective)?;
     let raw = std::str::from_utf8(&raw).map_err(|_| PublishError::InvalidDirective)?;
     MediaGrant::from_canonical_json(raw).map_err(|_| PublishError::InvalidDirective)
@@ -2770,7 +2793,10 @@ impl PublisherSupervisor {
         )
         .map_err(|_| PublishError::InvalidDirective)?;
         {
-            let active = self.active.lock().expect("publisher active map poisoned");
+            let active = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(existing) = active.get(&session_id) {
                 if existing.camera_id != grant.scope.camera_id
                     || existing.representation != grant.scope.representation
@@ -2844,7 +2870,7 @@ impl PublisherSupervisor {
         let (expires_tx, expires_rx) = watch::channel(expires);
         self.active
             .lock()
-            .expect("publisher active map poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(
                 session_id.clone(),
                 ActivePublication {
@@ -2858,7 +2884,7 @@ impl PublisherSupervisor {
         self.make_room_for_status();
         self.status
             .lock()
-            .expect("publisher status poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(session_id.clone(), "authorizing".into());
         let config = LiveKitPublisherConfig::for_directive(&directive, site, self.endpoint_policy);
         let publisher = LiveKitPublisher::new(config, ClaimedDirective, bridge);
@@ -2873,7 +2899,7 @@ impl PublisherSupervisor {
             supervisor
                 .status
                 .lock()
-                .expect("publisher status poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(session_id.clone(), "publishing".into());
             let result = publisher.publish(directive, supervisor.clock.now()).await;
             expiry.abort();
@@ -2886,12 +2912,12 @@ impl PublisherSupervisor {
             supervisor
                 .active
                 .lock()
-                .expect("publisher active map poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&session_id);
             supervisor
                 .status
                 .lock()
-                .expect("publisher status poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(
                     session_id,
                     match result {
@@ -2912,7 +2938,10 @@ impl PublisherSupervisor {
 
     pub async fn cancel_all(&self) {
         let sessions = {
-            let active = self.active.lock().expect("publisher active map poisoned");
+            let active = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for publication in active.values() {
                 publication.cancel.cancel();
             }
@@ -2927,7 +2956,7 @@ impl PublisherSupervisor {
             if self
                 .active
                 .lock()
-                .expect("publisher active map poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .keys()
                 .all(|session| !sessions.contains(session))
             {
@@ -2940,7 +2969,10 @@ impl PublisherSupervisor {
     pub async fn reconcile(&self, active_session_ids: &[String]) {
         let authorized: HashSet<&str> = active_session_ids.iter().map(String::as_str).collect();
         let stopping = {
-            let running = self.active.lock().expect("publisher active map poisoned");
+            let running = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut stopping = HashSet::new();
             for (session_id, publication) in running.iter() {
                 if !authorized.contains(session_id.as_str()) {
@@ -2960,11 +2992,14 @@ impl PublisherSupervisor {
         let running: HashSet<String> = self
             .active
             .lock()
-            .expect("publisher active map poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .keys()
             .cloned()
             .collect();
-        let mut status = self.status.lock().expect("publisher status poisoned");
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if status.len() >= MAX_STATUS_ENTRIES {
             status.retain(|session_id, _| running.contains(session_id));
         }
@@ -2973,7 +3008,7 @@ impl PublisherSupervisor {
     pub fn status(&self) -> HashMap<String, String> {
         self.status
             .lock()
-            .expect("publisher status poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 }

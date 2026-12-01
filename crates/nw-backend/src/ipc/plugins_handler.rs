@@ -24,6 +24,7 @@ use tokio::sync::RwLock;
 
 use crate::app_state::AppState;
 use crate::plugin_host::PluginsConfig;
+use nw_core::json::ValueExt;
 
 /// Longest `plugins.overlays` wait.
 const MAX_WAIT_MS: u64 = 10_000;
@@ -53,7 +54,8 @@ impl PluginsHandler {
                 )
             }
             "plugins.inspect" => {
-                let address = params["address"]
+                let address = params
+                    .at("address")
                     .as_str()
                     .filter(|address| address.len() <= 2048)
                     .ok_or_else(|| RpcError::invalid_params("Plugin address is required"))?;
@@ -114,10 +116,12 @@ impl PluginsHandler {
     }
 
     async fn approve(&self, params: &Value) -> Result<Value, RpcError> {
-        let id = params["server"]
+        let id = params
+            .at("server")
             .as_str()
             .ok_or_else(|| RpcError::invalid_params("'server' is required"))?;
-        let key = params["public_key"]
+        let key = params
+            .at("public_key")
             .as_str()
             .ok_or_else(|| RpcError::invalid_params("'public_key' is required"))?;
         let mut state = self.state.write().await;
@@ -169,10 +173,12 @@ impl PluginsHandler {
     }
 
     async fn credentials(&self, params: &Value) -> Result<Value, RpcError> {
-        let id = params["server"]
+        let id = params
+            .at("server")
             .as_str()
             .ok_or_else(|| RpcError::invalid_params("'server' is required"))?;
-        let credential = params["credential"]
+        let credential = params
+            .at("credential")
             .as_str()
             .filter(|value| value.len() <= 8192)
             .ok_or_else(|| {
@@ -457,7 +463,8 @@ impl PluginsHandler {
     }
 
     async fn add(&self, params: &Value) -> Result<Value, RpcError> {
-        let address = params["address"]
+        let address = params
+            .at("address")
             .as_str()
             .filter(|address| address.len() <= 2048)
             .ok_or_else(|| RpcError::invalid_params("Plugin address is required"))?;
@@ -490,7 +497,12 @@ impl PluginsHandler {
             )));
         }
         let server = crate::plugin_host::PluginServer {
-            id: params["id"].as_str().unwrap_or(&manifest.id).trim().into(),
+            id: params
+                .at("id")
+                .as_str()
+                .unwrap_or(&manifest.id)
+                .trim()
+                .into(),
             address: crate::plugin_host::discovery::address_key(address)
                 .map_err(RpcError::invalid_params)?,
             enabled: true,
@@ -1166,6 +1178,13 @@ mod tests {
 }
 
 #[cfg(all(test, unix))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::unreachable
+)] // test code
 mod discovery_tests {
     use super::*;
     use std::{

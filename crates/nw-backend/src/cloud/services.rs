@@ -156,13 +156,14 @@ fn bind_service(
         });
         match position {
             Some(at) => {
-                let binding = &mut next.bindings[at];
-                binding.server = (*server).clone();
-                // Off by its owner's choice stays off; off because it lapsed does not.
-                if binding.withdrawn {
-                    binding.withdrawn = false;
-                    binding.withdrawn_at = None;
-                    binding.enabled = true;
+                if let Some(binding) = next.bindings.get_mut(at) {
+                    binding.server = (*server).clone();
+                    // Off by its owner's choice stays off; off because it lapsed does not.
+                    if binding.withdrawn {
+                        binding.withdrawn = false;
+                        binding.withdrawn_at = None;
+                        binding.enabled = true;
+                    }
                 }
                 // Any other copy of it in this service is stale.
                 let mut index = 0;
@@ -451,8 +452,9 @@ pub fn plan(
             for (index, entry) in entries.iter().enumerate() {
                 let mut trial_keep = keep.clone();
                 trial_keep.extend(
-                    entries[index + 1..]
+                    entries
                         .iter()
+                        .skip(index + 1)
                         .map(|e| server_id(&e.service, e.part)),
                 );
                 let mut trial = accepted.clone();

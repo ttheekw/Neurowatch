@@ -14,6 +14,7 @@ use super::{
     fmt_time, sign_value, without_signature, CloudError, CloudNode, LinkPhase, Result,
     NODE_AUDIENCE,
 };
+use nw_core::json::ValueExt;
 
 pub const SERVICE_TICKETS_OPERATION: &str = "service_tickets";
 pub const HOSTED_HEALTH_OPERATION: &str = "hosted_health";
@@ -246,13 +247,16 @@ impl CloudNode {
             "issued_at":fmt_time(issued)?,"expires_at":fmt_time(issued+TimeDuration::seconds(60))?,
             "challenge":challenge,"report_json":report_json,"signature":""
         });
-        body["signature"] = Value::String(sign_value(&key, &without_signature(&body))?);
+        body.set(
+            "signature",
+            Value::String(sign_value(&key, &without_signature(&body))?),
+        );
         let url = endpoint.join(&format!("v1/nodes/{node_id}/hosted-health"))?;
         let response = self
             .control_post_json(&endpoint, &client, url, &body)
             .await?;
         self.mark_contact();
-        if response["accepted"].as_bool() == Some(true) {
+        if response.at("accepted").as_bool() == Some(true) {
             Ok(())
         } else {
             Err(CloudError::Network("invalid hosted health response".into()))
@@ -283,7 +287,10 @@ impl CloudNode {
             "issued_at":fmt_time(issued)?,"expires_at":fmt_time(issued+TimeDuration::seconds(60))?,
             "challenge":challenge,"signature":""
         });
-        proof["signature"] = Value::String(sign_value(&key, &without_signature(&proof))?);
+        proof.set(
+            "signature",
+            Value::String(sign_value(&key, &without_signature(&proof))?),
+        );
         let url = endpoint.join(&format!("v1/nodes/{node_id}/service-tickets"))?;
         let response = self
             .control_post_json(&endpoint, &client, url, &proof)

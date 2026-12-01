@@ -1,4 +1,13 @@
 #![cfg(unix)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented
+)] // test code
 use nw_analytics_sdk::{
     identity::{self, SigningKey},
     protocol::{

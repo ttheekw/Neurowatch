@@ -76,6 +76,13 @@ pub(crate) fn make_private_db(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 #[cfg(all(test, unix))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::unreachable
+)] // test code
 mod private_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

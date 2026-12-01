@@ -26,17 +26,28 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.version.outputs.tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
+      # vX.Y.Z is a stable release; vX.Y.Z-rc.N a release candidate, published
+      # as a GitHub prerelease: never Latest, never the downloads page's latest
+      # version, no Docker `latest`. The stable tag goes on the same commit once
+      # the candidate passed its device checks and soak (docs/releasing.md).
       - id: version
         env:
           INPUT_VERSION: ${{ inputs.version }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           tag="${INPUT_VERSION:-${RELEASE_TAG:-$GITHUB_REF_NAME}}"
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]] || {
-            echo 'Expected vMAJOR.MINOR.PATCH, optionally followed by -rc.1'; exit 1;
-          }
+          if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            prerelease=false
+          elif [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*$ ]]; then
+            prerelease=true
+          else
+            echo "Expected vMAJOR.MINOR.PATCH (stable) or vMAJOR.MINOR.PATCH-rc.N (release candidate), not $tag"
+            exit 1
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # Every release's notes are its CHANGELOG.md section: fail here, before
       # an hour of builds, when the version has none.
@@ -45,13 +56,32 @@ jobs:
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: python3 scripts/release_notes.py "$RELEASE_TAG"
 
+  # Nothing is built for a tag whose commit did not pass CI (ci.yml, every
+  # job): changes go to main directly, so this is where a broken commit is
+  # stopped. A tag pushed with its commit waits here while CI runs. Manual
+  # runs publish nothing and are not gated.
+  ci-passed:
+    name: CI passed on this commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Wait for CI on this commit and require it passed
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_ci_gate.py --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --workflow ci.yml
+
   # Two editions of every package: free (runs up to 16 cameras; published on
   # GitHub Releases) and unlimited (the `unlimited` feature; sold through
   # https://neurowatch.app/downloads, uploaded only to the private bucket).
   package-linux:
     name: Linux ${{ matrix.arch }} (${{ matrix.edition }})
     runs-on: ${{ matrix.runner }}
-    needs: version
+    needs: [version, ci-passed]
     timeout-minutes: 90
     strategy:
       fail-fast: true
@@ -140,7 +170,7 @@ jobs:
   package-windows:
     name: Windows x86_64 (${{ matrix.edition }})
     runs-on: windows-2022
-    needs: version
+    needs: [version, ci-passed]
     timeout-minutes: 90
     strategy:
       fail-fast: true
@@ -412,11 +442,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
         run: |
-          # Every release, betas included, is marked Latest: the README's
-          # download buttons follow GitHub's latest release, which skips
-          # pre-releases. The version and title still say beta.
+          set -euo pipefail
+          # A stable release is marked Latest: GitHub's latest release (and
+          # releases/latest/download/<name>) follows it. A release candidate
+          # is a prerelease, which GitHub never makes Latest.
+          if [[ "$PRERELEASE" == true ]]; then
+            kind=(--prerelease)
+          else
+            kind=(--latest)
+          fi
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Published by hand (the Releases page): a candidate stays a prerelease.
+            if [[ "$PRERELEASE" == true ]]; then
+              gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --prerelease
+            fi
             gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" dist/release/*
             exit 0
           fi
@@ -429,13 +470,14 @@ jobs:
             --title "NeuroWatch $RELEASE_TAG" \
             --notes-file "$RUNNER_TEMP/release-notes.md" \
             --generate-notes \
-            --latest \
+            "${kind[@]}" \
             dist/release/*
 
   # One multi-architecture tag per image from the per-architecture pushes:
   # ghcr.io/<owner>/neurowatch:<version> and :latest are the headless image
   # (also :<version>-headless, :headless); :<version>-gui and :gui the gui one.
-  # Like the GitHub Release, every release (betas included) moves latest.
+  # Like the GitHub Release, only a stable release moves latest, headless and
+  # gui; a release candidate gets its version tags only.
   publish-docker:
     name: Publish Docker images
     needs: [version, publish]
@@ -449,17 +491,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
         run: |
           set -euo pipefail
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/neurowatch"
           version="${RELEASE_TAG#v}"
+          headless=(--tag "$image:$version" --tag "$image:$version-headless")
+          gui=(--tag "$image:$version-gui")
+          if [[ "$PRERELEASE" != true ]]; then
+            headless+=(--tag "$image:latest" --tag "$image:headless")
+            gui+=(--tag "$image:gui")
+          fi
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker buildx imagetools create \
-            --tag "$image:$version" --tag "$image:latest" \
-            --tag "$image:$version-headless" --tag "$image:headless" \
+          docker buildx imagetools create "${headless[@]}" \
             "$image:$version-headless-amd64" "$image:$version-headless-arm64"
-          docker buildx imagetools create \
-            --tag "$image:$version-gui" --tag "$image:gui" \
+          docker buildx imagetools create "${gui[@]}" \
             "$image:$version-gui-amd64" "$image:$version-gui-arm64"
           docker buildx imagetools inspect "$image:$version"
           docker buildx imagetools inspect "$image:$version-gui"
@@ -467,6 +513,7 @@ jobs:
       - name: Verify anonymous access to the published images
         env:
           RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
         run: |
           set -euo pipefail
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/neurowatch"
@@ -474,7 +521,9 @@ jobs:
           # Use an empty config so the publishing login cannot mask a private package.
           anonymous_config="$(mktemp -d)"
           trap 'rm -rf "$anonymous_config"' EXIT
-          for tag in "$version" latest "$version-headless" headless "$version-gui" gui; do
+          tags=("$version" "$version-headless" "$version-gui")
+          [[ "$PRERELEASE" == true ]] || tags+=(latest headless gui)
+          for tag in "${tags[@]}"; do
             if ! docker --config "$anonymous_config" manifest inspect "$image:$tag" >/dev/null; then
               echo "::error::Anonymous access failed for $image:$tag. GHCR packages default to private, even for public repositories. Open https://github.com/users/${GITHUB_REPOSITORY_OWNER}/packages/container/package/neurowatch, then Package settings > Danger Zone > Change visibility > Public. After changing visibility, rerun this job."
               exit 1
@@ -485,7 +534,9 @@ jobs:
   # bucket: per version a manifest of both editions (free files link to this
   # release on GitHub) and the unlimited packages, handed only to buyers as
   # short-lived signed links. Bucket settings are repository secrets; without
-  # them (forks) this job only warns.
+  # them (forks) this job only warns. A release candidate's files and manifest
+  # are uploaded too, but it is never added to releases/index.json, the list
+  # the page offers (its newest entry is what `?version=latest` opens).
   publish-downloads:
     name: Publish to the downloads page
     needs: [version, publish]
@@ -493,6 +544,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       RELEASE_TAG: ${{ needs.version.outputs.tag }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
       AWS_ACCESS_KEY_ID: ${{ secrets.DOWNLOADS_S3_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.DOWNLOADS_S3_SECRET_ACCESS_KEY }}
       AWS_DEFAULT_REGION: ${{ secrets.DOWNLOADS_S3_REGION || 'auto' }}
@@ -526,19 +578,27 @@ jobs:
               --free dist/free --unlimited dist/unlimited --out dist/manifest.json
             exit 0
           fi
+          set -euo pipefail
           endpoint=()
           [[ -n "$S3_ENDPOINT" ]] && endpoint=(--endpoint-url "$S3_ENDPOINT")
           bucket="s3://$S3_BUCKET/releases"
-          aws "${endpoint[@]}" s3 cp --no-progress "$bucket/index.json" dist/index-old.json \
-            || echo '{"versions": []}' > dist/index-old.json
+          index=()
+          if [[ "$PRERELEASE" != true ]]; then
+            aws "${endpoint[@]}" s3 cp --no-progress "$bucket/index.json" dist/index-old.json \
+              || echo '{"versions": []}' > dist/index-old.json
+            index=(--index-in dist/index-old.json --index-out dist/index.json)
+          fi
           python3 scripts/release_manifest.py \
             --version "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --free dist/free --unlimited dist/unlimited --out dist/manifest.json \
-            --index-in dist/index-old.json --index-out dist/index.json
+            --free dist/free --unlimited dist/unlimited --out dist/manifest.json "${index[@]}"
           cat dist/manifest.json
           aws "${endpoint[@]}" s3 cp --recursive --no-progress dist/unlimited "$bucket/$RELEASE_TAG/unlimited/"
           aws "${endpoint[@]}" s3 cp --no-progress --content-type application/json \
             dist/manifest.json "$bucket/$RELEASE_TAG/manifest.json"
+          if [[ "$PRERELEASE" == true ]]; then
+            echo "Release candidate: not added to the downloads page's index"
+            exit 0
+          fi
           # The index last: the page lists a version once its files are there.
           aws "${endpoint[@]}" s3 cp --no-progress --content-type application/json \
             dist/index.json "$bucket/index.json"

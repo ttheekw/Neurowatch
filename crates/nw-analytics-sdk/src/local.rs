@@ -176,7 +176,7 @@ pub fn write_descriptor(socket: &UnixStream, frame: &Frame, file: &File) -> io::
         ));
     }
     let mut remaining = socket;
-    remaining.write_all(&bytes[sent..])
+    remaining.write_all(bytes.get(sent..).unwrap_or_default())
 }
 
 #[cfg(test)]

@@ -156,34 +156,36 @@ pub fn encode_media(output: &mut Vec<u8>, unit: &MediaUnit) -> io::Result<()> {
     Ok(())
 }
 
+/// `N` bytes at `at`, or an error when the header is shorter.
+fn bytes_at<const N: usize>(body: &[u8], at: usize) -> io::Result<[u8; N]> {
+    at.checked_add(N)
+        .and_then(|end| body.get(at..end))
+        .and_then(|slice| <[u8; N]>::try_from(slice).ok())
+        .ok_or_else(|| invalid("media header too short"))
+}
+
 fn decode_media(body: &[u8]) -> io::Result<MediaUnit> {
-    if body.len() < MEDIA_HEADER_BYTES {
-        return Err(invalid("media header too short"));
-    }
-    if body[0] != MEDIA_VERSION {
+    let (header, data) = body
+        .split_at_checked(MEDIA_HEADER_BYTES)
+        .ok_or_else(|| invalid("media header too short"))?;
+    let [version, kind] = bytes_at::<2>(header, 0)?;
+    if version != MEDIA_VERSION {
         return Err(invalid("unknown media header version"));
     }
-    let media = match body[1] {
+    let media = match kind {
         1 => MediaKind::Video,
         2 => MediaKind::Audio,
         _ => return Err(invalid("unknown media kind")),
     };
-    let u64_at = |at: usize| {
-        let mut bytes = [0u8; 8];
-        bytes.copy_from_slice(&body[at..at + 8]);
-        u64::from_le_bytes(bytes)
-    };
-    let mut track = [0u8; 4];
-    track.copy_from_slice(&body[4..8]);
     Ok(MediaUnit {
         media,
-        flags: u16::from_le_bytes([body[2], body[3]]),
-        track: u32::from_le_bytes(track),
-        seq: u64_at(8),
-        time_us: u64_at(16) as i64,
-        pts_ns: time_from_wire(u64_at(24) as i64),
-        dts_ns: time_from_wire(u64_at(32) as i64),
-        data: body[MEDIA_HEADER_BYTES..].to_vec(),
+        flags: u16::from_le_bytes(bytes_at(header, 2)?),
+        track: u32::from_le_bytes(bytes_at(header, 4)?),
+        seq: u64::from_le_bytes(bytes_at(header, 8)?),
+        time_us: i64::from_le_bytes(bytes_at(header, 16)?),
+        pts_ns: time_from_wire(i64::from_le_bytes(bytes_at(header, 24)?)),
+        dts_ns: time_from_wire(i64::from_le_bytes(bytes_at(header, 32)?)),
+        data: data.to_vec(),
     })
 }
 

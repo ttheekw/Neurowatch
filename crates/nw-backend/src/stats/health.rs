@@ -119,7 +119,10 @@ impl StreamHealthRegistry {
     /// counters, so a supervisor restart preserves history rather than
     /// resetting rates to zero.
     pub fn counters_for(&self, camera_id: &CameraId) -> Arc<HealthCounters> {
-        let mut entries = self.entries.lock().expect("registry mutex not poisoned");
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         entries
             .entry(camera_id.clone())
             .or_insert_with(|| Entry {
@@ -144,7 +147,10 @@ impl StreamHealthRegistry {
 
 impl CameraHealthSource for StreamHealthRegistry {
     fn snapshot(&self) -> Vec<PerCameraHealth> {
-        let mut entries = self.entries.lock().expect("registry mutex not poisoned");
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
         let mut out = Vec::with_capacity(entries.len());
         for (id, entry) in entries.iter_mut() {

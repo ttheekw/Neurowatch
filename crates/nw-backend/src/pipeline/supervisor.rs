@@ -684,8 +684,13 @@ impl PipelineSupervisor {
                     let frame =
                         gstreamer_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info)
                             .map_err(|_| gstreamer::FlowError::Error)?;
-                    let stride = usize::try_from(frame.plane_stride()[0])
-                        .map_err(|_| gstreamer::FlowError::Error)?;
+                    let stride = usize::try_from(
+                        *frame
+                            .plane_stride()
+                            .first()
+                            .ok_or(gstreamer::FlowError::Error)?,
+                    )
+                    .map_err(|_| gstreamer::FlowError::Error)?;
                     let pixels = frame
                         .plane_data(0)
                         .map_err(|_| gstreamer::FlowError::Error)?;
@@ -696,8 +701,13 @@ impl PipelineSupervisor {
                             .and_then(|pts| frame_ids.try_lock().ok()?.get(pts.nseconds()));
                         w.set_identity(identity);
                         let written = if info.format() == gstreamer_video::VideoFormat::Nv12 {
-                            let uv_stride = usize::try_from(frame.plane_stride()[1])
-                                .map_err(|_| gstreamer::FlowError::Error)?;
+                            let uv_stride = usize::try_from(
+                                *frame
+                                    .plane_stride()
+                                    .get(1)
+                                    .ok_or(gstreamer::FlowError::Error)?,
+                            )
+                            .map_err(|_| gstreamer::FlowError::Error)?;
                             let uv = frame
                                 .plane_data(1)
                                 .map_err(|_| gstreamer::FlowError::Error)?;
@@ -1364,6 +1374,17 @@ fn source_endpoint(url: &str) -> Option<(String, u16)> {
     Some((host.to_owned(), port))
 }
 
+/// What [`probe_source`] says when nothing answers at the camera's address.
+pub(crate) const UNREACHABLE: &str = "Camera unreachable";
+
+/// A failed attempt's `reason` says the camera could not be reached at all.
+/// Once it answers again there is nothing to wait for: a hub resting after
+/// such a failure retries as soon as the camera's port accepts a connection,
+/// not at the end of a pause that has grown to 30 s.
+pub(crate) fn camera_was_unreachable(reason: &str) -> bool {
+    reason.starts_with(UNREACHABLE)
+}
+
 /// Cheap reachability check before building a full pipeline. A refused or
 /// timed-out TCP connect fails the attempt without touching GStreamer.
 pub(crate) fn probe_source(url: &str) -> Result<(), String> {
@@ -1381,7 +1402,7 @@ pub(crate) fn probe_source(url: &str) -> Result<(), String> {
         }
     }
     Err(match last_error {
-        Some(error) => format!("Camera unreachable: {error}"),
+        Some(error) => format!("{UNREACHABLE}: {error}"),
         None => "Camera address did not resolve".to_owned(),
     })
 }
@@ -1499,6 +1520,27 @@ fn normalize_codec(raw: &str) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Core guarantee R2 (2026-12-01): a camera that comes back is recorded again
+    /// within 15 s. A hub resting after "camera unreachable" retries when the
+    /// camera's port answers (`streams::source::rest`), which keys on this reason;
+    /// a reason that is not "unreachable" (a refused password, a stream that
+    /// stopped) keeps its pause, so a camera is never hammered with logins.
+    #[test]
+    fn a_closed_camera_port_is_reported_as_unreachable_and_nothing_else_is() {
+        use super::{camera_was_unreachable, probe_source};
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let reason = probe_source(&format!("rtsp://127.0.0.1:{port}/cam")).unwrap_err();
+        assert!(camera_was_unreachable(&reason), "{reason}");
+        assert!(!camera_was_unreachable(
+            "Video stopped arriving from camera"
+        ));
+        assert!(!camera_was_unreachable("Unauthorized (401)"));
+        assert!(!camera_was_unreachable("No video received from camera"));
+    }
+
     /// Regression (2026-11-26): a full disk made every camera retry about
     /// every second (the camera answered, so the backoff ended at once, and
     /// video had reached the tap, so it counted as delivered).

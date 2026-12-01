@@ -1,6 +1,7 @@
 //! Bounded, credential-free diagnostics of existing shared camera connections.
 use super::{lock, queue::ConsumerKind, Phase, SourceKey, StreamHubs, VideoFormat};
 use nw_core::camera::CameraConfig;
+use nw_core::json::ValueExt;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -182,7 +183,9 @@ impl StreamHubs {
             let mut sources = vec![(SourceKey::of(camera), "main".to_owned())];
             if let Some(url) = camera.sub_url.as_ref().filter(|url| !url.is_empty()) {
                 if url == &camera.url {
-                    sources[0].1 = "main+sub".into();
+                    if let Some(main) = sources.first_mut() {
+                        main.1 = "main+sub".into();
+                    }
                 } else {
                     let mut sub = camera.clone();
                     sub.url = url.clone();
@@ -286,8 +289,11 @@ pub fn attach(snapshot: &mut serde_json::Value, rows: Vec<StreamConnection>, max
         used += length;
         output.push(value);
     }
-    snapshot["stream_connections"] = serde_json::Value::Array(output);
-    snapshot["stream_connections_truncated"] = serde_json::Value::Bool(truncated);
+    snapshot.set("stream_connections", serde_json::Value::Array(output));
+    snapshot.set(
+        "stream_connections_truncated",
+        serde_json::Value::Bool(truncated),
+    );
 }
 
 #[cfg(test)]

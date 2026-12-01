@@ -5,6 +5,7 @@ use serde_json::json;
 
 use super::config::ChannelTarget;
 use super::Alert;
+use nw_core::json::ValueExt;
 
 /// Why a request failed, without its URL.
 fn describe(error: &reqwest::Error) -> String {
@@ -28,9 +29,10 @@ async fn check(response: reqwest::Response) -> Result<(), String> {
     }
     // Telegram and ntfy explain refusals in their JSON; keep it short.
     let body: serde_json::Value = response.json().await.unwrap_or_default();
-    let reason = body["description"]
+    let reason = body
+        .at("description")
         .as_str()
-        .or_else(|| body["error"].as_str())
+        .or_else(|| body.at("error").as_str())
         .map(|text| {
             text.chars()
                 .filter(|c| !c.is_control())
@@ -103,8 +105,10 @@ pub async fn deliver(
             });
             if let Some(picture) = picture {
                 use base64::Engine as _;
-                body["picture_jpeg_b64"] =
-                    json!(base64::engine::general_purpose::STANDARD.encode(picture));
+                body.set(
+                    "picture_jpeg_b64",
+                    json!(base64::engine::general_purpose::STANDARD.encode(picture)),
+                );
             }
             let mut request = client.post(url.trim()).json(&body);
             if !secret.is_empty() {

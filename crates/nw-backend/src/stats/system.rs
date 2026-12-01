@@ -386,10 +386,7 @@ fn parse_system_stat(data: &str) -> Option<(u64, u64)> {
     for p in parts {
         totals.push(p.parse().ok()?);
     }
-    if totals.len() < 4 {
-        return None;
-    }
-    let idle = totals[3];
+    let idle = *totals.get(3)?;
     let total: u64 = totals.iter().sum();
     Some((idle, total))
 }

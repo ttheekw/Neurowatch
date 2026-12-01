@@ -52,7 +52,9 @@ impl Ring {
         if self.samples.len() < LATENCY_RING_CAP {
             self.samples.push((completed_at, sample));
         } else {
-            self.samples[self.cursor] = (completed_at, sample);
+            if let Some(slot) = self.samples.get_mut(self.cursor) {
+                *slot = (completed_at, sample);
+            }
             self.cursor = (self.cursor + 1) % LATENCY_RING_CAP;
         }
     }
@@ -74,7 +76,7 @@ impl Ring {
         let avg = sum / (sorted.len() as f32);
         let idx = ((sorted.len() as f32) * 0.95).ceil() as usize;
         let idx = idx.saturating_sub(1).min(sorted.len() - 1);
-        (avg, sorted[idx])
+        (avg, sorted.get(idx).copied().unwrap_or_default())
     }
 }
 

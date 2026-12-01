@@ -8,7 +8,8 @@
 //! signed request (see [`CloudSignals`]).
 use super::*;
 use futures_util::{SinkExt, StreamExt};
-use std::collections::HashMap;
+use nw_core::json::ValueExt;
+use std::collections::{HashMap, HashSet};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 use tokio::time::Instant;
@@ -117,6 +118,9 @@ struct Inflight {
 struct Client {
     binding: Binding,
     commands: mpsc::Sender<Command>,
+    /// The operations the portal said it accepts when this connection opened;
+    /// `None` from portals that do not say.
+    offered: Option<Arc<HashSet<String>>>,
     stop: watch::Sender<bool>,
     started: Instant,
     ended: Arc<Mutex<Option<Instant>>>,
@@ -171,17 +175,27 @@ impl WsTransport {
     ) -> Result<Value> {
         let binding = Binding::from_body(endpoint, body)?;
         let deadline = Instant::now() + REQUEST_TIMEOUT;
-        let sender = tokio::time::timeout_at(deadline, self.client(node, endpoint, binding))
-            .await
-            .map_err(|_| CloudError::Network("WebSocket connection timed out".into()))??;
+        let (sender, offered) =
+            tokio::time::timeout_at(deadline, self.client(node, endpoint, binding))
+                .await
+                .map_err(|_| CloudError::Network("WebSocket connection timed out".into()))??;
+        // Ask only for what this portal accepts: a newer recorder must not
+        // be refused by an older portal for an operation it doesn't know yet.
+        if method == "challenge" {
+            if let (Some(offered), Some(operation)) = (&offered, body["operation"].as_str()) {
+                if !offered.contains(operation) {
+                    return Err(CloudError::NotOffered(operation.into()));
+                }
+            }
+        }
         let id = uuid::Uuid::new_v4().simple().to_string();
         let mut message = json!({"id": id, "method": method, "body": body,
             "wait": options.wait, "known": options.known});
         // Event relay capabilities belong to the pull, not the signed proof.
         // Keep other messages compatible with portals that forbid extra fields.
         if method == CONFIG_PULL_OPERATION {
-            message["events"] = json!(options.events);
-            message["events_only"] = json!(options.events_only);
+            message.set("events", json!(options.events));
+            message.set("events_only", json!(options.events_only));
         }
         let text = message.to_string();
         if text.len() > MAX_BYTES {
@@ -212,11 +226,11 @@ impl WsTransport {
         node: &CloudNode,
         endpoint: &CloudEndpoint,
         binding: Binding,
-    ) -> Result<mpsc::Sender<Command>> {
+    ) -> Result<(mpsc::Sender<Command>, Option<Arc<HashSet<String>>>)> {
         let mut state = self.state.lock().await;
         if let Some(client) = &state.client {
             if client.binding == binding && !client.commands.is_closed() {
-                return Ok(client.commands.clone());
+                return Ok((client.commands.clone(), client.offered.clone()));
             }
         }
         if state.binding.as_ref() != Some(&binding) {
@@ -255,7 +269,7 @@ impl WsTransport {
         )
         .await
         .unwrap_or_else(|_| Err(CloudError::Network("WebSocket connection timed out".into())));
-        let (socket, events) = match connected {
+        let (socket, events, offered) = match connected {
             Ok(connected) => connected,
             Err(error) => {
                 let pause = if matches!(error, CloudError::Refused(_)) {
@@ -308,9 +322,11 @@ impl WsTransport {
             )
             .await;
         });
+        let offered = offered.map(Arc::new);
         state.client = Some(Client {
             binding: binding.clone(),
             commands: commands.clone(),
+            offered: offered.clone(),
             stop,
             started: Instant::now(),
             ended,
@@ -320,16 +336,13 @@ impl WsTransport {
             node.mark_contact();
         }
         tracing::info!(target: "cloud_ws::connection", events, "[ws.connection] connected and authenticated");
-        Ok(commands)
+        Ok((commands, offered))
     }
 }
 
 fn entropy() -> u16 {
-    u16::from_le_bytes(
-        uuid::Uuid::new_v4().as_bytes()[..2]
-            .try_into()
-            .expect("two bytes"),
-    )
+    let [a, b, ..] = *uuid::Uuid::new_v4().as_bytes();
+    u16::from_le_bytes([a, b])
 }
 
 /// Choose the crypto provider for this client explicitly, independently of
@@ -353,7 +366,7 @@ async fn connect(
     endpoint: &CloudEndpoint,
     binding: &Binding,
     events: bool,
-) -> Result<(Socket, bool)> {
+) -> Result<(Socket, bool, Option<HashSet<String>>)> {
     let host = endpoint.0.host_str().ok_or(CloudError::State)?;
     let port = endpoint
         .0
@@ -412,18 +425,24 @@ async fn connect(
         "audience":NODE_CHALLENGE_AUDIENCE,"operation":CONNECT_OPERATION,"auth_epoch":binding.epoch,
         "issued_at":fmt_time(now)?,"expires_at":fmt_time(now+TimeDuration::seconds(60))?,
         "nonce":URL_SAFE_NO_PAD.encode(uuid::Uuid::new_v4().as_bytes()),"signature":""});
-    request["signature"] = Value::String(sign_value(&key, &without_signature(&request))?);
+    request.set(
+        "signature",
+        Value::String(sign_value(&key, &without_signature(&request))?),
+    );
     let issued = exchange(&mut socket, &clock, "challenge", request).await?;
     let challenge = parse_challenge_response(issued, CONNECT_OPERATION, clock.now())?;
     let now = clock.now();
     let mut proof = json!({"protocol_version":1,"tenant_id":binding.tenant,"node_id":binding.node,
         "audience":NODE_AUDIENCE,"auth_epoch":binding.epoch,"issued_at":fmt_time(now)?,
         "expires_at":fmt_time(now+TimeDuration::seconds(60))?,"challenge":challenge.challenge,"signature":""});
-    proof["signature"] = Value::String(sign_value(&key, &without_signature(&proof))?);
+    proof.set(
+        "signature",
+        Value::String(sign_value(&key, &without_signature(&proof))?),
+    );
     let result = exchange(&mut socket, &clock, "authenticate", proof).await?;
-    if result["protocol_version"] != 1
-        || result["node_id"] != binding.node
-        || result["auth_epoch"] != binding.epoch
+    if *result.at("protocol_version") != 1
+        || *result.at("node_id") != binding.node
+        || *result.at("auth_epoch") != binding.epoch
     {
         return Err(CloudError::Network(
             "invalid WebSocket authentication response".into(),
@@ -431,7 +450,7 @@ async fn connect(
     }
     // A portal without events ignores the request and leaves the field out.
     let offered = events && result.get("events") == Some(&Value::Bool(true));
-    Ok((socket, offered))
+    Ok((socket, offered, offered_operations(&result)))
 }
 
 async fn exchange(
@@ -457,7 +476,7 @@ async fn exchange(
                 if raw.get("id").is_none() && raw.get("event").is_some() {
                     continue;
                 }
-                if raw["id"].as_str() != Some(&id) {
+                if raw.at("id").as_str() != Some(&id) {
                     return Err(CloudError::Network("unexpected WebSocket response".into()));
                 }
                 tracing::info!(target: "cloud_ws::message", method, bytes = text.len(), "[ws.message] received");
@@ -479,6 +498,17 @@ async fn exchange(
     }
 }
 
+/// The operations an `authenticate` answer lists (newer portals), if any.
+fn offered_operations(result: &Value) -> Option<HashSet<String>> {
+    let list = result.get("operations")?.as_array()?;
+    Some(
+        list.iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
 /// Portals stamp each answer's envelope with their clock (`server_time`);
 /// older ones do not, and the upgrade's `Date` header has to do.
 fn observe_server_time(clock: &CloudClock, raw: &Value, sent: OffsetDateTime) {
@@ -493,6 +523,15 @@ fn response_body(raw: &Value) -> Result<Value> {
         .filter(|s| (100..600).contains(s))
         .ok_or_else(|| CloudError::Network("invalid WebSocket status".into()))?
         as u16;
+    if matches!(status, 404 | 409)
+        && raw
+            .at("body")
+            .at("code")
+            .as_str()
+            .is_some_and(|code| DECLINED_CODES.contains(&code))
+    {
+        return Err(CloudError::Declined(status));
+    }
     if (200..300).contains(&status) {
         if raw.get("body").is_none() {
             return Err(CloudError::Network(
@@ -548,28 +587,38 @@ async fn run(
                         let Ok(raw) = serde_json::from_str::<Value>(text.as_str()) else { reason = "invalid message".into(); break; };
                         if raw.get("id").is_none() {
                             // An event carries no data, so an unknown topic is only skipped.
-                            let Some(topic) = raw["event"].as_str() else { reason = "invalid message".into(); break; };
+                            let Some(topic) = raw.at("event").as_str() else { reason = "invalid message".into(); break; };
                             if let Some(topic) = signals.wake(topic) {
                                 tracing::info!(target: "cloud_ws::message", node_id = %binding.node,
                                     event = topic, "[ws.event] received");
                             }
                             continue;
                         }
-                        let Some(id) = raw["id"].as_str() else { reason = "invalid message".into(); break; };
+                        let Some(id) = raw.at("id").as_str() else { reason = "invalid message".into(); break; };
                         let Some(request) = pending.remove(id) else { continue; };
                         observe_server_time(&clock, &raw, request.sent);
                         tracing::info!(target: "cloud_ws::message", node_id = %binding.node,
-                            method = %request.method, status = raw["status"].as_u64().unwrap_or(0),
+                            method = %request.method, status = raw.at("status").as_u64().unwrap_or(0),
                             bytes = text.len(), "[ws.message] received");
-                        let result = response_body(&raw);
-                        if let Err(CloudError::Refused(code)) = &result { refusal = Some(*code); }
+                        // A refusal of one request on this authenticated
+                        // connection costs that request, never the link: a
+                        // portal that no longer accepts the node closes the
+                        // connection (4401), and that is handled below.
+                        let result = match response_body(&raw) {
+                            Err(CloudError::Refused(code)) => {
+                                tracing::warn!(target: "cloud_ws::message", node_id = %binding.node,
+                                    method = %request.method, status = code,
+                                    "[ws.message] request declined; the connection stays");
+                                Err(CloudError::Declined(code))
+                            }
+                            other => other,
+                        };
                         if result.is_ok() {
                             if let Ok(mut state) = inner.lock() {
                                 if binding.is_current(&state) { state.last_contact = Some(std::time::Instant::now()); state.refused = false; }
                             }
                         }
                         if let Some(reply) = request.reply { let _ = reply.send(result); }
-                        if refusal.is_some() { reason = "refused".into(); break; }
                     }
                     Some(Ok(Message::Ping(data))) => {
                         if !matches!(tokio::time::timeout(Duration::from_secs(5), writer.send(Message::Pong(data))).await, Ok(Ok(()))) { reason = "send failed".into(); break; }
@@ -798,6 +847,30 @@ mod response_tests {
         // 1xx and 3xx are not successes either.
         assert!(response_body(&json!({"status": 101, "body": {}})).is_err());
         assert!(response_body(&json!({"status": 302, "body": {}})).is_err());
+    }
+
+    #[test]
+    fn a_declined_request_is_told_apart_from_a_refused_node() {
+        for (status, code) in [
+            (409, "clock_skew"),
+            (409, "operation_refused"),
+            (404, "unknown_operation"),
+        ] {
+            assert!(matches!(
+                response_body(&json!({"status": status, "body": {"code": code}})),
+                Err(CloudError::Declined(s)) if s == status
+            ));
+        }
+        // Other 404/409 answers stay what they were.
+        assert!(matches!(
+            response_body(&json!({"status": 409, "body": {"code": "conflict"}})),
+            Err(CloudError::Network(_))
+        ));
+        assert_eq!(
+            offered_operations(&json!({"operations": ["inventory_snapshot", 7]})),
+            Some(HashSet::from(["inventory_snapshot".to_owned()]))
+        );
+        assert_eq!(offered_operations(&json!({"events": true})), None);
     }
 
     #[test]

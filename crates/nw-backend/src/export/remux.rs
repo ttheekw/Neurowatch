@@ -1130,7 +1130,7 @@ impl Writer {
                 }
                 if at < track.samples {
                     let skip = (track.samples - at) as usize;
-                    return self.push_samples(&samples[skip..]);
+                    return self.push_samples(samples.get(skip..).unwrap_or_default());
                 }
                 if at - track.samples > us_to_samples(SOUND_GAP_US, rate) {
                     self.fill_sound_until(samples_to_us(at, rate))?;

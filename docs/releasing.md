@@ -8,7 +8,7 @@ The [release workflow](../.github/workflows/release.yml) produces these download
 | Linux arm64 | `.deb`, `.rpm`, portable `.tar.gz` (no Arch package: Arch Linux is x86_64 only) |
 | Windows x86_64 | Inno Setup `-setup.exe`, portable `.zip` |
 | All | `SHA256SUMS` |
-| Docker (x86_64, arm64) | `ghcr.io/<owner>/neurowatch`: headless (`:latest`, `:<version>`) and gui (`:gui`, `:<version>-gui`) images from the free `.deb` ([NeuroWatch in Docker](docker.md)) |
+| Docker (x86_64, arm64) | `ghcr.io/<owner>/neurowatch`: headless (`:latest`, `:<version>`) and gui (`:gui`, `:<version>-gui`) images from the free `.deb` ([NeuroWatch in Docker](docker.md)); a release candidate gets only its `:<version>` tags |
 
 Every package is built twice: **free** (runs up to 16 cameras) and
 **unlimited** (the backend's `unlimited` Cargo feature; `--edition` /
@@ -16,7 +16,9 @@ Every package is built twice: **free** (runs up to 16 cameras) and
 the GitHub Release. The `publish-downloads` job uploads the unlimited ones to
 the private downloads bucket, under `releases/<tag>/unlimited/`, then
 `releases/<tag>/manifest.json` (`scripts/release_manifest.py`: both editions;
-free entries link to the GitHub Release). The downloads page
+free entries link to the GitHub Release), and adds a stable release to
+`releases/index.json`, the list of versions the downloads page offers. A
+release candidate is never added to that list. The downloads page
 (`https://neurowatch.app/downloads`, the web portal) reads the bucket and
 gives unlimited packages only to buyers, as short-lived signed links. The
 smoke checks assert each package's edition (`NW_EXPECT_EDITION`).
@@ -86,10 +88,22 @@ confirmed purchase. The advertised desktop offer is USD 50 once, no software
 camera limit (capacity depends on hardware), and a support response within
 24 hours at `hello@neurowatch.app`. Optional Cloud plans are separate.
 
-Ordinary branch pushes run CI. A `vMAJOR.MINOR.PATCH` tag, optionally followed
-by `-rc.1`, runs the release build. No self-hosted runner is required. GitHub
-Actions must be enabled, with repository policy allowing the publish job's
-`contents: write` permission. Only that job receives write permission.
+Ordinary branch pushes run CI. A `vMAJOR.MINOR.PATCH` tag (a stable release) or
+a `vMAJOR.MINOR.PATCH-rc.N` tag (a release candidate) runs the release build; any
+other tag fails at once. No self-hosted runner is required. GitHub Actions must
+be enabled, with repository policy allowing the publish job's `contents: write`
+permission. Only that job receives write permission.
+
+**A release needs a passing CI run of its commit.** Changes go to `main`
+directly, so the release workflow is where a broken commit is stopped: its first
+job (`ci-passed`, `scripts/release_ci_gate.py`) looks up the CI workflow's runs
+for the tagged commit and builds nothing unless the newest one passed. A tag
+pushed together with its commit waits there while CI runs (up to 100 minutes).
+It fails when CI failed or was cancelled, and when the commit has no CI run at
+all after 10 minutes (CI runs on pushes to `main` and `develop`: push the commit
+there first). After a failure, fix the commit and tag a new one, or re-run the
+failed CI jobs and then the release. Manual runs (below) publish nothing and are
+not gated.
 
 ## First run without publishing
 
@@ -109,20 +123,37 @@ and nowhere else (`NEUROWATCH_CLOUD` in `crates/nw-backend/src/cloud/link/mod.rs
 there is no build or run-time setting for it. Only development (debug)
 builds read `NW_CLOUD_ENDPOINT`, to link to a development portal.
 
-## Prereleases and stable releases
+## Release candidates first, then the release
 
-Release CI runs its install and media checks automatically on every build;
-nothing else is required to publish. Manual testing on real hardware is
-optional for a prerelease and recommended before a stable release:
+Every version goes out twice, from the same commit:
 
-| Release | Tag | Manual testing |
-|---|---|---|
-| Prerelease (beta, release candidate) | `v0.1.0-beta.1`, `v0.1.0-rc.1` | Optional. Users test it; say so in the release notes, e.g. "Not yet tested on real hardware: please report problems in Issues." |
-| Stable | `v0.1.0` | Recommended: the [release qualification record](release-qualification.md), on the downloaded artifacts of this exact commit |
+1. **Release candidate**, tag `vX.Y.Z-rc.N`. The workflow publishes it as a
+   GitHub **prerelease**: never marked Latest, never on the downloads page or
+   offered as an update by the desktop app, no Docker `latest`, `headless` or
+   `gui` tag. Its notes say it is a candidate.
+2. **Checked on real devices.** The candidate is installed over the existing
+   setup on the test devices (a Linux PC, a Windows PC and a Raspberry Pi). On
+   each, within a minute of the upgrade, it must report the new version with the
+   same settings, cameras and cloud identity, record every camera, be connected
+   to NeuroWatch Cloud with its inventory accepted, and still export an old
+   recording. A failure stops the release: fix it and tag `-rc.N+1`.
+3. **24-hour soak.** The candidate runs for a day on the Windows PC and the
+   Raspberry Pi. It passes with no crash or restart, no refused cloud request, no
+   recording gap over 2 seconds outside camera dropouts, every cloud link drop
+   back within a minute, the recording drive under its threshold, and CPU and
+   memory within 20% of the previous version's.
+4. **Release**, tag `vX.Y.Z` on the **same commit**. The workflow builds it
+   again (same code), marks it Latest, and the downloads page and the desktop
+   update check offer it.
 
-Every published release, betas included, is marked **Latest** (not
-pre-release): GitHub's "latest" link, which the README's download buttons
-use, skips pre-releases. The version and release title still say beta.
+| Release | Tag | GitHub | Downloads page, update check | Docker |
+|---|---|---|---|---|
+| Release candidate | `v0.3.0-rc.1` | prerelease | not offered | `:0.3.0-rc.1`, `:0.3.0-rc.1-gui` |
+| Stable | `v0.3.0` | Latest | offered as the latest version | also `:latest`, `:headless`, `:gui` |
+
+Release CI runs its install and media checks automatically on every build. For
+a stable release, the [release qualification record](release-qualification.md)
+on the downloaded artifacts of this exact commit is recommended as well.
 
 The pipeline builds GStreamer and the Rust backend, so allow time for a full
 native build on all three hosted runners. The media source downloads are pinned
@@ -142,21 +173,33 @@ by SHA-256; Python runtime dependencies come from `uv.lock` and Cargo uses
    qualification record from the non-publishing workflow on this exact commit
    if you can. The tag sets the artifact filenames; it does not rewrite the
    application version.
-2. Merge the release commit, then tag that exact commit:
+2. Push the release commit to `main` and tag that exact commit as a release
+   candidate:
 
    ```bash
-   git tag -a v0.1.0 -m "NeuroWatch 0.1.0"
+   git tag -a v0.1.0-rc.1 -m "NeuroWatch 0.1.0 release candidate 1"
+   git push origin main v0.1.0-rc.1
+   ```
+
+3. The workflow waits for the commit's CI to pass, builds and checks all
+   packages, generates checksums and creates a GitHub prerelease with the
+   downloads attached.
+4. Check the candidate on the devices and let it soak for 24 hours (see above).
+5. Tag the same commit as the release:
+
+   ```bash
+   git tag -a v0.1.0 -m "NeuroWatch 0.1.0" v0.1.0-rc.1^{}
    git push origin v0.1.0
    ```
 
-3. The workflow builds and checks all packages, generates checksums and creates
-   the GitHub Release with the downloads attached (and their version-free
-   copies), marked Latest.
+   The workflow builds it again and creates the GitHub Release (and its
+   version-free copies), marked Latest; the downloads page lists it.
 
 Alternatively, publish a release for a `v*` tag through GitHub's Releases UI.
 The `release: published` event builds and attaches the same files to that
-release. In that flow the release is visible while the builds run; the tag-push
-flow publishes only after the checks pass. Branch pushes never publish.
+release (a release candidate published this way is made a prerelease). In that
+flow the release is visible while the builds run; the tag-push flow publishes
+only after the checks pass. Branch pushes never publish.
 
 For failures, inspect the failed Actions job. Do not move an already distributed
 version tag. Existing asset names are not overwritten; remove a failed draft or

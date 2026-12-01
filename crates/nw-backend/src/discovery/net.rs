@@ -255,8 +255,17 @@ fn pieces(text: &str) -> Vec<String> {
     let mut joined = String::with_capacity(text.len());
     for (index, c) in chars.iter().enumerate() {
         if c.is_whitespace() {
-            let before = chars[..index].iter().rev().find(|c| !c.is_whitespace());
-            let after = chars[index + 1..].iter().find(|c| !c.is_whitespace());
+            let before = chars
+                .get(..index)
+                .unwrap_or_default()
+                .iter()
+                .rev()
+                .find(|c| !c.is_whitespace());
+            let after = chars
+                .get(index + 1..)
+                .unwrap_or_default()
+                .iter()
+                .find(|c| !c.is_whitespace());
             if before == Some(&'-') || after == Some(&'-') {
                 continue;
             }

@@ -118,7 +118,10 @@ pub fn normalize_mac(text: &str) -> Option<String> {
         .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16))
         .collect::<Result<_, _>>()
         .ok()?;
-    if bytes.iter().all(|b| *b == 0) || bytes.iter().all(|b| *b == 0xff) || bytes[0] & 1 == 1 {
+    if bytes.iter().all(|b| *b == 0)
+        || bytes.iter().all(|b| *b == 0xff)
+        || bytes.first().is_none_or(|b| b & 1 == 1)
+    {
         return None;
     }
     Some(

@@ -76,6 +76,7 @@ impl ShmRingBufferWriter {
     }
 
     #[cfg(test)]
+    #[allow(clippy::indexing_slicing)] // test-only helper on a fixed-size mapping
     pub(crate) fn request_nv12(&mut self, enabled: bool) {
         self.mapping.bytes_mut()[PREVIEW_FORMAT_OFFSET..PREVIEW_FORMAT_OFFSET + 4]
             .copy_from_slice(&(if enabled { NV12_CAPABILITY } else { 0 }).to_le_bytes());
@@ -87,6 +88,11 @@ impl ShmRingBufferWriter {
         u32::from_le(unsafe { (*pointer).load(Ordering::Acquire) }) == NV12_CAPABILITY
     }
 
+    // Per-frame hot path (a get() per row would only add branches): the mapping is
+    // TOTAL_BYTES = HEADER_BYTES + SLOT_COUNT * SLOT_SIZE long, `next` < SLOT_COUNT,
+    // `length` <= MAX_FRAME_BYTES fits one slot, and every source plane and stride
+    // is validated against `sizes` above before the first write.
+    #[allow(clippy::indexing_slicing)]
     pub fn write_nv12_frame(
         &mut self,
         width: u32,
@@ -155,6 +161,10 @@ impl ShmRingBufferWriter {
 
     /// Write tightly packed RGB24 into the next slot, stripping source padding.
     /// Returns false without publishing a slot when the frame layout is invalid.
+    // Per-frame hot path: the mapping holds SLOT_COUNT slots of SLOT_SIZE after
+    // HEADER_BYTES, `next_slot` < SLOT_COUNT, `data_len` <= MAX_FRAME_BYTES fits a
+    // slot, and `source_len` <= `frame_data.len()` is checked above.
+    #[allow(clippy::indexing_slicing)]
     pub fn write_frame(
         &mut self,
         width: u32,
@@ -214,6 +224,8 @@ impl ShmRingBufferWriter {
     }
 }
 
+// `slot` < SLOT_COUNT and the identity tables lie inside the fixed-size mapping.
+#[allow(clippy::indexing_slicing)]
 fn write_identity(
     bytes: &mut [u8],
     slot: usize,

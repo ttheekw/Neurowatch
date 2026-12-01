@@ -78,9 +78,7 @@ fn probe_encoded_blocking(url: &str) -> anyhow::Result<ProbeResult> {
         .set_state(gstreamer::State::Playing)
         .map_err(|_| anyhow::anyhow!("Failed to start the connection test"))?;
     let result = (|| {
-        let sample = appsink
-            .try_pull_sample(gstreamer::ClockTime::from_seconds(8))
-            .ok_or_else(|| anyhow::anyhow!("Timed out waiting for video"))?;
+        let sample = pull_probe_sample(&pipeline, &appsink, PROBE_TIMEOUT)?;
         let caps = sample
             .caps()
             .ok_or_else(|| anyhow::anyhow!("Missing caps"))?;
@@ -106,6 +104,43 @@ fn probe_encoded_blocking(url: &str) -> anyhow::Result<ProbeResult> {
     result.map_err(|e: anyhow::Error| anyhow::anyhow!("{}", sanitize_credentials(&e.to_string())))
 }
 
+/// How long a connection test waits for the camera's first picture.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// The first sample of a connection test, or why there is none. A camera
+/// that refuses the password, or an address nothing answers on, reports it on
+/// the bus at once: that reason is returned then, not a timeout 8 s later
+/// (found by the device tests, 2026-12-01: a wrong password read "Timed out
+/// waiting for video").
+fn pull_probe_sample(
+    pipeline: &gstreamer::Pipeline,
+    appsink: &gstreamer_app::AppSink,
+    timeout: std::time::Duration,
+) -> anyhow::Result<gstreamer::Sample> {
+    let deadline = std::time::Instant::now() + timeout;
+    let bus = pipeline.bus();
+    loop {
+        if let Some(sample) = appsink.try_pull_sample(gstreamer::ClockTime::from_mseconds(200)) {
+            return Ok(sample);
+        }
+        if let Some(message) = bus
+            .as_ref()
+            .and_then(|bus| bus.pop_filtered(&[gstreamer::MessageType::Error]))
+        {
+            if let gstreamer::MessageView::Error(error) = message.view() {
+                let detail = error.debug().map(|d| d.to_string()).unwrap_or_default();
+                return Err(anyhow::anyhow!("{}: {detail}", error.error()));
+            }
+        }
+        if appsink.is_eos() {
+            return Err(anyhow::anyhow!("The stream ended before any video arrived"));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(anyhow::anyhow!("Timed out waiting for video"));
+        }
+    }
+}
+
 /// Replace every URL in `input` with `[scheme source]`.
 ///
 /// The entire URL — scheme, authority (including any embedded credentials),
@@ -118,7 +153,13 @@ pub fn sanitize_credentials(input: &str) -> String {
         let scheme_end = cursor + rel_scheme_end;
         let mut scheme_start = scheme_end;
         while scheme_start > cursor {
-            let ch = input.as_bytes()[scheme_start - 1] as char;
+            let Some(ch) = input
+                .as_bytes()
+                .get(scheme_start - 1)
+                .map(|byte| *byte as char)
+            else {
+                break;
+            };
             if ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.') {
                 scheme_start -= 1;
             } else {
@@ -277,6 +318,35 @@ mod tests {
     use super::{
         encoded_probe_pipeline_str, probe_encoded, probe_pipeline_str, sanitize_credentials,
     };
+
+    #[test]
+    fn a_connection_test_reports_the_sources_error_at_once_not_a_timeout() {
+        // A wrong password (RTSP 401) or a closed port is posted on the bus at
+        // once; the test used to wait 8 s and say "Timed out waiting for video".
+        gstreamer::init().unwrap();
+        if gstreamer::ElementFactory::find("rtspsrc").is_none() {
+            eprintln!("skipped: no rtspsrc");
+            return;
+        }
+        // An RTSP address on a port nothing listens on: rtspsrc starts, then
+        // posts its connection error on the bus.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let started = std::time::Instant::now();
+        let error = super::probe_encoded_blocking(&format!("rtsp://127.0.0.1:{port}/stream"))
+            .err()
+            .expect("a closed port fails")
+            .to_string();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(!error.contains("Timed out"), "{error}");
+    }
 
     #[test]
     fn probe_pipeline_str_routes_rtmp_through_rtmpsrc() {

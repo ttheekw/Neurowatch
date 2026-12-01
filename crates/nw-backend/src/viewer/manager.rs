@@ -102,7 +102,7 @@ impl ViewerManager {
         )?;
         self.sessions
             .lock()
-            .expect("viewer session registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(session_id.clone(), session);
         tracing::info!(
             camera_id = %camera.id,
@@ -118,7 +118,7 @@ impl ViewerManager {
         let sessions = self
             .sessions
             .lock()
-            .expect("viewer session registry poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let session = sessions
             .get(session_id)
             .ok_or_else(|| ViewerError::UnknownSession {
@@ -161,7 +161,7 @@ impl ViewerManager {
         let mut sessions = self
             .sessions
             .lock()
-            .expect("viewer session registry poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if sessions.remove(session_id).is_some() {
             tracing::info!(session_id = %session_id, "viewer session detached");
             Ok(())
@@ -176,7 +176,7 @@ impl ViewerManager {
     pub fn session_count(&self) -> usize {
         self.sessions
             .lock()
-            .expect("viewer session registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
     }
 }

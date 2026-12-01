@@ -156,7 +156,8 @@ impl Service {
                     .min(body.bytes.len());
                 serde_json::to_value(web::Chunk {
                     offset: request.offset,
-                    data_b64: STANDARD.encode(&body.bytes[request.offset..end]),
+                    data_b64: STANDARD
+                        .encode(body.bytes.get(request.offset..end).unwrap_or_default()),
                     eof: end == body.bytes.len(),
                 })
                 .map_err(|_| invalid("Invalid response"))

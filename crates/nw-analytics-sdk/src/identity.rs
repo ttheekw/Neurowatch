@@ -15,13 +15,14 @@ pub fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
         return None;
     }
     let mut bytes = [0; N];
-    for (index, pair) in text.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+    for (slot, pair) in bytes.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
         let digit = |value: u8| match value {
             b'0'..=b'9' => Some(value - b'0'),
             b'a'..=b'f' => Some(value - b'a' + 10),
             _ => None,
         };
-        bytes[index] = digit(pair[0])? * 16 + digit(pair[1])?;
+        let [high, low] = *pair;
+        *slot = digit(high)? * 16 + digit(low)?;
     }
     Some(bytes)
 }

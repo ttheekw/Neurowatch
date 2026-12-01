@@ -204,3 +204,42 @@ def test_the_clang_install_refuses_a_key_with_another_fingerprint(tmp_path: Path
     finally:
         # Making the key started a gpg-agent for this home: stop it.
         subprocess.run(["gpgconf", "--kill", "gpg-agent"], env=env, capture_output=True, timeout=30)
+
+
+CRASH_LINTS = (
+    "unwrap_used",
+    "expect_used",
+    "panic",
+    "todo",
+    "unimplemented",
+    "unreachable",
+    "indexing_slicing",
+)
+# The crates the recorder links (release builds abort on any panic).
+RECORDER_CRATES = (
+    "nw-backend",
+    "nw-core",
+    "nw-cloud-protocol",
+    "nw-analytics-protocol",
+    "nw-analytics-sdk",
+    "nw-backup-protocol",
+    "nw-backup-client",
+    "nw-service-protocol",
+)
+
+
+def test_panic_patterns_are_denied_in_the_crates_the_recorder_links() -> None:
+    """`panic = "abort"` makes one panic anywhere stop all recording, so the
+    crash patterns are errors in production code (CI runs clippy with -D warnings)."""
+    root = (ROOT / "Cargo.toml").read_text()
+    assert 'panic         = "abort"' in root or re.search(r'panic\s*=\s*"abort"', root)
+    section = root.split("[workspace.lints.clippy]", 1)[1].split("\n[", 1)[0]
+    for lint in CRASH_LINTS:
+        assert re.search(rf'^{lint}\s*=\s*"deny"', section, re.MULTILINE), lint
+    for crate in RECORDER_CRATES:
+        manifest = (ROOT / "crates" / crate / "Cargo.toml").read_text()
+        assert re.search(r"^\[lints\]\s*\nworkspace\s*=\s*true", manifest, re.MULTILINE), crate
+    # Tests may keep them; production code may not.
+    config = (ROOT / "clippy.toml").read_text()
+    for allowance in ("unwrap", "expect", "panic", "indexing-slicing"):
+        assert f"allow-{allowance}-in-tests = true" in config, allowance

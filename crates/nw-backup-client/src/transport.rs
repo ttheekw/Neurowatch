@@ -281,7 +281,9 @@ pub async fn read_frame(recv: &mut Reader) -> io::Result<Option<Frame>> {
     let mut prefix = [0u8; frame::PREFIX_BYTES];
     let mut read = 0;
     while read < prefix.len() {
-        let n = recv.read(&mut prefix[read..]).await?;
+        let n = recv
+            .read(prefix.get_mut(read..).unwrap_or_default())
+            .await?;
         if n == 0 {
             if read == 0 {
                 return Ok(None);

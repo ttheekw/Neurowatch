@@ -139,7 +139,9 @@ pub fn camera_inventory_with_live(
     formats: impl Fn(&CameraConfig) -> Option<StreamVideos>,
     hardware: impl Fn(&CameraConfig) -> Option<crate::camera_identity::CameraHardware>,
 ) -> Vec<CameraSnapshot> {
-    let cameras = &cameras[..cameras.len().min(MAX_REPORTED_CAMERAS)];
+    let cameras = cameras
+        .get(..cameras.len().min(MAX_REPORTED_CAMERAS))
+        .unwrap_or(cameras);
     // Ids and names come from configuration order (a replacement id such as
     // `camera-3` must not change); the list is then in wall order, so the
     // portal's plan, which serves the first cameras reported, serves the ones
@@ -232,7 +234,9 @@ fn reported_ids(cameras: &[CameraConfig]) -> Vec<String> {
 /// Local camera id → the id the inventory reports it under, so other cloud
 /// reports name cameras the way the portal knows them.
 pub fn reported_camera_ids(cameras: &[CameraConfig]) -> HashMap<String, String> {
-    let cameras = &cameras[..cameras.len().min(MAX_REPORTED_CAMERAS)];
+    let cameras = cameras
+        .get(..cameras.len().min(MAX_REPORTED_CAMERAS))
+        .unwrap_or(cameras);
     cameras
         .iter()
         .map(|camera| camera.id.clone())

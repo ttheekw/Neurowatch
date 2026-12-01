@@ -907,7 +907,9 @@ def test_readme_download_links_open_the_downloads_page_at_a_published_package(
     version_job = workflow[workflow.index("  version:") : workflow.index("  package-linux:")]
     # A missing changelog fails before the builds.
     assert 'scripts/release_notes.py "$RELEASE_TAG"' in version_job
-    assert "--latest" in job and "--prerelease" not in job
+    # Stable releases stay Latest; release candidates never are (see
+    # test_a_release_candidate_is_a_prerelease_and_never_latest).
+    assert "kind=(--latest)" in job and "kind=(--prerelease)" in job
     assert job.index("Add version-free download names") < job.index("Generate SHA256SUMS")
 
 
@@ -1192,8 +1194,13 @@ def test_every_release_has_its_changelog_section_and_notes_name_no_price() -> No
     assert release_notes.section(changelog, version) in notes
     assert f"https://neurowatch.app/downloads?version=v{version}" in notes
     assert "USD" not in notes and "$" not in notes
-    # A prerelease uses its version's section; a version with none is refused.
+    # A release candidate uses its version's section, says what it is and
+    # sends nobody to the downloads page (which does not offer it).
     assert release_notes.version_of(f"v{version}-rc.1") == version
+    candidate = release_notes.notes(f"v{version}-rc.1", changelog)
+    assert candidate.startswith(f"**Release candidate of NeuroWatch {version}**")
+    assert release_notes.section(changelog, version) in candidate
+    assert "neurowatch.app/downloads" not in candidate
     with pytest.raises(LookupError):
         release_notes.notes("v99.0.0", changelog)
     with pytest.raises(ValueError):
@@ -1206,3 +1213,392 @@ def test_the_changelog_names_the_home_assistant_breaking_change() -> None:
         (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), "0.1.12"
     )
     assert section and "Breaking change: Home Assistant" in section and "label" in section
+
+
+# --- release candidates and the CI gate (2026-12-01) ---------------------------
+
+
+def _step_script(job: str, step_name: str) -> str:
+    """The `run: |` script of one step, dedented."""
+    import textwrap
+
+    step = job.split(f"- name: {step_name}", 1)[1]
+    step = re.split(r"\n      - (?:name|uses|id):", step, maxsplit=1)[0]
+    return textwrap.dedent(step.split("        run: |\n", 1)[1])
+
+
+def _fake_tool(folder: Path, name: str, body: str = "") -> Path:
+    log = folder / f"{name}.calls"
+    tool = folder / name
+    tool.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\n{body}')
+    tool.chmod(0o755)
+    return log
+
+
+@pytest.mark.parametrize(
+    ("tag", "prerelease"),
+    [
+        ("v0.2.1", "false"),
+        ("v0.2.1-rc.1", "true"),
+        ("v1.10.0-rc.12", "true"),
+        ("v0.2.1-beta.1", None),
+        ("v0.2.1-rc.0", None),
+        ("v0.2.1-rc", None),
+        ("0.2.1", None),
+        ("v0.2.1-rc.1.2", None),
+    ],
+)
+def test_the_version_job_tells_a_release_candidate_from_a_stable_release(
+    workflow: str, tmp_path: Path, tag: str, prerelease: str | None
+) -> None:
+    import textwrap
+
+    job = _jobs(workflow)["version"]
+    script = job.split("      - id: version", 1)[1].split("        run: |\n", 1)[1]
+    script = textwrap.dedent(script.split("\n      - uses:", 1)[0])
+    output = tmp_path / "output"
+    result = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        env={"PATH": os.defpath, "GITHUB_REF_NAME": tag, "GITHUB_OUTPUT": str(output)},
+    )
+    if prerelease is None:
+        assert result.returncode != 0 and "rc.N" in result.stdout
+        return
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert output.read_text().splitlines() == [f"tag={tag}", f"prerelease={prerelease}"]
+    assert "prerelease: ${{ steps.version.outputs.prerelease }}" in job
+
+
+@pytest.mark.parametrize("prerelease", [True, False])
+def test_a_release_candidate_is_a_prerelease_and_never_latest(
+    workflow: str, tmp_path: Path, prerelease: bool
+) -> None:
+    script = _step_script(_jobs(workflow)["publish"], "Create release and upload assets")
+    calls = _fake_tool(tmp_path, "gh", 'case "$1 $2" in "release view") exit 1;; esac\n')
+    (tmp_path / "dist" / "release").mkdir(parents=True)
+    (tmp_path / "dist" / "release" / "neurowatch_0.2.1_amd64.deb").write_text("x")
+    (tmp_path / "scripts").mkdir()
+    shutil.copy(ROOT / "scripts" / "release_notes.py", tmp_path / "scripts")
+    shutil.copy(ROOT / "CHANGELOG.md", tmp_path)
+    version = _app_version()
+    tag = f"v{version}-rc.1" if prerelease else f"v{version}"
+    result = subprocess.run(
+        ["bash", "-c", script],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": f"{tmp_path}{os.pathsep}{os.defpath}",
+            "RELEASE_TAG": tag,
+            "PRERELEASE": "true" if prerelease else "false",
+            "GITHUB_REPOSITORY": "owner/repo",
+            "RUNNER_TEMP": str(tmp_path),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    create = [
+        line.split() for line in calls.read_text().splitlines() if line.startswith("release create")
+    ]
+    assert len(create) == 1
+    if prerelease:
+        assert "--prerelease" in create[0] and not any(a.startswith("--latest") for a in create[0])
+    else:
+        assert "--latest" in create[0] and "--prerelease" not in create[0]
+
+
+def test_a_release_candidate_published_by_hand_stays_a_prerelease(
+    workflow: str, tmp_path: Path
+) -> None:
+    script = _step_script(_jobs(workflow)["publish"], "Create release and upload assets")
+    calls = _fake_tool(tmp_path, "gh")  # `release view` succeeds: it exists
+    (tmp_path / "dist" / "release").mkdir(parents=True)
+    (tmp_path / "dist" / "release" / "SHA256SUMS").write_text("x")
+    result = subprocess.run(
+        ["bash", "-c", script],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": f"{tmp_path}{os.pathsep}{os.defpath}",
+            "RELEASE_TAG": "v0.2.1-rc.2",
+            "PRERELEASE": "true",
+            "GITHUB_REPOSITORY": "owner/repo",
+            "RUNNER_TEMP": str(tmp_path),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    lines = calls.read_text().splitlines()
+    assert any(
+        line.startswith("release edit v0.2.1-rc.2") and "--prerelease" in line for line in lines
+    )
+    assert not any("--latest" in line for line in lines)
+
+
+@pytest.mark.parametrize("prerelease", [True, False])
+def test_only_a_stable_release_moves_the_docker_latest_tags(
+    workflow: str, tmp_path: Path, prerelease: bool
+) -> None:
+    job = _jobs(workflow)["publish-docker"]
+    version = "0.3.0-rc.1" if prerelease else "0.3.0"
+    env = {
+        "PATH": f"{tmp_path}{os.pathsep}{os.defpath}",
+        "RELEASE_TAG": f"v{version}",
+        "PRERELEASE": str(prerelease).lower(),
+        "GITHUB_REPOSITORY_OWNER": "Owner",
+        "GITHUB_ACTOR": "someone",
+        "GH_TOKEN": "token",
+    }
+    calls = _fake_tool(tmp_path, "docker")
+    for step in (
+        "Tag the multi-architecture images",
+        "Verify anonymous access to the published images",
+    ):
+        result = subprocess.run(
+            ["bash", "-c", _step_script(job, step)],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert result.returncode == 0, result.stderr
+    text = calls.read_text()
+    tags = set(re.findall(r"ghcr\.io/owner/neurowatch:(\S+)", text))
+    moving = {"latest", "headless", "gui"}
+    own = {version, f"{version}-headless", f"{version}-gui"}
+    assert own <= tags
+    assert (tags & moving == set()) if prerelease else (moving <= tags)
+    inspected = re.findall(r"manifest inspect ghcr\.io/owner/neurowatch:(\S+)", text)
+    assert set(inspected) == (own | (set() if prerelease else moving))
+
+
+@pytest.mark.parametrize("prerelease", [True, False])
+def test_a_release_candidate_never_reaches_the_downloads_index(
+    workflow: str, tmp_path: Path, prerelease: bool
+) -> None:
+    """The downloads page offers the index's newest version as latest (the
+    README's download links): a candidate's files and manifest are uploaded,
+    the index is left alone."""
+    job = _jobs(workflow)["publish-downloads"]
+    script = _step_script(job, "Upload the unlimited packages, the manifest and the index")
+    calls = _fake_tool(
+        tmp_path,
+        "aws",
+        'case "$*" in *index.json\\ dist/index-old.json*)\n'
+        "  echo '{\"versions\": []}' > dist/index-old.json;;\nesac\n",
+    )
+    (tmp_path / "scripts").mkdir()
+    shutil.copy(ROOT / "scripts" / "release_manifest.py", tmp_path / "scripts")
+    for edition in ("free", "unlimited"):
+        (tmp_path / "dist" / edition).mkdir(parents=True)
+        (tmp_path / "dist" / edition / "neurowatch_0.3.0_amd64.deb").write_text(edition)
+    tag = "v0.3.0-rc.1" if prerelease else "v0.3.0"
+    result = subprocess.run(
+        ["bash", "-c", script],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": f"{tmp_path}{os.pathsep}{os.defpath}",
+            "RELEASE_TAG": tag,
+            "PRERELEASE": str(prerelease).lower(),
+            "GITHUB_REPOSITORY": "owner/repo",
+            "S3_BUCKET": "downloads",
+            "AWS_ACCESS_KEY_ID": "key",
+            "S3_ENDPOINT": "",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    uploads = calls.read_text()
+    assert f"s3://downloads/releases/{tag}/manifest.json" in uploads
+    assert f"s3://downloads/releases/{tag}/unlimited/" in uploads
+    assert ("s3://downloads/releases/index.json" in uploads) is not prerelease
+    if prerelease:
+        assert not (tmp_path / "dist" / "index.json").exists()
+    else:
+        index = json.loads((tmp_path / "dist" / "index.json").read_text())
+        assert [v["version"] for v in index["versions"]] == [tag]
+
+
+def test_the_release_manifest_refuses_to_index_a_prerelease(tmp_path: Path) -> None:
+    spec = importlib.util.spec_from_file_location(
+        "release_manifest", ROOT / "scripts/release_manifest.py"
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    free = tmp_path / "free"
+    free.mkdir()
+    (free / "neurowatch_0.3.0_amd64.deb").write_text("x")
+    common = [
+        "--repo",
+        "o/r",
+        "--free",
+        str(free),
+        "--unlimited",
+        str(tmp_path / "none"),
+        "--out",
+        str(tmp_path / "m.json"),
+    ]
+    with pytest.raises(SystemExit):
+        module.main(["--version", "v0.3.0-rc.1", *common, "--index-out", str(tmp_path / "i.json")])
+    assert not (tmp_path / "i.json").exists()
+    assert module.main(["--version", "v0.3.0-rc.1", *common]) == 0
+    assert json.loads((tmp_path / "m.json").read_text())["prerelease"] is True
+
+
+def test_nothing_is_built_for_a_tag_whose_commit_did_not_pass_ci(workflow: str) -> None:
+    jobs = _jobs(workflow)
+    gate = jobs["ci-passed"]
+    assert "actions: read" in gate and "contents: write" not in gate
+    assert "if: github.event_name != 'workflow_dispatch'" in gate
+    assert (
+        'python3 scripts/release_ci_gate.py --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" '
+        "--workflow ci.yml"
+    ) in gate
+    assert (WORKFLOWS / "ci.yml").is_file()
+    # Every build needs the gate, so nothing is packaged, tested or published
+    # (everything else needs the builds) for a commit whose CI failed.
+    for name in ("package-linux", "package-windows"):
+        assert "needs: [version, ci-passed]" in jobs[name], name
+    for name in ("install-linux", "docker", "publish", "publish-docker", "publish-downloads"):
+        assert re.search(r"needs: \[?[^\n]*(package-linux|publish)", jobs[name]), name
+
+
+def _gate_module():
+    spec = importlib.util.spec_from_file_location(
+        "release_ci_gate", ROOT / "scripts/release_ci_gate.py"
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+SHA = "a" * 40
+
+
+def _run(
+    number: int, status: str, conclusion: str = "", created: str = "2026-12-01T00:00:00Z"
+) -> dict:
+    return {
+        "databaseId": number,
+        "status": status,
+        "conclusion": conclusion,
+        "createdAt": created,
+        "headSha": SHA,
+        "url": f"https://example.test/runs/{number}",
+        "event": "push",
+    }
+
+
+def test_the_ci_gate_judges_the_newest_run_of_the_commit() -> None:
+    gate = _gate_module()
+    assert gate.judge([], SHA)[0] == gate.WAIT
+    assert gate.judge([_run(1, "completed", "success")], SHA)[0] == gate.PASS
+    for conclusion in ("failure", "cancelled", "timed_out", "startup_failure", ""):
+        verdict, why = gate.judge([_run(1, "completed", conclusion)], SHA)
+        assert verdict == gate.FAIL and "runs/1" in why
+    assert gate.judge([_run(1, "in_progress")], SHA)[0] == gate.WAIT
+    assert gate.judge([_run(1, "queued")], SHA)[0] == gate.WAIT
+    # CI started again by hand: the newer run decides, either way.
+    old_fail = _run(1, "completed", "failure", "2026-12-01T00:00:00Z")
+    new_pass = _run(2, "completed", "success", "2026-12-01T01:00:00Z")
+    assert gate.judge([old_fail, new_pass], SHA)[0] == gate.PASS
+    old_pass = _run(1, "completed", "success", "2026-12-01T00:00:00Z")
+    new_fail = _run(2, "completed", "failure", "2026-12-01T01:00:00Z")
+    assert gate.judge([new_fail, old_pass], SHA)[0] == gate.FAIL
+    assert (
+        gate.judge([old_fail, _run(2, "in_progress", "", "2026-12-01T01:00:00Z")], SHA)[0]
+        == gate.WAIT
+    )
+    # Another commit's run never counts.
+    other = {**_run(3, "completed", "success"), "headSha": "b" * 40}
+    assert gate.judge([other], SHA)[0] == gate.WAIT
+
+
+def test_the_ci_gate_waits_for_ci_then_passes_or_gives_up() -> None:
+    gate = _gate_module()
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    replies = iter(
+        [[], [_run(1, "queued")], [_run(1, "in_progress")], [_run(1, "completed", "success")]]
+    )
+    said: list[str] = []
+    assert gate.gate(
+        SHA,
+        lambda: next(replies),
+        wait_s=3600,
+        no_run_s=600,
+        poll_s=60,
+        sleep=sleep,
+        clock=lambda: now[0],
+        say=said.append,
+    )
+    assert now[0] == 180 and "passed" in said[-1]
+
+    now[0] = 0.0
+    assert not gate.gate(
+        SHA,
+        lambda: [_run(1, "in_progress")],
+        wait_s=600,
+        no_run_s=60,
+        poll_s=60,
+        sleep=sleep,
+        clock=lambda: now[0],
+        say=said.append,
+    )
+    assert now[0] == 600 and "did not finish" in said[-1]
+
+    now[0] = 0.0
+    assert not gate.gate(
+        SHA,
+        lambda: [],
+        wait_s=6000,
+        no_run_s=300,
+        poll_s=60,
+        sleep=sleep,
+        clock=lambda: now[0],
+        say=said.append,
+    )
+    assert now[0] == 300 and "No CI run exists" in said[-1]
+
+
+def test_the_ci_gate_asks_github_for_this_commits_ci_runs(tmp_path: Path) -> None:
+    calls = _fake_tool(
+        tmp_path,
+        "gh",
+        f"echo '[{json.dumps(_run(7, 'completed', 'failure'))}]'\n",
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/release_ci_gate.py"),
+            "--repo",
+            "owner/repo",
+            "--sha",
+            SHA,
+        ],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"},
+    )
+    assert result.returncode == 1 and "::error::Not releasing" in result.stdout
+    assert calls.read_text().split() == [
+        "run",
+        "list",
+        "--repo",
+        "owner/repo",
+        "--workflow",
+        "ci.yml",
+        "--commit",
+        SHA,
+        "--limit",
+        "20",
+        "--json",
+        "databaseId,status,conclusion,createdAt,event,headSha,url",
+    ]

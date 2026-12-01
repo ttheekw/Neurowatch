@@ -169,7 +169,7 @@ fn pump(
             outgoing = out.try_recv().ok().map(|bytes| (bytes, 0));
         }
         if let Some((bytes, offset)) = outgoing.as_mut() {
-            match tls.writer().write(&bytes[*offset..]) {
+            match tls.writer().write(bytes.get(*offset..).unwrap_or_default()) {
                 Ok(count) => {
                     *offset += count;
                     progress |= count > 0;
@@ -209,7 +209,7 @@ fn pump(
             match tls.reader().read(&mut buffer) {
                 Ok(0) => return Ok(()),
                 Ok(count) => {
-                    incoming = Some(buffer[..count].to_vec());
+                    incoming = Some(buffer.get(..count).unwrap_or_default().to_vec());
                     progress = true;
                 }
                 Err(e) if blocked(&e) => {}
@@ -246,8 +246,11 @@ impl Read for TlsIo {
                 Err(_) => return Ok(0),
             }
         }
-        let count = bytes.len().min(current.0.len() - current.1);
-        bytes[..count].copy_from_slice(&current.0[current.1..current.1 + count]);
+        let pending = current.0.get(current.1..).unwrap_or_default();
+        let count = bytes.len().min(pending.len());
+        if let (Some(target), Some(source)) = (bytes.get_mut(..count), pending.get(..count)) {
+            target.copy_from_slice(source);
+        }
         current.1 += count;
         self.0.worker.unpark();
         Ok(count)
@@ -259,7 +262,7 @@ impl Write for TlsIo {
             return Ok(0);
         }
         let count = bytes.len().min(PART);
-        let mut part = bytes[..count].to_vec();
+        let mut part = bytes.get(..count).unwrap_or_default().to_vec();
         let deadline = Instant::now() + WAIT;
         loop {
             if self.0.closed.load(Ordering::Acquire) {

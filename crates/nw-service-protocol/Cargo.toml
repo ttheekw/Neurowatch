@@ -11,6 +11,9 @@ rust-version.workspace = true
 
 # Services in other repositories depend on this crate by path: keep it free of
 # I/O, runtimes and NeuroWatch's own crates.
+[lints]
+workspace = true
+
 [dependencies]
 serde         = { workspace = true }
 serde_json    = { workspace = true }

@@ -2,6 +2,15 @@
 //! welcome, a track opened, units sent in a chunk and confirmed, a camera
 //! without a plan held back, a refused session explained, and goodbye. The
 //! real ingest's own tests (in its repository) cover the rest.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented
+)] // test code
 
 use std::sync::Arc;
 use std::time::Duration;

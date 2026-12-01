@@ -62,6 +62,18 @@ dirs                = "5"
 # fallible_uint keeps u64 columns as before 0.36 (an error above i64::MAX).
 rusqlite            = { version = "0.41", features = ["bundled", "fallible_uint"] }
 
+# Release builds abort on panic: one panic in any thread stops recording. These
+# crash patterns are denied in the crates the recorder links (they opt in with
+# `[lints] workspace = true`); tests may keep them (clippy.toml).
+[workspace.lints.clippy]
+unwrap_used      = "deny"
+expect_used      = "deny"
+panic            = "deny"
+todo             = "deny"
+unimplemented    = "deny"
+unreachable      = "deny"
+indexing_slicing = "deny"
+
 [profile.release]
 opt-level     = 3
 lto           = "thin"

@@ -14,7 +14,9 @@ version-free copies for the README) are left out.
 
 ``--index-in``/``--index-out`` also merge it into ``releases/index.json``,
 the one object the page reads: every version's manifest, newest first (a
-version published again replaces its entry), at most ``MAX_INDEXED``.
+version published again replaces its entry), at most ``MAX_INDEXED``. A
+release candidate (``v1.2.3-rc.1``) is never merged: the page offers the
+index's newest version as the latest one.
 """
 
 from __future__ import annotations
@@ -135,6 +137,8 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     if not re.fullmatch(r"v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?", args.version):
         parser.error(f"not a release version: {args.version}")
+    if args.index_out and "-" in args.version:
+        parser.error(f"{args.version} is a prerelease: it is never added to the index")
     data = manifest(args.version, args.repo, args.free, args.unlimited)
     if not data["free"]:
         parser.error(f"no free packages in {args.free}")

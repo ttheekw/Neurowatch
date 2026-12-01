@@ -68,7 +68,7 @@ impl PreviewFrameHub {
         if let Some(sender) = self
             .pending
             .lock()
-            .expect("preview hub poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(camera_id)
         {
             self.waiting.fetch_sub(1, Ordering::Relaxed);
@@ -81,7 +81,7 @@ impl PreviewFrameHub {
         let replaced = self
             .pending
             .lock()
-            .expect("preview hub poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(camera_id.to_owned(), sender);
         if replaced.is_none() {
             self.waiting.fetch_add(1, Ordering::Relaxed);
@@ -93,7 +93,7 @@ impl PreviewFrameHub {
         if self
             .pending
             .lock()
-            .expect("preview hub poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(camera_id)
             .is_some()
         {
@@ -162,7 +162,7 @@ fn encode(input: PreviewFrame) -> Option<String> {
             RawRgbFrame {
                 width: info.width(),
                 height: info.height(),
-                stride: usize::try_from(target.plane_stride()[0]).ok()?,
+                stride: usize::try_from(*target.plane_stride().first()?).ok()?,
                 bytes: target.plane_data(0).ok()?.to_vec(),
             }
         }

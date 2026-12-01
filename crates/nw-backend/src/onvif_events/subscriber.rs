@@ -481,7 +481,13 @@ pub(super) async fn run(
                     SubscriptionState::Unsupported
                     | SubscriptionState::Unauthorized
                     | SubscriptionState::Disabled => LONG_BACKOFF,
-                    _ => Duration::from_secs(BACKOFF[failures.min(BACKOFF.len() - 1)]),
+                    _ => Duration::from_secs(
+                        BACKOFF
+                            .get(failures)
+                            .or(BACKOFF.last())
+                            .copied()
+                            .unwrap_or(60),
+                    ),
                 };
                 failures += 1;
                 tracing::warn!(cam_id = %cam.id, state = ?state, detail = %detail, retry_in_s = wait.as_secs(), "Camera events: no subscription");

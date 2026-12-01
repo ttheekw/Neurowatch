@@ -202,9 +202,12 @@ impl BackupStatus {
     fn set_at(&self, mut report: StatusReport, now: std::time::Instant) {
         if let Ok(mut troubled) = self.troubled.lock() {
             let mut seen = HashMap::new();
-            for index in 0..report.cameras.len() {
-                let why = trouble(&report, &report.cameras[index]);
-                let camera = &mut report.cameras[index];
+            let reasons: Vec<_> = report
+                .cameras
+                .iter()
+                .map(|camera| trouble(&report, camera))
+                .collect();
+            for (camera, why) in report.cameras.iter_mut().zip(reasons) {
                 if let Some(why) = why {
                     let since = troubled.get(&camera.camera_id).copied().unwrap_or(now);
                     seen.insert(camera.camera_id.clone(), since);

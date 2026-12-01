@@ -73,7 +73,11 @@ pub(crate) async fn run(shared: Arc<Shared>, assigner: Arc<dyn Assigner>) {
             }
             Ended::Failed(problem) => {
                 tracing::info!(%problem, "cloud backup: not connected");
-                let wait = BACKOFF[failures.min(BACKOFF.len() - 1)];
+                let wait = BACKOFF
+                    .get(failures)
+                    .or(BACKOFF.last())
+                    .copied()
+                    .unwrap_or_default();
                 failures += 1;
                 set_status(&shared, "retrying", None, None, Some(problem));
                 wait

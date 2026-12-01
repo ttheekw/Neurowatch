@@ -9,6 +9,7 @@ use tokio::sync::RwLock;
 
 use crate::app_state::AppState;
 use crate::recording::{quota, segment_tracker};
+use nw_core::json::ValueExt;
 
 /// Copy only policy fields; destinations and legacy cron belong to each camera.
 #[derive(Deserialize)]
@@ -177,7 +178,8 @@ impl RecordingHandler {
     // ------------------------------------------------------------------
 
     async fn start(&self, params: &Value) -> Result<Value, RpcError> {
-        let cam_id = params["id"]
+        let cam_id = params
+            .at("id")
             .as_str()
             .ok_or_else(|| RpcError::invalid_params("Missing 'id'"))?
             .to_string();
@@ -216,7 +218,8 @@ impl RecordingHandler {
     // ------------------------------------------------------------------
 
     async fn stop(&self, params: &Value) -> Result<Value, RpcError> {
-        let cam_id = params["id"]
+        let cam_id = params
+            .at("id")
             .as_str()
             .ok_or_else(|| RpcError::invalid_params("Missing 'id'"))?
             .to_string();
@@ -346,11 +349,12 @@ impl RecordingHandler {
     // ------------------------------------------------------------------
 
     async fn list_segments(&self, params: &Value) -> Result<Value, RpcError> {
-        let cam_id = params["id"]
+        let cam_id = params
+            .at("id")
             .as_str()
             .ok_or_else(|| RpcError::invalid_params("Missing 'id'"))?;
-        let start_ts = params["start_ts"].as_i64();
-        let end_ts = params["end_ts"].as_i64();
+        let start_ts = params.at("start_ts").as_i64();
+        let end_ts = params.at("end_ts").as_i64();
 
         let st = self.state.read().await;
         let conn = st
@@ -397,7 +401,8 @@ impl RecordingHandler {
     // ------------------------------------------------------------------
 
     async fn set_config(&self, params: &Value) -> Result<Value, RpcError> {
-        let cam_id = params["id"]
+        let cam_id = params
+            .at("id")
             .as_str()
             .ok_or_else(|| RpcError::invalid_params("Missing 'id'"))?;
 
@@ -410,20 +415,23 @@ impl RecordingHandler {
             .ok_or_else(|| RpcError::invalid_params("Camera not found"))?;
         let mut next_config = st.config.clone();
         let cam = {
-            let cam = &mut next_config.cameras[idx];
+            let cam = next_config
+                .cameras
+                .get_mut(idx)
+                .ok_or_else(|| RpcError::invalid_params("Camera not found"))?;
 
             // Shared
-            if let Some(v) = params["schedule"].as_str() {
+            if let Some(v) = params.at("schedule").as_str() {
                 cam.recording.schedule = Some(v.to_owned());
             }
             // Local destination
-            if let Some(v) = params["local_enabled"].as_bool() {
+            if let Some(v) = params.at("local_enabled").as_bool() {
                 cam.recording.local.enabled = v;
             }
-            if let Some(v) = params["local_storage_path"].as_str() {
+            if let Some(v) = params.at("local_storage_path").as_str() {
                 cam.recording.local.storage_path = Some(v.to_owned());
             }
-            if let Some(v) = params["local_quota_gb"].as_u64() {
+            if let Some(v) = params.at("local_quota_gb").as_u64() {
                 cam.recording.local.quota_gb = Some(v as u32);
             }
             cam.clone()

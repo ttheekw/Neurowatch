@@ -224,7 +224,11 @@ impl LiveAudio {
             match self.play_once() {
                 Ok(()) => break,
                 Err(reason) => {
-                    let pause = RETRY[failures.min(RETRY.len() - 1)];
+                    let pause = RETRY
+                        .get(failures)
+                        .or(RETRY.last())
+                        .copied()
+                        .unwrap_or(Duration::from_secs(30));
                     failures += 1;
                     tracing::warn!(
                         cam_id = %cam_id,
@@ -273,7 +277,11 @@ impl LiveAudio {
                     })();
                     if let Err(reason) = result {
                         decoder = None;
-                        let pause = RETRY[failures.min(RETRY.len() - 1)];
+                        let pause = RETRY
+                            .get(failures)
+                            .or(RETRY.last())
+                            .copied()
+                            .unwrap_or(Duration::from_secs(30));
                         failures = failures.saturating_add(1);
                         tracing::warn!(cam_id = %self.camera.id, reason = %super::sanitize_credentials(&reason), retry_in_s = pause.as_secs(), "Live audio decoder failed");
                         // A missing output must not create a decoder for every

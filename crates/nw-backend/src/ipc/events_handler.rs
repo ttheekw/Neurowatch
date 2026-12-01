@@ -44,6 +44,7 @@ use crate::app_state::AppState;
 use crate::event_sources;
 use crate::events::{self, store, EventHub, NewEvent};
 use crate::onvif_events;
+use nw_core::json::ValueExt;
 
 pub struct EventsHandler {
     state: Arc<RwLock<AppState>>,
@@ -71,10 +72,10 @@ fn bookmark_note(value: &Value) -> Result<Option<String>, RpcError> {
 /// Give an event record a plugin raised its `plugin: {id, name}` (the name
 /// the plugin is known by, else its id); its `detail` stays the plugin's label.
 fn name_plugin(event: &mut Value, names: &HashMap<String, String>) {
-    if event["source"] != "plugin" {
+    if event.at("source") != "plugin" {
         return;
     }
-    let Some(id) = event["topic"].as_str().map(str::to_owned) else {
+    let Some(id) = event.at("topic").as_str().map(str::to_owned) else {
         return;
     };
     let name: String = names
@@ -84,11 +85,12 @@ fn name_plugin(event: &mut Value, names: &HashMap<String, String>) {
         .filter(|c| !c.is_control())
         .take(64)
         .collect();
-    event["plugin"] = json!({"id": id, "name": name});
+    event.set("plugin", json!({"id": id, "name": name}));
 }
 
 fn ids(params: &Value) -> Result<Vec<i64>, RpcError> {
-    let ids = params["ids"]
+    let ids = params
+        .at("ids")
         .as_array()
         .ok_or_else(|| RpcError::invalid_params("Missing 'ids'"))?;
     ids.iter()
@@ -156,7 +158,8 @@ impl EventsHandler {
             return Ok(());
         }
         let event_ids = match method {
-            "events.get" | "events.thumbnail" | "events.update_bookmark" => vec![params["id"]
+            "events.get" | "events.thumbnail" | "events.update_bookmark" => vec![params
+                .at("id")
                 .as_i64()
                 .ok_or_else(|| RpcError::invalid_params("Missing 'id'"))?],
             "events.acknowledge" | "events.delete" => ids(params)?,
@@ -215,7 +218,7 @@ impl EventsHandler {
     }
 
     async fn list(&self, params: &Value) -> Result<Value, RpcError> {
-        let search = match &params["search"] {
+        let search = match &params.at("search") {
             Value::Null => None,
             Value::String(text) if text.chars().count() <= 200 => {
                 let text = text.trim().to_lowercase();
@@ -227,7 +230,7 @@ impl EventsHandler {
                 ))
             }
         };
-        let ongoing = match &params["ongoing"] {
+        let ongoing = match &params.at("ongoing") {
             Value::Null => None,
             Value::Bool(value) => Some(*value),
             _ => return Err(RpcError::invalid_params("'ongoing' must be a boolean")),
@@ -245,7 +248,7 @@ impl EventsHandler {
         } else {
             Vec::new()
         };
-        let kinds = strings(&params["kinds"], "kinds")?
+        let kinds = strings(params.at("kinds"), "kinds")?
             .iter()
             .map(|name| {
                 // person, vehicle and animal (removed kinds) find what older
@@ -254,14 +257,17 @@ impl EventsHandler {
                     .ok_or_else(|| RpcError::invalid_params(format!("Unknown event kind '{name}'")))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let choices = strings(&params["choices"], "choices")?
+        let choices = strings(params.at("choices"), "choices")?
             .iter()
             .map(|text| store::Choice::parse(text).map_err(RpcError::invalid_params))
             .collect::<Result<Vec<_>, _>>()?;
         if choices.len() > 64 {
             return Err(RpcError::invalid_params("At most 64 'choices'"));
         }
-        let before = match (params["before_ms"].as_i64(), params["before_id"].as_i64()) {
+        let before = match (
+            params.at("before_ms").as_i64(),
+            params.at("before_id").as_i64(),
+        ) {
             (Some(ts), Some(id)) => Some((ts, id)),
             (None, None) => None,
             _ => {
@@ -271,29 +277,30 @@ impl EventsHandler {
             }
         };
         let filter = store::Filter {
-            cameras: strings(&params["camera_ids"], "camera_ids")?,
+            cameras: strings(params.at("camera_ids"), "camera_ids")?,
             kinds,
             choices,
-            from_ms: params["from_ms"].as_i64(),
-            to_ms: params["to_ms"].as_i64(),
+            from_ms: params.at("from_ms").as_i64(),
+            to_ms: params.at("to_ms").as_i64(),
             before,
-            unacknowledged_only: params["unacknowledged"].as_bool().unwrap_or(false),
+            unacknowledged_only: params.at("unacknowledged").as_bool().unwrap_or(false),
             ongoing,
             search,
             search_cameras,
-            source: match &params["source"] {
+            source: match &params.at("source") {
                 Value::Null => None,
                 Value::String(name) => Some(EventSource::parse(name).ok_or_else(|| {
                     RpcError::invalid_params(format!("Unknown event source '{name}'"))
                 })?),
                 _ => return Err(RpcError::invalid_params("'source' must be text")),
             },
-            topic: match &params["topic"] {
+            topic: match &params.at("topic") {
                 Value::Null => None,
                 Value::String(topic) if topic.len() <= 256 => Some(topic.clone()),
                 _ => return Err(RpcError::invalid_params("'topic' must be text")),
             },
-            limit: params["limit"]
+            limit: params
+                .at("limit")
                 .as_u64()
                 .map_or(100, |limit| limit.min(u64::from(store::MAX_LIST)) as u32),
         };
@@ -315,7 +322,8 @@ impl EventsHandler {
     }
 
     async fn get(&self, params: &Value) -> Result<Value, RpcError> {
-        let id = params["id"]
+        let id = params
+            .at("id")
             .as_i64()
             .ok_or_else(|| RpcError::invalid_params("Missing 'id'"))?;
         self.flush_events().await?;
@@ -345,14 +353,15 @@ impl EventsHandler {
                 })
                 .unwrap_or_default()
         };
-        answer["zone_names"] = to_value(&names)?;
+        answer.set("zone_names", to_value(&names)?);
         name_plugin(&mut answer, &self.plugin_names().await);
         Ok(answer)
     }
 
     async fn snapshot(&self, params: &Value) -> Result<Value, RpcError> {
         use base64::Engine as _;
-        let id = params["camera_id"]
+        let id = params
+            .at("camera_id")
             .as_str()
             .ok_or_else(|| RpcError::invalid_params("Missing camera_id"))?;
         let (camera, pictures) = {
@@ -379,7 +388,7 @@ impl EventsHandler {
         use base64::Engine as _;
         use std::io::Read as _;
         let record = self.get(params).await?;
-        let Some(relative) = record["thumbnail"].as_str() else {
+        let Some(relative) = record.at("thumbnail").as_str() else {
             return Ok(json!({"available":false}));
         };
         let path = crate::snapshot::thumbnail_path(relative).map_err(RpcError::invalid_params)?;
@@ -419,16 +428,22 @@ impl EventsHandler {
     }
 
     async fn wait(&self, params: &Value) -> Result<Value, RpcError> {
-        let timeout = Duration::from_millis(params["timeout_ms"].as_u64().unwrap_or(20_000))
+        let timeout = Duration::from_millis(params.at("timeout_ms").as_u64().unwrap_or(20_000))
             .min(events::MAX_WAIT);
         let hub = self.hub().await;
         let result = hub
-            .wait(params["boot"].as_str(), params["after"].as_u64(), timeout)
+            .wait(
+                params.at("boot").as_str(),
+                params.at("after").as_u64(),
+                timeout,
+            )
             .await;
         let names = self.plugin_names().await;
         let mut notices = to_value(&result.notices)?;
         for notice in notices.as_array_mut().into_iter().flatten() {
-            name_plugin(&mut notice["event"], &names);
+            if let Some(event) = notice.get_mut("event") {
+                name_plugin(event, &names);
+            }
         }
         Ok(json!({
             "boot": result.boot,
@@ -441,7 +456,7 @@ impl EventsHandler {
     async fn acknowledge(&self, params: &Value) -> Result<Value, RpcError> {
         let ids = ids(params)?;
         let open_ids = ids.clone();
-        let acknowledged = params["acknowledged"].as_bool().unwrap_or(true);
+        let acknowledged = params.at("acknowledged").as_bool().unwrap_or(true);
         self.flush_events().await?;
         let changed = self
             .with_db(move |conn| store::acknowledge(conn, &ids, acknowledged))
@@ -464,7 +479,7 @@ impl EventsHandler {
     }
 
     async fn bookmark(&self, params: &Value) -> Result<Value, RpcError> {
-        let camera_id = match &params["camera_id"] {
+        let camera_id = match &params.at("camera_id") {
             Value::Null => None,
             Value::String(id) => {
                 if !self
@@ -482,8 +497,8 @@ impl EventsHandler {
             }
             _ => return Err(RpcError::invalid_params("'camera_id' must be a string")),
         };
-        let note = bookmark_note(&params["note"])?;
-        let kept = match &params["kept"] {
+        let note = bookmark_note(params.at("note"))?;
+        let kept = match &params.at("kept") {
             Value::Null => false,
             value => value
                 .as_bool()
@@ -493,14 +508,14 @@ impl EventsHandler {
         if let Some(note) = note {
             event = event.detail(note);
         }
-        let at = match &params["time_ms"] {
+        let at = match &params.at("time_ms") {
             Value::Null => events::now_ms(),
             value => value
                 .as_i64()
                 .filter(|at| *at >= 0)
                 .ok_or_else(|| RpcError::invalid_params("'time_ms' must be a time"))?,
         };
-        let end = match &params["end_ms"] {
+        let end = match &params.at("end_ms") {
             Value::Null => None,
             value => Some(
                 value
@@ -526,7 +541,8 @@ impl EventsHandler {
     }
 
     async fn update_bookmark(&self, params: &Value) -> Result<Value, RpcError> {
-        let id = params["id"]
+        let id = params
+            .at("id")
             .as_i64()
             .ok_or_else(|| RpcError::invalid_params("Missing 'id'"))?;
         let note = match params.get("note") {
@@ -556,7 +572,8 @@ impl EventsHandler {
     }
 
     async fn motion_configure(&self, params: &Value) -> Result<Value, RpcError> {
-        let camera_id = params["camera_id"]
+        let camera_id = params
+            .at("camera_id")
             .as_str()
             .ok_or_else(|| RpcError::invalid_params("Missing 'camera_id'"))?;
         let mut st = self.state.write().await;
@@ -642,7 +659,8 @@ impl EventsHandler {
     }
 
     async fn onvif_detect(&self, params: &Value) -> Result<Value, RpcError> {
-        let id = params["id"]
+        let id = params
+            .at("id")
             .as_str()
             .ok_or_else(|| RpcError::invalid_params("Missing 'id'"))?;
         let cam = self
@@ -702,11 +720,11 @@ fn apply_motion_params(motion: &mut CameraMotionConfig, params: &Value) -> Resul
         "zones",
     ] {
         if let Some(value) = params.get(key).filter(|v| !v.is_null()) {
-            merged[key] = value.clone();
+            merged.set(key, value.clone());
         }
     }
-    if !params["source"].is_null() {
-        merged["enabled"] = Value::Bool(false);
+    if !params.at("source").is_null() {
+        merged.set("enabled", Value::Bool(false));
     }
     *motion = crate::onvif_events::validate_settings(&merged).map_err(RpcError::invalid_params)?;
     Ok(())

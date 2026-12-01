@@ -95,9 +95,9 @@ pub fn apply_limit(config: &mut AppConfig, limit: Option<usize>) -> Vec<CameraCo
 pub fn wall_order(cameras: &[CameraConfig]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..cameras.len()).collect();
     order.sort_by_key(|&index| {
-        let place = cameras[index]
-            .wall_position
-            .as_ref()
+        let place = cameras
+            .get(index)
+            .and_then(|camera| camera.wall_position.as_ref())
             .map(|p| (p.page, p.row, p.col));
         (place.is_none(), place.unwrap_or_default(), index)
     });

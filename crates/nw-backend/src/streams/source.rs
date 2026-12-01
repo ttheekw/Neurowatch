@@ -19,7 +19,9 @@ use nw_core::camera::{CameraConfig, Transport};
 
 use super::{lock, Hub, Media, Phase, SharedUnit};
 use crate::pipeline::builder::{self, gst_quote, is_local_file_url, url_with_credentials_str};
-use crate::pipeline::supervisor::{backoff_slice, probe_source, retry_delay, NO_FRAME_TIMEOUT};
+use crate::pipeline::supervisor::{
+    backoff_slice, camera_was_unreachable, probe_source, retry_delay, NO_FRAME_TIMEOUT,
+};
 
 const VIDEO_SINK: &str = "hub_video";
 const AUDIO_SINK: &str = "hub_audio";
@@ -28,6 +30,9 @@ const SOURCE: &str = "hub_src";
 const VIDEO_IN: &str = "hub_video_in";
 /// How often a running connection checks its bus, progress and subscribers.
 const POLL: Duration = Duration::from_millis(100);
+/// How often a hub resting after "camera unreachable" checks whether the
+/// camera answers again (one connection attempt to its port).
+const RETURN_PROBE_EVERY: Duration = Duration::from_secs(2);
 
 enum Outcome {
     Closed,
@@ -207,8 +212,9 @@ pub(super) fn run(hub: Arc<Hub>) {
                 failures = failures.saturating_add(1);
                 tracing::debug!(cam_id = %cam_id, attempt = failures, reason = %reason, "Camera connection failed");
                 let wait = retry_delay(attempt, &reason, &cam_id);
+                let watch_return = camera_was_unreachable(&reason);
                 hub.set_state(Phase::Retrying, failures, Some(reason), delivered);
-                if !rest(&hub, wait) {
+                if !rest(&hub, wait, watch_return) {
                     break;
                 }
             }
@@ -218,16 +224,27 @@ pub(super) fn run(hub: Arc<Hub>) {
 }
 
 /// Wait out a backoff; `false` once the hub closed. Ends early when the
-/// camera answered elsewhere (its desktop view got data).
-fn rest(hub: &Arc<Hub>, wait: Duration) -> bool {
+/// camera answered elsewhere (its desktop view got data), and, after a
+/// failure to reach the camera at all (`watch_return`), as soon as its port
+/// accepts a connection again: a recorder with no desktop view has no other
+/// way to learn that the camera is back, and a pause grown to 30 s (36 s with
+/// jitter) would leave the footage missing long after it returned.
+fn rest(hub: &Arc<Hub>, wait: Duration, watch_return: bool) -> bool {
     let until = Instant::now() + wait;
     let answers = hub.reachability.as_ref().map(|r| (r, r.mark()));
+    let mut next_probe = Instant::now() + RETURN_PROBE_EVERY;
     while let Some(slice) = backoff_slice(until, Instant::now()) {
         if hub.try_close() {
             return false;
         }
         if answers.is_some_and(|(r, mark)| r.answered_since(mark)) {
             break;
+        }
+        if watch_return && Instant::now() >= next_probe {
+            next_probe = Instant::now() + RETURN_PROBE_EVERY;
+            if probe_source(&hub.camera.url).is_ok() {
+                break;
+            }
         }
         std::thread::sleep(slice.min(POLL));
     }

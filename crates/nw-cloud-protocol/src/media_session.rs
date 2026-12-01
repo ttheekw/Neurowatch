@@ -658,7 +658,12 @@ impl PublishDirectiveBatch {
             require_identifier(session_id)?;
         }
         for (index, session_id) in self.active_session_ids.iter().enumerate() {
-            if self.active_session_ids[..index].contains(session_id) {
+            if self
+                .active_session_ids
+                .iter()
+                .take(index)
+                .any(|earlier| earlier == session_id)
+            {
                 return Err(MediaGrantError::new(
                     GrantDenialReason::MalformedGrant,
                     "a batch must not repeat an active session_id",
@@ -678,7 +683,7 @@ impl PublishDirectiveBatch {
         // Two directives for one session would name two publications of the
         // same thing; there is no order that resolves which one is meant.
         for (index, directive) in self.directives.iter().enumerate() {
-            if self.directives[..index].iter().any(|earlier| {
+            if self.directives.iter().take(index).any(|earlier| {
                 earlier.session_id == directive.session_id
                     || earlier.directive_id == directive.directive_id
             }) {

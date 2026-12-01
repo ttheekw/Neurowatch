@@ -11,6 +11,9 @@ rust-version.workspace = true
 
 # Plugins in other repositories depend on this crate by path or git: keep
 # its dependencies few and free of NeuroWatch's own crates.
+[lints]
+workspace = true
+
 [dependencies]
 serde      = { workspace = true }
 serde_json = { workspace = true }

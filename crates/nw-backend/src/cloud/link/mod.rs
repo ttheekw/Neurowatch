@@ -7,6 +7,7 @@ use base64::Engine as _;
 use ed25519_dalek::{Signer as _, SigningKey};
 #[cfg(test)]
 use ed25519_dalek::{Verifier as _, VerifyingKey};
+use nw_core::json::ValueExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
@@ -356,6 +357,15 @@ pub enum CloudError {
     /// e.g. because it was unlinked or revoked in the web portal.
     #[error("the cloud refused this node (HTTP {0})")]
     Refused(u16),
+    /// The cloud declined one request on a connection it still accepts (a
+    /// clock it judged off, an operation it refused): this request failed, the
+    /// link and the node's standing are fine. Never a reason to drop the link.
+    #[error("the cloud declined this request (HTTP {0})")]
+    Declined(u16),
+    /// The connected portal does not offer this operation (it lists the ones
+    /// it accepts when the connection opens); nothing was sent.
+    #[error("NeuroWatch Cloud does not offer {0} yet")]
+    NotOffered(String),
 }
 
 type Result<T> = std::result::Result<T, CloudError>;
@@ -1804,7 +1814,10 @@ impl CloudNode {
             "nonce": URL_SAFE_NO_PAD.encode(uuid::Uuid::new_v4().as_bytes()),
             "signature": ""
         });
-        request["signature"] = Value::String(sign_value(&key, &without_signature(&request))?);
+        request.set(
+            "signature",
+            Value::String(sign_value(&key, &without_signature(&request))?),
+        );
         let response = self
             .control_post_json(
                 &endpoint,
@@ -1826,7 +1839,10 @@ impl CloudNode {
             "challenge": challenge.challenge,
             "signature": ""
         });
-        proof["signature"] = Value::String(sign_value(&key, &without_signature(&proof))?);
+        proof.set(
+            "signature",
+            Value::String(sign_value(&key, &without_signature(&proof))?),
+        );
         self.control_post_no_content(
             &endpoint,
             &client,
@@ -1972,18 +1988,44 @@ impl CloudNode {
         let tenant_id = status.tenant_id.clone().ok_or(CloudError::State)?;
         let node_id = status.node_id.clone().ok_or(CloudError::State)?;
         let epoch = status.auth_epoch.ok_or(CloudError::State)?;
-        let issued = self.clock.now();
-        let mut request = json!({"protocol_version":1,"tenant_id":tenant_id,"node_id":node_id,"audience":NODE_CHALLENGE_AUDIENCE,"operation":operation,"auth_epoch":epoch,"issued_at":fmt_time(issued)?,"expires_at":fmt_time(issued + TimeDuration::seconds(60))?,"nonce":URL_SAFE_NO_PAD.encode(uuid::Uuid::new_v4().as_bytes()),"signature":""});
-        request["signature"] = Value::String(sign_value(key, &without_signature(&request))?);
-        let response = self
-            .control_post_json(
-                endpoint,
-                client,
-                endpoint.join("v1/node-auth/challenges")?,
-                &request,
-            )
-            .await?;
-        Ok(parse_challenge_response(response, operation, self.clock.now())?.challenge)
+        let mut retried = false;
+        loop {
+            // The offset this request is signed with: a refusal whose answer
+            // teaches a different one (this computer's clock was changed, or
+            // the request waited while the link reconnected) is signed again.
+            let offset = self.clock.applied_offset();
+            let issued = self.clock.now();
+            let mut request = json!({"protocol_version":1,"tenant_id":tenant_id,"node_id":node_id,"audience":NODE_CHALLENGE_AUDIENCE,"operation":operation,"auth_epoch":epoch,"issued_at":fmt_time(issued)?,"expires_at":fmt_time(issued + TimeDuration::seconds(60))?,"nonce":URL_SAFE_NO_PAD.encode(uuid::Uuid::new_v4().as_bytes()),"signature":""});
+            request.set(
+                "signature",
+                Value::String(sign_value(key, &without_signature(&request))?),
+            );
+            let outcome = self
+                .control_post_json(
+                    endpoint,
+                    client,
+                    endpoint.join("v1/node-auth/challenges")?,
+                    &request,
+                )
+                .await;
+            match outcome {
+                Ok(response) => {
+                    return Ok(
+                        parse_challenge_response(response, operation, self.clock.now())?.challenge,
+                    )
+                }
+                Err(CloudError::Declined(_) | CloudError::Refused(_))
+                    if !retried && clock_moved(offset, self.clock.applied_offset()) =>
+                {
+                    retried = true;
+                    tracing::info!(
+                        operation,
+                        "NeuroWatch Cloud judged this computer's clock off; signing again with the corrected time"
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Tell the cloud this node is shutting down cleanly, so the portal shows
@@ -2013,7 +2055,10 @@ impl CloudNode {
             "issued_at":fmt_time(issued)?,"expires_at":fmt_time(issued+TimeDuration::seconds(60))?,
             "challenge":challenge,"signature":""
         });
-        proof["signature"] = Value::String(sign_value(&key, &without_signature(&proof))?);
+        proof.set(
+            "signature",
+            Value::String(sign_value(&key, &without_signature(&proof))?),
+        );
         self.control_post_no_content(
             &endpoint,
             &client,
@@ -2141,9 +2186,12 @@ impl CloudNode {
         // Optional, left out when unknown: the recorder's IANA timezone, for
         // the portal's quota day and the times in its emails.
         if let Some(timezone) = timezone {
-            snapshot["timezone"] = Value::String(timezone.to_owned());
+            snapshot.set("timezone", Value::String(timezone.to_owned()));
         }
-        snapshot["signature"] = Value::String(sign_value(&key, &without_signature(&snapshot))?);
+        snapshot.set(
+            "signature",
+            Value::String(sign_value(&key, &without_signature(&snapshot))?),
+        );
         let response = self
             .control_post_json(
                 &endpoint,
@@ -2152,11 +2200,11 @@ impl CloudNode {
                 &snapshot,
             )
             .await?;
-        if response["node_id"] != node_id {
+        if *response.at("node_id") != node_id {
             return Err(CloudError::Network("invalid inventory response".into()));
         }
         // Portals from before 2026-11-16 send none: nothing is hidden then.
-        if let Some(ids) = response["served_camera_ids"].as_array() {
+        if let Some(ids) = response.at("served_camera_ids").as_array() {
             let served = ids
                 .iter()
                 .filter_map(Value::as_str)
@@ -2166,7 +2214,7 @@ impl CloudNode {
                 *held = Some(served);
             }
         }
-        Ok(response["accepted"].as_bool() == Some(true))
+        Ok(response.at("accepted").as_bool() == Some(true))
     }
 
     /// Ask the cloud which cameras have a currently viewing browser page.
@@ -2216,7 +2264,10 @@ impl CloudNode {
             "issued_at":fmt_time(issued)?,"expires_at":fmt_time(issued+TimeDuration::seconds(60))?,
             "challenge":challenge,"signature":""
         });
-        proof["signature"] = Value::String(sign_value(&key, &without_signature(&proof))?);
+        proof.set(
+            "signature",
+            Value::String(sign_value(&key, &without_signature(&proof))?),
+        );
         let response = self
             .control_post_json(
                 &endpoint,
@@ -2225,7 +2276,8 @@ impl CloudNode {
                 &proof,
             )
             .await?;
-        let ids = response["camera_ids"]
+        let ids = response
+            .at("camera_ids")
             .as_array()
             .ok_or_else(|| CloudError::Network("invalid thumbnail demand".into()))?;
         self.mark_contact();
@@ -2280,7 +2332,10 @@ impl CloudNode {
             "issued_at":fmt_time(issued)?,"expires_at":fmt_time(issued+TimeDuration::seconds(60))?,
             "challenge":challenge,"images":images,"signature":""
         });
-        batch["signature"] = Value::String(sign_value(&key, &without_signature(&batch))?);
+        batch.set(
+            "signature",
+            Value::String(sign_value(&key, &without_signature(&batch))?),
+        );
         let response = self
             .control_post_json(
                 &endpoint,
@@ -2289,7 +2344,8 @@ impl CloudNode {
                 &batch,
             )
             .await?;
-        let accepted = response["accepted"]
+        let accepted = response
+            .at("accepted")
             .as_u64()
             .ok_or_else(|| CloudError::Network("invalid thumbnail response".into()))?
             as usize;
@@ -2330,7 +2386,10 @@ impl CloudNode {
             "cameras": cameras,
             "signature": ""
         });
-        report["signature"] = Value::String(sign_value(&key, &without_signature(&report))?);
+        report.set(
+            "signature",
+            Value::String(sign_value(&key, &without_signature(&report))?),
+        );
         let response = self
             .control_post_json(
                 &endpoint,
@@ -2339,10 +2398,10 @@ impl CloudNode {
                 &report,
             )
             .await?;
-        if response["node_id"] != node_id {
+        if *response.at("node_id") != node_id {
             return Err(CloudError::Network("invalid coverage response".into()));
         }
-        Ok(response["accepted"].as_bool() == Some(true))
+        Ok(response.at("accepted").as_bool() == Some(true))
     }
 
     /// Configuration requests waiting for this node, held open by the cloud
@@ -2389,7 +2448,10 @@ impl CloudNode {
             "issued_at":fmt_time(issued)?,"expires_at":fmt_time(issued+TimeDuration::seconds(60))?,
             "challenge":challenge,"signature":""
         });
-        proof["signature"] = Value::String(sign_value(&key, &without_signature(&proof))?);
+        proof.set(
+            "signature",
+            Value::String(sign_value(&key, &without_signature(&proof))?),
+        );
         let mut url = endpoint.join(&format!("v1/nodes/{node_id}/config-requests/pull"))?;
         url.query_pairs_mut()
             .append_pair("wait", &wait.as_secs().to_string())
@@ -2400,7 +2462,7 @@ impl CloudNode {
             .await?;
         self.mark_contact();
         let requests: Vec<RemoteConfigRequest> =
-            serde_json::from_value(response["requests"].clone())
+            serde_json::from_value(response.at("requests").clone())
                 .map_err(|_| CloudError::Network("invalid configuration requests".into()))?;
         if requests.len() > 8
             || requests.iter().any(|request| {
@@ -2504,7 +2566,8 @@ impl CloudNode {
             .control_post_json(&endpoint, &client, url, &body)
             .await?;
         self.mark_contact();
-        response["wanted"]
+        response
+            .at("wanted")
             .as_bool()
             .ok_or_else(|| CloudError::Network("invalid diagnostics response".into()))
     }
@@ -2574,7 +2637,10 @@ impl CloudNode {
         let expires = issued + TimeDuration::seconds(60);
         let nonce = URL_SAFE_NO_PAD.encode(uuid::Uuid::new_v4().as_bytes());
         let mut challenge = json!({"protocol_version":1,"tenant_id":tenant_id,"node_id":node_id,"audience":NODE_CHALLENGE_AUDIENCE,"operation":OPERATION,"auth_epoch":epoch,"issued_at":fmt_time(issued)?,"expires_at":fmt_time(expires)?,"nonce":nonce,"signature":""});
-        challenge["signature"] = Value::String(sign_value(&key, &without_signature(&challenge))?);
+        challenge.set(
+            "signature",
+            Value::String(sign_value(&key, &without_signature(&challenge))?),
+        );
         let issued_challenge = self
             .control_post_json(
                 &endpoint,
@@ -2588,7 +2654,10 @@ impl CloudNode {
         let server_challenge = issued_challenge.challenge;
         let issued = self.clock.now();
         let mut proof = json!({"protocol_version":1,"tenant_id":tenant_id,"node_id":node_id,"audience":NODE_AUDIENCE,"auth_epoch":epoch,"issued_at":fmt_time(issued)?,"expires_at":fmt_time(issued+TimeDuration::seconds(60))?,"challenge":server_challenge,"signature":""});
-        proof["signature"] = Value::String(sign_value(&key, &without_signature(&proof))?);
+        proof.set(
+            "signature",
+            Value::String(sign_value(&key, &without_signature(&proof))?),
+        );
         let response = self
             .control_post_json(
                 &endpoint,
@@ -2597,18 +2666,19 @@ impl CloudNode {
                 &proof,
             )
             .await?;
-        if response["node_id"] != node_id
-            || response["auth_epoch"] != epoch
+        if *response.at("node_id") != node_id
+            || *response.at("auth_epoch") != epoch
             || matches!(
-                response["status"].as_str(),
+                response.at("status").as_str(),
                 Some("revoked" | "disabled" | "stale")
             )
-            || response["revoked"].as_bool() == Some(true)
+            || response.at("revoked").as_bool() == Some(true)
         {
             return Err(CloudError::Network("invalid check-in response".into()));
         }
         let mut inner = self.lock()?;
-        let checked_in = response["checked_in_at"]
+        let checked_in = response
+            .at("checked_in_at")
             .as_str()
             .ok_or_else(|| CloudError::Network("missing check-in timestamp".into()))?;
         let checked_in = canonical_cloud_time(checked_in, None)
@@ -2671,7 +2741,10 @@ impl CloudNode {
             "acknowledged_directive_ids": acknowledgements,
             "signature": ""
         });
-        proof["signature"] = Value::String(sign_value(&key, &without_signature(&proof))?);
+        proof.set(
+            "signature",
+            Value::String(sign_value(&key, &without_signature(&proof))?),
+        );
         let response = self
             .control_post_json(
                 &endpoint,
@@ -2785,7 +2858,10 @@ fn config_result_body(
         "challenge":challenge,"request_id":request_id,"ok":ok,
         "result_json":result_json,"error":error,"signature":""
     });
-    body["signature"] = Value::String(sign_value(key, &without_signature(&body))?);
+    body.set(
+        "signature",
+        Value::String(sign_value(key, &without_signature(&body))?),
+    );
     Ok(body)
 }
 
@@ -2804,7 +2880,10 @@ fn diagnostics_report_body(
         "issued_at":fmt_time(issued)?,"expires_at":fmt_time(issued+TimeDuration::seconds(60))?,
         "challenge":challenge,"snapshot_json":snapshot_json,"signature":""
     });
-    body["signature"] = Value::String(sign_value(key, &without_signature(&body))?);
+    body.set(
+        "signature",
+        Value::String(sign_value(key, &without_signature(&body))?),
+    );
     Ok(body)
 }
 
@@ -2865,7 +2944,9 @@ fn validate_enrollment(i: &EnrollmentInput) -> Result<()> {
 }
 fn without_signature(v: &Value) -> Value {
     let mut v = v.clone();
-    v.as_object_mut().unwrap().remove("signature");
+    if let Some(object) = v.as_object_mut() {
+        object.remove("signature");
+    }
     v
 }
 fn fmt_time(t: OffsetDateTime) -> Result<String> {
@@ -2908,6 +2989,16 @@ fn http_error(status: reqwest::StatusCode) -> CloudError {
         code @ (401 | 403) => CloudError::Refused(code),
         _ => CloudError::Network(format!("HTTP {status}")),
     }
+}
+
+/// Codes a portal answers on a connection it still accepts, for one request it
+/// declines (`{"code": …}` with 404 or 409): the link stays up.
+const DECLINED_CODES: [&str; 3] = ["clock_skew", "unknown_operation", "operation_refused"];
+
+/// The clock offset a request was signed with differs from the one learnt
+/// since by enough that signing it again can succeed.
+fn clock_moved(signed_with: TimeDuration, now: TimeDuration) -> bool {
+    (now - signed_with).abs() >= clock::APPLY_ABOVE
 }
 
 /// Send one request, learning the cloud's clock from the answer's `Date`
@@ -3473,7 +3564,7 @@ impl CloudScheduler {
                     }
                     _ = change_tick.tick(), if self.inventory.is_some() => {
                         if self.node.status().phase == LinkPhase::Linked {
-                            let source = self.inventory.as_ref().expect("guarded inventory source");
+                            let Some(source) = self.inventory.as_ref() else { continue };
                             if let Some(cameras) = collect_inventory(source, budget).await {
                                 let now = std::time::Instant::now();
                                 let differs = last_inventory.as_ref().is_some_and(|(reported, _)| reported != &cameras);
@@ -3497,7 +3588,7 @@ impl CloudScheduler {
                         last_directive_pull = Some(tokio::time::Instant::now());
                         directive_wanted = false;
                         if self.node.status().phase == LinkPhase::Linked {
-                            let sink = self.directives.as_ref().expect("guarded directive sink");
+                            let Some(sink) = self.directives.as_ref() else { continue };
                             let failure = match tokio::time::timeout(budget, self.node.pull_publish_directives()).await {
                                 Ok(Ok(batch)) => {
                                     last_directive_success = Some(tokio::time::Instant::now());

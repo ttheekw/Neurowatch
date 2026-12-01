@@ -143,7 +143,7 @@ impl ActiveAssignmentLease for LocalActiveAssignmentLease {
             .shared
             .state
             .lock()
-            .expect("assignment registry lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(active) = state.active.get(&self.camera_id) else {
             return false;
         };
@@ -157,7 +157,7 @@ impl ActiveAssignmentLease for LocalActiveAssignmentLease {
             .shared
             .state
             .lock()
-            .expect("assignment registry lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state
             .active
             .get(&self.camera_id)
@@ -178,7 +178,7 @@ impl AssignmentRegistry for LocalAssignmentRegistry {
             .shared
             .state
             .lock()
-            .expect("assignment registry lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         loop {
             // A newer installer may publish while this caller waits. Validate
@@ -210,7 +210,7 @@ impl AssignmentRegistry for LocalAssignmentRegistry {
                 .shared
                 .owner_released
                 .wait_timeout(state, REPLACEMENT_WAIT)
-                .expect("assignment registry lock poisoned");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state = next_state;
             if timeout.timed_out() && state.active.contains_key(&assignment.camera_id) {
                 return Err(AssignmentError::TeardownTimeout);
@@ -227,7 +227,7 @@ impl AssignmentRegistry for LocalAssignmentRegistry {
             .shared
             .state
             .lock()
-            .expect("assignment registry lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         current_permits(&state.assignments, assignment, now)?;
         if state.active.contains_key(&assignment.camera_id) {
             return Err(AssignmentError::NotCurrent);

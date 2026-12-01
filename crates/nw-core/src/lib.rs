@@ -11,6 +11,7 @@ pub mod error;
 pub mod event;
 pub mod frame;
 pub mod ipc;
+pub mod json;
 pub mod stats;
 pub mod traits;
 

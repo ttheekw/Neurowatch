@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use nw_core::event::{EventKind, EventRecord, EventSource};
+use nw_core::json::ValueExt;
 use serde::Serialize;
 use serde_json::{json, Value};
 use time::Duration as TimeDuration;
@@ -335,7 +336,10 @@ impl CloudNode {
             "issued_at":fmt_time(issued)?,"expires_at":fmt_time(issued+TimeDuration::seconds(60))?,
             "challenge":challenge,"signature":""
         });
-        proof["signature"] = Value::String(sign_value(&key, &without_signature(&proof))?);
+        proof.set(
+            "signature",
+            Value::String(sign_value(&key, &without_signature(&proof))?),
+        );
         let response = self
             .control_post_json(
                 &endpoint,
@@ -377,7 +381,10 @@ impl CloudNode {
             "issued_at":fmt_time(issued)?,"expires_at":fmt_time(issued+TimeDuration::seconds(60))?,
             "challenge":challenge,"notices":notices,"signature":""
         });
-        batch["signature"] = Value::String(sign_value(&key, &without_signature(&batch))?);
+        batch.set(
+            "signature",
+            Value::String(sign_value(&key, &without_signature(&batch))?),
+        );
         let outcome = self
             .control_post_json(
                 &endpoint,
@@ -388,8 +395,8 @@ impl CloudNode {
             .await
             .and_then(|response| {
                 let invalid = || CloudError::Network("invalid event notice response".into());
-                let accepted = response["accepted"].as_u64().ok_or_else(invalid)? as usize;
-                let through_id = response["through_id"].as_i64().ok_or_else(invalid)?;
+                let accepted = response.at("accepted").as_u64().ok_or_else(invalid)? as usize;
+                let through_id = response.at("through_id").as_i64().ok_or_else(invalid)?;
                 if accepted > notices.len() || through_id < 0 {
                     return Err(invalid());
                 }

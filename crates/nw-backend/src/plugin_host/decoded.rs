@@ -235,11 +235,19 @@ impl Forwarder {
         } else {
             &[]
         };
-        let Ok(stride) = usize::try_from(frame.plane_stride()[0]) else {
+        let Some(Ok(stride)) = frame
+            .plane_stride()
+            .first()
+            .map(|stride| usize::try_from(*stride))
+        else {
             return;
         };
         let second_stride = if layout.format == RawFormat::Nv12 {
-            let Ok(stride) = usize::try_from(frame.plane_stride()[1]) else {
+            let Some(Ok(stride)) = frame
+                .plane_stride()
+                .get(1)
+                .map(|stride| usize::try_from(*stride))
+            else {
                 return;
             };
             stride

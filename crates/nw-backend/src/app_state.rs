@@ -30,6 +30,7 @@ use crate::playback::session::PlaybackSession;
 use crate::recording::supervisor::RecordingSupervisor;
 use crate::stats::StreamHealthRegistry;
 use crate::taps::{FrameTap, KeyframeSink};
+use nw_core::json::ValueExt;
 
 pub struct AppState {
     pub config: AppConfig,
@@ -126,6 +127,9 @@ pub struct AppState {
 }
 
 impl AppState {
+    // Start-up only (called from `runtime::main` before anything records): the
+    // recorder cannot run without its recording index.
+    #[allow(clippy::expect_used)]
     pub fn new(config: AppConfig, config_path: PathBuf, hwaccel: HwAccelKind) -> Self {
         // This crate's tests never touch the user's real recording index.
         #[cfg(test)]
@@ -961,7 +965,7 @@ impl AppState {
             .transpose()?;
         if let Some(archive) = archive.as_ref().filter(|a| a.enabled) {
             let mut roots = crate::recording::archive::recording_roots(self);
-            if let Some(path) = value["recording"]["storage_path"].as_str() {
+            if let Some(path) = value.at("recording").at("storage_path").as_str() {
                 roots.push(expand_user_path(path));
             }
             if let Some(reason) =
@@ -972,49 +976,50 @@ impl AppState {
         }
         let local_all_before = self.config.recording.local_all_cameras;
         let storage_before = self.config.recording.storage_path.clone();
-        if let Some(s) = value["site_name"].as_str() {
+        if let Some(s) = value.at("site_name").as_str() {
             self.config.site_name = s.to_owned();
         }
         if let Some(wall) = value.get("wall").filter(|v| v.is_object()) {
-            if let Some(v) = wall["rows"].as_u64() {
+            if let Some(v) = wall.at("rows").as_u64() {
                 self.config.wall.rows = v as u32;
             }
-            if let Some(v) = wall["cols"].as_u64() {
+            if let Some(v) = wall.at("cols").as_u64() {
                 self.config.wall.cols = v as u32;
             }
-            if let Some(v) = wall["auto_fit"].as_bool() {
+            if let Some(v) = wall.at("auto_fit").as_bool() {
                 self.config.wall.auto_fit = v;
             }
-            if let Some(v) = wall["page_interval_sec"].as_u64() {
+            if let Some(v) = wall.at("page_interval_sec").as_u64() {
                 self.config.wall.page_interval_sec = v as u32;
             }
         }
         if let Some(ui) = value.get("ui").filter(|v| v.is_object()) {
-            if let Some(s) = ui["theme"].as_str() {
+            if let Some(s) = ui.at("theme").as_str() {
                 self.config.ui.theme = s.to_owned();
             }
-            if let Some(v) = ui["fullscreen"].as_bool() {
+            if let Some(v) = ui.at("fullscreen").as_bool() {
                 self.config.ui.fullscreen = v;
             }
-            if let Some(v) = ui["fullscreen_status"].as_bool() {
+            if let Some(v) = ui.at("fullscreen_status").as_bool() {
                 self.config.ui.fullscreen_status = v;
             }
-            if let Some(v) = ui["fullscreen_status_opacity"].as_u64() {
+            if let Some(v) = ui.at("fullscreen_status_opacity").as_u64() {
                 self.config.ui.fullscreen_status_opacity = v.min(100) as u8;
             }
             if let Some(fps) = ui.get("preview_fps").filter(|v| v.is_object()) {
                 self.config.ui.preview_fps = self.config.ui.preview_fps.updated(fps);
             }
-            if let Some(mode) = ui["wall_drawings"]
+            if let Some(mode) = ui
+                .at("wall_drawings")
                 .as_str()
                 .and_then(crate::config::WallDrawings::parse)
             {
                 self.config.ui.wall_drawings = mode;
             }
-            if let Some(v) = ui["drawings_on_analysed"].as_bool() {
+            if let Some(v) = ui.at("drawings_on_analysed").as_bool() {
                 self.config.ui.drawings_on_analysed = v;
             }
-            if let Some(v) = ui["show_counts"].as_bool() {
+            if let Some(v) = ui.at("show_counts").as_bool() {
                 self.config.ui.show_counts = v;
             }
             if let Some(Ok(tiles)) = ui.get("tile_plugins").map(|v| {
@@ -1033,27 +1038,28 @@ impl AppState {
             self.config.video = video;
         }
         if let Some(dbg) = value.get("debug").filter(|v| v.is_object()) {
-            if let Some(s) = dbg["gst_log"].as_str() {
+            if let Some(s) = dbg.at("gst_log").as_str() {
                 self.config.debug.gst_log = s.to_owned();
             }
-            if let Some(v) = dbg["extended"].as_bool() {
+            if let Some(v) = dbg.at("extended").as_bool() {
                 self.config.debug.extended = v;
             }
         }
         if let Some(rec) = value.get("recording").filter(|v| v.is_object()) {
-            if let Some(s) = rec["storage_path"].as_str() {
+            if let Some(s) = rec.at("storage_path").as_str() {
                 self.config.recording.storage_path = s.to_owned();
             }
-            if let Some(v) = rec["segment_minutes"].as_u64() {
+            if let Some(v) = rec.at("segment_minutes").as_u64() {
                 self.config.recording.segment_minutes = v as u32;
             }
-            if let Some(v) = rec["pre_buffer_sec"].as_u64() {
+            if let Some(v) = rec.at("pre_buffer_sec").as_u64() {
                 self.config.recording.pre_buffer_sec = v as u32;
             }
-            if let Some(v) = rec["local_all_cameras"].as_bool() {
+            if let Some(v) = rec.at("local_all_cameras").as_bool() {
                 self.config.recording.local_all_cameras = v;
             }
-            if let Some(v) = rec["disk_threshold_percent"]
+            if let Some(v) = rec
+                .at("disk_threshold_percent")
                 .as_u64()
                 .filter(|v| *v <= u64::from(crate::config::MAX_DISK_THRESHOLD_PERCENT))
             {
@@ -1380,18 +1386,12 @@ impl AppState {
             node_id: "local-standalone".to_owned(),
             lease: Lease {
                 token: format!("local-{}-{generation}", cam.id),
-                issued_at_utc: issued_at
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .expect("UTC timestamp formats"),
-                expires_at_utc: expires_at
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .expect("UTC timestamp formats"),
+                issued_at_utc: rfc3339(issued_at),
+                expires_at_utc: rfc3339(expires_at),
                 duration_seconds: (LOCAL_STANDALONE_LEASE_DAYS as u64) * 24 * 60 * 60,
             },
             fencing_generation: *generation,
-            assigned_at_utc: issued_at
-                .format(&time::format_description::well_known::Rfc3339)
-                .expect("UTC timestamp formats"),
+            assigned_at_utc: rfc3339(issued_at),
         }
     }
 }
@@ -1404,6 +1404,13 @@ struct IngestHandle {
 
 /// Returns false when a queued replacement was stopped or superseded.
 /// Must run on a blocking thread: registry installation waits for teardown.
+/// RFC 3339 text of a UTC instant (formatting a year 0-9999 cannot fail).
+fn rfc3339(instant: OffsetDateTime) -> String {
+    instant
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
 fn install_local_assignment(
     registry: &dyn AssignmentRegistry,
     assignment: &CameraAssignment,

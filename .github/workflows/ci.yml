@@ -131,7 +131,7 @@ jobs:
       # Also when the app tests failed, so every result is reported.
       - name: pytest (release packaging and CI contracts)
         if: ${{ !cancelled() }}
-        run: uv run pytest tests/test_release_packaging.py tests/test_release_smoke.py tests/test_ci_workflow.py tests/test_docker.py --tb=short -q --junitxml=reports/contracts.xml
+        run: uv run pytest tests/test_release_packaging.py tests/test_release_smoke.py tests/test_ci_workflow.py tests/test_docker.py tests/test_core_ci.py --tb=short -q --junitxml=reports/contracts.xml
       - name: Test summary
         if: ${{ !cancelled() }}
         run: uv run python scripts/ci_test_summary.py --title Python reports/app.xml reports/contracts.xml >> "$GITHUB_STEP_SUMMARY"
@@ -142,3 +142,125 @@ jobs:
           name: python-test-reports
           path: reports/
           retention-days: 30
+
+  # The two guarantees customers depend on: footage keeps being recorded, and the
+  # cloud link survives. The real `nw-backend` (a debug build: release builds link
+  # only to the real NeuroWatch Cloud) runs in a sandbox against mock RTSP cameras
+  # and a fake cloud; tests/core judges it over its own control socket. Scenarios
+  # R1-R8 are described in tests/core/README.md and run side by side (about as long
+  # as the slowest, R5: 7-8 minutes). A failing scenario fails the job.
+  core:
+    name: Core — recording and cloud link
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: core
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+      # GStreamer for the recorder, the RTSP server library (python3-gi) for the mock
+      # cameras, ffmpeg to judge the recordings, a C compiler for the clock shim.
+      - name: Install GStreamer, the mock camera tools and ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            libgstreamer-plugins-bad1.0-dev \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-plugins-ugly \
+            gstreamer1.0-libav \
+            gstreamer1.0-tools \
+            gir1.2-gst-rtsp-server-1.0 \
+            gir1.2-gstreamer-1.0 \
+            python3-gi \
+            ffmpeg \
+            build-essential
+      - name: Install clang 21
+        run: |
+          bash scripts/install_clang21.sh
+          echo "CXX=clang++-21" >> "$GITHUB_ENV"
+      - name: Build the recorder and the plugin bridge
+        run: cargo build -p nw-backend -p nw-analytics-sdk
+      - name: Install dependencies
+        run: uv sync --locked
+      # R4 needs a small filesystem: a tmpfs mounted with the runner's passwordless sudo.
+      - name: Core scenarios R1-R8
+        run: uv run python tests/core/run_parallel.py --reports reports/core
+        env:
+          NW_CORE_REQUIRE_SMALL_FS: "1"
+          NW_CORE_LOGS: reports/core/logs
+          QT_QPA_PLATFORM: offscreen
+      - name: Upload core reports and recorder logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: core-reports
+          path: reports/core/
+          retention-days: 30
+
+  # What only Windows runs: the zone reading that crashed 0.1.12 (regressions 14), the
+  # local-time and clock code. A full build of the recorder with its tests takes long
+  # on Windows, so this runs for merges to main (and by hand), not for every pull
+  # request; release.yml builds, installs and smoke-tests the Windows package for tags.
+  core-windows:
+    name: Core — Windows-only tests
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    runs-on: windows-2022
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Set up MSVC (x64)
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual Studio with the x64 C++ tools was not found' }
+          $devcmd = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          $after = cmd /c "`"$devcmd`" -no_logo -arch=amd64 -host_arch=amd64 && set"
+          if ($LASTEXITCODE -ne 0) { throw "VsDevCmd failed: $LASTEXITCODE" }
+          foreach ($line in $after) {
+            if ($line -notmatch '^([^=]+)=(.*)$') { continue }
+            $name, $value = $Matches[1], $Matches[2]
+            if ($name -like 'GITHUB_*' -or $name -like 'RUNNER_*') { continue }
+            if ([Environment]::GetEnvironmentVariable($name) -ne $value) {
+              "$name=$value" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
+          where.exe cl link
+      - name: Install GStreamer (MSVC)
+        shell: pwsh
+        run: |
+          $ver = "1.28.8"
+          $installer = "gstreamer-1.0-msvc-x86_64-$ver.exe"
+          Invoke-WebRequest "https://gstreamer.freedesktop.org/data/pkg/windows/$ver/msvc/$installer" -OutFile $installer
+          $hash = 'e4c41ee6ee9c6c32a45d198463ec08d79bac3bd5fa58adc93d13fe4a08abc9d9'
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne $hash) { throw "Checksum mismatch: $installer" }
+          $gstRoot = 'C:\gstreamer\1.0\msvc_x86_64'
+          $log = Join-Path $env:RUNNER_TEMP 'gstreamer-install.log'
+          $p = Start-Process ".\$installer" -Wait -PassThru -ArgumentList @(
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/TYPE=devel', "/DIR=$gstRoot", "/LOG=$log")
+          if ($p.ExitCode -ne 0) {
+            if (Test-Path $log) { Get-Content $log -Tail 40 }
+            throw "$installer failed: $($p.ExitCode)"
+          }
+          echo "GSTREAMER_1_0_ROOT_MSVC_X86_64=$gstRoot" >> $env:GITHUB_ENV
+          echo "PKG_CONFIG_PATH=$gstRoot\lib\pkgconfig" >> $env:GITHUB_ENV
+          echo "$gstRoot\bin" >> $env:GITHUB_PATH
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: core-windows
+      # The Windows-only tests (`the_zone_is_read_many_times_from_many_threads`, 14) plus the
+      # time-zone, local-time and cloud-clock tests, all of which also run here for the first time.
+      - name: Windows-only and clock tests
+        shell: pwsh
+        run: cargo test -p nw-backend --lib -- windows_zone local_time clock

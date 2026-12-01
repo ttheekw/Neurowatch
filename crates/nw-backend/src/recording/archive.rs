@@ -440,9 +440,9 @@ fn stream(
         if read == 0 {
             break;
         }
-        digest.update(&buffer[..read]);
-        sink(&buffer[..read])
-            .map_err(|e| Failure::Failed(format!("cannot write the archive copy: {e}")))?;
+        let filled = buffer.get(..read).unwrap_or_default();
+        digest.update(filled);
+        sink(filled).map_err(|e| Failure::Failed(format!("cannot write the archive copy: {e}")))?;
         total += read as u64;
         if let Some(rate) = bytes_per_sec.filter(|rate| *rate > 0) {
             let due = Duration::from_secs_f64(total as f64 / rate as f64);

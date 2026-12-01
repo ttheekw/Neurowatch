@@ -137,7 +137,7 @@ fn vint(data: &[u8], at: usize, keep_marker: bool) -> Option<(u64, usize)> {
     } else {
         u64::from(first) & (0xFF >> len)
     };
-    for byte in &bytes[1..] {
+    for byte in bytes.get(1..).unwrap_or_default() {
         value = (value << 8) | u64::from(*byte);
     }
     Some((value, len))

@@ -1192,7 +1192,9 @@ async fn probe_one(ip: Ipv4Addr, port: u16) -> Option<ProbeMatch> {
         let received = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await;
         match received {
             Ok(Ok((len, SocketAddr::V4(from)))) if *from.ip() == ip => {
-                if let Some(found) = onvif::parse_probe_match(&buf[..len], ip, &ids) {
+                if let Some(found) =
+                    onvif::parse_probe_match(buf.get(..len).unwrap_or_default(), ip, &ids)
+                {
                     return Some(found);
                 }
             }
@@ -1350,7 +1352,9 @@ async fn listen_ws_discovery(
         match socket.recv_from(&mut buf).await {
             Ok((len, SocketAddr::V4(from))) => {
                 let ip = *from.ip();
-                if let Some(found) = onvif::parse_probe_match(&buf[..len], ip, &ids) {
+                if let Some(found) =
+                    onvif::parse_probe_match(buf.get(..len).unwrap_or_default(), ip, &ids)
+                {
                     if heard.send(Heard::Onvif(ip, found)).await.is_err() {
                         return;
                     }
@@ -1369,7 +1373,7 @@ async fn listen_sadp(socket: Arc<tokio::net::UdpSocket>, heard: tokio::sync::mps
     loop {
         match socket.recv_from(&mut buf).await {
             Ok((len, SocketAddr::V4(from))) => {
-                if let Some(device) = sadp::parse_reply(&buf[..len]) {
+                if let Some(device) = sadp::parse_reply(buf.get(..len).unwrap_or_default()) {
                     let ip = device.address.unwrap_or(*from.ip());
                     if heard.send(Heard::Sadp(ip, device)).await.is_err() {
                         return;
@@ -1437,7 +1441,10 @@ impl Sender {
 
         let total = self.plan.unicast.count();
         let pause = Duration::from_secs(1) / PROBES_PER_SECOND;
-        let probe = onvif::probe_message(&self.ids[0], true);
+        let Some(first_id) = self.ids.first() else {
+            return;
+        };
+        let probe = onvif::probe_message(first_id, true);
         for (index, host) in self.plan.unicast.hosts().enumerate() {
             if self.cancelled() {
                 break;

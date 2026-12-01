@@ -138,7 +138,10 @@ pub mod test_support {
     pub struct StaticCameras(pub Mutex<Vec<PerCameraHealth>>);
     impl CameraHealthSource for StaticCameras {
         fn snapshot(&self) -> Vec<PerCameraHealth> {
-            self.0.lock().expect("mutex not poisoned").clone()
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
         }
     }
 }

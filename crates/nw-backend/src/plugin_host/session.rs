@@ -121,7 +121,13 @@ pub(crate) fn run(mut context: Context, desired: Arc<Mutex<Desired>>, stop: Arc<
             s.detail = Some(reason);
             s.bindings.clear();
         });
-        let wait = Duration::from_secs(BACKOFF_S[failures.min(BACKOFF_S.len() - 1)]);
+        let wait = Duration::from_secs(
+            BACKOFF_S
+                .get(failures)
+                .or(BACKOFF_S.last())
+                .copied()
+                .unwrap_or(30),
+        );
         failures += 1;
         let until = Instant::now() + wait;
         while Instant::now() < until && !stop.load(Ordering::Acquire) {

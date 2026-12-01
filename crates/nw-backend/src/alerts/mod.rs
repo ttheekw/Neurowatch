@@ -152,7 +152,10 @@ pub fn local_time(ms: i64) -> String {
     format!(
         "{} {} {:02}:{:02}:{:02}",
         local.day(),
-        months[usize::from(u8::from(local.month())) - 1],
+        months
+            .get(usize::from(u8::from(local.month())) - 1)
+            .copied()
+            .unwrap_or_default(),
         local.hour(),
         local.minute(),
         local.second()

@@ -212,7 +212,7 @@ async fn read_request(stream: &mut TcpStream) -> Result<(String, String), u16> {
         if read == 0 {
             return Err(400);
         }
-        buffer.extend_from_slice(&chunk[..read]);
+        buffer.extend_from_slice(chunk.get(..read).unwrap_or_default());
         if let Some(end) = find(&buffer, b"\r\n\r\n") {
             break end;
         }
@@ -220,7 +220,7 @@ async fn read_request(stream: &mut TcpStream) -> Result<(String, String), u16> {
             return Err(413);
         }
     };
-    let head = std::str::from_utf8(&buffer[..header_end]).map_err(|_| 400u16)?;
+    let head = std::str::from_utf8(buffer.get(..header_end).ok_or(400u16)?).map_err(|_| 400u16)?;
     let mut lines = head.split("\r\n");
     let mut request = lines.next().unwrap_or("").split(' ');
     if request.next() != Some("POST") {
@@ -235,13 +235,13 @@ async fn read_request(stream: &mut TcpStream) -> Result<(String, String), u16> {
     if length > MAX_REQUEST {
         return Err(413);
     }
-    let mut body = buffer[header_end + 4..].to_vec();
+    let mut body = buffer.get(header_end + 4..).unwrap_or_default().to_vec();
     while body.len() < length {
         let read = stream.read(&mut chunk).await.map_err(|_| 400u16)?;
         if read == 0 {
             return Err(400);
         }
-        body.extend_from_slice(&chunk[..read]);
+        body.extend_from_slice(chunk.get(..read).unwrap_or_default());
     }
     body.truncate(length);
     Ok((path, String::from_utf8_lossy(&body).into_owned()))

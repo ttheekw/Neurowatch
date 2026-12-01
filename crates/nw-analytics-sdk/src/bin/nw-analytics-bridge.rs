@@ -145,8 +145,11 @@ impl Plugin {
         pending: bool,
     ) -> io::Result<Self> {
         (|| {
-            let mut child = Command::new(&command[0])
-                .args(&command[1..])
+            let (program, arguments) = command
+                .split_first()
+                .ok_or_else(|| io::Error::other("empty plugin command"))?;
+            let mut child = Command::new(program)
+                .args(arguments)
                 .env("NW_ANALYTICS_SESSION", "1")
                 .env("NW_ANALYTICS_BRIDGE_PID", std::process::id().to_string())
                 .stdin(Stdio::piped())
@@ -671,6 +674,13 @@ fn main() -> io::Result<()> {
 }
 
 #[cfg(all(test, unix))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::unreachable
+)] // test code
 mod tests {
     use super::*;
     use nw_analytics_sdk::protocol::{

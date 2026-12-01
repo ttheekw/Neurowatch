@@ -1092,3 +1092,213 @@ async fn event_notice_operations_have_their_own_websocket_methods_and_wake_topic
     server.abort();
     fs::remove_dir_all(dir).unwrap();
 }
+
+// -- Core guarantee C2: one refused request never costs the link (2026-12-01) --
+
+/// A challenge answer from a portal whose clock is `ahead` of this computer's.
+fn challenge_reply(operation: &Value, ahead: TimeDuration) -> Value {
+    json!({"protocol_version": 1, "audience": NODE_AUDIENCE, "operation": operation,
+        "challenge": "op-proof",
+        "expires_at": fmt_time(OffsetDateTime::now_utc() + ahead + TimeDuration::seconds(120)).unwrap()})
+}
+
+/// Answer `challenge` and then accept the inventory it was for.
+async fn accept_inventory<S>(ws: &mut tokio_tungstenite::WebSocketStream<S>, challenge: &Value)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    accept_inventory_ahead(ws, challenge, TimeDuration::ZERO).await;
+}
+
+async fn accept_inventory_ahead<S>(
+    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    challenge: &Value,
+    ahead: TimeDuration,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    assert_eq!(challenge["method"], "challenge");
+    assert_eq!(challenge["body"]["operation"], INVENTORY_OPERATION);
+    respond(
+        ws,
+        challenge,
+        201,
+        challenge_reply(&challenge["body"]["operation"], ahead),
+    )
+    .await;
+    let inventory = read_request(ws).await;
+    assert_eq!(inventory["method"], "inventory_snapshot");
+    respond(
+        ws,
+        &inventory,
+        200,
+        json!({"node_id": inventory["body"]["node_id"], "accepted": true}),
+    )
+    .await;
+}
+
+async fn until_closed<S>(ws: &mut tokio_tungstenite::WebSocketStream<S>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    while let Some(Ok(message)) = ws.next().await {
+        if matches!(message, Message::Close(_)) {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refused_request_costs_that_request_and_never_the_connection() {
+    // The Raspberry Pi of 2026-12-01: a portal refused one signed request and
+    // the recorder dropped its whole link. Now the request fails, the link stays.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (node, dir) = ws_node(&format!("http://{}/", listener.local_addr().unwrap()));
+    let public = URL_SAFE_NO_PAD.encode(node.lock().unwrap().key.verifying_key().to_bytes());
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        handshake(&mut ws, &public).await;
+        let refused = read_request(&mut ws).await;
+        respond(&mut ws, &refused, 401, json!({"code": "unauthenticated"})).await;
+        // The next request arrives on the same connection: no reconnect.
+        let next = read_request(&mut ws).await;
+        accept_inventory(&mut ws, &next).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "the recorder reconnected after one refused request"
+        );
+        until_closed(&mut ws).await;
+    });
+    let first = tokio::time::timeout(Duration::from_secs(5), node.push_inventory(vec![]))
+        .await
+        .unwrap();
+    assert!(matches!(first, Err(CloudError::Declined(401))), "{first:?}");
+    assert_ne!(node.report().unwrap().cloud_problem, Some("link_refused"));
+    let second = tokio::time::timeout(Duration::from_secs(5), node.push_inventory(vec![]))
+        .await
+        .unwrap();
+    assert!(second.unwrap());
+    assert!(node.report().unwrap().cloud_reachable);
+    node.close_websocket().await;
+    server.await.unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_clock_refusal_is_signed_again_with_the_time_the_refusal_taught() {
+    // The portal's clock is five minutes ahead of this computer's; it declines
+    // the first challenge for its time and says its own in the envelope.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (node, dir) = ws_node(&format!("http://{}/", listener.local_addr().unwrap()));
+    let public = URL_SAFE_NO_PAD.encode(node.lock().unwrap().key.verifying_key().to_bytes());
+    let ahead = TimeDuration::seconds(300);
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        handshake(&mut ws, &public).await;
+        let first = read_request(&mut ws).await;
+        assert_eq!(first["body"]["operation"], INVENTORY_OPERATION);
+        let portal_now = OffsetDateTime::now_utc() + ahead;
+        ws.send(Message::Text(
+            json!({"id": first["id"], "status": 409, "body": {"code": "clock_skew"},
+                "server_time": portal_now.format(&time::format_description::well_known::Rfc3339).unwrap()})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let again = read_request(&mut ws).await;
+        let issued = OffsetDateTime::parse(
+            again["body"]["issued_at"].as_str().unwrap(),
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let off = (issued - (OffsetDateTime::now_utc() + ahead)).abs();
+        assert!(
+            off < TimeDuration::seconds(10),
+            "signed {off} off the portal's clock"
+        );
+        accept_inventory_ahead(&mut ws, &again, ahead).await;
+        until_closed(&mut ws).await;
+    });
+    let pushed = tokio::time::timeout(Duration::from_secs(5), node.push_inventory(vec![]))
+        .await
+        .unwrap();
+    assert!(pushed.unwrap());
+    node.close_websocket().await;
+    server.await.unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn an_operation_the_portal_does_not_offer_is_never_asked_for() {
+    // Recorder 0.1.12 asked an older portal for an operation it didn't know and
+    // was refused. A portal that lists what it accepts is only asked for that.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (node, dir) = ws_node(&format!("http://{}/", listener.local_addr().unwrap()));
+    let public = URL_SAFE_NO_PAD.encode(node.lock().unwrap().key.verifying_key().to_bytes());
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        handshake_with(
+            &mut ws,
+            &public,
+            json!({"operations": [INVENTORY_OPERATION]}),
+        )
+        .await;
+        // The coverage report is never sent: the first request is the inventory.
+        let next = read_request(&mut ws).await;
+        accept_inventory(&mut ws, &next).await;
+        until_closed(&mut ws).await;
+    });
+    let coverage = tokio::time::timeout(Duration::from_secs(5), node.push_coverage(vec![]))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&coverage, Err(CloudError::NotOffered(op)) if op == COVERAGE_OPERATION),
+        "{coverage:?}"
+    );
+    let inventory = tokio::time::timeout(Duration::from_secs(5), node.push_inventory(vec![]))
+        .await
+        .unwrap();
+    assert!(inventory.unwrap());
+    node.close_websocket().await;
+    server.await.unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_portal_that_no_longer_accepts_the_node_still_ends_the_link() {
+    // Revocation (unlinked in the portal) closes the connection with 4401:
+    // that, and only that, means "refused this node".
+    use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (node, dir) = ws_node(&format!("http://{}/", listener.local_addr().unwrap()));
+    let public = URL_SAFE_NO_PAD.encode(node.lock().unwrap().key.verifying_key().to_bytes());
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        handshake(&mut ws, &public).await;
+        let _challenge = read_request(&mut ws).await;
+        ws.close(Some(CloseFrame {
+            code: CloseCode::from(4401),
+            reason: "".into(),
+        }))
+        .await
+        .unwrap();
+    });
+    let pushed = tokio::time::timeout(Duration::from_secs(5), node.push_inventory(vec![]))
+        .await
+        .unwrap();
+    assert!(
+        matches!(pushed, Err(CloudError::Refused(401))),
+        "{pushed:?}"
+    );
+    assert_eq!(node.report().unwrap().cloud_problem, Some("link_refused"));
+    server.await.unwrap();
+    node.close_websocket().await;
+    fs::remove_dir_all(dir).unwrap();
+}

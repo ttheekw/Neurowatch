@@ -10,6 +10,7 @@
 //!    cannot be constructed carrying an RTSP URL, a camera credential, a node
 //!    IPC endpoint, a local path, a storage credential or a LAN address. The
 //!    rejection is in the type's own validation, not in a caller's discipline.
+#![allow(clippy::expect_used)] // helpers of a test crate
 
 use nw_cloud_protocol::media_session::{
     contains_local_material, EndpointPolicy, GrantDenialReason, GrantScope, IceServer, MediaAction,

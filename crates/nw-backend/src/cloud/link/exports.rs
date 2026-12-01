@@ -35,6 +35,7 @@ use super::{
 };
 use crate::export::{ExportRequest, ExportService, ExportStatus, TimelapseOptions};
 use crate::playback::session::PlaybackSegment;
+use nw_core::json::ValueExt;
 
 pub const EXPORT_PULL_OPERATION: &str = "export_pull";
 pub const EXPORT_REPORT_OPERATION: &str = "export_report";
@@ -167,7 +168,10 @@ pub(super) fn export_report_body(
         "size_bytes":report.size_bytes,"duration_ms":report.duration_ms,"first_at":first_at,
         "audio":report.audio,"error":error,"signature":""
     });
-    body["signature"] = Value::String(sign_value(key, &without_signature(&body))?);
+    body.set(
+        "signature",
+        Value::String(sign_value(key, &without_signature(&body))?),
+    );
     Ok(body)
 }
 
@@ -204,7 +208,10 @@ impl CloudNode {
             "issued_at":fmt_time(issued)?,"expires_at":fmt_time(issued+TimeDuration::seconds(60))?,
             "challenge":challenge,"signature":""
         });
-        proof["signature"] = Value::String(sign_value(&key, &without_signature(&proof))?);
+        proof.set(
+            "signature",
+            Value::String(sign_value(&key, &without_signature(&proof))?),
+        );
         let mut url = endpoint.join(&format!("v1/nodes/{node_id}/export-pulls"))?;
         url.query_pairs_mut()
             .append_pair("wait", &wait.as_secs().to_string())
@@ -213,7 +220,7 @@ impl CloudNode {
             .control_post_json(&endpoint, &client, url, &proof)
             .await?;
         self.mark_contact();
-        let jobs: Vec<ExportJob> = serde_json::from_value(response["exports"].clone())
+        let jobs: Vec<ExportJob> = serde_json::from_value(response.at("exports").clone())
             .map_err(|_| CloudError::Network("invalid export jobs".into()))?;
         if jobs.len() > MAX_RUNNING || !jobs.iter().all(valid_job) {
             return Err(CloudError::Network("invalid export jobs".into()));

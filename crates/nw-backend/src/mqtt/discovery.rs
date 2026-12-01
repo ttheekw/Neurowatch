@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nw_core::event::{EventKind, EventPhase, EventRecord, EventSource};
+use nw_core::json::ValueExt;
 use serde_json::{json, Value};
 
 pub const ON: &str = "ON";
@@ -230,16 +231,19 @@ impl Topics {
         });
         merge(&mut document, self.availability_fields());
         if let Some(class) = class {
-            document["device_class"] = json!(class);
+            document.set("device_class", json!(class));
         }
         if let Some(icon) = icon {
-            document["icon"] = json!(icon);
+            document.set("icon", json!(icon));
         }
         if *sensor == Sensor::Online {
-            document["entity_category"] = json!("diagnostic");
+            document.set("entity_category", json!("diagnostic"));
         }
         if matches!(sensor, Sensor::Plugin(_)) {
-            document["json_attributes_topic"] = json!(self.attributes(camera, sensor));
+            document.set(
+                "json_attributes_topic",
+                json!(self.attributes(camera, sensor)),
+            );
         }
         (self.config_topic("binary_sensor", &unique_id), document)
     }

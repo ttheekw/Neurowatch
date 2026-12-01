@@ -264,8 +264,8 @@ pub(crate) fn segment_path(location: &str, fragment: u32, today: &str) -> String
 fn is_date_stamp(name: &str) -> bool {
     let bytes = name.as_bytes();
     bytes.len() == 10
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
+        && bytes.get(4) == Some(&b'-')
+        && bytes.get(7) == Some(&b'-')
         && bytes
             .iter()
             .enumerate()

@@ -19,6 +19,7 @@
 use super::PluginServer;
 use crate::config::AppConfig;
 
+use nw_core::json::ValueExt;
 use std::path::{Path, PathBuf};
 
 /// The id of the Motion server from the bundled era (kept: bindings name it).
@@ -30,8 +31,9 @@ pub const PLUGIN_ID: &str = "nw.motion";
 fn bundled_address(config: &Path) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(config.to_string_lossy().as_bytes());
-    let suffix: String = digest[..8]
+    let suffix: String = digest
         .iter()
+        .take(8)
         .map(|byte| format!("{byte:02x}"))
         .collect();
     if cfg!(windows) {
@@ -114,39 +116,45 @@ pub fn migrate_document(document: &mut serde_json::Value) -> Result<bool, String
             let Some(motion) = camera.get("motion") else {
                 continue;
             };
-            let source = motion["source"].as_str().unwrap_or("off");
+            let source = motion.at("source").as_str().unwrap_or("off");
             if !(matches!(source, "builtin" | "both")
-                || source == "off" && motion["enabled"] == true)
+                || source == "off" && motion.at("enabled") == true)
             {
                 continue;
             }
             let onvif = source == "both";
             let mut compatible = motion.clone();
-            compatible["source"] = json!("off");
+            compatible.set("source", json!("off"));
             let settings: nw_core::camera::CameraMotionConfig =
                 serde_json::from_value(compatible).map_err(|error| error.to_string())?;
             bindings.push(
-                json!({"server":ID,"camera_id":camera["id"],"enabled":true,"config":settings}),
+                json!({"server":ID,"camera_id":camera.at("id"),"enabled":true,"config":settings}),
             );
-            camera["motion"]["source"] = json!(if onvif { "onvif" } else { "off" });
-            camera["motion"]["enabled"] = json!(false);
+            if let Some(motion) = camera.get_mut("motion") {
+                motion.set("source", json!(if onvif { "onvif" } else { "off" }));
+                motion.set("enabled", json!(false));
+            }
             changed = true;
         }
     }
     if !bindings.is_empty() {
         if document.get("plugins").is_none() {
-            document["plugins"] = json!({});
+            document.set("plugins", json!({}));
         }
-        if document["plugins"].get("bindings").is_none() {
-            document["plugins"]["bindings"] = json!([]);
+        if document.at("plugins").get("bindings").is_none() {
+            if let Some(plugins) = document.get_mut("plugins") {
+                plugins.set("bindings", json!([]));
+            }
         }
-        let saved = document["plugins"]["bindings"]
-            .as_array_mut()
+        let saved = document
+            .get_mut("plugins")
+            .and_then(|plugins| plugins.get_mut("bindings"))
+            .and_then(Value::as_array_mut)
             .ok_or("Plugin bindings must be an array")?;
         for binding in bindings {
             if !saved
                 .iter()
-                .any(|old| old["server"] == ID && old["camera_id"] == binding["camera_id"])
+                .any(|old| old.at("server") == ID && old.at("camera_id") == binding.at("camera_id"))
             {
                 saved.push(binding);
             }

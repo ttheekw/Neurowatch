@@ -19,6 +19,7 @@ use base64::Engine as _;
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use ed25519_dalek::SigningKey;
 use hmac::{Hmac, Mac};
+use nw_core::json::ValueExt;
 use serde_json::{json, Value};
 use sha2::Sha256;
 
@@ -130,16 +131,16 @@ fn open_with(
     info: &[u8],
     aad: &[u8],
 ) -> Result<Vec<u8>, SealError> {
-    if envelope["v"].as_u64() != Some(SEALED_VERSION) {
+    if envelope.at("v").as_u64() != Some(SEALED_VERSION) {
         return Err(SealError::Malformed);
     }
     if envelope.to_string().len() > MAX_SEALED_BYTES {
         return Err(SealError::Malformed);
     }
-    let epk: [u8; 32] = unb64(&envelope["epk"])?;
-    let nonce: [u8; 12] = unb64(&envelope["nonce"])?;
+    let epk: [u8; 32] = unb64(envelope.at("epk"))?;
+    let nonce: [u8; 12] = unb64(envelope.at("nonce"))?;
     let ct = URL_SAFE_NO_PAD
-        .decode(envelope["ct"].as_str().ok_or(SealError::Malformed)?)
+        .decode(envelope.at("ct").as_str().ok_or(SealError::Malformed)?)
         .map_err(|_| SealError::Malformed)?;
     let shared = x25519(scalar, epk)?;
     let salt = [epk.as_slice(), own_public.as_slice()].concat();
@@ -198,17 +199,18 @@ pub fn open_request(
         &request_aad(node_id, method),
     )?;
     let inner: Value = serde_json::from_slice(&plaintext).map_err(|_| SealError::Malformed)?;
-    let request_id = inner["id"]
+    let request_id = inner
+        .at("id")
         .as_str()
         .filter(|id| (16..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric()))
         .ok_or(SealError::Malformed)?
         .to_owned();
-    let expires = inner["exp"].as_i64().ok_or(SealError::Malformed)?;
+    let expires = inner.at("exp").as_i64().ok_or(SealError::Malformed)?;
     if expires <= now_unix || expires > now_unix + MAX_REQUEST_LIFETIME_SECS {
         return Err(SealError::Expired);
     }
-    let reply_key: [u8; 32] = unb64(&inner["reply_key"])?;
-    let params = inner["params"].clone();
+    let reply_key: [u8; 32] = unb64(inner.at("reply_key"))?;
+    let params = inner.at("params").clone();
     if !params.is_object() {
         return Err(SealError::Malformed);
     }

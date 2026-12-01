@@ -108,10 +108,11 @@ pub fn play_units(segments: &[PlaybackSegment]) -> Vec<PlayUnit> {
     let runs: Vec<_> = segments.iter().map(|s| run_of(&s.path)).collect();
     let mut units: Vec<PlayUnit> = Vec::new();
     let mut last_run: Option<(std::path::PathBuf, String)> = None;
-    for (index, segment) in segments.iter().enumerate() {
-        let followed = runs[index].is_some() && runs[index + 1..].contains(&runs[index]);
+    for (index, (segment, own_run)) in segments.iter().zip(runs.iter()).enumerate() {
+        let followed =
+            own_run.is_some() && runs.get(index + 1..).unwrap_or_default().contains(own_run);
         let open_for = if followed { FINALIZED_MS } else { OPEN_FILE_MS };
-        let run = runs[index]
+        let run = own_run
             .clone()
             .filter(|_| !modified_within(&segment.path, open_for));
         let joins = match (units.last(), &run, &last_run) {
@@ -939,8 +940,13 @@ fn wire_appsink(
             let buffer = sample.buffer().ok_or(gstreamer::FlowError::Error)?;
             let frame = gstreamer_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info)
                 .map_err(|_| gstreamer::FlowError::Error)?;
-            let stride = usize::try_from(frame.plane_stride()[0])
-                .map_err(|_| gstreamer::FlowError::Error)?;
+            let stride = usize::try_from(
+                *frame
+                    .plane_stride()
+                    .first()
+                    .ok_or(gstreamer::FlowError::Error)?,
+            )
+            .map_err(|_| gstreamer::FlowError::Error)?;
             let pixels = frame
                 .plane_data(0)
                 .map_err(|_| gstreamer::FlowError::Error)?;

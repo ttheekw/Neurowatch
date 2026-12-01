@@ -167,7 +167,8 @@ pub(crate) fn iana_for(windows_id: &str) -> Option<&'static str> {
     ZONES
         .binary_search_by(|(id, _)| (*id).cmp(windows_id))
         .ok()
-        .map(|index| ZONES[index].1)
+        .and_then(|index| ZONES.get(index))
+        .map(|(_, iana)| *iana)
 }
 
 /// A NUL-terminated UTF-16 buffer as a string (up to the first NUL).
@@ -177,7 +178,7 @@ pub(crate) fn from_wide(buffer: &[u16]) -> String {
         .iter()
         .position(|&unit| unit == 0)
         .unwrap_or(buffer.len());
-    String::from_utf16_lossy(&buffer[..end])
+    String::from_utf16_lossy(buffer.get(..end).unwrap_or_default())
 }
 
 /// The current system zone as an IANA name; `None` when Windows does not say
