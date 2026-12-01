@@ -265,15 +265,38 @@ fn learn_manifest(command: &[String]) -> io::Result<Manifest> {
     plugin.stop();
     learned.map(prepare)
 }
+/// How long a frame waits for a plugin that is behind before the session is
+/// given up. A Python session just started (its interpreter still loading),
+/// or on a slow machine, falls behind the first pictures for a moment; ending
+/// the session then made the node reconnect and start Python again, every
+/// time (seen on a loaded CI runner, 2026-12-02). A plugin hung for this long
+/// is ended as before.
+const PLUGIN_CATCH_UP: Duration = Duration::from_secs(5);
+
 /// Pass a frame to the plugin, when one was started (a ping before the hello
 /// has nothing to reach and is dropped).
 fn forward(plugin: &Option<Plugin>, frame: Frame) -> io::Result<()> {
     match plugin {
-        Some(plugin) => plugin
-            .tx
-            .try_send(frame)
-            .map_err(|_| io::Error::other("Python session stopped reading")),
+        Some(plugin) => send_within(&plugin.tx, frame, PLUGIN_CATCH_UP),
         None => Ok(()),
+    }
+}
+
+/// Queue `frame` for the plugin, waiting up to `wait` while its queue is full.
+/// Waiting holds the node's frames back on the socket, so the node's own
+/// limits for a slow plugin apply; nothing is dropped here.
+fn send_within(tx: &mpsc::SyncSender<Frame>, frame: Frame, wait: Duration) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + wait;
+    let mut frame = frame;
+    loop {
+        match tx.try_send(frame) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::TrySendError::Full(back)) if std::time::Instant::now() < deadline => {
+                frame = back;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return Err(io::Error::other("Python session stopped reading")),
+        }
     }
 }
 fn session(
@@ -783,6 +806,53 @@ mod tests {
             let _ = self.node.shutdown(std::net::Shutdown::Both);
             self.session.join().unwrap()
         }
+    }
+
+    #[test]
+    fn a_plugin_that_falls_behind_for_a_moment_keeps_its_session() {
+        // A Python session still starting reads its first frames late: the
+        // bridge waits for it instead of ending the session (which made the
+        // node reconnect and start Python again, over and over).
+        let (tx, rx) = mpsc::sync_channel(4);
+        for seq in 0..4 {
+            send_within(&tx, Frame::Message(serde_json::json!(seq)), Duration::ZERO).unwrap();
+        }
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            (0..6).filter(|_| rx.recv().is_ok()).count()
+        });
+        send_within(
+            &tx,
+            Frame::Message(serde_json::json!(4)),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        send_within(
+            &tx,
+            Frame::Message(serde_json::json!(5)),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(reader.join().unwrap(), 6);
+    }
+
+    #[test]
+    fn a_plugin_that_stops_reading_ends_the_session_after_the_wait() {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        send_within(&tx, Frame::Message(serde_json::json!(0)), Duration::ZERO).unwrap();
+        let started = std::time::Instant::now();
+        let error = send_within(
+            &tx,
+            Frame::Message(serde_json::json!(1)),
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(error.to_string().contains("stopped reading"));
+        assert!(
+            PLUGIN_CATCH_UP >= Duration::from_secs(2),
+            "long enough for Python to start"
+        );
     }
 
     #[test]
