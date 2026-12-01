@@ -123,6 +123,7 @@ Thumbs.db
 # written by a real 0.2.1 recorder (tests/core/README.md).
 !tests/core/fixtures/**/*.mkv
 !tests/core/fixtures/**/*.key
+!tests/core/fixtures/**/config.json
 
 # Test and CI output (tests/core, CI summaries)
 /reports/

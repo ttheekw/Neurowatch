@@ -1,0 +1,93 @@
+{
+  "version": 4,
+  "site_name": "core-test",
+  "wall": {
+    "rows": 2,
+    "cols": 2,
+    "auto_fit": true,
+    "page_interval_sec": 0
+  },
+  "cameras": [
+    {
+      "id": "cam0",
+      "name": "Front door",
+      "url": "@CAMERA_URL@",
+      "sub_url": null,
+      "username": null,
+      "password_b64": null,
+      "transport": "tcp",
+      "protocol": "auto",
+      "notes": "",
+      "wall_position": null,
+      "recording": {
+        "schedule": null,
+        "local": {
+          "enabled": true,
+          "storage_path": null,
+          "quota_gb": null
+        },
+        "mode": "continuous",
+        "weekly_rules": [],
+        "event_pre_sec": 10,
+        "event_post_sec": 15,
+        "non_event_keep_hours": 0
+      },
+      "motion": {
+        "enabled": false,
+        "source": "off",
+        "sensitivity": 5,
+        "cooldown_sec": 10.0,
+        "min_duration_sec": 0.5,
+        "low_cpu": false,
+        "zones": []
+      }
+    }
+  ],
+  "ui": {
+    "theme": "dark",
+    "fullscreen": false,
+    "fullscreen_status": true,
+    "fullscreen_status_opacity": 50,
+    "preview_fps": {
+      "single": 25,
+      "wall": 15,
+      "dense": 4,
+      "hidden": 2
+    },
+    "wall_drawings": "chosen",
+    "drawings_on_analysed": true,
+    "show_counts": false
+  },
+  "debug": {
+    "gst_log": "warn",
+    "extended": false
+  },
+  "video": {
+    "decoder": "auto"
+  },
+  "recording": {
+    "storage_path": "@REC@",
+    "segment_minutes": 1,
+    "pre_buffer_sec": 10,
+    "local_all_cameras": true,
+    "disk_threshold_percent": 0,
+    "storage_ids": {
+      "@REC@": "06fd1b9ba3494385944776d74c9af630"
+    }
+  },
+  "motion": {
+    "default_sensitivity": 5,
+    "default_cooldown_sec": 10.0,
+    "default_min_duration_sec": 0.5
+  },
+  "events": {
+    "retention_days": 30,
+    "push_port": 0
+  },
+  "monitors": {
+    "detached": []
+  },
+  "desktop": {
+    "windows": []
+  }
+}
