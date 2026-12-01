@@ -2,6 +2,9 @@
 *.onnx   filter=lfs diff=lfs merge=lfs -text
 *.mp4    filter=lfs diff=lfs merge=lfs -text
 *.mkv    filter=lfs diff=lfs merge=lfs -text
+# The core suite's frozen v0.2.1 fixture (236 KB) must be real video in every
+# checkout: CI checks out without LFS, and a pointer is "not a recording".
+tests/core/fixtures/**/*.mkv -filter -diff -merge -text
 
 # Line endings
 *.rs     text eol=lf

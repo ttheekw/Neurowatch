@@ -148,3 +148,16 @@ def test_the_frozen_fixture_is_not_hidden_by_gitignore() -> None:
     ):
         assert (CORE / "fixtures" / "v0.2.1" / needed).is_file(), needed
     assert list((CORE / "fixtures" / "v0.2.1" / "rec").rglob("*.mkv"))
+
+
+def test_the_frozen_fixtures_recordings_are_real_video_not_lfs_pointers() -> None:
+    """CI checks out without Git LFS: a fixture recording stored in LFS arrives as
+    a pointer, the recorder rightly drops it from the index, and R7 reads "lost
+    from the index" (2026-12-02). `.gitattributes` keeps them out of LFS."""
+    recordings = sorted((ROOT / "tests/core/fixtures").rglob("*.mkv"))
+    assert recordings, "the fixture has recordings"
+    for path in recordings:
+        head = path.read_bytes()[:4]
+        assert head == b"\x1a\x45\xdf\xa3", f"{path.relative_to(ROOT)} is not Matroska: {head!r}"
+    attributes = (ROOT / ".gitattributes").read_text()
+    assert "tests/core/fixtures/**/*.mkv -filter -diff -merge -text" in attributes
