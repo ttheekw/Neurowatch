@@ -5,6 +5,36 @@ publishes each version's section as its release notes, so every version needs on
 before it is tagged (`scripts/release_notes.py`). Earlier releases are listed on
 the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
+## 0.2.2 (2026-12-02)
+
+- **New cameras record by default.** A camera added by hand started with
+  **Record** unticked, so you only found out when there was no footage. The
+  box now starts ticked for a new camera, and a camera added through the
+  recorder's API records unless the request says not to. Cameras you already
+  have keep their own setting.
+- **Fixed: a camera that came back after "Camera unreachable" could wait up to
+  36 s before recording again** when no live view was open. It is now checked
+  every 2 s and recorded again within seconds.
+- **Test Connection says what went wrong at once**: a refused password or an
+  address nothing answers on, in plain words, instead of "Timed out waiting for
+  video" after 8 s.
+- **The link to NeuroWatch Cloud is harder to break.** A request the cloud turns
+  down fails on its own instead of dropping the link, and a Raspberry Pi that
+  starts without a network clock links again once its time is corrected.
+- **Plugins on a slow or busy computer keep running.** A plugin that fell
+  behind the first pictures for a moment was disconnected and restarted over
+  and over; it now gets up to 5 s to catch up.
+- **Fewer ways to crash:** about 360 places that could stop the recorder on an
+  unexpected value now handle it, and every push is tested against mock cameras
+  for recording, camera dropouts, a full drive, midnight, clock changes and a
+  misbehaving cloud.
+- Security updates: `ed25519-dalek` 3.0, `curve25519-dalek` 5.1 and `url` 2.5.9
+  (RUSTSEC-2026-0620, RUSTSEC-2026-0592).
+- Docs: Cloud Backup is marked as coming soon, and says only you hold its key;
+  the Linux requirements name Fedora 43+ and the minimum glibc; the Home
+  Assistant setup includes the **Send events to an MQTT broker** switch and
+  the picture and problem topics; the comparison page is checked again.
+
 ## 0.2.1 (2026-11-30)
 
 - **Fixed: on Windows, 0.1.12 could crash every minute or so** ("access
