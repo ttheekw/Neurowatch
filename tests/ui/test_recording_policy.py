@@ -438,3 +438,20 @@ def test_record_all_cameras_locks_the_box_and_keeps_the_saved_choice(qtbot):
         assert not dialog._local_enabled.isEnabled()
         assert not dialog._records_all_lbl.isHidden()
         assert dialog.get_config().recording.local.enabled is saved
+
+
+def test_a_new_camera_starts_with_record_ticked(qtbot):
+    # 2026-12-02: a camera added by hand started not recording, found only
+    # when its footage was needed. An edited camera keeps its own choice
+    # (`test_..._keeps_the_saved_choice` above).
+    import neurowatch.dialogs.camera_dialog as module
+
+    dialog = module.AddEditCameraDialog()
+    qtbot.addWidget(dialog)
+    assert dialog._local_enabled.isChecked()
+    assert dialog._local_enabled.isEnabled()
+    # With "record all cameras" on, the new camera's own choice is to record
+    # too, so turning that setting off later does not stop it.
+    locked = module.AddEditCameraDialog(records_all_cameras=True)
+    qtbot.addWidget(locked)
+    assert locked._local_enabled.isChecked() and locked._saved_local_enabled is True

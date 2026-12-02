@@ -520,7 +520,10 @@ class AddEditCameraDialog(QDialog):
         #: Settings → Recording records every camera: this camera's own
         #: choice is kept but has no effect, so the box cannot change it.
         self._records_all = records_all_cameras
-        self._saved_local_enabled = False
+        # A new camera records unless the operator unticks it (2026-12-02: one
+        # added by hand used to start not recording, found only by its missing
+        # footage); an edited camera keeps its saved choice (`_load`).
+        self._saved_local_enabled = not self._is_edit
         self.setWindowTitle("Edit Camera" if self._is_edit else "Add Camera")
         # One width for every tab: the motion and schedule editors need room.
         self.setMinimumWidth(840)
@@ -1664,6 +1667,7 @@ class AddEditCameraDialog(QDialog):
         heading.addWidget(self._rec_stop_btn)
         self._local_enabled = QCheckBox("Record this camera")
         self._local_enabled.setToolTip("Save this camera's video on this computer")
+        self._local_enabled.setChecked(not self._is_edit)
         body.addWidget(self._local_enabled)
         self._records_all_lbl = QLabel(
             "Enabled globally: Settings → Recording → Enable local recording for all "

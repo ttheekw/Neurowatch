@@ -554,8 +554,14 @@ impl RpcHandler {
         if let Some(motion) = params.get("motion") {
             crate::onvif_events::validate_settings(motion).map_err(RpcError::invalid_params)?;
         }
-        let cam: CameraConfig = serde_json::from_value(params.clone())
+        let mut cam: CameraConfig = serde_json::from_value(params.clone())
             .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+        // A new camera records unless the request says it should not
+        // (2026-12-02): a client that leaves the choice out never adds a
+        // camera that silently keeps no footage.
+        if params.at("recording").at("local").get("enabled").is_none() {
+            cam.recording.local.enabled = true;
+        }
         crate::recording::policy::validate_settings(&cam.recording)
             .map_err(RpcError::invalid_params)?;
         validate_always_decode(&cam).map_err(RpcError::invalid_params)?;
@@ -1248,7 +1254,7 @@ impl RpcHandler {
                         text("name"),
                     )
                     .map_err(failed)?;
-                camera.recording.local.enabled = params.at("record").as_bool().unwrap_or(false);
+                camera.recording.local.enabled = params.at("record").as_bool().unwrap_or(true);
                 let added = self.add_camera(camera).await?;
                 self.discovery.forget_credentials(candidate_id);
                 Ok(added)
@@ -1909,6 +1915,57 @@ mod tests {
         let count = state.read().await.config.cameras.len();
         teardown(&state, &cfg_path).await;
         assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn a_new_camera_records_unless_the_request_says_not_to() {
+        // 2026-12-02: a camera added without a recording choice kept no
+        // footage, found only when the footage was needed.
+        let (state, handler, cfg_path) = handler_with_config("add-records", AppConfig::default());
+        let request = |id: &str, url: &str, recording: Option<Value>| {
+            let mut camera = nw_core::camera::CameraConfig::new(id, url);
+            camera.id = id.to_owned();
+            let mut value = serde_json::to_value(&camera).unwrap();
+            match recording {
+                Some(recording) => value["recording"] = recording,
+                None => {
+                    value.as_object_mut().unwrap().remove("recording");
+                }
+            }
+            value
+        };
+        let unsaid = request("cam-a", "rtsp://10.0.0.5/live", None);
+        let partial = request(
+            "cam-b",
+            "rtsp://10.0.0.6/live",
+            Some(json!({"mode": "continuous"})),
+        );
+        let declined = request(
+            "cam-c",
+            "rtsp://10.0.0.7/live",
+            Some(json!({"local": {"enabled": false}})),
+        );
+        for request in [unsaid, partial, declined] {
+            let reply = dispatch(&handler, "camera.add", request).await;
+            assert!(reply.get("error").is_none(), "{reply}");
+        }
+        let recorded: Vec<(String, bool)> = state
+            .read()
+            .await
+            .config
+            .cameras
+            .iter()
+            .map(|camera| (camera.id.clone(), camera.recording.local.enabled))
+            .collect();
+        teardown(&state, &cfg_path).await;
+        assert_eq!(
+            recorded,
+            [
+                ("cam-a".to_owned(), true),
+                ("cam-b".to_owned(), true),
+                ("cam-c".to_owned(), false)
+            ]
+        );
     }
 
     #[tokio::test]
