@@ -82,7 +82,7 @@ Email alerts are sent by NeuroWatch Cloud, not the recorder, and are set up in t
 <a id="mqtt"></a>
 ## MQTT and Home Assistant
 
-With a broker configured, each camera appears in Home Assistant by discovery, with a Motion sensor, one sensor for each plugin that raises events (its label as an attribute), Online, and a picture of the last event; the recorder appears too, with a Problem sensor. Other MQTT systems can read the same topics: `neurowatch/<camera>/motion` and the others are `ON` or `OFF`, `neurowatch/events` carries every event as JSON, and `neurowatch/status` says whether the recorder is online. Recorders sharing a broker each get their own topic prefix.
+With **Send events to an MQTT broker** ticked in Settings → Home Assistant and a broker configured, each camera appears in Home Assistant by discovery, with a Motion sensor, one sensor for each plugin that raises events (its label as an attribute), Online, and a picture of the last event; the recorder appears too, with a Problem sensor. Other MQTT systems can read the same topics: `neurowatch/<camera>/motion` and the others are `ON` or `OFF`, `neurowatch/<camera>/picture` holds the latest event picture (JPEG), `neurowatch/problem` is `ON` while the recorder needs attention, `neurowatch/events` carries every event as JSON, and `neurowatch/status` says whether the recorder is online. Recorders sharing a broker each get their own topic prefix.
 
 ---
 

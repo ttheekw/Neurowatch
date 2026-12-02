@@ -4,7 +4,7 @@ Choosing software for security cameras usually comes down to a few questions: do
 
 The same comparison is on the website: [neurowatch.app/compare](https://neurowatch.app/compare).
 
-> Checked against each project's public documentation on **14 November 2026**. Projects change quickly: if something here is out of date, please [open an issue](https://github.com/ttheekw/Neurowatch/issues) and it will be corrected.
+> Checked against each project's public documentation on **2 December 2026**. Projects change quickly: if something here is out of date, please [open an issue](https://github.com/ttheekw/Neurowatch/issues) and it will be corrected.
 
 > This comparison is the NeuroWatch team's own reading of each project's public documentation, written in good faith. If you find anything wrong or out of date, please email hello@neurowatch.app and we will correct it.
 
@@ -16,20 +16,20 @@ The same comparison is on the website: [neurowatch.app/compare](https://neurowat
 
 | | NeuroWatch | Frigate | Shinobi | Bluecherry | ZoneMinder | Agent DVR | Viseron | Scrypted | Blue Iris |
 |---|---|---|---|---|---|---|---|---|---|
-| **Licence** | Apache-2.0, business use included | MIT | GPL Community Edition; paid Pro licence | GPL | GPLv2 | Proprietary, free for private local use | MIT | Its own licence | Proprietary |
-| **Cost** | Free for up to 16 cameras; Unlimited USD 0 (normally USD 50) with sign-up; cloud portal optional, with a free plan | Free; optional paid Frigate+ detection models | Community Edition free; Pro licences paid | Free | Free | Free locally; subscription for remote access and business use | Free | Free hub; recorder by subscription | Paid licence |
-| **Runs on** | Windows 10 and 11, Linux on 64-bit PCs and ARM, Docker | Linux through Docker; Home Assistant add-on | Linux, or Docker | Linux server; clients for Windows, macOS, Linux and phones | Linux | Windows, macOS, Linux, Docker | Docker | Windows, macOS, Linux, Docker | Windows |
-| **Installs like a desktop app** | ✅ Installer, or .deb, .rpm and Arch packages | ❌ Docker, set up with a configuration file | ❌ Install script on a Linux server | 🟡 Server packages plus client apps | ❌ Server packages and a web server | ✅ Installer | ❌ Docker | 🟡 Desktop app for the hub | ✅ Installer |
-| **Desktop video wall** | ✅ Multi-monitor walls with drag-and-drop layouts, paging and hardware decoding | ❌ Web interface | ❌ Web interface | ✅ Desktop client | ❌ Web interface | ❌ Web interface | ❌ Web interface | 🟡 Through its apps and smart-home apps | ✅ Windows console |
-| **Watch from anywhere without opening ports** | ✅ Optional cloud portal; the recorder connects out | 🟡 Your own VPN or reverse proxy, or Home Assistant's remote access | 🟡 Remote access is yours to set up | 🟡 Clients reach the server through a forwarded port or VPN | 🟡 Remote access is yours to set up | ✅ With a subscription | 🟡 Remote access is yours to set up | ✅ Through its cloud and smart-home apps | 🟡 A forwarded port or VPN |
-| **AI object detection** | 🟡 People, cars, dogs and the other everyday objects its model knows (80 kinds), with the free Detect plugin, on the processor, each kind with its own confidence. It runs as its own program, so recording never waits on it; no face recognition | ✅ Its main feature, with many accelerators, plus face recognition | 🟡 Through plugins | ❌ Motion detection | 🟡 Through an add-on | 🟡 Through a separate AI server | ✅ Objects and faces | 🟡 Through plugins | 🟡 Through a separate AI server |
-| **Home Assistant or MQTT** | ✅ MQTT with Home Assistant discovery: a Motion sensor and one per plugin that raises events, camera status and event pictures | ✅ Built for it | 🟡 Through add-ons | ❌ No | 🟡 Through add-ons | ✅ MQTT | ✅ Home Assistant and MQTT | ✅ Home Assistant, Apple Home, Google Home, Alexa | ✅ MQTT |
-| **Mobile app** | ❌ A web portal that works on phones; no app store app yet | 🟡 Web interface, or through the Home Assistant app | 🟡 Paid app | ✅ Yes | ✅ zmNinja | ✅ Yes | ❌ Web interface | ✅ Yes | ✅ Yes |
+| **Licence** | Apache-2.0, business use included | MIT | Its own licence, free for personal use; the older GPL Community Edition is no longer updated | GPL | GPLv2 or later | Proprietary, free for private local use | MIT | Open-source hub under several licences (ISC, MIT, Apache-2.0); the paid recorder is separate | Proprietary |
+| **Cost** | Free for up to 16 cameras; Unlimited USD 0 (normally USD 50) with sign-up; cloud portal optional, with a free plan | Free; optional paid Frigate+ detection models | Free for personal use; paid licence for business use | Free (version 3); version 4, in preview: four cameras free, then USD 10 per camera, paid once | Free | Free for private local use; subscription for remote access, built-in AI and business use | Free | Free hub; recorder by subscription | Paid licence |
+| **Runs on** | Windows 10 and 11, Linux on 64-bit PCs and ARM, Docker | Docker on Linux, or on macOS with Apple Silicon; Home Assistant app | Linux, macOS, FreeBSD, or Docker | Linux server; clients for Windows, macOS, Linux and phones | Linux, or Docker | Windows, macOS, Linux, Docker | Docker | Windows, macOS, Linux, Docker | Windows |
+| **Installs like a desktop app** | ✅ Installer, or .deb, .rpm and Arch packages; Docker images too | ❌ Docker, set up in its web settings or a configuration file | ❌ Install script on a Linux server | 🟡 Server packages plus client apps | ❌ Server packages and a web server | ✅ Installer | ❌ Docker | 🟡 Desktop app with a paid licence; otherwise a script or Docker | ✅ Installer |
+| **Desktop video wall** | ✅ Multi-monitor walls with drag-and-drop layouts, paging and hardware decoding | ❌ Web interface | ❌ Web interface | ✅ Desktop client | 🟡 Web montage, or the zmNinjaNg desktop app | ❌ Web interface | ❌ Web interface | 🟡 Through its apps and smart-home apps | ✅ Windows console |
+| **Watch from anywhere without opening ports** | ✅ Optional cloud portal; the recorder connects out | 🟡 Your own VPN or reverse proxy, or Home Assistant's remote access | ✅ With a paid licence, through its P2P service | 🟡 Clients reach the server through a forwarded port or VPN | 🟡 Remote access is yours to set up | ✅ With a subscription | 🟡 Remote access is yours to set up | ✅ Through its cloud and smart-home apps | 🟡 A forwarded port, VPN or third-party tunnel |
+| **AI object detection** | 🟡 People, cars, dogs and the other everyday objects its model knows (80 kinds), with the free Detect plugin, on the processor, each kind with its own confidence. It runs as its own program, so recording never waits on it; no face recognition | ✅ Its main feature, with many accelerators, plus face recognition | 🟡 Through plugins | ❌ Motion detection; detection of people and cars in the version 4 preview | 🟡 Through an add-on | ✅ Built in with a paid licence, or through a separate AI server | ✅ Objects and faces | ✅ In the paid recorder, through detection plugins | ✅ Built in since version 6, or through a separate AI server |
+| **Home Assistant or MQTT** | ✅ MQTT with Home Assistant discovery: a Motion sensor and one per plugin that raises events, camera status and event pictures | ✅ Built for it | 🟡 Optional MQTT module and its own Home Assistant integration | ❌ No | 🟡 Basic MQTT since 1.38; Home Assistant has a ZoneMinder integration | ✅ MQTT | ✅ Home Assistant and MQTT | ✅ Home Assistant, MQTT, Apple Home, Google Home, Alexa | ✅ MQTT |
+| **Mobile app** | ❌ A web portal that works on phones; no app store app yet | 🟡 Installable web app, or through the Home Assistant app | ✅ Shinobi Go, free for the basics; paid licence for more | ✅ Yes | ✅ zmNinjaNg | ✅ Yes | ❌ Web interface | ✅ Yes | 🟡 iOS app; the Android app was withdrawn in November 2026 |
 | **Maturity** | New, in beta since 2026 | Since 2019, very active | Since 2016 | Many years; open source since 2019 | Since 2002 | Successor to iSpy | Since 2020 | Several years | Many years |
 
 ## Why people choose NeuroWatch
 
-- **It installs like an app.** Download it for Windows or Linux and run the installer. There is no Docker, configuration file or web server to set up, and no account is needed to record.
+- **It installs like an app.** Download it for Windows or Linux and run the installer. You need no Docker, configuration file or web server (Docker images are there if you prefer them), and no account is needed to record.
 - **A real video wall.** Watch every camera in a desktop window, across several monitors, with layouts you arrange with the mouse, paging and auto-scroll. Most open-source recorders show cameras only in a browser.
 - **It keeps recording on its own.** Recording carries on after you close the window, starts with the computer, reconnects cameras that drop and restarts itself if it ever stops unexpectedly. A tray icon shows when something needs attention.
 - **Recording comes first.** Recording is the one job that must never fail, so detection runs beside it, not inside it. Motion and object detection are separate programs: if one crashes, falls behind or is updated, recording carries on, and a detector that falls behind skips pictures instead of holding up the camera. Detection can even run on another computer.
@@ -45,7 +45,7 @@ The same comparison is on the website: [neurowatch.app/compare](https://neurowat
 
 [Frigate](https://frigate.video): An NVR built around real-time AI object detection, closely tied to Home Assistant.
 
-Choose Frigate if advanced AI detection is the main reason you want a recorder: many accelerators, face recognition, trainable classification and descriptions of what happened go well beyond NeuroWatch's detection, and you are comfortable with Docker and a configuration file.
+Choose Frigate if advanced AI detection is the main reason you want a recorder: many accelerators, face recognition, trainable classification and descriptions of what happened go well beyond NeuroWatch's detection, and you are comfortable running Docker.
 
 Choose NeuroWatch if you want to install a recorder on a Windows or Linux PC like any other app, watch a video wall on your own monitors, and reach your cameras from a browser without a VPN or reverse proxy. It works with Home Assistant over MQTT too, and its Detect plugin reports people, cars and the other objects you choose as a separate program, so detection never holds up recording.
 
@@ -55,7 +55,7 @@ Choose NeuroWatch if you want to install a recorder on a Windows or Linux PC lik
 
 Choose Shinobi if you want a browser-based recorder on a Linux server with many recording modes and accounts for several groups of users.
 
-Choose NeuroWatch if you want a desktop app on Windows or Linux, a permissive licence that covers business use without a paid edition, and remote viewing that works without opening ports.
+Choose NeuroWatch if you want a desktop app on Windows or Linux, a permissive licence that covers business use without paying, and remote viewing without opening ports on the cloud portal's free plan.
 
 ### NeuroWatch vs Bluecherry
 
@@ -77,7 +77,7 @@ Choose NeuroWatch if you want something you install and use like an app, on Wind
 
 [Agent DVR](https://www.ispyconnect.com): The successor to iSpy, free locally, with a subscription for remote access and business use.
 
-Choose Agent DVR if you want a polished recorder on Windows, macOS or Linux, its integrations with AI servers, and you are happy to pay for remote access or business use.
+Choose Agent DVR if you want a polished recorder on Windows, macOS or Linux, its built-in AI or its integrations with AI servers, and you are happy to pay for remote access, built-in AI or business use.
 
 Choose NeuroWatch if you want an open-source recorder that businesses can use for free, with a desktop video wall and a browser portal whose free plan includes remote viewing.
 
@@ -87,7 +87,7 @@ Choose NeuroWatch if you want an open-source recorder that businesses can use fo
 
 Choose Viseron if you want a small, MIT-licensed recorder in Docker focused on object and face detection.
 
-Choose NeuroWatch if you want a desktop app with a video wall, recording schedules, playback with a timeline and browser access without your own server setup, with people, cars and other objects reported by its Detect plugin.
+Choose NeuroWatch if you want a desktop app with a video wall, an installer instead of Docker, and browser access without your own server setup, with people, cars and other objects reported by its Detect plugin.
 
 ### NeuroWatch vs Scrypted
 
@@ -145,7 +145,7 @@ Its object detection is basic: the Detect plugin reports people, cars and the ot
 
 ### Who wrote this comparison?
 
-The NeuroWatch team, from each project's own public documentation and release notes, checked on 14 November 2026. Projects change quickly; if something here is wrong or out of date, please email hello@neurowatch.app and it will be corrected.
+The NeuroWatch team, from each project's own public documentation and release notes, checked on 2 December 2026. Projects change quickly; if something here is wrong or out of date, please email hello@neurowatch.app and it will be corrected.
 
 ---
 

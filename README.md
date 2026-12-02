@@ -179,9 +179,9 @@ People, cars, animals and other objects are found by a second free plugin, **[Ne
 
 ### Home Assistant and MQTT
 
-- Open **Settings → Home Assistant**, enter your MQTT broker (for Home Assistant, the Mosquitto broker add-on's address, user name and password), press **Test Connection**, then **Save**.
+- Open **Settings → Home Assistant**, tick **Send events to an MQTT broker**, enter your broker (for Home Assistant, the Mosquitto broker add-on's address, user name and password), press **Test Connection**, then **Save**. Leave **Add cameras to Home Assistant automatically (MQTT discovery)** ticked (it is by default) so the cameras appear by themselves.
 - Each camera then appears in Home Assistant by itself: **Motion** (any motion, the camera's or the Motion plugin's), **Online**, a **Last event** picture and one sensor for each plugin that raises events on that camera (for example NeuroWatch Detect), named after the plugin. A plugin's sensor is on while one of its alerts is open, and its `label` attribute says what it found (for example Person or Forklift; [NeuroWatch Detect](#object-detection) reports what you ticked). The **Person**, **Vehicle**, **Animal** and **Object** sensors of earlier versions are removed from Home Assistant when the recorder connects: change automations that used them to the plugin's sensor and its `label`. The recorder appears too, with a **Problem** sensor (recording failing, a drive full or missing, a plugin or Cloud Backup failing). Use them in automations like any other sensor.
-- Not using Home Assistant? Any MQTT system can read the same topics: `neurowatch/<camera>/motion`, `…/online` and `…/plugin_<plugin id>` are `ON` or `OFF` (the plugin's `…/attributes` holds its `label`), `neurowatch/events` carries every event as JSON, and `neurowatch/status` says whether the recorder is online. Give each recorder on the same broker its own topic prefix.
+- Not using Home Assistant? Any MQTT system can read the same topics: `neurowatch/<camera>/motion`, `…/online` and `…/plugin_<plugin id>` are `ON` or `OFF` (the plugin's `…/attributes` holds its `label`), `neurowatch/<camera>/picture` holds the latest event picture (JPEG), `neurowatch/problem` is `ON` while the recorder needs attention, `neurowatch/events` carries every event as JSON, and `neurowatch/status` says whether the recorder is `online` or `offline`. Give each recorder on the same broker its own topic prefix.
 
 ### Local accounts and permissions
 
@@ -276,7 +276,7 @@ There are no benchmark figures here on purpose: the load depends on your cameras
 Each link below opens the [downloads page](https://neurowatch.app/downloads) at the newest version. It offers two editions of every download:
 
 - **NeuroWatch** (free): everything described here, for up to 16 cameras.
-- **NeuroWatch Unlimited** (~~USD 50~~ USD 0): the same app with **no software camera limit**; capacity depends on your hardware. Includes a **support response within 24 hours** at [hello@neurowatch.app](mailto:hello@neurowatch.app). Create a NeuroWatch account and sign in on the downloads page to download it. No payment is required. Install it over the free version: your cameras and recordings stay.
+- **NeuroWatch Unlimited** (~~USD 50~~ USD 0): the same app with **no software camera limit**; capacity depends on your hardware. Questions: [hello@neurowatch.app](mailto:hello@neurowatch.app). Create a NeuroWatch account and sign in on the downloads page to download it. No payment is required. Install it over the free version: your cameras and recordings stay.
 
 The desktop purchase and optional NeuroWatch Cloud plans are separate.
 
@@ -288,10 +288,10 @@ On Ubuntu, Debian, Linux Mint and Fedora you can **double-click** the downloaded
 |---|---|---|
 | Windows 10/11 (64-bit) | [Installer (.exe)](https://neurowatch.app/downloads?version=latest&platform=windows&arch=x86_64&kind=installer) | Run the installer, then open NeuroWatch from Start. Windows may warn that the installer is unrecognised: choose **More info → Run anyway** ([why](#windows-protected-your-pc)). |
 | Windows 10/11 (portable) | [.zip](https://neurowatch.app/downloads?version=latest&platform=windows&arch=x86_64&kind=portable) | Extract it, then run `neurowatch.cmd` |
-| Ubuntu, Debian, Linux Mint (64-bit PC) | [.deb](https://neurowatch.app/downloads?version=latest&platform=linux&arch=x86_64&kind=deb) | Double-click → **Install**, or `sudo apt install ./neurowatch*_amd64.deb` |
+| Ubuntu 22.04+, Debian 12+, Linux Mint 21+ (64-bit PC) | [.deb](https://neurowatch.app/downloads?version=latest&platform=linux&arch=x86_64&kind=deb) | Double-click → **Install**, or `sudo apt install ./neurowatch*_amd64.deb` |
 | Ubuntu 24.04+, Debian 13+ (ARM64) | [.deb](https://neurowatch.app/downloads?version=latest&platform=linux&arch=arm64&kind=deb) | Double-click → **Install**, or `sudo apt install ./neurowatch*_arm64.deb` |
-| Fedora (64-bit PC) | [.rpm](https://neurowatch.app/downloads?version=latest&platform=linux&arch=x86_64&kind=rpm) | Double-click → **Install**, or `sudo dnf install ./neurowatch*.x86_64.rpm` |
-| Fedora (ARM) | [.rpm](https://neurowatch.app/downloads?version=latest&platform=linux&arch=arm64&kind=rpm) | Double-click → **Install**, or `sudo dnf install ./neurowatch*.aarch64.rpm` |
+| Fedora 43+ (64-bit PC) | [.rpm](https://neurowatch.app/downloads?version=latest&platform=linux&arch=x86_64&kind=rpm) | Double-click → **Install**, or `sudo dnf install ./neurowatch*.x86_64.rpm` |
+| Fedora 43+ (ARM64) | [.rpm](https://neurowatch.app/downloads?version=latest&platform=linux&arch=arm64&kind=rpm) | Double-click → **Install**, or `sudo dnf install ./neurowatch*.aarch64.rpm` |
 | Arch Linux (64-bit PC) | [.pkg.tar.zst](https://neurowatch.app/downloads?version=latest&platform=linux&arch=x86_64&kind=arch) | `sudo pacman -U ./neurowatch*-x86_64.pkg.tar.zst` |
 | Other Linux (portable) | [x86_64](https://neurowatch.app/downloads?version=latest&platform=linux&arch=x86_64&kind=portable) or [ARM](https://neurowatch.app/downloads?version=latest&platform=linux&arch=arm64&kind=portable) .tar.gz | `tar xzf neurowatch*-linux-*.tar.gz && ./neurowatch/neurowatch` (needs the system's desktop and audio libraries) |
 
@@ -304,8 +304,8 @@ The Windows installer installs for your account and adds a Start Menu shortcut. 
 <a id="windows-protected-your-pc"></a>**"Windows protected your PC" (SmartScreen).** Windows shows this blue warning, with "Unknown publisher", for programs that are not signed with a paid code-signing certificate, until many people have downloaded them. NeuroWatch's Windows downloads are not signed that way yet: such a certificate costs hundreds of US dollars a year, which this free beta does not pay for yet. The warning means only that Windows does not know who made the file; it does not mean anything was found in it. To install, choose **More info**, then **Run anyway**. Some antivirus programs warn about unsigned programs too; download only from [neurowatch.app/downloads](https://neurowatch.app/downloads) or the [Releases page](https://github.com/ttheekw/Neurowatch/releases). To make sure the file is the one we published, compare it with `SHA256SUMS` (see [Checking a download](#checking-a-download)); on Windows, `Get-FileHash .\neurowatch-*-setup.exe` in PowerShell prints the value to compare. If Windows blocks `neurowatch.cmd` from the portable version, right-click the downloaded `.zip` → **Properties** → tick **Unblock** → **OK**, then extract it again.
 
 **System requirements**
-- **64-bit PC (x86_64):** Ubuntu 22.04 or newer, Debian 12 or newer, or a similarly recent distribution; or Windows 10/11.
-- **64-bit ARM (arm64):** Ubuntu 24.04 or newer, Debian 13 or newer, 64-bit Raspberry Pi OS based on Debian 13 (Trixie; Bookworm is too old), or a similarly recent distribution. 32-bit systems are not supported.
+- **64-bit PC (x86_64):** Ubuntu 22.04 or newer, Debian 12 or newer, Fedora 43 or newer, Arch Linux, or a similarly recent distribution (glibc 2.35 and GLib 2.72 or newer); or Windows 10/11.
+- **64-bit ARM (arm64):** Ubuntu 24.04 or newer, Debian 13 or newer, Fedora 43 or newer, 64-bit Raspberry Pi OS based on Debian 13 (Trixie), or a similarly recent distribution (glibc 2.39 and GLib 2.80 or newer). Raspberry Pi OS Bookworm is too old: its glibc 2.36 is older than the 2.39 the ARM build needs, so the package refuses to install. 32-bit systems are not supported.
 - **Raspberry Pi:** Tested by us on a Raspberry Pi 3 B+ (1 GB, Raspberry Pi OS 64-bit Trixie): v0.1.6 ran headless with four 1080p cameras recording. Newer versions and other Pi models are not tested yet. Decoder support and performance depend on the model. See [Raspberry Pi requirements](docs/system-requirements.md#raspberry-pi).
 - macOS is not supported.
 - To decode video on your graphics card, install its driver (on Linux, the Intel/AMD video acceleration driver or the NVIDIA driver). Without it, video is decoded on the processor.
@@ -377,11 +377,11 @@ NeuroWatch's recorder keeps running when the window is closed. **Settings → St
 
 On a Linux server or a small Linux computer with no display, you can set everything up over SSH.
 
-**1. Install it.** Download the package for the computer from the downloads page ([Ubuntu/Debian 64-bit PC](https://neurowatch.app/downloads?version=latest&platform=linux&arch=x86_64&kind=deb), [Ubuntu/Debian/Raspberry Pi OS ARM64](https://neurowatch.app/downloads?version=latest&platform=linux&arch=arm64&kind=deb), [Fedora](https://neurowatch.app/downloads?version=latest&platform=linux&arch=x86_64&kind=rpm), [Fedora ARM](https://neurowatch.app/downloads?version=latest&platform=linux&arch=arm64&kind=rpm)), copy it across if you downloaded it on another computer (for example with `scp`), and install it:
+**1. Install it.** Download the package for the computer from the downloads page ([Ubuntu/Debian 64-bit PC](https://neurowatch.app/downloads?version=latest&platform=linux&arch=x86_64&kind=deb), [Ubuntu/Debian/Raspberry Pi OS ARM64](https://neurowatch.app/downloads?version=latest&platform=linux&arch=arm64&kind=deb), [Fedora 43+](https://neurowatch.app/downloads?version=latest&platform=linux&arch=x86_64&kind=rpm), [Fedora 43+ ARM64](https://neurowatch.app/downloads?version=latest&platform=linux&arch=arm64&kind=rpm)), copy it across if you downloaded it on another computer (for example with `scp`), and install it:
 
 ```bash
-sudo apt install ./neurowatch_*.deb      # Ubuntu, Debian, Raspberry Pi OS
-sudo dnf install ./neurowatch*.rpm       # Fedora
+sudo apt install ./neurowatch_*.deb      # Ubuntu, Debian, Raspberry Pi OS (Trixie)
+sudo dnf install ./neurowatch*.rpm       # Fedora 43+
 ```
 
 NeuroWatch Unlimited is installed the same way, from the same page once you are signed in.
@@ -489,7 +489,7 @@ From a copy of this repository, `scripts/docker.sh headless` or `scripts/docker.
 ## Privacy and responsible use
 
 - Recordings are stored on your own drives. Linking NeuroWatch Cloud sends camera names and status, recording availability, the recorder's time zone and requested thumbnails, and supports remote video, diagnostics and clip exports. Exported clips are uploaded for download through the portal.
-- **Cloud Backup** (optional, per camera, paid in the portal) is the one feature that stores your video in the cloud. It sends only cameras with a plan, as they record. Footage stays on the backup server for the package's instant-playback time, then in archive storage for its archive days. Clips you keep, and footage held after a recorder goes offline without warning, are kept 7 days. Video is encrypted in transit and at rest by the storage provider, but not end to end.
+- **Cloud Backup** (coming soon: new backups can't be started yet; optional, per camera, paid in the portal) is the one feature that stores your video in the cloud. It sends only cameras with a plan, as they record. Footage stays on the backup server for the package's instant-playback time, then in archive storage for its archive days. Clips you keep, and footage held after a recorder goes offline without warning, are kept 7 days. Video travels over an encrypted connection and is stored encrypted with a key your browser makes and only you hold: the cloud keeps only the half that locks footage, so NeuroWatch cannot open stored footage, or recover it if you lose the key. It is not end-to-end encrypted: the backup server handles each minute of video unencrypted while it prepares it for storage.
 - **Email alerts** (optional, set up in NeuroWatch Cloud, which sends the email): for events an email rule asks for, the recorder sends the cloud each event's kind, camera, start time and number, and nothing else (no picture, detail text or camera-supplied text). With no email rules it sends none.
 - External alerts do not require a cloud link. ntfy, Telegram and webhook channels send event details and, if enabled, pictures to their configured destinations.
 - Camera addresses can contain passwords. NeuroWatch stores them in its settings file (`~/.config/neurowatch/config.json` on Linux), so keep your computer account secure and don't share that file.

@@ -80,13 +80,14 @@ exists, and lists, writes, reads back and deletes a test object under
 `staging/` with the key (`--read-only` for the portal's key). It prints the
 values to copy into the secrets. It needs only bash and curl.
 
-Before accepting purchases, deploy the webapp's downloads page and configure
-its read-only bucket credentials, live payments.lk key and signing secret
-(see the web portal's downloads documentation). Publish a release and
-verify that Free downloads work signed out and Unlimited downloads require a
-confirmed purchase. The advertised desktop offer is USD 50 once, no software
-camera limit (capacity depends on hardware), and a support response within
-24 hours at `hello@neurowatch.app`. Optional Cloud plans are separate.
+Before offering downloads, deploy the webapp's downloads page and configure
+its read-only bucket credentials, plus the live payments.lk key and signing
+secret for paid orders (see the web portal's downloads documentation).
+Publish a release and verify that Free downloads work signed out and
+Unlimited downloads require signing in. NeuroWatch Unlimited is offered for
+USD 0 for now (normally USD 50, paid once): no software camera limit
+(capacity depends on hardware). Orders already paid through payments.lk keep working.
+Optional Cloud plans are separate.
 
 Ordinary branch pushes run CI. A `vMAJOR.MINOR.PATCH` tag (a stable release) or
 a `vMAJOR.MINOR.PATCH-rc.N` tag (a release candidate) runs the release build; any

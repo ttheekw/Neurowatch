@@ -18,12 +18,18 @@ terms, unless you clearly state otherwise. You keep the copyright in your work.
 ## The open-source app and NeuroWatch Cloud
 
 This repository is the whole of NeuroWatch: live view, recording, playback,
-export, discovery and headless mode, with no camera limit, and the NeuroWatch
-Cloud client: `crates/nw-backend/src/cloud` in the backend and
-`ui/neurowatch/cloud` in the desktop app (Settings → Cloud, the status bar
-light, the tray's cloud state and the `neurowatch cloud` commands).
+export, discovery and headless mode, and the NeuroWatch Cloud client:
+`crates/nw-backend/src/cloud` in the backend and `ui/neurowatch/cloud` in the
+desktop app (Settings → Cloud, the status bar light, the tray's cloud state
+and the `neurowatch cloud` commands).
 `crates/nw-cloud-protocol` holds the types shared with the cloud server
 (`crates/nw-api`).
+
+A default build runs up to 16 cameras (`FREE_CAMERA_LIMIT` in
+`crates/nw-backend/src/edition.rs`), like the free downloads. Building the
+backend with the `unlimited` feature (`--features nw-backend/unlimited`;
+`--edition unlimited` or `-Edition unlimited` in the packaging scripts) lifts
+the limit. This is a build choice, not a licence check.
 
 Keep the app working without the cloud: it must never be required for local
 recording, live view or playback.

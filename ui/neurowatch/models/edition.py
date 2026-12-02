@@ -15,7 +15,6 @@ DOWNLOADS_URL = "https://neurowatch.app/downloads"
 UNLIMITED_OFFER = (
     "NeuroWatch Unlimited is now USD 0 (normally USD 50), with no software camera limit. "
     "Sign up before downloading. Capacity depends on your hardware. "
-    "Includes a support response within 24 hours. "
     "Contact hello@neurowatch.app for support."
 )
 
