@@ -5,7 +5,7 @@ publishes each version's section as its release notes, so every version needs on
 before it is tagged (`scripts/release_notes.py`). Earlier releases are listed on
 the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
-## 0.2.2 (2026-12-02)
+## 0.2.2 (2026-12-03)
 
 - **New cameras record by default.** A camera added by hand started with
   **Record** unticked, so you only found out when there was no footage. The
