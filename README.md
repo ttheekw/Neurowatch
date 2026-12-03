@@ -133,7 +133,7 @@ The Linux packages start it as your account, now and at every sign-in. Nothing e
 
 ### Object detection
 
-People, cars, animals and other objects are found by a second free plugin, **[NeuroWatch Detect](https://github.com/ttheekw/Neurowatch-Detector)**, also installed separately. It runs beside NeuroWatch Motion and is a first release (version 0.1).
+People, cars, animals and other objects are found by a second free plugin, **[NeuroWatch Detect](https://github.com/ttheekw/Neurowatch-Detector)**, also installed separately. It runs beside NeuroWatch Motion.
 
 - **What it finds:** its built-in model knows 80 everyday kinds of object, from people, cars, bicycles, buses and trucks to dogs, cats, birds, bags and suitcases. You tick the ones to report, and each is its own event, named after it ("Person", "Car", "Dog"), with a labelled box such as **Car 87%** around each one on the live wall. It reports what it sees; it does not count, and it does not recognise faces.
 - **How it works:** the model is small and built in, and runs on the processor: there is no graphics card to buy and no AI software to install. By default it looks at two pictures a second per camera.
