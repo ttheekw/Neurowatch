@@ -51,8 +51,8 @@ Run them locally first:
 
 ```bash
 cargo fmt --all
-cargo clippy --workspace -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-features -- -D warnings
+cargo test --workspace --all-features
 uv run ruff check ui/ && uv run ruff format --check ui/
 uv run mypy ui/neurowatch/
 QT_QPA_PLATFORM=offscreen uv run pytest

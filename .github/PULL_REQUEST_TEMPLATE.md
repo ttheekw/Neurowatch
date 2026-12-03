@@ -15,7 +15,7 @@
 ## Pre-Merge Checklist
 - [ ] My contribution is licensed under the project's Apache License 2.0
 - [ ] `cargo fmt --all` passes
-- [ ] `cargo clippy -- -D warnings` passes
+- [ ] `cargo clippy --all-features -- -D warnings` passes
 - [ ] `cargo test --all-features` passes
 - [ ] `ruff check` and `ruff format --check` pass
 - [ ] No `unwrap()`/`expect()` in non-test Rust code
