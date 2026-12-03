@@ -12,7 +12,7 @@ members  = [
     "crates/nw-api",
 ]
 # Vendored, patched LiveKit crate (see [patch] below): not a member.
-exclude = ["third_party/webrtc-sys", "third_party/libwebrtc"]
+exclude = ["third_party/webrtc-sys", "third_party/libwebrtc", "third_party/webrtc-sys-build"]
 
 [workspace.package]
 version      = "0.2.2"
@@ -89,3 +89,6 @@ opt-level = 1
 [patch."https://github.com/livekit/rust-sdks"]
 webrtc-sys = { path = "third_party/webrtc-sys" }
 libwebrtc = { path = "third_party/libwebrtc" }
+# The build helper that unpacks LiveKit's prebuilt libwebrtc, with a current
+# `zip` (third_party/webrtc-sys-build/README.md).
+webrtc-sys-build = { path = "third_party/webrtc-sys-build" }

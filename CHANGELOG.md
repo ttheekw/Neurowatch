@@ -34,7 +34,9 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   for recording, camera dropouts, a full drive, midnight, clock changes and a
   misbehaving cloud.
 - Security updates: `ed25519-dalek` 3.0, `curve25519-dalek` 5.1 and `url` 2.5.9
-  (RUSTSEC-2026-0620, RUSTSEC-2026-0592).
+  (RUSTSEC-2026-0620, RUSTSEC-2026-0592); the build step that unpacks the WebRTC
+  library uses `zip` 9.7 instead of 0.6.6 (six advisories, build machines only:
+  no `zip` code is in NeuroWatch itself).
 - Docs: Cloud Backup is marked as coming soon, and says only you hold its key;
   the Linux requirements name Fedora 43+ and the minimum glibc; the Home
   Assistant setup includes the **Send events to an MQTT broker** switch and
