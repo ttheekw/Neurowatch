@@ -17,7 +17,7 @@ def _run_commands() -> list[str]:
     return commands
 
 
-def test_rust_coverage_step_enforces_80_percent_workspace_lines() -> None:
+def test_rust_coverage_step_enforces_85_percent_workspace_lines() -> None:
     commands = [cmd for cmd in _run_commands() if cmd.startswith("cargo llvm-cov ")]
     gated = [cmd for cmd in commands if "--fail-under-lines" in cmd]
     # cargo-llvm-cov ignores --fail-under-lines with --no-report, so the gate must be on `report`.
