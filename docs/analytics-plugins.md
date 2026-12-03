@@ -20,7 +20,8 @@ event recording, sensitivity, timing, zones and low-CPU settings survive.
 
 `nw-motion` is developed in its own repository, [Neurowatch-Motion](https://github.com/ttheekw/Neurowatch-Motion), whose release workflow
 publishes its builds, on the same computer as NeuroWatch or on another machine:
-a Windows x86_64 zip and Linux x86_64/arm64 `.deb`, `.rpm`, `.tar.gz` (plus Arch on x86_64),
+a Windows x86_64 installer (`nw-motion-windows-x86_64-setup.exe`) and portable zip, and Linux
+x86_64/arm64 `.deb`, `.rpm`, `.tar.gz` (plus Arch on x86_64),
 each installed and checked in clean containers before publishing. They carry NeuroWatch's own
 GStreamer build (`scripts/build_release_gstreamer.sh`, pinned by that repository's
 `neurowatch.ref`), only the plugins the analysis uses, found through the binary's DT_RPATH and

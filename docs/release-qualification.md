@@ -44,7 +44,10 @@ Run these checks with the downloadable artifact, not a source checkout.
 
 - [ ] Clean install launches the UI and starts the background service.
 - [ ] Upgrade from the previous production version preserves configuration,
-      cameras, licence, recordings and the recording index.
+      cameras (including any held beyond the free edition's 16), plugins and
+      their approvals, recordings and the recording index. The edition is the
+      installed package's (free or Unlimited); there is no licence to carry
+      over.
 - [ ] The upgraded backend uses the bundled GStreamer runtime.
 - [ ] Closing the UI leaves the service running and recording.
 - [ ] Log out/in or reboot starts the configured desktop or headless mode.
