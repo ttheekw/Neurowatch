@@ -27,6 +27,16 @@ def test_rust_coverage_step_enforces_85_percent_workspace_lines() -> None:
     assert gated == ["cargo llvm-cov report --summary-only --fail-under-lines 85"]
 
 
+def test_the_plugin_sdks_own_tests_run() -> None:
+    """Both suites passed locally for months while no workflow ran them (2026-12-03)."""
+    commands = _run_commands()
+    assert "node --test sdk/web/tests/*.test.mjs" in commands
+    python_sdk = "PYTHONPATH=sdk/python uv run python -m unittest discover -s sdk/python/tests -v"
+    assert python_sdk in commands
+    assert list((ROOT / "sdk/web/tests").glob("*.test.mjs")), "the web SDK has tests to run"
+    assert list((ROOT / "sdk/python/tests").glob("test_*.py")), "the Python SDK has tests to run"
+
+
 def test_every_merge_to_main_runs_the_tests_and_summarises_them() -> None:
     workflow = CI_WORKFLOW.read_text()
     trigger = workflow[workflow.index("on:") : workflow.index("permissions:")]
