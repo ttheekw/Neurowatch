@@ -24,6 +24,11 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 - **Plugins on a slow or busy computer keep running.** A plugin that fell
   behind the first pictures for a moment was disconnected and restarted over
   and over; it now gets up to 5 s to catch up.
+- **Lower memory use on Linux.** The recorder's memory grew for hours after it
+  started (on a Raspberry Pi 3 with five cameras, about 25 MB an hour, into
+  swap) although it was using only about 13 MB itself: the system's memory
+  manager kept video memory the recorder had already freed. The recorder now
+  has it returned. Windows was not affected.
 - **Fewer ways to crash:** about 360 places that could stop the recorder on an
   unexpected value now handle it, and every push is tested against mock cameras
   for recording, camera dropouts, a full drive, midnight, clock changes and a

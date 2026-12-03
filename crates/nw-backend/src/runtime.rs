@@ -31,6 +31,8 @@ pub fn main() -> anyhow::Result<()> {
     if crate::supervise::requested() {
         std::process::exit(crate::supervise::main());
     }
+    // Before any thread: glibc's malloc settings are process-wide.
+    resource_limits::configure_memory();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

@@ -1,7 +1,88 @@
 //! Headroom for camera sockets, recordings, IPC clients and GStreamer wakeups.
 //! This is capacity provisioning, not a remedy for a descriptor leak.
+//!
+//! Also: freed memory goes back to the system (`configure_memory`).
+
+/// How much free memory glibc may keep at the end of each of its pools.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const MALLOC_TRIM_THRESHOLD: libc::c_int = 1024 * 1024;
+/// Blocks this size and larger get their own mapping, returned when freed.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const MALLOC_MMAP_THRESHOLD: libc::c_int = 512 * 1024;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+static MEMORY: std::sync::OnceLock<Result<bool, String>> = std::sync::OnceLock::new();
+
+/// Fixes glibc's malloc thresholds. Call first in the process, before threads.
+///
+/// By default glibc raises both thresholds whenever a program frees a large
+/// block (to that block's size, and twice it for trimming, up to 32 and 64 MB).
+/// A portal thumbnail or an event snapshot decodes one full-size picture and
+/// frees it, so the trim threshold reached 14 MB; from then on each of glibc's
+/// per-thread pools (up to 8 per core) kept up to 14 MB of freed video memory.
+/// Measured on a Raspberry Pi 3 (2026-12-03, five cameras): 13 MB in use,
+/// 209 MB freed and kept, growing about 25 MB an hour into swap. Setting either
+/// threshold switches the automatic raising off. GStreamer allocates the video
+/// through glibc, so another Rust allocator would not change this.
+pub fn configure_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    MEMORY.get_or_init(|| {
+        if tuned_by_user(|name| std::env::var(name).ok()) {
+            return Ok(false);
+        }
+        fix_malloc_thresholds().map(|()| true)
+    });
+}
+
+/// The administrator's own malloc settings win.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn tuned_by_user(var: impl Fn(&str) -> Option<String>) -> bool {
+    var("MALLOC_TRIM_THRESHOLD_").is_some()
+        || var("MALLOC_MMAP_THRESHOLD_").is_some()
+        || var("GLIBC_TUNABLES").is_some_and(|tunables| {
+            tunables.contains("glibc.malloc.trim_threshold")
+                || tunables.contains("glibc.malloc.mmap_threshold")
+        })
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn fix_malloc_thresholds() -> Result<(), String> {
+    for (name, parameter, value) in [
+        (
+            "M_TRIM_THRESHOLD",
+            libc::M_TRIM_THRESHOLD,
+            MALLOC_TRIM_THRESHOLD,
+        ),
+        (
+            "M_MMAP_THRESHOLD",
+            libc::M_MMAP_THRESHOLD,
+            MALLOC_MMAP_THRESHOLD,
+        ),
+    ] {
+        // SAFETY: mallopt takes two integers and changes only malloc's own settings.
+        if unsafe { libc::mallopt(parameter, value) } != 1 {
+            return Err(format!("mallopt({name}, {value}) was refused"));
+        }
+    }
+    Ok(())
+}
 
 pub fn configure() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    match MEMORY.get() {
+        Some(Ok(true)) => tracing::info!(
+            trim_threshold = MALLOC_TRIM_THRESHOLD,
+            mmap_threshold = MALLOC_MMAP_THRESHOLD,
+            "Freed memory is returned to the system (fixed malloc thresholds)"
+        ),
+        Some(Ok(false)) => {
+            tracing::info!("Malloc thresholds left as set in the environment")
+        }
+        Some(Err(error)) => {
+            tracing::warn!(%error, "Could not fix the malloc thresholds: freed memory may be kept")
+        }
+        None => {}
+    }
     #[cfg(target_os = "linux")]
     match raise_nofile_soft_limit() {
         Ok((before, after)) => {
@@ -38,6 +119,80 @@ fn raise_nofile_soft_limit() -> std::io::Result<(libc::rlim_t, libc::rlim_t)> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    /// Regression (2026-12-03, Raspberry Pi: 209 MB freed and kept): a large block
+    /// freed must not teach glibc to keep blocks of that size in its pools.
+    #[cfg(target_env = "gnu")]
+    #[test]
+    fn a_large_block_freed_does_not_raise_the_malloc_thresholds() {
+        const CHILD: &str = "NW_TEST_MALLOC_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "resource_limits::tests::a_large_block_freed_does_not_raise_the_malloc_thresholds",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env_remove("GLIBC_TUNABLES")
+                .env_remove("MALLOC_TRIM_THRESHOLD_")
+                .env_remove("MALLOC_MMAP_THRESHOLD_")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output);
+            return;
+        }
+        super::configure_memory();
+        assert_eq!(super::MEMORY.get(), Some(&Ok(true)));
+        // SAFETY: plain malloc/free of blocks this test owns; mallinfo2 only reads.
+        // (black_box: the optimizer removes a malloc whose block nothing uses.)
+        unsafe {
+            // A decoded picture: by default, freeing it raises the mmap threshold to 8 MB.
+            let picture = std::hint::black_box(libc::malloc(std::hint::black_box(8 << 20)));
+            assert!(!picture.is_null());
+            libc::free(picture);
+            let before = libc::mallinfo2().hblks;
+            // 4 MB is above the fixed 512 kB: still its own mapping, returned when freed.
+            let block = std::hint::black_box(libc::malloc(std::hint::black_box(4 << 20)));
+            assert!(!block.is_null());
+            let mapped = libc::mallinfo2().hblks - before;
+            libc::free(block);
+            assert_eq!(
+                mapped, 1,
+                "a 4 MB block came from a pool: the thresholds were raised"
+            );
+        }
+    }
+
+    #[cfg(target_env = "gnu")]
+    #[test]
+    fn the_administrators_own_malloc_settings_are_left_alone() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.to_string())
+            }
+        };
+        assert!(!super::tuned_by_user(env(&[])));
+        assert!(!super::tuned_by_user(env(&[(
+            "GLIBC_TUNABLES",
+            "glibc.malloc.arena_max=4"
+        )])));
+        assert!(super::tuned_by_user(env(&[(
+            "GLIBC_TUNABLES",
+            "glibc.malloc.trim_threshold=131072"
+        )])));
+        assert!(super::tuned_by_user(env(&[(
+            "MALLOC_MMAP_THRESHOLD_",
+            "65536"
+        )])));
+        assert!(super::tuned_by_user(env(&[(
+            "MALLOC_TRIM_THRESHOLD_",
+            "65536"
+        )])));
+    }
+
     #[test]
     fn raises_only_the_soft_limit_in_a_child_process() {
         const CHILD: &str = "NW_TEST_NOFILE_CHILD";
