@@ -257,7 +257,7 @@ Linux builds matched GStreamer core/base/good/bad/libav **1.28.8**, including th
 fixed `va` plugin, Orc **0.4.44** (1.28 needs Orc ≥ 0.4.34; Ubuntu 22.04 has 0.4.32)
 and a minimal LGPL FFmpeg **6.1.5**, with Meson **1.6.1** (1.28 needs ≥ 1.4).
 GStreamer was moved from 1.24.13 to 1.28.8 for the parser, RTP and RTSP security
-fixes that exist only in the 1.28 series (see `Bug_fix_25_oct.md` item 10). See
+fixes that exist only in the 1.28 series. See
 [`scripts/build_release_gstreamer.sh`](../scripts/build_release_gstreamer.sh) and
 [`scripts/packaging/media-sources.sha256`](../scripts/packaging/media-sources.sha256).
 The private checkout VA workaround is not used in release builds.
@@ -276,8 +276,8 @@ RTMP libraries where distribution package/SONAME differences would otherwise
 break compatibility. Notices are included under `gstreamer/share/licenses`.
 Keep the source versions, checksums, build recipe, dependency notices and any
 required corresponding-source distribution together when updating the runtime.
-This pin addresses the diagnosed leak; it is not a claim that 1.24 is the newest
-GStreamer branch. Review upstream security updates as part of release maintenance.
+The pin is a fixed, tested version, not a claim that 1.28.8 is the newest
+GStreamer release. Review upstream security updates as part of release maintenance.
 
 ## Signing and local builders
 

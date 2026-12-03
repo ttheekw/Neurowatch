@@ -59,10 +59,13 @@ scripts/install_gstreamer_dev_sdk.sh      # Docker; --native builds on this mach
 ./neurowatch.sh                       # on it once built; NW_GSTREAMER_SDK=0 for the system's
 ```
 
-The backend (and the motion plugin it starts) then uses only that build's
-plugins and libraries; `cargo build` still uses the system's development files,
-and the private VA component above is not used. Release packages should use a qualified distribution runtime of
-1.24.6 or later; this checkout-local install is not copied into Linux packages.
+The backend then uses only that build's plugins and libraries; `cargo build`
+still uses the system's development files, and the private VA component above
+is not used. (Plugins such as NeuroWatch Motion are separate programs with
+their own GStreamer; the backend starts none of them.) Release packages bundle
+their own matched GStreamer 1.28.8, built by the same script
+([Bundled media runtime](releasing.md#bundled-media-runtime)); this
+checkout-local install is not copied into them.
 
 On Linux, startup raises only the backend's open-file soft limit to its existing
 hard limit. The before/after values or failure are logged. This does not repair
