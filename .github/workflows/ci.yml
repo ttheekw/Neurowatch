@@ -269,6 +269,8 @@ jobs:
           shared-key: core-windows
       # The Windows-only tests (`the_zone_is_read_many_times_from_many_threads`, 14) plus the
       # time-zone, local-time and cloud-clock tests, all of which also run here for the first time.
+      # And the service log's own file taking over an oversized old one (0.2.3-rc.1: a handle
+      # opened for appending may not shorten a file on Windows).
       - name: Windows-only and clock tests
         shell: pwsh
-        run: cargo test -p nw-backend --lib -- windows_zone local_time clock
+        run: cargo test -p nw-backend --lib -- windows_zone local_time clock a_log_from_before_the_limit_is_emptied_not_kept

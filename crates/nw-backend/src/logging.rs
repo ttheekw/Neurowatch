@@ -570,8 +570,20 @@ impl RotatingFile {
         if self.written > self.max_bytes.saturating_mul(2) {
             // From before this file had a limit (an earlier version appended
             // to it for ever): rotating it would keep gigabytes as `.1`.
-            log.set_len(0)?;
+            // Emptied through a handle of its own that may write: a handle
+            // opened for appending may not shorten the file on Windows
+            // (0.2.3-rc.1: the log fell back to standard output, unbounded).
+            drop(log);
+            let mut empty = OpenOptions::new();
+            empty.write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                empty.custom_flags(libc::O_NOFOLLOW);
+            }
+            drop(empty.open(&self.path)?);
             self.written = 0;
+            return self.open();
         }
         self.file = Some(log);
         Ok(())
