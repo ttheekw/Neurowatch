@@ -18,9 +18,19 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def _private_state_dir(tmp_path, monkeypatch):
-    """A recorded start failure of the user's real recorder never reaches a test."""
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+def _private_state_dir(tmp_path_factory):
+    """A recorded start failure of the user's real recorder never reaches a test.
+
+    Not through ``monkeypatch``: an autouse fixture asking for it makes it set up
+    first and torn down last, after the tests' own fixtures that undo patches.
+    """
+    saved = os.environ.get("XDG_STATE_HOME")
+    os.environ["XDG_STATE_HOME"] = str(tmp_path_factory.mktemp("xdg-state"))
+    yield
+    if saved is None:
+        os.environ.pop("XDG_STATE_HOME", None)
+    else:
+        os.environ["XDG_STATE_HOME"] = saved
 
 
 @pytest.fixture(autouse=True)
