@@ -50,6 +50,8 @@ Segments are one minute long, the shortest the recorder allows (`recording.segme
 | R6 | `test_r6_plugin.py` | a plugin (Python SDK + bridge, `nwcore/hostile_plugin.py`) floods results, hangs its callback and crashes in a loop while bound to both cameras: recording uninterrupted |
 | R7 | `test_r7_upgrade.py` | the config, index, recordings and cloud identity a real 0.2.1 recorder wrote (`fixtures/v0.2.1`): same camera records, every old row and file kept and playable, an old recording exports, linked again <= 60 s with the same node key |
 | R8 | `test_r8_clock.py` | the recorder's clock stepped +3 min, -3 min and back (LD_PRELOAD shim, Linux): recording continues, the cloud clock offset is learnt, the link is back <= 60 s without reconnecting repeatedly; local time jumping an hour across midnight (a DST rule) while recording: the new day's folder is indexed |
+| R9 | `test_r9_keyframes_stop.py` | a camera goes on sending video but no keyframe (the mock drops them on `SIGUSR1`, `MockCamera.stop_keyframes()`): within 90 s it no longer reads `recording` and the log says why; over three minutes the recorder's memory grows by less than 30 MB; recording is again under way within 60 s of the keyframes returning; no empty or unplayable file; the other camera gapless |
+| R10 | `test_r10_drive_not_writable.py` | the camera's recording folder becomes read-only while the camera is fine: within 3 min its recording reads `failed` while the camera does not read offline, a **Recording failed** event says the drive cannot be written, no camera-offline event is raised; recording is again under way within 60 s of the folder being writable; the other camera gapless |
 
 `test_fakecloud.py` (seconds, no recorder) holds the fake cloud to the shared fixtures.
 

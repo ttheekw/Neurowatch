@@ -21,7 +21,17 @@ HERE = Path(__file__).resolve().parent
 # Scenarios at once: each runs a recorder, its mock cameras and (R5) a fake cloud; more than this
 # makes a small CI machine slow enough to disturb the seconds the scenarios measure.
 JOBS = 4
-EXPECTED_MINUTES = {"R5": 6.6, "R4": 6.2, "R1": 3.5, "R8": 3.1, "R6": 2.2, "R2": 1.8, "R3": 1.1}
+EXPECTED_MINUTES = {
+    "R5": 6.6,
+    "R4": 6.2,
+    "R10": 5.0,
+    "R9": 3.7,
+    "R1": 3.5,
+    "R8": 3.1,
+    "R6": 2.2,
+    "R2": 1.8,
+    "R3": 1.1,
+}
 SCENARIOS = {
     "R1": "test_r1_recording.py",
     "R2": "test_r2_camera_dropout.py",
@@ -31,6 +41,8 @@ SCENARIOS = {
     "R6": "test_r6_plugin.py",
     "R7": "test_r7_upgrade.py",
     "R8": "test_r8_clock.py",
+    "R9": "test_r9_keyframes_stop.py",
+    "R10": "test_r10_drive_not_writable.py",
     "fake cloud": "test_fakecloud.py",
 }
 

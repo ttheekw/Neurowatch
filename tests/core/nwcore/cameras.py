@@ -102,3 +102,12 @@ class MockCamera:
     def thaw(self) -> None:
         if self.proc and self.proc.poll() is None:
             os.killpg(self.proc.pid, signal.SIGCONT)
+
+    def stop_keyframes(self) -> None:
+        """Every picture keeps coming except keyframes (a stream nothing can start from)."""
+        if self.proc and self.proc.poll() is None:
+            os.kill(self.proc.pid, signal.SIGUSR1)
+
+    def send_keyframes(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            os.kill(self.proc.pid, signal.SIGUSR2)

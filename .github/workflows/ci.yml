@@ -155,7 +155,7 @@ jobs:
   # cloud link survives. The real `nw-backend` (a debug build: release builds link
   # only to the real NeuroWatch Cloud) runs in a sandbox against mock RTSP cameras
   # and a fake cloud; tests/core judges it over its own control socket. Scenarios
-  # R1-R8 are described in tests/core/README.md and run side by side (about as long
+  # R1-R10 are described in tests/core/README.md and run side by side (about as long
   # as the slowest, R5: 7-8 minutes). A failing scenario fails the job.
   core:
     name: Core — recording and cloud link
@@ -199,7 +199,7 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
       # R4 needs a small filesystem: a tmpfs mounted with the runner's passwordless sudo.
-      - name: Core scenarios R1-R8
+      - name: Core scenarios R1-R10
         run: uv run python tests/core/run_parallel.py --reports reports/core
         env:
           NW_CORE_REQUIRE_SMALL_FS: "1"

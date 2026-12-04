@@ -7,6 +7,9 @@ the project's virtual environment::
 
 Prints ``ready <port>`` on stdout once it listens. Stops on SIGTERM/SIGKILL; the
 tests stop and start it again to emulate a camera that drops out and returns.
+SIGUSR1 makes it stop sending keyframes while every other picture keeps coming
+(a camera whose stream can no longer be started, cut or shown: the 2026-12-04
+fault); SIGUSR2 sends them again.
 A PyGObject runtime without the RTSP server package can be pointed to with
 ``NW_CORE_GI_RUNTIME`` (a ``.../usr/lib`` directory holding ``*/girepository-1.0``);
 a few checkout-local locations are tried too.
@@ -16,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -74,10 +78,30 @@ def main() -> None:
         f"( videotestsrc is-live=true pattern={options.pattern} ! "
         f"video/x-raw,width={options.width},height={options.height},framerate={options.fps}/1 ! "
         f"videoconvert ! x264enc tune=zerolatency speed-preset=ultrafast bitrate={options.kbps} "
-        f"key-int-max={options.gop} threads=1 ! h264parse ! "
+        f"key-int-max={options.gop} threads=1 ! h264parse name=parse ! "
         "rtph264pay name=pay0 pt=96 config-interval=1 )"
     )
     factory.set_shared(True)
+    keyframes = {"send": True}
+
+    def without_keyframes(_pad, info):  # type: ignore[no-untyped-def]
+        buffer = info.get_buffer()
+        if not keyframes["send"] and not buffer.has_flags(Gst.BufferFlags.DELTA_UNIT):
+            return Gst.PadProbeReturn.DROP
+        return Gst.PadProbeReturn.OK
+
+    def on_media(_factory, media):  # type: ignore[no-untyped-def]
+        parser = media.get_element().get_by_name("parse")
+        parser.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, without_keyframes)
+
+    def switch(send: bool) -> bool:
+        keyframes["send"] = send
+        print(f"keyframes {'on' if send else 'off'}", file=sys.stderr, flush=True)
+        return True
+
+    factory.connect("media-configure", on_media)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, switch, False)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR2, switch, True)
     server.get_mount_points().add_factory(options.path, factory)
     if not server.attach(None):
         print("could not attach the RTSP server", file=sys.stderr)
