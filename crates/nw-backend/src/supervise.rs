@@ -40,6 +40,11 @@ const PREVIOUS_EXIT_ENV: &str = "NW_PREVIOUS_EXIT";
 /// The supervisor's process id (`system.status` `supervisor_pid`): a
 /// service manager stopping the backend waits for both to exit.
 const SUPERVISOR_PID_ENV: &str = "NW_SUPERVISOR_PID";
+/// How often the supervisor reads its backend's sign of life
+/// ([`crate::liveness`]), and after how long without one it ends a backend
+/// that showed life before: frozen so completely that it cannot end itself.
+const ALIVE_CHECK: Duration = Duration::from_secs(10);
+const ALIVE_STALE: Duration = Duration::from_secs(180);
 /// Exit status asking to be started again (`runtime::restart_in_place`).
 pub const RESTART_EXIT_CODE: i32 = 75;
 /// A first run that fails sooner than this is a failed start, not a crash.
@@ -88,14 +93,51 @@ pub fn previous_exit() -> Option<(String, u32)> {
     Some((reason, restarts))
 }
 
+/// Appends each write to a file opened for it (a few lines a day): whoever
+/// rotates the file never leaves this writing into the old one.
+struct AppendedLine(std::path::PathBuf);
+
+impl std::io::Write for AppendedLine {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        // A log that cannot be written must not stop the supervisor.
+        if let Ok(mut file) = options.open(&self.0) {
+            let _ = file.write_all(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Run the supervisor until the backend stops on request; returns the exit
 /// status for the process.
 pub fn main() -> i32 {
-    // Its own small log, into the same service log as the backend's.
-    let _ = tracing_subscriber::fmt()
-        .pretty()
-        .with_env_filter(tracing_subscriber::EnvFilter::new("nw_backend=info"))
-        .try_init();
+    // Its own small log, into the same service log as the backend's: the
+    // file the backend rotates (`NW_SERVICE_LOG_FILE`), opened for each line
+    // so a rotation is followed, else standard output.
+    let filter = || tracing_subscriber::EnvFilter::new("nw_backend=info");
+    let own_file =
+        crate::logging::own_service_log(std::env::var_os("NW_SERVICE_LOG_FILE").as_deref());
+    let _ = match own_file {
+        Some(path) => tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_env_filter(filter())
+            .with_writer(move || AppendedLine(path.clone()))
+            .try_init(),
+        None => tracing_subscriber::fmt()
+            .pretty()
+            .with_env_filter(filter())
+            .try_init(),
+    };
     let program = match std::env::current_exe() {
         Ok(program) => program,
         Err(error) => {
@@ -234,10 +276,15 @@ pub async fn supervise(child: &Child, mut policy: Policy, mut stop: watch::Recei
     let mut previous: Option<String> = None;
     loop {
         let started = Instant::now();
-        let outcome = match spawn(child, restarts, previous.as_deref()) {
+        let alive_file = alive_file();
+        let _ = std::fs::remove_file(&alive_file);
+        let outcome = match spawn(child, restarts, previous.as_deref(), &alive_file) {
             Ok(mut process) => {
                 tracing::info!(pid = process.id(), restarts, "Backend started");
                 let mut passed_on = false;
+                let mut sign = crate::liveness::SignOfLife::new(Instant::now(), ALIVE_STALE);
+                let mut check = tokio::time::interval(ALIVE_CHECK);
+                let mut frozen: Option<Duration> = None;
                 let status = loop {
                     tokio::select! {
                         status = process.wait() => break status,
@@ -246,11 +293,30 @@ pub async fn supervise(child: &Child, mut policy: Policy, mut stop: watch::Recei
                             tracing::info!("Stop requested; waiting for the backend to stop");
                             forward_stop(&process);
                         }
+                        _ = check.tick(), if !passed_on && frozen.is_none() => {
+                            let content = std::fs::read_to_string(&alive_file).ok();
+                            if let Some(quiet) = sign.observe(content, Instant::now()) {
+                                tracing::error!(
+                                    quiet_s = quiet.as_secs(),
+                                    "The backend shows no sign of life; ending it to start it again"
+                                );
+                                frozen = Some(quiet);
+                                let _ = process.start_kill();
+                            }
+                        }
                     }
                 };
-                match status {
-                    Ok(status) => Outcome::of(status),
-                    Err(error) => Outcome::Crashed {
+                let _ = std::fs::remove_file(&alive_file);
+                match (status, frozen) {
+                    (_, Some(quiet)) => Outcome::Crashed {
+                        code: 1,
+                        reason: format!(
+                            "it stopped responding (no sign of life for {} s)",
+                            quiet.as_secs()
+                        ),
+                    },
+                    (Ok(status), None) => Outcome::of(status),
+                    (Err(error), None) => Outcome::Crashed {
                         code: 1,
                         reason: format!("could not wait for it: {error}"),
                     },
@@ -312,10 +378,16 @@ async fn stop_requested(stop: &mut watch::Receiver<bool>) {
     }
 }
 
+/// Where this supervisor's backend writes its sign of life.
+fn alive_file() -> std::path::PathBuf {
+    crate::logging::state_dir().join(format!("backend-alive-{}", std::process::id()))
+}
+
 fn spawn(
     child: &Child,
     restarts: u32,
     previous: Option<&str>,
+    alive_file: &std::path::Path,
 ) -> std::io::Result<tokio::process::Child> {
     let mut command = tokio::process::Command::new(&child.program);
     command
@@ -324,6 +396,7 @@ fn spawn(
         .env(RESTARTS_ENV, restarts.to_string())
         .env(PREVIOUS_EXIT_ENV, previous.unwrap_or_default())
         .env(SUPERVISOR_PID_ENV, std::process::id().to_string())
+        .env(crate::liveness::ALIVE_FILE_ENV, alive_file)
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())

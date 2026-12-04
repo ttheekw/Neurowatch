@@ -196,15 +196,11 @@ impl RecordingHandler {
             .ok_or_else(|| RpcError::invalid_params("Camera not found"))?;
 
         // Resolve storage path to: <base>/<camera_id>/<YYYY-MM-DD>, only
-        // while that location is really there (not an empty mount point).
-        let storage_dir = st.local_recording_output_dir(&cam);
-        let root = st.camera_storage_root(&cam);
-        st.prepare_recording_dir(&root, &storage_dir)
-            .map_err(|reason| {
-                RpcError::internal(format!("Recording location unavailable: {reason}"))
-            })?;
-
-        st.recording.start(cam_id.clone(), storage_dir.clone());
+        // while that location is really there (not an empty mount point);
+        // kept for the next start of the recorder.
+        let storage_dir = st.start_manual_recording(&cam).map_err(|reason| {
+            RpcError::internal(format!("Recording location unavailable: {reason}"))
+        })?;
 
         // Restart only the camera's ingest; its desktop view keeps running.
         st.restart_ingest(&cam);
@@ -238,6 +234,7 @@ impl RecordingHandler {
         let storage_dir = st.recording.recording_storage_path(&cam_id).cloned();
 
         st.recording.stop(&cam_id);
+        st.forget_manual_recording(&cam_id);
 
         // Restart only the camera's ingest; its desktop view keeps running.
         st.restart_ingest(&cam);
@@ -251,6 +248,8 @@ impl RecordingHandler {
         let cam_id_clone = cam_id.clone();
         let offline = st.storage.missing_roots();
         let segment_duration_ms = (st.config.recording.segment_minutes as i64) * 60_000;
+        let marks_since =
+            quota::event_marks_since(st.config.events.retention_days, crate::events::now_ms());
 
         // Scan → local quota, off the IPC hot path.
         tokio::spawn(async move {
@@ -270,7 +269,7 @@ impl RecordingHandler {
                     let db3 = Arc::clone(&db);
                     let cid3 = cam_id_clone.clone();
                     tokio::task::spawn_blocking(move || {
-                        quota::enforce(&db3, &cid3, lq, None, &offline);
+                        quota::enforce(&db3, &cid3, lq, None, &offline, marks_since);
                     })
                     .await
                     .ok();
@@ -287,19 +286,7 @@ impl RecordingHandler {
     // ------------------------------------------------------------------
 
     async fn status_all(&self) -> Result<Value, RpcError> {
-        let st = self.state.read().await;
-        let mut map = st
-            .recording
-            .status_all_with_pipeline_states(&st.supervisor_states());
-        for cam in &st.config.cameras {
-            map.entry(cam.id.clone())
-                .or_insert_with(|| "idle".to_owned());
-            // Asked to record, but there is nothing compressed to keep (a
-            // V4L2 device): recording fails explicitly; nothing transcodes.
-            if st.recording_unsupported(&cam.id) || st.storage_blocked(&cam.id).is_some() {
-                map.insert(cam.id.clone(), "failed".to_owned());
-            }
-        }
+        let map = self.state.read().await.recording_statuses();
         serde_json::to_value(map).map_err(|e| RpcError::internal(e.to_string()))
     }
 

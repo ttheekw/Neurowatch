@@ -118,6 +118,9 @@ pub fn is_problem(kind: EventKind) -> bool {
             | EventKind::BackupFailed
             | EventKind::BackupStreamChanged
             | EventKind::PluginLagging
+            | EventKind::RecordingWarning
+            | EventKind::ArchiveFailed
+            | EventKind::IndexFailed
     )
 }
 

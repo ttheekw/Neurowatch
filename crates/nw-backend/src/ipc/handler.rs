@@ -506,6 +506,9 @@ impl RpcHandler {
             "supervisor_pid": crate::supervise::supervisor_pid(),
             "version": env!("CARGO_PKG_VERSION"),
             "uptime_sec": self.started.elapsed().as_secs(),
+            // Started again this often in the last ten minutes (0: it simply
+            // runs): a recorder that keeps stopping says so.
+            "recent_restarts": crate::self_restart::recent_restarts(),
             "headless": st.headless(),
             "edition": crate::edition::EDITION,
             "camera_limit": crate::edition::CAMERA_LIMIT,
@@ -640,6 +643,7 @@ impl RpcHandler {
         st.stop_supervisor(&id);
         st.clear_live_stream(&id);
         st.stream_health.forget(&id);
+        st.forget_manual_recording(&id);
         st.config.cameras.remove(idx);
         st.config
             .plugins
@@ -1020,6 +1024,9 @@ impl RpcHandler {
             "events": {
                 "retention_days": cfg.events.retention_days,
                 "push_port": cfg.events.push_port,
+            },
+            "exports": {
+                "keep_days": cfg.exports.keep_days,
             },
             "desktop": cfg.desktop,
         }))
@@ -2840,6 +2847,7 @@ mod tests {
             .is_some_and(|path| path.ends_with("backend-debug.log")));
         assert_eq!(result["events"]["retention_days"], 30);
         assert_eq!(result["events"]["push_port"], 7681);
+        assert_eq!(result["exports"]["keep_days"], 0, "exported clips are kept");
         assert!(result.get("cameras").is_none());
         assert!(!response.to_string().contains("secret"));
     }
@@ -2887,6 +2895,23 @@ mod tests {
             json!({"events": {"retention_days": 4000}}),
         )
         .await;
+        // Exported clips: kept for ever unless a number of days is set.
+        let kept = dispatch(
+            &handler,
+            "config.set",
+            json!({"exports": {"keep_days": 30}}),
+        )
+        .await;
+        assert!(kept.get("error").is_none(), "{kept}");
+        assert_eq!(state.read().await.config.exports.keep_days, 30);
+        let clips_too_long = dispatch(
+            &handler,
+            "config.set",
+            json!({"exports": {"keep_days": 4000}}),
+        )
+        .await;
+        assert!(clips_too_long.get("error").is_some(), "{clips_too_long}");
+        assert_eq!(state.read().await.config.exports.keep_days, 30, "unchanged");
         let events = state.read().await.config.events.clone();
         teardown(&state, &cfg_path).await;
 

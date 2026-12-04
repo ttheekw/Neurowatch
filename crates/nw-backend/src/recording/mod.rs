@@ -3,12 +3,15 @@
 
 pub mod archive;
 pub mod event_retention;
+pub mod manual;
 pub mod mkv_timing;
 pub mod policy;
+pub mod progress;
 pub mod quota;
 pub mod retention;
 pub mod segment_tracker;
 pub mod supervisor;
+pub mod watchdog;
 
 /// Footage around a kept bookmark: this much before it starts and after it ends.
 pub const KEPT_PAD_MS: i64 = 30_000;

@@ -12,6 +12,13 @@
 //! the column remains for schema compatibility with existing databases and
 //! is still honored by playback queries as a defensive filter.
 //!
+//! Footage with events is deleted after footage without, but only while the
+//! event is recent ([`event_marks_since`]): an event mark that never expired
+//! kept every clip with an event until no other footage was left, so on a
+//! busy camera the continuous footage shrank to minutes over the months
+//! (2026-12-04, the owner's decision). Past the event retention period it is
+//! deleted oldest first like the rest.
+//!
 //! Recordings on a location that is missing now (an unmounted drive or
 //! network share, `crate::storage_guard`) are left alone: their files are
 //! out of reach, not gone, so their rows stay and they count as nothing freed.
@@ -27,6 +34,16 @@ use rusqlite::Connection;
 /// Segments examined per database read; the lock is not held while files
 /// are deleted.
 const BATCH: i64 = 128;
+
+/// From when on (`start_ts`, ms) an event mark makes footage outlive footage
+/// without one: the event retention period back from `now_ms`
+/// (`events.retention_days`; `0` keeps events, and so their marks, for ever).
+pub fn event_marks_since(retention_days: u32, now_ms: i64) -> i64 {
+    if retention_days == 0 {
+        return i64::MIN;
+    }
+    now_ms.saturating_sub(i64::from(retention_days).saturating_mul(86_400_000))
+}
 
 /// What a retention pass did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +80,8 @@ pub struct Scope<'a> {
     pub tier: Option<&'a str>,
     /// Locations that are missing now: recordings under them are skipped.
     pub offline: &'a [PathBuf],
+    /// Event marks count from here on ([`event_marks_since`]).
+    pub marks_since: i64,
 }
 
 impl Scope<'_> {
@@ -78,22 +97,32 @@ fn candidates(
     camera: Option<&str>,
     tier: Option<&str>,
     cursor: (i64, i64, i64),
+    marks_since: i64,
 ) -> Option<Vec<Candidate>> {
     let conn = db.lock().ok()?;
     // Footage a kept bookmark covers is never a candidate.
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT id, start_ts, path, COALESCE(size_bytes, 0), has_event FROM segments \
+            "SELECT id, start_ts, path, COALESCE(size_bytes, 0), \
+                    (has_event AND start_ts >= ?7) FROM segments \
              WHERE local_deleted = 0 AND (?4 IS NULL OR camera_id = ?4) \
                AND (?6 IS NULL OR tier = ?6) \
-               AND (has_event,start_ts,id) > (?1,?2,?3) AND {} \
-             ORDER BY has_event ASC,start_ts ASC,id ASC LIMIT ?5",
+               AND ((has_event AND start_ts >= ?7),start_ts,id) > (?1,?2,?3) AND {} \
+             ORDER BY (has_event AND start_ts >= ?7) ASC,start_ts ASC,id ASC LIMIT ?5",
             super::NOT_KEPT
         ))
         .ok()?;
     let rows = stmt
         .query_map(
-            rusqlite::params![cursor.0, cursor.1, cursor.2, camera, BATCH, tier],
+            rusqlite::params![
+                cursor.0,
+                cursor.1,
+                cursor.2,
+                camera,
+                BATCH,
+                tier,
+                marks_since
+            ],
             |r| {
                 Ok(Candidate {
                     id: r.get(0)?,
@@ -135,7 +164,7 @@ fn delete_oldest(
     let mut done = Cleanup::default();
     let mut cursor = (i64::MIN, i64::MIN, i64::MIN);
     while done.freed_bytes < need {
-        let batch = match candidates(db, camera, scope.tier, cursor) {
+        let batch = match candidates(db, camera, scope.tier, cursor, scope.marks_since) {
             Some(batch) if !batch.is_empty() => batch,
             _ => break,
         };
@@ -212,10 +241,12 @@ pub fn enforce(
     quota_bytes: i64,
     active_after: Option<SystemTime>,
     offline: &[PathBuf],
+    marks_since: i64,
 ) -> Cleanup {
     let scope = Scope {
         tier: Some(LOCAL_TIER),
         offline,
+        marks_since,
     };
     let Some(total) = indexed_bytes(db, Some(cam_id.as_str()), LOCAL_TIER) else {
         return Cleanup::default();
@@ -263,6 +294,7 @@ pub fn enforce_archive(
     db: &Arc<Mutex<Connection>>,
     quota_bytes: i64,
     offline: &[PathBuf],
+    marks_since: i64,
 ) -> Cleanup {
     let Some(total) = indexed_bytes(db, None, ARCHIVE_TIER) else {
         return Cleanup::default();
@@ -271,6 +303,7 @@ pub fn enforce_archive(
     let scope = Scope {
         tier: Some(ARCHIVE_TIER),
         offline,
+        marks_since,
     };
     let done = delete_oldest(db, None, scope, need, Count::Index, |_, _| false);
     if done.deleted > 0 {
@@ -306,6 +339,7 @@ pub fn enforce_disk_threshold(
     threshold_percent: u8,
     active_after: SystemTime,
     offline: &[PathBuf],
+    marks_since: i64,
     space: impl Fn(&Path) -> Option<(u64, u64)>,
 ) -> Option<DiskCleanup> {
     if threshold_percent == 0 || threshold_percent >= 100 {
@@ -322,6 +356,7 @@ pub fn enforce_disk_threshold(
     let scope = Scope {
         tier: None,
         offline,
+        marks_since,
     };
     let cleanup = delete_oldest(
         db,
@@ -376,6 +411,47 @@ mod tests {
 
     const CAM: &str = "cam-quota";
 
+    /// The owner's decision of 2026-12-04: an event mark that never expired
+    /// kept every clip with an event until no other footage was left. Past
+    /// the event retention period it is deleted oldest first like the rest.
+    #[test]
+    fn an_event_mark_older_than_the_event_retention_no_longer_protects_footage() {
+        let day = 86_400_000i64;
+        let now = 400 * day;
+        let fixture = Fixture::new("event-marks-expire");
+        let old_event = fixture.segment("old-event.mkv", now - 40 * day, 10, true);
+        let plain = fixture.segment("plain.mkv", now - 20 * day, 10, true);
+        let recent_event = fixture.segment("recent-event.mkv", now - 10 * day, 10, true);
+        let newest = fixture.segment("newest.mkv", now - day, 10, true);
+        for path in [&old_event, &recent_event] {
+            fixture
+                .db
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE segments SET has_event=1 WHERE path=?1",
+                    [path.to_string_lossy()],
+                )
+                .unwrap();
+        }
+        let since = super::event_marks_since(30, now);
+        assert_eq!(since, now - 30 * day);
+        // Room for three of the four: the oldest goes, event or not.
+        enforce(&fixture.db, &CAM.to_owned(), 30, None, &[], since);
+        assert!(!old_event.exists(), "its event is older than 30 days");
+        assert!(plain.exists() && recent_event.exists() && newest.exists());
+        // Room for one: footage without a recent event goes before the
+        // clip whose event is still kept.
+        enforce(&fixture.db, &CAM.to_owned(), 10, None, &[], since);
+        assert!(!plain.exists() && !newest.exists());
+        assert!(
+            recent_event.exists(),
+            "a recent event still outlives the rest"
+        );
+        // Events kept for ever keep their marks for ever.
+        assert_eq!(super::event_marks_since(0, now), i64::MIN);
+    }
+
     #[test]
     fn quota_prefers_unmarked_footage_but_event_marks_do_not_override_disk_limits() {
         let fixture = Fixture::new("event-priority");
@@ -390,10 +466,10 @@ mod tests {
                 [event.to_string_lossy()],
             )
             .unwrap();
-        enforce(&fixture.db, &CAM.to_owned(), 10, None, &[]);
+        enforce(&fixture.db, &CAM.to_owned(), 10, None, &[], i64::MIN);
         assert!(event.exists());
         assert!(!plain.exists());
-        enforce(&fixture.db, &CAM.to_owned(), 0, None, &[]);
+        enforce(&fixture.db, &CAM.to_owned(), 0, None, &[], i64::MIN);
         assert!(!event.exists());
     }
 
@@ -413,7 +489,7 @@ mod tests {
         )
         .unwrap();
         drop(conn);
-        enforce(&fixture.db, &CAM.to_owned(), 0, None, &[]);
+        enforce(&fixture.db, &CAM.to_owned(), 0, None, &[], i64::MIN);
         assert!(!old.exists() && !later.exists());
         assert!(kept.exists(), "kept footage survives an over-full quota");
         fixture
@@ -422,7 +498,7 @@ mod tests {
             .unwrap()
             .execute("UPDATE events SET kept = 0", [])
             .unwrap();
-        enforce(&fixture.db, &CAM.to_owned(), 0, None, &[]);
+        enforce(&fixture.db, &CAM.to_owned(), 0, None, &[], i64::MIN);
         assert!(
             !kept.exists(),
             "released once the bookmark is no longer kept"
@@ -449,12 +525,12 @@ mod tests {
         let offline = [fixture.root.join("share")];
         // The local quota counts local recordings only (30 bytes with the
         // unreachable one) and skips what it cannot reach.
-        let done = enforce(&fixture.db, &CAM.to_owned(), 20, None, &offline);
+        let done = enforce(&fixture.db, &CAM.to_owned(), 20, None, &offline, i64::MIN);
         assert_eq!(
             done.deleted, 0,
             "archived recordings are not the camera's to delete"
         );
-        enforce(&fixture.db, &CAM.to_owned(), 0, None, &offline);
+        enforce(&fixture.db, &CAM.to_owned(), 0, None, &offline, i64::MIN);
         assert!(!local.exists());
         assert!(archived.exists() && newer_archived.exists());
         let rows: i64 = fixture
@@ -469,7 +545,7 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 1, "an unreachable recording keeps its row");
         // The archive's own limit deletes its oldest.
-        let done = super::enforce_archive(&fixture.db, 10, &offline);
+        let done = super::enforce_archive(&fixture.db, 10, &offline, i64::MIN);
         assert_eq!(done.deleted, 1);
         assert!(!archived.exists() && newer_archived.exists());
     }
@@ -551,7 +627,7 @@ mod tests {
         }
 
         fn enforce(&self, quota_bytes: i64) {
-            enforce(&self.db, &CAM.to_owned(), quota_bytes, None, &[]);
+            enforce(&self.db, &CAM.to_owned(), quota_bytes, None, &[], i64::MIN);
         }
 
         /// A drive of `total` bytes with `available` free, at `percent`.
@@ -562,9 +638,15 @@ mod tests {
             percent: u8,
             active_after: SystemTime,
         ) -> Option<super::DiskCleanup> {
-            enforce_disk_threshold(&self.db, &self.root, percent, active_after, &[], |_| {
-                Some((total, available))
-            })
+            enforce_disk_threshold(
+                &self.db,
+                &self.root,
+                percent,
+                active_after,
+                &[],
+                i64::MIN,
+                |_| Some((total, available)),
+            )
         }
     }
 
@@ -670,7 +752,7 @@ mod tests {
         let fx = Fixture::new("quota-active");
         let active = fx.segment("active.mkv", 100, 80, true);
 
-        let done = enforce(&fx.db, &CAM.to_owned(), 10, Some(UNIX_EPOCH), &[]);
+        let done = enforce(&fx.db, &CAM.to_owned(), 10, Some(UNIX_EPOCH), &[], i64::MIN);
 
         assert!(active.exists());
         assert_eq!(done.deleted, 0);

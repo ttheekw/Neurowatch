@@ -136,6 +136,9 @@ pub fn label(kind: EventKind) -> &'static str {
         EventKind::BackupFailed => "Cloud Backup failed",
         EventKind::BackupStreamChanged => "Backup stream changed",
         EventKind::PluginLagging => "Plugin connection too slow",
+        EventKind::RecordingWarning => "Recording problem",
+        EventKind::ArchiveFailed => "Archive failing",
+        EventKind::IndexFailed => "Recording index not written",
         EventKind::BackendStarted => "Recorder started",
         EventKind::Bookmark => "Bookmark",
     }

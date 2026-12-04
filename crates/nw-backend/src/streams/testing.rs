@@ -19,6 +19,35 @@ impl CameraFile {
         ), 30)
     }
 
+    /// A camera that sends one keyframe and then never another: `frames`
+    /// pictures at 25 a second.
+    pub fn one_keyframe(frames: u32) -> Self {
+        Self::encoded(&format!(
+            "videotestsrc num-buffers={frames} pattern=ball ! video/x-raw,format=I420,width=320,height=240,framerate=25/1 \
+             ! x264enc speed-preset=ultrafast tune=zerolatency key-int-max=100000 option-string=scenecut=0"
+        ), 60)
+    }
+
+    /// A camera whose keyframes stop: `first` pictures with a keyframe every
+    /// second, then `rest` pictures that start with one keyframe and never
+    /// send another (25 pictures a second).
+    pub fn keyframes_stop(first: u32, rest: u32) -> Self {
+        let part = |frames: u32, key_int: u32| {
+            format!(
+                "videotestsrc num-buffers={frames} pattern=ball ! video/x-raw,format=I420,width=320,height=240,framerate=25/1 \
+                 ! x264enc speed-preset=ultrafast tune=zerolatency key-int-max={key_int} option-string=scenecut=0"
+            )
+        };
+        Self::encoded(
+            &format!(
+                "{} ! parts.sink_0 {} ! parts.sink_1 concat name=parts",
+                part(first, 25),
+                part(rest, 100_000)
+            ),
+            60,
+        )
+    }
+
     /// An H.265 camera (`None` where this computer has no `x265enc`; used
     /// only to make test pictures, never by the product).
     pub fn h265(frames: u32, width: u32, height: u32) -> Option<Self> {

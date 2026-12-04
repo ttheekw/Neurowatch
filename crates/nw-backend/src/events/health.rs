@@ -55,6 +55,11 @@ pub struct HealthSnapshot {
     /// Bindings to plugins over the network losing video
     /// (`plugin_host::lag`).
     pub plugin_lagging: Vec<crate::plugin_host::lag::LaggingBinding>,
+    /// Why the archive is failing (`recording::archive::Archive::failing`).
+    pub archive_failing: Option<String>,
+    /// Why the recording index cannot be written
+    /// (`recording::segment_tracker::index_failure`).
+    pub index_failing: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +81,11 @@ pub struct CameraHealth {
     pub recording: Option<String>,
     /// Its recording location is missing (that event explains its failure).
     pub storage_missing: bool,
+    /// Why its recording failed, when its recorder or the watchdog said.
+    pub recording_reason: Option<String>,
+    /// What is wrong with its recording although it records
+    /// (`AppState::recording_warning`).
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -88,6 +98,9 @@ enum Key {
     Backup(CameraId),
     BackupStream(CameraId),
     PluginLag(String, CameraId),
+    RecordingWarning(CameraId),
+    Archive,
+    Index,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -155,9 +168,58 @@ impl HealthTracker {
                         failed_key,
                         Some(&camera.id),
                         EventKind::RecordingFailed,
-                        None,
+                        camera
+                            .recording_reason
+                            .as_ref()
+                            .map(|reason| format!("{}: {reason}", camera.name)),
                     ),
                 );
+            }
+        }
+        // A camera that records, with something wrong about it: one event
+        // until it is put right (a failed or offline camera has its own).
+        for camera in &snapshot.cameras {
+            let key = Key::RecordingWarning(camera.id.clone());
+            known.insert(key.clone());
+            if let (Some(warning), Some("recording")) =
+                (&camera.warning, camera.recording.as_deref())
+            {
+                wanted.insert(
+                    key.clone(),
+                    spec(
+                        key,
+                        Some(&camera.id),
+                        EventKind::RecordingWarning,
+                        Some(format!("{}: {warning}", camera.name)),
+                    ),
+                );
+            }
+        }
+        // The recorder's own storage of what it recorded.
+        for (key, kind, failing, text) in [
+            (
+                Key::Archive,
+                EventKind::ArchiveFailed,
+                &snapshot.archive_failing,
+                "Recordings due for the archive stay on the recording drive, where cleanup \
+                 deletes the oldest",
+            ),
+            (
+                Key::Index,
+                EventKind::IndexFailed,
+                &snapshot.index_failing,
+                "New recordings do not show in playback and cleanup does not see them; \
+                 is the drive holding NeuroWatch's data full?",
+            ),
+        ] {
+            known.insert(key.clone());
+            if let Some(why) = failing {
+                let detail = if why.is_empty() {
+                    text.to_owned()
+                } else {
+                    format!("{text} ({why})")
+                };
+                wanted.insert(key.clone(), spec(key, None, kind, Some(detail)));
             }
         }
         self.failing
@@ -319,6 +381,7 @@ fn human_bytes(bytes: u64) -> String {
 }
 
 async fn snapshot(state: &Arc<RwLock<AppState>>) -> HealthSnapshot {
+    let archive_failing;
     let (cameras, roots, missing_storage, plugins, backup, plugin_lagging, cleanup_stuck) = {
         let st = state.read().await;
         let backup = st.backup.report().cameras;
@@ -351,7 +414,7 @@ async fn snapshot(state: &Arc<RwLock<AppState>>) -> HealthSnapshot {
             })
             .collect::<Vec<_>>();
         let states = st.supervisor_states();
-        let recording = st.recording.status_all_with_pipeline_states(&states);
+        let recording = st.recording_statuses();
         let cameras = st
             .config
             .cameras
@@ -360,12 +423,10 @@ async fn snapshot(state: &Arc<RwLock<AppState>>) -> HealthSnapshot {
                 id: cam.id.clone(),
                 name: cam.name.clone(),
                 state: states.get(&cam.id).cloned().unwrap_or_default(),
-                recording: if st.storage_blocked(&cam.id).is_some() {
-                    Some("failed".to_owned())
-                } else {
-                    recording.get(&cam.id).cloned()
-                },
+                recording: recording.get(&cam.id).cloned(),
                 storage_missing: st.storage_blocked(&cam.id).is_some(),
+                recording_reason: st.recording_failure(&cam.id),
+                warning: st.recording_warning(&cam.id),
             })
             .collect::<Vec<_>>();
         // Drives something records to.
@@ -398,6 +459,7 @@ async fn snapshot(state: &Arc<RwLock<AppState>>) -> HealthSnapshot {
         roots.retain(|root| st.storage.is_ready(root));
         let plugin_lagging = st.plugins.lagging(&st.config.plugins.servers);
         let cleanup_stuck: Vec<PathBuf> = st.cleanup_stuck.iter().cloned().collect();
+        archive_failing = st.archive.failing();
         (
             cameras,
             roots,
@@ -429,6 +491,8 @@ async fn snapshot(state: &Arc<RwLock<AppState>>) -> HealthSnapshot {
         backup_failing,
         backup_stream_changed,
         plugin_lagging,
+        archive_failing,
+        index_failing: crate::recording::segment_tracker::index_failure(),
     }
 }
 
@@ -444,6 +508,10 @@ pub async fn run(
         detail.push_str(&format!(
             "; started again after the backend stopped unexpectedly: {reason}"
         ));
+    }
+    if let Some(reason) = crate::self_restart::take_report() {
+        tracing::warn!(reason = %reason, "Started again: NeuroWatch restarted itself");
+        detail.push_str(&format!("; NeuroWatch restarted itself: {reason}"));
     }
     hub.instant(
         NewEvent::new(None, EventKind::BackendStarted, EventSource::System).detail(detail),
@@ -498,6 +566,8 @@ mod tests {
             state: state.into(),
             recording: recording.map(str::to_owned),
             storage_missing: false,
+            recording_reason: None,
+            warning: None,
         }
     }
 
@@ -527,6 +597,8 @@ mod tests {
             backup_failing: vec![],
             backup_stream_changed: vec![],
             plugin_lagging: vec![],
+            archive_failing: None,
+            index_failing: None,
         }
     }
 
@@ -546,6 +618,95 @@ mod tests {
             1
         );
         assert!(t.open.is_empty());
+    }
+
+    /// 2026-12-04: a camera that streams and is not recorded. "Recording
+    /// failed" could only follow a pipeline state nothing publishes, or an
+    /// offline camera (which hides it). It now follows the recording's own
+    /// report, and says why.
+    #[test]
+    fn a_streaming_camera_whose_recording_failed_raises_recording_failed_with_the_reason() {
+        let mut t = HealthTracker::default();
+        let failing = || {
+            let mut camera = camera("a", "streaming", Some("failed"));
+            camera.recording_reason = Some("no video reached a file for 9 minutes".to_owned());
+            cams(vec![camera])
+        };
+        assert!(t.observe(&failing()).is_empty(), "not on the first poll");
+        let changes = t.observe(&failing());
+        let [HealthChange::Start(spec)] = changes.as_slice() else {
+            panic!("{changes:?}");
+        };
+        assert_eq!(spec.kind, EventKind::RecordingFailed);
+        assert_eq!(
+            spec.detail.as_deref(),
+            Some("Camera a: no video reached a file for 9 minutes")
+        );
+    }
+
+    /// Three things nobody was told (2026-12-04 audit): a camera whose
+    /// footage is all being deleted because its detector went quiet, an
+    /// archive that keeps failing, and an index that cannot be written.
+    #[test]
+    fn a_recording_with_something_wrong_and_the_recorders_own_storage_raise_events() {
+        let mut t = HealthTracker::default();
+        let mut camera = camera("a", "recording_ready", Some("recording"));
+        camera.warning = Some("no event was reported for 24 hours".to_owned());
+        let mut snapshot = cams(vec![camera.clone()]);
+        snapshot.archive_failing = Some("No space left on device".to_owned());
+        snapshot.index_failing = Some(String::new());
+        let mut started: Vec<(EventKind, Option<String>, bool)> = t
+            .observe(&snapshot)
+            .into_iter()
+            .filter_map(|change| match change {
+                HealthChange::Start(spec) => {
+                    let out = (spec.kind, spec.detail.clone(), spec.camera_id.is_some());
+                    t.started(&spec, 1 + spec.kind as i64);
+                    Some(out)
+                }
+                HealthChange::End(_) => None,
+            })
+            .collect();
+        started.sort_by_key(|(kind, ..)| kind.as_str());
+        let kinds: Vec<_> = started.iter().map(|(kind, ..)| *kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                EventKind::ArchiveFailed,
+                EventKind::IndexFailed,
+                EventKind::RecordingWarning
+            ]
+        );
+        assert!(started[0]
+            .1
+            .as_deref()
+            .unwrap()
+            .ends_with("(No space left on device)"));
+        assert!(
+            !started[0].2 && !started[1].2,
+            "the recorder's, not a camera's"
+        );
+        assert_eq!(
+            started[2].1.as_deref(),
+            Some("Camera a: no event was reported for 24 hours")
+        );
+        // Put right: all three end.
+        assert_eq!(
+            t.observe(&cams(vec![super::CameraHealth {
+                warning: None,
+                ..camera.clone()
+            }]))
+            .len(),
+            3
+        );
+        // A camera that is not recording has its own event, not this one.
+        let mut failed = camera;
+        failed.recording = Some("failed".to_owned());
+        assert!(t
+            .observe(&cams(vec![failed]))
+            .iter()
+            .all(|change| !matches!(change, HealthChange::Start(spec)
+                if spec.kind == EventKind::RecordingWarning)));
     }
 
     #[test]
@@ -643,6 +804,8 @@ mod tests {
             backup_failing: vec![],
             backup_stream_changed: vec![],
             plugin_lagging: vec![],
+            archive_failing: None,
+            index_failing: None,
         };
         let blocked = || {
             let mut cam = camera("a", "streaming", Some("failed"));
@@ -684,6 +847,8 @@ mod tests {
             backup_failing: vec![],
             backup_stream_changed: vec![],
             plugin_lagging: vec![],
+            archive_failing: None,
+            index_failing: None,
         };
         let mut t = HealthTracker::default();
         assert!(observe(&mut t, drive(40 * GB)).is_empty());

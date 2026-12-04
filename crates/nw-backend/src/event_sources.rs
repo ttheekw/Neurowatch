@@ -33,7 +33,7 @@ pub const GROUPS: [(&str, &str); 4] = [
 
 /// `(kind, label, group)`, in the order shown. Plugins are not kinds: they
 /// are named per camera (`cameras.<id>.plugins`) or as any plugin (`*`).
-pub const KINDS: [(EventKind, &str, &str); 14] = [
+pub const KINDS: [(EventKind, &str, &str); 17] = [
     (EventKind::Motion, "Motion", "camera"),
     (EventKind::Intrusion, "Intrusion", "camera"),
     (EventKind::LineCrossing, "Line crossed", "camera"),
@@ -48,6 +48,13 @@ pub const KINDS: [(EventKind, &str, &str); 14] = [
     (
         EventKind::PluginLagging,
         "Plugin connection too slow",
+        "recorder",
+    ),
+    (EventKind::RecordingWarning, "Recording problem", "recorder"),
+    (EventKind::ArchiveFailed, "Archive failing", "recorder"),
+    (
+        EventKind::IndexFailed,
+        "Recording index not written",
         "recorder",
     ),
     (EventKind::BackupFailed, "Backup failed", "cloud"),

@@ -219,3 +219,32 @@ async fn disabled_disk_threshold_clears_a_previous_stuck_warning_without_deletin
     assert!(old.exists());
     assert!(fixture.indexed(&old).await);
 }
+
+/// A camera that keeps only footage with events and whose detector went
+/// quiet had all its footage deleted, with nobody told.
+#[test]
+fn a_detector_that_reported_nothing_for_a_day_is_noticed() {
+    let conn = crate::db::connection::open_in_memory().unwrap();
+    let now = 1_800_000_000_000i64;
+    let day = DETECTOR_SILENT_MS;
+    assert!(
+        !detector_reported(&conn, "cam", now - day),
+        "no events at all"
+    );
+    let event = |kind: &str, camera: &str, ts: i64| {
+        conn.execute(
+            "INSERT INTO events (ts, camera_id, event_type) VALUES (?1, ?2, ?3)",
+            params![ts, camera, kind],
+        )
+        .unwrap();
+    };
+    // Old motion, another camera's motion, and the recorder's own events do
+    // not count.
+    event("motion", "cam", now - 2 * day);
+    event("motion", "other", now - 1000);
+    event("camera_offline", "cam", now - 1000);
+    event("recording_warning", "cam", now - 1000);
+    assert!(!detector_reported(&conn, "cam", now - day));
+    event("object", "cam", now - 3_600_000);
+    assert!(detector_reported(&conn, "cam", now - day));
+}

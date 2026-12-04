@@ -16,6 +16,15 @@
 //! The camera's status follows the hub: its failures are the ingest's
 //! (`reconnecting`, then `offline` from the third), and units reaching
 //! `ingest_tap` make it `streaming` / `recording_ready` as before.
+//!
+//! Nothing here waits without a limit (2026-12-04, see
+//! `crate::recording::progress`). A run whose video stops reaching its file
+//! fails after [`super::WRITE_STALL_TIMEOUT`]. A camera that sends no
+//! keyframe is the hub's to reconnect (`streams::KEYFRAME_TIMEOUT`), and
+//! while the recorder waits for one it no longer reads `recording_ready`.
+//! Sound never holds up the picture: when a run's sound stops, or sound
+//! appears that the run does not record, a new run starts at the next
+//! keyframe; sound the writer does not take is dropped.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -27,19 +36,61 @@ use super::{
     AUDIO_DESCRIBE_GRACE, POLL_SLICE,
 };
 use crate::pipeline::builder;
+use crate::recording::progress::WriteWatch;
 use crate::streams::{Delivery, Media, Phase, SharedUnit, SubscriberPolicy, Subscription, Unit};
 
 /// Most bytes waiting inside the recording's `appsrc` before the recorder
 /// stops taking units (its subscription queue then absorbs the rest).
 const INPUT_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
+/// The same for its sound; above it sound is dropped, never the picture.
+const SOUND_INPUT_LIMIT_BYTES: u64 = 4 * 1024 * 1024;
+/// How long the recorder waits for a keyframe before the camera stops
+/// reading `recording_ready` (a format change starts the next run at once).
+const KEYFRAME_GRACE: Duration = Duration::from_secs(5);
+/// A run's sound missing for this long: the next run records without it
+/// (the segment writer holds the picture back while it waits for sound).
+const SOUND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Sound arriving for this long in a run that records none: the next run
+/// records it.
+const SOUND_BACK: Duration = Duration::from_secs(5);
+/// At most this often a run is restarted to pick up sound.
+const SOUND_RETRY: Duration = Duration::from_secs(600);
+/// Video stamped before the run's start for this long: the camera's clock
+/// went back, and the next run starts on the new one.
+const TIMELINE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The computer's clock moved by this much against steady time since a run
+/// started: its files are named for the wrong time. A run's place on the
+/// timeline is the clock's reading when it started (a Raspberry Pi without a
+/// clock battery starts in the past and is corrected minutes later; its
+/// recordings then sat years off, were archived at once and deleted first).
+/// The next run starts on the corrected clock.
+const CLOCK_STEP: Duration = Duration::from_secs(60);
+
+/// The computer's clock against steady time, in ms: constant while the clock
+/// only ticks, changed when it is set.
+fn clock_offset_ms(steady_start: Instant) -> i128 {
+    let wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i128);
+    wall - steady_start.elapsed().as_millis() as i128
+}
+
+/// Whether the clock was set by [`CLOCK_STEP`] or more between two readings
+/// of [`clock_offset_ms`].
+fn clock_was_set(at_start: i128, now: i128) -> bool {
+    (now - at_start).unsigned_abs() >= CLOCK_STEP.as_millis()
+}
 
 /// How a run ended.
 enum RunEnd {
     Stopped,
     /// The connection was lost; the hub reconnects.
     Discontinuity,
-    /// The stream's format changed at this unit: start a new run there.
-    FormatChanged(SharedUnit),
+    /// Start a new run: at `first` (a keyframe), else at the next keyframe.
+    NewRun {
+        first: Option<SharedUnit>,
+        why: &'static str,
+    },
     /// The recording pipeline itself failed (e.g. the drive).
     Failed(Attempt),
 }
@@ -47,11 +98,32 @@ enum RunEnd {
 /// A run's time base.
 struct Timing {
     base_ns: u64,
+    /// Stamp units by when they arrived, not by the camera's timestamps
+    /// (which do not advance: see [`TIMESTAMPS_STUCK`]).
+    by_arrival: bool,
+}
+
+/// When `unit` arrived, as a timestamp in ns.
+fn arrival_ns(unit: &SharedUnit) -> u64 {
+    u64::try_from(unit.arrived_us.max(0))
+        .unwrap_or(0)
+        .saturating_mul(1000)
 }
 
 impl Timing {
     /// The run starting at `first` (a keyframe), and its epoch in ms.
-    fn starting_at(first: &SharedUnit) -> (Self, u128) {
+    fn starting_at(first: &SharedUnit, by_arrival: bool) -> (Self, u128) {
+        let arrived_ms = u128::try_from(first.arrived_us.max(0) / 1000).unwrap_or(0);
+        if by_arrival {
+            let base_ns = arrival_ns(first);
+            return (
+                Self {
+                    base_ns,
+                    by_arrival,
+                },
+                arrived_ms,
+            );
+        }
         let buffer = &first.buffer;
         let pts = buffer.pts().map(gstreamer::ClockTime::nseconds);
         let base_ns = buffer
@@ -61,16 +133,25 @@ impl Timing {
             .unwrap_or(0);
         // The first picture is shown `pts - base` into the run.
         let lead_ms = pts.map_or(0, |pts| pts.saturating_sub(base_ns) / 1_000_000);
-        let arrived_ms = u128::try_from(first.arrived_us.max(0) / 1000).unwrap_or(0);
         (
-            Self { base_ns },
+            Self {
+                base_ns,
+                by_arrival,
+            },
             arrived_ms.saturating_sub(u128::from(lead_ms)),
         )
     }
 
     /// `unit`'s buffer with the run's times; `None` before the run started.
     fn rebase(&self, unit: &SharedUnit, after_gap: bool) -> Option<gstreamer::Buffer> {
-        let pts = unit.buffer.pts().map(gstreamer::ClockTime::nseconds);
+        let (pts, dts) = if self.by_arrival {
+            (Some(arrival_ns(unit)), None)
+        } else {
+            (
+                unit.buffer.pts().map(gstreamer::ClockTime::nseconds),
+                unit.buffer.dts().map(gstreamer::ClockTime::nseconds),
+            )
+        };
         if pts.is_some_and(|pts| pts < self.base_ns) {
             return None;
         }
@@ -80,9 +161,11 @@ impl Timing {
         if let Some(pts) = pts {
             writable.set_pts(gstreamer::ClockTime::from_nseconds(pts - self.base_ns));
         }
-        if let Some(dts) = unit.buffer.dts() {
+        if self.by_arrival {
+            writable.set_dts(gstreamer::ClockTime::NONE);
+        } else if let Some(dts) = dts {
             writable.set_dts(gstreamer::ClockTime::from_nseconds(
-                dts.nseconds().saturating_sub(self.base_ns),
+                dts.saturating_sub(self.base_ns),
             ));
         }
         if after_gap {
@@ -90,6 +173,31 @@ impl Timing {
         }
         Some(buffer)
     }
+}
+
+/// The camera's own timestamps advanced by less than a tenth of the time
+/// that passed while its video arrived (they are frozen, or missing): the
+/// segment writer never reaches a segment's length and writes one file for
+/// hours. The next run is stamped by arrival time.
+const TIMESTAMPS_STUCK: &str = "the camera's timestamps do not advance";
+/// How long video must have arrived before its timestamps are judged.
+const TIMESTAMPS_JUDGED_AFTER_US: i64 = 10_000_000;
+const FORMAT_CHANGED: &str = "the camera's stream format changed";
+/// This many format changes in [`FORMAT_CHURN_WINDOW`] is a stream whose
+/// format keeps changing: each change starts new files.
+const FORMAT_CHURN: usize = 10;
+const FORMAT_CHURN_WINDOW: Duration = Duration::from_secs(600);
+
+/// Whether timestamps that went from `first_pts` to `pts` (ns) while
+/// `arrived_us` of video arrived are stuck.
+fn timestamps_stuck(first_pts: Option<u64>, pts: Option<u64>, arrived_us: i64) -> bool {
+    if arrived_us < TIMESTAMPS_JUDGED_AFTER_US {
+        return false;
+    }
+    let advanced_ns = pts
+        .zip(first_pts)
+        .map_or(0, |(now, first)| now.saturating_sub(first));
+    u128::from(advanced_ns) * 10 < u128::try_from(arrived_us).unwrap_or(0) * 1000
 }
 
 impl IngestSupervisor {
@@ -134,12 +242,49 @@ impl IngestSupervisor {
             ) {
                 RunEnd::Stopped => return Attempt::Stopped,
                 RunEnd::Discontinuity => {}
-                RunEnd::FormatChanged(unit) => {
-                    tracing::info!(cam_id = %self.cam_id, "Camera stream format changed; starting new recording files");
-                    next = Some(unit);
+                RunEnd::NewRun { first, why } => {
+                    tracing::info!(cam_id = %self.cam_id, why, "Starting new recording files");
+                    if why == FORMAT_CHANGED {
+                        self.format_changes.push_back(Instant::now());
+                    }
+                    self.review_warning(Instant::now());
+                    next = first;
                 }
                 RunEnd::Failed(attempt) => return attempt,
             }
+        }
+    }
+
+    /// Say what is wrong with a recording that does record, or that it is
+    /// over (`recording::progress::Progress::set_warning`, read into the
+    /// `recording_warning` event): timestamps that do not advance, a format
+    /// that keeps changing.
+    fn review_warning(&mut self, now: Instant) {
+        while self
+            .format_changes
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= FORMAT_CHURN_WINDOW)
+        {
+            self.format_changes.pop_front();
+        }
+        let warning = if self.stamp_by_arrival {
+            Some(
+                "its timestamps do not advance, so it is recorded by the time its video \
+                 arrives; playback may be less smooth. A restart of the camera may put it right"
+                    .to_owned(),
+            )
+        } else if self.format_changes.len() >= FORMAT_CHURN {
+            Some(format!(
+                "its stream's format changed {} times in the last 10 minutes, so it is recorded \
+                 in many short files. A restart of the camera may put it right",
+                self.format_changes.len()
+            ))
+        } else {
+            None
+        };
+        if warning != self.warned {
+            self.progress.set_warning(warning.clone());
+            self.warned = warning;
         }
     }
 
@@ -177,11 +322,21 @@ impl IngestSupervisor {
         subscription: &Subscription,
         seen: &mut u64,
     ) -> Option<SharedUnit> {
+        let waiting_since = Instant::now();
         loop {
             if self.stopped() {
                 return None;
             }
             self.follow_hub(subscription, seen);
+            // Nothing is being recorded while this waits: do not go on
+            // reading "recording" (the hub reconnects a camera that sends no
+            // keyframe, and says so).
+            if waiting_since.elapsed() >= KEYFRAME_GRACE
+                && self.state_tx.borrow().as_str() == "recording_ready"
+            {
+                self.publish_state("streaming");
+                self.notify_state("streaming", Some("waiting for a keyframe to record from"));
+            }
             match subscription.recv(POLL_SLICE) {
                 Some(Delivery::Unit { unit, .. }) if unit.keyframe() => return Some(unit),
                 Some(_) => {}
@@ -237,17 +392,16 @@ impl IngestSupervisor {
         segment_minutes: u32,
         seen: &mut u64,
     ) -> RunEnd {
-        let failed =
-            |reason: String, delivered: bool| RunEnd::Failed(Attempt::Failed { reason, delivered });
+        let failed = |reason: String| RunEnd::Failed(Attempt::RecordingFailed { reason });
         let (audio_caps, pending) = self.sound_for_run(subscription, &first);
         let with_audio = audio_caps.is_some();
-        let (timing, epoch_ms) = Timing::starting_at(&first);
+        let (timing, epoch_ms) = Timing::starting_at(&first, self.stamp_by_arrival);
         let location = builder::recording_location_at(storage_path, &self.cam_id, epoch_ms);
         let description =
             builder::shared_recording_pipeline(&location, segment_minutes, with_audio);
         let pipeline = match builder::build(&description) {
             Ok(pipeline) => pipeline,
-            Err(error) => return failed(error.to_string(), false),
+            Err(error) => return failed(error.to_string()),
         };
         // Each segment into the folder of the day it is written (a run can last days).
         builder::file_segments_by_day(&pipeline);
@@ -260,7 +414,7 @@ impl IngestSupervisor {
             input(builder::RECORDING_VIDEO_INPUT),
             pipeline.by_name("ingest_tap"),
         ) else {
-            return failed("recording pipeline has no input".into(), false);
+            return failed("recording pipeline has no input".into());
         };
         video_in.set_caps(Some(&first.caps));
         let audio_in = input(builder::RECORDING_AUDIO_INPUT);
@@ -268,16 +422,50 @@ impl IngestSupervisor {
             audio_in.set_caps(Some(caps));
         }
         let units = self.count_at_tap(&tap);
+        self.count_written(&pipeline);
         warn_when_the_writer_falls_behind(&pipeline, &self.cam_id);
         self.segment_opened = false;
-        let feed = Feed {
+        let now = Instant::now();
+        let sound_recordable = !self.audio_failed
+            && self
+                .audio
+                .as_ref()
+                .and_then(Option::as_deref)
+                .is_some_and(crate::pipeline::audio::recordable);
+        let mut feed = Feed {
             timing,
             video: (video_in, first.caps.clone()),
             audio: audio_in.zip(audio_caps),
+            sound_wanted: sound_recordable && now >= self.sound_retry_at,
+            last_sound: now,
+            unrecorded_sound_since: None,
+            skipped_since: None,
+            restart: None,
+            first_video: (
+                first.arrived_us,
+                first.buffer.pts().map(gstreamer::ClockTime::nseconds),
+            ),
         };
         let mut queued = vec![(first, false)];
         queued.extend(pending);
-        let end = self.pump(&pipeline, &tap, &units, subscription, &feed, queued, seen);
+        let end = self.pump(
+            &pipeline,
+            &tap,
+            &units,
+            subscription,
+            &mut feed,
+            queued,
+            seen,
+        );
+        if matches!(end, RunEnd::NewRun { why, .. } if why == SOUND_IS_BACK) {
+            // If the next run gets no sound either, do not try again soon.
+            self.sound_retry_at = Instant::now() + SOUND_RETRY;
+        }
+        if matches!(end, RunEnd::NewRun { why, .. } if why == TIMESTAMPS_STUCK) {
+            tracing::warn!(cam_id = %self.cam_id, "The camera's timestamps do not advance; recording by the time its video arrives");
+            self.stamp_by_arrival = true;
+            self.review_warning(Instant::now());
+        }
         if with_audio && !self.segment_opened && matches!(end, RunEnd::Failed(_)) {
             self.audio_failed = true;
             tracing::warn!(cam_id = %self.cam_id, "Recording with audio did not start; recording video only");
@@ -294,25 +482,22 @@ impl IngestSupervisor {
         tap: &gstreamer::Element,
         units: &AtomicU64,
         subscription: &Subscription,
-        feed: &Feed,
+        feed: &mut Feed,
         queued: Vec<(SharedUnit, bool)>,
         seen: &mut u64,
     ) -> RunEnd {
-        let delivered = || units.load(Ordering::Relaxed) > 0;
+        let failed = |reason: String| RunEnd::Failed(Attempt::RecordingFailed { reason });
         if pipeline.set_state(gstreamer::State::Playing).is_err() {
-            return RunEnd::Failed(Attempt::Failed {
-                reason: "recording pipeline would not start".into(),
-                delivered: false,
-            });
+            return failed("recording pipeline would not start".into());
         }
         let Some(bus) = pipeline.bus() else {
-            return RunEnd::Failed(Attempt::Failed {
-                reason: "recording pipeline has no bus".into(),
-                delivered: false,
-            });
+            return failed("recording pipeline has no bus".into());
         };
+        let mut writes = WriteWatch::new(self.write_stall, self.progress.written());
+        let steady = Instant::now();
+        let clock_at_start = clock_offset_ms(steady);
         for (unit, after_gap) in queued {
-            if let Some(end) = feed.push(&unit, after_gap) {
+            if let Some(end) = feed.push(&unit, after_gap, Instant::now()) {
                 finalize(pipeline, &self.cam_id);
                 return end;
             }
@@ -327,6 +512,23 @@ impl IngestSupervisor {
             }
             self.follow_hub(subscription, seen);
             let count = units.load(Ordering::Relaxed);
+            let now = Instant::now();
+            if writes.stalled(count, self.progress.written(), now) {
+                // The end of the stream lets a writer that waits for sound
+                // finish what it holds.
+                finalize(pipeline, &self.cam_id);
+                return RunEnd::Failed(self.write_stalled());
+            }
+            if writes.recovered(now) {
+                self.progress.recovered();
+            }
+            feed.watch_sound(now);
+            if !self.format_changes.is_empty() {
+                self.review_warning(now);
+            }
+            if feed.restart.is_none() && clock_was_set(clock_at_start, clock_offset_ms(steady)) {
+                feed.restart = Some("the computer's clock was set");
+            }
             if count != last_units {
                 if last_units == 0 {
                     self.failures = 0;
@@ -350,47 +552,39 @@ impl IngestSupervisor {
             while let Some(message) = bus.pop() {
                 match message.view() {
                     gstreamer::MessageView::Error(error) => {
-                        return RunEnd::Failed(Attempt::Failed {
-                            reason: format!(
-                                "{}: {}",
-                                error.error(),
-                                error.debug().unwrap_or_default()
-                            ),
-                            delivered: delivered(),
-                        });
+                        return failed(format!(
+                            "{}: {}",
+                            error.error(),
+                            error.debug().unwrap_or_default()
+                        ));
                     }
                     gstreamer::MessageView::Eos(_) => {
-                        return RunEnd::Failed(Attempt::Failed {
-                            reason: "Recording ended (EOS)".into(),
-                            delivered: delivered(),
-                        });
+                        return failed("Recording ended (EOS)".into());
                     }
+                    // A file opened or was completed; the guard is true for the
+                    // run's first file.
                     gstreamer::MessageView::Element(element)
-                        if !segment_open
-                            && element
-                                .structure()
-                                .is_some_and(|s| s.name() == "splitmuxsink-fragment-opened") =>
+                        if self.segment_message(element, segment_open) =>
                     {
                         segment_open = true;
-                        self.segment_opened = true;
                         if last_units > 0 {
                             self.publish_state("recording_ready");
                             self.notify_state("recording_ready", None);
                         }
-                        tracing::info!(cam_id = %self.cam_id, "Recording segment opened");
                     }
                     _ => {}
                 }
             }
             // The writer is behind: leave units in the subscription, whose
-            // own bound decides what is lost; never block the camera.
+            // own bound decides what is lost; never block the camera. (The
+            // stall check above ends a wait that does not end by itself.)
             if feed.video.0.current_level_bytes() > INPUT_LIMIT_BYTES {
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
             match subscription.recv(POLL_SLICE) {
                 Some(Delivery::Unit { unit, after_gap }) => {
-                    if let Some(end) = feed.push(&unit, after_gap) {
+                    if let Some(end) = feed.push(&unit, after_gap, Instant::now()) {
                         finalize(pipeline, &self.cam_id);
                         return end;
                     }
@@ -409,35 +603,120 @@ impl IngestSupervisor {
     }
 }
 
+const SOUND_IS_BACK: &str = "the camera's sound is back";
+
 /// Where a run's units go.
 struct Feed {
     timing: Timing,
     video: (gstreamer_app::AppSrc, gstreamer::Caps),
     audio: Option<(gstreamer_app::AppSrc, gstreamer::Caps)>,
+    /// The camera has sound this run does not record, and may be restarted
+    /// to pick it up.
+    sound_wanted: bool,
+    /// When this run's sound last arrived.
+    last_sound: Instant,
+    /// Since when sound arrives that this run does not record.
+    unrecorded_sound_since: Option<Instant>,
+    /// Since when video arrives stamped before the run's start.
+    skipped_since: Option<Instant>,
+    /// Start a new run at the next keyframe, and why.
+    restart: Option<&'static str>,
+    /// The run's first picture: when it arrived (µs) and its timestamp (ns).
+    first_video: (i64, Option<u64>),
 }
 
 impl Feed {
     /// Push `unit` into the recording; `Some` when the run must end here.
-    fn push(&self, unit: &SharedUnit, after_gap: bool) -> Option<RunEnd> {
-        let (input, caps) = match unit.media {
-            Media::Video => (&self.video.0, &self.video.1),
-            Media::Audio => match &self.audio {
-                Some((input, caps)) => (input, caps),
-                None => return None,
-            },
-        };
-        if unit.caps != *caps {
-            return Some(RunEnd::FormatChanged(unit.clone()));
+    fn push(&mut self, unit: &SharedUnit, after_gap: bool, now: Instant) -> Option<RunEnd> {
+        match unit.media {
+            Media::Video => self.push_video(unit, after_gap, now),
+            Media::Audio => {
+                self.push_sound(unit, after_gap, now);
+                None
+            }
         }
-        let buffer = self.timing.rebase(unit, after_gap)?;
-        match input.push_buffer(buffer) {
+    }
+
+    fn push_video(&mut self, unit: &SharedUnit, after_gap: bool, now: Instant) -> Option<RunEnd> {
+        if unit.caps != self.video.1 {
+            return Some(RunEnd::NewRun {
+                first: unit.keyframe().then(|| unit.clone()),
+                why: FORMAT_CHANGED,
+            });
+        }
+        if unit.keyframe() {
+            if let Some(why) = self.restart {
+                return Some(RunEnd::NewRun {
+                    first: Some(unit.clone()),
+                    why,
+                });
+            }
+        }
+        if !self.timing.by_arrival
+            && self.restart.is_none()
+            && timestamps_stuck(
+                self.first_video.1,
+                unit.buffer.pts().map(gstreamer::ClockTime::nseconds),
+                unit.arrived_us.saturating_sub(self.first_video.0),
+            )
+        {
+            self.restart = Some(TIMESTAMPS_STUCK);
+        }
+        let Some(buffer) = self.timing.rebase(unit, after_gap) else {
+            // Stamped before the run started. A few are sound's and
+            // reordered pictures' business; video that stays there means the
+            // camera's clock went back, and would be dropped for ever.
+            let since = *self.skipped_since.get_or_insert(now);
+            return (now.duration_since(since) >= TIMELINE_TIMEOUT).then(|| RunEnd::NewRun {
+                first: None,
+                why: "the camera's timestamps went back",
+            });
+        };
+        self.skipped_since = None;
+        match self.video.0.push_buffer(buffer) {
             Ok(_) => None,
             // Flushing: the pipeline is stopping.
             Err(gstreamer::FlowError::Flushing) => None,
-            Err(error) => Some(RunEnd::Failed(Attempt::Failed {
+            Err(error) => Some(RunEnd::Failed(Attempt::RecordingFailed {
                 reason: format!("the recording did not take the camera's video: {error:?}"),
-                delivered: true,
             })),
+        }
+    }
+
+    /// Sound never ends a run by itself and never waits: what the run cannot
+    /// take is dropped, and a change is picked up at the next keyframe.
+    fn push_sound(&mut self, unit: &SharedUnit, after_gap: bool, now: Instant) {
+        let Some((input, caps)) = &self.audio else {
+            if self.sound_wanted && self.restart.is_none() {
+                let since = *self.unrecorded_sound_since.get_or_insert(now);
+                if now.duration_since(since) >= SOUND_BACK {
+                    self.restart = Some(SOUND_IS_BACK);
+                }
+            }
+            return;
+        };
+        if unit.caps != *caps {
+            self.restart
+                .get_or_insert("the camera's sound format changed");
+            return;
+        }
+        self.last_sound = now;
+        if input.current_level_bytes() > SOUND_INPUT_LIMIT_BYTES {
+            return;
+        }
+        if let Some(buffer) = self.timing.rebase(unit, after_gap) {
+            let _ = input.push_buffer(buffer);
+        }
+    }
+
+    /// A run records sound and none arrived for [`SOUND_TIMEOUT`]: the
+    /// segment writer holds the picture back while it waits for it.
+    fn watch_sound(&mut self, now: Instant) {
+        if self.audio.is_some()
+            && self.restart.is_none()
+            && now.duration_since(self.last_sound) >= SOUND_TIMEOUT
+        {
+            self.restart = Some("the camera's sound stopped");
         }
     }
 }
@@ -465,11 +744,223 @@ mod tests {
         }
     }
 
+    fn input() -> gstreamer_app::AppSrc {
+        gstreamer::init().unwrap();
+        gstreamer::ElementFactory::make("appsrc")
+            .build()
+            .unwrap()
+            .downcast()
+            .unwrap()
+    }
+
+    fn sound(pts_ms: u64, caps: &str) -> SharedUnit {
+        let mut unit = unit(None, pts_ms, 0);
+        unit.media = Media::Audio;
+        unit.caps = gstreamer::Caps::new_empty_simple(caps);
+        unit
+    }
+
+    fn delta(pts_ms: u64) -> SharedUnit {
+        let mut unit = unit(None, pts_ms, 0);
+        unit.buffer
+            .get_mut()
+            .unwrap()
+            .set_flags(gstreamer::BufferFlags::DELTA_UNIT);
+        unit
+    }
+
+    /// A run that started at 1.000 s, with or without sound.
+    fn feed(with_sound: bool, now: Instant) -> Feed {
+        let first = unit(None, 1_000, 0);
+        Feed {
+            timing: Timing::starting_at(&first, false).0,
+            first_video: (
+                first.arrived_us,
+                first.buffer.pts().map(gstreamer::ClockTime::nseconds),
+            ),
+            video: (input(), first.caps.clone()),
+            audio: with_sound.then(|| (input(), gstreamer::Caps::new_empty_simple("audio/x-alaw"))),
+            sound_wanted: !with_sound,
+            last_sound: now,
+            unrecorded_sound_since: None,
+            skipped_since: None,
+            restart: None,
+        }
+    }
+
+    fn new_run_at(end: Option<RunEnd>) -> Option<(bool, &'static str)> {
+        match end {
+            Some(RunEnd::NewRun { first, why }) => Some((first.is_some(), why)),
+            _ => None,
+        }
+    }
+
+    /// A camera that stops sending the sound a run records made the segment
+    /// writer hold the picture back for ever. The run now ends at the next
+    /// keyframe, where the following one starts without a gap.
+    #[test]
+    fn sound_that_stops_ends_the_run_at_the_next_keyframe() {
+        let start = Instant::now();
+        let mut feed = feed(true, start);
+        feed.push(&sound(1_010, "audio/x-alaw"), false, start);
+        feed.watch_sound(start + SOUND_TIMEOUT - Duration::from_secs(1));
+        assert!(feed.restart.is_none(), "a pause is not the end of sound");
+        let later = start + SOUND_TIMEOUT;
+        feed.watch_sound(later);
+        // Pictures in between still go to this run.
+        assert!(feed.push(&delta(1_040), false, later).is_none());
+        assert_eq!(
+            new_run_at(feed.push(&unit(None, 1_080, 0), false, later)),
+            Some((true, "the camera's sound stopped"))
+        );
+    }
+
+    #[test]
+    fn sound_that_comes_back_is_picked_up_at_the_next_keyframe() {
+        let start = Instant::now();
+        let mut feed = feed(false, start);
+        feed.push(&sound(1_010, "audio/x-alaw"), false, start);
+        assert!(feed.push(&unit(None, 1_040, 0), false, start).is_none());
+        feed.push(&sound(6_010, "audio/x-alaw"), false, start + SOUND_BACK);
+        assert_eq!(
+            new_run_at(feed.push(&unit(None, 6_040, 0), false, start + SOUND_BACK)),
+            Some((true, SOUND_IS_BACK))
+        );
+        // Not when the camera's sound cannot be recorded, or was tried lately.
+        let mut feed = self::feed(false, start);
+        feed.sound_wanted = false;
+        feed.push(&sound(1_010, "audio/x-alaw"), false, start);
+        feed.push(&sound(9_010, "audio/x-alaw"), false, start + SOUND_BACK * 2);
+        assert!(feed.restart.is_none());
+    }
+
+    #[test]
+    fn a_change_of_sound_format_waits_for_a_keyframe_and_loses_no_picture() {
+        let start = Instant::now();
+        let mut feed = feed(true, start);
+        feed.push(&sound(1_010, "audio/mpeg"), false, start);
+        assert!(feed.push(&delta(1_040), false, start).is_none());
+        assert_eq!(
+            new_run_at(feed.push(&unit(None, 1_080, 0), false, start)),
+            Some((true, "the camera's sound format changed"))
+        );
+    }
+
+    /// Video stamped before the run's start was dropped without a count or
+    /// a limit: a camera whose clock went back was never recorded again.
+    #[test]
+    fn video_from_before_the_run_starts_a_new_run_after_a_while() {
+        let start = Instant::now();
+        let mut feed = feed(false, start);
+        assert!(feed.push(&delta(900), false, start).is_none());
+        assert!(feed
+            .push(
+                &delta(940),
+                false,
+                start + TIMELINE_TIMEOUT - Duration::from_secs(1)
+            )
+            .is_none());
+        assert_eq!(
+            new_run_at(feed.push(&delta(980), false, start + TIMELINE_TIMEOUT)),
+            Some((false, "the camera's timestamps went back"))
+        );
+        // One picture on the run's clock ends the count.
+        let mut feed = self::feed(false, start);
+        assert!(feed.push(&delta(900), false, start).is_none());
+        assert!(feed.push(&delta(1_040), false, start).is_none());
+        assert!(feed
+            .push(&delta(900), false, start + TIMELINE_TIMEOUT)
+            .is_none());
+    }
+
+    /// A camera whose timestamps are frozen or missing made one file grow
+    /// for hours: the writer cuts files by the camera's time. Noticed after
+    /// 10 s of video; the next run is stamped by arrival.
+    #[test]
+    fn timestamps_that_do_not_advance_are_noticed_and_replaced_by_arrival_time() {
+        let second = 1_000_000i64;
+        let ns = |secs: u64| Some(secs * 1_000_000_000);
+        // A normal camera: its time advances with real time.
+        assert!(!timestamps_stuck(ns(100), ns(110), 10 * second));
+        assert!(!timestamps_stuck(ns(100), ns(160), 60 * second));
+        // Too early to judge; then frozen, missing, or crawling.
+        assert!(!timestamps_stuck(ns(100), ns(100), 9 * second));
+        assert!(timestamps_stuck(ns(100), ns(100), 10 * second));
+        assert!(timestamps_stuck(None, None, 10 * second));
+        assert!(timestamps_stuck(ns(100), ns(102), 60 * second));
+        // A slow camera clock (half speed) is odd, not stuck.
+        assert!(!timestamps_stuck(ns(100), ns(130), 60 * second));
+
+        // The run ends at the next keyframe ...
+        let start = Instant::now();
+        let mut feed = feed(false, start);
+        let mut frozen = delta(1_000);
+        frozen.arrived_us = 11 * second;
+        assert!(feed.push(&frozen, false, start).is_none());
+        let mut key = unit(None, 1_000, 0);
+        key.arrived_us = 12 * second;
+        assert_eq!(
+            new_run_at(feed.push(&key, false, start)),
+            Some((true, TIMESTAMPS_STUCK))
+        );
+        // ... and the next one advances with arrival, whatever the camera says.
+        let (timing, epoch_ms) = Timing::starting_at(&key, true);
+        assert_eq!(epoch_ms, 12_000);
+        let mut later = delta(1_000);
+        later.arrived_us = 12 * second + 40_000;
+        let rebased = timing.rebase(&later, false).unwrap();
+        assert_eq!(rebased.pts(), Some(gstreamer::ClockTime::from_mseconds(40)));
+        assert_eq!(rebased.dts(), None);
+    }
+
+    /// A run is placed on the timeline by the clock's reading at its start.
+    #[test]
+    fn a_clock_set_while_a_run_records_is_noticed_and_its_ticking_is_not() {
+        let start = Instant::now();
+        let reading = clock_offset_ms(start);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !clock_was_set(reading, clock_offset_ms(start)),
+            "it only ticked"
+        );
+        let minute = 60_000i128;
+        assert!(
+            !clock_was_set(reading, reading + 59_000),
+            "under a minute: drift"
+        );
+        assert!(clock_was_set(reading, reading + minute), "set forward");
+        assert!(clock_was_set(reading, reading - 3 * minute), "set back");
+        // A Raspberry Pi that started in 1970 and learnt the time.
+        assert!(clock_was_set(
+            reading,
+            reading + 56 * 365 * 24 * 60 * minute
+        ));
+    }
+
+    #[test]
+    fn a_format_change_starts_a_new_run_at_once_on_a_keyframe() {
+        let start = Instant::now();
+        let mut feed = feed(false, start);
+        let mut changed = unit(None, 1_040, 0);
+        changed.caps = gstreamer::Caps::new_empty_simple("video/x-h265");
+        assert_eq!(
+            new_run_at(feed.push(&changed, false, start)),
+            Some((true, FORMAT_CHANGED))
+        );
+        let mut changed = delta(1_080);
+        changed.caps = gstreamer::Caps::new_empty_simple("video/x-h265");
+        assert_eq!(
+            new_run_at(feed.push(&changed, false, start)),
+            Some((false, FORMAT_CHANGED)),
+            "not a keyframe: the next run waits for one"
+        );
+    }
+
     #[test]
     fn a_run_starts_at_its_first_keyframe_and_keeps_wall_time() {
         // A B-frame stream: the keyframe decodes at 5.000 s and shows at 5.080 s.
         let first = unit(Some(5_000), 5_080, 1_700_000_000_000);
-        let (timing, epoch_ms) = Timing::starting_at(&first);
+        let (timing, epoch_ms) = Timing::starting_at(&first, false);
         let rebased = timing.rebase(&first, false).unwrap();
         assert_eq!(rebased.dts(), Some(gstreamer::ClockTime::ZERO));
         assert_eq!(rebased.pts(), Some(gstreamer::ClockTime::from_mseconds(80)));

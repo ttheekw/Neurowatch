@@ -45,9 +45,63 @@ pub const SERVICE_LOG_FILES: usize = 5;
 
 /// Whether the service log also goes to its own file: when standard output
 /// is the systemd journal (`JOURNAL_STREAM` set), which may keep little.
-/// Elsewhere the service manager already writes standard output to the file.
 pub fn service_file_wanted(journal_stream: Option<&std::ffi::OsStr>) -> bool {
     journal_stream.is_some_and(|value| !value.is_empty())
+}
+
+/// The file a service started without a service manager (Windows, Linux
+/// without a user manager) writes its log to, *instead of* standard output:
+/// `NW_SERVICE_LOG_FILE`, set by whoever starts it. Its standard output used
+/// to be redirected into `service.log` and appended to for ever (2026-12-04:
+/// 2.5 GB on a Windows recorder); written here, the log rotates by size.
+pub fn own_service_log(value: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    value.filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+/// Of one GStreamer message (the same place in its code), at most this many
+/// lines reach the log in [`GST_REPEAT_WINDOW`]; the rest are counted. A
+/// camera whose stream the parser cannot follow makes it warn for every
+/// picture (2026-12-04: 25 lines a second for hours, on streaming threads).
+pub const GST_REPEAT_LIMIT: u32 = 5;
+pub const GST_REPEAT_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What to do with one more line of a repeating message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Repeat {
+    Log,
+    /// Log it, and say that this many like it were left out before.
+    LogAfter(u32),
+    /// Log it, and say that more like it are left out for now.
+    LogLast,
+    LeaveOut,
+}
+
+/// Counts lines by where they come from.
+#[derive(Default)]
+pub struct Repeats {
+    places: std::collections::HashMap<(usize, u32), (std::time::Instant, u32)>,
+}
+
+impl Repeats {
+    /// One more line from `place` at `now`.
+    pub fn line(&mut self, place: (usize, u32), now: std::time::Instant) -> Repeat {
+        if self.places.len() > 512 {
+            self.places.clear();
+        }
+        let entry = self.places.entry(place).or_insert((now, 0));
+        let mut left_out = 0;
+        if now.duration_since(entry.0) >= GST_REPEAT_WINDOW {
+            left_out = entry.1.saturating_sub(GST_REPEAT_LIMIT);
+            *entry = (now, 0);
+        }
+        entry.1 = entry.1.saturating_add(1);
+        match entry.1 {
+            1 if left_out > 0 => Repeat::LogAfter(left_out),
+            count if count < GST_REPEAT_LIMIT => Repeat::Log,
+            GST_REPEAT_LIMIT => Repeat::LogLast,
+            _ => Repeat::LeaveOut,
+        }
+    }
 }
 
 static EXTENDED: AtomicBool = AtomicBool::new(false);
@@ -82,16 +136,16 @@ pub fn init(debug: &DebugConfig) {
         .map(|value| normalize_env_filter(&value))
         .and_then(|value| EnvFilter::try_new(value).ok())
         .unwrap_or_else(|| EnvFilter::new(default_log_filter()));
-    let service = if std::env::var("NW_LOG_JSON").is_ok() {
-        fmt::layer().json().with_filter(service_filter).boxed()
-    } else {
-        fmt::layer().pretty().with_filter(service_filter).boxed()
-    };
-    let mut layers = vec![service];
-    if service_file_wanted(std::env::var_os("JOURNAL_STREAM").as_deref()) {
-        let mut file =
-            RotatingFile::new(service_log_path(), SERVICE_LOG_MAX_BYTES, SERVICE_LOG_FILES);
+    let own_file = own_service_log(std::env::var_os("NW_SERVICE_LOG_FILE").as_deref());
+    let file_path = own_file.clone().or_else(|| {
+        service_file_wanted(std::env::var_os("JOURNAL_STREAM").as_deref()).then(service_log_path)
+    });
+    let mut layers = Vec::new();
+    let mut to_file = false;
+    if let Some(path) = file_path {
+        let mut file = RotatingFile::new(path, SERVICE_LOG_MAX_BYTES, SERVICE_LOG_FILES);
         if file.open().is_ok() {
+            to_file = true;
             layers.push(
                 fmt::layer()
                     .with_ansi(false)
@@ -100,6 +154,15 @@ pub fn init(debug: &DebugConfig) {
                     .boxed(),
             );
         }
+    }
+    // Standard output too, unless the log has its own file instead of it
+    // (and that file could be opened).
+    if own_file.is_none() || !to_file {
+        layers.push(if std::env::var("NW_LOG_JSON").is_ok() {
+            fmt::layer().json().with_filter(service_filter).boxed()
+        } else {
+            fmt::layer().pretty().with_filter(service_filter).boxed()
+        });
     }
     let debug_file = Arc::new(Mutex::new(RotatingFile::new(
         debug_log_path(),
@@ -220,7 +283,7 @@ pub fn service_log_path() -> PathBuf {
     state_dir().join("logs").join("service.log")
 }
 
-fn state_dir() -> PathBuf {
+pub(crate) fn state_dir() -> PathBuf {
     let non_empty = |name: &str| {
         std::env::var_os(name)
             .filter(|value| !value.is_empty())
@@ -299,8 +362,34 @@ fn forward_gstreamer(
     };
     // GStreamer prints stream addresses (with their user and password),
     // headers and properties as it works: nothing secret reaches the log.
+    // What reaches the service log (warnings and errors) is limited per
+    // place in GStreamer's code; the debug log's own levels are not.
+    let note = if matches!(
+        level,
+        DebugLevel::Error | DebugLevel::Warning | DebugLevel::Fixme
+    ) {
+        static REPEATS: OnceLock<Mutex<Repeats>> = OnceLock::new();
+        let place = (file.as_ptr() as usize, line);
+        let repeat = REPEATS
+            .get_or_init(Mutex::default)
+            .lock()
+            .map(|mut repeats| repeats.line(place, std::time::Instant::now()))
+            .unwrap_or(Repeat::Log);
+        match repeat {
+            Repeat::LeaveOut => return,
+            Repeat::Log => String::new(),
+            Repeat::LogAfter(count) => format!(" ({count} more like it were left out)"),
+            Repeat::LogLast => format!(
+                " (more like it are left out for {} s)",
+                GST_REPEAT_WINDOW.as_secs()
+            ),
+        }
+    } else {
+        String::new()
+    };
     let text = sanitize_gstreamer_text(&text);
-    let text = text.as_ref();
+    let text = format!("{text}{note}");
+    let text = text.as_str();
     let category = category.name();
     let object = object.map(|object| object.to_string()).unwrap_or_default();
     let at = format_args!("{file}:{line} {function}");
@@ -478,6 +567,12 @@ impl RotatingFile {
             let _ = log.set_permissions(std::fs::Permissions::from_mode(0o600));
         }
         self.written = log.metadata().map(|m| m.len()).unwrap_or(0);
+        if self.written > self.max_bytes.saturating_mul(2) {
+            // From before this file had a limit (an earlier version appended
+            // to it for ever): rotating it would keep gigabytes as `.1`.
+            log.set_len(0)?;
+            self.written = 0;
+        }
         self.file = Some(log);
         Ok(())
     }
@@ -584,6 +679,79 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
+    }
+
+    #[test]
+    fn a_service_without_a_service_manager_writes_its_log_to_its_own_file() {
+        assert_eq!(own_service_log(None), None);
+        assert_eq!(own_service_log(Some(std::ffi::OsStr::new(""))), None);
+        assert_eq!(
+            own_service_log(Some(std::ffi::OsStr::new("/state/logs/service.log"))),
+            Some(PathBuf::from("/state/logs/service.log"))
+        );
+    }
+
+    /// 2026-12-04: a log an earlier version appended to for ever (2.5 GB)
+    /// must not be kept as a rotated copy.
+    #[test]
+    fn a_log_from_before_the_limit_is_emptied_not_kept() {
+        let dir = temp_dir("oversize");
+        let path = dir.join("service.log");
+        std::fs::write(&path, vec![b'x'; 5000]).unwrap();
+        let mut log = RotatingFile::new(path.clone(), 1000, 3);
+        log.open().unwrap();
+        log.write(b"first line\n").unwrap();
+        log.close();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first line\n");
+        assert!(!numbered(&path, 1).exists(), "nothing oversized is kept");
+        // A file within twice the limit is rotated as usual.
+        std::fs::write(&path, vec![b'y'; 1500]).unwrap();
+        let mut log = RotatingFile::new(path.clone(), 1000, 3);
+        log.open().unwrap();
+        log.write(b"next\n").unwrap();
+        assert_eq!(std::fs::read(numbered(&path, 1)).unwrap().len(), 1500);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 2026-12-04: one camera's unreadable stream made the parser warn for
+    /// every picture, 25 lines a second into the service log for hours.
+    #[test]
+    fn a_repeating_gstreamer_message_is_limited_and_counted() {
+        let start = std::time::Instant::now();
+        let mut repeats = Repeats::default();
+        let place = (0x1000, 1097);
+        let mut logged = Vec::new();
+        // 25 a second for 30 s.
+        for index in 0..750u32 {
+            let now = start + std::time::Duration::from_millis(u64::from(index) * 40);
+            match repeats.line(place, now) {
+                Repeat::LeaveOut => {}
+                other => logged.push((index / 25, other)),
+            }
+        }
+        assert_eq!(
+            logged,
+            vec![
+                (0, Repeat::Log),
+                (0, Repeat::Log),
+                (0, Repeat::Log),
+                (0, Repeat::Log),
+                (0, Repeat::LogLast),
+                (10, Repeat::LogAfter(245)),
+                (10, Repeat::Log),
+                (10, Repeat::Log),
+                (10, Repeat::Log),
+                (10, Repeat::LogLast),
+                (20, Repeat::LogAfter(245)),
+                (20, Repeat::Log),
+                (20, Repeat::Log),
+                (20, Repeat::Log),
+                (20, Repeat::LogLast),
+            ],
+            "15 lines instead of 750"
+        );
+        // Another place in the code is counted on its own.
+        assert_eq!(repeats.line((0x1000, 2167), start), Repeat::Log);
     }
 
     #[test]

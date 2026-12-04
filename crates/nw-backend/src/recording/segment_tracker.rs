@@ -137,6 +137,22 @@ fn segment_times(
     )
 }
 
+/// Why the recording index could not be written at the last scan that
+/// tried, or `None` once a scan wrote it again.
+pub fn index_failure() -> Option<String> {
+    INDEX_FAILURE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
+static INDEX_FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn note_index_write(written: bool, error: Option<&str>) {
+    let mut failure = INDEX_FAILURE.lock().unwrap_or_else(|p| p.into_inner());
+    *failure = (!written).then(|| error.unwrap_or("the index could not be written").to_owned());
+}
+
 /// Scan `storage_dir` for `.mkv` files belonging to `cam_id` (named
 /// `{cam_id}_*.mkv`) and ensure each has a row in the `segments` table.
 ///
@@ -191,6 +207,8 @@ pub fn scan_and_record(
         }
     };
 
+    let mut not_registered = 0usize;
+    let mut last_error: Option<String> = None;
     for path in files {
         let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let path_str = path.to_string_lossy().to_string();
@@ -271,7 +289,10 @@ pub fn scan_and_record(
                 rusqlite::params![size_bytes, start_ts, end_ts, timing_exact, &path_str],
             );
         } else {
-            let _ = conn.execute(
+            // "Registered" was logged whatever the insert answered: with the
+            // index on a full drive every file read as registered, each pass
+            // again, while cleanup and playback saw none of them.
+            match conn.execute(
                 "INSERT INTO segments \
                  (camera_id, start_ts, end_ts, path, size_bytes, timing_exact) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -283,12 +304,33 @@ pub fn scan_and_record(
                     size_bytes,
                     timing_exact
                 ],
-            );
-            tracing::info!(cam_id = %cam_id, path = %path_str, size_bytes, "Segment registered");
+            ) {
+                Ok(_) => {
+                    tracing::info!(cam_id = %cam_id, path = %path_str, size_bytes, "Segment registered");
+                }
+                Err(error) => {
+                    not_registered += 1;
+                    last_error = Some(error.to_string());
+                }
+            }
         }
     }
-    if let Err(e) = conn.commit() {
-        tracing::warn!(cam_id = %cam_id, error = %e, "Cannot commit segment index updates");
+    let committed = conn.commit();
+    if let Err(e) = &committed {
+        last_error = Some(e.to_string());
+    }
+    note_index_write(
+        not_registered == 0 && committed.is_ok(),
+        last_error.as_deref(),
+    );
+    if not_registered > 0 || committed.is_err() {
+        tracing::error!(
+            cam_id = %cam_id,
+            not_registered,
+            error = %last_error.unwrap_or_default(),
+            "Cannot write the recording index: these recordings do not show in playback \
+             and cleanup does not see them (is the drive holding NeuroWatch's data full?)"
+        );
     }
 }
 

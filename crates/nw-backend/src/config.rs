@@ -29,6 +29,9 @@ pub struct AppConfig {
     pub motion: MotionGlobalConfig,
     #[serde(default)]
     pub events: EventsConfig,
+    /// Exported clips (`crate::export`).
+    #[serde(default, skip_serializing_if = "is_default_exports")]
+    pub exports: ExportsConfig,
     /// Alert notifications: channels and rules (`crate::alerts`).
     #[serde(default, skip_serializing_if = "is_default_alerts")]
     pub alerts: crate::alerts::AlertsConfig,
@@ -646,6 +649,37 @@ impl EventsConfig {
     }
 }
 
+/// Exported clips in NeuroWatch's own exports folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportsConfig {
+    /// Clips older than this many days are deleted; `0` (the default) keeps
+    /// them. The folder was never cleaned, and they are the user's files: so
+    /// only when asked, and only in that folder.
+    #[serde(default)]
+    pub keep_days: u32,
+}
+
+impl ExportsConfig {
+    /// `current` with the fields of `changes` applied (a `config.set`
+    /// `exports` object), or why they cannot be.
+    pub fn changed(current: &Self, changes: &serde_json::Value) -> anyhow::Result<Self> {
+        let mut next = current.clone();
+        if let Some(value) = changes.get("keep_days") {
+            next.keep_days = value
+                .as_u64()
+                .filter(|days| *days <= u64::from(MAX_EVENT_RETENTION_DAYS))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("exported clips must be kept 0 (forever) to 3650 days")
+                })? as u32;
+        }
+        Ok(next)
+    }
+}
+
+fn is_default_exports(exports: &ExportsConfig) -> bool {
+    *exports == ExportsConfig::default()
+}
+
 fn is_default_accounts(accounts: &crate::accounts::AccountsConfig) -> bool {
     !accounts.enabled && accounts.users.is_empty()
 }
@@ -822,6 +856,7 @@ impl Default for AppConfig {
             recording: RecordingGlobalConfig::default(),
             motion: MotionGlobalConfig::default(),
             events: EventsConfig::default(),
+            exports: ExportsConfig::default(),
             alerts: crate::alerts::AlertsConfig::default(),
             mqtt: crate::mqtt::MqttConfig::default(),
             accounts: crate::accounts::AccountsConfig::default(),

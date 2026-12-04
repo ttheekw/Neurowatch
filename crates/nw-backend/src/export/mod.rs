@@ -149,6 +149,45 @@ pub fn default_export_dir() -> PathBuf {
         .join("exports")
 }
 
+/// Delete the clips in `dir` (NeuroWatch's own exports folder, never below
+/// it) last written more than `keep_days` days before `now`; how many.
+/// `0` deletes nothing. Clips saved anywhere else are never looked at. What
+/// a failed export left half-written goes after a day whatever the setting
+/// says.
+pub fn delete_older_than(dir: &Path, keep_days: u32, now: std::time::SystemTime) -> usize {
+    const DAY: std::time::Duration = std::time::Duration::from_secs(86_400);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut deleted = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let extension = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let limit = match extension.as_str() {
+            "part" => DAY,
+            "mp4" | "mkv" if keep_days > 0 => DAY * keep_days,
+            _ => continue,
+        };
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|at| now.duration_since(at).ok())
+            .unwrap_or_default();
+        if age > limit && std::fs::remove_file(&path).is_ok() {
+            deleted += 1;
+        }
+    }
+    deleted
+}
+
 /// `<camera>_<YYYY-MM-DD_HH-MM-SS>.mp4`, the start in local time; the camera
 /// name reduced to characters every file system takes.
 pub fn default_file_name(camera_name: &str, start_ms: i64) -> String {
@@ -575,6 +614,13 @@ impl ExportService {
         Ok(job.status())
     }
 
+    /// Exports under way (a restart of the recorder would break them).
+    pub fn running(&self) -> usize {
+        self.jobs.lock().map_or(0, |jobs| {
+            jobs.by_id.values().filter(|j| j.running()).count()
+        })
+    }
+
     pub fn status(&self, job_id: &str) -> Option<ExportStatus> {
         let jobs = self.jobs.lock().ok()?;
         jobs.by_id.get(job_id).map(|job| job.status())
@@ -713,6 +759,53 @@ fn run(job: &Job, segments: &[PlaybackSegment]) {
         let _ = std::fs::remove_file(&part);
     }
     job.finish(state);
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::delete_older_than;
+    use std::time::{Duration, SystemTime};
+
+    /// The exports folder was never cleaned. The clips are the user's, so
+    /// nothing goes unless they set a number of days.
+    #[test]
+    fn old_clips_go_only_when_asked_and_only_in_the_exports_folder() {
+        let dir =
+            std::env::temp_dir().join(format!("nw-exports-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("kept-by-user")).unwrap();
+        for name in [
+            "Door_2026-01-01_10-00-00.mp4",
+            "Yard.MKV",
+            "half.mp4.part",
+            "notes.txt",
+            "kept-by-user/Door.mp4",
+        ] {
+            std::fs::write(dir.join(name), b"clip").unwrap();
+        }
+        let names = || {
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let later = |days: u64| SystemTime::now() + Duration::from_secs(days * 86_400);
+        // Kept for ever by default; a half-written clip goes after a day.
+        assert_eq!(delete_older_than(&dir, 0, later(400)), 1);
+        assert!(!dir.join("half.mp4.part").exists());
+        // 30 days: nothing at 29, the clips at 31; other files and folders stay.
+        assert_eq!(delete_older_than(&dir, 30, later(29)), 0);
+        assert_eq!(delete_older_than(&dir, 30, later(31)), 2);
+        assert_eq!(names(), ["kept-by-user", "notes.txt"]);
+        assert!(
+            dir.join("kept-by-user/Door.mp4").exists(),
+            "never below the folder"
+        );
+        assert_eq!(delete_older_than(&dir.join("missing"), 30, later(31)), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(test)]

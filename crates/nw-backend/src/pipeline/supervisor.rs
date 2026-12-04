@@ -1323,6 +1323,28 @@ pub(crate) fn storage_write_failed(reason: &str) -> bool {
         || reason.contains("error while writing to file")
 }
 
+/// A storage failure ([`storage_write_failed`]) in plain words, with what
+/// the writer said after it.
+pub(crate) fn storage_failure_text(reason: &str) -> String {
+    let lower = reason.to_ascii_lowercase();
+    let what = if lower.contains("no space left on device")
+        || lower.contains("not enough space on the disk")
+        || lower.contains("the disk is full")
+        || lower.contains("disk quota exceeded")
+    {
+        "it is full"
+    } else if lower.contains("read-only file system") {
+        "it is read-only"
+    } else if lower.contains("permission denied") || lower.contains("access is denied") {
+        "NeuroWatch is not allowed to write there"
+    } else if lower.contains("could not open file") {
+        "a recording file could not be created"
+    } else {
+        "writing to it failed"
+    };
+    format!("The recording drive cannot be written ({what}): {reason}")
+}
+
 pub(crate) fn retry_delay(attempt: u32, reason: &str, cam_id: &CameraId) -> Duration {
     let base = if refused_credentials(reason) {
         REFUSED_RETRY
@@ -1544,6 +1566,32 @@ pub(crate) mod tests {
     /// Regression (2026-11-26): a full disk made every camera retry about
     /// every second (the camera answered, so the backoff ended at once, and
     /// video had reached the tap, so it counted as delivered).
+    /// A drive that cannot be written was told as the camera being offline,
+    /// or not at all; the recording's failure now says what is wrong with it.
+    #[test]
+    fn a_storage_failure_is_told_in_plain_words() {
+        use super::storage_failure_text;
+        let full = storage_failure_text(
+            "Could not write to resource.: Error while writing to file \"/rec/a.mkv\". No space left on device",
+        );
+        assert!(
+            full.starts_with("The recording drive cannot be written (it is full): "),
+            "{full}"
+        );
+        assert!(storage_failure_text("Read-only file system").contains("(it is read-only)"));
+        assert!(storage_failure_text(
+            "Could not open file \"/rec/a.mkv\" for writing.: Permission denied"
+        )
+        .contains("(NeuroWatch is not allowed to write there)"));
+        assert!(
+            storage_failure_text("Could not open file \"E:\\rec\\a.mkv\" for writing.")
+                .contains("(a recording file could not be created)")
+        );
+        assert!(
+            storage_failure_text("Could not write to resource.").contains("(writing to it failed)")
+        );
+    }
+
     #[test]
     fn a_recording_that_cannot_write_its_file_is_a_storage_failure() {
         use super::{storage_write_failed, STORAGE_RETRY};

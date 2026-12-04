@@ -30,6 +30,20 @@ const SOURCE: &str = "hub_src";
 const VIDEO_IN: &str = "hub_video_in";
 /// How often a running connection checks its bus, progress and subscribers.
 const POLL: Duration = Duration::from_millis(100);
+/// Longest a camera may send video without a keyframe (a picture complete
+/// in itself) before its connection counts as failed. Without keyframes
+/// nothing can be shown, started or cut into files, and the segment writer
+/// holds every unit until the next one (2026-12-04: a camera whose H.264 the
+/// parser could no longer follow sent 10 units a second, none a keyframe; it
+/// read "streaming" for six hours, was not recorded, and the writer's queue
+/// grew by the camera's bit rate). Cameras send one every 1 to 4 s; "smart"
+/// codecs stretch that to some 30 s.
+pub(crate) const KEYFRAME_TIMEOUT: Duration = Duration::from_secs(60);
+// A recording's first write waits for its first group of pictures to end:
+// the limit on that wait must be the longer one, or a slow keyframe would be
+// taken for a writer that does not write.
+const _: () =
+    assert!(crate::pipeline::ingest::WRITE_STALL_TIMEOUT.as_secs() > KEYFRAME_TIMEOUT.as_secs());
 /// How often a hub resting after "camera unreachable" checks whether the
 /// camera answers again (one connection attempt to its port).
 const RETURN_PROBE_EVERY: Duration = Duration::from_secs(2);
@@ -37,6 +51,60 @@ const RETURN_PROBE_EVERY: Duration = Duration::from_secs(2);
 enum Outcome {
     Closed,
     Failed { reason: String, delivered: bool },
+}
+
+/// What a connection's video sink has received.
+#[derive(Default)]
+struct Arrived {
+    units: AtomicU64,
+    keyframes: AtomicU64,
+}
+
+/// Why a connection that is up counts as failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stall {
+    /// No video unit at all for [`NO_FRAME_TIMEOUT`].
+    NoVideo,
+    /// Units arrive, none of them a keyframe, for the keyframe limit.
+    NoKeyframe,
+}
+
+/// A connection's progress: video units, and keyframes among them.
+struct Progress {
+    units: u64,
+    keyframes: u64,
+    last_unit: Instant,
+    last_keyframe: Instant,
+    keyframe_limit: Duration,
+}
+
+impl Progress {
+    fn new(now: Instant, keyframe_limit: Duration) -> Self {
+        Self {
+            units: 0,
+            keyframes: 0,
+            last_unit: now,
+            last_keyframe: now,
+            keyframe_limit,
+        }
+    }
+
+    /// Take the counters as read at `now`; `Some` when the connection stalled.
+    fn observe(&mut self, units: u64, keyframes: u64, now: Instant) -> Option<Stall> {
+        if units != self.units {
+            self.units = units;
+            self.last_unit = now;
+        }
+        if keyframes != self.keyframes {
+            self.keyframes = keyframes;
+            self.last_keyframe = now;
+        }
+        if now.duration_since(self.last_unit) >= NO_FRAME_TIMEOUT {
+            // The keyframe clock runs only while video arrives.
+            return Some(Stall::NoVideo);
+        }
+        (now.duration_since(self.last_keyframe) >= self.keyframe_limit).then_some(Stall::NoKeyframe)
+    }
 }
 
 /// The pipeline for `camera`'s URL up to its appsinks, and whether a file
@@ -156,7 +224,7 @@ fn connect_sink(
     media: Media,
     paced: bool,
     hub: &Arc<Hub>,
-    video_units: &Arc<AtomicU64>,
+    arrived: &Arc<Arrived>,
 ) {
     let Some(sink) = pipeline
         .by_name(name)
@@ -165,7 +233,7 @@ fn connect_sink(
         return;
     };
     configure_sink(&sink, media, paced);
-    let (hub, units) = (Arc::clone(hub), Arc::clone(video_units));
+    let (hub, arrived) = (Arc::clone(hub), Arc::clone(arrived));
     sink.set_callbacks(
         gstreamer_app::AppSinkCallbacks::builder()
             .new_sample(move |sink| {
@@ -175,7 +243,10 @@ fn connect_sink(
                     return Ok(gstreamer::FlowSuccess::Ok);
                 };
                 if media == Media::Video {
-                    units.fetch_add(1, Ordering::Relaxed);
+                    arrived.units.fetch_add(1, Ordering::Relaxed);
+                    if !buffer.flags().contains(gstreamer::BufferFlags::DELTA_UNIT) {
+                        arrived.keyframes.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 hub.publish(SharedUnit {
                     media,
@@ -195,6 +266,7 @@ pub(super) fn run(hub: Arc<Hub>) {
     let cam_id = hub.camera.id.clone();
     let mut failures = 0u32;
     loop {
+        hub.beat();
         if hub.try_close() {
             break;
         }
@@ -234,6 +306,7 @@ fn rest(hub: &Arc<Hub>, wait: Duration, watch_return: bool) -> bool {
     let answers = hub.reachability.as_ref().map(|r| (r, r.mark()));
     let mut next_probe = Instant::now() + RETURN_PROBE_EVERY;
     while let Some(slice) = backoff_slice(until, Instant::now()) {
+        hub.beat();
         if hub.try_close() {
             return false;
         }
@@ -266,23 +339,9 @@ fn connect(hub: &Arc<Hub>) -> Outcome {
         Ok(pipeline) => pipeline,
         Err(error) => return failed(error.to_string()),
     };
-    let video_units = Arc::new(AtomicU64::new(0));
-    connect_sink(
-        &pipeline,
-        VIDEO_SINK,
-        Media::Video,
-        paced,
-        hub,
-        &video_units,
-    );
-    connect_sink(
-        &pipeline,
-        AUDIO_SINK,
-        Media::Audio,
-        paced,
-        hub,
-        &video_units,
-    );
+    let arrived = Arc::new(Arrived::default());
+    connect_sink(&pipeline, VIDEO_SINK, Media::Video, paced, hub, &arrived);
+    connect_sink(&pipeline, AUDIO_SINK, Media::Audio, paced, hub, &arrived);
     match pipeline.by_name(SOURCE) {
         Some(rtsp) => {
             *lock(&hub.audio_label) = None;
@@ -310,16 +369,19 @@ fn connect(hub: &Arc<Hub>) -> Outcome {
         }
         None => *lock(&hub.audio_label) = Some(None),
     }
-    let outcome = stream(hub, &pipeline, &video_units);
+    let outcome = stream(hub, &pipeline, &arrived);
     let _ = pipeline.set_state(gstreamer::State::Null);
     let _ = pipeline.state(Some(gstreamer::ClockTime::from_seconds(5)));
     outcome
 }
 
-fn stream(hub: &Arc<Hub>, pipeline: &gstreamer::Pipeline, video_units: &AtomicU64) -> Outcome {
-    let failed = |reason: String, units: u64| Outcome::Failed {
+fn stream(hub: &Arc<Hub>, pipeline: &gstreamer::Pipeline, arrived: &Arrived) -> Outcome {
+    // "Delivered" is video that can be used: a connection that only ever
+    // sent units without a keyframe counts towards "offline" like one that
+    // sent nothing.
+    let failed = |reason: String, keyframes: u64| Outcome::Failed {
         reason,
-        delivered: units > 0,
+        delivered: keyframes > 0,
     };
     if pipeline.set_state(gstreamer::State::Playing).is_err() {
         return failed("the camera connection would not start".into(), 0);
@@ -327,30 +389,54 @@ fn stream(hub: &Arc<Hub>, pipeline: &gstreamer::Pipeline, video_units: &AtomicU6
     let Some(bus) = pipeline.bus() else {
         return failed("the camera connection has no bus".into(), 0);
     };
-    let mut last_units = 0;
-    let mut last_progress = Instant::now();
+    let mut progress = Progress::new(Instant::now(), hub.keyframe_timeout);
     loop {
+        #[cfg(test)]
+        while super::FREEZE_HUB_THREADS.load(Ordering::SeqCst) && !hub.closed.load(Ordering::SeqCst)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        hub.beat();
         if hub.try_close() {
             return Outcome::Closed;
         }
-        let units = video_units.load(Ordering::Relaxed);
-        if units != last_units {
-            if last_units == 0 {
-                // The stream was described before its first picture.
-                lock(&hub.audio_label).get_or_insert(None);
-                hub.set_state(Phase::Streaming, 0, None, true);
+        let units = arrived.units.load(Ordering::Relaxed);
+        let keyframes = arrived.keyframes.load(Ordering::Relaxed);
+        if let Some(reason) = hub.take_reconnect() {
+            // Asked for from outside (the recording watchdog): the camera
+            // answered, so the next attempt follows at once.
+            return Outcome::Failed {
+                reason: format!("Reconnecting on request: {reason}"),
+                delivered: true,
+            };
+        }
+        if units != progress.units && progress.units == 0 {
+            // The stream was described before its first picture.
+            lock(&hub.audio_label).get_or_insert(None);
+            hub.set_state(Phase::Streaming, 0, None, true);
+        }
+        match progress.observe(units, keyframes, Instant::now()) {
+            Some(Stall::NoVideo) => {
+                return failed(
+                    if units == 0 {
+                        "No video received from camera".into()
+                    } else {
+                        "Video stopped arriving from camera".into()
+                    },
+                    keyframes,
+                );
             }
-            last_units = units;
-            last_progress = Instant::now();
-        } else if last_progress.elapsed() >= NO_FRAME_TIMEOUT {
-            return failed(
-                if units == 0 {
-                    "No video received from camera".into()
-                } else {
-                    "Video stopped arriving from camera".into()
-                },
-                units,
-            );
+            Some(Stall::NoKeyframe) => {
+                return failed(
+                    format!(
+                        "No complete picture (keyframe) from camera for {} s: \
+                         its video arrives but cannot be used",
+                        hub.keyframe_timeout.as_secs()
+                    ),
+                    keyframes,
+                );
+            }
+            None => {}
         }
         let Some(message) =
             bus.timed_pop(gstreamer::ClockTime::from_mseconds(POLL.as_millis() as u64))
@@ -361,11 +447,13 @@ fn stream(hub: &Arc<Hub>, pipeline: &gstreamer::Pipeline, video_units: &AtomicU6
             gstreamer::MessageView::Error(error) => {
                 return failed(
                     format!("{}: {}", error.error(), error.debug().unwrap_or_default()),
-                    units,
+                    keyframes,
                 );
             }
             // A file source ended, or the camera closed the stream.
-            gstreamer::MessageView::Eos(_) => return failed("Stream ended (EOS)".into(), units),
+            gstreamer::MessageView::Eos(_) => {
+                return failed("Stream ended (EOS)".into(), keyframes)
+            }
             _ => {}
         }
     }
@@ -374,6 +462,164 @@ fn stream(hub: &Arc<Hub>, pipeline: &gstreamer::Pipeline, video_units: &AtomicU6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_without_keyframes_is_a_stalled_connection() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut progress = Progress::new(start, Duration::from_secs(60));
+        // Keyframes every 2 s: healthy for as long as it lasts.
+        for second in 1..=120 {
+            assert_eq!(
+                progress.observe(second * 10, second / 2, at(second)),
+                None,
+                "second {second}"
+            );
+        }
+        // Units keep coming, 10 a second, never a keyframe again (the
+        // 2026-12-04 stream): failed once the limit passed, not before.
+        assert_eq!(progress.observe(1790, 60, at(179)), None);
+        assert_eq!(progress.observe(1800, 60, at(180)), Some(Stall::NoKeyframe));
+        // A keyframe clears it.
+        assert_eq!(progress.observe(1810, 61, at(181)), None);
+        // Nothing at all is the other failure, and it comes first.
+        assert_eq!(progress.observe(1810, 61, at(200)), None);
+        assert_eq!(progress.observe(1810, 61, at(201)), Some(Stall::NoVideo));
+    }
+
+    /// Wait for `hub`'s state to satisfy `wanted`.
+    fn hub_state(
+        subscription: &crate::streams::Subscription,
+        within: Duration,
+        wanted: impl Fn(&crate::streams::HubState) -> bool,
+    ) -> Option<crate::streams::HubState> {
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            let state = subscription.state();
+            if wanted(&state) {
+                return Some(state);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    /// The 2026-12-04 fault on a real stream: video keeps arriving, no
+    /// keyframe among it. The connection fails with the reason (and is
+    /// opened again) instead of reading "streaming" for ever.
+    #[test]
+    fn a_camera_whose_keyframes_stop_is_reconnected() {
+        use crate::streams::{Delivery, StreamHubs, SubscriberPolicy};
+        // 8 s of video with one keyframe, at the camera's pace.
+        let camera = crate::streams::testing::CameraFile::one_keyframe(200);
+        let hubs = StreamHubs::default().with_keyframe_timeout(Duration::from_secs(2));
+        let subscription = hubs
+            .subscribe(&camera.camera, SubscriberPolicy::recorder(), None)
+            .unwrap();
+        let streaming = hub_state(&subscription, Duration::from_secs(5), |state| {
+            state.phase == Phase::Streaming
+        });
+        assert!(streaming.is_some(), "the camera sends video");
+        let failed = hub_state(&subscription, Duration::from_secs(6), |state| {
+            state.phase == Phase::Retrying
+        })
+        .expect("a connection without keyframes fails");
+        let reason = failed.reason.unwrap_or_default();
+        assert!(
+            reason.contains("No complete picture (keyframe)"),
+            "{reason}"
+        );
+        assert!(failed.delivered, "it had sent a keyframe before");
+        // Every subscriber learns that what follows is a new stream.
+        let mut told = false;
+        while let Some(delivery) = subscription.recv(Duration::from_millis(100)) {
+            told |= matches!(delivery, Delivery::Discontinuity { .. });
+        }
+        assert!(told, "subscribers are told the connection was lost");
+        hubs.shutdown();
+    }
+
+    /// A hub whose thread hangs (or died) was never closed: its subscribers
+    /// waited for ever, and every new one was handed the same dead hub.
+    #[test]
+    fn a_connection_whose_thread_stopped_running_is_replaced() {
+        use crate::streams::{Delivery, StreamHubs, SubscriberPolicy};
+        let camera = crate::streams::testing::CameraFile::new(500);
+        let hubs = StreamHubs::default().with_hung_after(Duration::from_millis(500));
+        let old = hubs
+            .subscribe(&camera.camera, SubscriberPolicy::recorder(), None)
+            .unwrap();
+        assert!(hub_state(&old, Duration::from_secs(5), |state| {
+            state.phase == Phase::Streaming
+        })
+        .is_some());
+        crate::streams::FREEZE_HUB_THREADS.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(900));
+        let new = hubs.subscribe(&camera.camera, SubscriberPolicy::recorder(), None);
+        crate::streams::FREEZE_HUB_THREADS.store(false, Ordering::SeqCst);
+        let new = new.unwrap();
+        // The old hub's subscribers are let go; the new one streams.
+        assert_eq!(old.state().phase, Phase::Closed);
+        assert_eq!(hubs.open_count(), 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut units = 0;
+        while units == 0 && Instant::now() < deadline {
+            if let Some(Delivery::Unit { .. }) = new.recv(Duration::from_millis(100)) {
+                units += 1;
+            }
+        }
+        assert!(units > 0, "the new connection delivers video");
+        hubs.shutdown();
+    }
+
+    #[test]
+    fn a_connection_is_opened_again_on_request() {
+        use crate::streams::{StreamHubs, SubscriberPolicy};
+        let camera = crate::streams::testing::CameraFile::new(250);
+        let hubs = StreamHubs::default();
+        assert!(
+            !hubs.reconnect(&camera.camera, "nothing open"),
+            "asking opens nothing"
+        );
+        let subscription = hubs
+            .subscribe(&camera.camera, SubscriberPolicy::recorder(), None)
+            .unwrap();
+        assert!(hub_state(&subscription, Duration::from_secs(5), |state| {
+            state.phase == Phase::Streaming
+        })
+        .is_some());
+        assert!(hubs.reconnect(&camera.camera, "the recording is not being written"));
+        let retried = hub_state(&subscription, Duration::from_secs(3), |state| {
+            state.phase == Phase::Retrying
+        })
+        .expect("the connection is dropped");
+        assert_eq!(
+            retried.reason.as_deref(),
+            Some("Reconnecting on request: the recording is not being written")
+        );
+        assert!(
+            hub_state(&subscription, Duration::from_secs(5), |state| {
+                state.phase == Phase::Streaming
+            })
+            .is_some(),
+            "and opened again at once"
+        );
+        hubs.shutdown();
+    }
+
+    #[test]
+    fn a_stream_that_never_sent_a_keyframe_stalls_too() {
+        let start = Instant::now();
+        let mut progress = Progress::new(start, Duration::from_secs(60));
+        assert_eq!(
+            progress.observe(590, 0, start + Duration::from_secs(59)),
+            None
+        );
+        assert_eq!(
+            progress.observe(600, 0, start + Duration::from_secs(60)),
+            Some(Stall::NoKeyframe)
+        );
+    }
 
     #[test]
     fn rtsp_sources_receive_and_parse_only() {

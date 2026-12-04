@@ -56,9 +56,15 @@ pub struct Status {
     pub moved_bytes: u64,
     /// The last move that failed, and why.
     pub last_error: Option<String>,
+    /// Passes in a row that ended on a failed move (0 after one without).
+    pub failed_passes: u32,
     /// When the last pass ended (ms since the epoch).
     pub last_pass_ms: Option<i64>,
 }
+
+/// Failed passes in a row from which the archive counts as failing (a pass
+/// every five minutes: one failure can be a file in use).
+pub const FAILING_AFTER: u32 = 2;
 
 /// The archive's state, shared with the IPC (`AppState::archive`).
 #[derive(Default)]
@@ -69,6 +75,23 @@ pub struct Archive {
 }
 
 impl Archive {
+    /// Why the archive counts as failing, if it does: it cannot run as
+    /// configured, or [`FAILING_AFTER`] passes in a row ended on a failed
+    /// move (the archive drive is full, or not writable).
+    pub fn failing(&self) -> Option<String> {
+        let status = self.lock();
+        if status.state == "error" {
+            return Some(
+                status
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| "it cannot run as it is set up".to_owned()),
+            );
+        }
+        (status.failed_passes >= FAILING_AFTER)
+            .then(|| status.last_error.clone().unwrap_or_default())
+    }
+
     pub fn status(&self) -> Status {
         let status = self.lock().clone();
         if status.state.is_empty() {
@@ -277,6 +300,9 @@ pub async fn pass(state: Arc<RwLock<AppState>>) {
     status.moved_bytes += outcome.bytes;
     if outcome.error.is_some() {
         status.last_error = outcome.error;
+        status.failed_passes = status.failed_passes.saturating_add(1);
+    } else {
+        status.failed_passes = 0;
     }
     status.last_pass_ms = Some(now_ms());
 }

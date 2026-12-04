@@ -81,8 +81,14 @@ pub struct AppState {
     /// nothing more to delete (`recording::retention`): recording there stops
     /// when the disk is full, so health and diagnostics say so.
     pub cleanup_stuck: std::collections::HashSet<std::path::PathBuf>,
+    /// Cameras that keep only footage with events and whose detector has
+    /// reported nothing for a day (`recording::retention`).
+    pub detector_silent: std::collections::HashSet<CameraId>,
     /// Cameras asked to record whose location is missing, with why.
     storage_blocked: HashMap<CameraId, String>,
+    /// Where manual recordings are kept for the next start
+    /// (`recording::manual`); `None`: not kept (tests).
+    manual_recordings: Option<PathBuf>,
     /// The archive tier's mover (`recording::archive`).
     pub archive: Arc<crate::recording::archive::Archive>,
     /// Registry of per-camera renderer/decoder health counters, shared with
@@ -186,7 +192,9 @@ impl AppState {
             recording_unsupported: HashSet::new(),
             storage: Arc::default(),
             cleanup_stuck: std::collections::HashSet::new(),
+            detector_silent: std::collections::HashSet::new(),
             storage_blocked: HashMap::new(),
+            manual_recordings: None,
             archive: Arc::default(),
             stream_health: Arc::new(StreamHealthRegistry::new()),
             streams,
@@ -238,6 +246,64 @@ impl AppState {
         if self.desired_views().contains(&cam.id) {
             self.spawn_view(cam);
         }
+    }
+
+    /// Keep manual recordings in `path`, so they survive a restart.
+    pub fn keep_manual_recordings_in(&mut self, path: PathBuf) {
+        self.manual_recordings = Some(path);
+    }
+
+    /// Record `cam` because someone asked to (`recording.start`): to its
+    /// folder, only while that location is really there. The camera's ingest
+    /// is not restarted here.
+    pub fn start_manual_recording(&mut self, cam: &CameraConfig) -> Result<PathBuf, String> {
+        let storage_dir = self.local_recording_output_dir(cam);
+        let root = self.camera_storage_root(cam);
+        self.prepare_recording_dir(&root, &storage_dir)?;
+        self.recording.start(cam.id.clone(), storage_dir.clone());
+        if let Some(path) = &self.manual_recordings {
+            crate::recording::manual::remember(path, &cam.id);
+        }
+        Ok(storage_dir)
+    }
+
+    /// `cam_id` is no longer recorded by hand (stopped, or removed).
+    pub fn forget_manual_recording(&mut self, cam_id: &str) {
+        if let Some(path) = &self.manual_recordings {
+            crate::recording::manual::forget(path, cam_id);
+        }
+    }
+
+    /// At start, before the cameras': record again what was started by hand
+    /// before the recorder stopped; how many cameras.
+    pub fn restore_manual_recordings(&mut self) -> usize {
+        let Some(path) = self.manual_recordings.clone() else {
+            return 0;
+        };
+        let mut restored = 0;
+        for id in crate::recording::manual::read(&path) {
+            let Some(cam) = self.config.cameras.iter().find(|cam| cam.id == id).cloned() else {
+                crate::recording::manual::forget(&path, &id);
+                continue;
+            };
+            match self.start_manual_recording(&cam) {
+                Ok(_) => {}
+                Err(reason) => {
+                    // Still wanted: recorded once its location is back.
+                    tracing::warn!(cam_id = %id, reason = %reason, "A manual recording waits for its location");
+                    let storage_dir = self.local_recording_output_dir(&cam);
+                    self.recording.start(cam.id.clone(), storage_dir);
+                }
+            }
+            restored += 1;
+        }
+        if restored > 0 {
+            tracing::info!(
+                cameras = restored,
+                "Recording again what was started by hand"
+            );
+        }
+        restored
     }
 
     /// (Re)start the camera's encoded ingest, picking up recording changes.
@@ -311,6 +377,13 @@ impl AppState {
                     None => true,
                 }
             });
+        if recording_path.is_none() {
+            // Not recording: an earlier recording failure is no longer one.
+            self.stream_health
+                .counters_for(&cam.id)
+                .recording
+                .recovered();
+        }
         if let Some(storage_path) = recording_path {
             if crate::pipeline::builder::recording_supported(&cam.url) {
                 ingest = ingest.with_recording(
@@ -832,6 +905,89 @@ impl AppState {
         self.recording_unsupported.contains(cam_id)
     }
 
+    /// Each camera's recording status (`recording.status_all`): `idle`,
+    /// `starting`, `recording` or `failed`. "recording" is said only of a
+    /// camera whose video reaches its file: one whose recording failed and
+    /// is being retried reads `starting`, and from the third failure in a
+    /// row (or when the watchdog gave up) `failed`, even while its
+    /// connection is fine.
+    pub fn recording_statuses(&self) -> HashMap<CameraId, String> {
+        let mut map = self
+            .recording
+            .status_all_with_pipeline_states(&self.supervisor_states());
+        for cam in &self.config.cameras {
+            let status = map
+                .entry(cam.id.clone())
+                .or_insert_with(|| "idle".to_owned());
+            // Asked to record, but there is nothing compressed to keep (a
+            // V4L2 device) or nowhere to keep it: recording fails explicitly.
+            if self.recording_unsupported(&cam.id) || self.storage_blocked(&cam.id).is_some() {
+                *status = "failed".to_owned();
+            }
+        }
+        for (id, status) in &mut map {
+            if status == "idle" || status == "failed" {
+                continue;
+            }
+            match self.stream_health.counters_for(id).recording.problem() {
+                Some(problem) if problem.failed() => *status = "failed".to_owned(),
+                Some(_) if status == "recording" => *status = "starting".to_owned(),
+                _ => {}
+            }
+        }
+        map
+    }
+
+    /// Why `cam_id`'s recording is failed, when its recorder or the
+    /// watchdog said so.
+    pub fn recording_failure(&self, cam_id: &CameraId) -> Option<String> {
+        if !self.recording.wants_recording(cam_id) {
+            return None;
+        }
+        if self.recording_unsupported(cam_id) {
+            return Some("this source has no compressed video to keep".to_owned());
+        }
+        self.stream_health
+            .counters_for(cam_id)
+            .recording
+            .problem()
+            .filter(crate::recording::progress::Problem::failed)
+            .map(|problem| problem.reason)
+    }
+
+    /// What is wrong with `cam_id`'s recording although it records, if
+    /// anything (the `recording_warning` event's text).
+    pub fn recording_warning(&self, cam_id: &CameraId) -> Option<String> {
+        if self.detector_silent.contains(cam_id) {
+            return Some(
+                "only footage with events is kept, and no event was reported for 24 hours: \
+                 everything it records is being deleted. Check that its detection still works"
+                    .to_owned(),
+            );
+        }
+        self.stream_health.counters_for(cam_id).recording.warning()
+    }
+
+    /// [`Self::supervisor_states`] for readers that take `recording_ready`
+    /// as "is being recorded" (the cloud's inventory): a camera whose
+    /// recording has a problem reads `streaming`.
+    pub fn reported_states(&self) -> HashMap<CameraId, String> {
+        let mut states = self.supervisor_states();
+        for (id, state) in &mut states {
+            if state == "recording_ready"
+                && self
+                    .stream_health
+                    .counters_for(id)
+                    .recording
+                    .problem()
+                    .is_some()
+            {
+                *state = "streaming".to_owned();
+            }
+        }
+        states
+    }
+
     /// Each camera's status, from its ingest. `watch::Receiver::borrow()` is
     /// non-blocking — no risk of holding the RwLock across an await point.
     pub fn supervisor_states(&self) -> HashMap<CameraId, String> {
@@ -949,6 +1105,11 @@ impl AppState {
             .get("events")
             .filter(|v| v.is_object())
             .map(|events| crate::config::EventsConfig::changed(&self.config.events, events))
+            .transpose()?;
+        let exports = value
+            .get("exports")
+            .filter(|v| v.is_object())
+            .map(|exports| crate::config::ExportsConfig::changed(&self.config.exports, exports))
             .transpose()?;
         let video = value
             .get("video")
@@ -1077,6 +1238,10 @@ impl AppState {
             // Retention applies on the next cleanup pass; a new push port
             // when the camera-event listener next starts (recorder restart).
             self.config.events = events;
+        }
+        if let Some(exports) = exports {
+            // Applies on the next cleanup of the exports folder.
+            self.config.exports = exports;
         }
 
         let local_all_after = self.config.recording.local_all_cameras;
@@ -1498,6 +1663,54 @@ mod tests {
 
     fn init_gstreamer() {
         let _ = gstreamer::init();
+    }
+
+    /// A camera started by hand stopped being recorded after any restart of
+    /// the recorder (an update, a crash, the recorder restarting itself).
+    #[test]
+    fn a_camera_started_by_hand_records_again_after_a_restart() {
+        let root = test_config_path("manual").with_extension("");
+        let kept = root.join("state").join("manual-recordings.json");
+        let cam = camera("started-by-hand");
+        let mut cfg = AppConfig::default();
+        cfg.recording.storage_path = root.join("rec").to_string_lossy().into_owned();
+        cfg.cameras.push(cam.clone());
+
+        let mut st = app_state(cfg.clone());
+        st.keep_manual_recordings_in(kept.clone());
+        assert_eq!(
+            st.restore_manual_recordings(),
+            0,
+            "nothing started by hand yet"
+        );
+        st.start_manual_recording(&cam).unwrap();
+        assert!(st.recording.wants_recording(&cam.id));
+
+        // The recorder restarts: a new state from the same settings.
+        let mut st = app_state(cfg.clone());
+        assert!(
+            !st.recording.wants_recording(&cam.id),
+            "its settings do not record it"
+        );
+        st.keep_manual_recordings_in(kept.clone());
+        assert_eq!(st.restore_manual_recordings(), 1);
+        assert!(st.recording.wants_recording(&cam.id));
+        assert!(st.recording.has_manual_override(&cam.id));
+
+        // Stopped by hand: not started again by the next restart.
+        st.recording.stop(&cam.id);
+        st.forget_manual_recording(&cam.id);
+        let mut st = app_state(cfg.clone());
+        st.keep_manual_recordings_in(kept.clone());
+        assert_eq!(st.restore_manual_recordings(), 0);
+
+        // A camera removed meanwhile is forgotten, not an error.
+        crate::recording::manual::remember(&kept, "removed-camera");
+        let mut st = app_state(cfg);
+        st.keep_manual_recordings_in(kept.clone());
+        assert_eq!(st.restore_manual_recordings(), 0);
+        assert!(crate::recording::manual::read(&kept).is_empty());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Mount protection: a location recorded to before, whose marker is
@@ -2088,7 +2301,43 @@ mod tests {
             "recording must report 'failed' on pipeline error"
         );
 
-        // 4. Disable recording and stop the camera.
+        // 4. The camera is fine and its video does not reach a file (the
+        //    2026-12-04 fault): not "recording", whatever the pipeline said.
+        state_tx.send("recording_ready".to_owned()).unwrap();
+        let progress = std::sync::Arc::clone(&st.stream_health.counters_for(&cam_id).recording);
+        progress.failed("Recording is not being written");
+        assert_eq!(
+            st.recording_statuses().get(&cam_id).map(String::as_str),
+            Some("starting"),
+            "a recording that failed and is retried is not 'recording'"
+        );
+        assert_eq!(st.recording_failure(&cam_id), None, "still retrying");
+        assert_eq!(
+            st.reported_states().get(&cam_id).map(String::as_str),
+            Some("streaming"),
+            "the cloud is not told it records"
+        );
+        state_tx.send("streaming".to_owned()).unwrap();
+        progress.failed("Recording is not being written");
+        progress.failed("Recording is not being written");
+        assert_eq!(
+            st.recording_statuses().get(&cam_id).map(String::as_str),
+            Some("failed"),
+            "failed from the third failure in a row, with the camera streaming"
+        );
+        assert_eq!(
+            st.recording_failure(&cam_id).as_deref(),
+            Some("Recording is not being written")
+        );
+        // Writing again clears it.
+        progress.file_closed();
+        state_tx.send("recording_ready".to_owned()).unwrap();
+        assert_eq!(
+            st.recording_statuses().get(&cam_id).map(String::as_str),
+            Some("recording")
+        );
+
+        // 5. Disable recording and stop the camera.
         st.recording.stop(&cam_id);
         st.stop_supervisor(&cam_id);
         let statuses = st

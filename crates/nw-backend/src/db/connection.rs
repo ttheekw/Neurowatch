@@ -15,9 +15,53 @@ pub fn open_db() -> anyhow::Result<rusqlite::Connection> {
         .with_context(|| format!("Cannot open DB: {}", path.display()))?;
     conn.execute_batch("PRAGMA journal_mode=WAL;")
         .context("Failed to enable WAL mode")?;
+    // A write-ahead log that grew (a long indexing pass) shrinks again after
+    // the next checkpoint instead of keeping its largest size for ever.
+    conn.execute_batch(&format!("PRAGMA journal_size_limit={WAL_SIZE_LIMIT};"))
+        .context("Failed to limit the write-ahead log")?;
     crate::db::schema::apply_migrations(&conn)?;
+    if let Some((before, after)) = compact(&conn, COMPACT_ABOVE_BYTES) {
+        tracing::info!(
+            before_mb = before / (1024 * 1024),
+            after_mb = after / (1024 * 1024),
+            "Recording index compacted"
+        );
+    }
     Ok(conn)
 }
+
+/// Free space inside the database from which it is compacted at start: a
+/// quarter of the file, and at least this much. Deleted rows (events and
+/// recordings cleaned up) leave pages SQLite keeps for ever otherwise.
+const COMPACT_ABOVE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Rewrite the database without its free pages when they are a quarter of
+/// it and at least `least_bytes`; its size before and after, if it did.
+fn compact(conn: &rusqlite::Connection, least_bytes: u64) -> Option<(u64, u64)> {
+    let number = |pragma: &str| -> Option<u64> {
+        conn.query_row(&format!("PRAGMA {pragma}"), [], |row| row.get::<_, i64>(0))
+            .ok()
+            .and_then(|n| u64::try_from(n).ok())
+    };
+    let page = number("page_size")?;
+    let pages = number("page_count")?;
+    let free = number("freelist_count")?;
+    if free.saturating_mul(4) < pages || free.saturating_mul(page) < least_bytes {
+        return None;
+    }
+    if let Err(error) = conn.execute_batch("VACUUM;") {
+        // Not enough room to rewrite it, or it is in use: it works as it is.
+        tracing::warn!(%error, "Could not compact the recording index");
+        return None;
+    }
+    Some((
+        pages.saturating_mul(page),
+        number("page_count")?.saturating_mul(page),
+    ))
+}
+
+/// Largest write-ahead log kept after a checkpoint.
+const WAL_SIZE_LIMIT: u64 = 32 * 1024 * 1024;
 
 /// An empty in-memory database with the schema, private to its connection.
 /// For tests: they must never open the user's real database, and tests that
@@ -73,6 +117,34 @@ pub(crate) fn make_private_db(path: &std::path::Path) -> std::io::Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+#[cfg(test)]
+mod compact_tests {
+    /// The database was never compacted: what cleanup deleted stayed as
+    /// free pages inside the file.
+    #[test]
+    fn a_database_that_is_mostly_free_pages_is_compacted_at_start() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (x BLOB);").unwrap();
+        for _ in 0..200 {
+            conn.execute("INSERT INTO t VALUES (zeroblob(4000))", [])
+                .unwrap();
+        }
+        assert_eq!(super::compact(&conn, 1), None, "nothing free: left alone");
+        conn.execute("DELETE FROM t WHERE rowid > 20", []).unwrap();
+        assert_eq!(
+            super::compact(&conn, 64 * 1024 * 1024),
+            None,
+            "too little to be worth a rewrite"
+        );
+        let (before, after) = super::compact(&conn, 1).expect("compacted");
+        assert!(after * 2 < before, "{before} -> {after}");
+        let kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 20);
+    }
 }
 
 #[cfg(all(test, unix))]

@@ -301,6 +301,9 @@ pub fn list(conn: &Connection, filter: &Filter) -> rusqlite::Result<Vec<EventRec
              WHEN 'backup_failed' THEN 'Cloud Backup failed' \
              WHEN 'backup_stream_changed' THEN 'Backup stream changed' \
              WHEN 'plugin_lagging' THEN 'Plugin connection too slow' \
+             WHEN 'recording_warning' THEN 'Recording problem' \
+             WHEN 'archive_failed' THEN 'Archive failing' \
+             WHEN 'index_failed' THEN 'Recording index not written' \
              WHEN 'backend_started' THEN 'NeuroWatch started' \
              WHEN 'tamper' THEN 'Tampering' ELSE replace(event_type, '_', ' ') END), {mark}) > 0"
         )];

@@ -33,11 +33,16 @@ pub fn main() -> anyhow::Result<()> {
     }
     // Before any thread: glibc's malloc settings are process-wide.
     resource_limits::configure_memory();
-    tokio::runtime::Builder::new_multi_thread()
+    let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("Failed to start the async runtime")?
-        .block_on(run())
+        .block_on(run());
+    if let Err(error) = &result {
+        // Told to whoever looks (the tray, the command line), not only logged.
+        crate::start_failure::note(&format!("{error:#}"));
+    }
+    result
 }
 
 async fn run() -> anyhow::Result<()> {
@@ -50,8 +55,22 @@ async fn run() -> anyhow::Result<()> {
             .into_owned()
     }));
 
-    let cfg = crate::config::AppConfig::load_or_default(&config_path)?;
+    let cfg = crate::config::AppConfig::load_or_default(&config_path).with_context(|| {
+        format!(
+            "The settings file {} could not be read",
+            config_path.display()
+        )
+    })?;
     crate::logging::init(&cfg.debug);
+    // A panic stops the recorder (release builds abort). Its message went to
+    // standard error only: into the log too, where it is looked for.
+    crate::self_restart::note_start();
+    let default_panic = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!(panic = %info, "The backend panicked");
+        crate::start_failure::note(&info.to_string());
+        default_panic(info);
+    }));
     // First in the service log: which NeuroWatch this is (an update restarts
     // the service, so the log shows when the new version took over).
     tracing::info!(
@@ -127,6 +146,8 @@ async fn run() -> anyhow::Result<()> {
     cloud.prepare(&mut initial_state);
     let state = Arc::new(RwLock::new(initial_state));
     crate::debug_monitor::spawn(Arc::clone(&state));
+    // A recorder that is alive and stuck ends itself to be started again.
+    crate::liveness::spawn(Arc::clone(&state));
     {
         let policy_state = Arc::clone(&state);
         let mut policy_shutdown = shutdown_tx.subscribe();
@@ -175,10 +196,27 @@ async fn run() -> anyhow::Result<()> {
                 indexer.rescan_all();
             }
             was_stuck = now_stuck;
-            retention_state.write().await.cleanup_stuck = stuck;
+            {
+                let mut st = retention_state.write().await;
+                st.cleanup_stuck = stuck;
+                st.detector_silent = retention.detector_silent().clone();
+            }
             // Old events: every 10 minutes is plenty.
             if passes.is_multiple_of(20) {
                 events::prune_old(&retention_state).await;
+                // Exported clips older than the user asked to keep.
+                let keep_days = retention_state.read().await.config.exports.keep_days;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let deleted = crate::export::delete_older_than(
+                        &crate::export::default_export_dir(),
+                        keep_days,
+                        std::time::SystemTime::now(),
+                    );
+                    if deleted > 0 {
+                        tracing::info!(deleted, keep_days, "Old exported clips deleted");
+                    }
+                })
+                .await;
                 let db = Arc::clone(&retention_state.read().await.db);
                 let history = retention_state
                     .read()
@@ -236,6 +274,19 @@ async fn run() -> anyhow::Result<()> {
             Arc::clone(&hub),
             shutdown_tx.subscribe(),
         ));
+        // Every camera that should record is checked for video that reached
+        // a file, whatever its status says.
+        tokio::spawn(crate::recording::watchdog::run(
+            Arc::clone(&state),
+            shutdown_tx.clone(),
+            shutdown_tx.subscribe(),
+        ));
+        // And the process itself for memory it should not hold.
+        tokio::spawn(crate::resource_guard::run(
+            Arc::clone(&state),
+            shutdown_tx.clone(),
+            shutdown_tx.subscribe(),
+        ));
         tokio::spawn(onvif.run(Arc::clone(&state), hub, shutdown_tx.subscribe()));
         let (hub, plugins) = {
             let st = state.read().await;
@@ -264,6 +315,9 @@ async fn run() -> anyhow::Result<()> {
     // Spawn a pipeline supervisor for each configured camera
     {
         let mut st = state.write().await;
+        // What was started by hand before the recorder stopped records again.
+        st.keep_manual_recordings_in(crate::recording::manual::default_path());
+        st.restore_manual_recordings();
         for cam in &cfg.cameras {
             st.spawn_supervisor(cam);
         }
@@ -379,8 +433,18 @@ async fn run() -> anyhow::Result<()> {
     tokio::spawn(async move {
         if let Err(e) = ipc::server::run(handler, ipc_shutdown, ipc_metrics).await {
             tracing::error!(error = %e, "IPC server failed; stopping the backend");
+            crate::start_failure::note(&e.to_string());
             ipc_failure.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = ipc_stop.send(());
+        }
+    });
+
+    // Still up after a moment (the control address was bound): started.
+    let up = Arc::clone(&ipc_failed);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        if !up.load(std::sync::atomic::Ordering::SeqCst) {
+            crate::start_failure::started();
         }
     });
 

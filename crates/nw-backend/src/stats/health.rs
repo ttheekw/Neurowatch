@@ -31,6 +31,8 @@ pub struct HealthCounters {
     /// State string is small and rarely written; separate mutex avoids
     /// dragging an atomic pointer dance into the hot path.
     state: Mutex<String>,
+    /// What the camera's recording wrote (see [`crate::recording::progress`]).
+    pub recording: Arc<crate::recording::progress::Progress>,
 }
 
 impl Default for HealthCounters {
@@ -43,6 +45,7 @@ impl Default for HealthCounters {
             renderer_drops: AtomicU64::new(0),
             last_end_to_end_us: AtomicI64::new(-1),
             state: Mutex::new(String::new()),
+            recording: Arc::default(),
         }
     }
 }

@@ -291,7 +291,8 @@ fn start(cloud: Cloud, services: Services) -> RunningCloud {
                 |camera: &nw_core::camera::CameraConfig| !held.iter().any(|h| h.id == camera.id);
             let mut cameras = link::camera_inventory_with_live(
                 &all,
-                &st.supervisor_states(),
+                // "Recording" only for a camera whose video reaches its file.
+                &st.reported_states(),
                 |camera| {
                     runs(camera).then(|| {
                         codecs

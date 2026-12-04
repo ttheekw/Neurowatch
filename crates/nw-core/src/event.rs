@@ -76,12 +76,24 @@ pub enum EventKind {
     /// A plugin over the network is not getting a camera's video fast enough
     /// (the connection is too slow, so the recorder skips some of it).
     PluginLagging,
+    /// A camera is recorded, but something about its recording is wrong
+    /// (its detector reports no events while only events are kept; its
+    /// stream's format keeps changing; its timestamps do not advance). The
+    /// detail says which.
+    RecordingWarning,
+    /// The archive keeps failing: recordings due for it stay on the
+    /// recording drive, where cleanup deletes the oldest.
+    ArchiveFailed,
+    /// The recording index cannot be written (the drive holding the
+    /// recorder's data is full): new recordings do not show in playback and
+    /// cleanup does not see them.
+    IndexFailed,
     BackendStarted,
     Bookmark,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 17] = [
+    pub const ALL: [EventKind; 20] = [
         Self::Motion,
         Self::Intrusion,
         Self::LineCrossing,
@@ -97,6 +109,9 @@ impl EventKind {
         Self::BackupFailed,
         Self::BackupStreamChanged,
         Self::PluginLagging,
+        Self::RecordingWarning,
+        Self::ArchiveFailed,
+        Self::IndexFailed,
         Self::BackendStarted,
         Self::Bookmark,
     ];
@@ -126,6 +141,9 @@ impl EventKind {
             Self::BackupFailed => "backup_failed",
             Self::BackupStreamChanged => "backup_stream_changed",
             Self::PluginLagging => "plugin_lagging",
+            Self::RecordingWarning => "recording_warning",
+            Self::ArchiveFailed => "archive_failed",
+            Self::IndexFailed => "index_failed",
             Self::BackendStarted => "backend_started",
             Self::Bookmark => "bookmark",
         }

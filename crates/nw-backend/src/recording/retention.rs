@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use nw_core::camera::CameraId;
 use tokio::sync::RwLock;
 
 use crate::app_state::{expand_user_path, AppState};
@@ -25,16 +26,42 @@ const ACTIVE_SEGMENT_GRACE: Duration = Duration::from_secs(60);
 #[derive(Default)]
 pub struct Retention {
     stuck: HashSet<PathBuf>,
+    detector_silent: HashSet<CameraId>,
+}
+
+/// A camera that keeps only footage with events, whose detector reported
+/// nothing for this long, is told to the user (`recording_warning`).
+const DETECTOR_SILENT_MS: i64 = 24 * 3_600_000;
+
+/// Whether anything that detects (the camera's own events, a plugin)
+/// reported an event for `camera` since `since_ms`.
+fn detector_reported(conn: &rusqlite::Connection, camera: &str, since_ms: i64) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE camera_id = ?1 AND ts >= ?2 \
+         AND event_type IN ('motion','intrusion','line_crossing','tamper','digital_input',\
+         'camera_event','object','person','vehicle','animal'))",
+        rusqlite::params![camera, since_ms],
+        |row| row.get::<_, bool>(0),
+    )
+    // An index that cannot be read is not a silent detector.
+    .unwrap_or(true)
 }
 
 impl Retention {
     /// Locations over the threshold with nothing more to delete, after the
     /// last pass.
+    /// Cameras that keep only footage with events and whose detector has
+    /// reported nothing for a day.
+    pub fn detector_silent(&self) -> &HashSet<CameraId> {
+        &self.detector_silent
+    }
+
     pub fn stuck(&self) -> &HashSet<PathBuf> {
         &self.stuck
     }
 
     pub async fn run_once(&mut self, state: &Arc<RwLock<AppState>>) {
+        let event_days = state.read().await.config.events.retention_days;
         let (db, hub, threshold, roots, quotas, event_policies, offline, archive_quota) = {
             let st = state.read().await;
             // Nothing is cleaned up on a missing location: its files are not
@@ -101,7 +128,20 @@ impl Retention {
             let active_after = SystemTime::now() - ACTIVE_SEGMENT_GRACE;
             let now_ms = (time::OffsetDateTime::now_utc().unix_timestamp_nanos()/1_000_000) as i64;
             hub.flush();
+            // Footage with an event outlives the rest only while the event is kept.
+            let marks_since = quota::event_marks_since(event_days, now_ms);
+            let mut silent = HashSet::new();
             for (camera, settings, root, since) in event_policies {
+                // Only footage with events is kept, and the detector has said
+                // nothing for a day: everything this camera records is being
+                // deleted, which nobody was told.
+                if since.is_some_and(|since| now_ms.saturating_sub(since) >= DETECTOR_SILENT_MS)
+                    && db.lock().ok().is_some_and(|conn| {
+                        !detector_reported(&conn, &camera, now_ms - DETECTOR_SILENT_MS)
+                    })
+                {
+                    silent.insert(camera.clone());
+                }
                 let marked = db.lock().ok().and_then(|conn| {
                     crate::recording::event_retention::refresh_flags(&conn,&camera,since,settings.event_pre_sec,settings.event_post_sec,now_ms).ok()
                 }).is_some();
@@ -117,12 +157,19 @@ impl Retention {
                 }
             }
             for (cam_id, quota_bytes) in &quotas {
-                quota::enforce(&db, cam_id, *quota_bytes, Some(active_after), &offline);
+                quota::enforce(
+                    &db,
+                    cam_id,
+                    *quota_bytes,
+                    Some(active_after),
+                    &offline,
+                    marks_since,
+                );
             }
             if let Some(quota_bytes) = archive_quota {
-                quota::enforce_archive(&db, quota_bytes, &offline);
+                quota::enforce_archive(&db, quota_bytes, &offline, marks_since);
             }
-            roots
+            let passes = roots
                 .into_iter()
                 .map(|root| {
                     let pass = quota::enforce_disk_threshold(
@@ -131,14 +178,17 @@ impl Retention {
                         threshold,
                         active_after,
                         &offline,
+                        marks_since,
                         |path| storage_drives::space(&path.to_string_lossy()),
                     );
                     (root, pass)
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (passes, silent)
         })
         .await;
-        let Ok(passes) = passes else { return };
+        let Ok((passes, silent)) = passes else { return };
+        self.detector_silent = silent;
 
         for (root, pass) in passes {
             let Some(pass) = pass else {

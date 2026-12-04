@@ -35,7 +35,7 @@ pub(crate) mod testing;
 pub mod transcode;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -195,7 +195,23 @@ pub struct Hub {
     /// The registry is shutting down: close at once.
     shutdown: Arc<AtomicBool>,
     reachability: Option<Arc<Reachability>>,
+    /// Longest the camera may send video without a keyframe.
+    keyframe_timeout: Duration,
+    /// A reconnect asked for from outside, with its reason.
+    reconnect: Mutex<Option<String>>,
+    /// When the hub's thread last passed its loop
+    /// (`recording::progress::now_ms`).
+    beat_ms: AtomicU64,
+    hung_after: Duration,
 }
+
+/// A hub whose thread did not pass its loop for this long is stuck (its
+/// longest steps, connecting and stopping a pipeline, are bounded far below).
+const HUB_HUNG_AFTER: Duration = Duration::from_secs(60);
+
+/// Test switch: every hub's thread stops where it is, as a hung one does.
+#[cfg(test)]
+pub(crate) static FREEZE_HUB_THREADS: AtomicBool = AtomicBool::new(false);
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
@@ -231,6 +247,25 @@ impl Hub {
             ));
         }
         lock(&self.core).publish(unit);
+    }
+
+    /// The hub's thread is running.
+    fn beat(&self) {
+        self.beat_ms
+            .store(crate::recording::progress::now_ms(), Ordering::Relaxed);
+    }
+
+    /// Whether the hub's thread stopped running without closing the hub (it
+    /// hangs, or it died): nobody would ever get a unit from it again.
+    fn hung(&self) -> bool {
+        let last = self.beat_ms.load(Ordering::Relaxed);
+        crate::recording::progress::now_ms().saturating_sub(last)
+            >= self.hung_after.as_millis() as u64
+    }
+
+    /// The reconnect asked for since the last call, if any.
+    fn take_reconnect(&self) -> Option<String> {
+        lock(&self.reconnect).take()
     }
 
     fn leave(&self, id: u64) {
@@ -335,6 +370,10 @@ pub struct StreamHubs {
     formats: Arc<Mutex<HashMap<SourceKey, VideoFormat>>>,
     /// H.265 streams transcoded for browsers (see [`transcode`]).
     transcodes: Arc<transcode::Registry>,
+    /// Instead of [`source::KEYFRAME_TIMEOUT`] (tests).
+    keyframe_timeout: Option<Duration>,
+    /// Instead of [`HUB_HUNG_AFTER`] (tests).
+    hung_after: Option<Duration>,
 }
 
 impl StreamHubs {
@@ -441,8 +480,19 @@ impl StreamHubs {
         if self.shutdown.load(Ordering::SeqCst) {
             return Err("shutting down".into());
         }
-        let hub = match hubs.get(&key) {
-            Some(hub) if !hub.closed.load(Ordering::SeqCst) => Arc::clone(hub),
+        let existing = hubs.get(&key).cloned();
+        if let Some(stuck) = existing
+            .as_ref()
+            .filter(|hub| !hub.closed.load(Ordering::SeqCst) && hub.hung())
+        {
+            // Its subscribers waited for ever, each looking healthy, and a
+            // new one was handed the same dead connection.
+            tracing::error!(cam_id = %camera.id, "A camera connection stopped running; opening a new one");
+            hubs.remove(&key);
+            stuck.close_now();
+        }
+        let hub = match existing {
+            Some(hub) if !hub.closed.load(Ordering::SeqCst) => hub,
             _ => {
                 let hub = Arc::new(Hub {
                     key: key.clone(),
@@ -463,6 +513,10 @@ impl StreamHubs {
                     closed: AtomicBool::new(false),
                     shutdown: Arc::clone(&self.shutdown),
                     reachability,
+                    keyframe_timeout: self.keyframe_timeout.unwrap_or(source::KEYFRAME_TIMEOUT),
+                    reconnect: Mutex::new(None),
+                    beat_ms: AtomicU64::new(crate::recording::progress::now_ms()),
+                    hung_after: self.hung_after.unwrap_or(HUB_HUNG_AFTER),
                 });
                 let runner = Arc::clone(&hub);
                 std::thread::Builder::new()
@@ -478,6 +532,34 @@ impl StreamHubs {
         *lock(&hub.idle) = None;
         drop(hubs);
         Ok(Subscription { hub, id, queue })
+    }
+
+    /// Drop and open again `camera`'s connection (its `url`), if one is
+    /// open: every subscriber sees a discontinuity and then the new stream,
+    /// with a new parser. For a connection that delivers video nothing can
+    /// use; `false` when none is open.
+    pub fn reconnect(&self, camera: &CameraConfig, reason: &str) -> bool {
+        let hubs = lock(&self.hubs);
+        match hubs.get(&SourceKey::of(camera)) {
+            Some(hub) if !hub.closed.load(Ordering::SeqCst) => {
+                *lock(&hub.reconnect) = Some(reason.to_owned());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_hung_after(mut self, limit: Duration) -> Self {
+        self.hung_after = Some(limit);
+        self
+    }
+
+    /// A shorter keyframe limit than a camera gets (tests).
+    #[cfg(test)]
+    pub(crate) fn with_keyframe_timeout(mut self, limit: Duration) -> Self {
+        self.keyframe_timeout = Some(limit);
+        self
     }
 
     /// Open camera connections.

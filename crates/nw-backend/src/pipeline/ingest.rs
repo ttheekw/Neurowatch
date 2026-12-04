@@ -23,6 +23,13 @@
 //! Published status keeps the camera status contract: `connecting`,
 //! `streaming`, `recording_ready` (a recording segment is open),
 //! `reconnecting`, and `offline` from the third consecutive failure on.
+//!
+//! The status is the camera's. Whether its video reaches a file is reported
+//! apart, in [`crate::recording::progress`]: every buffer written, every
+//! file opened and completed, and each failure of the recording itself (the
+//! drive, a writer that takes video and writes nothing). Such a failure
+//! leaves the camera `streaming` and makes its recording `failed` from the
+//! third in a row.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,9 +47,16 @@ use super::supervisor::{
     resolution_from_structure, retry_delay, StreamInfo, NO_FRAME_TIMEOUT, OFFLINE_AFTER_FAILURES,
     UNAUTHORIZED,
 };
+use crate::recording::progress::{Progress, WriteWatch};
 use crate::stats::HealthCounters;
 
 mod shared;
+
+/// Longest a recording may take video in while nothing reaches its file.
+/// Longer than the longest wait for a keyframe (the camera connection's
+/// `KEYFRAME_TIMEOUT`, which asserts it): a run's first write waits for its
+/// first group of pictures to end.
+pub(crate) const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// How often a camera that nobody records is asked to describe its stream.
 pub const METADATA_INTERVAL: Duration = Duration::from_secs(30);
@@ -62,6 +76,11 @@ enum Attempt {
     Failed {
         reason: String,
         delivered: bool,
+    },
+    /// The recording itself failed while the camera delivered video: the
+    /// drive, or a writer that takes video in and writes nothing.
+    RecordingFailed {
+        reason: String,
     },
 }
 
@@ -95,6 +114,18 @@ pub struct IngestSupervisor {
     hubs: Arc<crate::streams::StreamHubs>,
     /// Record through the shared connection (else a dedicated one).
     shared: bool,
+    /// A run without sound is not restarted to pick sound up before this.
+    sound_retry_at: Instant,
+    /// The camera's timestamps do not advance: runs are stamped by arrival.
+    stamp_by_arrival: bool,
+    /// When the stream's format changed lately (a format that keeps changing).
+    format_changes: std::collections::VecDeque<Instant>,
+    /// The warning last reported about this recording.
+    warned: Option<String>,
+    /// What the recording wrote, for the status and the watchdog.
+    progress: Arc<Progress>,
+    /// Instead of [`WRITE_STALL_TIMEOUT`] (tests).
+    write_stall: Duration,
 }
 
 impl IngestSupervisor {
@@ -124,7 +155,19 @@ impl IngestSupervisor {
             segment_opened: false,
             hubs: Arc::default(),
             shared: crate::streams::enabled(),
+            sound_retry_at: Instant::now(),
+            stamp_by_arrival: false,
+            format_changes: std::collections::VecDeque::new(),
+            warned: None,
+            progress: Arc::default(),
+            write_stall: WRITE_STALL_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    fn with_write_stall(mut self, limit: Duration) -> Self {
+        self.write_stall = limit;
+        self
     }
 
     #[cfg(test)]
@@ -146,6 +189,7 @@ impl IngestSupervisor {
     }
 
     pub fn with_health_counters(mut self, counters: Arc<HealthCounters>) -> Self {
+        self.progress = Arc::clone(&counters.recording);
         self.health = Some(counters);
         self
     }
@@ -202,6 +246,12 @@ impl IngestSupervisor {
                     if delivered && !storage {
                         self.failures = 0;
                     }
+                    if storage {
+                        self.progress
+                            .failed(&super::supervisor::storage_failure_text(
+                                &super::sanitize_credentials(&reason),
+                            ));
+                    }
                     let attempt = self.failures;
                     self.failures = self.failures.saturating_add(1);
                     let status = self.failed_status(&reason);
@@ -214,6 +264,26 @@ impl IngestSupervisor {
                         (retry_delay(attempt, &reason, &self.cam_id), true)
                     }
                 }
+                Attempt::RecordingFailed { reason } => {
+                    let reason = super::sanitize_credentials(&reason);
+                    let storage = super::supervisor::storage_write_failed(&reason);
+                    let failures = self.progress.failed(&if storage {
+                        super::supervisor::storage_failure_text(&reason)
+                    } else {
+                        reason.clone()
+                    });
+                    tracing::warn!(cam_id = %self.cam_id, attempt = failures, reason = %reason, "Recording attempt failed");
+                    // The camera delivered video: its status is not the
+                    // recording's, and its answering must not end the wait.
+                    self.publish_state("streaming");
+                    self.notify_state("streaming", Some(&reason));
+                    let wait = if storage {
+                        super::supervisor::STORAGE_RETRY
+                    } else {
+                        retry_delay(failures.saturating_sub(1), &reason, &self.cam_id)
+                    };
+                    (wait, false)
+                }
             };
             if !self.rest(wait, after_failure) {
                 break;
@@ -223,8 +293,62 @@ impl IngestSupervisor {
         tracing::info!(cam_id = %self.cam_id, "Ingest stopped");
     }
 
+    /// Whether to stop. Every loop of the recorder asks this, so it is also
+    /// its heartbeat: a thread that hangs stops asking.
     fn stopped(&self) -> bool {
+        self.progress.beat();
         *self.stop_rx.borrow() || self.stop_rx.has_changed().is_err()
+    }
+
+    /// Count each buffer that reaches a segment file of `pipeline`. The
+    /// writer announces every file sink it makes (one per segment).
+    fn count_written(&self, pipeline: &gstreamer::Pipeline) {
+        let Some(writer) = pipeline.by_name(builder::RECORDING_MUX) else {
+            return;
+        };
+        let progress = Arc::clone(&self.progress);
+        writer.connect("sink-added", false, move |values| {
+            let sink = values.get(1)?.get::<gstreamer::Element>().ok()?;
+            let pad = sink.static_pad("sink")?;
+            let progress = Arc::clone(&progress);
+            pad.add_probe(
+                gstreamer::PadProbeType::BUFFER | gstreamer::PadProbeType::BUFFER_LIST,
+                move |_, _| {
+                    progress.wrote();
+                    gstreamer::PadProbeReturn::Ok
+                },
+            );
+            None
+        });
+    }
+
+    /// A message from the segment writer: a file opened or was completed.
+    /// `true` when it was the run's first file.
+    fn segment_message(&mut self, element: &gstreamer::message::Element, open: bool) -> bool {
+        match element.structure().map(|s| s.name().as_str()) {
+            Some("splitmuxsink-fragment-opened") => {
+                self.progress.file_opened();
+                if !open {
+                    self.segment_opened = true;
+                    tracing::info!(cam_id = %self.cam_id, "Recording segment opened");
+                    return true;
+                }
+            }
+            Some("splitmuxsink-fragment-closed") => self.progress.file_closed(),
+            _ => {}
+        }
+        false
+    }
+
+    /// The failure of a run whose video no longer reaches its file.
+    fn write_stalled(&self) -> Attempt {
+        Attempt::RecordingFailed {
+            reason: format!(
+                "Recording is not being written: the camera's video arrives and \
+                 nothing reached the file for {} s",
+                self.write_stall.as_secs()
+            ),
+        }
     }
 
     /// Sleep for `wait` in slices; `false` once stopped. A backoff after a
@@ -341,7 +465,13 @@ impl IngestSupervisor {
             }
             Err(error) => failed(error.to_string()),
         };
-        if with_audio && !self.segment_opened && matches!(attempt, Attempt::Failed { .. }) {
+        if with_audio
+            && !self.segment_opened
+            && matches!(
+                attempt,
+                Attempt::Failed { .. } | Attempt::RecordingFailed { .. }
+            )
+        {
             self.audio_failed = true;
             tracing::warn!(cam_id = %self.cam_id, "Recording with audio did not start; recording video only");
         }
@@ -385,6 +515,7 @@ impl IngestSupervisor {
             };
         };
         let units = self.count_at_tap(&tap);
+        self.count_written(pipeline);
         warn_when_the_writer_falls_behind(pipeline, &self.cam_id);
         let outcome = self.watch_recording(pipeline, &tap, &units);
         let _ = pipeline.set_state(gstreamer::State::Null);
@@ -437,12 +568,21 @@ impl IngestSupervisor {
         let mut info_complete = false;
         let mut last_units = 0;
         let mut last_progress = Instant::now();
+        let mut writes = WriteWatch::new(self.write_stall, self.progress.written());
         loop {
             if self.stopped() {
                 finalize(pipeline, &self.cam_id);
                 return Attempt::Stopped;
             }
             let delivered = units.load(Ordering::Relaxed);
+            let now = Instant::now();
+            if writes.stalled(delivered, self.progress.written(), now) {
+                finalize(pipeline, &self.cam_id);
+                return self.write_stalled();
+            }
+            if writes.recovered(now) {
+                self.progress.recovered();
+            }
             if delivered != last_units {
                 if last_units == 0 {
                     self.failures = 0;
@@ -491,19 +631,16 @@ impl IngestSupervisor {
                     // closed the stream (it reconnects with backoff).
                     return failed("Stream ended (EOS)", units);
                 }
+                // A file opened or was completed; the guard is true for the
+                // run's first file.
                 gstreamer::MessageView::Element(element)
-                    if !segment_open
-                        && element
-                            .structure()
-                            .is_some_and(|s| s.name() == "splitmuxsink-fragment-opened") =>
+                    if self.segment_message(element, segment_open) =>
                 {
                     segment_open = true;
-                    self.segment_opened = true;
                     if last_units > 0 {
                         self.publish_state("recording_ready");
                         self.notify_state("recording_ready", None);
                     }
-                    tracing::info!(cam_id = %self.cam_id, "Recording segment opened");
                 }
                 _ => {}
             }
@@ -1089,6 +1226,211 @@ mod tests {
             (started_ms..started_ms + 3000).contains(&first_picture_ms),
             "the first picture is placed when it arrived: {first_picture_ms} vs start {started_ms}"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Every status the ingest announced, with its reason.
+    #[derive(Default)]
+    struct Announced(Mutex<Vec<(String, Option<String>)>>);
+
+    impl EventBus for Announced {
+        fn publish(&self, event: NeuroEvent) {
+            if let NeuroEvent::PipelineState { state, detail, .. } = event {
+                self.0.lock().unwrap().push((state, detail));
+            }
+        }
+    }
+
+    fn start_with(
+        bus: Arc<dyn EventBus>,
+        supervisor: impl FnOnce(IngestSupervisor) -> IngestSupervisor,
+        camera: CameraConfig,
+    ) -> Harness {
+        let (stop, stop_rx) = watch::channel(false);
+        let (state_tx, states) = watch::channel(String::new());
+        let (info_tx, infos) = watch::channel(StreamInfo::default());
+        let ingest = supervisor(IngestSupervisor::new(
+            camera, bus, stop_rx, state_tx, info_tx,
+        ));
+        Harness {
+            stop,
+            states,
+            infos,
+            task: std::thread::spawn(move || ingest.run()),
+        }
+    }
+
+    fn recordings_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("nw-{name}-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn wait_until(within: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// The 2026-12-04 incident, first half: a camera is being recorded and
+    /// its keyframes stop while video keeps arriving. It read
+    /// "recording_ready" for six hours. Now its connection fails with the
+    /// reason within the keyframe limit, and the status follows.
+    #[test]
+    fn a_camera_whose_keyframes_stop_no_longer_reads_recording() {
+        // Keyframes every second for 3 s, then 10 s of video with none.
+        let camera = crate::streams::testing::CameraFile::keyframes_stop(75, 250);
+        let dir = recordings_dir("keyframes-stop");
+        let hubs = Arc::new(
+            crate::streams::StreamHubs::default().with_keyframe_timeout(Duration::from_secs(2)),
+        );
+        let announced = Arc::new(Announced::default());
+        let bus: Arc<dyn EventBus> = announced.clone();
+        let health = Arc::new(HealthCounters::default());
+        let recorder = start_with(
+            bus,
+            |s| {
+                s.with_recording(dir.to_string_lossy().into(), 1)
+                    .with_stream_hubs(Arc::clone(&hubs))
+                    .with_health_counters(Arc::clone(&health))
+                    .with_shared_connection(true)
+            },
+            camera.camera.clone(),
+        );
+        assert!(wait_for(
+            &recorder.states,
+            "recording_ready",
+            Duration::from_secs(10)
+        ));
+        assert!(
+            wait_until(Duration::from_secs(4), || health.recording.written() > 0),
+            "the pictures with keyframes reach the file"
+        );
+        // The keyframes stop 3 s in; the video goes on until 13 s.
+        assert!(
+            wait_for(&recorder.states, "reconnecting", Duration::from_secs(7)),
+            "status stayed {:?}",
+            recorder.states.borrow().as_str()
+        );
+        let reasons: Vec<String> = announced
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(_, detail)| detail.clone())
+            .collect();
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason.contains("No complete picture (keyframe)")),
+            "{reasons:?}"
+        );
+        recorder.stop.send(true).unwrap();
+        recorder.task.join().unwrap();
+        hubs.shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The incident's second half: the segment writer takes the camera's
+    /// video in and writes nothing (here: one keyframe, so its first group
+    /// of pictures never ends; the writer holds every unit in a queue
+    /// without a limit). The run fails with the reason instead of holding
+    /// video for ever; the camera itself stays "streaming", and from the
+    /// third failure in a row its recording counts as failed.
+    #[test]
+    fn a_recording_that_writes_nothing_fails_with_the_reason() {
+        let camera = crate::streams::testing::CameraFile::one_keyframe(500);
+        let dir = recordings_dir("write-stall");
+        let hubs = Arc::new(crate::streams::StreamHubs::default());
+        let health = Arc::new(HealthCounters::default());
+        let recorder = start(
+            |s| {
+                s.with_recording(dir.to_string_lossy().into(), 1)
+                    .with_stream_hubs(Arc::clone(&hubs))
+                    .with_health_counters(Arc::clone(&health))
+                    .with_shared_connection(true)
+                    .with_write_stall(Duration::from_secs(1))
+            },
+            camera.camera.clone(),
+        );
+        assert!(
+            wait_until(Duration::from_secs(8), || health
+                .recording
+                .problem()
+                .is_some()),
+            "the run fails: status {:?}",
+            recorder.states.borrow().as_str()
+        );
+        let problem = health.recording.problem().unwrap();
+        assert!(
+            problem.reason.contains("Recording is not being written"),
+            "{problem:?}"
+        );
+        assert!(!problem.failed(), "one failure is a retry");
+        // Ending the run lets the writer finish: the video it held is kept.
+        assert!(
+            wait_until(Duration::from_secs(3), || health.recording.written() > 0),
+            "what the writer held reaches the file when the run ends"
+        );
+        assert_eq!(
+            recorder.states.borrow().as_str(),
+            "streaming",
+            "the camera delivers video: it is not offline"
+        );
+        // It keeps failing the same way: the recording is failed, the camera not.
+        assert!(
+            wait_until(Duration::from_secs(15), || health
+                .recording
+                .problem()
+                .is_some_and(|p| p.failed())),
+            "{:?}",
+            health.recording.problem()
+        );
+        assert_ne!(recorder.states.borrow().as_str(), "offline");
+        assert_ne!(recorder.states.borrow().as_str(), "recording_ready");
+        recorder.stop.send(true).unwrap();
+        recorder.task.join().unwrap();
+        hubs.shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A healthy recording reports what it writes, and a file completed
+    /// clears earlier failures.
+    #[test]
+    fn a_recording_reports_what_reaches_its_file() {
+        let camera = crate::streams::testing::CameraFile::new(150);
+        let dir = recordings_dir("progress");
+        let hubs = Arc::new(crate::streams::StreamHubs::default());
+        let health = Arc::new(HealthCounters::default());
+        health.recording.failed("an earlier failure");
+        let recorder = start(
+            |s| {
+                s.with_recording(dir.to_string_lossy().into(), 1)
+                    .with_stream_hubs(Arc::clone(&hubs))
+                    .with_health_counters(Arc::clone(&health))
+                    .with_shared_connection(true)
+            },
+            camera.camera.clone(),
+        );
+        assert!(wait_for(
+            &recorder.states,
+            "recording_ready",
+            Duration::from_secs(10)
+        ));
+        assert!(wait_until(Duration::from_secs(5), || {
+            health.recording.written() > 20
+        }));
+        assert!(health.recording.files_opened() >= 1);
+        assert!(health.recording.since_write().unwrap() < Duration::from_secs(2));
+        assert!(health.recording.since_beat().unwrap() < Duration::from_secs(1));
+        recorder.stop.send(true).unwrap();
+        recorder.task.join().unwrap();
+        hubs.shutdown();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
