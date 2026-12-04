@@ -420,6 +420,7 @@ def _parser() -> argparse.ArgumentParser:
 def _start_headless_service(say: Callable[[str], None], *, autostart: bool) -> int:
     """Start (or switch) the background service in headless mode; 0 when it
     runs, else an exit code."""
+    from neurowatch.service.failure import with_reason
     from neurowatch.service.manager import (
         HEADLESS,
         ServiceController,
@@ -443,7 +444,9 @@ def _start_headless_service(say: Callable[[str], None], *, autostart: bool) -> i
         say(f"The NeuroWatch service did not start: {error}")
         return 1
     if not running:
-        say(f"The NeuroWatch service did not start in time; see {log_path('service')}")
+        say(
+            with_reason(f"The NeuroWatch service did not start in time; see {log_path('service')}.")
+        )
         return 1
     info = service.describe()
     if info["starts_at_boot"]:
@@ -530,11 +533,15 @@ def print_events(
 
 
 def _unreachable(exc: Exception) -> str:
+    from neurowatch.service.failure import start_failure
+
     detail = str(exc).removeprefix("Backend not reachable: ")
-    return (
+    message = (
         f"Backend not reachable ({detail}). Is NeuroWatch running? "
         "Open NeuroWatch, or start it with: neurowatch service start"
     )
+    reason = start_failure()
+    return f"{message}\nNeuroWatch could not start: {reason}" if reason else message
 
 
 def main(argv: list[str] | None = None, out: TextIO = sys.stdout) -> int:

@@ -33,6 +33,9 @@ KIND_CHOICES: tuple[tuple[str, str], ...] = (
     ("backup_failed", "Cloud Backup failed"),
     ("backup_stream_changed", "Backup stream changed"),
     ("plugin_lagging", "Plugin connection too slow"),
+    ("recording_warning", "Recording problem"),
+    ("archive_failed", "Archive failing"),
+    ("index_failed", "Recording index not written"),
     ("bookmark", "Bookmark added"),
     ("backend_started", "Recorder started"),
 )

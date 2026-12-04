@@ -34,8 +34,9 @@ from neurowatch.models.camera import connection_status
 from neurowatch.models.plugins import offline_plugin_names
 from neurowatch.models.video_decoder import DRIVER_MISSING_TITLE, acceleration_notice
 from neurowatch.service import probe
+from neurowatch.service.failure import start_failure, with_reason
 from neurowatch.service.lock import InstanceLock
-from neurowatch.service.manager import ServiceController
+from neurowatch.service.manager import ServiceController, process_alive
 from neurowatch.service.paths import IS_WINDOWS, lock_path, log_path, service_endpoint, ui_command
 from neurowatch.theme import app_icon, apply_app_theme, icon_path, menu_stylesheet
 from neurowatch.utils.threads import Worker
@@ -106,6 +107,11 @@ class ServiceStatus:
     version: str = ""
     uptime_sec: int = 0
     problems: tuple[Problem, ...] = ()
+    # Why the recorder could not start (stopped service only).
+    start_failure: str = ""
+    # The recorder runs, and the supervisor that would start it again after a
+    # crash is gone (``system.status`` ``supervisor_pid`` no longer runs).
+    unsupervised: bool = False
 
     @property
     def state(self) -> str:
@@ -131,6 +137,11 @@ class ServiceStatus:
         uptime: a tooltip re-set while shown redraws, and would flicker
         under the mouse."""
         if not self.running:
+            if self.start_failure:
+                return [
+                    "Stopped — cameras are not recording",
+                    f"NeuroWatch could not start: {self.start_failure}",
+                ]
             return ["Stopped — cameras are not recording"]
         lines = ["Running" + (f" · {self.site}" if self.site else "")]
         if self.cameras:
@@ -177,6 +188,11 @@ def _plural(count: int, noun: str) -> str:
     return f"{count} {noun}{'' if count == 1 else 's'}"
 
 
+# One restart is an update or a setting; this many in ten minutes is a
+# recorder that keeps stopping (it was started again for ever, unsaid).
+RESTARTS_WORTH_SAYING = 3
+
+
 def find_problems(
     *,
     cameras: int,
@@ -185,13 +201,19 @@ def find_problems(
     performance: Any,
     plugins_offline: Sequence[str] = (),
     acceleration: object = None,
+    recent_restarts: int = 0,
 ) -> tuple[Problem, ...]:
-    """What needs attention: cameras offline, recordings that failed,
+    """What needs attention: a recorder that keeps restarting
+    (``system.status`` ``recent_restarts``), cameras offline, recordings that failed,
     analytics plugins that stopped answering (by name), diagnostics
     warnings, and a graphics card that cannot decode for want of its driver
     (``acceleration``: ``system.status`` ``video_acceleration``). The cloud
     adds its own (see ``read_status``)."""
     problems: list[Problem] = []
+    if recent_restarts >= RESTARTS_WORTH_SAYING:
+        label = f"NeuroWatch restarted {recent_restarts} times in the last 10 minutes"
+        why = "recording is interrupted each time. The service log says why."
+        problems.append(Problem(label, f"{label}: {why}"))
     offline = cameras - online
     if offline > 0:
         problems.append(Problem(f"{_plural(offline, 'camera')} offline"))
@@ -215,14 +237,20 @@ def find_problems(
     return tuple(problems)
 
 
+def _count(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
 def read_status(
-    request: Callable[..., Any] = probe.request, endpoint: str | None = None
+    request: Callable[..., Any] = probe.request,
+    endpoint: str | None = None,
+    alive: Callable[[int], bool] = process_alive,
 ) -> ServiceStatus:
     """Ask the backend for everything the tray shows (quietly when stopped)."""
     target = endpoint or service_endpoint()
     system = request("system.status", endpoint=target, timeout=1.5)
     if not isinstance(system, Mapping) or system.get("status") != "running":
-        return ServiceStatus(running=False)
+        return ServiceStatus(running=False, start_failure=start_failure() or "")
     states = request("camera.status_all", endpoint=target, timeout=1.5)
     recording = request("recording.status_all", endpoint=target, timeout=1.5)
     performance = request("stats.get_performance", endpoint=target, timeout=1.5)
@@ -251,6 +279,8 @@ def read_status(
         decoder=str(decoder),
         version=str(system.get("version") or ""),
         uptime_sec=int(system.get("uptime_sec") or 0),
+        unsupervised=_count(system.get("supervisor_pid")) > 0
+        and not alive(_count(system.get("supervisor_pid"))),
         problems=find_problems(
             cameras=cameras,
             online=online,
@@ -258,6 +288,7 @@ def read_status(
             performance=performance,
             plugins_offline=plugins_offline,
             acceleration=acceleration,
+            recent_restarts=_count(system.get("recent_restarts")),
         )
         + tuple(extra_problems),
     )
@@ -384,6 +415,8 @@ class TrayApp(QObject):
 
         self._worker = _StatusWorker(read or read_status, self)
         self._worker.status_read.connect(self.show_status)
+        self._worker.status_read.connect(self._keep_supervised)
+        self._supervision_restored = False
         # Alerts for "This computer": shown as system notifications.
         self._alerts = alerts or AlertFeedWorker()
         self._alerts.alert.connect(self.show_alert)
@@ -465,6 +498,20 @@ class TrayApp(QObject):
     def status(self) -> ServiceStatus:
         return self._status
 
+    def _keep_supervised(self, status: ServiceStatus) -> None:
+        """A recorder whose supervisor died keeps recording, but its next crash
+        would be its last: nothing would start it again. Restart the service
+        once, which starts both again (a few seconds without recording now,
+        instead of none at all after a crash)."""
+        if not status.running or not status.unsupervised:
+            self._supervision_restored = False
+            return
+        if self._supervision_restored or self._busy is not None:
+            return
+        self._supervision_restored = True
+        logger.warning("The recorder's supervisor is gone; restarting the service")
+        self.run_action("restart")
+
     # -- actions -------------------------------------------------------
 
     def run_action(self, action: str) -> None:
@@ -487,7 +534,7 @@ class TrayApp(QObject):
             logger.warning("Service %s did not complete", action)
             self.icon.showMessage(
                 "NeuroWatch",
-                f"The service did not {action}. Log: {log_path('service')}",
+                with_reason(f"The service did not {action}. Log: {log_path('service')}"),
                 QSystemTrayIcon.MessageIcon.Warning,
             )
         self.show_status(self._status)

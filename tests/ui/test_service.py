@@ -411,6 +411,46 @@ def test_no_autostart_registers_nothing(tmp_path, packaged) -> None:
     assert not controller.starts_at_login()
 
 
+def test_a_detached_service_keeps_its_log_within_a_size_limit(tmp_path, packaged) -> None:
+    """2026-12-04: on Windows the service log was the backend's redirected output,
+    appended to for ever (2.5 GB). The backend now writes ``service.log`` itself,
+    rotated by size; the redirect only catches what is printed outside the log (a
+    crash before it is set up) and is set aside once it has grown."""
+    from neurowatch.service import manager
+    from neurowatch.service.paths import log_path
+
+    systemctl, backend = FakeSystemctl(available=False), FakeBackend()
+    logs: list[Path] = []
+    controller, spawned = _controller(tmp_path, systemctl, backend)
+    spawn = controller._spawn
+
+    def recording_spawn(command: ServiceCommand, log: Path) -> None:
+        logs.append(log)
+        spawn(command, log)
+
+    controller._spawn = recording_spawn
+    console = log_path("service-console")
+    console.write_bytes(b"x" * (manager.CONSOLE_LOG_MAX_BYTES + 1))
+
+    assert controller.ensure_running(autostart=False)
+
+    assert spawned[0].env["NW_SERVICE_LOG_FILE"] == str(log_path("service"))
+    assert logs == [console], "the redirect is not the service log"
+    assert not console.exists() or console.stat().st_size == 0, "started afresh"
+    older = console.with_name(console.name + ".1")
+    assert older.stat().st_size == manager.CONSOLE_LOG_MAX_BYTES + 1, "the last one is kept"
+
+
+def test_a_small_console_capture_is_kept_across_starts(tmp_path, packaged) -> None:
+    from neurowatch.service import manager
+    from neurowatch.service.paths import log_path
+
+    console = log_path("service-console")
+    console.write_text("thread 'main' panicked\n")
+    assert manager.console_log() == console
+    assert console.read_text() == "thread 'main' panicked\n", "evidence of the last crash stays"
+
+
 def test_a_running_service_is_not_started_again(tmp_path, packaged) -> None:
     systemctl, backend = FakeSystemctl(), FakeBackend(running=True)
     controller, spawned = _controller(tmp_path, systemctl, backend)

@@ -677,6 +677,26 @@ class LoginItems:
         return str(value)
 
 
+# The largest capture of a detached service's raw output kept across a start.
+CONSOLE_LOG_MAX_BYTES = 1024 * 1024
+
+
+def console_log() -> Path:
+    """Where a detached service's standard output and error go: what is printed
+    outside its log (a crash before the log is set up, a library's own messages).
+    The backend writes ``service.log`` itself, rotated by size
+    (``NW_SERVICE_LOG_FILE``); a redirect of everything into one file, appended to
+    for ever, reached 2.5 GB on a Windows recorder (2026-12-04). A capture that has
+    grown is set aside as ``.1`` (one kept) before the next start."""
+    path = log_path("service-console")
+    try:
+        if path.stat().st_size > CONSOLE_LOG_MAX_BYTES:
+            os.replace(path, path.with_name(path.name + ".1"))
+    except OSError:
+        pass  # none yet, or still held by a running service: appended to
+    return path
+
+
 def spawn_detached(command: ServiceCommand, log_file: Path) -> subprocess.Popen[Any]:
     """Start ``command`` so it outlives this process and its terminal."""
     env = {**os.environ, **command.env}
@@ -991,7 +1011,13 @@ class ServiceController:
         log = log_path("service")
         logger.info("Starting NeuroWatch service: %s (log %s)", shlex.join(command.argv), log)
         self._started_at = time.time()
-        self._process = self._spawn(command, log)
+        if command.dev:
+            # A checkout: the dev supervisor's build output is the log.
+            self._process = self._spawn(command, log)
+            return
+        # The backend writes its log itself, within a size limit.
+        command = replace(command, env={**command.env, "NW_SERVICE_LOG_FILE": str(log)})
+        self._process = self._spawn(command, console_log())
 
     def _start_timeout(self) -> float:
         return DEV_START_TIMEOUT_S if source_root() is not None else START_TIMEOUT_S

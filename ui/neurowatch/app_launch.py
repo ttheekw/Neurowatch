@@ -29,6 +29,7 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication
 
 from neurowatch.service import probe
+from neurowatch.service.failure import with_reason
 from neurowatch.service.lock import InstanceLock
 from neurowatch.service.manager import DESKTOP, ServiceController, ServiceError, running_mode
 from neurowatch.service.paths import IS_WINDOWS, dev_mode, lock_path, log_path, python_command
@@ -160,7 +161,7 @@ def ensure_service(
         QApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 30)
     ok, error = worker.result
     if not ok and not error:
-        error = f"It did not answer in time. Log: {log_path('service')}"
+        error = with_reason(f"It did not answer in time. Log: {log_path('service')}")
     return ok, error
 
 

@@ -21,6 +21,7 @@ import logging
 import sys
 from dataclasses import replace
 
+from neurowatch.service.failure import start_failure, with_reason
 from neurowatch.service.manager import DESKTOP, HEADLESS, ServiceController, ServiceError
 from neurowatch.service.paths import log_path, source_root
 from neurowatch.service.startup import load_prefs, save_prefs
@@ -80,7 +81,7 @@ def _run(service: ServiceController, args: argparse.Namespace) -> int:
         if service.ensure_running(autostart=autostart, mode=args.mode):
             print(f"NeuroWatch service is running ({service.endpoint})")
             return 0
-        print(f"NeuroWatch service did not start; see {log_path('service')}", file=sys.stderr)
+        print(_did_not_start(), file=sys.stderr)
         return 1
     if args.command == "stop":
         if service.stop():
@@ -93,7 +94,7 @@ def _run(service: ServiceController, args: argparse.Namespace) -> int:
         if service.ensure_running(autostart=autostart, mode=args.mode):
             print("NeuroWatch service restarted")
             return 0
-        print(f"NeuroWatch service did not start; see {log_path('service')}", file=sys.stderr)
+        print(_did_not_start(), file=sys.stderr)
         return 1
     if args.command == "install":
         save_prefs(replace(load_prefs(), at_login=True))
@@ -111,6 +112,10 @@ def _run(service: ServiceController, args: argparse.Namespace) -> int:
     return 0
 
 
+def _did_not_start() -> str:
+    return with_reason(f"NeuroWatch service did not start; see {log_path('service')}.")
+
+
 def _status_text(info: dict) -> str:
     lines = [
         f"NeuroWatch service: {'running' if info['running'] else 'stopped'}",
@@ -120,6 +125,10 @@ def _status_text(info: dict) -> str:
         f"  starts at login: {'yes' if info['starts_at_login'] else 'no'}"
         + (" (and at boot)" if info.get("starts_at_boot") else ""),
     ]
+    if not info["running"]:
+        reason = start_failure()
+        if reason:
+            lines.append(f"  could not start: {reason}")
     status = info.get("status") or {}
     if status:
         lines.append(f"  site:            {status.get('site_name', '')}")

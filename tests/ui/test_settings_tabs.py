@@ -103,6 +103,7 @@ def test_the_cloud_tab_opens_directly_and_links_there(qtbot, monkeypatch) -> Non
 
 def test_the_settings_window_opens_wide_and_resizes(qtbot, monkeypatch) -> None:
     from neurowatch.widgets import window_chrome
+
     dlg = _dialog(qtbot, monkeypatch)
     dlg.show()
     qtbot.waitExposed(dlg)
@@ -151,3 +152,42 @@ def test_an_older_recorder_without_a_debug_log_path_shows_no_folder(qtbot, monke
     assert dlg.log_folder() is None
     labels = [label.text() for label in dlg._stack.widget(6).findChildren(QLabel)]
     assert "Debug Log:" not in labels
+
+
+def test_exported_clips_setting_shows_never_for_zero_and_is_on_the_recording_page(
+    qtbot, monkeypatch
+) -> None:
+    dlg = _dialog(qtbot, monkeypatch, {"exports": {"keep_days": 0}})
+    box = dlg._export_keep_days
+    assert dlg._stack.widget(2).isAncestorOf(box)
+    assert box.value() == 0 and box.text() == "Never"
+    assert box.maximum() == 3650
+    box.setValue(30)
+    assert box.text() == "30 days"
+    assert dlg.get_config()["exports"] == {"keep_days": 30}
+    texts = [label.text() for label in dlg.findChildren(QLabel)]
+    assert "Only clips in NeuroWatch's own exports folder are deleted. " in " ".join(texts) + " "
+    assert any("Clips you saved somewhere else are never touched." in text for text in texts)
+
+
+def test_exported_clips_loads_the_recorders_value_and_keeps_other_keys(qtbot, monkeypatch) -> None:
+    dlg = _dialog(qtbot, monkeypatch, {"exports": {"keep_days": 14, "other": 1}})
+    assert dlg._export_keep_days.value() == 14
+    assert dlg.get_config()["exports"] == {"keep_days": 14, "other": 1}
+
+
+def test_an_older_recorder_without_exports_is_sent_nothing_until_changed(
+    qtbot, monkeypatch
+) -> None:
+    dlg = _dialog(qtbot, monkeypatch, {})
+    assert dlg._export_keep_days.value() == 0
+    assert "exports" not in dlg.get_config()
+    dlg._export_keep_days.setValue(7)
+    assert dlg.get_config()["exports"] == {"keep_days": 7}
+    dlg._export_keep_days.setValue(0)
+    assert "exports" not in dlg.get_config()
+
+
+def test_exported_clips_value_out_of_range_is_clamped(qtbot, monkeypatch) -> None:
+    dlg = _dialog(qtbot, monkeypatch, {"exports": {"keep_days": 99999}})
+    assert dlg._export_keep_days.value() == 3650

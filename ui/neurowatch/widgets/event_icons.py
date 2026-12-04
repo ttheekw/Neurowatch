@@ -177,6 +177,35 @@ def _plugin_lagging(p: QPainter) -> None:
     p.drawLine(QPointF(12.0, 12.0), QPointF(15.5, 14.0))
 
 
+def _recording_warning(p: QPainter) -> None:
+    """A record dot inside a warning triangle: recording has a problem."""
+    tri = QPainterPath(QPointF(12.0, 3.5))
+    tri.lineTo(21.0, 19.5)
+    tri.lineTo(3.0, 19.5)
+    tri.closeSubpath()
+    p.drawPath(tri)
+    p.drawLine(QPointF(12.0, 9.5), QPointF(12.0, 14.0))
+    p.drawPoint(QPointF(12.0, 16.8))
+
+
+def _archive_failed(p: QPainter) -> None:
+    """An archive box crossed out."""
+    p.drawRoundedRect(QRectF(3.5, 4.5, 17.0, 4.5), 1.0, 1.0)
+    p.drawLine(QPointF(5.0, 9.0), QPointF(5.0, 19.5))
+    p.drawLine(QPointF(19.0, 9.0), QPointF(19.0, 19.5))
+    p.drawLine(QPointF(5.0, 19.5), QPointF(19.0, 19.5))
+    p.drawLine(QPointF(9.5, 12.5), QPointF(14.5, 12.5))
+    p.drawLine(QPointF(3.0, 3.0), QPointF(21.0, 21.0))
+
+
+def _index_failed(p: QPainter) -> None:
+    """A list of rows with a cross: the index was not written."""
+    for y in (6.0, 10.5, 15.0):
+        p.drawLine(QPointF(4.0, y), QPointF(14.0, y))
+    p.drawLine(QPointF(15.5, 14.5), QPointF(20.5, 19.5))
+    p.drawLine(QPointF(20.5, 14.5), QPointF(15.5, 19.5))
+
+
 def _backend_started(p: QPainter) -> None:
     arc = QRectF(4.0, 4.5, 16.0, 16.0)
     p.drawArc(arc, 125 * 16, 290 * 16)
@@ -215,6 +244,9 @@ _GLYPHS: dict[str, _Glyph] = {
     "backup_failed": _backup_failed,
     "backup_stream_changed": _backup_stream_changed,
     "plugin_lagging": _plugin_lagging,
+    "recording_warning": _recording_warning,
+    "archive_failed": _archive_failed,
+    "index_failed": _index_failed,
     "backend_started": _backend_started,
     "bookmark": _bookmark,
 }

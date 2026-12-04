@@ -18,6 +18,12 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def _private_state_dir(tmp_path, monkeypatch):
+    """A recorded start failure of the user's real recorder never reaches a test."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+
+
+@pytest.fixture(autouse=True)
 def _no_playback_drawing_network():
     """Playback widgets never query the user's drawing database in UI tests."""
     from neurowatch.ipc import playback_analytics

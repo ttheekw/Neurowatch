@@ -103,6 +103,46 @@ def test_problems_that_raise_the_badge() -> None:
     assert found == (Problem("Memory running low", "Memory running low: memory high at 87%"),)
 
 
+def test_a_recorder_whose_supervisor_died_is_put_back_under_supervision(tray, qtbot) -> None:
+    """The supervisor's own death left the recorder running with nothing to start
+    it again after a crash; the tray only looked once, when it started."""
+    status = read_status(
+        _backend(**{"system.status": {"status": "running", "cameras": 1, "supervisor_pid": 4242}}),
+        alive=lambda pid: pid != 4242,
+    )
+    assert status.unsupervised
+    watched = read_status(
+        _backend(**{"system.status": {"status": "running", "cameras": 1, "supervisor_pid": 4242}}),
+        alive=lambda _pid: True,
+    )
+    assert not watched.unsupervised
+    assert not read_status(_backend(), alive=lambda _pid: False).unsupervised, "systemd runs it"
+
+    tray._keep_supervised(watched)
+    assert tray.controller.calls == []
+    tray._keep_supervised(status)
+    qtbot.waitUntil(lambda: tray._busy is None, timeout=3000)
+    assert tray.controller.calls == ["restart"]
+    # Still reported the same (the status is a poll behind): not restarted again.
+    tray._keep_supervised(status)
+    qtbot.waitUntil(lambda: tray._busy is None, timeout=3000)
+    assert tray.controller.calls == ["restart"]
+    # Supervised again, and later orphaned again: restarted again.
+    tray._keep_supervised(watched)
+    tray._keep_supervised(status)
+    qtbot.waitUntil(lambda: tray._busy is None, timeout=3000)
+    assert tray.controller.calls == ["restart", "restart"]
+
+
+def test_a_recorder_that_keeps_restarting_is_a_problem() -> None:
+    """A recorder that kept stopping was started again for ever and nobody was told."""
+    quiet = {"cameras": 1, "online": 1, "recording": {}, "performance": None}
+    assert not find_problems(**quiet, recent_restarts=1), "an update or a setting restarts once"
+    found = find_problems(**quiet, recent_restarts=4)
+    assert [p.label for p in found] == ["NeuroWatch restarted 4 times in the last 10 minutes"]
+    assert "service log" in found[0].detail
+
+
 def test_a_graphics_card_without_its_driver_is_a_problem() -> None:
     acceleration = {
         "kind": "software",

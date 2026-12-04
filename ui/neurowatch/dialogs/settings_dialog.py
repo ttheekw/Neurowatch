@@ -135,6 +135,9 @@ class _DecoderStatusWorker(Worker):
 
 
 #: The tabs, in order: key → title (``SettingsDialog(tab=key)`` opens one).
+#: The most days exported clips can be kept (the recorder's limit).
+EXPORT_KEEP_DAYS_MAX = 3650
+
 TABS = {
     "general": "General",
     "wall": "Video Wall",
@@ -464,6 +467,7 @@ class SettingsDialog(QDialog):
 
         self._pages["recording"].addWidget(recording)
         self._pages["archive"].addWidget(self._build_archive(rec_cfg.get("archive")))
+        self._pages["recording"].addWidget(self._build_exports())
 
         # ------------------------------------------------------------------
         # Storage Calculator
@@ -986,6 +990,33 @@ class SettingsDialog(QDialog):
         self._missing_actions.setVisible(False)
         return box
 
+    def _build_exports(self) -> QFrame:
+        """How long NeuroWatch keeps the clips it exported into its own folder."""
+        card, form = self._card("Exported clips")
+        exports = self._config.get("exports")
+        # An older recorder has no such section: show Never, and send nothing
+        # unless the user picks a number of days.
+        self._has_exports_setting = isinstance(exports, dict) and "keep_days" in exports
+        try:
+            days = int(exports.get("keep_days", 0)) if isinstance(exports, dict) else 0
+        except (TypeError, ValueError):
+            days = 0
+        self._export_keep_days = QSpinBox()
+        self._export_keep_days.setRange(0, EXPORT_KEEP_DAYS_MAX)
+        self._export_keep_days.setSpecialValueText("Never")
+        self._export_keep_days.setSuffix(" days")
+        self._export_keep_days.setAccessibleName("Delete exported clips after")
+        self._export_keep_days.setValue(max(0, min(EXPORT_KEEP_DAYS_MAX, days)))
+        form.addRow("Delete exported clips after:", self._export_keep_days)
+        hint = QLabel(
+            "Only clips in NeuroWatch's own exports folder are deleted. "
+            "Clips you saved somewhere else are never touched."
+        )
+        hint.setWordWrap(True)
+        set_label_role(hint, "hint")
+        form.addRow("", hint)
+        return card
+
     def _browse_archive(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "Select Archive Folder")
         if path:
@@ -1236,6 +1267,11 @@ class SettingsDialog(QDialog):
         cfg["debug"]["gst_log"] = self._gst_log.currentText()
         cfg["debug"]["extended"] = self._extended_debug.isChecked()
         cfg["debug"].pop("log_path", None)  # the recorder's to say, not a setting
+        keep_days = int(self._export_keep_days.value())
+        if self._has_exports_setting or keep_days != 0:
+            exports = cfg.get("exports")
+            cfg["exports"] = dict(exports) if isinstance(exports, dict) else {}
+            cfg["exports"]["keep_days"] = keep_days
         cfg.setdefault("video", {})
         cfg["video"]["decoder"] = self.video_decoder()
         return cfg

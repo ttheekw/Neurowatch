@@ -31,6 +31,9 @@ EVENT_LABELS: dict[str, str] = {
     "backup_failed": "Cloud Backup failed",
     "backup_stream_changed": "Backup stream changed",
     "plugin_lagging": "Plugin connection too slow",
+    "recording_warning": "Recording problem",
+    "archive_failed": "Archive failing",
+    "index_failed": "Recording index not written",
     "backend_started": "NeuroWatch started",
     "bookmark": "Bookmark",
 }
@@ -44,6 +47,9 @@ END_LABELS: dict[str, str] = {
     "backup_failed": "Cloud Backup working again",
     "backup_stream_changed": "Backup stream back to its plan",
     "plugin_lagging": "Plugin keeping up again",
+    "recording_warning": "Recording problem over",
+    "archive_failed": "Archive working again",
+    "index_failed": "Recording index written again",
 }
 #: Kinds a tile shows as movement in the picture.
 ACTIVITY_KINDS = frozenset({"motion", "intrusion", "line_crossing", "object"})
@@ -54,6 +60,9 @@ PLAYBACK_KINDS = frozenset(EVENT_LABELS) - {
     "backup_failed",
     "backup_stream_changed",
     "plugin_lagging",
+    "recording_warning",
+    "archive_failed",
+    "index_failed",
     "backend_started",
 }
 EVENT_PRIORITY = {
@@ -81,6 +90,9 @@ EVENT_COLORS = {
     "backup_failed": "#ef4444",
     "backup_stream_changed": "#f59e0b",
     "plugin_lagging": "#f59e0b",
+    "recording_warning": "#f59e0b",
+    "archive_failed": "#ef4444",
+    "index_failed": "#ef4444",
     "backend_started": "#64748b",
 }
 #: Kinds about the system rather than the picture.
@@ -94,6 +106,9 @@ SYSTEM_KINDS = frozenset(
         "backup_failed",
         "backup_stream_changed",
         "plugin_lagging",
+        "recording_warning",
+        "archive_failed",
+        "index_failed",
         "backend_started",
     }
 )
