@@ -5,6 +5,58 @@ publishes each version's section as its release notes, so every version needs on
 before it is tagged (`scripts/release_notes.py`). Earlier releases are listed on
 the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
+## 0.2.3 (2026-12-04)
+
+Found on a test recorder: one camera's video became unreadable overnight. It
+was shown as recording for six hours while nothing was saved, and the
+recorder's memory grew to 6 GB. This release makes NeuroWatch check that
+video is really being saved, and watch itself.
+
+- **"Recording" now means video is reaching a file.** A camera that sends
+  video nothing can be made of (no complete picture for 60 seconds) is
+  reconnected and shown as not recording. A recording that takes video in
+  and saves nothing fails with the reason, and the video it held is kept.
+- **A watchdog checks every camera that should be recording** every 30
+  seconds, by what was actually saved. If nothing is saved, it restarts that
+  camera's recording, then reconnects the camera, and after nine minutes
+  **Recording failed** appears in Events with the reason. It keeps trying.
+- **Recording failed says why**, and is raised while the camera itself is
+  fine. A drive that is full, read-only or not writable is reported as that,
+  not as the camera being offline.
+- **Three new entries in Events**, which alert rules can use:
+  **Recording problem** (a camera keeps only footage with events and nothing
+  reported an event for 24 hours, or its video's timestamps don't advance,
+  or its video format keeps changing), **Archive failing** and **Recording
+  index not written**.
+- **NeuroWatch restarts itself as a last resort**: when its memory passes a
+  limit, when it stops responding for two minutes, or when most cameras stay
+  unrecorded. At most once an hour, never during an export, and the next
+  **NeuroWatch started** entry says why. The tray says when NeuroWatch keeps
+  restarting, and puts the recorder back under its supervisor if that
+  stopped.
+- **If NeuroWatch can't start, it says why** in the tray,
+  `neurowatch service status` and the headless status line.
+- **The service log no longer grows without limit** on Windows (and on Linux
+  without systemd): five files of 10 MB at most. An old, oversized log is
+  emptied on the first start. Extended debug logging no longer floods the
+  log when a camera makes GStreamer warn for every picture.
+- **A camera you started recording by hand keeps recording** after
+  NeuroWatch restarts.
+- **Sound no longer stops the picture being recorded.** If a camera's sound
+  stops, recording carries on without it and picks it up when it returns.
+- **A camera whose video timestamps don't advance** is recorded by the time
+  its video arrives, so it gets a file every minute instead of one for hours.
+- **Recordings made while the computer's clock was wrong** (a Raspberry Pi
+  starting before it learns the time) start new files when the clock is
+  corrected.
+- **Old event footage no longer crowds out everything else.** Cleanup still
+  deletes footage without events first, but only while the event itself is
+  kept (30 days unless you changed it).
+- **Settings → Recording → Exported clips**: delete exported clips after a
+  number of days. The default is **Never**, and only clips in NeuroWatch's
+  own exports folder are touched. The recording index is compacted at start
+  once a quarter of it is unused.
+
 ## 0.2.2 (2026-12-03)
 
 - **New cameras record by default.** A camera added by hand started with

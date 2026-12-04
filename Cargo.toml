@@ -15,7 +15,7 @@ members  = [
 exclude = ["third_party/webrtc-sys", "third_party/libwebrtc", "third_party/webrtc-sys-build"]
 
 [workspace.package]
-version      = "0.2.2"
+version      = "0.2.3"
 edition      = "2021"
 authors      = ["Neurowatch Contributors"]
 license      = "Apache-2.0"
