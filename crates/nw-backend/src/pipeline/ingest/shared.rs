@@ -175,30 +175,53 @@ impl Timing {
     }
 }
 
-/// The camera's own timestamps advanced by less than a tenth of the time
-/// that passed while its video arrived (they are frozen, or missing): the
-/// segment writer never reaches a segment's length and writes one file for
-/// hours. The next run is stamped by arrival time.
+/// The camera's own timestamps do not advance: nearly every picture has none,
+/// or one no later than the latest before it (frozen). The segment writer
+/// never reaches a segment's length and writes one file for hours. The next
+/// run is stamped by arrival time.
+///
+/// Judged picture by picture, never against the time that passed: a camera
+/// that pauses for seconds and goes on has timestamps that still advance
+/// (0.2.3-rc.1/rc.2 compared them with arrival time, and a pausing camera
+/// was taken for a frozen one).
 const TIMESTAMPS_STUCK: &str = "the camera's timestamps do not advance";
-/// How long video must have arrived before its timestamps are judged.
+/// How long video must have arrived, and how many pictures, before its
+/// timestamps are judged.
 const TIMESTAMPS_JUDGED_AFTER_US: i64 = 10_000_000;
+const TIMESTAMPS_JUDGED_PICTURES: u32 = 50;
+
+/// The run's pictures: how many, and how many did not advance its time.
+#[derive(Debug, Default)]
+struct TimestampWatch {
+    latest_ns: Option<u64>,
+    pictures: u32,
+    frozen: u32,
+}
+
+impl TimestampWatch {
+    /// One more picture, stamped `time_ns` (its decoding time, else its
+    /// presentation time), `arrived_us` after the run's first; `true` once
+    /// the run's timestamps count as stuck.
+    fn picture(&mut self, time_ns: Option<u64>, arrived_us: i64) -> bool {
+        self.pictures = self.pictures.saturating_add(1);
+        match (time_ns, self.latest_ns) {
+            (Some(time), Some(latest)) if time > latest => self.latest_ns = Some(time),
+            (Some(time), None) => self.latest_ns = Some(time),
+            _ => self.frozen = self.frozen.saturating_add(1),
+        }
+        arrived_us >= TIMESTAMPS_JUDGED_AFTER_US
+            && self.pictures >= TIMESTAMPS_JUDGED_PICTURES
+            // Nine in ten: pictures reordered for B-frames (no decoding time)
+            // fall behind the latest too, at most two in three.
+            && u64::from(self.frozen) * 10 >= u64::from(self.pictures) * 9
+    }
+}
+
 const FORMAT_CHANGED: &str = "the camera's stream format changed";
 /// This many format changes in [`FORMAT_CHURN_WINDOW`] is a stream whose
 /// format keeps changing: each change starts new files.
 const FORMAT_CHURN: usize = 10;
 const FORMAT_CHURN_WINDOW: Duration = Duration::from_secs(600);
-
-/// Whether timestamps that went from `first_pts` to `pts` (ns) while
-/// `arrived_us` of video arrived are stuck.
-fn timestamps_stuck(first_pts: Option<u64>, pts: Option<u64>, arrived_us: i64) -> bool {
-    if arrived_us < TIMESTAMPS_JUDGED_AFTER_US {
-        return false;
-    }
-    let advanced_ns = pts
-        .zip(first_pts)
-        .map_or(0, |(now, first)| now.saturating_sub(first));
-    u128::from(advanced_ns) * 10 < u128::try_from(arrived_us).unwrap_or(0) * 1000
-}
 
 impl IngestSupervisor {
     /// Record through the shared connection until stopped, or until the
@@ -441,10 +464,8 @@ impl IngestSupervisor {
             unrecorded_sound_since: None,
             skipped_since: None,
             restart: None,
-            first_video: (
-                first.arrived_us,
-                first.buffer.pts().map(gstreamer::ClockTime::nseconds),
-            ),
+            first_arrived_us: first.arrived_us,
+            timestamps: TimestampWatch::default(),
         };
         let mut queued = vec![(first, false)];
         queued.extend(pending);
@@ -621,8 +642,10 @@ struct Feed {
     skipped_since: Option<Instant>,
     /// Start a new run at the next keyframe, and why.
     restart: Option<&'static str>,
-    /// The run's first picture: when it arrived (µs) and its timestamp (ns).
-    first_video: (i64, Option<u64>),
+    /// When the run's first picture arrived (µs).
+    first_arrived_us: i64,
+    /// Whether the camera's timestamps advance.
+    timestamps: TimestampWatch,
 }
 
 impl Feed {
@@ -652,12 +675,16 @@ impl Feed {
                 });
             }
         }
+        let stamped = unit
+            .buffer
+            .dts()
+            .or(unit.buffer.pts())
+            .map(gstreamer::ClockTime::nseconds);
         if !self.timing.by_arrival
             && self.restart.is_none()
-            && timestamps_stuck(
-                self.first_video.1,
-                unit.buffer.pts().map(gstreamer::ClockTime::nseconds),
-                unit.arrived_us.saturating_sub(self.first_video.0),
+            && self.timestamps.picture(
+                stamped,
+                unit.arrived_us.saturating_sub(self.first_arrived_us),
             )
         {
             self.restart = Some(TIMESTAMPS_STUCK);
@@ -774,10 +801,8 @@ mod tests {
         let first = unit(None, 1_000, 0);
         Feed {
             timing: Timing::starting_at(&first, false).0,
-            first_video: (
-                first.arrived_us,
-                first.buffer.pts().map(gstreamer::ClockTime::nseconds),
-            ),
+            first_arrived_us: first.arrived_us,
+            timestamps: TimestampWatch::default(),
             video: (input(), first.caps.clone()),
             audio: with_sound.then(|| (input(), gstreamer::Caps::new_empty_simple("audio/x-alaw"))),
             sound_wanted: !with_sound,
@@ -873,32 +898,48 @@ mod tests {
             .is_none());
     }
 
+    /// 25 pictures a second for `seconds`, each stamped by `stamp(index)`;
+    /// whether the watch called them stuck, and at which picture.
+    fn judged(seconds: u32, stamp: impl Fn(u32) -> Option<u64>) -> Option<u32> {
+        let mut watch = TimestampWatch::default();
+        (0..seconds * 25).find(|&index| watch.picture(stamp(index), i64::from(index) * 40_000))
+    }
+
     /// A camera whose timestamps are frozen or missing made one file grow
     /// for hours: the writer cuts files by the camera's time. Noticed after
-    /// 10 s of video; the next run is stamped by arrival.
+    /// 10 s of pictures; the next run is stamped by arrival.
     #[test]
     fn timestamps_that_do_not_advance_are_noticed_and_replaced_by_arrival_time() {
-        let second = 1_000_000i64;
-        let ns = |secs: u64| Some(secs * 1_000_000_000);
-        // A normal camera: its time advances with real time.
-        assert!(!timestamps_stuck(ns(100), ns(110), 10 * second));
-        assert!(!timestamps_stuck(ns(100), ns(160), 60 * second));
-        // Too early to judge; then frozen, missing, or crawling.
-        assert!(!timestamps_stuck(ns(100), ns(100), 9 * second));
-        assert!(timestamps_stuck(ns(100), ns(100), 10 * second));
-        assert!(timestamps_stuck(None, None, 10 * second));
-        assert!(timestamps_stuck(ns(100), ns(102), 60 * second));
-        // A slow camera clock (half speed) is odd, not stuck.
-        assert!(!timestamps_stuck(ns(100), ns(130), 60 * second));
+        let ms = |ms: u64| Some(ms * 1_000_000);
+        // Frozen, or missing: noticed after 10 s.
+        assert_eq!(judged(60, |_| ms(5_000)), Some(250));
+        assert_eq!(judged(60, |_| None), Some(250));
+        // A normal camera.
+        assert_eq!(judged(600, |i| ms(u64::from(i) * 40)), None);
+        // B-frames without decoding times: a reordered picture falls behind
+        // the latest (I P B B: 0, 120, 40, 80, ...), not stuck.
+        assert_eq!(
+            judged(600, |i| {
+                let group = u64::from(i / 3) * 120;
+                ms(match i % 3 {
+                    0 => group + 120,
+                    1 => group + 40,
+                    _ => group + 80,
+                })
+            }),
+            None
+        );
 
         // The run ends at the next keyframe ...
         let start = Instant::now();
         let mut feed = feed(false, start);
-        let mut frozen = delta(1_000);
-        frozen.arrived_us = 11 * second;
-        assert!(feed.push(&frozen, false, start).is_none());
+        for index in 0..300 {
+            let mut frozen = delta(1_000);
+            frozen.arrived_us = i64::from(index) * 40_000;
+            assert!(feed.push(&frozen, false, start).is_none());
+        }
         let mut key = unit(None, 1_000, 0);
-        key.arrived_us = 12 * second;
+        key.arrived_us = 12_000_000;
         assert_eq!(
             new_run_at(feed.push(&key, false, start)),
             Some((true, TIMESTAMPS_STUCK))
@@ -907,10 +948,46 @@ mod tests {
         let (timing, epoch_ms) = Timing::starting_at(&key, true);
         assert_eq!(epoch_ms, 12_000);
         let mut later = delta(1_000);
-        later.arrived_us = 12 * second + 40_000;
+        later.arrived_us = 12_040_000;
         let rebased = timing.rebase(&later, false).unwrap();
         assert_eq!(rebased.pts(), Some(gstreamer::ClockTime::from_mseconds(40)));
         assert_eq!(rebased.dts(), None);
+    }
+
+    /// 0.2.3-rc.2 on two recorders: a camera that paused for seconds before
+    /// dropping out was taken for one whose timestamps do not advance (they
+    /// were compared with the time that passed), several times an hour.
+    #[test]
+    fn a_camera_that_pauses_and_goes_on_is_not_stuck() {
+        let mut watch = TimestampWatch::default();
+        // One second of pictures, a 15 s pause, then pictures again whose
+        // timestamps carry on from where they stopped.
+        for index in 0..25u32 {
+            assert!(!watch.picture(
+                Some(u64::from(index) * 40_000_000),
+                i64::from(index) * 40_000
+            ));
+        }
+        for index in 25..300u32 {
+            let arrived = 15_000_000 + i64::from(index) * 40_000;
+            assert!(
+                !watch.picture(Some(u64::from(index) * 40_000_000), arrived),
+                "picture {index}"
+            );
+        }
+        // Through the feed too: no new run.
+        let start = Instant::now();
+        let mut feed = feed(false, start);
+        for index in 0..300u32 {
+            let mut picture = delta(1_000 + u64::from(index) * 40);
+            picture.arrived_us =
+                if index < 25 { 0 } else { 15_000_000 } + i64::from(index) * 40_000;
+            assert!(
+                feed.push(&picture, false, start).is_none(),
+                "picture {index}"
+            );
+        }
+        assert!(feed.restart.is_none());
     }
 
     /// A run is placed on the timeline by the clock's reading at its start.
