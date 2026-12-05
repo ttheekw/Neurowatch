@@ -64,13 +64,14 @@ jobs:
           cargo llvm-cov --workspace --all-features --no-report 2>&1 | tee reports/cargo-test.txt
       - name: Test summary
         if: ${{ !cancelled() }}
-        run: python3 scripts/ci_test_summary.py --title Rust --cargo reports/cargo-test.txt >> "$GITHUB_STEP_SUMMARY"
+        run: python3 scripts/ci_test_summary.py --title Rust --json reports/counts-rust.json --cargo reports/cargo-test.txt >> "$GITHUB_STEP_SUMMARY"
       - name: Generate coverage reports
         run: |
           mkdir -p target/llvm-cov
           cargo llvm-cov report --lcov --output-path target/llvm-cov/lcov.info
           cargo llvm-cov report --html --output-dir target/llvm-cov
           cargo llvm-cov report --summary-only > target/llvm-cov/summary.txt
+          cp target/llvm-cov/summary.txt reports/coverage-summary.txt
       - name: Coverage summary
         run: |
           {
@@ -142,7 +143,7 @@ jobs:
         run: PYTHONPATH=sdk/python uv run python -m unittest discover -s sdk/python/tests -v
       - name: Test summary
         if: ${{ !cancelled() }}
-        run: uv run python scripts/ci_test_summary.py --title Python reports/app.xml reports/contracts.xml >> "$GITHUB_STEP_SUMMARY"
+        run: uv run python scripts/ci_test_summary.py --title Python --json reports/counts-python.json reports/app.xml reports/contracts.xml >> "$GITHUB_STEP_SUMMARY"
       - name: Upload test reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -212,6 +213,52 @@ jobs:
           name: core-reports
           path: reports/core/
           retention-days: 30
+
+  # The README's test and coverage badges, for main only: counts from the Rust and Python jobs
+  # (scripts/ci_badges.py), published as shields.io endpoint files on the `badges`
+  # branch (one commit, replaced each run). The only job that may write to the
+  # repository, and only to that branch. A job that failed shows the badge red.
+  badges:
+    name: Badges (main)
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: [rust, python]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Download the Rust results
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: rust-test-output
+          path: results/rust
+      - name: Download the Python results
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: python-test-reports
+          path: results/python
+      - name: Write the badges
+        env:
+          RUST_RESULT: ${{ needs.rust.result }}
+          PYTHON_RESULT: ${{ needs.python.result }}
+        run: >-
+          python3 scripts/ci_badges.py --out badges
+          --rust results/rust/counts-rust.json --rust-result "$RUST_RESULT"
+          --ui results/python/counts-python.json --ui-result "$PYTHON_RESULT"
+          --coverage results/rust/coverage-summary.txt
+      - name: Publish them on the badges branch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          cd badges
+          git init -q -b badges
+          git add rust.json ui.json coverage.json
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "Badges for ${GITHUB_SHA::7}"
+          git push -q -f "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" badges
 
   # What only Windows runs: the zone reading that crashed 0.1.12 (regressions 14), the
   # local-time and clock code. A full build of the recorder with its tests takes long

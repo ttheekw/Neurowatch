@@ -7,12 +7,16 @@ skipped tests per suite, followed by the names of the tests that failed:
     python scripts/ci_test_summary.py --title "Python" reports/*.xml >> "$GITHUB_STEP_SUMMARY"
     python scripts/ci_test_summary.py --title "Rust" --cargo reports/cargo-test.txt >> ...
 
+``--json PATH`` also writes the totals (passed, failed, skipped) for the README's
+badges (``scripts/ci_badges.py``).
+
 Exits 0 even when tests failed: the test steps themselves fail the job.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 import xml.etree.ElementTree as ElementTree
@@ -100,6 +104,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--title", required=True, help="heading, e.g. Python or Rust")
     parser.add_argument("--cargo", action="append", default=[], type=Path, help="cargo output")
+    parser.add_argument("--json", type=Path, help="also write the totals here")
     parser.add_argument("junit", nargs="*", type=Path, help="pytest JUnit XML reports")
     args = parser.parse_args(argv)
     suites: list[Suite] = []
@@ -112,6 +117,16 @@ def main(argv: list[str] | None = None) -> int:
             read_cargo(path) if path.is_file() else Suite(path.stem, failures=["output missing"])
         )
     sys.stdout.write(markdown(args.title, suites))
+    if args.json is not None:
+        totals = {
+            "passed": sum(suite.passed for suite in suites),
+            # A missing report or a run that produced no results counts as a failure.
+            "failed": sum(suite.failed for suite in suites)
+            + sum(1 for suite in suites if suite.failures and not suite.failed),
+            "skipped": sum(suite.skipped for suite in suites),
+        }
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        args.json.write_text(json.dumps(totals) + "\n")
     return 0
 
 

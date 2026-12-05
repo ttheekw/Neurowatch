@@ -33,11 +33,13 @@
 
 <p align="center">
   <a href="https://github.com/ttheekw/Neurowatch/releases/latest"><img src="https://img.shields.io/github/v/release/ttheekw/Neurowatch?include_prereleases&label=latest" alt="Latest version"></a>
-  <a href="https://github.com/ttheekw/Neurowatch/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/ttheekw/Neurowatch/actions/workflows/ci.yml/badge.svg?branch=main" alt="Tests"></a>
+  <a href="https://github.com/ttheekw/Neurowatch/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fttheekw%2FNeurowatch%2Fbadges%2Frust.json" alt="Rust tests passed"></a>
+  <a href="https://github.com/ttheekw/Neurowatch/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fttheekw%2FNeurowatch%2Fbadges%2Fui.json" alt="UI tests passed"></a>
+  <a href="https://github.com/ttheekw/Neurowatch/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fttheekw%2FNeurowatch%2Fbadges%2Fcoverage.json" alt="Rust line coverage"></a>
   <a href="#installing"><img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-informational" alt="Linux and Windows"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"></a>
   <a href="https://neurowatch.app"><img src="https://img.shields.io/badge/website-neurowatch.app-2563eb" alt="Website: neurowatch.app"></a>
-  <a href="https://deepwiki.com/ttheekw/Neurowatch"><img src="https://deepwiki.com/badge.svg" alt="Ask DeepWiki"></a>
+  <a href="https://deepwiki.com/ttheekw/Neurowatch"><img src="https://img.shields.io/badge/Ask-DeepWiki-1f6feb" alt="Ask DeepWiki"></a>
 </p>
 
 ### Why NeuroWatch
@@ -559,6 +561,6 @@ More detail:
 - [docs/system-requirements.md](docs/system-requirements.md): minimum OS version for each download
 - [docs/releasing.md](docs/releasing.md): building and publishing releases (pushing a `v*` tag builds and publishes one)
 
-**Tests.** Pushes to `main` or `develop`, and pull requests targeting those branches, run Rust formatting, lints and workspace tests (with an 85% line-coverage gate on the Rust code), and Python lint, format, type and app tests, plus release and CI contract checks. Optional media tests are separate. The **Tests** badge at the top shows the result for `main`; open a [run](https://github.com/ttheekw/Neurowatch/actions/workflows/ci.yml) to see its summary, a table of passed, failed and skipped tests per suite with the names of any failures, and the coverage report. To run the checks locally, see [CONTRIBUTING.md](CONTRIBUTING.md).
+**Tests.** Pushes to `main` or `develop`, and pull requests targeting those branches, run Rust formatting, lints and workspace tests (with an 85% line-coverage gate on the Rust code), and Python lint, format, type and app tests, plus release and CI contract checks. Every push also runs the core guarantee scenarios: the real recorder against mock cameras and a fake cloud, checking that footage keeps being recorded and the cloud link survives. Optional media tests are separate. The **Rust** and **UI** badges at the top show how many of the tests that ran in the last run on `main` passed (UI: the desktop app's tests with the release and CI contract checks; skipped tests are not counted) and turn red when any failed; the **coverage** badge shows the Rust code's line coverage. Open a [run](https://github.com/ttheekw/Neurowatch/actions/workflows/ci.yml) to see its summary, a table of passed, failed and skipped tests per suite with the names of any failures, and the coverage report. To run the checks locally, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 **Contributing.** Bug reports, ideas and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Contributions are licensed under the Apache License 2.0, like the rest of NeuroWatch.

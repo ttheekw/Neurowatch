@@ -253,3 +253,117 @@ def test_panic_patterns_are_denied_in_the_crates_the_recorder_links() -> None:
     config = (ROOT / "clippy.toml").read_text()
     for allowance in ("unwrap", "expect", "panic", "indexing-slicing"):
         assert f"allow-{allowance}-in-tests = true" in config, allowance
+
+
+def _script(name: str):
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location(name, ROOT / f"scripts/{name}.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module  # dataclasses look their module up
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_only_the_badges_job_writes_and_only_for_main() -> None:
+    workflow = CI_WORKFLOW.read_text()
+    top = workflow[workflow.index("permissions:") : workflow.index("jobs:")]
+    assert "contents: read" in top and "write" not in top
+    job = workflow[workflow.index("\n  badges:") : workflow.index("\n  core-windows:")]
+    assert "contents: write" in job
+    assert workflow.count("contents: write") == 1, "no other job may write"
+    assert "needs: [rust, python]" in job
+    condition = re.search(r"\n    if: (.+)", job)
+    assert condition, "the badges job runs only on condition"
+    for part in ("!cancelled()", "github.event_name == 'push'", "github.ref == 'refs/heads/main'"):
+        assert part in condition.group(1), part
+    assert re.search(r"git push -q -f \S+ badges\n", job), "it pushes the badges branch only"
+    # The jobs keep what the badges are made of.
+    commands = _run_commands()
+    assert any("--json reports/counts-rust.json" in cmd for cmd in commands)
+    assert any("--json reports/counts-python.json" in cmd for cmd in commands)
+    assert "cp target/llvm-cov/summary.txt reports/coverage-summary.txt" in commands
+
+
+def test_the_badges_never_show_green_for_a_broken_run(tmp_path: Path) -> None:
+    ci_badges = _script("ci_badges")
+    rust = tmp_path / "counts-rust.json"
+    rust.write_text('{"passed": 1594, "failed": 0, "skipped": 22}')
+    counts = ci_badges.read_counts(rust)
+    assert ci_badges.tests_badge("Rust", counts, "success") == {
+        "schemaVersion": 1,
+        "label": "Rust",
+        "message": "1,594/1,594 passed",
+        "color": "brightgreen",
+    }
+    # A failed job with nothing counted as failed (a build error) is red, not green.
+    assert ci_badges.tests_badge("Rust", counts, "failure") == {
+        "schemaVersion": 1,
+        "label": "Rust",
+        "message": "1,594/1,594 passed, job failing",
+        "color": "red",
+    }
+    desktop = tmp_path / "counts-python.json"
+    desktop.write_text('{"passed": 1360, "failed": 6, "skipped": 2}')
+    assert ci_badges.tests_badge("UI", ci_badges.read_counts(desktop), "failure") == {
+        "schemaVersion": 1,
+        "label": "UI",
+        "message": "1,360/1,366 passed",
+        "color": "red",
+    }
+    missing = ci_badges.read_counts(tmp_path / "missing.json")
+    assert ci_badges.tests_badge("UI", missing, "success")["color"] == "lightgrey"
+
+
+def test_the_badge_script_writes_the_three_files(tmp_path: Path) -> None:
+    ci_badges = _script("ci_badges")
+    (tmp_path / "rust.json").write_text('{"passed": 3, "failed": 0, "skipped": 1}')
+    ci_badges.main(
+        [
+            "--out",
+            str(tmp_path / "out"),
+            "--rust",
+            str(tmp_path / "rust.json"),
+            "--rust-result",
+            "success",
+            "--ui-result",
+            "success",
+        ]
+    )
+    written = sorted(path.name for path in (tmp_path / "out").iterdir())
+    assert written == ["coverage.json", "rust.json", "ui.json"]
+    workflow = CI_WORKFLOW.read_text()
+    assert "git add rust.json ui.json coverage.json" in workflow
+
+
+def test_the_coverage_badge_reads_line_coverage_from_the_summary() -> None:
+    ci_badges = _script("ci_badges")
+    summary = (
+        "Filename  Regions  Missed  Cover  Functions  Missed  Executed  Lines  Missed  Cover\n"
+        "TOTAL 108384 15740 85.48% 9774 1456 85.10% 87066 12249 85.93% 0 0 -\n"
+    )
+    assert ci_badges.line_coverage(summary) == 85.93
+    assert ci_badges.coverage_badge(85.93) == {
+        "schemaVersion": 1,
+        "label": "coverage",
+        "message": "85.9%",
+        "color": "brightgreen",
+    }
+    assert ci_badges.coverage_badge(80.0)["color"] == "yellow", "below the 85% gate"
+    assert ci_badges.coverage_badge(ci_badges.line_coverage("no total"))["message"] == "unknown"
+
+
+def test_the_summary_writes_its_totals_for_the_badges(tmp_path: Path) -> None:
+    summary = _script("ci_test_summary")
+    cargo = tmp_path / "cargo.txt"
+    cargo.write_text(
+        "     Running unittests src/lib.rs\ntest result: ok. 10 passed; 0 failed; 2 ignored\n"
+    )
+    out = tmp_path / "counts.json"
+    summary.main(["--title", "Rust", "--json", str(out), "--cargo", str(cargo)])
+    assert out.read_text().strip() == '{"passed": 10, "failed": 0, "skipped": 2}'
+    # A report that is missing counts as a failure, so the badge cannot be green.
+    summary.main(["--title", "Python", "--json", str(out), str(tmp_path / "missing.xml")])
+    assert '"failed": 1' in out.read_text()
