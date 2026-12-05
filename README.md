@@ -78,12 +78,12 @@ NeuroWatch is **free and open source** ([Apache-2.0](LICENSE)), including its Ne
 ## Features
 
 ### Live video wall
-- Watch all your cameras on one screen, in a ready-made or custom grid (2×2, 3×3, 4×4, and so on).
+- Watch all your cameras on one screen, in a square grid from 1×1 up to 8×8 (64 cameras a page).
 - More cameras than fit? They continue on further pages. Flip through them with the arrows or keyboard, or let the wall **auto-scroll**. NeuroWatch keeps previews ready between page changes.
 - **Arrange the wall with the mouse:** drag a camera onto another to swap them, drag it to an empty slot to move it, or drag its corner to make it larger (2×2, 3×2, …). Hold a camera at the edge of the wall to carry it to another page.
 - **Double-click** any camera to watch it alone, full size. Hold **Ctrl** and scroll to zoom into a picture.
-- **Full screen** with one key, and **Hide panels** to leave nothing but the video. The status readings can stay on screen over the video, with an adjustable see-through background.
-- **More windows and monitors:** move a page of cameras into its own window, put it on another monitor, and give it its own grid and layout. A window can hold several pages and cycle through them. Your windows come back where you left them the next time you start NeuroWatch.
+- **Full screen** with one key (the extra windows follow the main window into full screen and back), and **Hide panels** to leave nothing but the video. The status readings can stay on screen over the video, with an adjustable see-through background.
+- **More windows and monitors:** move a page of cameras into its own window, put it on another monitor, and give it its own grid and layout. Single cameras move between windows too: drag a tile into another window, or right-click it → **Move to**. A window can hold several pages and cycle through them. Your windows come back where you left them the next time you start NeuroWatch.
 - Uses your graphics card to decode video where possible (Intel/AMD and NVIDIA), and shows smaller grid streams in multi-camera views.
 
 ### Cameras

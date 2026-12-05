@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from neurowatch.models.wall_layout import GRID_PRESETS
+from neurowatch.models.wall_layout import GRID_PRESETS, square_grid
 from neurowatch.theme import arrow_rules
 
 _HEIGHT = 36
@@ -56,7 +56,7 @@ QPushButton:hover {{ background: {_BTN_HOVER}; }}
 QPushButton:disabled {{ color: #44445a; border-color: #1e1e30; }}
 """
 
-# (label, rows, cols); labels are COLS×ROWS, the NVR convention.
+# (label, rows, cols): the square grids, 1×1 to 8×8.
 _GRID_PRESETS = GRID_PRESETS
 
 
@@ -80,7 +80,6 @@ class ToolBar(QWidget):
     next_page = Signal()
     fullscreen_toggled = Signal()
     auto_fit_toggled = Signal(bool)
-    custom_grid_requested = Signal()
     auto_scroll_changed = Signal(int)  # interval_sec; 0 = disabled
     new_window_requested = Signal()
 
@@ -100,9 +99,7 @@ class ToolBar(QWidget):
         self._grid_combo.setToolTip("Select grid layout")
         for label, r, c in _GRID_PRESETS:
             self._grid_combo.addItem(f"{label} Grid", (r, c))
-        self._grid_combo.addItem("Custom…", None)
-        # Default: 8×4 (8 cols × 4 rows)
-        self._set_combo_to(4, 8)
+        self._set_combo_to(4, 4)
         self._grid_combo.currentIndexChanged.connect(self._on_grid_combo)
         layout.addWidget(self._grid_combo)
 
@@ -275,21 +272,15 @@ class ToolBar(QWidget):
     # ------------------------------------------------------------------
 
     def _set_combo_to(self, rows: int, cols: int) -> None:
+        grid = square_grid(rows, cols)
         for i in range(self._grid_combo.count()):
-            if self._grid_combo.itemData(i) == (rows, cols):
-                self._grid_combo.setCurrentIndex(i)
-                return
-        # If not found, select "Custom…"
-        for i in range(self._grid_combo.count()):
-            if self._grid_combo.itemData(i) is None:
+            if self._grid_combo.itemData(i) == grid:
                 self._grid_combo.setCurrentIndex(i)
                 return
 
     def _on_grid_combo(self, _idx: int) -> None:
         data = self._grid_combo.currentData()
-        if data is None:
-            self.custom_grid_requested.emit()
-        elif data:
+        if data:
             r, c = data
             self.grid_changed.emit(r, c)
 

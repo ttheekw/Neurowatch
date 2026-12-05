@@ -57,6 +57,7 @@ from neurowatch.models.video_decoder import (
     decoder_choices,
     decoder_from_config,
 )
+from neurowatch.models.wall_layout import GRID_PRESETS, square_grid
 from neurowatch.service.startup import StartupPrefs
 from neurowatch.theme import (
     apply_dialog_theme,
@@ -311,19 +312,17 @@ class SettingsDialog(QDialog):
         set_label_role(hint, "hint")
         wall_form.addRow("", hint)
 
+        # Square grids only (wall_layout.GRID_SIZES); an older shape shows
+        # as the nearest square.
+        self._grid = QComboBox()
+        self._grid.setAccessibleName("Default grid")
+        for grid_name, grid_size, _grid_cols in GRID_PRESETS:
+            self._grid.addItem(grid_name, grid_size)
+        size, _ = square_grid(int(wall_cfg.get("rows", 4)), int(wall_cfg.get("cols", 4)))
+        self._grid.setCurrentIndex(max(0, self._grid.findData(size)))
         rc = QHBoxLayout()
         rc.setSpacing(8)
-        self._rows = QSpinBox()
-        self._rows.setRange(1, 10)
-        self._rows.setValue(int(wall_cfg.get("rows", 4)))
-        self._cols = QSpinBox()
-        self._cols.setRange(1, 10)
-        self._cols.setValue(int(wall_cfg.get("cols", 8)))
-        self._rows.setAccessibleName("Default grid rows")
-        self._cols.setAccessibleName("Default grid columns")
-        rc.addWidget(self._rows)
-        rc.addWidget(QLabel("×"))
-        rc.addWidget(self._cols)
+        rc.addWidget(self._grid)
         rc.addStretch(1)
         wall_form.addRow("Default Grid:", rc)
         self._pages["wall"].addWidget(wall)
@@ -1254,8 +1253,9 @@ class SettingsDialog(QDialog):
         ).to_json()
         cfg.setdefault("wall", {})
         cfg["wall"]["page_interval_sec"] = int(self._interval.value())
-        cfg["wall"]["rows"] = int(self._rows.value())
-        cfg["wall"]["cols"] = int(self._cols.value())
+        size = int(self._grid.currentData() or 4)
+        cfg["wall"]["rows"] = size
+        cfg["wall"]["cols"] = size
         cfg.setdefault("recording", {})
         cfg["recording"]["storage_path"] = self._rec_storage.text().strip() or "~/Videos/neurowatch"
         cfg["recording"]["local_all_cameras"] = self._rec_local_all.isChecked()

@@ -85,33 +85,6 @@ def test_notice_carries_the_full_disclaimer():
         assert heading in notice
 
 
-# ── Custom grid ──────────────────────────────────────────────────────────
-
-
-def test_custom_grid_dialog_themed_and_previews_cell_count(qtbot):
-    from neurowatch.dialogs.custom_grid_dialog import CustomGridDialog
-
-    dlg = CustomGridDialog(3, 4)
-    qtbot.addWidget(dlg)
-    _assert_themed(dlg)
-    from neurowatch.widgets.window_chrome import ChromeTitleBar
-
-    bar = dlg.findChild(ChromeTitleBar)
-    assert bar is not None and bar._title.text() == "Custom grid layout"
-    assert _no_inline_colors(dlg) == []
-    assert (dlg.rows, dlg.cols) == (3, 4)
-    assert "12" in dlg._summary.text()
-    dlg._rows_spin.setValue(5)
-    assert "20" in dlg._summary.text()
-    assert dlg.rows == 5
-    assert _box_button(dlg, QDialogButtonBox.StandardButton.Ok).property("variant") == "primary"
-    assert (
-        _box_button(dlg, QDialogButtonBox.StandardButton.Cancel).property("variant") == "secondary"
-    )
-    assert dlg._rows_spin.accessibleName() == "Grid rows"
-    assert dlg._cols_spin.accessibleName() == "Grid columns"
-
-
 # ── Settings ─────────────────────────────────────────────────────────────
 
 
@@ -120,7 +93,7 @@ def test_settings_dialog_themed_preserves_config(qtbot):
 
     cfg = {
         "site_name": "Site A",
-        "wall": {"rows": 4, "cols": 8, "page_interval_sec": 0},
+        "wall": {"rows": 4, "cols": 4, "page_interval_sec": 0},
         "recording": {"storage_path": "/data", "segment_minutes": 5},
         "ui": {"theme": "dark"},
         "debug": {"gst_log": "info"},
@@ -134,7 +107,7 @@ def test_settings_dialog_themed_preserves_config(qtbot):
 
     out = dlg.get_config()
     assert out["site_name"] == "Site A"
-    assert out["wall"] == {"rows": 4, "cols": 8, "page_interval_sec": 0}
+    assert out["wall"] == {"rows": 4, "cols": 4, "page_interval_sec": 0}
     assert out["recording"]["storage_path"] == "/data"
     assert out["recording"]["segment_minutes"] == 5
     assert out["debug"]["gst_log"] == "info"

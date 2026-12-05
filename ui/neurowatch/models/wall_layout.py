@@ -17,23 +17,30 @@ a later tile could fill.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 
 Span = tuple[int, int]  # (row_span, col_span)
 
-#: Grid choices offered in the UI: (label, rows, cols). Labels are COLS×ROWS,
-#: the NVR convention ("3×2" is 3 columns by 2 rows).
-GRID_PRESETS: list[tuple[str, int, int]] = [
-    ("1×1", 1, 1),
-    ("2×2", 2, 2),
-    ("3×3", 3, 3),
-    ("4×4", 4, 4),
-    ("3×2", 2, 3),
-    ("4×3", 3, 4),
-    ("5×4", 4, 5),
-    ("8×4", 4, 8),
-]
+#: The grids the UI offers: square only, from one camera up to 8x8 (64 per
+#: page). A wall's grid is always one of these; an older saved shape (8x4, 3x2,
+#: any custom one) becomes a square through ``square_grid``.
+MAX_GRID_SIZE = 8
+GRID_SIZES: tuple[int, ...] = tuple(range(1, MAX_GRID_SIZE + 1))
+
+#: (label, rows, cols) for each choice, for menus.
+GRID_PRESETS: list[tuple[str, int, int]] = [(f"{n}×{n}", n, n) for n in GRID_SIZES]
+
+
+def square_grid(rows: int, cols: int) -> tuple[int, int]:
+    """The square grid a wall of ``rows`` x ``cols`` uses: the smallest one
+    with at least as many cells, so a page holds no fewer cameras than
+    before (8x4 → 6x6, 3x2 → 3x3), at most 8x8."""
+    cells = max(1, int(rows)) * max(1, int(cols))
+    size = math.isqrt(cells - 1) + 1  # ceil(sqrt(cells))
+    size = max(1, min(size, MAX_GRID_SIZE))
+    return (size, size)
 
 
 def grid_label(rows: int, cols: int) -> str:

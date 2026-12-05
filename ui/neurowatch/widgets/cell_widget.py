@@ -177,6 +177,8 @@ class CellWidget(QWidget):
     layout_drag_moved = Signal(QPoint)  # global pos
     layout_drag_finished = Signal(QPoint)  # global pos
     tile_size_requested = Signal(str, int, int)  # cam_id, row_span, col_span
+    # "Move to ▸ <window>": (cam_id, the target's key from set_move_targets).
+    move_to_requested = Signal(str, str)
     # A camera dragged from the sidebar hovers over / leaves this tile.
     external_drag_moved = Signal(str, QPoint)  # cam_id, global pos
     external_drag_left = Signal()
@@ -225,6 +227,8 @@ class CellWidget(QWidget):
         self._hover_grip = False
         # What an empty slot invites the user to do.
         self._empty_hint = "Click to Add Camera"
+        # Other windows this tile can go to: (key, label).
+        self._move_targets: list[tuple[str, str]] = []
         self.setMinimumSize(120, 68)
         self.setStyleSheet("background-color: #12121c;")
         self.setAcceptDrops(True)
@@ -642,6 +646,15 @@ class CellWidget(QWidget):
         if hint != self._empty_hint:
             self._empty_hint = hint
             self.update()
+
+    def set_move_targets(self, targets: list[tuple[str, str]]) -> None:
+        """Windows offered under "Move to" in this tile's menu."""
+        self._move_targets = list(targets)
+
+    def cancel_layout_gesture(self) -> None:
+        """The wall took the drag elsewhere (out of the window): this tile
+        no longer follows the mouse."""
+        self._end_gesture()
 
     @property
     def layout_editable(self) -> bool:
@@ -1104,6 +1117,7 @@ class CellWidget(QWidget):
             menu.addAction("Talk…", lambda: self.talk_requested.emit(cam_id))
         self._add_stream_menu(menu, cam_id)
         self._add_tile_size_menu(menu, cam_id)
+        self._add_move_menu(menu, cam_id)
         if self.zoom_supported:
             reset = menu.addAction("Reset Zoom", self._reset_zoom)
             reset.setEnabled(self._zoom > 1.0)
@@ -1158,6 +1172,13 @@ class CellWidget(QWidget):
             action.triggered.connect(
                 lambda _c, r=rs, c=cs: self.tile_size_requested.emit(cam_id, r, c)
             )
+
+    def _add_move_menu(self, menu: QMenu, cam_id: str) -> None:
+        if not self._move_targets or self._mode == "playback":
+            return
+        move_menu = menu.addMenu("Move to")
+        for key, label in self._move_targets:
+            move_menu.addAction(label, lambda k=key: self.move_to_requested.emit(cam_id, k))
 
     def _reset_zoom(self) -> None:
         self._zoom = _ZOOM_MIN

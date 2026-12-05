@@ -179,3 +179,16 @@ def test_camera_tile_span_round_trips_through_config() -> None:
     assert CameraConfig(id="y").tile_span == (1, 1)
     cam.set_tile_span((3, 3))
     assert cam.to_dict()["wall_position"]["col_span"] == 3
+
+
+def test_every_wall_shape_becomes_the_square_that_holds_as_many_cameras() -> None:
+    from neurowatch.models.wall_layout import GRID_PRESETS, square_grid
+
+    assert [(r, c) for _label, r, c in GRID_PRESETS] == [(n, n) for n in range(1, 9)]
+    assert square_grid(4, 8) == (6, 6)  # the old 8×4: 32 cells, 36 now
+    assert square_grid(2, 3) == (3, 3)
+    assert square_grid(4, 5) == (5, 5)
+    assert square_grid(3, 8) == (5, 5)
+    assert square_grid(5, 5) == (5, 5)  # a square stays
+    assert square_grid(10, 10) == (8, 8)  # at most 8×8
+    assert square_grid(0, 0) == (1, 1)

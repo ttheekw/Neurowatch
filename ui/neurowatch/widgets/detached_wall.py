@@ -57,10 +57,16 @@ from PySide6.QtWidgets import (
 
 from neurowatch.ipc.viewer_client import NativeViewerClient
 from neurowatch.models.camera import CameraConfig, WallPosition
-from neurowatch.models.wall_layout import GRID_PRESETS, Placement, Span, grid_label, restore
+from neurowatch.models.wall_layout import (
+    GRID_PRESETS,
+    Placement,
+    Span,
+    grid_label,
+    restore,
+    square_grid,
+)
 from neurowatch.models.window_session import SavedGeometry, SavedTile, SavedWindow
 from neurowatch.theme import active_colors, apply_dialog_theme, themed_menu
-from neurowatch.utils.dialogs import run_dialog
 from neurowatch.utils.screens import screen_of
 from neurowatch.widgets.video_wall import CameraHandover, VideoWallWidget
 from neurowatch.widgets.window_chrome import (
@@ -217,8 +223,8 @@ class DetachedWallWindow(QWidget):
     ) -> None:
         super().__init__(None, Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
         self.number = number
-        self._rows = rows
-        self._cols = cols
+        # Square, like every wall: a window saved at 8×4 reopens at 6×6.
+        self._rows, self._cols = square_grid(rows, cols)
         # This window's own layout, independent of the main wall's: camera
         # order, known positions (page, row, col) and chosen tile sizes.
         first = sorted(placements, key=lambda p: (p.row, p.col))
@@ -295,8 +301,6 @@ class DetachedWallWindow(QWidget):
             action.setCheckable(True)
             action.setData((rows, cols))
             action.triggered.connect(lambda _checked, r=rows, k=cols: self.set_grid(r, k))
-        c.grid_menu.addSeparator()
-        c.grid_menu.addAction("Custom…", self._choose_custom_grid)
         for seconds in CYCLE_INTERVALS:
             action = c.interval_menu.addAction(f"Every {seconds} s")
             action.setCheckable(True)
@@ -378,10 +382,65 @@ class DetachedWallWindow(QWidget):
         self._cycling_changed()
         self.layout_changed.emit()
 
+    def arrive(
+        self,
+        placements: list[Placement],
+        spans: dict[str, Span],
+        page: int,
+        handover: CameraHandover | None = None,
+    ) -> None:
+        """A camera came from another window: lay this window out as its
+        wall proposed (``VideoWallWidget.arrival_result``), which lists the new
+        camera and no longer lists a tile it swapped with (hand that one over
+        first). Shows ``page``."""
+        self.exit_single_view()
+        tiles = [p for p in placements if isinstance(p, Placement)]
+        self._order = [p.cam_id for p in tiles]
+        self._positions = {p.cam_id: (p.page, p.row, p.col) for p in tiles}
+        self._spans = {
+            p.cam_id: (int(spans.get(p.cam_id, p.span)[0]), int(spans.get(p.cam_id, p.span)[1]))
+            for p in tiles
+        }
+        if handover is not None:
+            self.wall.adopt(handover)  # right before set_cameras lists them
+        self._apply(show_page=page)
+        self._cycling_changed()
+        self.layout_changed.emit()
+
+    def exchange(
+        self, gone: str, arriving: str | None, handover: CameraHandover | None = None
+    ) -> None:
+        """``gone`` moved to another window (hand it over first); ``arriving``,
+        when given, takes its tile here, place and size. A window left with no
+        camera closes."""
+        if gone not in self._spans:
+            return
+        self.exit_single_view()
+        position = self._positions.pop(gone, None)
+        span = self._spans.pop(gone)
+        if arriving is None:
+            self._order = [cam_id for cam_id in self._order if cam_id != gone]
+        else:
+            self._order = [arriving if cam_id == gone else cam_id for cam_id in self._order]
+            if position is not None:
+                self._positions[arriving] = position
+            self._spans[arriving] = span
+        if handover is not None:
+            self.wall.adopt(handover)
+        self._apply(show_page=self.page)
+        self._cycling_changed()
+        self.layout_changed.emit()
+        if not self._placements and not self._closing:
+            QTimer.singleShot(0, self.close)
+
     def set_grid(self, rows: int, cols: int) -> None:
         """Lay this window out in ``rows`` x ``cols``, keeping its order and
-        tile sizes; the cameras on screen stay on screen."""
-        if (rows, cols) == (self._rows, self._cols) or rows < 1 or cols < 1:
+        tile sizes; the cameras on screen stay on screen. Grids are square:
+        another shape becomes the nearest square (``square_grid``)."""
+        if rows < 1 or cols < 1:
+            return
+        rows, cols = square_grid(rows, cols)
+        if (rows, cols) == (self._rows, self._cols):
             return
         self._exit_solo()
         on_screen = self.page_camera_ids(self.wall.page)
@@ -394,13 +453,6 @@ class DetachedWallWindow(QWidget):
         self._cycling_changed()
         self.layout_changed.emit()
         logger.info("Window %d grid: %s", self.number, grid_label(rows, cols))
-
-    def _choose_custom_grid(self) -> None:
-        from neurowatch.dialogs.custom_grid_dialog import CustomGridDialog
-
-        dialog = CustomGridDialog(self._rows, self._cols, self)
-        if run_dialog(dialog) == CustomGridDialog.DialogCode.Accepted:
-            self.set_grid(dialog.rows, dialog.cols)
 
     def _on_layout_edit(self, placements: object, spans: object, page: int) -> None:
         """A tile was moved or resized here: keep it in this window's layout."""
@@ -692,6 +744,10 @@ class DetachedWallWindow(QWidget):
         self.wall.set_solo_camera(cam_id)
         self.wall.set_grid(1, 1)
         self._cycling_changed()  # cycling pauses while one camera is shown
+
+    def exit_single_view(self) -> None:
+        """Back to this window's grid if one camera is shown alone."""
+        self._exit_solo()
 
     def _exit_solo(self) -> None:
         if self._pre_solo is None:

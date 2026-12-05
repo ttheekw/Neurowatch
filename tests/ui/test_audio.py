@@ -120,7 +120,7 @@ def test_listening_is_one_camera_and_ends_when_it_leaves_the_screen(qtbot, monke
 
         def call(self, method, params=None):
             if method == "config.get":
-                return {"wall": {"rows": 1, "cols": 2}}
+                return {"wall": {"rows": 1, "cols": 1}}
             if method == "camera.list":
                 return [{"id": f"cam-{i}", "name": str(i), "url": "/missing.avi"} for i in range(4)]
             return {}

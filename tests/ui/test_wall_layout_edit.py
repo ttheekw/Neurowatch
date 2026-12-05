@@ -453,3 +453,59 @@ def test_resizing_never_changes_page(qtbot) -> None:
     assert preview is not None and preview.edges == []
     qtbot.wait(800)
     assert wall.page == 0
+
+
+# ── Tiles going to another window ───────────────────────────────────────
+
+
+def test_a_tile_dragged_out_of_the_window_becomes_a_drag_other_windows_take(
+    qtbot, monkeypatch
+) -> None:
+    wall = _wall(qtbot, _cams(4))
+    edits = _edits(wall)
+    carried: list[str] = []
+    monkeypatch.setattr(wall, "_start_drag_out", lambda cam_id, _pixmap: carried.append(cam_id))
+    source = wall._cells[0]
+    outside = QPoint(-40, _center(source).y())
+
+    # No other window: leaving changes nothing, and dropping there is no edit.
+    _drag(wall, source, _center(source), _center(source) + QPoint(30, 0), outside)
+    assert carried == [] and wall.layout_drag_active
+    _send(source, QEvent.Type.MouseButtonRelease, outside, wall)
+    assert edits == [] and not wall.layout_drag_active
+
+    wall.set_move_targets([("window-2", "Window 2")])
+    _drag(wall, source, _center(source), _center(source) + QPoint(30, 0), outside)
+
+    assert carried == ["cam-0"]
+    assert not wall.layout_drag_active and source._gesture is None
+    _send(source, QEvent.Type.MouseButtonRelease, outside, wall)
+    assert edits == []
+
+
+def test_a_camera_from_another_window_swaps_with_the_tile_it_is_dropped_on(qtbot) -> None:
+    wall = _wall(qtbot, _cams(4, {1: (1, 2)}))
+    arrivals: list[tuple[str, list[tuple[str, int, int, int, int]], Any, int, object]] = []
+    wall.camera_arrival_requested.connect(
+        lambda cam_id, placements, spans, page, partner: arrivals.append(
+            (
+                cam_id,
+                [(p.cam_id, p.row, p.col, p.row_span, p.col_span) for p in placements],
+                spans,
+                page,
+                partner,
+            )
+        )
+    )
+    wall.drop_camera("cam-x", 0)
+    assert arrivals == []  # nobody says where it is: not a camera of ours
+
+    wall.set_arrivals(lambda cam_id: ("Cam X", "Window 2") if cam_id == "cam-x" else None)
+    slot = [c.id for c in wall._page_cameras()].index("cam-1")
+    at = wall._placements["cam-1"]
+    wall.drop_camera("cam-x", slot)
+
+    ((cam_id, placements, spans, page, partner),) = arrivals
+    assert (cam_id, partner, page) == ("cam-x", "cam-1", 0)
+    assert ("cam-x", at.row, at.col, 1, 2) in placements  # Cam 1's place and size
+    assert "cam-1" not in [p[0] for p in placements] and spans["cam-x"] == (1, 2)

@@ -24,7 +24,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from neurowatch.models.wall_layout import GRID_PRESETS, Slot, grid_label, pack, page_count
+from neurowatch.models.wall_layout import (
+    GRID_PRESETS,
+    Slot,
+    grid_label,
+    pack,
+    page_count,
+    square_grid,
+)
 from neurowatch.theme import (
     active_colors,
     apply_dialog_theme,
@@ -323,8 +330,7 @@ class NewWindowDialog(QDialog):
         self._grids = QButtonGroup(self)
         self._grids.setExclusive(True)
         self._grid_choices = [(r, c) for _label, r, c in GRID_PRESETS]
-        if (rows, cols) not in self._grid_choices:
-            self._grid_choices.insert(0, (rows, cols))  # this wall's custom grid
+        rows, cols = square_grid(rows, cols)  # grids are square
         for index, (r, c) in enumerate(self._grid_choices):
             chip = QPushButton(grid_label(r, c), self._grid_box)
             chip.setObjectName("gridChoice")

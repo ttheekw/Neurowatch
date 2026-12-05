@@ -232,19 +232,16 @@ def test_camera_dialog_rtmp_protocol_selection_does_not_alter_url(qtbot):
     assert cfg.protocol == "rtmp"
 
 
-def test_toolbar_custom_grid_requested_signal(qtbot):
+def test_toolbar_offers_square_grids_only(qtbot):
+    """1×1 to 8×8 and nothing else: no Custom…, no 8×4 or 3×2."""
     toolbar = ToolBar()
     qtbot.addWidget(toolbar)
 
-    custom_index = -1
-    for i in range(toolbar._grid_combo.count()):
-        if toolbar._grid_combo.itemData(i) is None:
-            custom_index = i
-            break
-
-    assert custom_index >= 0
-    with qtbot.waitSignal(toolbar.custom_grid_requested, timeout=1000):
-        toolbar._grid_combo.setCurrentIndex(custom_index)
+    grids = [toolbar._grid_combo.itemData(i) for i in range(toolbar._grid_combo.count())]
+    assert grids == [(n, n) for n in range(1, 9)]
+    # A saved older shape shows as its nearest square, without asking to change.
+    toolbar.set_grid(4, 8)
+    assert toolbar._grid_combo.currentData() == (6, 6)
 
 
 def test_settings_dialog_get_config(qtbot):
@@ -259,8 +256,8 @@ def test_settings_dialog_get_config(qtbot):
 
     dlg._site_name.setText("Site B")
     dlg._interval.setValue(15)
-    dlg._rows.setValue(3)
-    dlg._cols.setValue(5)
+    assert dlg._grid.currentData() == 6  # the saved 8×4 shows as 6×6
+    dlg._grid.setCurrentIndex(dlg._grid.findData(5))
     dlg._theme.setCurrentText("Light")
     dlg._start_fullscreen.setChecked(False)
     dlg._gst_log.setCurrentText("debug")
@@ -268,8 +265,7 @@ def test_settings_dialog_get_config(qtbot):
     out = dlg.get_config()
     assert out["site_name"] == "Site B"
     assert out["wall"]["page_interval_sec"] == 15
-    assert out["wall"]["rows"] == 3
-    assert out["wall"]["cols"] == 5
+    assert (out["wall"]["rows"], out["wall"]["cols"]) == (5, 5)
     assert out["ui"]["theme"] == "light"
     assert out["ui"]["fullscreen"] is False
     assert out["debug"]["gst_log"] == "debug"

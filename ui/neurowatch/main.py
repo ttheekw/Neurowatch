@@ -11,6 +11,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, replace
+from functools import partial
 from typing import Any
 
 from PySide6.QtCore import (
@@ -48,7 +49,6 @@ from neurowatch.cloud import desktop as cloud_desktop
 from neurowatch.dialogs.about_dialog import AboutDialog
 from neurowatch.dialogs.camera_dialog import AddEditCameraDialog
 from neurowatch.dialogs.confirm import confirm_action
-from neurowatch.dialogs.custom_grid_dialog import CustomGridDialog
 from neurowatch.dialogs.export_video_dialog import ExportVideoDialog
 from neurowatch.dialogs.message import ask, show_message
 from neurowatch.dialogs.new_window_dialog import NewWindowDialog, PageSummary, WindowSummary
@@ -79,7 +79,7 @@ from neurowatch.models.events import ACTIVITY_KINDS, SYSTEM_KINDS, ActivityTrack
 from neurowatch.models.plugins import offline_plugin_names
 from neurowatch.models.preview_fps import PreviewFps
 from neurowatch.models.video_decoder import DRIVER_MISSING_TITLE, restart_reply
-from neurowatch.models.wall_layout import Placement
+from neurowatch.models.wall_layout import Placement, square_grid
 from neurowatch.models.window_session import saved_windows
 from neurowatch.service.leftovers import clean_portable_copy, leftovers_message
 from neurowatch.service.manager import ServiceController
@@ -118,10 +118,7 @@ from neurowatch.widgets.window_chrome import guard_window_size, guard_windows_on
 
 logger = logging.getLogger(__name__)
 
-#: A plugin not connected this soon after the app opens is on its way.
-_PLUGIN_CONNECT_GRACE_S = 20.0
-
-_DEFAULT_ROWS, _DEFAULT_COLS = 4, 8  # 8 cols × 4 rows (matches "8×4 Grid" label)
+_DEFAULT_ROWS, _DEFAULT_COLS = 4, 4  # grids are square (wall_layout.GRID_SIZES)
 # The page an automatic page change shows next is decoded this long before
 # it: enough to connect and reach a keyframe, so it opens on live pictures
 # instead of each tile catching up on its own.
@@ -348,6 +345,9 @@ class MainWindow(QMainWindow):
         self._positions_pending = False
         # Extra windows, each holding pages of cameras moved off this wall.
         self._detached: list[DetachedWallWindow] = []
+        # Extra windows this window took into fullscreen with it, each with
+        # whether it was maximized before: they come back when it leaves.
+        self._fullscreen_followers: dict[DetachedWallWindow, bool] = {}
         # Seconds between page changes, the same for every window.
         self._page_interval = DEFAULT_CYCLE_INTERVAL
         self._wall_config_worker: _IpcCallWorker | None = None
@@ -454,7 +454,6 @@ class MainWindow(QMainWindow):
         self._toolbar.next_page.connect(self._on_next_page)
         self._toolbar.fullscreen_toggled.connect(self._toggle_fullscreen)
         self._toolbar.auto_fit_toggled.connect(self._on_auto_fit_toggled)
-        self._toolbar.custom_grid_requested.connect(self._on_custom_grid)
         self._toolbar.auto_scroll_changed.connect(self._on_auto_scroll_changed)
         self._toolbar.new_window_requested.connect(self._on_new_window)
         self._toolbar.set_grid(_DEFAULT_ROWS, _DEFAULT_COLS)
@@ -473,6 +472,12 @@ class MainWindow(QMainWindow):
         self._wall.cell_single_click.connect(self._on_cell_single_click)
         self._wall.cell_add_camera_requested.connect(self._on_add_camera)
         self._wall.layout_edit_requested.connect(self._on_wall_layout_edit)
+        self._wall.camera_arrival_requested.connect(
+            lambda cam_id, placements, spans, page, partner: self._apply_arrival(
+                None, cam_id, placements, spans, page, partner
+            )
+        )
+        self._wall.cell_move_requested.connect(self._on_cell_move_requested)
         self._wall.drag_page_changed.connect(lambda _page: self._update_page_display())
         self._wall.camera_quality_requested.connect(self._on_camera_quality_requested)
         self._wall.cell_edit_requested.connect(self._on_edit_camera)
@@ -622,7 +627,6 @@ class MainWindow(QMainWindow):
         self._analytics_cameras: dict[str, list[CameraPlugin]] = {}
         self._analytics_drawings: dict[str, list[Drawing]] = {}
         self._marking_hold = MarkingHold()
-        self._analytics_since = time.monotonic()
         self._analytics_feed = AnalyticsFeedWorker(endpoint or None)
         self._analytics_feed.cameras.connect(self._on_analytics_cameras)
         self._analytics_feed.drawings.connect(self._on_analytics_drawings)
@@ -1112,6 +1116,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _on_grid_changed(self, rows: int, cols: int) -> None:
+        rows, cols = square_grid(rows, cols)
         self._toolbar.set_grid(rows, cols)
         self._wall.set_grid(rows, cols)
         self._config.setdefault("wall", {})
@@ -1149,14 +1154,6 @@ class MainWindow(QMainWindow):
         self._ignore_config_changes_until = time.monotonic() + 2.0
         if self._wall_config_pending and not self._shutting_down:
             self._save_wall_config()
-
-    def _on_custom_grid(self) -> None:
-        grid = self._config.get("wall", {})
-        dlg = CustomGridDialog(
-            grid.get("rows", _DEFAULT_ROWS), grid.get("cols", _DEFAULT_COLS), self
-        )
-        if run_dialog(dlg) == CustomGridDialog.DialogCode.Accepted:
-            self._on_grid_changed(dlg.rows, dlg.cols)
 
     def _on_prev_page(self) -> None:
         self._navigate_to_page(self._wall.page - 1)
@@ -1290,24 +1287,22 @@ class MainWindow(QMainWindow):
         self._on_analytics_drawings(self._analytics_drawings)
 
     def _awaited_cameras(self) -> set[str]:
-        """Cameras whose plugin will draw on their tile but is still starting. A
-        plugin not connected counts only just after the app opens: it is usually
-        on its way then, and later it is simply off."""
+        """Cameras whose plugin will draw on their tile and is connected but
+        still starting. A plugin that is not connected is never waited for,
+        not even just after the app opens: the recorder usually ran long
+        before, so it is off, and video must not wait on it (the user's rule,
+        2026-12-05). The feed reports states only when they change, so a
+        timed grace for it was never taken back and held its tiles for good."""
         mode = self._wall_drawings_mode()
         if mode == "off":
             return set()
-        just_opened = time.monotonic() - self._analytics_since < _PLUGIN_CONNECT_GRACE_S
         return {
             cam_id
             for cam_id, plugins in self._analytics_cameras.items()
             if self._tile_choice(cam_id)[0]
             and any(
-                # No layers listed yet: not connected, so it cannot say what it draws.
                 (plugin.wall_layers or mode == "all" or not plugin.layers)
-                and (
-                    plugin.state in ("starting", "waiting")
-                    or (plugin.state == "offline" and just_opened)
-                )
+                and plugin.state in ("starting", "waiting")
                 for plugin in plugins
             )
         }
@@ -1449,6 +1444,146 @@ class MainWindow(QMainWindow):
         self._refresh_walls(page=self._wall.page)
         self._sync_view_demand()
 
+    # ------------------------------------------------------------------
+    # One camera moving to another window (drag and drop, or "Move to")
+    # ------------------------------------------------------------------
+
+    def _holder_of(self, cam_id: str) -> DetachedWallWindow | None:
+        """The window showing ``cam_id``; None for this window's wall."""
+        return next((w for w in self._detached if cam_id in w.camera_ids), None)
+
+    @staticmethod
+    def _holder_key(holder: DetachedWallWindow | None) -> str:
+        return "main" if holder is None else f"window-{holder.number}"
+
+    def _sync_move_targets(self) -> None:
+        """Tell every wall which windows its tiles can go to, and how to name
+        cameras the others show (so they can be dropped on it)."""
+        holders: list[DetachedWallWindow | None] = [
+            None,
+            *sorted(self._detached, key=lambda w: w.number),
+        ]
+        for holder in holders:
+            wall = self._wall if holder is None else holder.wall
+            wall.set_move_targets(
+                [
+                    (self._holder_key(h), "Main Window" if h is None else f"Window {h.number}")
+                    for h in holders
+                    if h is not holder
+                ]
+            )
+            wall.set_arrivals(partial(self._arrival_origin, target=holder))
+
+    def _arrival_origin(
+        self, cam_id: str, target: DetachedWallWindow | None
+    ) -> tuple[str, str] | None:
+        """``cam_id``'s name and the window showing it, when it can move to
+        ``target`` (None: this window's wall). This wall keeps one camera."""
+        cam = next((c for c in self._cameras if c.id == cam_id), None)
+        if cam is None:
+            return None
+        source = self._holder_of(cam_id)
+        if source is target:
+            return None
+        if source is None and len(self._main_wall_cameras()) <= 1:
+            return None
+        where = "the main window" if source is None else f"Window {source.number}"
+        return cam.name or "Camera", where
+
+    def _on_cell_move_requested(self, cam_id: str, key: str) -> None:
+        """A tile's "Move to ▸ <window>"."""
+        holders: list[DetachedWallWindow | None] = [None, *self._detached]
+        for holder in holders:
+            if self._holder_key(holder) == key:
+                self._move_camera(cam_id, holder)
+                return
+
+    def _move_camera(
+        self, cam_id: str, target: DetachedWallWindow | None, slot: int | None = None
+    ) -> bool:
+        """Move ``cam_id`` to ``target``'s wall (None: this window's), onto
+        ``slot`` of its shown page, or into its first free cell."""
+        if self._holder_of(cam_id) is target:
+            return False
+        if self._arrival_origin(cam_id, target) is None:
+            if self._holder_of(cam_id) is None:
+                show_message(self, "Move to", "The main window keeps at least one camera.")
+            return False
+        # One camera shown alone there: back to the grid to place it.
+        if target is None:
+            self._exit_solo()
+        else:
+            target.exit_single_view()
+        wall = self._wall if target is None else target.wall
+        result = wall.arrival_result(cam_id, slot)
+        if result is None:
+            return False
+        return self._apply_arrival(
+            target, cam_id, result.placements, result.spans, result.page, result.partner
+        )
+
+    def _apply_arrival(
+        self,
+        target: DetachedWallWindow | None,
+        cam_id: str,
+        placements: object,
+        spans: object,
+        page: int,
+        partner: object,
+    ) -> bool:
+        """Move ``cam_id`` from the window showing it to ``target`` (None:
+        this window's wall), whose wall laid itself out as ``placements``. A
+        swap ``partner`` goes the other way, into ``cam_id``'s tile. Readers
+        and last pictures go along (``hand_over``/``adopt``). This wall's
+        saved layout changes only when a camera lands on it or takes a tile
+        here; one that only leaves comes back to its place, as with pages."""
+        if not isinstance(placements, list) or not isinstance(spans, dict):
+            return False
+        if target is not None and target not in self._detached:
+            return False
+        source = self._holder_of(cam_id)
+        if source is target or self._arrival_origin(cam_id, target) is None:
+            return False
+        swapped = partner if isinstance(partner, str) else None
+        if source is None:
+            self._exit_solo()  # this wall's placements are its grid's
+        else:
+            source.exit_single_view()
+        source_wall = self._wall if source is None else source.wall
+        target_wall = self._wall if target is None else target.wall
+        moved = source_wall.hand_over([cam_id])
+        back = target_wall.hand_over([swapped]) if swapped is not None else None
+        main_layout: list[Placement] | None = None
+        if source is None and swapped is not None:
+            main_layout = [
+                replace(p, cam_id=swapped) if p.cam_id == cam_id else p
+                for p in self._wall.placements()
+            ]
+        if target is not None:
+            target.arrive(placements, spans, page, moved)
+        if source is not None:
+            source.exchange(cam_id, swapped, back)
+        if target is None:
+            self._wall.adopt(moved)  # right before the wall lists it
+            self._on_wall_layout_edit(placements, spans, page)
+        elif source is None:
+            if back is not None:
+                self._wall.adopt(back)
+            if main_layout is not None:
+                self._on_wall_layout_edit(main_layout, {}, self._wall.page)
+            else:
+                self._refresh_walls()
+        logger.info(
+            "Camera %s moved from %s to %s (swapped with %s)",
+            cam_id,
+            self._holder_key(source),
+            self._holder_key(target),
+            swapped,
+        )
+        self._sync_view_demand()
+        self._schedule_windows_save()
+        return True
+
     def _open_detached_window(
         self, page: int, grid: tuple[int, int] | None = None
     ) -> DetachedWallWindow | None:
@@ -1527,7 +1662,14 @@ class MainWindow(QMainWindow):
         window.wall.cell_bookmark_requested.connect(self._on_bookmark)
         window.wall.cell_talk_requested.connect(self._on_talk)
         window.wall.cell_remove_requested.connect(self._on_remove_camera)
+        window.wall.camera_arrival_requested.connect(
+            lambda cam_id, placements, spans, page, partner, w=window: self._apply_arrival(
+                w, cam_id, placements, spans, page, partner
+            )
+        )
+        window.wall.cell_move_requested.connect(self._on_cell_move_requested)
         self._detached.append(window)
+        self._sync_move_targets()
         if hasattr(self, "_analytics_feed"):
             # The new window's tiles show the plugins' markers and drawings too.
             self._on_analytics_cameras(self._analytics_cameras)
@@ -1626,8 +1768,10 @@ class MainWindow(QMainWindow):
             return
         if window in self._detached:
             self._detached.remove(window)
+        self._fullscreen_followers.pop(window, None)
         if self._shutting_down:
             return
+        self._sync_move_targets()
         self._sync_page_clock()
         self._wall.adopt(window.wall.hand_over(window.camera_ids))
         self._refresh_walls(page=self._wall.page)
@@ -1667,7 +1811,8 @@ class MainWindow(QMainWindow):
         self._wall.set_grid(1, 1)
         self._update_page_display()
         if not self.isFullScreen():
-            self._enter_fullscreen_mode()
+            # One camera full screen: the extra windows stay as they are.
+            self._enter_fullscreen_mode(with_windows=False)
 
     def _on_cell_single_click(self, cam_id: str) -> None:
         # Single-click in solo mode exits solo without touching fullscreen state.
@@ -2141,8 +2286,13 @@ class MainWindow(QMainWindow):
             )
         self._title_bar.set_site_name(self._config.get("site_name", "My Site"))
         grid = self._config.get("wall", {})
-        rows = int(grid.get("rows", _DEFAULT_ROWS))
-        cols = int(grid.get("cols", _DEFAULT_COLS))
+        # Grids are square: an older shape (8×4, custom) shows as the
+        # nearest square, and is saved so with the wall's next change.
+        rows, cols = square_grid(
+            int(grid.get("rows", _DEFAULT_ROWS)), int(grid.get("cols", _DEFAULT_COLS))
+        )
+        if isinstance(grid, dict) and (grid.get("rows"), grid.get("cols")) != (rows, cols):
+            grid["rows"], grid["cols"] = rows, cols
         auto_fit = bool(grid.get("auto_fit", True))
         self._toolbar.set_grid(rows, cols)
         self._toolbar.set_auto_fit(auto_fit)
@@ -2383,18 +2533,37 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
-    def _enter_fullscreen_mode(self) -> None:
+    def _enter_fullscreen_mode(self, *, with_windows: bool = True) -> None:
+        """Fill the screen; with ``with_windows``, the extra windows each
+        fill theirs too (each on the screen it is on)."""
         logger.debug("Entering fullscreen mode")
         self.showFullScreen()
         self._show_top_bars()
         self._fullscreen_hide_timer.start()
         self._proximity_timer.start()
+        if with_windows:
+            for window in self._detached:
+                if window.isFullScreen() or window in self._fullscreen_followers:
+                    continue  # already fullscreen on its own: it stays so
+                self._fullscreen_followers[window] = window.isMaximized()
+                window.showFullScreen()
 
     def _exit_fullscreen_mode(self) -> None:
+        """Every way out of fullscreen calls this (F11, Esc, the title bar's
+        restore, minimize, dragging the title): the extra windows that went
+        fullscreen with this one return to how they were."""
         logger.debug("Exiting fullscreen mode")
         self._fullscreen_hide_timer.stop()
         self._proximity_timer.stop()
         self._show_top_bars()
+        followers, self._fullscreen_followers = self._fullscreen_followers, {}
+        for window, was_maximized in followers.items():
+            if window not in self._detached or not window.isFullScreen():
+                continue  # closed, or left fullscreen by itself meanwhile
+            if was_maximized:
+                window.showMaximized()
+            else:
+                window.showNormal()
 
     def _show_top_bars(self) -> None:
         if self._compact:

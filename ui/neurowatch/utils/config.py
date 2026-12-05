@@ -16,7 +16,7 @@ CONFIG_PATH = _CONFIG_DIR / "config.json"
 _DEFAULTS: dict[str, Any] = {
     "version": 3,
     "site_name": "My Site",
-    "wall": {"rows": 4, "cols": 8, "auto_fit": True, "page_interval_sec": 0},
+    "wall": {"rows": 4, "cols": 4, "auto_fit": True, "page_interval_sec": 0},
     "cameras": [],
     "ui": {"theme": "dark", "fullscreen": True},
     "debug": {"gst_log": "warning", "extended": False},

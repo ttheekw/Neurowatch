@@ -5,15 +5,16 @@ from __future__ import annotations
 import logging
 import math
 import time
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from typing import cast
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QMimeData, QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QCloseEvent,
     QColor,
     QCursor,
+    QDrag,
     QFont,
     QFontMetrics,
     QKeyEvent,
@@ -21,6 +22,7 @@ from PySide6.QtGui import (
     QPainter,
     QPaintEvent,
     QPen,
+    QPixmap,
     QResizeEvent,
 )
 from PySide6.QtWidgets import QGridLayout, QLayout, QWidget
@@ -53,6 +55,7 @@ from neurowatch.widgets.cell_widget import (
     AUDIO_AVAILABLE,
     AUDIO_NONE,
     AUDIO_ON,
+    CAMERA_MIME_PREFIX,
     CellStatus,
     CellWidget,
 )
@@ -88,6 +91,12 @@ _EXTERNAL_PREVIEW_LINGER_MS = 120
 # long, shows the previous or next page, so the tile can go there.
 _PAGE_EDGE_PX = 48
 _PAGE_FLIP_DELAY_MS = 600
+# Width of the picture that follows the pointer when a tile leaves its window.
+_DRAG_OUT_PIXMAP_W = 192
+
+#: For a camera shown by another window: its name and where it is now
+#: ("Window 2", "the main window"); None when it cannot come to this wall.
+ArrivalLookup = Callable[[str], tuple[str, str] | None]
 
 
 def _cameras_move(count: int) -> str:
@@ -116,6 +125,9 @@ class _LayoutResult:
     changed: bool
     partner: str | None = None  # swap partner
     notes: list[str] = field(default_factory=list)
+    # Where the camera comes from when another window shows it now (its
+    # swap partner goes there); None for a move within this wall.
+    origin: str | None = None
 
 
 @dataclass
@@ -306,6 +318,13 @@ class VideoWallWidget(QWidget):
     # A tile held at the wall's edge brought another page into view (0-based);
     # the drag goes on there.
     drag_page_changed = Signal(int)
+    # A camera another window shows was dropped here: (cam_id, placements:
+    # list[Placement] of this wall with it in and any swap partner out, spans,
+    # page to show, partner cam_id or None). The owner moves it (and the
+    # partner the other way) and applies the layout.
+    camera_arrival_requested = Signal(str, object, object, int, object)
+    # A tile's "Move to" menu: (cam_id, target key from set_move_targets).
+    cell_move_requested = Signal(str, str)
 
     def __init__(
         self,
@@ -398,6 +417,10 @@ class VideoWallWidget(QWidget):
         self._layout_drag: _LayoutDrag | None = None
         self._layout_editing_enabled = True
         self._empty_hint = "Click to Add Camera"
+        # Other windows a tile can go to: (key, label) for the "Move to" menu;
+        # with some, a tile dragged out of this window can be dropped on them.
+        self._move_targets: list[tuple[str, str]] = []
+        self._arrivals: ArrivalLookup | None = None
 
         # Native viewer client (lazy — never instantiated at import time so
         # unit tests can inject a stub without hitting the backend socket).
@@ -749,6 +772,8 @@ class VideoWallWidget(QWidget):
             cell.plugin_counts_toggle_requested.connect(self.plugin_counts_toggled)
             cell.motion_acknowledge_requested.connect(self.motion_acknowledge_requested)
             cell.tile_size_requested.connect(self.set_tile_size)
+            cell.move_to_requested.connect(self.cell_move_requested)
+            cell.set_move_targets(self._move_targets)
             cell.move_drag_started.connect(
                 lambda cam_id, pos, c=cell: self._begin_layout_drag("move", cam_id, c, pos)
             )
@@ -984,9 +1009,110 @@ class VideoWallWidget(QWidget):
         self._end_external_preview()
         if not self._layout_editable():
             return
+        if cam_id not in self._placements:
+            # Shown by another window: it comes here.
+            arrival = self.arrival_result(cam_id, slot_index)
+            if arrival is not None:
+                logger.info(
+                    "Camera arrives: cam_id=%s from %s, partner=%s",
+                    cam_id,
+                    arrival.origin,
+                    arrival.partner,
+                )
+                self.camera_arrival_requested.emit(
+                    cam_id, arrival.placements, arrival.spans, arrival.page, arrival.partner
+                )
+            return
         result = self._move_result(cam_id, slot_index)
         if result is not None and result.changed:
             self._request_layout(result)
+
+    # ------------------------------------------------------------------
+    # Cameras moving between windows
+    # ------------------------------------------------------------------
+
+    def set_move_targets(self, targets: Sequence[tuple[str, str]]) -> None:
+        """Other windows a tile can go to, as (key, label): offered in each
+        tile's "Move to" menu (``cell_move_requested``). With any, a tile
+        dragged out of this window becomes a drag other windows accept."""
+        self._move_targets = list(targets)
+        for cell in self._cells:
+            cell.set_move_targets(self._move_targets)
+
+    def set_arrivals(self, lookup: ArrivalLookup | None) -> None:
+        """How to name cameras other windows show, so one can be dropped here."""
+        self._arrivals = lookup
+
+    def _arrival(self, cam_id: str) -> tuple[str, str] | None:
+        if cam_id in self._placements or self._arrivals is None:
+            return None
+        return self._arrivals(cam_id)
+
+    def arrival_result(self, cam_id: str, slot_index: int | None) -> _LayoutResult | None:
+        """This wall with ``cam_id`` (shown by another window) added: on a
+        tile it swaps with it (taking that tile's place and size; the tile's
+        camera goes where ``cam_id`` was), on an empty slot it takes that cell,
+        and with no slot it takes the first free cell (a new page if none)."""
+        known = self._arrival(cam_id)
+        if known is None:
+            return None
+        origin = known[1]
+        spans = self._layout_order_spans()[1]
+        page_cams = self._page_cameras()
+        if slot_index is not None and not 0 <= slot_index < len(self._slot_geometry):
+            return None
+        if slot_index is not None and slot_index < len(page_cams):
+            target = page_cams[slot_index].id
+            placements = [
+                replace(p, cam_id=cam_id) if p.cam_id == target else p for p in self._placement_list
+            ]
+            spans[cam_id] = spans.pop(target, (1, 1))
+            return self._layout_result(placements, spans, cam_id, partner=target, origin=origin)
+        spans[cam_id] = (1, 1)
+        if slot_index is None:
+            saved = {p.cam_id: (p.page, p.row, p.col) for p in self._placement_list}
+            order = [p.cam_id for p in self._placement_list] + [cam_id]
+            placements = restore(order, saved, spans, self._rows, self._cols)
+        else:
+            row, col = self._slot_geometry[slot_index][:2]
+            order = move_to_cell(self._placement_list, cam_id, self._page, row, col, self._cols)
+            placements = pack(order, spans, self._rows, self._cols)
+        return self._layout_result(placements, spans, cam_id, origin=origin)
+
+    def _drag_leaves_window(self, global_pos: QPoint) -> bool:
+        """The pointer left this wall's window while other windows could take
+        the tile."""
+        if not self._move_targets:
+            return False
+        window = self.window()
+        return not window.rect().contains(window.mapFromGlobal(global_pos))
+
+    def _carry_drag_out(self, drag: _LayoutDrag) -> None:
+        """The dragged tile left this window: go on as a drag and drop that
+        any window's tiles accept (the desktop carries it between windows,
+        which also works where windows cannot see each other's places).
+        Dropped back here, it is an ordinary move."""
+        cam_id, source = drag.cam_id, drag.source
+        pixmap: QPixmap | None = None
+        if source is not None and source.width() > 0:
+            pixmap = source.grab().scaledToWidth(
+                _DRAG_OUT_PIXMAP_W, Qt.TransformationMode.SmoothTransformation
+            )
+        self._end_layout_drag()
+        if source is not None:
+            source.cancel_layout_gesture()
+        logger.info("Tile drag leaves the window: cam_id=%s", cam_id)
+        self._start_drag_out(cam_id, pixmap)
+
+    def _start_drag_out(self, cam_id: str, pixmap: QPixmap | None) -> None:
+        mime = QMimeData()
+        mime.setText(f"{CAMERA_MIME_PREFIX}{cam_id}")
+        qdrag = QDrag(self)
+        qdrag.setMimeData(mime)
+        if pixmap is not None and not pixmap.isNull():
+            qdrag.setPixmap(pixmap)
+            qdrag.setHotSpot(QPoint(pixmap.width() // 2, pixmap.height() // 2))
+        qdrag.exec(Qt.DropAction.MoveAction)
 
     def set_tile_size(self, cam_id: str, row_span: int, col_span: int) -> None:
         """Resize ``cam_id``'s tile; later tiles reflow and may change page."""
@@ -1031,6 +1157,7 @@ class VideoWallWidget(QWidget):
         spans: dict[str, Span],
         cam_id: str,
         partner: str | None = None,
+        origin: str | None = None,
     ) -> _LayoutResult:
         by_id = {p.cam_id: p for p in placements}
         changed = placements != self._placement_list or spans != self._layout_order_spans()[1]
@@ -1038,9 +1165,11 @@ class VideoWallWidget(QWidget):
         notes: list[str] = []
         if landing != self._page:
             notes.append(f"{self._camera_name(cam_id)} moves to page {landing + 1}")
+        if origin is not None and partner is not None:
+            notes.append(f"{self._camera_name(partner)} goes to {origin}")
         before = {c.id for c in self._page_cameras()}
         after = {p.cam_id for p in placements if p.page == self._page}
-        left = sorted(before - after - {cam_id})
+        left = sorted(before - after - {cam_id} - ({partner} if origin else set()))
         if left:
             pages = {by_id[i].page for i in left}
             where = "the next page" if pages == {self._page + 1} else "other pages"
@@ -1056,6 +1185,7 @@ class VideoWallWidget(QWidget):
             changed=changed,
             partner=partner,
             notes=notes,
+            origin=origin,
         )
 
     def _slot_rect(self, slot: Slot) -> QRect:
@@ -1090,7 +1220,9 @@ class VideoWallWidget(QWidget):
     def _begin_layout_drag(
         self, kind: str, cam_id: str, source: CellWidget | None, global_pos: QPoint
     ) -> None:
-        if not self._layout_editable() or cam_id not in self._placements:
+        if not self._layout_editable():
+            return
+        if cam_id not in self._placements and (kind != "external" or self._arrival(cam_id) is None):
             return
         if self._layout_drag is not None:
             self._end_layout_drag()
@@ -1102,7 +1234,9 @@ class VideoWallWidget(QWidget):
             self.grabKeyboard()  # Esc cancels
         self._update_layout_drag(source, global_pos)
 
-    def _update_layout_drag(self, source: CellWidget | None, global_pos: QPoint) -> None:
+    def _update_layout_drag(
+        self, source: CellWidget | None, global_pos: QPoint, *, button_held: bool = True
+    ) -> None:
         drag = self._layout_drag
         if drag is None or drag.source is not source:
             return
@@ -1112,8 +1246,16 @@ class VideoWallWidget(QWidget):
             span = self._span_at(drag.cam_id, pos)
             drag.result = self._resize_result(drag.cam_id, span)
         else:
+            if button_held and drag.kind == "move" and self._drag_leaves_window(global_pos):
+                self._carry_drag_out(drag)
+                return
             slot = self._slot_at(pos) if self.rect().contains(pos) else None
-            drag.result = None if slot is None else self._move_result(drag.cam_id, slot)
+            if slot is None:
+                drag.result = None
+            elif drag.cam_id in self._placements:
+                drag.result = self._move_result(drag.cam_id, slot)
+            else:
+                drag.result = self.arrival_result(drag.cam_id, slot)
             self._track_page_edge(drag, pos)
         self._overlay.set_preview(self._build_preview(drag, pos))
 
@@ -1157,7 +1299,7 @@ class VideoWallWidget(QWidget):
         logger.debug("Drag of cam_id=%s shows page %d", drag.cam_id, page)
         self.drag_page_changed.emit(page)
         drag.edge = 0  # held there still: the next page follows after a pause
-        self._update_layout_drag(drag.source, drag.last_pos)
+        self._update_layout_drag(drag.source, drag.last_pos, button_held=False)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         drag = self._layout_drag
@@ -1183,7 +1325,7 @@ class VideoWallWidget(QWidget):
         drag = self._layout_drag
         if drag is None or drag.source is not source:
             return
-        self._update_layout_drag(source, global_pos)
+        self._update_layout_drag(source, global_pos, button_held=False)
         result = drag.result
         self._end_layout_drag()
         if result is not None and result.changed:
@@ -1243,6 +1385,8 @@ class VideoWallWidget(QWidget):
             parts = [f"{name}: {span[1]} × {span[0]}"]
         elif result is None:
             parts = ["Drop on a tile to swap, or on an empty slot to move"]
+        elif result.origin is not None:
+            parts = [f"Move {name} here from {result.origin}"]
         elif result.partner is not None:
             parts = [f"Swap {name} ↔ {self._camera_name(result.partner)}"]
         else:
@@ -1263,7 +1407,10 @@ class VideoWallWidget(QWidget):
 
     def _camera_name(self, cam_id: str) -> str:
         cam = self._cam_by_id.get(cam_id)
-        return (cam.name if cam is not None else "") or "Camera"
+        if cam is None:
+            known = self._arrival(cam_id)
+            return known[0] if known is not None else "Camera"
+        return cam.name or "Camera"
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if self._layout_drag is not None and event.key() == Qt.Key.Key_Escape:

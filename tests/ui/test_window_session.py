@@ -146,7 +146,7 @@ def test_a_saved_window_reads_back_as_it_was_written() -> None:
 
 def test_opening_a_window_saves_it_with_its_cameras_grid_and_place(win, qtbot) -> None:
     _load(win, 18)
-    window = win._open_detached_window(1, grid=(2, 3))
+    window = win._open_detached_window(1, grid=(2, 2))
     assert window is not None
     assert win._windows_save_timer.isActive()  # batched: one save shortly
     win._windows_save_timer.stop()
@@ -154,12 +154,12 @@ def test_opening_a_window_saves_it_with_its_cameras_grid_and_place(win, qtbot) -
     qtbot.waitUntil(lambda: bool(_saved_desktops()), timeout=2000)
 
     [saved] = _saved_desktops()[-1]["windows"]
-    assert saved["number"] == 2 and (saved["rows"], saved["cols"]) == (2, 3)
+    assert saved["number"] == 2 and (saved["rows"], saved["cols"]) == (2, 2)
     assert [t["camera_id"] for t in saved["tiles"]] == _ids(9, 18)
     assert saved["tiles"][6] == {
         "camera_id": "cam-15",
         "page": 1,
-        "row": 0,
+        "row": 1,
         "col": 0,
         "row_span": 1,
         "col_span": 1,

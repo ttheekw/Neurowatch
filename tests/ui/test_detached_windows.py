@@ -8,7 +8,7 @@ from typing import ClassVar
 import pytest
 from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QKeyEvent
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton
+from PySide6.QtWidgets import QApplication, QLabel, QMenu, QPushButton
 
 from neurowatch.dialogs.new_window_dialog import NewWindowDialog, PageSummary, WindowSummary
 from neurowatch.dialogs.settings_dialog import SettingsDialog
@@ -267,6 +267,65 @@ def test_the_grid_menu_relays_the_window_out_keeping_what_is_on_screen(win, qtbo
     assert not win._autoscroll_timer.isActive()
 
 
+def test_a_window_offers_square_grids_only_and_squares_an_older_shape(win) -> None:
+    """2×2 … 8×8 (and 1×1); no 8×4, 3×2 or Custom…. A window saved with
+    another shape reopens at the square that holds as many cameras."""
+    _load(win, 18)
+    window = win._open_detached_window(1, grid=(4, 8))
+    assert window is not None
+    assert window.grid == (6, 6)
+    labels = [a.text() for a in window._controls.grid_menu.actions() if not a.isSeparator()]
+    assert labels == [f"{n}×{n}" for n in range(1, 9)]
+    window.set_grid(2, 3)
+    assert window.grid == (3, 3)
+
+
+def test_the_main_window_takes_its_extra_windows_into_fullscreen_and_back(win) -> None:
+    _load(win, 27)
+    normal = win._open_detached_window(2)
+    maximized = win._open_detached_window(1)
+    assert normal is not None and maximized is not None
+    maximized.showMaximized()
+
+    win._toggle_fullscreen()
+
+    assert win.isFullScreen()
+    assert normal.isFullScreen() and maximized.isFullScreen()
+
+    win._toggle_fullscreen()
+
+    assert not win.isFullScreen()
+    assert not normal.isFullScreen() and not normal.isMaximized()
+    assert maximized.isMaximized() and not maximized.isFullScreen()
+
+
+def test_a_window_already_fullscreen_or_left_by_hand_is_not_changed_back(win) -> None:
+    _load(win, 27)
+    own = win._open_detached_window(2)
+    taken = win._open_detached_window(1)
+    assert own is not None and taken is not None
+    own.showFullScreen()  # fullscreen on its own before the main window
+
+    win._toggle_fullscreen()
+    assert taken.isFullScreen()
+    taken.showMaximized()  # the user takes it out meanwhile
+    win._toggle_fullscreen()  # F11 / the title bar's restore
+
+    assert own.isFullScreen()  # it was fullscreen by itself: it stays
+    assert taken.isMaximized() and not taken.isFullScreen()
+
+
+def test_a_camera_shown_alone_fills_only_the_main_screen(win) -> None:
+    _load(win, 18)
+    window = win._open_detached_window(1)
+    assert window is not None
+
+    win._on_expand_cell("cam-0")  # double-click: one camera, fullscreen
+
+    assert win.isFullScreen()
+    assert not window.isFullScreen()
+
+
 def test_pages_added_later_flow_into_the_windows_grid(win) -> None:
     _load(win, 27)
     window = win._open_detached_window(2, grid=(4, 4))
@@ -304,10 +363,11 @@ def test_dialog_picks_the_new_windows_grid(qtbot) -> None:
     dlg._destination_cards[0].click()
     assert dlg._grid_box.isVisible()
 
-    custom = NewWindowDialog(pages, 2, 5)  # a custom main grid is offered first
-    qtbot.addWidget(custom)
-    assert custom.selected_grid == (2, 5)
-    assert custom._grids.buttons()[0].text() == "5×2"
+    # Square grids only: 1×1 to 8×8; an older main grid starts at its square.
+    assert [b.text() for b in dlg._grids.buttons()] == [f"{n}×{n}" for n in range(1, 9)]
+    older = NewWindowDialog(pages, 2, 5)
+    qtbot.addWidget(older)
+    assert older.selected_grid == (4, 4)
 
 
 def test_new_window_opens_with_the_grid_chosen_in_the_dialog(win, monkeypatch) -> None:
@@ -761,13 +821,9 @@ def test_only_a_plugin_that_will_draw_and_is_starting_is_waited_for(win, monkeyp
     assert window._wall._awaited_ids == set(), "nothing chosen for the wall: nothing to wait for"
     offline = dataclasses.replace(starting, state="offline", wall_layers=frozenset())
     window._on_analytics_cameras({"door": [offline]})
-    assert window._wall._awaited_ids == {"door"}, (
-        "just opened and not connected: it cannot say yet what it draws, and it is on its way"
+    assert window._wall._awaited_ids == set(), (
+        "not connected, even just after the app opens: video never waits for it"
     )
-    window._analytics_since -= 3600
-    window._on_analytics_cameras({"door": [offline]})
-    assert window._wall._awaited_ids == set(), "an hour later it is simply off"
-    window._analytics_since += 3600
     window._on_analytics_cameras({"door": [starting]})
     window._toggle_tile_drawings("door")
     assert window._wall._awaited_ids == set(), "its drawings are off on this tile"
@@ -889,3 +945,140 @@ def test_the_wall_gets_every_layer_as_its_clock_and_paints_only_the_chosen_ones(
     assert {d.layer for d in wall._clock_by_id["cam-0"]} == {"detections", "debug"}, (
         "every layer, hidden and empty ones included, is the picture clock"
     )
+
+
+# ── One camera moving between windows ───────────────────────────────────
+
+
+def _positions_saves() -> list[list[dict]]:
+    return [p for m, p in _FakeClient.calls if m == "camera.set_positions"]
+
+
+def test_a_window_camera_dropped_on_a_main_tile_swaps_the_two(win, qtbot) -> None:
+    _load(win, 18)
+    window = win._open_detached_window(1)
+    assert window is not None
+    reader12, reader0 = window.wall._readers["cam-12"], win._wall._readers["cam-0"]
+    at12 = window.pages()[0]["cam-12"]
+    _FakeClient.calls = []
+
+    win._wall.drop_camera("cam-12", 0)  # dropped from Window 2 onto Cam 0's tile
+
+    assert win._holder_of("cam-12") is None and win._holder_of("cam-0") is window
+    assert _page_ids(win, 0)[0] == "cam-12"
+    assert window.pages()[0]["cam-0"] == at12  # into Cam 12's place there
+    assert "cam-12" not in window.camera_ids and "cam-0" not in _page_ids(win, 0)
+    # Each picture and reader goes along; each camera is read once.
+    assert win._wall._readers["cam-12"] is reader12
+    assert window.wall._readers["cam-0"] is reader0
+    assert set(win._wall._readers).isdisjoint(window.wall._readers)
+    # The main wall's layout changed: saved, Cam 12 where Cam 0 was.
+    qtbot.waitUntil(lambda: win._positions_worker is None, timeout=2000)
+    saved = {e["id"]: e["wall_position"] for e in _positions_saves()[-1]}
+    assert (saved["cam-12"]["page"], saved["cam-12"]["row"], saved["cam-12"]["col"]) == (0, 0, 0)
+
+
+def test_a_main_camera_dropped_on_an_empty_window_slot_comes_back_on_close(win) -> None:
+    _load(win, 12)
+    before = win._wall.placements()
+    window = win._open_detached_window(1)  # cam-9..11 on a 3×3 window
+    assert window is not None
+    _FakeClient.calls = []
+
+    window.wall.drop_camera("cam-4", 5)  # a free cell: tiles pack without gaps
+
+    assert win._holder_of("cam-4") is window
+    assert window.camera_ids == ["cam-9", "cam-10", "cam-11", "cam-4"]
+    assert "cam-4" not in [p.cam_id for p in win._wall.placements()]
+    assert _positions_saves() == []  # it only left: its saved place stays
+
+    window.close()
+    assert win._wall.placements() == before
+
+
+def test_move_to_offers_the_other_windows_and_moves_a_tile_to_the_first_free_cell(
+    win, qtbot
+) -> None:
+    _load(win, 27)
+    second = win._open_detached_window(2)
+    third = win._open_detached_window(1)
+    assert second is not None and third is not None
+    assert win._wall._cells[0]._move_targets == [("window-2", "Window 2"), ("window-3", "Window 3")]
+    assert second.wall._cells[0]._move_targets == [
+        ("main", "Main Window"),
+        ("window-3", "Window 3"),
+    ]
+    cell = second.wall._cell_for_cam_id("cam-20")
+    assert cell is not None
+    menu = cell._build_context_menu()
+    move = next(m for m in menu.findChildren(QMenu) if m.title() == "Move to")
+    assert [a.text() for a in move.actions()] == ["Main Window", "Window 3"]
+    _FakeClient.calls = []
+
+    move.actions()[1].trigger()
+
+    assert win._holder_of("cam-20") is third
+    assert third.camera_ids[-1] == "cam-20" and third.page_count == 2  # its page was full
+    assert third.wall.page == 1  # shown where it landed
+    assert "cam-20" not in second.camera_ids
+    assert _positions_saves() == []  # windows' layouts are their own
+
+    third.close()
+    second.close()
+    assert win._wall.placements()[0].cam_id == "cam-0"
+    assert win._wall._cells[0]._move_targets == []
+
+
+def test_a_window_whose_last_camera_leaves_closes(win, qtbot) -> None:
+    _load(win, 10)
+    window = win._open_detached_window(1)
+    assert window is not None and window.camera_ids == ["cam-9"]
+
+    win._on_cell_move_requested("cam-9", "main")
+
+    qtbot.waitUntil(lambda: win._detached == [], timeout=2000)
+    assert "cam-9" in [p.cam_id for p in win._wall.placements()]
+
+
+def test_the_main_window_keeps_one_camera(win, monkeypatch) -> None:
+    _load(win, 10)
+    window = win._open_detached_window(1)
+    assert window is not None
+    messages: list[str] = []
+    monkeypatch.setattr(
+        "neurowatch.main.show_message", lambda _p, _t, text, **_k: messages.append(text)
+    )
+    for i in range(8):
+        assert win._move_camera(f"cam-{i}", window)
+
+    assert not win._move_camera("cam-8", window)
+    assert messages == ["The main window keeps at least one camera."]
+    assert win._wall.arrival_result("cam-8", None) is None  # nor dropped there
+    assert not window.wall.arrival_result("cam-8", 0)
+
+
+def test_a_camera_shown_alone_leaves_single_view_first(win) -> None:
+    _load(win, 18)
+    window = win._open_detached_window(1)
+    assert window is not None
+    window.wall.cell_expand_requested.emit("cam-12")  # one camera alone
+
+    assert win._move_camera("cam-12", None)
+
+    assert window.wall._solo_camera_id is None and window.wall.capacity == 9
+    assert win._holder_of("cam-12") is None
+
+
+def test_dragging_a_window_camera_over_a_main_tile_previews_the_swap(win) -> None:
+    _load(win, 18)
+    window = win._open_detached_window(1)
+    assert window is not None
+    target = win._wall._cells[0]
+
+    win._wall._on_external_drag_moved("cam-12", target.mapToGlobal(target.rect().center()))
+
+    preview = win._wall._overlay._preview
+    assert preview is not None
+    assert preview.message.startswith("Move Cam 12 here from Window 2")
+    assert "Cam 0 goes to Window 2" in preview.message
+    win._wall._end_external_preview()

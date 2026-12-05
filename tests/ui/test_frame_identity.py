@@ -382,6 +382,17 @@ def test_a_tile_waits_for_a_plugin_still_starting_when_the_app_opens(qtbot, monk
     assert not cell._waiting_for_analysis
 
 
+def test_a_tile_whose_plugin_is_not_connected_plays_at_once(qtbot) -> None:
+    """The user's rule (2026-12-05): video never waits for a plugin that is
+    not connected; the owner does not list such a camera as awaited."""
+    wall, cell, shown, arrive = _opening_wall(qtbot)
+    wall.set_analytics({"c1": ("Analysed by Vehicle counting (not connected)", False)})
+    wall.set_awaited_cameras(set())
+    arrive(1)
+    assert shown == [1], "its first picture, at once"
+    assert not cell._waiting_for_analysis
+
+
 def test_a_plugin_that_never_finishes_starting_gives_way_to_live_video(qtbot, monkeypatch) -> None:
     import neurowatch.widgets.video_wall as module
 

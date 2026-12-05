@@ -286,15 +286,12 @@ def test_dialogs_opened_from_the_window_are_deleted_after_use(qtbot, monkeypatch
 
     from neurowatch import main
     from neurowatch.dialogs.about_dialog import AboutDialog
-    from neurowatch.dialogs.custom_grid_dialog import CustomGridDialog
 
     monkeypatch.setattr(AboutDialog, "exec", lambda self: self.done(0) or 0)
-    monkeypatch.setattr(CustomGridDialog, "exec", lambda self: self.done(0) or 0)
     window = QWidget()
     qtbot.addWidget(window)
     window._config = {"wall": {}}  # type: ignore[attr-defined]
     main.MainWindow._on_about(window)  # type: ignore[arg-type]
-    main.MainWindow._on_custom_grid(window)  # type: ignore[arg-type]
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     assert window.findChildren(QDialog) == []
 
