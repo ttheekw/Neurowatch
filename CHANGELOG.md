@@ -5,6 +5,35 @@ publishes each version's section as its release notes, so every version needs on
 before it is tagged (`scripts/release_notes.py`). Earlier releases are listed on
 the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
+## 0.2.4 (2026-12-05)
+
+Square grids up to 8×8, and cameras that move between windows one at a time.
+
+- **Grids are square: 1×1, 2×2, 3×3 … up to 8×8** (64 cameras a page), in the
+  toolbar, an extra window's grid menu, New Window and **Settings → Video Wall →
+  Default Grid**. The 3×2, 4×3, 5×4 and 8×4 grids and **Custom…** are gone. A
+  wall or window saved with another shape opens at the smallest square that
+  holds as many cameras (8×4 becomes 6×6, 3×2 becomes 3×3). A single tile can
+  still be stretched to any size by its corner.
+- **Full screen takes the extra windows along.** Putting the main window in full
+  screen (the full-screen button or F11) puts every extra window in full screen
+  on its own screen; leaving it returns them to how they were. A window already
+  in full screen by itself stays so. Showing one camera alone (double-click)
+  fills only the main window's screen.
+- **Drag a tile to another window.** With extra windows open, drop a tile on a
+  tile in another window (or the main window) to swap the two cameras, or on an
+  empty slot to move it there. While it hovers, the wall shows what will happen.
+  Dragging a camera from the sidebar onto a window that does not show it moves
+  it there too.
+- **Right-click a tile → Move to** lists the other open windows; the camera goes
+  to the first free cell there (a new page if the window is full). Pictures keep
+  playing as the camera moves. A window whose last camera leaves closes, and the
+  main window always keeps at least one camera.
+- **Live video shows at once for a camera whose plugin is not connected**
+  (stopped, or failing to connect), instead of waiting for analysis. Tiles still
+  wait briefly for a plugin that is connected and starting, so drawings appear
+  with the first picture.
+
 ## 0.2.3 (2026-12-04)
 
 NeuroWatch now checks that video is really being saved, and watches itself.
