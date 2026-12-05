@@ -19,7 +19,7 @@
     },
     {
       "title": "Engineering",
-      "purpose": "Introduce this part of NeuroWatch and link its pages: Engineering in Rust."
+      "purpose": "Introduce this part of NeuroWatch and link its pages: Performance and reliability, Engineering in Rust."
     },
     {
       "title": "Overview",
@@ -65,6 +65,11 @@
       "title": "Events and integrations",
       "purpose": "How NeuroWatch handles events: an EventHub that never waits on the database, ONVIF push and pull, plugin events, pictures, alerts and MQTT. Follow docs/technical/events.md (from https://neurowatch.app/docs/events) and the code it names.",
       "parent": "Analytics and events"
+    },
+    {
+      "title": "Performance and reliability",
+      "purpose": "What NeuroWatch used while recording around the clock on a Raspberry Pi 3, a Windows laptop and 64 cameras on one machine, and how reliably it recorded. Follow docs/technical/performance.md (from https://neurowatch.app/docs/performance) and the code it names.",
+      "parent": "Engineering"
     },
     {
       "title": "Engineering in Rust",

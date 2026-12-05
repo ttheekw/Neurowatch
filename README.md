@@ -59,6 +59,7 @@ NeuroWatch is **free and open source** ([Apache-2.0](LICENSE)), including its Ne
 
 - [Features](#features)
 - [How it works](#how-it-works)
+- [Performance and reliability](#performance-and-reliability)
 - [Installing](#installing)
 - [Getting started](#getting-started)
 - [Everyday use](#everyday-use)
@@ -266,9 +267,25 @@ flowchart LR
 
 <img src="docs/images/portal-diagnostics-flow.webp" alt="The same three cameras in the NeuroWatch Cloud portal's Diagnostics page, drawn as trees in the portal's light theme.">
 
-There are no benchmark figures here on purpose: the load depends on your cameras, codecs, graphics hardware and how many are on screen. Diagnostics shows the real numbers for your own recorder. The full design, with sequence diagrams, is in [docs/technical](docs/technical/README.md) (also at [neurowatch.app/docs](https://neurowatch.app/docs)), and [docs/analytics-plugins.md](docs/analytics-plugins.md) describes the plugin protocol and SDKs.
+Load figures for your setup are not something a README can give: the load depends on your cameras, codecs, graphics hardware and how many are on screen. Measured runs on named machines are below, and Diagnostics shows the real numbers for your own recorder. The full design, with sequence diagrams, is in [docs/technical](docs/technical/README.md) (also at [neurowatch.app/docs](https://neurowatch.app/docs)), and [docs/analytics-plugins.md](docs/analytics-plugins.md) describes the plugin protocol and SDKs.
 
 **Technical documentation**, with sequence diagrams, is on the website at [neurowatch.app/docs](https://neurowatch.app/docs) and in this repository under [docs/technical](docs/technical/README.md), generated from the same source.
+
+---
+
+## Performance and reliability
+
+Measured runs on real machines; the full figures are in
+[Performance and reliability](docs/technical/performance.md), also at
+[neurowatch.app/docs/performance](https://neurowatch.app/docs/performance).
+Results are for these machines and cameras; other setups differ.
+
+| Run | Machine | What it used |
+|---|---|---|
+| 21 hours, 6 cameras recording (1080p, H.264 and H.265) | Raspberry Pi 3 B+, 1 GB, SD card | about 37% of one core (9% of the Pi), under 75 MB of memory, no restart |
+| 13 hours, 5 cameras recording (1080p) | Windows laptop, Core i7-8750H, 16 GB | about half of one core (4% of the laptop), under 90 MB of memory, no restart |
+| A night on 0.2.3, checked camera by camera | both of the above | every camera that stayed online recorded 100% of the time |
+| 64 cameras recording, up to 64 on the desktop wall | Core i7-8650U, 16 GB, integrated graphics | recording alone about 1.5 cores and 66 GB of disk an hour; with the wall open the graphics chip was the first limit (83% busy), then memory |
 
 ---
 

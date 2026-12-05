@@ -86,4 +86,4 @@ With **Send events to an MQTT broker** ticked in Settings → Home Assistant and
 
 ---
 
-Previous: [Analytics plugins](plugins.md) · Next: [Engineering in Rust](rust.md) · [All pages](README.md)
+Previous: [Analytics plugins](plugins.md) · Next: [Performance and reliability](performance.md) · [All pages](README.md)

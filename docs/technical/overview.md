@@ -81,7 +81,7 @@ Diagnostics draws each camera stream as a tree: its codec and rate, its buffer, 
 <a id="about-these-pages"></a>
 ## About these pages
 
-> **Note: No benchmark figures.** These pages contain no benchmark figures on purpose: the load depends on your cameras, codecs, graphics hardware and how many cameras are on screen. Sizes, intervals and limits are design constants from the code. Diagnostics shows the real numbers for your own recorder.
+> **Note: Where the figures are.** Apart from [Performance and reliability](performance.md), which reports measured runs on named machines, these pages contain no benchmark figures on purpose: the load depends on your cameras, codecs, graphics hardware and how many cameras are on screen. Sizes, intervals and limits are design constants from the code. Diagnostics shows the real numbers for your own recorder.
 
 The recorder is open source under Apache-2.0. The same pages are kept as Markdown in the recorder's repository on GitHub, under `docs/technical/`, generated from this site.
 

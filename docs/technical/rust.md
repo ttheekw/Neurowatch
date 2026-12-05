@@ -71,4 +71,4 @@ Source code: [github.com/ttheekw/Neurowatch](https://github.com/ttheekw/Neurowat
 
 ---
 
-Previous: [Events and integrations](events.md) · [All pages](README.md)
+Previous: [Performance and reliability](performance.md) · [All pages](README.md)
