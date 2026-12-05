@@ -287,7 +287,11 @@ Results are for these machines and cameras; other setups differ.
 | 21 hours, 6 cameras recording (1080p, H.264 and H.265) | Raspberry Pi 3 B+, 1 GB, SD card | about 37% of one core (9% of the Pi), under 75 MB of memory, no restart |
 | 13 hours, 5 cameras recording (1080p) | Windows laptop, Core i7-8750H, 16 GB | about half of one core (4% of the laptop), under 90 MB of memory, no restart |
 | A night on 0.2.3, checked camera by camera | both of the above | every camera that stayed online recorded 100% of the time |
-| 64 cameras recording, up to 64 on the desktop wall | Core i7-8650U, 16 GB, integrated graphics | recording alone about 1.5 cores and 66 GB of disk an hour; with the wall open the graphics chip was the first limit (83% busy), then memory |
+| **64 cameras recorded and viewed live at the same time**, across two monitors | Core i7-8650U, 16 GB, integrated graphics, two monitors | recording alone about 1.5 cores and 66 GB of disk an hour; with cameras on both screens the graphics chip was the first limit (83% busy), then memory |
+
+<img src="docs/images/performance-64-cameras-walls.webp" alt="Two monitors side by side, a NeuroWatch window on each: a 4×4 and a 5×5 wall of live cameras, 41 of the 64 cameras on screen while all 64 record.">
+
+***Two monitors, one window each:** 41 of the 64 cameras live on screen while all 64 record. Footage: MEVA (Kitware, IARPA), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).*
 
 ---
 

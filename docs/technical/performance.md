@@ -2,15 +2,15 @@
 
 # Performance and reliability
 
-Measured runs on real machines: continuous recording on a Raspberry Pi 3 and a Windows laptop, a night of recording checked camera by camera, and 64 cameras recorded and shown on one machine. Results are for these machines and cameras; other setups differ.
+Measured runs on real machines: 64 cameras recorded and viewed live at the same time on one machine with two monitors, continuous recording on a Raspberry Pi 3 and a Windows laptop, and a night of recording checked camera by camera. Results are for these machines and cameras; other setups differ.
 
 <a id="in-short"></a>
 ## In short
 
+- **One machine recorded 64 cameras and showed them live at the same time** across **two monitors**, up to all 64 on screen at once: recording took about **1.5 processor cores** and wrote **66 GB an hour**, and the graphics chip, not the processor, was the first limit.
 - **A Raspberry Pi 3 recorded six 1080p cameras** for 21 hours on about **37% of one core** (9% of the Pi) and **under 75 MB of memory**, with no restart.
 - **A Windows laptop recorded five 1080p cameras** for 13 hours on about **half of one core** (4% of the laptop) and **under 90 MB of memory**, with no restart.
 - **Overnight on 0.2.3, every camera that stayed online was recorded 100% of the time.**
-- **One machine recorded 64 cameras** on about **1.5 processor cores** and wrote **66 GB an hour**; with up to 64 of them on the desktop wall at once, the graphics chip, not the processor, was the first limit.
 
 > **Why runs, not a camera count.** The load depends on your cameras, their codecs and bit rates, your graphics hardware and how many cameras are on screen, so one figure for "how many cameras" would mislead. A named machine, a date and a version let you compare a run with your own setup. Diagnostics shows the real numbers for your own recorder.
 
@@ -56,7 +56,7 @@ NeuroWatch 0.2.3 on the same two machines, from 23:20 on 4 December to about 10:
 <a id="sixty-four"></a>
 ## 64 cameras on one machine
 
-One machine recording 64 cameras around the clock and showing them on the desktop wall, on 5 December 2026.
+One machine recording 64 cameras around the clock and showing them live on **two monitors**, a NeuroWatch window on each, on 5 December 2026.
 
 *The machine and the cameras*
 
@@ -65,13 +65,18 @@ One machine recording 64 cameras around the clock and showing them on the deskto
 | Processor | Intel Core i7-8650U: 4 cores, 8 threads, 1.9 GHz base |
 | Graphics | Intel UHD Graphics 620 (integrated), decoding with VA-API |
 | Memory and disk | 16 GB; NVMe SSD |
+| Displays | Two monitors, one NeuroWatch window on each |
 | System | Ubuntu 26.04 |
 | NeuroWatch | 0.2.3, built with the `unlimited` option (free builds run 16 cameras) |
 | Cameras | 64, half H.264 and half H.265: main stream 1920×1080 at 15 fps and about 2.2 Mbit/s (recorded), sub stream 640×360 at 15 fps (shown on the wall) |
 
+![Two monitors side by side, a NeuroWatch window on each: a 4×4 and a 5×5 wall of live cameras, 41 of the 64 cameras on screen while all 64 record.](../images/performance-64-cameras-walls.webp)
+
+***Two monitors, one window each:** 41 of the 64 cameras live on screen while all 64 record; each tile shows its codec, picture size and frame rate. Footage: MEVA (Kitware, IARPA), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).*
+
 *Results (medians; 1.00 core = one core fully busy)*
 
-|  | Recording, wall open (41 cameras on screen, up to 64) | Recording only |
+|  | Recording, two monitors showing cameras (41 on screen, up to 64) | Recording only |
 |---|---|---|
 | Cameras recording | 64 | 64 |
 | Recorder | 2.20 cores | about 1.4 to 1.5 cores |
@@ -85,6 +90,10 @@ One machine recording 64 cameras around the clock and showing them on the deskto
 - **The graphics chip is the first limit for live view:** 41 to 64 sub streams kept it 83% busy. A larger wall, sharper sub streams or 25 fps cameras need more.
 - **Memory is the second limit:** with the wall open the recorder and the desktop app held about 3.5 GB together, so plan for 16 GB at this scale.
 - **Storage:** 64 cameras at about 2.2 Mbit/s each need about **66 GB an hour, 1.6 TB a day**.
+
+![NeuroWatch Diagnostics camera cards: each camera's main stream connected at 15 fps, its frame buffer with 0 drops, feeding the recording.](../images/performance-64-cameras-diagnostics.webp)
+
+*Diagnostics during the run: each camera's main stream connected at 15 fps with 0 dropped frames, feeding the recording; its sub stream opens only while a wall shows the camera.*
 
 ---
 

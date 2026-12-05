@@ -68,7 +68,7 @@
     },
     {
       "title": "Performance and reliability",
-      "purpose": "What NeuroWatch used while recording around the clock on a Raspberry Pi 3, a Windows laptop and 64 cameras on one machine, and how reliably it recorded. Follow docs/technical/performance.md (from https://neurowatch.app/docs/performance) and the code it names.",
+      "purpose": "64 cameras recorded and viewed live at the same time on one machine with two monitors, and a day of recording on a Raspberry Pi 3 and a Windows laptop. Follow docs/technical/performance.md (from https://neurowatch.app/docs/performance) and the code it names.",
       "parent": "Engineering"
     },
     {
