@@ -1,10 +1,8 @@
 //! The memory guard: a recorder that holds far more memory than a recorder
 //! should is restarted, with the reason said.
 //!
-//! Nothing watched the process's memory (2026-12-04: a Windows recorder grew
-//! by 32 MB a minute for three hours, to 6.4 GB, and would have gone on until
-//! the machine had none left; Windows has no out-of-memory killer to end it).
-//! Every [`TICK`] the process's own memory, threads and handles are read; over
+//! Memory that keeps growing would go on until the machine had none left, and
+//! Windows has no out-of-memory killer to end it. Every [`TICK`] the process's own memory, threads and handles are read; over
 //! a limit on two readings in a row, what is held is logged and the recorder
 //! restarts itself ([`crate::self_restart`]: at most once an hour, never
 //! during an export).
@@ -150,10 +148,10 @@ mod tests {
         assert_eq!(memory_limit(None, 4), 1536 * MB, "machine unknown");
     }
 
-    /// The 2026-12-04 night on the Windows recorder (16 GB, five cameras):
-    /// 76 MB, then 1.3 GB an hour later, 6.4 GB when a person noticed.
+    /// A 16 GB machine with five cameras: memory growing from tens of MB to
+    /// gigabytes is over the limit well before the machine runs out.
     #[test]
-    fn the_incidents_memory_is_over_the_limit_long_before_six_gigabytes() {
+    fn memory_that_keeps_growing_is_over_the_limit_long_before_it_runs_out() {
         let limit = Some(memory_limit(Some(16 * GB), 5));
         let held = |mb: u64| Resources {
             private: Some(mb * MB),

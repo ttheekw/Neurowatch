@@ -14,9 +14,9 @@
 //!
 //! Footage with events is deleted after footage without, but only while the
 //! event is recent ([`event_marks_since`]): an event mark that never expired
-//! kept every clip with an event until no other footage was left, so on a
-//! busy camera the continuous footage shrank to minutes over the months
-//! (2026-12-04, the owner's decision). Past the event retention period it is
+//! would keep every clip with an event until no other footage was left, so on
+//! a busy camera the continuous footage would shrink over the months. Past the
+//! event retention period it is
 //! deleted oldest first like the rest.
 //!
 //! Recordings on a location that is missing now (an unmounted drive or
@@ -411,9 +411,8 @@ mod tests {
 
     const CAM: &str = "cam-quota";
 
-    /// The owner's decision of 2026-12-04: an event mark that never expired
-    /// kept every clip with an event until no other footage was left. Past
-    /// the event retention period it is deleted oldest first like the rest.
+    /// An event mark protects footage only during the event retention
+    /// period; past it the footage is deleted oldest first like the rest.
     #[test]
     fn an_event_mark_older_than_the_event_retention_no_longer_protects_footage() {
         let day = 86_400_000i64;

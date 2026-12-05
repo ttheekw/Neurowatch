@@ -51,17 +51,17 @@ pub fn service_file_wanted(journal_stream: Option<&std::ffi::OsStr>) -> bool {
 
 /// The file a service started without a service manager (Windows, Linux
 /// without a user manager) writes its log to, *instead of* standard output:
-/// `NW_SERVICE_LOG_FILE`, set by whoever starts it. Its standard output used
-/// to be redirected into `service.log` and appended to for ever (2026-12-04:
-/// 2.5 GB on a Windows recorder); written here, the log rotates by size.
+/// `NW_SERVICE_LOG_FILE`, set by whoever starts it. A redirect of standard
+/// output into one file would grow for ever; written here, the log rotates by
+/// size.
 pub fn own_service_log(value: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     value.filter(|value| !value.is_empty()).map(PathBuf::from)
 }
 
 /// Of one GStreamer message (the same place in its code), at most this many
 /// lines reach the log in [`GST_REPEAT_WINDOW`]; the rest are counted. A
-/// camera whose stream the parser cannot follow makes it warn for every
-/// picture (2026-12-04: 25 lines a second for hours, on streaming threads).
+/// camera whose stream the parser cannot follow can make it warn for every
+/// picture, on streaming threads.
 pub const GST_REPEAT_LIMIT: u32 = 5;
 pub const GST_REPEAT_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -572,7 +572,7 @@ impl RotatingFile {
             // to it for ever): rotating it would keep gigabytes as `.1`.
             // Emptied through a handle of its own that may write: a handle
             // opened for appending may not shorten the file on Windows
-            // (0.2.3-rc.1: the log fell back to standard output, unbounded).
+            // (opened with append only, it cannot be shortened there).
             drop(log);
             let mut empty = OpenOptions::new();
             empty.write(true).truncate(true);
@@ -703,8 +703,8 @@ mod tests {
         );
     }
 
-    /// 2026-12-04: a log an earlier version appended to for ever (2.5 GB)
-    /// must not be kept as a rotated copy.
+    /// An oversized log from before the limit is emptied, not kept as a
+    /// rotated copy.
     #[test]
     fn a_log_from_before_the_limit_is_emptied_not_kept() {
         let dir = temp_dir("oversize");
@@ -725,8 +725,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// 2026-12-04: one camera's unreadable stream made the parser warn for
-    /// every picture, 25 lines a second into the service log for hours.
+    /// A camera whose stream the parser cannot follow can make it warn for
+    /// every picture: the service log keeps a few lines and a count.
     #[test]
     fn a_repeating_gstreamer_message_is_limited_and_counted() {
         let start = std::time::Instant::now();

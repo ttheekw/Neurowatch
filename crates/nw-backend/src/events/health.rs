@@ -620,10 +620,9 @@ mod tests {
         assert!(t.open.is_empty());
     }
 
-    /// 2026-12-04: a camera that streams and is not recorded. "Recording
-    /// failed" could only follow a pipeline state nothing publishes, or an
-    /// offline camera (which hides it). It now follows the recording's own
-    /// report, and says why.
+    /// A camera that streams and is not recorded raises "Recording failed"
+    /// from the recording's own report, with the reason, not only from a
+    /// pipeline state or an offline camera (which would hide it).
     #[test]
     fn a_streaming_camera_whose_recording_failed_raises_recording_failed_with_the_reason() {
         let mut t = HealthTracker::default();
@@ -644,9 +643,9 @@ mod tests {
         );
     }
 
-    /// Three things nobody was told (2026-12-04 audit): a camera whose
-    /// footage is all being deleted because its detector went quiet, an
-    /// archive that keeps failing, and an index that cannot be written.
+    /// Three problems that are told to the user: a camera whose footage is
+    /// all being deleted because its detector went quiet, an archive that
+    /// keeps failing, and an index that cannot be written.
     #[test]
     fn a_recording_with_something_wrong_and_the_recorders_own_storage_raise_events() {
         let mut t = HealthTracker::default();

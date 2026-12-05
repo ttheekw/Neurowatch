@@ -1,7 +1,7 @@
 //! Cameras that record because someone pressed **Start recording**.
 //!
 //! A manual start lived in memory only: after any restart of the recorder
-//! (an update, a crash, and since 2026-12-04 the recorder restarting itself)
+//! (an update, a crash, or the recorder restarting itself)
 //! a camera started by hand silently stopped being recorded unless its own
 //! settings said to record. The ids are kept in
 //! `<state>/manual-recordings.json` and started again at the next start. A

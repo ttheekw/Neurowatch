@@ -17,8 +17,7 @@
 //! (`reconnecting`, then `offline` from the third), and units reaching
 //! `ingest_tap` make it `streaming` / `recording_ready` as before.
 //!
-//! Nothing here waits without a limit (2026-12-04, see
-//! `crate::recording::progress`). A run whose video stops reaching its file
+//! Nothing here waits without a limit (see `crate::recording::progress`). A run whose video stops reaching its file
 //! fails after [`super::WRITE_STALL_TIMEOUT`]. A camera that sends no
 //! keyframe is the hub's to reconnect (`streams::KEYFRAME_TIMEOUT`), and
 //! while the recorder waits for one it no longer reads `recording_ready`.
@@ -182,7 +181,7 @@ impl Timing {
 ///
 /// Judged picture by picture, never against the time that passed: a camera
 /// that pauses for seconds and goes on has timestamps that still advance
-/// (0.2.3-rc.1/rc.2 compared them with arrival time, and a pausing camera
+/// (comparing them with arrival time would take a pausing camera
 /// was taken for a frozen one).
 const TIMESTAMPS_STUCK: &str = "the camera's timestamps do not advance";
 /// How long video must have arrived, and how many pictures, before its
@@ -954,9 +953,9 @@ mod tests {
         assert_eq!(rebased.dts(), None);
     }
 
-    /// 0.2.3-rc.2 on two recorders: a camera that paused for seconds before
-    /// dropping out was taken for one whose timestamps do not advance (they
-    /// were compared with the time that passed), several times an hour.
+    /// A camera that pauses for seconds and goes on is not one whose
+    /// timestamps do not advance: they are judged picture by picture, not
+    /// against the time that passed.
     #[test]
     fn a_camera_that_pauses_and_goes_on_is_not_stuck() {
         let mut watch = TimestampWatch::default();

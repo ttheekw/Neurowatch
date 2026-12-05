@@ -2301,8 +2301,8 @@ mod tests {
             "recording must report 'failed' on pipeline error"
         );
 
-        // 4. The camera is fine and its video does not reach a file (the
-        //    2026-12-04 fault): not "recording", whatever the pipeline said.
+        // 4. The camera is fine and its video does not reach a file: not
+        //    "recording", whatever the pipeline said.
         state_tx.send("recording_ready".to_owned()).unwrap();
         let progress = std::sync::Arc::clone(&st.stream_health.counters_for(&cam_id).recording);
         progress.failed("Recording is not being written");

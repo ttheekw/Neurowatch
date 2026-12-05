@@ -7,10 +7,7 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## 0.2.3 (2026-12-04)
 
-Found on a test recorder: one camera's video became unreadable overnight. It
-was shown as recording for six hours while nothing was saved, and the
-recorder's memory grew to 6 GB. This release makes NeuroWatch check that
-video is really being saved, and watch itself.
+NeuroWatch now checks that video is really being saved, and watches itself.
 
 - **"Recording" now means video is reaching a file.** A camera that sends
   video nothing can be made of (no complete picture for 60 seconds) is

@@ -1,8 +1,8 @@
 """R9: a camera goes on sending video, but no keyframe any more.
 
-What happened to a recorder on 2026-12-04: one camera's stream could no longer be
-parsed into keyframes. The camera read "recording" for six hours, nothing was written,
-and the recorder's memory grew by the camera's bit rate until it held 6 GB.
+A camera whose stream can no longer be parsed into keyframes must not read
+"recording" while nothing is written, and the recorder must not keep its video in
+memory.
 
 Pass when, within 90 s of the keyframes stopping, the camera no longer reads
 "recording" (its connection failed with the reason and is being opened again), the

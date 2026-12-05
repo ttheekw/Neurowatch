@@ -33,11 +33,9 @@ const POLL: Duration = Duration::from_millis(100);
 /// Longest a camera may send video without a keyframe (a picture complete
 /// in itself) before its connection counts as failed. Without keyframes
 /// nothing can be shown, started or cut into files, and the segment writer
-/// holds every unit until the next one (2026-12-04: a camera whose H.264 the
-/// parser could no longer follow sent 10 units a second, none a keyframe; it
-/// read "streaming" for six hours, was not recorded, and the writer's queue
-/// grew by the camera's bit rate). Cameras send one every 1 to 4 s; "smart"
-/// codecs stretch that to some 30 s.
+/// holds every unit until the next one, so its queue would grow by the
+/// camera's bit rate. Cameras send one every 1 to 4 s; "smart" codecs stretch
+/// that to some 30 s.
 pub(crate) const KEYFRAME_TIMEOUT: Duration = Duration::from_secs(60);
 // A recording's first write waits for its first group of pictures to end:
 // the limit on that wait must be the longer one, or a slow keyframe would be
@@ -476,8 +474,8 @@ mod tests {
                 "second {second}"
             );
         }
-        // Units keep coming, 10 a second, never a keyframe again (the
-        // 2026-12-04 stream): failed once the limit passed, not before.
+        // Units keep coming, 10 a second, never a keyframe again: failed
+        // once the limit passed, not before.
         assert_eq!(progress.observe(1790, 60, at(179)), None);
         assert_eq!(progress.observe(1800, 60, at(180)), Some(Stall::NoKeyframe));
         // A keyframe clears it.
@@ -504,8 +502,8 @@ mod tests {
         None
     }
 
-    /// The 2026-12-04 fault on a real stream: video keeps arriving, no
-    /// keyframe among it. The connection fails with the reason (and is
+    /// A real stream whose keyframes stop: video keeps arriving, no keyframe
+    /// among it. The connection fails with the reason (and is
     /// opened again) instead of reading "streaming" for ever.
     #[test]
     fn a_camera_whose_keyframes_stop_is_reconnected() {

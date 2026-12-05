@@ -1277,10 +1277,9 @@ mod tests {
         false
     }
 
-    /// The 2026-12-04 incident, first half: a camera is being recorded and
-    /// its keyframes stop while video keeps arriving. It read
-    /// "recording_ready" for six hours. Now its connection fails with the
-    /// reason within the keyframe limit, and the status follows.
+    /// A camera is being recorded and its keyframes stop while video keeps
+    /// arriving: its connection fails with the reason within the keyframe
+    /// limit, and it no longer reads "recording_ready".
     #[test]
     fn a_camera_whose_keyframes_stop_no_longer_reads_recording() {
         // Keyframes every second for 3 s, then 10 s of video with none.
@@ -1336,8 +1335,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// The incident's second half: the segment writer takes the camera's
-    /// video in and writes nothing (here: one keyframe, so its first group
+    /// The segment writer takes the camera's video in and writes nothing (here: one keyframe, so its first group
     /// of pictures never ends; the writer holds every unit in a queue
     /// without a limit). The run fails with the reason instead of holding
     /// video for ever; the camera itself stays "streaming", and from the

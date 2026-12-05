@@ -3,7 +3,7 @@
 //! Two things ask for it: the memory guard ([`crate::resource_guard`]) when
 //! the process holds far more than a recorder should, and the recording
 //! watchdog when several cameras stay unrecorded after their own recordings
-//! and connections were restarted. The owner's rule (2026-12-04): at most
+//! and connections were restarted. The rule: at most
 //! once an hour, never while an export runs, and always said: the reason is
 //! in the log and in the "NeuroWatch started" event of the next start.
 //!

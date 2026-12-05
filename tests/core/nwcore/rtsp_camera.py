@@ -8,8 +8,8 @@ the project's virtual environment::
 Prints ``ready <port>`` on stdout once it listens. Stops on SIGTERM/SIGKILL; the
 tests stop and start it again to emulate a camera that drops out and returns.
 SIGUSR1 makes it stop sending keyframes while every other picture keeps coming
-(a camera whose stream can no longer be started, cut or shown: the 2026-12-04
-fault); SIGUSR2 sends them again.
+(a camera whose stream can no longer be started, cut or shown); SIGUSR2
+sends them again.
 A PyGObject runtime without the RTSP server package can be pointed to with
 ``NW_CORE_GI_RUNTIME`` (a ``.../usr/lib`` directory holding ``*/girepository-1.0``);
 a few checkout-local locations are tried too.

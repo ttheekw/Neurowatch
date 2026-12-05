@@ -355,7 +355,7 @@ mod tests {
         done
     }
 
-    /// The 2026-12-04 night: the camera reads fine and nothing is written.
+    /// The camera reads fine and nothing is written.
     #[test]
     fn a_camera_that_writes_nothing_is_restarted_reconnected_and_then_reported() {
         let start = Instant::now();
@@ -487,8 +487,8 @@ mod tests {
             }
             (watchdog.given_up(), watchdog.recorder_suspected())
         };
-        // One camera with a stream nothing can use (2026-12-04): its own
-        // fault, and a restart of everything would not help.
+        // One camera with a stream nothing can use: its own fault, and a
+        // restart of everything would not help.
         assert_eq!(run(1, 4), ((1, 5), false));
         assert_eq!(run(2, 0), ((2, 2), false), "fewer than three");
         assert_eq!(run(3, 5), ((3, 8), false), "most cameras record");

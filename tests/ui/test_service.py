@@ -412,9 +412,8 @@ def test_no_autostart_registers_nothing(tmp_path, packaged) -> None:
 
 
 def test_a_detached_service_keeps_its_log_within_a_size_limit(tmp_path, packaged) -> None:
-    """2026-12-04: on Windows the service log was the backend's redirected output,
-    appended to for ever (2.5 GB). The backend now writes ``service.log`` itself,
-    rotated by size; the redirect only catches what is printed outside the log (a
+    """A detached service's log stays within a size limit: the backend writes
+    ``service.log`` itself, rotated by size; the redirect only catches what is printed outside the log (a
     crash before it is set up) and is set aside once it has grown."""
     from neurowatch.service import manager
     from neurowatch.service.paths import log_path

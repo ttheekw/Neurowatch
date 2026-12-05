@@ -1,9 +1,8 @@
 //! What a camera's recording actually wrote, as opposed to what its
 //! connection received.
 //!
-//! A camera read "recording" from the moment the first file of a run opened,
-//! and nothing looked again (2026-12-04: a camera was not recorded for six
-//! hours while shown as recording). The recorder now reports here, per
+//! "Recording" must mean video is reaching a file, not only that the first
+//! file of a run opened. The recorder reports here, per
 //! camera: each buffer that reaches a segment file, each file opened and
 //! closed, each pass of its loop, and each failure of the recording itself
 //! (as opposed to the camera's connection). The status, the health events and

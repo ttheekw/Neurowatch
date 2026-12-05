@@ -685,9 +685,9 @@ def console_log() -> Path:
     """Where a detached service's standard output and error go: what is printed
     outside its log (a crash before the log is set up, a library's own messages).
     The backend writes ``service.log`` itself, rotated by size
-    (``NW_SERVICE_LOG_FILE``); a redirect of everything into one file, appended to
-    for ever, reached 2.5 GB on a Windows recorder (2026-12-04). A capture that has
-    grown is set aside as ``.1`` (one kept) before the next start."""
+    (``NW_SERVICE_LOG_FILE``), so a redirect of everything into one file never grows
+    for ever. A capture that has grown is set aside as ``.1`` (one kept) before the
+    next start."""
     path = log_path("service-console")
     try:
         if path.stat().st_size > CONSOLE_LOG_MAX_BYTES:

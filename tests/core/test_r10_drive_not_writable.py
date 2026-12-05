@@ -1,9 +1,8 @@
 """R10: the recording folder stops being writable while the camera is fine.
 
-Before 2026-12-04 a drive that could not be written (read-only after an error, a
-permission changed, full) made the camera flicker between "recording" and
-"reconnecting" and at last read *offline*: the camera was blamed, and "Recording failed"
-could never be raised.
+A drive that cannot be written (read-only after an error, a permission changed, full)
+is the drive's problem, not the camera's: it must not make the camera read offline, and
+"Recording failed" must say why.
 
 Pass when, within three minutes of the folder becoming unwritable, the camera still
 reads as streaming while its recording reads "failed", a "Recording failed" event says
