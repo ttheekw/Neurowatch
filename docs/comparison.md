@@ -25,7 +25,7 @@ The same comparison is on the website: [neurowatch.app/compare](https://neurowat
 | **AI object detection** | 🟡 People, cars, dogs and the other everyday objects its model knows (80 kinds), with the free Detect plugin, on the processor, each kind with its own confidence. It runs as its own program, so recording never waits on it; no face recognition | ✅ Its main feature, with many accelerators, plus face recognition | 🟡 Through plugins | ❌ Motion detection; detection of people and cars in the version 4 preview | 🟡 Through an add-on | ✅ Built in with a paid licence, or through a separate AI server | ✅ Objects and faces | ✅ In the paid recorder, through detection plugins | ✅ Built in since version 6, or through a separate AI server |
 | **Home Assistant or MQTT** | ✅ MQTT with Home Assistant discovery: a Motion sensor and one per plugin that raises events, camera status and event pictures | ✅ Built for it | 🟡 Optional MQTT module and its own Home Assistant integration | ❌ No | 🟡 Basic MQTT since 1.38; Home Assistant has a ZoneMinder integration | ✅ MQTT | ✅ Home Assistant and MQTT | ✅ Home Assistant, MQTT, Apple Home, Google Home, Alexa | ✅ MQTT |
 | **Mobile app** | ❌ A web portal that works on phones; no app store app yet | 🟡 Installable web app, or through the Home Assistant app | ✅ Shinobi Go, free for the basics; paid licence for more | ✅ Yes | ✅ zmNinjaNg | ✅ Yes | ❌ Web interface | ✅ Yes | 🟡 iOS app; the Android app was withdrawn in November 2026 |
-| **Maturity** | New, in beta since 2026 | Since 2019, very active | Since 2016 | Many years; open source since 2019 | Since 2002 | Successor to iSpy | Since 2020 | Several years | Many years |
+| **Maturity** | New, first released in 2026 | Since 2019, very active | Since 2016 | Many years; open source since 2019 | Since 2002 | Successor to iSpy | Since 2020 | Several years | Many years |
 
 ## Why people choose NeuroWatch
 
@@ -125,7 +125,7 @@ Because recording comes first. Writing the footage is the one job a recorder mus
 
 ### Is NeuroWatch an open-source alternative to Blue Iris?
 
-Yes. Like Blue Iris it runs on Windows with a desktop view of your cameras, recording in the background and playback on a timeline. Unlike Blue Iris it is open source, also runs on Linux, is free for up to 16 cameras and offers browser access without port forwarding. Blue Iris has a much longer track record; NeuroWatch is in beta.
+Yes. Like Blue Iris it runs on Windows with a desktop view of your cameras, recording in the background and playback on a timeline. Unlike Blue Iris it is open source, also runs on Linux, is free for up to 16 cameras and offers browser access without port forwarding. Blue Iris has a much longer track record; NeuroWatch is new, first released in 2026.
 
 ### How is NeuroWatch different from Shinobi and ZoneMinder?
 
@@ -141,7 +141,7 @@ With NeuroWatch, yes: link the recorder to NeuroWatch Cloud with a one-time code
 
 ### What can't NeuroWatch do that others can?
 
-Its object detection is basic: the Detect plugin reports people, cars and the other everyday objects its model knows, on the processor, with no face recognition, trainable models or AI accelerators (Frigate and Viseron lead there). It has no app store mobile app and no macOS version; email alerts come from NeuroWatch Cloud only, not from the recorder itself, and Home Assistant cannot yet control it, only read its sensors and events. It is also new and in beta, while ZoneMinder, Bluecherry and Blue Iris have been used for many years.
+Its object detection is basic: the Detect plugin reports people, cars and the other everyday objects its model knows, on the processor, with no face recognition, trainable models or AI accelerators (Frigate and Viseron lead there). It has no app store mobile app and no macOS version; email alerts come from NeuroWatch Cloud only, not from the recorder itself, and Home Assistant cannot yet control it, only read its sensors and events. It is also new, first released in 2026, while ZoneMinder, Bluecherry and Blue Iris have been used for many years.
 
 ### Who wrote this comparison?
 

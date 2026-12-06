@@ -53,7 +53,7 @@
 
 Comparing recorders? See [NeuroWatch compared with Frigate, Shinobi, Bluecherry, ZoneMinder, Agent DVR, Viseron, Scrypted and Blue Iris](docs/comparison.md), including when each one is the better choice.
 
-> **Beta:** the release workflow checks installation and generated video on Windows, Ubuntu 22.04 and 24.04, Debian 12 and 13, Fedora 43 and Arch Linux before publishing. These checks do not qualify physical cameras, GPUs or displays. Found a problem? [Tell us](https://github.com/ttheekw/Neurowatch/issues), it makes the next release better.
+> **Release checks:** the release workflow checks installation and generated video on Windows, Ubuntu 22.04 and 24.04, Debian 12 and 13, Fedora 43 and Arch Linux before publishing. These checks do not qualify physical cameras, GPUs or displays. Found a problem? [Tell us](https://github.com/ttheekw/Neurowatch/issues), it makes the next release better.
 
 NeuroWatch is **free and open source** ([Apache-2.0](LICENSE)), including its NeuroWatch Cloud client. The optional NeuroWatch Cloud, for watching from a browser, is an online service (see [Licensing](#licensing)).
 
@@ -304,7 +304,7 @@ Each link below opens the [downloads page](https://neurowatch.app/downloads) at 
 
 The desktop purchase and optional NeuroWatch Cloud plans are separate.
 
-If an existing configuration has more than 16 cameras, the free version runs the first 16 (in wall order); the others are kept as they are and can run again when you remove cameras or install Unlimited. Adding another camera at the free limit shows an upgrade prompt. Older versions, release notes and checksums are on the [Releases page](https://github.com/ttheekw/Neurowatch/releases). NeuroWatch is in beta: it works, but hasn't been tested on many computers yet, so please [report problems](https://github.com/ttheekw/Neurowatch/issues).
+If an existing configuration has more than 16 cameras, the free version runs the first 16 (in wall order); the others are kept as they are and can run again when you remove cameras or install Unlimited. Adding another camera at the free limit shows an upgrade prompt. Older versions, release notes and checksums are on the [Releases page](https://github.com/ttheekw/Neurowatch/releases). NeuroWatch is new: it works, but hasn't been tested on many computers yet, so please [report problems](https://github.com/ttheekw/Neurowatch/issues).
 
 On Ubuntu, Debian, Linux Mint and Fedora you can **double-click** the downloaded package and choose **Install**; the terminal command next to it does the same, run in the folder you downloaded it to (usually `~/Downloads`):
 
@@ -330,7 +330,7 @@ The Windows installer installs for your account and adds a Start Menu shortcut. 
 **System requirements**
 - **64-bit PC (x86_64):** Ubuntu 22.04 or newer, Debian 12 or newer, Fedora 43 or newer, Arch Linux, or a similarly recent distribution (glibc 2.35 and GLib 2.72 or newer); or Windows 10/11.
 - **64-bit ARM (arm64):** Ubuntu 24.04 or newer, Debian 13 or newer, Fedora 43 or newer, 64-bit Raspberry Pi OS based on Debian 13 (Trixie), or a similarly recent distribution (glibc 2.39 and GLib 2.80 or newer). Raspberry Pi OS Bookworm is too old: its glibc 2.36 is older than the 2.39 the ARM build needs, so the package refuses to install. 32-bit systems are not supported.
-- **Raspberry Pi:** Tested by us on a Raspberry Pi 3 B+ (1 GB, Raspberry Pi OS 64-bit Trixie): v0.1.6 ran headless with four 1080p cameras recording. Newer versions and other Pi models are not tested yet. Decoder support and performance depend on the model. See [Raspberry Pi requirements](docs/system-requirements.md#raspberry-pi).
+- **Raspberry Pi:** Tested by us on a Raspberry Pi 3 B+ (1 GB, Raspberry Pi OS 64-bit Trixie): NeuroWatch 0.2.2 ran headless and recorded six 1080p cameras for 21 hours with no restart, and on 0.2.3 every camera that stayed online was recorded all night. Other Pi models are not tested yet. Decoder support and performance depend on the model. See [Raspberry Pi requirements](docs/system-requirements.md#raspberry-pi).
 - macOS is not supported.
 - To decode video on your graphics card, install its driver (on Linux, the Intel/AMD video acceleration driver or the NVIDIA driver). Without it, video is decoded on the processor.
 - The release checks cover package installation on Ubuntu 22.04/24.04,

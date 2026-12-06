@@ -24,7 +24,7 @@ Raspberry Pi; [release qualification](release-qualification.md) covers those
 | Fedora | x86_64 | `.rpm` | 43 | 2.35 / 2.72 | Tested in CI |
 | Fedora | arm64 | `.rpm` | 43 | 2.39 / 2.80 | Tested in CI |
 | Arch Linux | x86_64 | `.pkg.tar.zst` | current (rolling) | 2.35 / 2.72 | Tested in CI |
-| Raspberry Pi OS 64-bit | arm64 | `.deb` | Trixie (Debian 13) | 2.39 / 2.80 | Pi 3 B+ tested by us (v0.1.6), see [below](#raspberry-pi) |
+| Raspberry Pi OS 64-bit | arm64 | `.deb` | Trixie (Debian 13) | 2.39 / 2.80 | Pi 3 B+ tested by us (0.2.2, 0.2.3), see [below](#raspberry-pi) |
 | Other Linux (portable) | x86_64 / arm64 | `.tar.gz` | glibc and GLib at the minimum | as above per CPU | May work, not supported |
 | Windows 10/11 64-bit | x86_64 | `-setup.exe`, `.zip` | Windows 10 (Qt 6 expects 1809+) | not applicable | Tested in CI |
 
@@ -80,7 +80,7 @@ The installer is not signed yet, so SmartScreen warns on first run.
 ## Raspberry Pi
 
 The `.deb` is a generic Debian arm64 package for 64-bit Raspberry Pi OS Trixie.
-Tested by us on a Raspberry Pi 3 B+ (1 GB, Raspberry Pi OS 64-bit Trixie): v0.1.6 ran headless with four 1080p cameras recording. Newer versions and other Pi models are not tested yet.
+Tested by us on a Raspberry Pi 3 B+ (1 GB, Raspberry Pi OS 64-bit Trixie): NeuroWatch 0.2.2 ran headless and recorded six 1080p cameras for 21 hours with no restart, and on 0.2.3 every camera that stayed online was recorded all night. Other Pi models are not tested yet.
 
 What to know before using one:
 
