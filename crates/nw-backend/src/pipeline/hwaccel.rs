@@ -569,6 +569,11 @@ fn is_decoder_name(name: &str) -> bool {
         .any(|word| name.contains(word))
 }
 
+/// This system's V4L2 video decoders, which are not cameras; none off Linux.
+pub(crate) fn v4l2_decoders() -> Vec<PathBuf> {
+    v4l2_decoder_nodes(Path::new(V4L2_SYSFS), Path::new(DEV_DIR))
+}
+
 /// Every hardware decoder device: GPU render nodes and V4L2 decoders.
 fn accelerator_nodes() -> Vec<PathBuf> {
     let mut nodes = render_nodes(Path::new(DRI_DIR));

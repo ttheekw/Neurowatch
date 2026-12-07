@@ -461,6 +461,9 @@ mod tests {
         assert!(source_description(&camera("rtmp://10.0.0.5/live")).is_some());
         assert!(source_description(&camera("http://10.0.0.5/mjpeg")).is_none());
         assert!(source_description(&camera("/dev/video0")).is_none());
+        let usb = crate::pipeline::capture::tests::mf_address();
+        assert!(source_description(&camera(&usb)).is_none());
+        assert!(!forwardable(&usb));
         assert!(!forwardable("http://10.0.0.5/mjpeg"));
         assert!(forwardable("rtsps://10.0.0.5/stream"));
     }

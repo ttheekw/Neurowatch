@@ -7,7 +7,8 @@ use nw_core::camera::{CameraConfig, Transport};
 
 use super::manager::WindowHandle;
 use super::{PipelineErrorClass, ViewerError};
-use crate::pipeline::builder::url_with_credentials_str;
+use crate::pipeline::builder::{gst_quote, url_with_credentials_str};
+use crate::pipeline::capture::capture_device;
 use crate::pipeline::hwaccel::{color_converter, h264_decoder, HwAccelKind};
 use crate::pipeline::sanitize_credentials;
 
@@ -276,9 +277,8 @@ pub fn build_pipeline_str(
             "rtmpsrc location=\"{location}\" ! flvdemux ! h264parse ! {decoder} ! \
              videoconvert ! {sink_tail}",
         )
-    } else if url.starts_with("/dev/video") {
-        let device = gst_quote(&camera.url);
-        format!("v4l2src device=\"{device}\" ! videoconvert ! {sink_tail}",)
+    } else if let Some(device) = capture_device(url) {
+        format!("{} ! videoconvert ! {sink_tail}", device.source_element())
     } else if std::path::Path::new(url).exists() {
         let path = gst_quote(&camera.url);
         format!("filesrc location=\"{path}\" ! decodebin ! videoconvert ! {sink_tail}",)
@@ -291,10 +291,6 @@ pub fn build_pipeline_str(
              application/x-rtp,media=video ! decodebin ! {converter} ! {sink_tail}",
         )
     }
-}
-
-fn gst_quote(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 #[cfg(test)]
@@ -388,6 +384,44 @@ mod tests {
         assert!(
             s.contains("glimagesink name=viewer_sink"),
             "missing named sink: {s}"
+        );
+    }
+
+    /// The Linux USB camera viewer pipeline, byte for byte: routing other
+    /// capture devices through the same code must not change it.
+    #[test]
+    fn v4l2_viewer_pipeline_is_unchanged() {
+        let mut cam = CameraConfig::new("Cam", "/dev/video0");
+        assert_eq!(
+            build_pipeline_str(&cam, HwAccelKind::Software, "glimagesink"),
+            "v4l2src device=\"/dev/video0\" ! videoconvert ! glimagesink name=viewer_sink sync=false"
+        );
+        cam.url = "/dev/video0\"x".to_owned();
+        assert_eq!(
+            build_pipeline_str(&cam, HwAccelKind::Software, "glimagesink"),
+            "v4l2src device=\"/dev/video0\\\"x\" ! videoconvert ! glimagesink name=viewer_sink sync=false"
+        );
+    }
+
+    #[test]
+    fn a_windows_usb_camera_is_viewed_through_media_foundation() {
+        use crate::pipeline::capture::tests::{mf_address, MF_PATH};
+        let mut cam = CameraConfig::new("Cam", mf_address());
+        cam.username = Some("alice".to_owned());
+        cam.password_b64 = Some("c2VjcmV0".to_owned());
+        assert_eq!(
+            build_pipeline_str(&cam, HwAccelKind::Software, "glimagesink"),
+            format!(
+                "mfvideosrc device-path=\"{}\" ! videoconvert ! glimagesink name=viewer_sink sync=false",
+                MF_PATH.replace('\\', "\\\\")
+            )
+        );
+        cam.url = "mfvideo:\\\\?\\usb#x\" ! filesink location=\"/tmp/nw".to_owned();
+        let text = build_pipeline_str(&cam, HwAccelKind::Software, "glimagesink");
+        assert!(text.starts_with("mfvideosrc"), "{text}");
+        assert!(
+            text.contains("usb#x\\\" ! filesink"),
+            "the quote is escaped: {text}"
         );
     }
 

@@ -751,6 +751,11 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         assert!(paced.unwrap().1);
         assert!(description(&CameraConfig::new("Cam", "/dev/video0")).is_none());
+        assert!(description(&CameraConfig::new(
+            "Cam",
+            crate::pipeline::capture::tests::mf_address()
+        ))
+        .is_none());
         let mjpeg = description(&CameraConfig::new("Cam", "http://cam/video.mjpg")).unwrap();
         assert!(mjpeg.0.contains("multipartdemux ! jpegparse ! appsink"));
     }

@@ -854,6 +854,8 @@ mod tests {
             .live_streams(&camera("http://10.0.0.5/mjpeg", None))
             .is_empty());
         assert!(codecs.live_streams(&camera("/dev/video0", None)).is_empty());
+        let usb = crate::pipeline::capture::tests::mf_address();
+        assert!(codecs.live_streams(&camera(&usb, None)).is_empty());
     }
 
     #[test]

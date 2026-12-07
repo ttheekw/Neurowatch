@@ -1408,8 +1408,11 @@ pub(crate) fn camera_was_unreachable(reason: &str) -> bool {
 }
 
 /// Cheap reachability check before building a full pipeline. A refused or
-/// timed-out TCP connect fails the attempt without touching GStreamer.
+/// timed-out TCP connect fails the attempt without touching GStreamer, and
+/// so does a USB camera that cannot be opened on this system
+/// ([`super::capture::check`]).
 pub(crate) fn probe_source(url: &str) -> Result<(), String> {
+    super::capture::check(url)?;
     let Some((host, port)) = source_endpoint(url) else {
         return Ok(());
     };
@@ -1673,6 +1676,7 @@ pub(crate) mod tests {
         assert_eq!(ep("http://cam/mjpeg?x=1"), Some(("cam".into(), 80)));
         assert_eq!(ep("rtmp://srv/live"), Some(("srv".into(), 1935)));
         assert_eq!(ep("/dev/video0"), None);
+        assert_eq!(ep(&crate::pipeline::capture::tests::mf_address()), None);
         assert_eq!(ep("/home/me/clip.mp4"), None);
         assert_eq!(ep("rtsp://host:notaport/x"), None);
     }
@@ -1685,6 +1689,20 @@ pub(crate) mod tests {
         drop(listener);
         assert!(probe_source(&format!("rtsp://127.0.0.1:{port}/x")).is_err());
         assert!(probe_source("/dev/video0").is_ok());
+    }
+
+    #[test]
+    fn a_windows_usb_camera_is_refused_clearly_off_windows() {
+        let address = crate::pipeline::capture::tests::mf_address();
+        if cfg!(windows) {
+            assert_eq!(probe_source(&address), Ok(()));
+        } else {
+            assert_eq!(
+                probe_source(&address),
+                Err(crate::pipeline::capture::WINDOWS_ONLY.to_owned())
+            );
+        }
+        assert!(probe_source("mfvideo:not-a-device-path").is_err());
     }
 
     #[test]
