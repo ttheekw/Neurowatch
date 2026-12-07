@@ -293,6 +293,8 @@ Results are for these machines and cameras; other setups differ.
 
 ***Two monitors, one window each:** 41 of the 64 cameras live on screen while all 64 record. Footage: MEVA (Kitware, IARPA), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).*
 
+To plan a recorder from these runs (disk space per camera, what runs out first, and how to check your own machine), see [Sizing a recorder](docs/sizing.md).
+
 ---
 
 ## Installing
@@ -330,7 +332,7 @@ The Windows installer installs for your account and adds a Start Menu shortcut. 
 **System requirements**
 - **64-bit PC (x86_64):** Ubuntu 22.04 or newer, Debian 12 or newer, Fedora 43 or newer, Arch Linux, or a similarly recent distribution (glibc 2.35 and GLib 2.72 or newer); or Windows 10/11.
 - **64-bit ARM (arm64):** Ubuntu 24.04 or newer, Debian 13 or newer, Fedora 43 or newer, 64-bit Raspberry Pi OS based on Debian 13 (Trixie), or a similarly recent distribution (glibc 2.39 and GLib 2.80 or newer). Raspberry Pi OS Bookworm is too old: its glibc 2.36 is older than the 2.39 the ARM build needs, so the package refuses to install. 32-bit systems are not supported.
-- **Raspberry Pi:** Tested by us on a Raspberry Pi 3 B+ (1 GB, Raspberry Pi OS 64-bit Trixie): v0.1.6 ran headless with four 1080p cameras recording. Newer versions and other Pi models are not tested yet. Decoder support and performance depend on the model. See [Raspberry Pi requirements](docs/system-requirements.md#raspberry-pi).
+- **Raspberry Pi:** Tested by us on a Raspberry Pi 3 B+ (1 GB, Raspberry Pi OS 64-bit Trixie): 0.2.2 ran headless recording six 1080p cameras for 21 hours, and overnight on 0.2.3 every camera that stayed online was recorded 100% of the time (see [Performance and reliability](#performance-and-reliability)). The measured runs cover 0.2.2 and 0.2.3; other Pi models are not tested yet. Decoder support and performance depend on the model. See [Raspberry Pi requirements](docs/system-requirements.md#raspberry-pi).
 - macOS is not supported.
 - To decode video on your graphics card, install its driver (on Linux, the Intel/AMD video acceleration driver or the NVIDIA driver). Without it, video is decoded on the processor.
 - The release checks cover package installation on Ubuntu 22.04/24.04,
@@ -563,6 +565,7 @@ When launched from a source checkout, the desktop app stops the development reco
 
 More detail:
 - [docs/system-requirements.md](docs/system-requirements.md): minimum OS version for each download
+- [docs/sizing.md](docs/sizing.md): planning disk space and hardware for a recorder
 - [docs/releasing.md](docs/releasing.md): building and publishing releases (pushing a `v*` tag builds and publishes one)
 
 **Tests.** Pushes to `main` or `develop`, and pull requests targeting those branches, run Rust formatting, lints and workspace tests (with an 85% line-coverage gate on the Rust code), and Python lint, format, type and app tests, plus release and CI contract checks. Every push also runs the core guarantee scenarios: the real recorder against mock cameras and a fake cloud, checking that footage keeps being recorded and the cloud link survives. Optional media tests are separate. The **Rust** and **UI** badges at the top show how many of the tests that ran in the last run on `main` passed (UI: the desktop app's tests with the release and CI contract checks; skipped tests are not counted) and turn red when any failed; the **coverage** badge shows the Rust code's line coverage. Open a [run](https://github.com/ttheekw/Neurowatch/actions/workflows/ci.yml) to see its summary, a table of passed, failed and skipped tests per suite with the names of any failures, and the coverage report. To run the checks locally, see [CONTRIBUTING.md](CONTRIBUTING.md).
