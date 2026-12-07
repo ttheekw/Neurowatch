@@ -91,7 +91,13 @@ _DEV_ENV = (
 _BACKEND_ENV_PREFIXES = ("NW_",)
 _BACKEND_ENV = ("RUST_LOG", "GST_DEBUG")
 #: Launcher and UI settings that are not the backend's.
-_NOT_BACKEND_ENV = {"NW_IPC_ENDPOINT", "NW_HEADLESS", "NW_SOURCE_ROOT", "NW_SERVICE"}
+_NOT_BACKEND_ENV = {
+    "NW_IPC_ENDPOINT",
+    "NW_HEADLESS",
+    "NW_SOURCE_ROOT",
+    "NW_SERVICE",
+    "NW_UPDATE_CHECK",
+}
 _DISPLAY_ENV = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY")
 _TRAY_DESKTOP = "neurowatch-tray.desktop"
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"

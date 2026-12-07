@@ -85,6 +85,12 @@ from neurowatch.service.leftovers import clean_portable_copy, leftovers_message
 from neurowatch.service.manager import ServiceController
 from neurowatch.service.paths import service_endpoint
 from neurowatch.service.startup import StartupPrefs, load_prefs
+from neurowatch.service.update_prefs import (
+    load_update_check,
+    save_update_check,
+    update_check_enabled,
+    update_check_forced_off,
+)
 from neurowatch.theme import app_icon, apply_app_theme, icon_path
 from neurowatch.utils.dialogs import run_dialog
 from neurowatch.utils.private_files import (
@@ -377,7 +383,7 @@ class MainWindow(QMainWindow):
         cloud_desktop.install(self, lambda: self._open_settings(tab="cloud"))
         from neurowatch.widgets.update_notice import install as install_updates
 
-        self._update_checker = install_updates(self)
+        self._update_checker = install_updates(self, enabled=update_check_enabled())
         self._progress(StartupStage.LOADING_CAMERAS, "")
         # Startup load errors are deferred until the welcome screen is gone.
         self._startup_load_error: tuple[bool, str, str] | None = None
@@ -2347,6 +2353,8 @@ class MainWindow(QMainWindow):
             show_message(self, "Settings", "Settings are still being saved.")
             return
         startup = load_prefs()
+        # The box shows what the window does, which can differ from the file
+        # when saving the choice failed.
         dlg = SettingsDialog(
             self._config,
             self,
@@ -2354,11 +2362,21 @@ class MainWindow(QMainWindow):
             tab=tab,
             startup=startup,
             startup_note=_startup_note(),
+            update_check=self._update_checker.enabled,
+            update_check_forced_off=update_check_forced_off(),
         )
         if run_dialog(dlg) == SettingsDialog.DialogCode.Accepted:
             wanted = dlg.startup_prefs()
             if wanted is not None and wanted != startup:
                 self._apply_startup(wanted)
+            # The update check choice lives in a local file, not in the
+            # backend config. None: NW_UPDATE_CHECK turned it off, so the
+            # saved choice stays as it is.
+            wanted_check = dlg.update_check()
+            if wanted_check is not None:
+                if wanted_check != load_update_check():
+                    save_update_check(wanted_check)
+                self._update_checker.set_enabled(wanted_check)
             updated = dlg.get_config()
             drive = dlg.selected_drive()
             # Apply visual settings immediately; backend persistence may restart

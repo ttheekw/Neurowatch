@@ -78,6 +78,15 @@ WALL_DRAWINGS = ("off", "chosen", "all")
 #: Disk threshold shown when it is off or not set (the backend's default).
 DEFAULT_DISK_THRESHOLD_PERCENT = 90
 
+#: What the hourly update check sends, under its checkbox (General > Updates).
+UPDATE_CHECK_HINT = (
+    "NeuroWatch asks neurowatch.app for the latest version number when it starts and"
+    " every hour. Nothing about your cameras, recordings or account is sent. The site"
+    " sees your IP address and the name NeuroWatch-UpdateCheck."
+)
+#: Why the checkbox is locked off when the environment variable turns the check off.
+UPDATE_CHECK_ENV_HINT = "Turned off by NW_UPDATE_CHECK"
+
 
 class _ArchiveStatusWorker(Worker):
     """Reads ``recording.archive_status`` off the UI thread."""
@@ -174,7 +183,10 @@ class SettingsDialog(QDialog):
     (``selected_drive``). ``startup`` is the user's saved startup choice
     (``startup_prefs`` returns the edited one); ``startup_note`` says why it
     cannot be changed here (a source checkout, where the service follows
-    the window), and disables it.
+    the window), and disables it. ``update_check`` is whether the window runs
+    the hourly update check (``update_check`` returns the edited one);
+    ``update_check_forced_off`` means NW_UPDATE_CHECK turned the check off,
+    which shows the box unchecked and disabled.
     """
 
     def __init__(
@@ -186,6 +198,8 @@ class SettingsDialog(QDialog):
         tab: str | None = None,
         startup: StartupPrefs | None = None,
         startup_note: str | None = None,
+        update_check: bool = True,
+        update_check_forced_off: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Settings")
@@ -301,6 +315,7 @@ class SettingsDialog(QDialog):
         opacity_row.setEnabled(self._fullscreen_status.isChecked())
         general_form.addRow("Overlay opacity:", opacity_row)
         self._pages["general"].addWidget(general)
+        self._pages["general"].addWidget(self._build_updates(update_check, update_check_forced_off))
 
         wall_cfg = self._config.get("wall", {})
         wall, wall_form = self._card("Layout", "How the wall arranges and pages your cameras.")
@@ -578,6 +593,36 @@ class SettingsDialog(QDialog):
         set_label_role(analysed_hint, "hint")
         form.addRow(analysed_hint)
         return card
+
+    def _build_updates(self, on: bool, forced_off: bool) -> QFrame:
+        """Whether the window asks neurowatch.app for a newer release at start
+        and every hour. Locked off (unchecked, disabled, with a note) when
+        ``forced_off``."""
+        card, form = self._card("Updates")
+        self._update_check_forced_off = forced_off
+        self._check_updates = QCheckBox("Check for updates every hour")
+        self._check_updates.setAccessibleDescription(UPDATE_CHECK_HINT)
+        self._check_updates.setChecked(on and not forced_off)
+        form.addRow(self._check_updates)
+        hint = QLabel(UPDATE_CHECK_HINT)
+        hint.setWordWrap(True)
+        set_label_role(hint, "hint")
+        form.addRow(hint)
+        if forced_off:
+            self._check_updates.setEnabled(False)
+            self._update_check_env_note = QLabel(UPDATE_CHECK_ENV_HINT)
+            self._update_check_env_note.setWordWrap(True)
+            set_label_role(self._update_check_env_note, "hint")
+            form.addRow(self._update_check_env_note)
+        return card
+
+    def update_check(self) -> bool | None:
+        """The update check choice as edited (save it and apply it to the
+        checker); None when NW_UPDATE_CHECK turned it off, so there is nothing
+        to save."""
+        if self._update_check_forced_off:
+            return None
+        return self._check_updates.isChecked()
 
     @staticmethod
     def _card(title: str, subtitle: str = "") -> tuple[QFrame, QFormLayout]:
