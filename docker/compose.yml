@@ -54,6 +54,7 @@ services:
     environment:
       DISPLAY: ${DISPLAY:-:0}
       QT_QPA_PLATFORM: xcb
+      # NW_UPDATE_CHECK: "0"  # turn off the hourly update check
     volumes:
       - ${NW_DATA:-./neurowatch-data}:/data
       - ${NW_RECORDINGS:-./neurowatch-recordings}:/recordings

@@ -77,6 +77,18 @@ docker run -d --name neurowatch-gui --network host \
   time (they share the data folder). `docker stop` gives the backend 30 s to
   finish its recordings.
 
+### Update check (gui)
+
+The gui image's window checks neurowatch.app for a newer release when it
+starts and every hour ([Desktop update notices](desktop-updates.md)); the
+headless image never checks. To turn it off, add `-e NW_UPDATE_CHECK=0` to the
+gui `docker run` line, or uncomment `NW_UPDATE_CHECK: "0"` in the gui service's
+`environment:` in `docker/compose.yml`. `scripts/docker.sh gui` does not pass
+this variable on: untick **Check for updates every hour** in
+**Settings > General > Updates** instead. The choice is stored in the data
+folder as `/data/state/neurowatch/updates.json`, so it is kept across
+container restarts.
+
 ## Decoding on the graphics card (VA-API, NVIDIA)
 
 Without a graphics card, the container decodes video on the processor
