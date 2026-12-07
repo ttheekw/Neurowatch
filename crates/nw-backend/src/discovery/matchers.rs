@@ -209,6 +209,9 @@ mod tests {
             "rtsp://[fe80::1]/a"
         );
         assert_eq!(canonical_url(" /dev/video0 "), "/dev/video0");
+        // A Windows USB camera's address is kept as it is, case included.
+        let usb = crate::pipeline::capture::tests::mf_address();
+        assert_eq!(canonical_url(&usb), usb);
         // The path is case sensitive and kept.
         assert_ne!(
             canonical_url("rtsp://h/Live"),

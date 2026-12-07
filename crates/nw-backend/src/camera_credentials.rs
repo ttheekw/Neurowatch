@@ -185,6 +185,8 @@ mod tests {
         ] {
             assert_eq!(without_userinfo(original), redacted);
         }
+        let usb = crate::pipeline::capture::tests::mf_address();
+        assert_eq!(without_userinfo(&usb), usb);
         let mut camera = json!({"url":"rtsp://u:p@cam/main"});
         assert!(redact_passwords(&mut camera));
         let mut camera = json!({"url":"rtsp://u@cam/main"});

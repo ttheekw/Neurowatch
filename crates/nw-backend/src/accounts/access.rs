@@ -283,6 +283,7 @@ mod tests {
             "events.delete",
             "storage.select",
             "camera.discovery.start",
+            "camera.local_devices",
             "some.future_method",
         ] {
             assert_eq!(required_role(admin), Role::Admin, "{admin}");

@@ -1843,6 +1843,8 @@ mod tests {
         for address in [
             "/etc/hostname",
             "/dev/video0",
+            "mfvideo:\\\\?\\usb#vid_046d&pid_0825&mi_00#6&1a2b3c4d&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\\global",
+            "MFVIDEO:\\\\?\\usb#vid_046d&pid_0825\\global",
             "file:///etc/hostname",
             "\\\\host\\share\\clip.mp4",
             "C:\\clips\\a.mp4",
@@ -1876,6 +1878,7 @@ mod tests {
             .clone();
         for change in [
             json!({"id": id, "sub_url": "/dev/video0"}),
+            json!({"id": id, "sub_url": "mfvideo:\\\\?\\usb#vid_046d&pid_0825\\global"}),
             json!({"id": id, "onvif": {"device_url": "file:///etc/hostname"}}),
         ] {
             refused.push(remote.execute("camera.update", &change).await);
@@ -1892,6 +1895,18 @@ mod tests {
         }
         assert!(renamed.is_ok(), "{renamed:?}");
         assert_eq!(cameras, 1, "only the network camera was added");
+    }
+
+    /// The node's USB cameras are listed for its own desktop only: the
+    /// portal can neither list nor add them.
+    #[tokio::test]
+    async fn security_portal_cannot_list_the_nodes_usb_cameras() {
+        let (remote, state, path) = remote("local-devices");
+        let listed = remote
+            .execute_from_portal("camera.local_devices", &json!({}), true)
+            .await;
+        done(&state, &path).await;
+        assert!(listed.unwrap_err().contains("not allowed"));
     }
 
     #[tokio::test]

@@ -85,6 +85,25 @@ mod recording_policy_tests {
         assert!(loaded.cameras[0].recording.weekly_rules.is_empty());
         std::fs::remove_file(path).unwrap();
     }
+
+    /// A Windows USB camera's device path (backslashes, `?`, `#`, `&`, `{}`)
+    /// is saved and read back byte for byte.
+    #[test]
+    fn a_windows_usb_camera_address_is_saved_and_read_back_unchanged() {
+        let path =
+            std::env::temp_dir().join(format!("nw-usb-config-{}.json", uuid::Uuid::new_v4()));
+        let address = crate::pipeline::capture::tests::mf_address();
+        let mut config = AppConfig::default();
+        config
+            .cameras
+            .push(nw_core::camera::CameraConfig::new("Desk", &address));
+        config.save(&path).unwrap();
+        let loaded = AppConfig::load_or_default(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(loaded.cameras[0].url, address);
+        assert_eq!(loaded.cameras[0].username, None);
+        assert_eq!(loaded.cameras[0].protocol, "auto");
+    }
 }
 
 #[cfg(all(test, unix))]

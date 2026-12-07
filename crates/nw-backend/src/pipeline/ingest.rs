@@ -42,6 +42,7 @@ use nw_core::traits::EventBus;
 use tokio::sync::watch;
 
 use super::builder;
+use super::capture::{capture_device, CaptureDevice};
 use super::supervisor::{
     backoff_slice, codec_from_structure, failure_status, probe_source, refused_credentials,
     resolution_from_structure, retry_delay, StreamInfo, NO_FRAME_TIMEOUT, OFFLINE_AFTER_FAILURES,
@@ -678,6 +679,9 @@ impl IngestSupervisor {
             || url.starts_with("rtmp://")
         {
             probe_source(&url).map(|()| None)
+        } else if let Some(device @ CaptureDevice::MediaFoundation(_)) = capture_device(&url) {
+            // Not a path: a Windows USB camera is checked by its address.
+            device.check().map(|()| None)
         } else if std::path::Path::new(&url).exists() {
             Ok(None)
         } else {
@@ -918,6 +922,31 @@ mod tests {
         );
         ingest.announce_attempt();
         assert_eq!(states.borrow().as_str(), "reconnecting");
+    }
+
+    /// A Windows USB camera is not a path: its check says why it cannot be
+    /// opened here, not "not found".
+    #[test]
+    fn a_windows_usb_camera_is_checked_by_its_address() {
+        let (_stop, stop_rx) = watch::channel(false);
+        let (state_tx, _states) = watch::channel(String::new());
+        let (info_tx, _infos) = watch::channel(StreamInfo::default());
+        let mut ingest = IngestSupervisor::new(
+            CameraConfig::new("USB", crate::pipeline::capture::tests::mf_address()),
+            Arc::new(LogEventBus),
+            stop_rx,
+            state_tx,
+            info_tx,
+        );
+        let attempt = ingest.check();
+        if cfg!(windows) {
+            assert!(matches!(attempt, Attempt::Healthy));
+        } else {
+            let Attempt::Failed { reason, .. } = attempt else {
+                panic!("an unusable camera fails its check");
+            };
+            assert_eq!(reason, crate::pipeline::capture::WINDOWS_ONLY);
+        }
     }
 
     #[test]

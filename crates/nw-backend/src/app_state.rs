@@ -2533,6 +2533,19 @@ mod tests {
         assert!(st.recording_unsupported(&cam.id));
         st.stop_all();
     }
+
+    /// A Windows USB camera is live view only, like a Linux one.
+    #[tokio::test]
+    async fn a_windows_usb_camera_reports_recording_unsupported() {
+        init_gstreamer();
+        let mut cam = CameraConfig::new("USB", crate::pipeline::capture::tests::mf_address());
+        cam.id = "cam-usb-mf".into();
+        cam.recording.local.enabled = true;
+        let mut st = configured(std::slice::from_ref(&cam));
+        st.spawn_supervisor(&cam);
+        assert!(st.recording_unsupported(&cam.id));
+        st.stop_all();
+    }
 }
 
 #[cfg(test)]
