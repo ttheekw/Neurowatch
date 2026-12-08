@@ -544,6 +544,9 @@ class AddEditCameraDialog(QDialog):
         # The USB cameras on this computer, asked for by "USB camera…".
         self._usb_worker: _RpcWorker | None = None
         self._usb_menu: QMenu | None = None
+        # The address chosen from that menu: while it is the main URL, the
+        # camera is that USB camera and keeps no network identity.
+        self._usb_address: str | None = None
         # Search tab: the ticked cameras, their progress, and those added.
         self._batch_worker: _BatchWorker | None = None
         self._ticked: dict[str, bool] = {}
@@ -1675,6 +1678,9 @@ class AddEditCameraDialog(QDialog):
         self._usb_worker = None
         self._usb_btn.setEnabled(True)
         menu = themed_menu(self._usb_btn)
+        # One menu per answer: it goes once it hides (after a choice is made,
+        # the choice runs first), so clicks do not pile menus on the button.
+        menu.aboutToHide.connect(menu.deleteLater)
         if isinstance(result, BackendOfflineError):
             menu.addAction("The recorder's backend is offline").setEnabled(False)
         elif isinstance(result, Exception):
@@ -1702,8 +1708,10 @@ class AddEditCameraDialog(QDialog):
 
     def _use_usb_camera(self, name: str, url: str) -> None:
         """Fill the stream URLs for a USB camera: one stream, no login."""
+        self._usb_address = url.strip()
         self._a_url.setText(url)
         self._a_sub_url.clear()
+        self._a_more_streams.clear()
         self._a_protocol.setCurrentIndex(0)  # Auto: the address says what it is
         if not self._name.text().strip():
             self._name.setText(name)
@@ -2555,7 +2563,10 @@ class AddEditCameraDialog(QDialog):
             cam.streams = _manual_streams(url, sub_url, extra, self._original_streams)
             cam.url = url
             cam.sub_url = sub_url
-            cam.discovery = self._original_discovery if self._is_edit else None
+            # A network camera switched to a USB camera is no longer the one a
+            # network search finds.
+            usb_chosen = self._usb_address is not None and url == self._usb_address
+            cam.discovery = self._original_discovery if self._is_edit and not usb_chosen else None
             cam.name = self._name.text().strip() or url.split("/")[-1] or "Camera"
             cam.protocol = self._a_protocol.currentText().lower()
         cam.transport = "udp" if self._a_udp.isChecked() else "tcp"
