@@ -308,6 +308,15 @@ class SignInPrompt(CenteredPrompt):
         self.code.setFocus()
         self._show_error(_sentence(result))
 
+    def reject(self) -> None:
+        # Escape (or the window's close button) in the code step goes back to
+        # the password, as Back does: Quit is not offered there.
+        if self.in_code_step():
+            if self._worker is None:
+                self._show_password_step()
+            return
+        super().reject()
+
     def done(self, result: int) -> None:
         if self._worker is not None and self._worker.isRunning():
             self._worker.wait(10_000)

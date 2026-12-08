@@ -190,10 +190,130 @@ def test_dialog_keeps_no_secret_after_close(qtbot):
     # After turning on, the codes are gone too.
     second = _dialog(qtbot, calls)
     _turn_on(qtbot, second)
+    second.recovery.stored.setChecked(True)
     second.reject()
     assert second.recovery.codes.toPlainText() == ""
     for widget in (second, dialog):
         assert not any(SECRET in t or "AAAA-BBBB" in t for t in _texts(widget))
+
+
+def test_the_codes_page_stays_until_the_codes_are_stored(qtbot):
+    from PySide6.QtCore import Qt
+
+    dialog = _dialog(qtbot, [])
+    dialog.show()
+    assert dialog.close_button.isEnabled()
+    _turn_on(qtbot, dialog)
+    assert not dialog.close_button.isEnabled()
+    qtbot.keyClick(dialog, Qt.Key.Key_Escape)
+    dialog.close()  # the window's own close button
+    dialog.reject()
+    assert dialog.isVisible() and dialog.pages.currentWidget() is dialog.codes_page
+    dialog.recovery.stored.setChecked(True)
+    assert dialog.close_button.isEnabled()
+    qtbot.keyClick(dialog, Qt.Key.Key_Escape)
+    assert not dialog.isVisible()
+    assert dialog.recovery.codes.toPlainText() == ""
+
+
+def _held(calls: list):
+    """The fake recorder, answering only once ``gate`` is set."""
+    import threading
+
+    gate = threading.Event()
+    recorder = _recorder(calls)
+
+    def ask(method, params):
+        assert gate.wait(10)
+        return recorder(method, params)
+
+    return ask, gate
+
+
+def test_closing_waits_for_a_request_and_shows_its_codes(qtbot):
+    from PySide6.QtCore import Qt
+
+    from neurowatch.dialogs.two_step_dialog import TwoStepDialog
+
+    ask, gate = _held([])
+    dialog = TwoStepDialog(ask=ask)
+    qtbot.addWidget(dialog)
+    dialog.show()
+    dialog.begin_password.setText("password-1")
+    dialog.turn_on.click()
+    assert not dialog.close_button.isEnabled(), "a request is under way"
+    qtbot.keyClick(dialog, Qt.Key.Key_Escape)
+    dialog.close()
+    assert dialog.isVisible()
+    gate.set()
+    qtbot.waitUntil(lambda: dialog.pages.currentWidget() is dialog.scan_page)
+    qtbot.waitUntil(dialog.close_button.isEnabled)
+    # Escape while Confirm is checked: turning it on still shows the codes.
+    gate.clear()
+    dialog.confirm_code.setText("123456")
+    dialog.confirm.click()
+    qtbot.keyClick(dialog, Qt.Key.Key_Escape)
+    gate.set()
+    qtbot.waitUntil(lambda: dialog.pages.currentWidget() is dialog.codes_page)
+    assert dialog.isVisible() and dialog.recovery.codes.toPlainText().splitlines() == CODES
+
+
+def test_an_answer_after_the_dialog_closed_is_dropped(qtbot):
+    from neurowatch.dialogs.two_step_dialog import TwoStepDialog
+
+    # Closed anyway (its window went away) while the secret was asked for.
+    ask, gate = _held([])
+    dialog = TwoStepDialog(ask=ask)
+    qtbot.addWidget(dialog)
+    dialog.begin_password.setText("password-1")
+    dialog.turn_on.click()
+    gate.set()
+    dialog.done(0)
+    qtbot.wait(100)
+    assert dialog._secret == "" and dialog.secret.text() == "" and dialog.uri.text() == ""
+    assert dialog.qr.pixmap().isNull() and dialog.pages.currentWidget() is dialog.off_page
+    assert not dialog.changed
+    # While Confirm was checked: the codes are dropped, and the app reads its
+    # user again since two-step sign-in may now be on.
+    ask, gate = _held([])
+    dialog = TwoStepDialog(ask=ask)
+    qtbot.addWidget(dialog)
+    dialog.begin_password.setText("password-1")
+    dialog.turn_on.click()
+    gate.set()
+    qtbot.waitUntil(lambda: dialog.pages.currentWidget() is dialog.scan_page)
+    gate.clear()
+    dialog.confirm_code.setText("123456")
+    dialog.confirm.click()
+    gate.set()
+    dialog.done(0)
+    assert dialog.changed
+    qtbot.wait(100)
+    assert dialog.recovery.codes.toPlainText() == "" and dialog._secret == ""
+    assert not any(SECRET in t or "AAAA-BBBB" in t for t in _texts(dialog))
+
+
+def test_an_older_recorder_gets_a_clear_message(qtbot):
+    from neurowatch.dialogs.two_step_dialog import UNSUPPORTED, TwoStepDialog
+    from neurowatch.ipc import auth
+    from neurowatch.ipc.sync_client import IpcError
+
+    # Its user record says nothing of two-step sign-in.
+    auth.set_session("tok", {"username": "ann", "role": "admin", "cameras": []})
+    calls: list = []
+    dialog = _dialog(qtbot, calls)
+    assert dialog.pages.currentWidget() is dialog.off_page
+    assert dialog.error.text() == UNSUPPORTED and not dialog.error.isHidden()
+    assert not dialog.turn_on.isEnabled() and not dialog.begin_password.isEnabled()
+    # Or the recorder does not know the method.
+    auth.set_session("tok", {"username": "ann", "role": "admin", "two_step": False})
+    dialog = TwoStepDialog(ask=lambda method, params: IpcError(-32601, "Method not found"))
+    qtbot.addWidget(dialog)
+    dialog.begin_password.setText("password-1")
+    dialog.turn_on.click()
+    qtbot.waitUntil(lambda: dialog.error.text() == UNSUPPORTED)
+    assert not dialog.turn_on.isEnabled()
+    assert "does not support two-step sign-in" in UNSUPPORTED and "Update" in UNSUPPORTED
 
 
 def test_a_username_that_looks_like_html_is_shown_as_written(qtbot):

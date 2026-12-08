@@ -446,9 +446,13 @@ impl AccountsHandler {
             .and_then(|name| accounts.user(&name).cloned())
             .ok_or_else(|| start_again(START_AGAIN))?;
         let key = user.username.to_ascii_lowercase();
-        sessions
-            .wait_for(&key, "codes")
-            .map_err(RpcError::invalid_params)?;
+        // Taken before the code is checked, so codes sent at once cannot get
+        // past the lockout or the challenge's tries.
+        let attempt = sessions
+            .attempt(&key)
+            .map_err(RpcError::invalid_params)?
+            .on_challenge(challenge)
+            .ok_or_else(|| start_again(START_AGAIN))?;
         let proof = self.check_code(&key_path, &user, code, true).await?;
         let spent = match &proof {
             None => false,
@@ -464,9 +468,8 @@ impl AccountsHandler {
             }
         };
         let Some(proof) = proof.filter(|_| spent) else {
-            sessions.record_failure(&key);
             tracing::warn!(username = %user.username, "Wrong two-step code");
-            return Err(if sessions.wrong_code(challenge) {
+            return Err(if attempt.failed() {
                 start_again(LAST_WRONG_CODE)
             } else {
                 RpcError::invalid_params(WRONG_CODE)
@@ -475,6 +478,7 @@ impl AccountsHandler {
         if !sessions.finish_challenge(challenge) {
             return Err(start_again(START_AGAIN));
         }
+        drop(attempt);
         sessions.clear_failures(&key);
         let st = self.state.read().await;
         let current = st
@@ -498,11 +502,9 @@ impl AccountsHandler {
             ));
         }
         let key = user.username.to_ascii_lowercase();
-        sessions
-            .wait_for(&key, "passwords")
-            .map_err(RpcError::invalid_params)?;
+        let attempt = sessions.attempt(&key).map_err(RpcError::invalid_params)?;
         if !verify(user.password.clone(), password).await {
-            sessions.record_failure(&key);
+            attempt.failed();
             tracing::warn!(username = %user.username, "Wrong password for two-step sign-in setup");
             return Err(RpcError::invalid_params("The password is wrong"));
         }
@@ -531,9 +533,7 @@ impl AccountsHandler {
             ));
         }
         let key = user.username.to_ascii_lowercase();
-        sessions
-            .wait_for(&key, "codes")
-            .map_err(RpcError::invalid_params)?;
+        let attempt = sessions.attempt(&key).map_err(RpcError::invalid_params)?;
         let secret = sessions
             .enrolment(&user.username)
             .ok_or_else(|| RpcError::invalid_params("The setup took too long; start again."))?;
@@ -542,7 +542,7 @@ impl AccountsHandler {
             _ => None,
         };
         let Some(step) = step else {
-            sessions.record_failure(&key);
+            attempt.failed();
             tracing::warn!(username = %user.username, "Wrong code confirming two-step sign-in");
             return Err(RpcError::invalid_params(
                 "wrong code; check that the clocks of this computer and your phone are right",
@@ -594,11 +594,9 @@ impl AccountsHandler {
             ));
         }
         let key = user.username.to_ascii_lowercase();
-        sessions
-            .wait_for(&key, "codes")
-            .map_err(RpcError::invalid_params)?;
+        let attempt = sessions.attempt(&key).map_err(RpcError::invalid_params)?;
         let Some(proof) = self.check_code(&key_path, &user, code, false).await? else {
-            sessions.record_failure(&key);
+            attempt.failed();
             tracing::warn!(username = %user.username, "Wrong code for new recovery codes");
             return Err(RpcError::invalid_params(WRONG_CODE));
         };
@@ -628,16 +626,14 @@ impl AccountsHandler {
             return Err(RpcError::invalid_params(IS_OFF));
         }
         let key = user.username.to_ascii_lowercase();
-        sessions
-            .wait_for(&key, "passwords or codes")
-            .map_err(RpcError::invalid_params)?;
+        let attempt = sessions.attempt(&key).map_err(RpcError::invalid_params)?;
         if !verify(user.password.clone(), password).await {
-            sessions.record_failure(&key);
+            attempt.failed();
             tracing::warn!(username = %user.username, "Wrong password turning two-step sign-in off");
             return Err(RpcError::invalid_params("The password is wrong"));
         }
         let Some(proof) = self.check_code(&key_path, &user, code, true).await? else {
-            sessions.record_failure(&key);
+            attempt.failed();
             tracing::warn!(username = %user.username, "Wrong code turning two-step sign-in off");
             return Err(RpcError::invalid_params(WRONG_CODE));
         };
@@ -1091,7 +1087,7 @@ mod tests {
     const T0: u64 = 1_800_000_000;
 
     struct TwoStepRig {
-        h: AccountsHandler,
+        h: Arc<AccountsHandler>,
         dir: std::path::PathBuf,
         now: Arc<AtomicU64>,
     }
@@ -1115,7 +1111,11 @@ mod tests {
             call(&h, "accounts.set_enabled", json!({"enabled": true}))
                 .await
                 .unwrap();
-            Self { h, dir, now }
+            Self {
+                h: Arc::new(h),
+                dir,
+                now,
+            }
         }
 
         fn now(&self) -> u64 {
@@ -1640,7 +1640,122 @@ mod tests {
         .unwrap_err();
         assert!(message(&e).contains("password is wrong"));
         let st = rig.h.state.read().await;
-        assert!(st.sessions.wait_for("bob", "codes").is_ok());
+        assert!(st.sessions.wait_for("bob").is_ok());
+        drop(st);
+        rig.done();
+    }
+
+    /// `method` with each of `params` at the same moment, one task each as
+    /// separate connections would be.
+    async fn at_once(
+        h: &Arc<AccountsHandler>,
+        method: &str,
+        params: Vec<Value>,
+    ) -> Vec<Result<Value, RpcError>> {
+        let barrier = Arc::new(tokio::sync::Barrier::new(params.len()));
+        let tasks: Vec<_> = params
+            .into_iter()
+            .map(|params| {
+                let (h, barrier, method) = (Arc::clone(h), Arc::clone(&barrier), method.to_owned());
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    call(&h, &method, params).await
+                })
+            })
+            .collect();
+        let mut replies = Vec::new();
+        for task in tasks {
+            replies.push(task.await.unwrap());
+        }
+        replies
+    }
+
+    /// How many of `replies` come from a code that was checked and wrong;
+    /// every other one must be a refusal to check it.
+    fn checked(replies: &[Result<Value, RpcError>]) -> usize {
+        replies
+            .iter()
+            .filter(|reply| {
+                let m = message(reply.as_ref().unwrap_err());
+                let wrong = m == "wrong code" || m.contains("clocks");
+                assert!(
+                    wrong || m.contains("start again") || m.starts_with("too many wrong attempts"),
+                    "{m}"
+                );
+                wrong
+            })
+            .count()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn codes_sent_at_once_cannot_get_past_the_lockout() {
+        let rig = TwoStepRig::new().await;
+        let (secret, _, codes) = rig.enrol("ann").await;
+        let challenge = rig.challenge("ann").await;
+        let token = rig.code(&challenge, &codes[0]).await.unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let now = rig.now();
+        let right: Vec<String> = [now - 30, now, now + 30]
+            .iter()
+            .map(|t| totp(&secret, *t))
+            .collect();
+        let wrong: Vec<String> = (0..1_000)
+            .map(|n| format!("{n:06}"))
+            .filter(|c| !right.contains(c))
+            .take(200)
+            .collect();
+        let sessions = Arc::clone(&rig.h.state.read().await.sessions);
+        // One challenge: no more than its three tries.
+        let challenge = rig.challenge("ann").await;
+        let replies = at_once(
+            &rig.h,
+            "auth.login_code",
+            wrong
+                .iter()
+                .map(|c| json!({"challenge": challenge, "code": c}))
+                .collect(),
+        )
+        .await;
+        let n = checked(&replies);
+        assert!((1..=3).contains(&n), "{n} codes checked on one challenge");
+        // Four failures on the name: one more code, then it waits.
+        sessions.clear_failures("ann");
+        for _ in 0..4 {
+            sessions.record_failure("ann");
+        }
+        let challenge = rig.challenge("ann").await;
+        let replies = at_once(
+            &rig.h,
+            "auth.login_code",
+            wrong
+                .iter()
+                .map(|c| json!({"challenge": challenge, "code": c}))
+                .collect(),
+        )
+        .await;
+        assert_eq!(checked(&replies), 1);
+        assert!(sessions.wait_for("ann").is_err());
+        // Turning it off with the password: five codes, then the name waits.
+        sessions.clear_failures("ann");
+        let replies = at_once(
+            &rig.h,
+            "auth.two_step_disable",
+            wrong
+                .iter()
+                .map(|c| json!({"token": token, "password": "ann-password", "code": c}))
+                .collect(),
+        )
+        .await;
+        assert_eq!(checked(&replies), 5);
+        assert!(sessions.wait_for("ann").is_err());
+        // Once the name may try again, a right code works as before.
+        sessions.clear_failures("ann");
+        let challenge = rig.challenge("ann").await;
+        rig.code(&challenge, &right[1]).await.unwrap();
+        let st = rig.h.state.read().await;
+        assert!(st.config.accounts.user("ann").unwrap().two_step.is_some());
         drop(st);
         rig.done();
     }

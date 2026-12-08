@@ -239,6 +239,81 @@ def test_code_step_errors_back_and_expired_challenge(qtbot):
     assert auth.current_session() is None
 
 
+def test_escape_in_the_code_step_goes_back_and_never_quits(qtbot):
+    from PySide6.QtCore import Qt, QTimer
+
+    from neurowatch.dialogs.sign_in import SignInPrompt
+
+    prompt = SignInPrompt(ask=_two_step_recorder([]))
+    seen: dict = {}
+
+    def act():
+        _to_code_step(qtbot, prompt)
+        assert not prompt.button("quit").isVisibleTo(prompt)
+        qtbot.keyClick(prompt.code, Qt.Key.Key_Escape)
+        seen["back"] = not prompt.in_code_step() and not prompt.fields.isHidden()
+        seen["open"] = prompt.isVisible()
+        # The window's own close button too.
+        _to_code_step(qtbot, prompt)
+        prompt.close()
+        seen["closed in the code step"] = not prompt.in_code_step() and prompt.isVisible()
+        # In the password step Escape still cancels, as Quit does.
+        qtbot.keyClick(prompt.password, Qt.Key.Key_Escape)
+
+    QTimer.singleShot(0, act)
+    assert prompt.choose() is None
+    assert seen == {"back": True, "open": True, "closed in the code step": True}
+
+
+def test_admin_resetting_their_own_two_step_reads_the_user_again(monkeypatch, qtbot):
+    from types import SimpleNamespace
+
+    import neurowatch.main as main_mod
+    from neurowatch.dialogs import sign_in, two_step_dialog, users_dialog
+    from neurowatch.ipc import auth
+
+    auth.set_session("tok", {"username": "ann", "role": "admin", "cameras": [], "two_step": True,
+                             "recovery_codes_left": 10})
+    recorder = {"two_step": True}
+
+    def status(method, params, endpoint=None):
+        assert (method, params) == ("auth.status", {"token": "tok"})
+        user = {"username": "ann", "role": "admin", "cameras": [], **recorder,
+                "recovery_codes_left": 10 if recorder["two_step"] else 0}
+        return {"enabled": True, "user": user}
+
+    class Users:
+        requires_sign_in_now = False
+
+        def __init__(self, *args):
+            pass
+
+    def run(dialog):
+        if isinstance(dialog, Users):
+            recorder["two_step"] = False  # Reset Two-Step… on ann herself
+            return 0
+        opened.append(dialog.pages.currentWidget() is dialog.off_page)
+        dialog.done(0)
+        return 0
+
+    opened: list = []
+    monkeypatch.setattr(sign_in.probe, "request", status)
+    monkeypatch.setattr(users_dialog, "UsersDialog", Users)
+    monkeypatch.setattr(main_mod, "run_dialog", run)
+    real = two_step_dialog.TwoStepDialog
+    monkeypatch.setattr(two_step_dialog, "TwoStepDialog", lambda endpoint, parent: real(endpoint))
+    window = SimpleNamespace(_cameras=[], _ipc_endpoint=lambda: None)
+    main_mod.MainWindow._open_users(window)  # type: ignore[arg-type]
+    assert auth.current_user()["two_step"] is False
+    main_mod.MainWindow._two_step(window)  # type: ignore[arg-type]
+    assert opened == [True], "Two-Step Sign-In offers to turn it on again"
+    # Reset from another admin's desktop: the dialog reads the recorder first.
+    auth.set_session("tok", {"username": "ann", "role": "admin", "cameras": [], "two_step": True})
+    opened.clear()
+    main_mod.MainWindow._two_step(window)  # type: ignore[arg-type]
+    assert opened == [True]
+
+
 def test_sign_in_accepts_a_recovery_code(qtbot):
     from neurowatch.dialogs.sign_in import SignInPrompt, recovery_codes_note
     from neurowatch.ipc import auth
