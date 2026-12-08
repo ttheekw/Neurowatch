@@ -317,6 +317,15 @@ def tray_running() -> bool:
     return True
 
 
+def _remind_recovery_codes(parent: QWidget | None) -> None:
+    """After a two-step sign-in, say so when few recovery codes are left."""
+    from neurowatch.dialogs.sign_in import recovery_codes_note
+
+    note = recovery_codes_note()
+    if note:
+        show_message(parent, "Recovery Codes", note)
+
+
 class MainWindow(QMainWindow):
     """Neurowatch main window — frameless with custom title bar."""
 
@@ -979,6 +988,7 @@ class MainWindow(QMainWindow):
         if SignInPrompt(self._ipc_endpoint(), note=note).choose() != "sign_in":
             QApplication.quit()
             return
+        _remind_recovery_codes(self)
         self._title_bar.apply_role()
         self._toolbar.apply_role()
         self._load_from_backend()
@@ -2890,9 +2900,11 @@ def _start_main_window(
         # A recorder with local accounts asks who is using it first.
         from neurowatch.dialogs.sign_in import SignInPrompt, sign_in_required
 
-        if sign_in_required() and SignInPrompt().choose() != "sign_in":
-            welcome.dismiss()
-            sys.exit(0)
+        if sign_in_required():
+            if SignInPrompt().choose() != "sign_in":
+                welcome.dismiss()
+                sys.exit(0)
+            _remind_recovery_codes(None)
     try:
         window = MainWindow(progress=welcome.set_stage)
     except BackendUnavailableError as exc:
