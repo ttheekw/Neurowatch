@@ -5,6 +5,32 @@ publishes each version's section as its release notes, so every version needs on
 before it is tagged (`scripts/release_notes.py`). Earlier releases are listed on
 the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
+## Unreleased
+
+Two-step sign-in for local accounts.
+
+- **Two-step sign-in.** A user of a recorder with local accounts can ask for
+  a code from an authenticator app after their password: **≡ → Two-Step
+  Sign-In…**, scan the QR code (or type the key), enter the code it shows.
+  It is on only after that code is right. Signing in then asks for the
+  password, then a 6-digit code in the same window. It is off for every user
+  until they turn it on; nothing changes for anyone else.
+- **Recovery codes.** Turning it on shows 10 single-use recovery codes once,
+  with **Copy All**. Each works in place of a code. A new set (which needs a
+  current code) replaces the old one.
+- **Admin reset.** **Users & Permissions** shows who has two-step sign-in on,
+  and **Reset Two-Step…** turns it off for a user who lost their phone. The
+  README says how to get back in as the last admin.
+- Wrong codes count toward the same lockout as wrong passwords, and each
+  code is accepted once. The secret is stored encrypted in the
+  configuration under a separate key file (`accounts/two-step.key`), which
+  **Export Config…** does not include.
+- **Going back to an earlier version turns two-step sign-in off for every
+  user**: earlier versions ignore it and remove it from the configuration
+  when they save, so those users then sign in with their password alone.
+  Desktop apps older than this version cannot sign in to an account that
+  has it on; they show a message asking to update.
+
 ## 0.2.4 (2026-12-05)
 
 Square grids up to 8×8, and cameras that move between windows one at a time.

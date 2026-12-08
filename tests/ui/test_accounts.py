@@ -77,7 +77,13 @@ def test_menus_offer_only_what_the_account_may_do(qtbot):
     bar = TitleBar()
     qtbot.addWidget(bar)
     labels = [a.text() for a in bar._build_file_menu().actions() if not a.isSeparator()]
-    assert labels == ["Diagnostics", "Change Password…", "Sign Out (guard)", "About NeuroWatch"]
+    assert labels == [
+        "Diagnostics",
+        "Change Password…",
+        "Two-Step Sign-In…",
+        "Sign Out (guard)",
+        "About NeuroWatch",
+    ]
     bar.apply_role()
     assert bar._tab_btns["settings"].isHidden()
     assert bar._tab_btns["plugins"].isHidden(), "plugins are configured by administrators"
@@ -270,3 +276,45 @@ def test_old_style_error_is_shown_plainly(qtbot):
     qtbot.waitUntil(lambda: not prompt.error.isHidden())
     assert prompt.error.text() == message
     assert not prompt.in_code_step()
+
+
+def test_users_dialog_shows_two_step_and_admin_reset(qtbot, monkeypatch):
+    from neurowatch.dialogs import confirm, users_dialog
+
+    reply = {"enabled": True, "users": [
+        {"username": "root", "role": "admin", "cameras": [], "two_step": True},
+        {"username": "guard", "role": "viewer", "cameras": [], "two_step": False},
+    ]}
+    calls: list = []
+
+    class Client:
+        def __init__(self, endpoint):
+            pass
+
+        def call(self, method, params):
+            calls.append((method, params))
+            if method == "accounts.reset_two_step":
+                reply["users"][0]["two_step"] = False
+            return reply
+
+    answers = {"confirm": False}
+    monkeypatch.setattr(users_dialog, "SyncIpcClient", Client)
+    monkeypatch.setattr(confirm, "confirm_action", lambda *a, **k: answers["confirm"])
+    dialog = users_dialog.UsersDialog(None, [])
+    qtbot.addWidget(dialog)
+    qtbot.waitUntil(lambda: dialog.users.count() == 2)
+    assert dialog.users.item(0).text() == "root · Admin · every camera · Two-step on"
+    assert dialog.users.item(1).text() == "guard · Viewer · every camera"
+    assert not dialog.reset_two_step.isEnabled(), "nothing selected"
+    dialog.users.setCurrentRow(1)
+    assert not dialog.reset_two_step.isEnabled(), "guard has it off"
+    dialog.users.setCurrentRow(0)
+    assert dialog.reset_two_step.isEnabled()
+    assert "turn it on again" in dialog.reset_two_step.toolTip()
+    dialog.reset_two_step.click()
+    assert calls == [("accounts.get", {})], "cancelled: nothing sent"
+    answers["confirm"] = True
+    dialog.reset_two_step.click()
+    qtbot.waitUntil(lambda: dialog.users.item(0).text() == "root · Admin · every camera")
+    assert calls[-1] == ("accounts.reset_two_step", {"username": "root"})
+    assert "off for root" in dialog.status.text()

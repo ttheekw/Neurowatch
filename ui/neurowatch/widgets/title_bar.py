@@ -85,6 +85,7 @@ class TitleBar(QWidget):
     alerts_requested = Signal()
     users_requested = Signal()
     change_password_requested = Signal()
+    two_step_requested = Signal()
     sign_out_requested = Signal()
     about_requested = Signal()
     # "Hide panels": show only the wall under a slim strip (compact view).
@@ -351,6 +352,7 @@ class TitleBar(QWidget):
         user = current_user()
         if user is not None:
             menu.addAction("Change Password…", lambda: self.change_password_requested.emit())
+            menu.addAction("Two-Step Sign-In…", lambda: self.two_step_requested.emit())
             menu.addAction(
                 f"Sign Out ({user.get('username', '')})", lambda: self.sign_out_requested.emit()
             )
