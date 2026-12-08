@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import pytest
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QMenu
 
 from neurowatch.dialogs import camera_dialog
 from neurowatch.ipc.sync_client import BackendOfflineError, IpcError
@@ -163,3 +166,94 @@ def test_a_failed_search_shows_why(
     text, enabled = entries[0]
     assert shown in text and not enabled
     menu.close()
+
+
+def _network_camera() -> CameraConfig:
+    """A network camera with three streams, a login and a network identity."""
+    return CameraConfig.from_dict(
+        {
+            "id": "cam-gate",
+            "name": "Gate",
+            "url": "rtsp://10.0.0.5/main",
+            "sub_url": "rtsp://10.0.0.5/sub",
+            "username": "admin",
+            "password_b64": "c2VjcmV0",
+            "streams": [
+                {"id": "1", "url": "rtsp://10.0.0.5/main", "name": "Main"},
+                {"id": "2", "url": "rtsp://10.0.0.5/sub", "name": "Sub"},
+                {"id": "3", "url": "rtsp://10.0.0.5/third", "name": "Third"},
+            ],
+            "discovery": {"endpoint_reference": "urn:uuid:gate", "source": "p1"},
+            "onvif": {"device_url": "http://10.0.0.5/onvif/device_service"},
+        }
+    )
+
+
+def _choose(menu: QMenu) -> None:
+    """Choose the first camera as a user does: the menu hides, then the choice runs."""
+    menu.setActiveAction(menu.actions()[0])
+    QTest.keyClick(menu, Qt.Key.Key_Return)
+
+
+def test_a_network_camera_switched_to_usb_keeps_only_the_usb_stream(
+    qtbot, monkeypatch, online
+) -> None:
+    dlg, menu, _ = _open_menu(qtbot, monkeypatch, _devices(DESK), camera=_network_camera())
+    assert dlg._a_more_streams.toPlainText(), "the edit opens with the third stream"
+    _choose(menu)
+
+    assert dlg._a_url.text() == WINDOWS_ADDRESS
+    assert dlg._a_more_streams.toPlainText() == ""
+    cfg = dlg.get_config()
+    assert cfg.url == WINDOWS_ADDRESS
+    assert cfg.sub_url == ""
+    assert [s.url for s in cfg.streams] == [WINDOWS_ADDRESS]
+    assert cfg.discovery is None, "a network search must not find it as already added"
+    assert (cfg.username, cfg.password_b64) == ("", "")
+    assert cfg.onvif is None
+
+
+def test_streams_loaded_over_onvif_go_when_a_usb_camera_is_chosen(
+    qtbot, monkeypatch, online
+) -> None:
+    backend = FakeBackend(_devices(DESK))
+    monkeypatch.setattr(camera_dialog, "SyncIpcClient", backend.client)
+    dlg = camera_dialog.AddEditCameraDialog(camera=_network_camera(), ipc_endpoint=ENDPOINT)
+    qtbot.addWidget(dlg)
+    dlg._show_camera_tab("onvif")
+    dlg._a_url.clear()
+    dlg._show_camera_tab("urls")  # starts from the streams found over ONVIF
+    assert "rtsp://10.0.0.5/third" in dlg._a_more_streams.toPlainText()
+    dlg._usb_btn.click()
+    qtbot.waitUntil(lambda: dlg._usb_menu is not None, timeout=5000)
+    _choose(dlg._usb_menu)
+
+    cfg = dlg.get_config()
+    assert [s.url for s in cfg.streams] == [WINDOWS_ADDRESS]
+    assert cfg.discovery is None
+
+
+def test_typing_the_network_address_back_keeps_its_identity(qtbot, monkeypatch, online) -> None:
+    camera = _network_camera()
+    dlg, menu, _ = _open_menu(qtbot, monkeypatch, _devices(DESK), camera=camera)
+    _choose(menu)
+    dlg._a_url.setText("rtsp://10.0.0.5/main")
+    assert dlg.get_config().discovery == camera.discovery
+
+
+def test_repeated_clicks_leave_at_most_one_menu(qtbot, monkeypatch, online) -> None:
+    dlg, menu, _ = _open_menu(qtbot, monkeypatch, _devices(DESK))
+    menu.close()
+    for _ in range(4):
+        dlg._usb_menu = None
+        dlg._usb_btn.click()
+        qtbot.waitUntil(lambda: dlg._usb_menu is not None, timeout=5000)
+        dlg._usb_menu.close()
+    qtbot.waitUntil(lambda: len(dlg._usb_btn.findChildren(QMenu)) == 0, timeout=5000)
+
+    # A menu still works after the earlier ones went: its choice is made.
+    dlg._usb_btn.click()
+    qtbot.waitUntil(lambda: len(dlg._usb_btn.findChildren(QMenu)) == 1, timeout=5000)
+    _choose(dlg._usb_btn.findChildren(QMenu)[0])
+    assert dlg._a_url.text() == WINDOWS_ADDRESS
+    qtbot.waitUntil(lambda: len(dlg._usb_btn.findChildren(QMenu)) == 0, timeout=5000)
