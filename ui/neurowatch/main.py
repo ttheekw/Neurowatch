@@ -959,11 +959,14 @@ class MainWindow(QMainWindow):
         run_dialog(dialog)
 
     def _open_users(self) -> None:
+        from neurowatch.dialogs.sign_in import refresh_user
         from neurowatch.dialogs.users_dialog import UsersDialog
 
         cameras = [(cam.id, cam.name) for cam in self._cameras]
         dialog = UsersDialog(self._ipc_endpoint(), cameras, self)
         run_dialog(dialog)
+        # An admin may have changed their own account here (two-step reset).
+        refresh_user(self._ipc_endpoint())
         if dialog.requires_sign_in_now:
             self._sign_in_again("Sign-in is now required. Sign in with an admin account.")
 
@@ -979,6 +982,8 @@ class MainWindow(QMainWindow):
         from neurowatch.dialogs.sign_in import refresh_user
         from neurowatch.dialogs.two_step_dialog import TwoStepDialog
 
+        # As the recorder has it now: another admin may have reset it.
+        refresh_user(self._ipc_endpoint())
         dialog = TwoStepDialog(self._ipc_endpoint(), self)
         run_dialog(dialog)
         if dialog.changed:

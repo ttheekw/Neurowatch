@@ -6,6 +6,10 @@ code, the secret and the ``otpauth://`` address to add the account to an
 authenticator app, then a code from that app (``auth.two_step_confirm``),
 which shows the recovery codes once. Nothing is on until that code is
 right. The dialog keeps no copy of the secret or the codes once closed.
+
+The dialog does not close while a request is under way (its answer may be
+the recovery codes), nor on the recovery codes until they are marked as
+stored. Should it close anyway, a late answer is dropped.
 """
 
 from __future__ import annotations
@@ -45,6 +49,18 @@ from neurowatch.widgets.window_chrome import install_dialog_chrome
 
 #: Side of the QR code on screen, in pixels.
 QR_SIDE = 220
+
+UNSUPPORTED = (
+    "This recorder does not support two-step sign-in. Update NeuroWatch on the recorder "
+    "to turn it on."
+)
+#: Requests after which the recorder may have turned two-step sign-in on or
+#: off, or made new recovery codes.
+CHANGING = frozenset(
+    {"auth.two_step_confirm", "auth.two_step_recovery_codes", "auth.two_step_disable"}
+)
+#: JSON-RPC's code for a method the recorder does not have (an older one).
+METHOD_NOT_FOUND = -32601
 
 STORE_NOTE = (
     "Store these codes now, somewhere other than your phone. Each works once, in place of a "
@@ -130,8 +146,10 @@ class TwoStepDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self._ask = ask or _ask(endpoint)
-        self._running: set[_Call] = set()
-        #: Two-step sign-in was turned on or off here.
+        #: Requests under way, with their method.
+        self._running: dict[_Call, str] = {}
+        self._closed = False
+        #: Two-step sign-in was (or may have been) turned on or off here.
         self.changed = False
         #: The secret and address being set up (shown on the scan page only).
         self._secret = ""
@@ -154,6 +172,7 @@ class TwoStepDialog(QDialog):
         close.rejected.connect(self.reject)
         style_button_box(close)
         layout.addWidget(close)
+        self.close_button = close.button(QDialogButtonBox.StandardButton.Close)
 
         self.off_page = self._build_off()
         self.scan_page = self._build_scan()
@@ -170,7 +189,11 @@ class TwoStepDialog(QDialog):
             self.disable_page,
         ):
             self.pages.addWidget(page)
+        self.recovery.stored.toggled.connect(lambda _stored: self._update_close())
         self._show(self.on_page if user.get("two_step") else self.off_page)
+        if "two_step" not in user:
+            # An older recorder: its user record says nothing of two-step sign-in.
+            self._unsupported()
 
     # --- pages -------------------------------------------------------------
 
@@ -381,6 +404,21 @@ class TwoStepDialog(QDialog):
                 f"from your authenticator app or a recovery code.{count}"
             )
         self.pages.setCurrentWidget(page)
+        self._update_close()
+
+    def can_close(self) -> bool:
+        """Not while a request is under way, nor on the recovery codes until
+        "I have stored these codes" is ticked."""
+        on_codes = self.pages.currentWidget() is self.codes_page
+        return not self._running and not (on_codes and not self.recovery.stored.isChecked())
+
+    def _update_close(self) -> None:
+        self.close_button.setEnabled(self.can_close())
+
+    def _unsupported(self) -> None:
+        self.begin_password.setEnabled(False)
+        self.turn_on.setEnabled(False)
+        self._fail(UNSUPPORTED)
 
     def _fail(self, text: str) -> None:
         self.error.setText(text[:1].upper() + text[1:])
@@ -388,11 +426,17 @@ class TwoStepDialog(QDialog):
 
     def _call(self, method: str, params: dict[str, Any], done: Callable[[object], None]) -> None:
         call = _Call(self._ask, method, {"token": auth.current_session() or "", **params})
-        self._running.add(call)
-        call.done.connect(done)
-        call.finished.connect(lambda: self._running.discard(call))
+        self._running[call] = method
+        # An answer after the dialog closed would put a secret back into it.
+        call.done.connect(lambda result: None if self._closed else done(result))
+        call.finished.connect(lambda: self._finished(call))
         call.finished.connect(call.deleteLater)
+        self._update_close()
         call.start()
+
+    def _finished(self, call: _Call) -> None:
+        self._running.pop(call, None)
+        self._update_close()
 
     def _begin(self) -> None:
         if not self.begin_password.text():
@@ -404,6 +448,9 @@ class TwoStepDialog(QDialog):
     def _begun(self, result: object) -> None:
         self.turn_on.setEnabled(True)
         self.begin_password.clear()
+        if getattr(result, "code", None) == METHOD_NOT_FOUND:
+            self._unsupported()
+            return
         if not isinstance(result, dict) or not isinstance(result.get("secret"), str):
             self._fail(str(result))
             return
@@ -501,9 +548,19 @@ class TwoStepDialog(QDialog):
         self.uri.clear()
         self.qr.clear()
 
+    def reject(self) -> None:
+        # Escape, the Close button and the window's own close button.
+        if self.can_close():
+            super().reject()
+
     def done(self, result: int) -> None:
-        for call in list(self._running):
+        self._closed = True
+        for call, method in list(self._running.items()):
             call.wait(10_000)
+            # Its answer is dropped, but the recorder may have changed the
+            # account: the app reads its user again.
+            if method in CHANGING:
+                self.changed = True
         # Nothing of the secret or the codes outlives the dialog.
         self._forget_secret()
         self.recovery.clear()

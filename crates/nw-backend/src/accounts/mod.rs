@@ -299,6 +299,8 @@ struct Pending {
     password_salt: String,
     expires: Instant,
     wrong: u8,
+    /// Codes for it being checked now (see [`Attempt::on_challenge`]).
+    checking: u8,
 }
 
 /// A secret shown for enrolment, not yet confirmed with a code. Never used
@@ -327,11 +329,61 @@ pub enum Login {
 pub const SECOND_STEP_NEEDED: &str = "This account uses two-step sign-in. Update NeuroWatch to \
      sign in with a code from your authenticator app.";
 
+/// Wrong passwords and codes of one name.
+struct Failures {
+    /// In a row.
+    count: u32,
+    /// When the last one was counted.
+    at: Instant,
+    /// Passwords or codes being checked now (see [`Sessions::attempt`]).
+    checking: u32,
+}
+
+impl Failures {
+    fn new() -> Self {
+        Self {
+            count: 0,
+            at: Instant::now(),
+            checking: 0,
+        }
+    }
+
+    /// A name left alone for twice its longest wait starts again.
+    fn forget_if_old(&mut self) {
+        if self.at.elapsed() >= MAX_LOCKOUT * 2 {
+            *self = Self {
+                checking: self.checking,
+                ..Self::new()
+            };
+        }
+    }
+
+    fn add(&mut self) {
+        self.forget_if_old();
+        self.count = self.count.saturating_add(1);
+        self.at = Instant::now();
+    }
+
+    /// How long the name must still wait, if it is locked out.
+    fn left(&self) -> Option<Duration> {
+        lockout_for(self.count)
+            .checked_sub(self.at.elapsed())
+            .filter(|d| !d.is_zero())
+    }
+}
+
+fn waiting(left: Duration) -> String {
+    format!(
+        "too many wrong attempts; wait {} seconds and try again",
+        left.as_secs().max(1)
+    )
+}
+
 /// Sessions and sign-in throttling (in memory: a restart signs everyone out).
 #[derive(Default)]
 pub struct Sessions {
     live: Mutex<HashMap<String, Live>>,
-    failures: Mutex<HashMap<String, (u32, Instant)>>,
+    failures: Mutex<HashMap<String, Failures>>,
     pending: Mutex<HashMap<String, Pending>>,
     enrolling: Mutex<HashMap<String, Enrol>>,
 }
@@ -356,37 +408,55 @@ impl Sessions {
     }
 
     /// `Err` with how long to wait while `key` is locked out after too many
-    /// wrong `what` (passwords, codes: one counter for both).
-    pub fn wait_for(&self, key: &str, what: &str) -> Result<(), String> {
-        let failures = locked(&self.failures);
-        if let Some((count, at)) = failures.get(key) {
-            let wait = lockout_for(*count);
-            if let Some(left) = wait.checked_sub(at.elapsed()).filter(|d| !d.is_zero()) {
-                return Err(format!(
-                    "too many wrong {what}; wait {} seconds and try again",
-                    left.as_secs().max(1)
-                ));
-            }
+    /// wrong passwords or codes (one counter for both).
+    pub fn wait_for(&self, key: &str) -> Result<(), String> {
+        match locked(&self.failures).get(key).and_then(Failures::left) {
+            Some(left) => Err(waiting(left)),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Count a wrong password or code against `key`.
     pub fn record_failure(&self, key: &str) {
-        let mut failures = locked(&self.failures);
-        let entry = failures
+        locked(&self.failures)
             .entry(key.to_owned())
-            .or_insert((0, Instant::now()));
-        // A name left alone for twice its longest wait starts again.
-        if entry.1.elapsed() >= MAX_LOCKOUT * 2 {
-            *entry = (0, Instant::now());
+            .or_insert_with(Failures::new)
+            .add();
+    }
+
+    /// Start checking a password or code of `key`'s user. Until it is
+    /// settled it counts as wrong, so tries sent at the same moment cannot
+    /// get past the lockout: refused while `key` is locked out, or would be
+    /// if the tries already being checked all turned out wrong.
+    pub fn attempt(&self, key: &str) -> Result<Attempt<'_>, String> {
+        let mut failures = locked(&self.failures);
+        let entry = failures.entry(key.to_owned()).or_insert_with(Failures::new);
+        entry.forget_if_old();
+        let ahead = lockout_for(entry.count.saturating_add(entry.checking));
+        if let Some(wait) = entry
+            .left()
+            .or_else(|| Some(ahead).filter(|d| entry.checking > 0 && !d.is_zero()))
+        {
+            return Err(waiting(wait));
         }
-        entry.0 = entry.0.saturating_add(1);
-        entry.1 = Instant::now();
+        entry.checking += 1;
+        Ok(Attempt {
+            sessions: self,
+            key: key.to_owned(),
+            challenge: None,
+            settled: false,
+        })
     }
 
     pub fn clear_failures(&self, key: &str) {
-        locked(&self.failures).remove(key);
+        let mut failures = locked(&self.failures);
+        match failures.get_mut(key) {
+            // Tries still being checked keep their place.
+            Some(entry) if entry.checking > 0 => entry.count = 0,
+            _ => {
+                failures.remove(key);
+            }
+        }
     }
 
     /// A new session for `user`.
@@ -432,7 +502,7 @@ impl Sessions {
     ) -> Result<Login, String> {
         let known = accounts.user(username);
         let key = Self::failure_key(accounts, username);
-        self.wait_for(&key, "passwords")?;
+        self.wait_for(&key)?;
         // Unknown names are checked against a decoy, so the time taken does
         // not tell a missing name from a wrong password.
         let user = match known {
@@ -470,6 +540,7 @@ impl Sessions {
                 password_salt: user.password.salt.clone(),
                 expires: now + CHALLENGE_TTL,
                 wrong: 0,
+                checking: 0,
             },
         );
         Some(challenge)
@@ -491,20 +562,6 @@ impl Sessions {
                 None
             }
         }
-    }
-
-    /// Count a wrong code against a challenge; true when it has now ended.
-    pub fn wrong_code(&self, challenge: &str) -> bool {
-        let mut pending = locked(&self.pending);
-        let Some(entry) = pending.get_mut(challenge) else {
-            return true;
-        };
-        entry.wrong = entry.wrong.saturating_add(1);
-        if entry.wrong >= CHALLENGE_TRIES {
-            pending.remove(challenge);
-            return true;
-        }
-        false
     }
 
     /// Use up a challenge; false if it was already used or ended.
@@ -585,6 +642,81 @@ impl Sessions {
         for e in locked(&self.enrolling).values_mut() {
             e.expires = now;
         }
+    }
+}
+
+/// A password or code being checked (see [`Sessions::attempt`]). Dropped
+/// without [`Attempt::failed`] it counts for nothing: it was right, or could
+/// not be checked.
+#[must_use]
+pub struct Attempt<'a> {
+    sessions: &'a Sessions,
+    key: String,
+    challenge: Option<String>,
+    settled: bool,
+}
+
+impl Attempt<'_> {
+    /// Also take one of `challenge`'s tries; `None` when it has ended or the
+    /// tries it has left are all being checked.
+    pub fn on_challenge(mut self, challenge: &str) -> Option<Self> {
+        let sessions = self.sessions;
+        let mut pending = locked(&sessions.pending);
+        let entry = pending.get_mut(challenge)?;
+        if entry.wrong.saturating_add(entry.checking) >= CHALLENGE_TRIES {
+            return None;
+        }
+        entry.checking += 1;
+        drop(pending);
+        self.challenge = Some(challenge.to_owned());
+        Some(self)
+    }
+
+    /// It was wrong: count it against the name and the challenge. True when
+    /// the challenge has now ended.
+    pub fn failed(mut self) -> bool {
+        self.settle(true)
+    }
+
+    fn settle(&mut self, wrong: bool) -> bool {
+        if std::mem::replace(&mut self.settled, true) {
+            return false;
+        }
+        {
+            let mut failures = locked(&self.sessions.failures);
+            let entry = failures
+                .entry(self.key.clone())
+                .or_insert_with(Failures::new);
+            entry.checking = entry.checking.saturating_sub(1);
+            if wrong {
+                entry.add();
+            }
+            if entry.count == 0 && entry.checking == 0 {
+                failures.remove(&self.key);
+            }
+        }
+        let Some(challenge) = &self.challenge else {
+            return false;
+        };
+        let mut pending = locked(&self.sessions.pending);
+        let Some(entry) = pending.get_mut(challenge) else {
+            return true;
+        };
+        entry.checking = entry.checking.saturating_sub(1);
+        if wrong {
+            entry.wrong = entry.wrong.saturating_add(1);
+            if entry.wrong >= CHALLENGE_TRIES {
+                pending.remove(challenge);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        self.settle(false);
     }
 }
 
@@ -753,19 +885,23 @@ mod tests {
         // Two wrong codes make five failures on the same name.
         sessions.record_failure("ana");
         sessions.record_failure("ana");
-        let waiting = sessions.wait_for("ana", "codes").unwrap_err();
+        let waiting = sessions.wait_for("ana").unwrap_err();
         assert!(
-            waiting.starts_with("too many wrong codes; wait"),
+            waiting.starts_with("too many wrong attempts; wait"),
             "{waiting}"
         );
+        // Signing in says so in words that fit wrong codes too.
         assert!(sessions
             .check_password(&accounts, "ana", "password1")
             .err()
             .unwrap()
-            .contains("wait"));
+            .starts_with("too many wrong attempts; wait"));
         // The doubling goes on from there.
         sessions.record_failure("ana");
-        assert_eq!(locked(&sessions.failures).get("ana").map(|f| f.0), Some(6));
+        assert_eq!(
+            locked(&sessions.failures).get("ana").map(|f| f.count),
+            Some(6)
+        );
         assert_eq!(lockout_for(6), Duration::from_secs(60));
     }
 
@@ -785,7 +921,10 @@ mod tests {
             panic!("a two-step user needs a code");
         };
         assert_eq!(name, "ana");
-        assert_eq!(locked(&sessions.failures).get("ana").map(|f| f.0), Some(1));
+        assert_eq!(
+            locked(&sessions.failures).get("ana").map(|f| f.count),
+            Some(1)
+        );
         assert!(
             sessions.live().is_empty(),
             "no session from the password alone"
@@ -798,6 +937,82 @@ mod tests {
         assert!(sessions.login(&accounts, "bob", "nope").is_err());
         assert!(sessions.login(&accounts, "bob", "password2").is_ok());
         assert!(!locked(&sessions.failures).contains_key("bob"));
+    }
+
+    #[test]
+    fn tries_being_checked_count_toward_the_lockout() {
+        let sessions = Sessions::default();
+        let checking = |key: &str| locked(&sessions.failures).get(key).map(|f| f.checking);
+        // Five at once from a clean name: a sixth must wait.
+        let five: Vec<_> = (0..5).map(|_| sessions.attempt("ana").unwrap()).collect();
+        let refused = sessions.attempt("ana").err().unwrap();
+        assert!(
+            refused.starts_with("too many wrong attempts; wait 30 seconds"),
+            "{refused}"
+        );
+        // Right, or not checked at all: they count for nothing.
+        drop(five);
+        assert!(!locked(&sessions.failures).contains_key("ana"));
+        // With four wrong already, one more at a time.
+        for _ in 0..4 {
+            sessions.record_failure("ana");
+        }
+        let last = sessions.attempt("ana").unwrap();
+        assert!(sessions.attempt("ana").is_err());
+        assert_eq!(checking("ana"), Some(1), "the refused one let go");
+        assert!(!last.failed(), "no challenge to end");
+        assert_eq!(
+            locked(&sessions.failures).get("ana").map(|f| f.count),
+            Some(5)
+        );
+        assert!(sessions.wait_for("ana").is_err() && sessions.attempt("ana").is_err());
+        // A right code clears the count; tries still being checked keep
+        // their place and count if wrong.
+        let (a, b) = (
+            sessions.attempt("bob").unwrap(),
+            sessions.attempt("bob").unwrap(),
+        );
+        sessions.record_failure("bob");
+        sessions.clear_failures("bob");
+        assert_eq!(checking("bob"), Some(2));
+        b.failed();
+        drop(a);
+        assert_eq!(
+            locked(&sessions.failures)
+                .get("bob")
+                .map(|f| (f.count, f.checking)),
+            Some((1, 0))
+        );
+    }
+
+    #[test]
+    fn a_challenge_takes_at_most_three_codes_at_once() {
+        let accounts = AccountsConfig {
+            enabled: true,
+            users: vec![with_two_step(user("ana", Role::Admin, "password1"))],
+        };
+        let sessions = Sessions::default();
+        let challenge = sessions.start_challenge(&accounts.users[0]).unwrap();
+        let take = || sessions.attempt("ana").unwrap().on_challenge(&challenge);
+        let mut three: Vec<_> = (0..3).map(|_| take().unwrap()).collect();
+        assert!(take().is_none(), "its tries are all being checked");
+        assert_eq!(
+            locked(&sessions.failures).get("ana").map(|f| f.checking),
+            Some(3)
+        );
+        // One could not be checked: its try is free again.
+        drop(three.pop());
+        let again = take().unwrap();
+        assert!(!three.pop().unwrap().failed() && !three.pop().unwrap().failed());
+        assert!(again.failed(), "the third wrong code ends it");
+        assert!(sessions.challenge_user(&accounts, &challenge).is_none());
+        assert!(take().is_none());
+        assert_eq!(
+            locked(&sessions.failures)
+                .get("ana")
+                .map(|f| (f.count, f.checking)),
+            Some((3, 0))
+        );
     }
 
     #[test]
@@ -818,8 +1033,16 @@ mod tests {
             sessions.challenge_user(&accounts, &second).as_deref(),
             Some("ana")
         );
-        assert!(!sessions.wrong_code(&second) && !sessions.wrong_code(&second));
-        assert!(sessions.wrong_code(&second), "the third wrong code ends it");
+        let wrong = || {
+            sessions
+                .attempt("ana")
+                .unwrap()
+                .on_challenge(&second)
+                .unwrap()
+                .failed()
+        };
+        assert!(!wrong() && !wrong());
+        assert!(wrong(), "the third wrong code ends it");
         assert!(sessions.challenge_user(&accounts, &second).is_none());
         let third = sessions.start_challenge(&accounts.users[0]).unwrap();
         assert!(sessions.finish_challenge(&third));
