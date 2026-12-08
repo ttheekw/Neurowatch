@@ -144,3 +144,129 @@ def test_users_dialog_lists_accounts_and_needs_an_admin_before_sign_in(qtbot, mo
     reply["users"].append({"username": "root", "role": "admin", "cameras": []})
     dialog._loaded(reply)
     assert dialog.require.isEnabled()
+
+
+def _two_step_recorder(calls: list):
+    """A recorder where "ann" has two-step sign-in: password, then code."""
+    from neurowatch.ipc.sync_client import IpcError
+
+    def ask(method, params):
+        calls.append((method, dict(params)))
+        if method == "auth.login":
+            assert params.get("two_step") is True, "this app can ask for a code"
+            if params["password"] != "password-1":
+                return IpcError(-32602, "wrong user name or password")
+            return {"two_step": {"challenge": "c-1", "expires_in": 300}}
+        assert method == "auth.login_code"
+        if params["challenge"] != "c-1":
+            return IpcError(
+                -32602,
+                "The sign-in took too long or was already used; start again.",
+                {"restart": True},
+            )
+        code = params["code"].replace(" ", "")  # the recorder ignores spaces
+        if code in ("123456", "ABCD-EFGH-JKLM-NPQR"):
+            left = 9 if "-" in code else 10
+            user = {"username": "ann", "role": "admin", "cameras": [], "two_step": True,
+                    "recovery_codes_left": left}
+            return {"token": "t0k", "user": user}
+        return IpcError(-32602, "wrong code")
+
+    return ask
+
+
+def _to_code_step(qtbot, prompt):
+    prompt.username.setText("ann")
+    prompt.password.setText("password-1")
+    prompt._choose("sign_in")
+    qtbot.waitUntil(prompt.in_code_step)
+
+
+def test_sign_in_asks_for_a_code_for_two_step_accounts(qtbot):
+    from neurowatch.dialogs.sign_in import SignInPrompt
+    from neurowatch.ipc import auth
+
+    calls: list = []
+    prompt = SignInPrompt(ask=_two_step_recorder(calls))
+    qtbot.addWidget(prompt)
+    _to_code_step(qtbot, prompt)
+    assert auth.current_session() is None, "the password alone gives no session"
+    assert prompt.fields.isHidden() and not prompt.code_fields.isHidden()
+    assert prompt.password.text() == "", "the password is not kept"
+    assert prompt.verify.isVisibleTo(prompt) and prompt.back.isVisibleTo(prompt)
+    assert not prompt.sign_in.isVisibleTo(prompt)
+    assert "authenticator app" in prompt.code.accessibleName()
+    prompt._choose("verify")
+    assert prompt.error.text().startswith("Enter the code")
+    prompt.code.setText("123 456")
+    with qtbot.waitSignal(prompt.accepted):
+        prompt.code.returnPressed.emit()
+    assert calls[-1] == ("auth.login_code", {"challenge": "c-1", "code": "123 456"})
+    assert prompt._chosen == "sign_in" and auth.current_session() == "t0k"
+    assert auth.current_user()["two_step"] is True
+
+
+def test_code_step_errors_back_and_expired_challenge(qtbot):
+    from neurowatch.dialogs.sign_in import SignInPrompt
+    from neurowatch.ipc import auth
+
+    calls: list = []
+    prompt = SignInPrompt(ask=_two_step_recorder(calls))
+    qtbot.addWidget(prompt)
+    _to_code_step(qtbot, prompt)
+    prompt.code.setText("000000")
+    prompt._choose("verify")
+    qtbot.waitUntil(lambda: prompt.error.text() == "Wrong code")
+    assert prompt.in_code_step() and prompt.code.text() == ""
+    # Back returns to the password and forgets the challenge.
+    prompt._choose("back")
+    assert not prompt.in_code_step() and not prompt.fields.isHidden()
+    assert prompt.sign_in.isVisibleTo(prompt) and not prompt.verify.isVisibleTo(prompt)
+    # A challenge the recorder no longer knows: back to the password, saying why.
+    _to_code_step(qtbot, prompt)
+    prompt._challenge = "c-old"
+    prompt.code.setText("123456")
+    prompt._choose("verify")
+    qtbot.waitUntil(lambda: not prompt.in_code_step())
+    assert "start again" in prompt.error.text() and not prompt.error.isHidden()
+    assert prompt.code_fields.isHidden() and prompt.password.text() == ""
+    assert auth.current_session() is None
+
+
+def test_sign_in_accepts_a_recovery_code(qtbot):
+    from neurowatch.dialogs.sign_in import SignInPrompt, recovery_codes_note
+    from neurowatch.ipc import auth
+
+    calls: list = []
+    prompt = SignInPrompt(ask=_two_step_recorder(calls))
+    qtbot.addWidget(prompt)
+    _to_code_step(qtbot, prompt)
+    prompt.code.setText("ABCD-EFGH-JKLM-NPQR")
+    with qtbot.waitSignal(prompt.accepted):
+        prompt._choose("verify")
+    assert auth.current_user()["recovery_codes_left"] == 9
+    assert recovery_codes_note() is None, "plenty left"
+    for left, says in ((2, "2 recovery codes left"), (1, "1 recovery code left"),
+                       (0, "no recovery codes left")):
+        auth.set_session("t0k", {"username": "ann", "two_step": True, "recovery_codes_left": left})
+        assert says in recovery_codes_note()
+    auth.set_session("t0k", {"username": "bob", "two_step": False, "recovery_codes_left": 0})
+    assert recovery_codes_note() is None
+
+
+def test_old_style_error_is_shown_plainly(qtbot):
+    from neurowatch.dialogs.sign_in import SignInPrompt
+    from neurowatch.ipc.sync_client import IpcError
+
+    message = (
+        "This account uses two-step sign-in. Update NeuroWatch to sign in with a code from "
+        "your authenticator app."
+    )
+    prompt = SignInPrompt(ask=lambda method, params: IpcError(-32004, message, {"two_step": True}))
+    qtbot.addWidget(prompt)
+    prompt.username.setText("ann")
+    prompt.password.setText("password-1")
+    prompt._choose("sign_in")
+    qtbot.waitUntil(lambda: not prompt.error.isHidden())
+    assert prompt.error.text() == message
+    assert not prompt.in_code_step()
