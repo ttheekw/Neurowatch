@@ -15,9 +15,21 @@
 //! These accounts guard the recorder's IPC (the desktop app, a TCP endpoint),
 //! not the files of the operating-system user it runs as: that user can still
 //! edit the configuration, e.g. to turn accounts off after losing the last
-//! admin password.
+//! admin password, or remove a user's `two_step` block after losing the last
+//! admin's phone and recovery codes (with the recorder stopped: it rewrites
+//! the file on its next save).
+//!
+//! Two-step sign-in ([`two_step`]) is each user's own choice, off until they
+//! turn it on. Their password then gives no session by itself: it gives a
+//! short-lived challenge ([`Sessions::start_challenge`]) that a code from an
+//! authenticator app or a recovery code turns into a session. The secret is
+//! sealed under a key file next to the configuration
+//! (`accounts/two-step.key`); if that key is missing or changed, codes for
+//! those users cannot be checked and are refused (fail closed) until an admin
+//! resets their two-step sign-in. Recovery codes do not need the key.
 
 pub mod access;
+pub mod two_step;
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -89,6 +101,9 @@ pub struct LocalUser {
     #[serde(default)]
     pub cameras: Vec<String>,
     pub password: PasswordHash,
+    /// Two-step sign-in, when this user turned it on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_step: Option<two_step::TwoStep>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,12 +114,14 @@ pub struct AccountsConfig {
     pub users: Vec<LocalUser>,
 }
 
-/// A user as clients see them: never the password hash.
+/// A user as clients see them: never the password hash, and of two-step
+/// sign-in only whether it is on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UserView {
     pub username: String,
     pub role: Role,
     pub cameras: Vec<String>,
+    pub two_step: bool,
 }
 
 impl From<&LocalUser> for UserView {
@@ -117,6 +134,7 @@ impl From<&LocalUser> for UserView {
             } else {
                 user.cameras.clone()
             },
+            two_step: user.two_step.is_some(),
         }
     }
 }
@@ -272,71 +290,109 @@ struct Live {
     last_seen: Instant,
 }
 
+/// A right password of a two-step user, waiting for their code.
+struct Pending {
+    /// The user's name in lower case.
+    user: String,
+    /// Their password's salt when the challenge was made: a changed
+    /// password ends it.
+    password_salt: String,
+    expires: Instant,
+    wrong: u8,
+}
+
+/// A secret shown for enrolment, not yet confirmed with a code. Never used
+/// for sign-in.
+struct Enrol {
+    secret: zeroize::Zeroizing<Vec<u8>>,
+    expires: Instant,
+}
+
+/// How long the code step may take after the password.
+pub const CHALLENGE_TTL: Duration = Duration::from_secs(5 * 60);
+/// Wrong codes before a challenge ends and the password is needed again.
+pub const CHALLENGE_TRIES: u8 = 3;
+/// How long an enrolment's secret waits for its first code.
+pub const ENROL_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// What a right password leads to.
+pub enum Login {
+    /// Signed in: a session token.
+    Session(String, Session),
+    /// The user (as configured) must also give a code.
+    SecondStep(String),
+}
+
+/// The answer to a sign-in from a client that cannot ask for a code.
+pub const SECOND_STEP_NEEDED: &str = "This account uses two-step sign-in. Update NeuroWatch to \
+     sign in with a code from your authenticator app.";
+
 /// Sessions and sign-in throttling (in memory: a restart signs everyone out).
 #[derive(Default)]
 pub struct Sessions {
     live: Mutex<HashMap<String, Live>>,
     failures: Mutex<HashMap<String, (u32, Instant)>>,
+    pending: Mutex<HashMap<String, Pending>>,
+    enrolling: Mutex<HashMap<String, Enrol>>,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 impl Sessions {
     fn live(&self) -> std::sync::MutexGuard<'_, HashMap<String, Live>> {
-        self.live.lock().unwrap_or_else(|p| p.into_inner())
+        locked(&self.live)
     }
 
-    /// Sign in; a new session token, or why not.
-    pub fn login(
-        &self,
-        accounts: &AccountsConfig,
-        username: &str,
-        password: &str,
-    ) -> Result<(String, Session), String> {
-        // Failures count against a real user's name; every unknown name
-        // shares one counter, so spraying names cannot grow the table.
-        let known = accounts.user(username);
-        let key = match known {
+    /// The failure counter's key for `username`: a real user's own name, or
+    /// one shared by every unknown name, so spraying names cannot grow the
+    /// table.
+    pub fn failure_key(accounts: &AccountsConfig, username: &str) -> String {
+        match accounts.user(username) {
             Some(user) => user.username.to_ascii_lowercase(),
             None => UNKNOWN_NAMES.to_owned(),
-        };
-        {
-            let failures = self.failures.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some((count, at)) = failures.get(&key) {
-                let wait = lockout_for(*count);
-                if let Some(left) = wait.checked_sub(at.elapsed()).filter(|d| !d.is_zero()) {
-                    return Err(format!(
-                        "too many wrong passwords; wait {} seconds and try again",
-                        left.as_secs().max(1)
-                    ));
-                }
+        }
+    }
+
+    /// `Err` with how long to wait while `key` is locked out after too many
+    /// wrong `what` (passwords, codes: one counter for both).
+    pub fn wait_for(&self, key: &str, what: &str) -> Result<(), String> {
+        let failures = locked(&self.failures);
+        if let Some((count, at)) = failures.get(key) {
+            let wait = lockout_for(*count);
+            if let Some(left) = wait.checked_sub(at.elapsed()).filter(|d| !d.is_zero()) {
+                return Err(format!(
+                    "too many wrong {what}; wait {} seconds and try again",
+                    left.as_secs().max(1)
+                ));
             }
         }
-        // Unknown names are checked against a decoy, so the time taken does
-        // not tell a missing name from a wrong password.
-        let user = match known {
-            Some(user) => user.password.verify(password).then_some(user),
-            None => {
-                let _ = PasswordHash::decoy().verify(password);
-                None
-            }
-        };
-        let Some(user) = user else {
-            let mut failures = self.failures.lock().unwrap_or_else(|p| p.into_inner());
-            let entry = failures.entry(key).or_insert((0, Instant::now()));
-            // A name left alone for twice its longest wait starts again.
-            if entry.1.elapsed() >= MAX_LOCKOUT * 2 {
-                *entry = (0, Instant::now());
-            }
-            entry.0 = entry.0.saturating_add(1);
-            entry.1 = Instant::now();
-            tracing::warn!(username, "Wrong user name or password");
-            return Err("wrong user name or password".into());
-        };
-        self.failures
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&key);
+        Ok(())
+    }
+
+    /// Count a wrong password or code against `key`.
+    pub fn record_failure(&self, key: &str) {
+        let mut failures = locked(&self.failures);
+        let entry = failures
+            .entry(key.to_owned())
+            .or_insert((0, Instant::now()));
+        // A name left alone for twice its longest wait starts again.
+        if entry.1.elapsed() >= MAX_LOCKOUT * 2 {
+            *entry = (0, Instant::now());
+        }
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = Instant::now();
+    }
+
+    pub fn clear_failures(&self, key: &str) {
+        locked(&self.failures).remove(key);
+    }
+
+    /// A new session for `user`.
+    pub fn start_session(&self, user: &LocalUser) -> Result<(String, Session), String> {
         let token = random_bytes::<32>()
-            .map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            .map(|bytes| hex(&bytes))
             .ok_or("could not start a session")?;
         self.live().insert(
             token.clone(),
@@ -347,6 +403,148 @@ impl Sessions {
         );
         tracing::info!(username = %user.username, role = user.role.label(), "Signed in");
         Ok((token, Session::of(user)))
+    }
+
+    /// Sign in a user without two-step sign-in; a new session token, or why
+    /// not. A two-step user gets [`SECOND_STEP_NEEDED`] (see
+    /// [`Self::check_password`]).
+    pub fn login(
+        &self,
+        accounts: &AccountsConfig,
+        username: &str,
+        password: &str,
+    ) -> Result<(String, Session), String> {
+        match self.check_password(accounts, username, password)? {
+            Login::Session(token, session) => Ok((token, session)),
+            Login::SecondStep(_) => Err(SECOND_STEP_NEEDED.into()),
+        }
+    }
+
+    /// Check a password: a session for a user without two-step sign-in; for
+    /// a two-step user only [`Login::SecondStep`]. Their failures are not
+    /// cleared until the code step passes, so knowing the password cannot
+    /// reset the count between rounds of guessed codes.
+    pub fn check_password(
+        &self,
+        accounts: &AccountsConfig,
+        username: &str,
+        password: &str,
+    ) -> Result<Login, String> {
+        let known = accounts.user(username);
+        let key = Self::failure_key(accounts, username);
+        self.wait_for(&key, "passwords")?;
+        // Unknown names are checked against a decoy, so the time taken does
+        // not tell a missing name from a wrong password.
+        let user = match known {
+            Some(user) => user.password.verify(password).then_some(user),
+            None => {
+                let _ = PasswordHash::decoy().verify(password);
+                None
+            }
+        };
+        let Some(user) = user else {
+            self.record_failure(&key);
+            tracing::warn!(username, "Wrong user name or password");
+            return Err("wrong user name or password".into());
+        };
+        if user.two_step.is_some() {
+            return Ok(Login::SecondStep(user.username.clone()));
+        }
+        self.clear_failures(&key);
+        let (token, session) = self.start_session(user)?;
+        Ok(Login::Session(token, session))
+    }
+
+    /// A new code-step challenge for `user`, replacing any earlier one of
+    /// theirs (one per user, so the table holds at most [`MAX_USERS`]).
+    pub fn start_challenge(&self, user: &LocalUser) -> Option<String> {
+        let challenge = hex(&random_bytes::<32>()?);
+        let name = user.username.to_ascii_lowercase();
+        let mut pending = locked(&self.pending);
+        let now = Instant::now();
+        pending.retain(|_, p| p.expires > now && p.user != name);
+        pending.insert(
+            challenge.clone(),
+            Pending {
+                user: name,
+                password_salt: user.password.salt.clone(),
+                expires: now + CHALLENGE_TTL,
+                wrong: 0,
+            },
+        );
+        Some(challenge)
+    }
+
+    /// The user (as configured) a challenge is for, if it is still current:
+    /// not expired or used, and the user still has two-step sign-in and the
+    /// same password.
+    pub fn challenge_user(&self, accounts: &AccountsConfig, challenge: &str) -> Option<String> {
+        let mut pending = locked(&self.pending);
+        let entry = pending.get(challenge)?;
+        let user = accounts
+            .user(&entry.user)
+            .filter(|u| u.two_step.is_some() && u.password.salt == entry.password_salt);
+        match user {
+            Some(user) if entry.expires > Instant::now() => Some(user.username.clone()),
+            _ => {
+                pending.remove(challenge);
+                None
+            }
+        }
+    }
+
+    /// Count a wrong code against a challenge; true when it has now ended.
+    pub fn wrong_code(&self, challenge: &str) -> bool {
+        let mut pending = locked(&self.pending);
+        let Some(entry) = pending.get_mut(challenge) else {
+            return true;
+        };
+        entry.wrong = entry.wrong.saturating_add(1);
+        if entry.wrong >= CHALLENGE_TRIES {
+            pending.remove(challenge);
+            return true;
+        }
+        false
+    }
+
+    /// Use up a challenge; false if it was already used or ended.
+    pub fn finish_challenge(&self, challenge: &str) -> bool {
+        locked(&self.pending).remove(challenge).is_some()
+    }
+
+    /// Hold a secret shown for enrolment until its first code confirms it.
+    pub fn begin_enrolment(&self, username: &str, secret: zeroize::Zeroizing<Vec<u8>>) {
+        let now = Instant::now();
+        let mut enrolling = locked(&self.enrolling);
+        enrolling.retain(|_, e| e.expires > now);
+        enrolling.insert(
+            username.to_ascii_lowercase(),
+            Enrol {
+                secret,
+                expires: now + ENROL_TTL,
+            },
+        );
+    }
+
+    /// The secret waiting for `username`'s confirmation, if not expired.
+    pub fn enrolment(&self, username: &str) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        let name = username.to_ascii_lowercase();
+        let mut enrolling = locked(&self.enrolling);
+        match enrolling.get(&name) {
+            Some(enrol) if enrol.expires > Instant::now() => Some(enrol.secret.clone()),
+            Some(_) => {
+                enrolling.remove(&name);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Forget `username`'s code challenges and unconfirmed enrolment.
+    pub fn end_two_step(&self, username: &str) {
+        let name = username.to_ascii_lowercase();
+        locked(&self.pending).retain(|_, p| p.user != name);
+        locked(&self.enrolling).remove(&name);
     }
 
     /// The session behind `token`, if it is current (its user as configured now).
@@ -369,11 +567,29 @@ impl Sessions {
         self.live().remove(token);
     }
 
-    /// End every session of `username` (removed, or its password changed).
+    /// End every session of `username` (removed, or its password changed),
+    /// and any code challenge or enrolment of theirs.
     pub fn end_user(&self, username: &str) {
         self.live()
             .retain(|_, live| !live.username.eq_ignore_ascii_case(username));
+        self.end_two_step(username);
     }
+
+    /// Make every pending challenge and enrolment out of date.
+    #[cfg(test)]
+    pub fn expire_pending_for_test(&self) {
+        let now = Instant::now();
+        for p in locked(&self.pending).values_mut() {
+            p.expires = now;
+        }
+        for e in locked(&self.enrolling).values_mut() {
+            e.expires = now;
+        }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]
@@ -386,6 +602,7 @@ mod tests {
             role,
             cameras: vec!["cam-1".into()],
             password: PasswordHash::new(password).unwrap(),
+            two_step: None,
         }
     }
 
@@ -507,5 +724,118 @@ mod tests {
         let fresh = PasswordHash::new("password-new").unwrap();
         assert_eq!(fresh.iterations, 600_000);
         assert!(!fresh.needs_upgrade());
+    }
+
+    fn with_two_step(mut user: LocalUser) -> LocalUser {
+        user.two_step = Some(two_step::TwoStep {
+            secret: two_step::SealedSecret {
+                v: 1,
+                key_id: "00".into(),
+                nonce: String::new(),
+                data: String::new(),
+            },
+            last_step: 0,
+            recovery: Vec::new(),
+        });
+        user
+    }
+
+    #[test]
+    fn wrong_codes_share_the_password_lockout() {
+        let accounts = AccountsConfig {
+            enabled: true,
+            users: vec![with_two_step(user("ana", Role::Admin, "password1"))],
+        };
+        let sessions = Sessions::default();
+        for _ in 0..3 {
+            assert!(sessions.login(&accounts, "ana", "nope").is_err());
+        }
+        // Two wrong codes make five failures on the same name.
+        sessions.record_failure("ana");
+        sessions.record_failure("ana");
+        let waiting = sessions.wait_for("ana", "codes").unwrap_err();
+        assert!(
+            waiting.starts_with("too many wrong codes; wait"),
+            "{waiting}"
+        );
+        assert!(sessions
+            .check_password(&accounts, "ana", "password1")
+            .err()
+            .unwrap()
+            .contains("wait"));
+        // The doubling goes on from there.
+        sessions.record_failure("ana");
+        assert_eq!(locked(&sessions.failures).get("ana").map(|f| f.0), Some(6));
+        assert_eq!(lockout_for(6), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_right_password_alone_does_not_clear_failures_for_a_two_step_user() {
+        let accounts = AccountsConfig {
+            enabled: true,
+            users: vec![
+                with_two_step(user("ana", Role::Admin, "password1")),
+                user("bob", Role::Viewer, "password2"),
+            ],
+        };
+        let sessions = Sessions::default();
+        assert!(sessions.login(&accounts, "ana", "nope").is_err());
+        let Ok(Login::SecondStep(name)) = sessions.check_password(&accounts, "ANA", "password1")
+        else {
+            panic!("a two-step user needs a code");
+        };
+        assert_eq!(name, "ana");
+        assert_eq!(locked(&sessions.failures).get("ana").map(|f| f.0), Some(1));
+        assert!(
+            sessions.live().is_empty(),
+            "no session from the password alone"
+        );
+        assert_eq!(
+            sessions.login(&accounts, "ana", "password1").unwrap_err(),
+            SECOND_STEP_NEEDED
+        );
+        // Without two-step sign-in a right password still clears them.
+        assert!(sessions.login(&accounts, "bob", "nope").is_err());
+        assert!(sessions.login(&accounts, "bob", "password2").is_ok());
+        assert!(!locked(&sessions.failures).contains_key("bob"));
+    }
+
+    #[test]
+    fn challenges_are_one_per_user_single_use_and_end_with_the_user() {
+        let mut accounts = AccountsConfig {
+            enabled: true,
+            users: vec![with_two_step(user("ana", Role::Admin, "password1"))],
+        };
+        let sessions = Sessions::default();
+        let first = sessions.start_challenge(&accounts.users[0]).unwrap();
+        let second = sessions.start_challenge(&accounts.users[0]).unwrap();
+        assert_eq!(first.len(), 64);
+        assert!(
+            sessions.challenge_user(&accounts, &first).is_none(),
+            "replaced"
+        );
+        assert_eq!(
+            sessions.challenge_user(&accounts, &second).as_deref(),
+            Some("ana")
+        );
+        assert!(!sessions.wrong_code(&second) && !sessions.wrong_code(&second));
+        assert!(sessions.wrong_code(&second), "the third wrong code ends it");
+        assert!(sessions.challenge_user(&accounts, &second).is_none());
+        let third = sessions.start_challenge(&accounts.users[0]).unwrap();
+        assert!(sessions.finish_challenge(&third));
+        assert!(!sessions.finish_challenge(&third), "single use");
+        // A changed password ends a challenge; so does the user's sign-out.
+        let fourth = sessions.start_challenge(&accounts.users[0]).unwrap();
+        accounts.users[0].password = PasswordHash::new("password9").unwrap();
+        assert!(sessions.challenge_user(&accounts, &fourth).is_none());
+        let fifth = sessions.start_challenge(&accounts.users[0]).unwrap();
+        sessions.end_user("ANA");
+        assert!(sessions.challenge_user(&accounts, &fifth).is_none());
+        let sixth = sessions.start_challenge(&accounts.users[0]).unwrap();
+        sessions.expire_pending_for_test();
+        assert!(
+            sessions.challenge_user(&accounts, &sixth).is_none(),
+            "expired"
+        );
     }
 }

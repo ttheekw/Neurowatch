@@ -23,6 +23,7 @@ fn security_handler(name: &str) -> (Arc<RwLock<AppState>>, RpcHandler, std::path
             role,
             cameras,
             password: password.clone(),
+            two_step: None,
         })
         .collect(),
     };
@@ -286,4 +287,78 @@ async fn security_an_operator_exports_only_to_the_default_folder() {
     let admin_call = security_call(&handler, &admin, "export.start", params).await;
     assert_ne!(admin_call["error"]["code"], NOT_ALLOWED, "{admin_call}");
     teardown(&state, &path).await;
+}
+
+#[tokio::test]
+async fn config_get_never_carries_two_step_data() {
+    use super::SIGN_IN_REQUIRED;
+    let (state, handler, path) = security_handler("two-step-config");
+    // Its own folder: the two-step key file is made next to the configuration.
+    let dir = std::env::temp_dir().join(format!("nw-two-step-gate-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    state.write().await.config_path = dir.join("config.json");
+    let totp = |secret: &[u8], at: u64| {
+        totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 0, 30, secret.to_vec())
+            .unwrap()
+            .generate(at)
+    };
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let admin = security_login(&handler, "admin").await;
+    let anonymous = handler
+        .dispatch_gated(
+            json!({"jsonrpc":"2.0","id":1,"method":"auth.two_step_begin",
+                   "params":{"token":admin,"password":"password-1"}}),
+            IpcTransport::Protected,
+        )
+        .await;
+    assert_eq!(anonymous["error"]["code"], SIGN_IN_REQUIRED, "needs a session");
+    let begun = security_call(
+        &handler,
+        &admin,
+        "auth.two_step_begin",
+        json!({"token":admin,"password":"password-1"}),
+    )
+    .await;
+    let base32 = begun["result"]["secret"].as_str().unwrap().to_owned();
+    let secret = base32::decode(base32::Alphabet::Rfc4648 { padding: false }, &base32).unwrap();
+    let confirmed = security_call(
+        &handler,
+        &admin,
+        "auth.two_step_confirm",
+        json!({"token":admin,"code":totp(&secret, now())}),
+    )
+    .await;
+    assert_eq!(confirmed["result"]["recovery_codes"].as_array().unwrap().len(), 10);
+    // The code step needs no session: only the challenge.
+    let open = |method: &str, params: Value| {
+        handler.dispatch_gated(
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
+            IpcTransport::Protected,
+        )
+    };
+    let login = open(
+        "auth.login",
+        json!({"username":"admin","password":"password-1","two_step":true}),
+    )
+    .await;
+    let challenge = login["result"]["two_step"]["challenge"].as_str().unwrap().to_owned();
+    let signed_in = open(
+        "auth.login_code",
+        json!({"challenge":challenge,"code":totp(&secret, now() + 30)}),
+    )
+    .await;
+    let token = signed_in["result"]["token"].as_str().unwrap().to_owned();
+    let config = security_call(&handler, &token, "config.get", json!({})).await;
+    let text = config["result"].to_string();
+    assert!(config["result"].is_object(), "{config}");
+    for hidden in [base32.as_str(), "two_step", "nonce", "recovery", "accounts"] {
+        assert!(!text.contains(hidden), "{hidden} in config.get");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_file(path);
 }
