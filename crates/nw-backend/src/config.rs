@@ -87,6 +87,37 @@ mod recording_policy_tests {
     }
 }
 
+#[cfg(test)]
+mod two_step_config_tests {
+    use super::*;
+
+    #[test]
+    fn configs_without_two_step_load_and_save_unchanged() {
+        // A user as written before two-step sign-in existed.
+        let mut old = serde_json::to_value(AppConfig::default()).unwrap();
+        old["accounts"] = serde_json::json!({"enabled": true, "users": [{"username": "ann",
+            "role": "admin", "password": {"salt": "c2FsdA", "hash": "aGFzaA",
+            "iterations": 600000}}]});
+        let config: AppConfig = serde_json::from_value(old).unwrap();
+        let user = &config.accounts.users[0];
+        assert!(user.two_step.is_none());
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            saved["accounts"]["users"][0],
+            serde_json::json!({"username": "ann", "role": "admin", "cameras": [],
+                "password": {"salt": "c2FsdA", "hash": "aGFzaA", "iterations": 600000}}),
+            "no two_step key is written for a user without it"
+        );
+        let path =
+            std::env::temp_dir().join(format!("nw-two-step-config-{}.json", uuid::Uuid::new_v4()));
+        config.save(&path).unwrap();
+        let loaded = AppConfig::load_or_default(&path).unwrap();
+        assert_eq!(loaded.accounts, config.accounts);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("two_step"));
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 #[cfg(all(test, unix))]
 mod private_file_tests {
     use super::*;

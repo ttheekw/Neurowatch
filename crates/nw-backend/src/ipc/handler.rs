@@ -1730,6 +1730,7 @@ mod tests {
             role,
             cameras,
             password: PasswordHash::new("password-1").unwrap(),
+            two_step: None,
         };
         cfg.accounts = AccountsConfig {
             enabled: true,
