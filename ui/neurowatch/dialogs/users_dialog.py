@@ -72,7 +72,8 @@ def user_summary(user: dict[str, Any], cameras: dict[str, str]) -> str:
     role = ROLE_NAMES.get(str(user.get("role")), str(user.get("role")))
     allowed = user.get("cameras") or []
     where = ", ".join(cameras.get(c, c) for c in allowed) if allowed else "every camera"
-    return f"{user.get('username', '')} · {role} · {where}"
+    summary = f"{user.get('username', '')} · {role} · {where}"
+    return f"{summary} · Two-step on" if user.get("two_step") else summary
 
 
 def password_problem(password: str, confirm: str, required: bool) -> str | None:
@@ -301,7 +302,14 @@ class UsersDialog(QDialog):
         self.remove = QPushButton("Remove")
         set_button_variant(self.remove, "ghost")
         self.remove.clicked.connect(self._remove)
-        for button in (self.add, self.edit, self.remove):
+        self.reset_two_step = QPushButton("Reset Two-Step…")
+        set_button_variant(self.reset_two_step, "ghost")
+        self.reset_two_step.setToolTip(
+            "Turn two-step sign-in off for this user, for example after a lost phone. "
+            "They sign in with their password and can turn it on again from their own account."
+        )
+        self.reset_two_step.clicked.connect(self._reset_two_step)
+        for button in (self.add, self.edit, self.remove, self.reset_two_step):
             row.addWidget(button)
         row.addStretch(1)
         layout.addLayout(row)
@@ -338,6 +346,8 @@ class UsersDialog(QDialog):
         has = 0 <= self.users.currentRow() < len(self._users)
         self.edit.setEnabled(has)
         self.remove.setEnabled(has)
+        row = self.users.currentRow()
+        self.reset_two_step.setEnabled(has and bool(self._users[row].get("two_step")))
         has_admin = any(u.get("role") == "admin" for u in self._users)
         self.require.setEnabled(self._enabled or has_admin)
         self.require.setToolTip("" if has_admin else "Add an admin account first")
@@ -413,6 +423,34 @@ class UsersDialog(QDialog):
                 self._note(f"Not removed: {result}", "error")
 
         self._calls.run("accounts.remove_user", {"username": name}, done)
+
+    def _reset_two_step(self) -> None:
+        row = self.users.currentRow()
+        if not 0 <= row < len(self._users) or not self._users[row].get("two_step"):
+            return
+        from neurowatch.dialogs.confirm import confirm_action
+
+        name = str(self._users[row].get("username"))
+        if not confirm_action(
+            self,
+            "Reset two-step sign-in",
+            f"Turn two-step sign-in off for {name}?",
+            confirm_text="Reset Two-Step",
+            destructive=True,
+            informative_text="Their authenticator app and recovery codes stop working, and "
+            "they sign in with their password alone. They can turn two-step sign-in on "
+            "again from their own account.",
+        ):
+            return
+
+        def done(result: object) -> None:
+            if isinstance(result, dict):
+                self._loaded({**result, "enabled": self._enabled})
+                self._note(f"Two-step sign-in is off for {name}.", "success")
+            else:
+                self._note(f"Not reset: {result}", "error")
+
+        self._calls.run("accounts.reset_two_step", {"username": name}, done)
 
     def done(self, result: int) -> None:
         self._calls.wait()

@@ -57,7 +57,8 @@ def current_session() -> str | None:
 
 
 def current_user() -> dict | None:
-    """``{username, role, cameras}`` of the signed-in user, or None."""
+    """``{username, role, cameras, two_step, recovery_codes_left}`` of the
+    signed-in user, or None (older recorders send the first three only)."""
     return _user
 
 

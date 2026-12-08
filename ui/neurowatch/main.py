@@ -445,6 +445,7 @@ class MainWindow(QMainWindow):
         self._title_bar.alerts_requested.connect(self._open_alerts)
         self._title_bar.users_requested.connect(self._open_users)
         self._title_bar.change_password_requested.connect(self._change_password)
+        self._title_bar.two_step_requested.connect(self._two_step)
         self._title_bar.sign_out_requested.connect(self._sign_out)
         self._title_bar.apply_role()
         self._title_bar.about_requested.connect(self._on_about)
@@ -973,6 +974,15 @@ class MainWindow(QMainWindow):
         changed = run_dialog(dialog)
         if changed:
             self._sign_in_again("Your password was changed. Sign in with the new one.")
+
+    def _two_step(self) -> None:
+        from neurowatch.dialogs.sign_in import refresh_user
+        from neurowatch.dialogs.two_step_dialog import TwoStepDialog
+
+        dialog = TwoStepDialog(self._ipc_endpoint(), self)
+        run_dialog(dialog)
+        if dialog.changed:
+            refresh_user(self._ipc_endpoint())
 
     def _sign_out(self) -> None:
         from neurowatch.dialogs.sign_in import sign_out

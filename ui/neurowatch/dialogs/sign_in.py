@@ -55,6 +55,18 @@ def sign_in_required(endpoint: str | None = None) -> bool:
     return isinstance(status, dict) and bool(status.get("enabled")) and status.get("user") is None
 
 
+def refresh_user(endpoint: str | None = None) -> None:
+    """Read this app's user again (``auth.status``), e.g. after two-step
+    sign-in was turned on or off."""
+    token = auth.current_session()
+    if not token:
+        return
+    status = probe.request("auth.status", {"token": token}, endpoint=endpoint)
+    user = status.get("user") if isinstance(status, dict) else None
+    if isinstance(user, dict):
+        auth.set_session(token, user)
+
+
 def recovery_codes_note() -> str | None:
     """A reminder when the signed-in user has few recovery codes left."""
     user = auth.current_user()
