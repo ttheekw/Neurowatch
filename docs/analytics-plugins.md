@@ -11,7 +11,7 @@ independent.
 NeuroWatch does not ship or start `nw-motion` (since 0.1.8; until then its packages bundled a copy
 the recorder ran as a child). Install it from its own release and add it on the Plugins page: on
 the same computer it listens on its default address (`unix:$XDG_RUNTIME_DIR/neurowatch/plugins/nw-motion.sock`,
-Windows `pipe:\\.\pipe\neurowatch-motion`), which Add Plugin → Local socket finds. Configurations from
+Windows `pipe:\\.\pipe\neurowatch-motion`), which **Add Plugin…** → **Local** finds. Configurations from
 the bundled era keep their Motion server (`nw-motion-bundled`) and bindings, pointed at that
 default address without the old automatic approval (`plugin_host/legacy_motion.rs`), so an
 installed Motion connects and is approved once. Older built-in detector settings
@@ -52,7 +52,7 @@ not short-lived certificates. Unknown keys can be inspected without sending priv
 
 ## Adding a plugin
 
-The Add plugin dialog has **Local** and **URL** choices on desktop and in the portal. Local
+The Add Plugin dialog has **Local** and **URL** choices on desktop and in the portal. Local
 asks the recorder for running plugin sockets in its plugin directories (Windows: local plugin
 pipes). Refresh rescans; plugins already configured are marked **Already added**. URL accepts
 `quic://host:port` or `tls://host:port`, with the canonical colon-only forms also accepted.
