@@ -1495,6 +1495,7 @@ fn clip_figures(figures: Vec<messages::Figure>) -> Vec<messages::Figure> {
 }
 
 /// What decides a binding's camera connection; a change restarts its media.
+/// Privacy masks too: a connection masks what it was opened with.
 fn stream_fingerprint(camera: &CameraConfig) -> String {
     serde_json::to_string(&(
         &camera.url,
@@ -1502,6 +1503,7 @@ fn stream_fingerprint(camera: &CameraConfig) -> String {
         &camera.username,
         &camera.password_b64,
         &camera.transport,
+        &camera.privacy_masks,
     ))
     .unwrap_or_default()
 }

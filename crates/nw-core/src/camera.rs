@@ -57,6 +57,11 @@ pub struct CameraConfig {
     /// the recorder's pictures instead of decoding the camera again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub always_decode: Vec<String>,
+    /// Areas blacked out of every picture of the camera before anything
+    /// sees or records them ([`crate::privacy`]). Empty: the camera's
+    /// stream is used as it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub privacy_masks: Vec<crate::privacy::PrivacyMask>,
 }
 
 /// Where a camera answers ONVIF. URLs are pinned to the camera's address.
@@ -172,7 +177,13 @@ impl CameraConfig {
             discovery: None,
             onvif: None,
             always_decode: Vec::new(),
+            privacy_masks: Vec::new(),
         }
+    }
+
+    /// Whether the camera has privacy masks.
+    pub fn is_masked(&self) -> bool {
+        !self.privacy_masks.is_empty()
     }
 }
 
@@ -502,6 +513,29 @@ mod tests {
         let back: CameraConfig =
             serde_json::from_value(serde_json::to_value(&cam).unwrap()).unwrap();
         assert_eq!(back.streams, cam.streams);
+    }
+
+    #[test]
+    fn a_camera_without_privacy_masks_reads_and_writes_as_before() {
+        // A camera saved before privacy masks existed: no field, none masked,
+        // and written back without the field.
+        let old = serde_json::json!({
+            "id": "cam-1", "name": "Door", "url": "rtsp://cam/a", "sub_url": null,
+            "username": null, "password_b64": null, "transport": "tcp", "notes": "",
+            "wall_position": null
+        });
+        let cam: CameraConfig = serde_json::from_value(old).unwrap();
+        assert!(cam.privacy_masks.is_empty() && !cam.is_masked());
+        assert!(serde_json::to_value(&cam)
+            .unwrap()
+            .get("privacy_masks")
+            .is_none());
+        let mut masked = cam.clone();
+        masked.privacy_masks = vec![crate::privacy::PrivacyMask::rect(0.1, 0.1, 0.5, 0.5)];
+        let back: CameraConfig =
+            serde_json::from_value(serde_json::to_value(&masked).unwrap()).unwrap();
+        assert!(back.is_masked());
+        assert_eq!(back.privacy_masks, masked.privacy_masks);
     }
 
     #[test]

@@ -950,6 +950,11 @@ impl AppConfig {
                     camera.id
                 )
             })?;
+            // Kept as they are (dropping one would show what it hides): the
+            // masks are drawn clamped into the picture.
+            if let Err(problem) = nw_core::privacy::validate_privacy_masks(&camera.privacy_masks) {
+                tracing::warn!(camera_id = %camera.id, %problem, "Privacy masks in the config file are not valid; applied as far as they reach into the picture");
+            }
             if old_version < 4
                 && camera
                     .recording

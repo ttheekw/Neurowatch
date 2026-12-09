@@ -137,6 +137,9 @@ impl IngestSupervisor {
         state_tx: watch::Sender<String>,
         stream_info_tx: watch::Sender<StreamInfo>,
     ) -> Self {
+        // A camera with privacy masks is recorded from its shared connection
+        // (the only one that masks it) whatever `NW_STREAM_HUB` says.
+        let shared = crate::streams::enabled_for(&source);
         Self {
             cam_id: source.id.clone(),
             source,
@@ -155,7 +158,7 @@ impl IngestSupervisor {
             audio_failed: false,
             segment_opened: false,
             hubs: Arc::default(),
-            shared: crate::streams::enabled(),
+            shared,
             sound_retry_at: Instant::now(),
             stamp_by_arrival: false,
             format_changes: std::collections::VecDeque::new(),
@@ -530,7 +533,12 @@ impl IngestSupervisor {
         let units = Arc::new(AtomicU64::new(0));
         if let Some(src) = tap.static_pad("src") {
             let (counter, health) = (Arc::clone(&units), self.health.clone());
-            let (keyframes, cam_id) = (self.keyframes.clone(), self.cam_id.clone());
+            // Kept under the camera's masks too, so a picture cached before
+            // they changed is never served after (`privacy::picture_cache_id`).
+            let (keyframes, cam_id) = (
+                self.keyframes.clone(),
+                crate::streams::privacy::picture_cache_id(&self.source),
+            );
             src.add_probe(gstreamer::PadProbeType::BUFFER, move |pad, info| {
                 counter.fetch_add(1, Ordering::Relaxed);
                 if let Some(health) = &health {
@@ -1304,6 +1312,180 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         false
+    }
+
+    /// Every Matroska file under `dir`.
+    fn recorded_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                found.extend(recorded_files(&path));
+            } else if path.extension().is_some_and(|ext| ext == "mkv") {
+                found.push(path);
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// The luma (brightness) of the pictures of a recorded file, its codec,
+    /// and the pictures' size: up to `pictures` of them.
+    fn recorded_luma(
+        file: &std::path::Path,
+        pictures: usize,
+    ) -> (String, Vec<Vec<u8>>, (usize, usize)) {
+        use gstreamer_video::prelude::VideoFrameExt;
+        let pipeline = builder::build(&format!(
+            "filesrc location=\"{}\" ! matroskademux ! identity name=coded ! decodebin ! videoconvert ! \
+             video/x-raw,format=GRAY8 ! appsink name=out sync=false",
+            file.display()
+        ))
+        .unwrap();
+        let sink = pipeline
+            .by_name("out")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSink>()
+            .unwrap();
+        pipeline.set_state(gstreamer::State::Playing).unwrap();
+        let mut planes = Vec::new();
+        let mut size = (0, 0);
+        while planes.len() < pictures {
+            let Some(sample) = sink.try_pull_sample(gstreamer::ClockTime::from_seconds(5)) else {
+                break;
+            };
+            let info = gstreamer_video::VideoInfo::from_caps(sample.caps().unwrap()).unwrap();
+            let frame = gstreamer_video::VideoFrame::from_buffer_readable(
+                sample.buffer_owned().unwrap(),
+                &info,
+            )
+            .unwrap();
+            let (width, height) = (info.width() as usize, info.height() as usize);
+            let stride = frame.plane_stride()[0] as usize;
+            let data = frame.plane_data(0).unwrap();
+            planes.push(
+                (0..height)
+                    .flat_map(|y| data[y * stride..y * stride + width].to_vec())
+                    .collect(),
+            );
+            size = (width, height);
+        }
+        let codec = pipeline
+            .by_name("coded")
+            .and_then(|e| e.static_pad("src"))
+            .and_then(|pad| pad.current_caps())
+            .and_then(|caps| caps.structure(0).map(|s| s.name().to_string()))
+            .unwrap_or_default();
+        pipeline.set_state(gstreamer::State::Null).unwrap();
+        (codec, planes, size)
+    }
+
+    /// The whole path of a camera with a privacy mask, on real GStreamer: its
+    /// shared connection decodes, masks and encodes the camera's video, the
+    /// recorder writes that to Matroska, and the recorded file, decoded
+    /// again, is black where the mask is and as the camera sent it
+    /// elsewhere. The camera here is a white MJPEG file; the encoder is
+    /// `x264enc` where installed, else `vp8enc` (a test computer may have
+    /// no hardware encoder; the product only uses hardware ones).
+    #[test]
+    fn a_masked_camera_is_recorded_black_where_its_mask_is() {
+        gstreamer::init().unwrap();
+        let chain = if gstreamer::ElementFactory::find("x264enc").is_some() {
+            "x264enc speed-preset=ultrafast tune=zerolatency name=hub_mask_enc ! h264parse config-interval=-1"
+        } else if gstreamer::ElementFactory::find("vp8enc").is_some() {
+            "vp8enc deadline=1 name=hub_mask_enc"
+        } else {
+            eprintln!("skipping: neither x264enc nor vp8enc is installed");
+            return;
+        };
+        let source = std::env::temp_dir().join(format!(
+            "nw-masked-camera-{}.mkv",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let make = builder::build(&format!(
+            "videotestsrc num-buffers=150 pattern=white ! \
+             video/x-raw,width=320,height=240,framerate=25/1 ! jpegenc ! matroskamux ! \
+             filesink location=\"{}\"",
+            source.display()
+        ))
+        .unwrap();
+        make.set_state(gstreamer::State::Playing).unwrap();
+        let done = make.bus().unwrap().timed_pop_filtered(
+            gstreamer::ClockTime::from_seconds(30),
+            &[gstreamer::MessageType::Eos, gstreamer::MessageType::Error],
+        );
+        make.set_state(gstreamer::State::Null).unwrap();
+        assert_eq!(done.unwrap().type_(), gstreamer::MessageType::Eos);
+
+        let mut camera = CameraConfig::new("Masked", source.to_str().unwrap());
+        // The left half, and a triangle in the top right corner.
+        camera.privacy_masks = vec![
+            nw_core::privacy::PrivacyMask::rect(0.0, 0.0, 0.5, 1.0),
+            nw_core::privacy::PrivacyMask::polygon(vec![[0.75, 0.0], [1.0, 0.0], [1.0, 0.25]]),
+        ];
+        let dir = recordings_dir("masked");
+        let hubs = Arc::new(crate::streams::StreamHubs::default().with_mask_encoder(chain));
+        let health = Arc::new(HealthCounters::default());
+        let recorder = start(
+            |s| {
+                s.with_recording(dir.to_string_lossy().into(), 1)
+                    .with_stream_hubs(Arc::clone(&hubs))
+                    .with_health_counters(Arc::clone(&health))
+            },
+            camera.clone(),
+        );
+        assert!(
+            wait_until(Duration::from_secs(20), || health.recording.written() > 50),
+            "the masked camera is recorded (status {:?})",
+            recorder.states.borrow().as_str()
+        );
+        recorder.stop.send(true).unwrap();
+        recorder.task.join().unwrap();
+        hubs.shutdown();
+
+        let files = recorded_files(&dir);
+        assert!(!files.is_empty(), "a recording was written");
+        let (codec, pictures, (width, height)) = recorded_luma(&files[0], 25);
+        assert!(!pictures.is_empty(), "the recording decodes");
+        assert_ne!(
+            codec, "image/jpeg",
+            "the camera's own pictures are not kept"
+        );
+        assert_eq!((width, height), (320, 240));
+        let at = |picture: &Vec<u8>, x: usize, y: usize| picture[y * width + x];
+        for (index, picture) in pictures.iter().enumerate() {
+            let masked = [(0, 0), (80, 120), (159, 239), (310, 5)];
+            let open = [(170, 120), (300, 200), (240, 10)];
+            let masked_luma: Vec<u8> = masked.iter().map(|&(x, y)| at(picture, x, y)).collect();
+            let open_luma: Vec<u8> = open.iter().map(|&(x, y)| at(picture, x, y)).collect();
+            if index == 0 {
+                eprintln!(
+                    "{codec}, {} pictures checked; picture 0: masked luma at {masked:?} = {masked_luma:?}, \
+                     unmasked luma at {open:?} = {open_luma:?}",
+                    pictures.len()
+                );
+            }
+            assert!(
+                masked_luma.iter().all(|&y| y <= 24),
+                "picture {index}: {masked_luma:?}"
+            );
+            assert!(
+                open_luma.iter().all(|&y| y >= 200),
+                "picture {index}: {open_luma:?}"
+            );
+            // Every pixel of the left half is black.
+            let left_max = (0..height)
+                .flat_map(|y| (0..width / 2).map(move |x| (x, y)))
+                .map(|(x, y)| at(picture, x, y))
+                .max()
+                .unwrap();
+            assert!(
+                left_max <= 24,
+                "picture {index}: brightest masked pixel {left_max}"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_file(source);
     }
 
     /// A camera is being recorded and its keyframes stop while video keeps

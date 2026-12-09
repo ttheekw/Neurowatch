@@ -69,6 +69,9 @@ class SnapshotSource(QObject):
         super().__init__(parent)
         self._endpoint = endpoint
         self._worker: _SnapshotWorker | None = None
+        #: The last picture's ``aspect`` (the camera picture's width / height
+        #: within it, between black bars), when the recorder sent one.
+        self.aspect: object = None
 
     @property
     def busy(self) -> bool:
@@ -112,6 +115,7 @@ class SnapshotSource(QObject):
         except (ValueError, TypeError):
             data = b""
         if picture.loadFromData(data):
+            self.aspect = result.get("aspect")
             self.picture.emit(picture)
         else:
             self.failed.emit("The camera did not return a usable picture.")

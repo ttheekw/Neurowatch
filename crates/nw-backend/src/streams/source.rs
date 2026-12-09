@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gstreamer::prelude::*;
 use nw_core::camera::{CameraConfig, Transport};
 
-use super::{lock, Hub, Media, Phase, SharedUnit};
+use super::{lock, privacy, Hub, Media, Phase, SharedUnit};
 use crate::pipeline::builder::{self, gst_quote, is_local_file_url, url_with_credentials_str};
 use crate::pipeline::supervisor::{
     backoff_slice, camera_was_unreachable, probe_source, retry_delay, NO_FRAME_TIMEOUT,
@@ -56,6 +56,8 @@ enum Outcome {
 struct Arrived {
     units: AtomicU64,
     keyframes: AtomicU64,
+    /// Pictures of a masked camera masked so far ([`privacy::install`]).
+    masked: Arc<AtomicU64>,
 }
 
 /// Why a connection that is up counts as failed.
@@ -108,8 +110,19 @@ impl Progress {
 /// The pipeline for `camera`'s URL up to its appsinks, and whether a file
 /// is paced to its timestamps. `None`: nothing compressed to share (V4L2).
 pub(super) fn description(camera: &CameraConfig) -> Option<(String, bool)> {
+    described(camera, &format!("appsink name={VIDEO_SINK}"))
+}
+
+/// [`description`] for a camera with privacy masks: its video is decoded,
+/// masked and encoded again with `encoder` ([`privacy::encoder_chain`])
+/// before the video appsink.
+pub(super) fn masked_description(camera: &CameraConfig, encoder: &str) -> Option<(String, bool)> {
+    described(camera, &privacy::masked_video_tail(encoder, VIDEO_SINK))
+}
+
+/// The pipeline for `camera`'s URL with its parsed video going into `video`.
+fn described(camera: &CameraConfig, video: &str) -> Option<(String, bool)> {
     let url = &camera.url;
-    let video = format!("appsink name={VIDEO_SINK}");
     let with_credentials = || {
         gst_quote(&url_with_credentials_str(
             url,
@@ -322,6 +335,18 @@ fn rest(hub: &Arc<Hub>, wait: Duration, watch_return: bool) -> bool {
     !hub.try_close()
 }
 
+/// The encoder a test gave its hubs instead of a hardware one
+/// (`StreamHubs::with_mask_encoder`); never set outside tests.
+fn test_encoder(hub: &Hub) -> Option<String> {
+    #[cfg(test)]
+    return hub.mask_encoder.clone();
+    #[cfg(not(test))]
+    {
+        let _ = hub;
+        None
+    }
+}
+
 fn connect(hub: &Arc<Hub>) -> Outcome {
     let failed = |reason: String| Outcome::Failed {
         reason,
@@ -330,7 +355,34 @@ fn connect(hub: &Arc<Hub>) -> Outcome {
     if let Err(reason) = probe_source(&hub.camera.url) {
         return failed(reason);
     }
-    let Some((description, paced)) = description(&hub.camera) else {
+    // A masked camera is decoded, masked and encoded again here; never
+    // shared as the camera sent it.
+    let masked = hub.camera.is_masked();
+    let encoder = if masked && test_encoder(hub).is_none() {
+        let given_up = lock(&hub.failed_encoders).clone();
+        match privacy::next_encoder(
+            |name| gstreamer::ElementFactory::find(name).is_some(),
+            &given_up,
+        ) {
+            Some(encoder) => Some(encoder),
+            None => {
+                // Every encoder failed: all are tried again after the backoff.
+                lock(&hub.failed_encoders).clear();
+                return failed(privacy::NO_ENCODER.into());
+            }
+        }
+    } else {
+        None
+    };
+    let described = if masked {
+        let chain = test_encoder(hub)
+            .or_else(|| encoder.map(privacy::encoder_chain))
+            .unwrap_or_default();
+        masked_description(&hub.camera, &chain)
+    } else {
+        description(&hub.camera)
+    };
+    let Some((description, paced)) = described else {
         return failed("this source has no compressed video to share".into());
     };
     let pipeline = match builder::build(&description) {
@@ -338,6 +390,22 @@ fn connect(hub: &Arc<Hub>) -> Outcome {
         Err(error) => return failed(error.to_string()),
     };
     let arrived = Arc::new(Arrived::default());
+    if masked {
+        let mask_point = pipeline
+            .by_name(privacy::MASK_POINT)
+            .and_then(|element| element.static_pad("src"));
+        let (Some(mask_point), Some(encoder)) =
+            (mask_point, pipeline.by_name(privacy::MASK_ENCODER))
+        else {
+            return failed("the privacy mask could not be set up".into());
+        };
+        privacy::install(
+            &mask_point,
+            hub.camera.privacy_masks.clone(),
+            Arc::clone(&arrived.masked),
+        );
+        privacy::configure_encoder(&encoder);
+    }
     connect_sink(&pipeline, VIDEO_SINK, Media::Video, paced, hub, &arrived);
     connect_sink(&pipeline, AUDIO_SINK, Media::Audio, paced, hub, &arrived);
     match pipeline.by_name(SOURCE) {
@@ -370,6 +438,15 @@ fn connect(hub: &Arc<Hub>) -> Outcome {
     let outcome = stream(hub, &pipeline, &arrived);
     let _ = pipeline.set_state(gstreamer::State::Null);
     let _ = pipeline.state(Some(gstreamer::ClockTime::from_seconds(5)));
+    if let (Some(encoder), Outcome::Failed { reason, .. }) = (encoder, &outcome) {
+        // Pictures were decoded and masked, and nothing came out: the
+        // encoder does not work here. The next attempt tries the next one.
+        if arrived.masked.load(Ordering::Relaxed) > 0 && arrived.units.load(Ordering::Relaxed) == 0
+        {
+            tracing::warn!(cam_id = %hub.camera.id, encoder, reason = %crate::pipeline::sanitize_credentials(reason), "Encoder for privacy masks gave up");
+            lock(&hub.failed_encoders).push(encoder);
+        }
+    }
     outcome
 }
 
@@ -388,6 +465,8 @@ fn stream(hub: &Arc<Hub>, pipeline: &gstreamer::Pipeline, arrived: &Arrived) -> 
         return failed("the camera connection has no bus".into(), 0);
     };
     let mut progress = Progress::new(Instant::now(), hub.keyframe_timeout);
+    // A masked camera: when its first picture was masked.
+    let mut first_masked: Option<Instant> = None;
     loop {
         #[cfg(test)]
         while super::FREEZE_HUB_THREADS.load(Ordering::SeqCst) && !hub.closed.load(Ordering::SeqCst)
@@ -407,6 +486,15 @@ fn stream(hub: &Arc<Hub>, pipeline: &gstreamer::Pipeline, arrived: &Arrived) -> 
                 reason: format!("Reconnecting on request: {reason}"),
                 delivered: true,
             };
+        }
+        if first_masked.is_none() && arrived.masked.load(Ordering::Relaxed) > 0 {
+            first_masked = Some(Instant::now());
+        }
+        if units == 0 && first_masked.is_some_and(|at| at.elapsed() >= privacy::ENCODER_TRIAL) {
+            return failed(
+                "The encoder for this camera's privacy masks gave no video".into(),
+                0,
+            );
         }
         if units != progress.units && progress.units == 0 {
             // The stream was described before its first picture.

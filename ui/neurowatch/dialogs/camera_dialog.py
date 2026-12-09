@@ -44,6 +44,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from neurowatch.ipc.auth import may
 from neurowatch.ipc.sync_client import BackendOfflineError, IpcError, SyncIpcClient
 from neurowatch.models import bulk_add
 from neurowatch.models.camera import (
@@ -70,6 +71,7 @@ from neurowatch.models.motion import (
     with_camera_events,
 )
 from neurowatch.models.plugins import camera_plugins_text
+from neurowatch.models.privacy import masks_problem
 from neurowatch.models.recording_policy import policy_problem
 from neurowatch.theme import (
     active_colors,
@@ -82,6 +84,7 @@ from neurowatch.theme import (
 )
 from neurowatch.utils.screens import screen_of
 from neurowatch.utils.threads import Worker, retire
+from neurowatch.widgets.privacy_mask_editor import PrivacyMaskEditor
 from neurowatch.widgets.recording_policy import RecordingPolicyEditor
 from neurowatch.widgets.window_chrome import (
     card_overlay,
@@ -206,6 +209,7 @@ def _password_b64(password: str) -> str:
 #: The camera dialog's tabs that are named in code.
 DETECTION_TAB = "Detection"
 DECODING_TAB = "Decoding"
+PRIVACY_TAB = "Privacy"
 
 
 def _page_scroll(page: QWidget) -> QScrollArea:
@@ -576,6 +580,8 @@ class AddEditCameraDialog(QDialog):
         self._record_action_worker: _RpcWorker | None = None
         self._record_action = ""
         self._plugins_worker: _RpcWorker | None = None
+        #: The Privacy tab asked for the camera's picture (once, when shown).
+        self._privacy_picture_asked = False
         self._recording_policy = {
             key: getattr(camera.recording, key) if camera else None
             for key in (
@@ -606,6 +612,7 @@ class AddEditCameraDialog(QDialog):
         self._camera_tab = self._build_camera_tab()
         self._tabs.addTab(self._camera_tab, "Camera")
         self._tabs.addTab(self._build_recording_tab(), "Recording")
+        self._tabs.addTab(self._build_privacy_tab(camera), PRIVACY_TAB)
         # What the camera detects itself (ONVIF events) and the analytics
         # plugins that analyse it; decoding for plugins is a tab of its own.
         self._tabs.addTab(self._build_motion_tab(), DETECTION_TAB)
@@ -1154,11 +1161,24 @@ class AddEditCameraDialog(QDialog):
         self._test_panel.setVisible(
             not on_search
             and self._tabs.tabText(self._tabs.currentIndex())
-            not in (DETECTION_TAB, DECODING_TAB, "Recording")
+            not in (DETECTION_TAB, DECODING_TAB, PRIVACY_TAB, "Recording")
         )
         tall = min(640, max(200, self._available_height() - 220))
-        for page in (self._recording_scroll, self._motion_scroll, self._decoding_scroll):
+        for page in (
+            self._recording_scroll,
+            self._motion_scroll,
+            self._decoding_scroll,
+            self._privacy_scroll,
+        ):
             page.setMinimumHeight(tall if self._tabs.currentWidget() is page else 0)
+        if (
+            self._tabs.currentWidget() is self._privacy_scroll
+            and self.isVisible()
+            and not self._privacy_picture_asked
+        ):
+            # The camera's picture to draw on, taken the first time it shows.
+            self._privacy_picture_asked = True
+            self._privacy.load_snapshot()
         self._sync_add_button()
         on_motion = self._tabs.tabText(self._tabs.currentIndex()) == DETECTION_TAB
         if on_motion and self.isVisible():
@@ -1924,6 +1944,58 @@ class AddEditCameraDialog(QDialog):
         self._decoding_scroll = _page_scroll(w)
         return self._decoding_scroll
 
+    def _build_privacy_tab(self, camera: CameraConfig | None) -> QWidget:
+        """Areas blacked out of the camera's picture (``privacy_masks``)."""
+        from neurowatch.widgets.form_parts import settings_card
+
+        w = QWidget()
+        w.setObjectName("cameraPrivacyPage")
+        vl = QVBoxLayout(w)
+        vl.setContentsMargins(4, 4, 8, 4)
+        vl.setSpacing(14)
+        card, body, _ = settings_card(
+            "Privacy masks",
+            "Black out parts of the picture, such as a neighbour's window. NeuroWatch "
+            "blacks them out before anything else sees the video: live view, recordings, "
+            "exports, snapshots, the web portal and analytics plugins. Recordings made "
+            "before a mask was added are not changed.",
+        )
+        self._privacy: PrivacyMaskEditor = PrivacyMaskEditor(
+            list(camera.privacy_masks) if camera else [],
+            endpoint=self._endpoint,
+            camera_id=self._camera_id,
+            editable=may("admin"),
+        )
+        body.addWidget(self._privacy)
+        self._privacy_status = QLabel()
+        self._privacy_status.setWordWrap(True)
+        self._privacy_status.setVisible(False)
+        body.addWidget(self._privacy_status)
+        hint = QLabel(
+            "A camera with masks is decoded and encoded again by this recorder, which needs a "
+            "hardware video encoder (graphics card or processor graphics); without one that "
+            "works the camera is not shown or recorded. Check the masks again after the "
+            "camera is moved or re-aimed."
+            if may("admin")
+            else "Only administrators can change privacy masks."
+        )
+        hint.setWordWrap(True)
+        set_label_role(hint, "hint")
+        body.addWidget(hint)
+        vl.addWidget(card)
+        vl.addStretch()
+        self._privacy_scroll: QScrollArea = _page_scroll(w)
+        return self._privacy_scroll
+
+    def _privacy_problem(self) -> str | None:
+        """Why the masks cannot be saved as they are, or None."""
+        if self._privacy.drawing():
+            return "Finish the polygon (click its first corner) or press Escape to drop it."
+        if not self._privacy.edited():
+            return None
+        problem = masks_problem(self._privacy.masks())
+        return problem[0].upper() + problem[1:] + "." if problem else None
+
     def _load_motion_status(self) -> None:
         """Show the camera's event subscription and the plugins analysing it
         (edit mode, off the UI thread)."""
@@ -2261,6 +2333,7 @@ class AddEditCameraDialog(QDialog):
 
     def _stop_background_work(self) -> None:
         self._motion_timer.stop()
+        self._privacy.stop()
         for attribute, callback in (
             ("_policy_worker", self._on_policy_status),
             ("_record_action_worker", self._on_recording_action),
@@ -2446,6 +2519,13 @@ class AddEditCameraDialog(QDialog):
                     self._tabs.setCurrentIndex(index)
                     break
             return
+        problem = self._privacy_problem()
+        if problem:
+            set_status_tone(self._privacy_status, "warning")
+            self._privacy_status.setText(problem)
+            self._privacy_status.setVisible(True)
+            self._tabs.setCurrentWidget(self._privacy_scroll)
+            return
         if self._search_tab is not None and self._tabs.currentWidget() is self._search_tab:
             self._run_batch(add=True)
             return
@@ -2596,6 +2676,11 @@ class AddEditCameraDialog(QDialog):
                 quota_gb=local_quota if local_quota > 0 else None,
             ),
         )
+
+        # Privacy masks: only sent when changed here, so an edit never
+        # undoes masks it did not touch.
+        cam.privacy_masks = self._privacy.masks()
+        cam.privacy_masks_edited = self._privacy.edited()
 
         # Motion: only send it when it changes, so the backend keeps the rest.
         if self._camera_events.isChecked() != uses_camera_events(self._motion):

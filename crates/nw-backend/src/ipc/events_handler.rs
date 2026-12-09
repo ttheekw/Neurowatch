@@ -377,10 +377,17 @@ impl EventsHandler {
                 Arc::clone(&state.snapshots),
             )
         };
-        let jpeg = pictures.capture(camera).await.map_err(RpcError::internal)?;
+        let picture = pictures
+            .capture_picture(camera)
+            .await
+            .map_err(RpcError::internal)?;
+        // `aspect`: the camera picture's width / height. Another shape than
+        // 16:9 is centred between black bars, which a drawing editor leaves
+        // out so its coordinates are the camera picture's.
         Ok(
-            json!({"jpeg_b64":base64::engine::general_purpose::STANDARD.encode(jpeg),
-            "mime":"image/jpeg", "width":640, "height":360, "captured_ms":events::now_ms()}),
+            json!({"jpeg_b64":base64::engine::general_purpose::STANDARD.encode(picture.jpeg),
+            "mime":"image/jpeg", "width":640, "height":360, "aspect":picture.aspect,
+            "captured_ms":events::now_ms()}),
         )
     }
 

@@ -735,6 +735,9 @@ impl RemoteConfig {
         if local_storage_path(&camera).is_some() {
             return Err(not_remote("a per-camera recording folder"));
         }
+        if privacy_masks(&camera) != Value::Null {
+            return Err(not_remote("Privacy masks"));
+        }
         for (key, default) in [
             ("notes", json!("")),
             ("transport", json!("tcp")),
@@ -813,6 +816,11 @@ impl RemoteConfig {
             != local_storage_path(current.as_object().unwrap_or(&Map::new()))
         {
             return Err(not_remote("a per-camera recording folder"));
+        }
+        // So are its privacy masks: set on the recorder's desktop, by an
+        // administrator. The portal neither adds nor removes them.
+        if privacy_masks(&camera) != privacy_masks(current.as_object().unwrap_or(&Map::new())) {
+            return Err(not_remote("Privacy masks"));
         }
         Ok(redact(
             self.call("camera.update", Value::Object(camera)).await?,
@@ -1027,6 +1035,16 @@ fn check_network_addresses(value: &Value) -> Result<(), String> {
         Value::Array(items) => items.iter().try_for_each(check_network_addresses),
         _ => Ok(()),
     }
+}
+
+/// A camera's privacy masks as sent or stored; `Null` for none (an empty
+/// list is none).
+fn privacy_masks(camera: &Map<String, Value>) -> Value {
+    camera
+        .get("privacy_masks")
+        .filter(|masks| masks.as_array().is_none_or(|list| !list.is_empty()))
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 fn not_remote(what: &str) -> String {
@@ -1717,6 +1735,54 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].password_b64.as_deref(), Some("c2VjcmV0"));
         assert!(!listed.expect("listed").to_string().contains("c2VjcmV0"));
+    }
+
+    #[tokio::test]
+    async fn privacy_masks_are_kept_by_portal_edits_and_never_changed_from_the_portal() {
+        let (remote, state, path) = remote("masks");
+        let id = remote
+            .execute(
+                "camera.add",
+                &json!({"name": "Yard", "url": "rtsp://cam.invalid/1"}),
+            )
+            .await
+            .expect("camera added")["id"]
+            .clone();
+        let masks = vec![nw_core::privacy::PrivacyMask::rect(0.0, 0.0, 0.5, 0.5)];
+        state.write().await.config.cameras[0].privacy_masks = masks.clone();
+        let renamed = remote
+            .execute("camera.update", &json!({"id": id, "name": "Back yard"}))
+            .await;
+        let cleared = remote
+            .execute("camera.update", &json!({"id": id, "privacy_masks": []}))
+            .await;
+        let moved = remote
+            .execute(
+                "camera.update",
+                &json!({"id": id, "privacy_masks": [{"shape": "rect", "points": [[0.5, 0.5], [1, 1]]}]}),
+            )
+            .await;
+        let added = remote
+            .execute(
+                "camera.add",
+                &json!({"name": "Gate", "url": "rtsp://cam.invalid/2",
+                        "privacy_masks": [{"shape": "rect", "points": [[0, 0], [1, 1]]}]}),
+            )
+            .await;
+        let stored = state.read().await.config.cameras.clone();
+        done(&state, &path).await;
+
+        assert_eq!(renamed.expect("renamed")["name"], "Back yard");
+        assert_eq!(stored[0].privacy_masks, masks, "a portal edit keeps them");
+        for refused in [cleared, moved, added] {
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.contains("Privacy masks cannot be changed")),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(stored.len(), 1);
     }
 
     #[tokio::test]

@@ -582,6 +582,7 @@ impl RpcHandler {
                 "camera id must be 1 to 64 letters, digits, '-' or '_'",
             ));
         }
+        validate_privacy_masks(&cam).map_err(RpcError::invalid_params)?;
         let mut st = self.state.write().await;
         if st
             .config
@@ -860,6 +861,15 @@ impl RpcHandler {
             cam.always_decode = old.always_decode.clone();
         }
         validate_always_decode(&cam).map_err(RpcError::invalid_params)?;
+        // A client that does not know privacy masks never removes them.
+        if params.get("privacy_masks").is_none() {
+            cam.privacy_masks = old.privacy_masks.clone();
+        }
+        validate_privacy_masks(&cam).map_err(RpcError::invalid_params)?;
+        let masks_changed = cam.privacy_masks != old.privacy_masks;
+        if masks_changed {
+            tracing::info!(cam_id = %cam.id, masks = cam.privacy_masks.len(), "Privacy masks changed");
+        }
         let mut pipeline_config = cam.clone();
         pipeline_config.recording.mode = old.recording.mode;
         pipeline_config
@@ -897,6 +907,11 @@ impl RpcHandler {
             *slot = cam.clone();
         }
         st.spawn_supervisor(&cam);
+        if masks_changed {
+            // A native view that reads the camera on a connection of its own
+            // would go on showing it as before: the desktop attaches again.
+            self.viewer_manager.detach_camera(&cam.id);
+        }
         st.save_config()
             .map_err(|e| RpcError::internal(e.to_string()))?;
         serde_json::to_value(&cam).map_err(|e| RpcError::internal(e.to_string()))
@@ -1449,6 +1464,29 @@ fn validate_always_decode(camera: &CameraConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// `privacy_masks`: valid shapes ([`nw_core::privacy::validate_privacy_masks`]),
+/// and only on a camera whose every stream goes through a shared connection,
+/// the one place masks are applied (a local device does not).
+fn validate_privacy_masks(camera: &CameraConfig) -> Result<(), String> {
+    nw_core::privacy::validate_privacy_masks(&camera.privacy_masks)?;
+    if !camera.is_masked() {
+        return Ok(());
+    }
+    let unmaskable = camera.stream_options().into_iter().any(|stream| {
+        let mut source = camera.clone();
+        source.url = stream.url;
+        !crate::streams::shareable(&source)
+    });
+    if unmaskable {
+        return Err(
+            "Privacy masks need a network camera stream (RTSP, RTMP, HTTP MJPEG) or a video file; \
+             this camera's source cannot be masked"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     include!("access_tests.rs");
@@ -1876,6 +1914,20 @@ mod tests {
                 .is_object(),
             "a new user needs a password"
         );
+        // Privacy masks are changed by administrators only, over IPC too.
+        let op = call(
+            "auth.login",
+            json!({"username": "op", "password": "password-2"}),
+            None,
+        )
+        .await;
+        let op = op["result"]["token"].as_str().unwrap().to_owned();
+        let unmask = json!({"id": "cam-1", "name": "cam-1", "url": "rtsp://127.0.0.1:1/a",
+                            "privacy_masks": []});
+        for token in [&guard, &op] {
+            let refused = call("camera.update", unmask.clone(), Some(token)).await;
+            assert_eq!(refused["error"]["code"], NOT_ALLOWED, "{refused}");
+        }
         // Removing the guard ends their session.
         call(
             "accounts.remove_user",
@@ -2384,6 +2436,107 @@ mod tests {
         assert_eq!(error_code(&unknown), -32602, "{unknown}");
         assert_eq!(error_code(&twice), -32602, "{twice}");
         assert_eq!(saved["cameras"][0]["always_decode"], json!(["sub"]));
+    }
+
+    #[tokio::test]
+    async fn privacy_masks_are_kept_when_left_out_checked_and_saved() {
+        let config = config_with_camera("cam-masks", "rtsp://example.invalid/a");
+        let (state, handler, cfg_path) = handler_with_config("masks", config);
+        let stored = serde_json::to_value(&state.read().await.config.cameras[0]).unwrap();
+        assert!(stored.get("privacy_masks").is_none(), "none: not written");
+
+        let mut masked = stored.clone();
+        masked["privacy_masks"] = json!([
+            {"name": "Window", "shape": "rect", "points": [[0.5, 0.0], [1.0, 0.5]]},
+            {"shape": "polygon", "points": [[0.0, 0.5], [0.5, 0.5], [0.25, 1.0]]}
+        ]);
+        let reply = dispatch(&handler, "camera.update", masked).await;
+        assert!(reply["result"].is_object(), "{reply}");
+        // A client that does not know masks never removes them.
+        let mut renamed = stored.clone();
+        renamed["name"] = json!("Renamed");
+        renamed.as_object_mut().unwrap().remove("privacy_masks");
+        dispatch(&handler, "camera.update", renamed).await;
+        let kept = state.read().await.config.cameras[0].privacy_masks.clone();
+        let mut bad = stored.clone();
+        bad["privacy_masks"] = json!([{"shape": "rect", "points": [[0.5, 0.0], [1.5, 0.5]]}]);
+        let outside = dispatch(&handler, "camera.update", bad.clone()).await;
+        bad["privacy_masks"] = json!([{"shape": "polygon", "points": [[0.1, 0.1], [0.2, 0.2]]}]);
+        let two_points = dispatch(&handler, "camera.update", bad.clone()).await;
+        bad["privacy_masks"] = json!([{"shape": "rect", "points": [[0.1, 0.1], [0.2, 0.2]]}]);
+        bad["url"] = json!("/dev/video0");
+        let device = dispatch(&handler, "camera.update", bad).await;
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        // An explicit empty list removes them.
+        let mut cleared = stored.clone();
+        cleared["privacy_masks"] = json!([]);
+        dispatch(&handler, "camera.update", cleared).await;
+        let removed = state.read().await.config.cameras[0].privacy_masks.clone();
+        teardown(&state, &cfg_path).await;
+
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].name, "Window");
+        assert_eq!(error_code(&outside), -32602, "{outside}");
+        assert!(
+            outside.to_string().contains("inside the picture"),
+            "{outside}"
+        );
+        assert_eq!(error_code(&two_points), -32602, "{two_points}");
+        assert_eq!(error_code(&device), -32602, "{device}");
+        assert!(device.to_string().contains("cannot be masked"), "{device}");
+        assert_eq!(
+            saved["cameras"][0]["privacy_masks"][0]["shape"],
+            json!("rect")
+        );
+        assert_eq!(saved["cameras"][0]["name"], json!("Renamed"));
+        assert!(removed.is_empty());
+    }
+
+    /// A native view opened before its camera's masks changed may read the
+    /// camera on a connection of its own (an HTTP or file camera): it is
+    /// stopped, so it never goes on showing the picture without the masks.
+    #[tokio::test]
+    async fn a_change_of_masks_stops_the_cameras_native_views() {
+        let mut config = config_with_camera("cam-view", "http://example.invalid/video.mjpg");
+        config.cameras.push(nw_core::camera::CameraConfig {
+            id: "cam-other".into(),
+            ..nw_core::camera::CameraConfig::new("Other", "http://example.invalid/other.mjpg")
+        });
+        let cfg_path = test_config_path("mask-views");
+        let _ = std::fs::remove_file(&cfg_path);
+        let state = Arc::new(RwLock::new(AppState::new(
+            config,
+            cfg_path.clone(),
+            HwAccelKind::Software,
+        )));
+        let viewers = test_viewer_manager();
+        let handler = RpcHandler::new(Arc::clone(&state), Arc::clone(&viewers), test_aggregator());
+        for (session, camera) in [
+            ("vw-1", "cam-view"),
+            ("vw-2", "cam-view"),
+            ("vw-3", "cam-other"),
+        ] {
+            viewers.insert(
+                session,
+                crate::viewer::session::ViewerSession::idle(session, camera),
+            );
+        }
+        let stored = serde_json::to_value(&state.read().await.config.cameras[0]).unwrap();
+        let mut renamed = stored.clone();
+        renamed["name"] = json!("Renamed");
+        dispatch(&handler, "camera.update", renamed.clone()).await;
+        let after_rename = viewers.session_count();
+        let mut masked = renamed;
+        masked["privacy_masks"] = json!([{"shape": "rect", "points": [[0.0, 0.0], [0.5, 0.5]]}]);
+        let reply = dispatch(&handler, "camera.update", masked).await;
+        let after_masks = viewers.session_count();
+        teardown(&state, &cfg_path).await;
+
+        assert!(reply["result"].is_object(), "{reply}");
+        assert_eq!(after_rename, 3, "other edits leave views alone");
+        assert_eq!(after_masks, 1, "only the other camera's view is left");
+        assert!(viewers.detach("vw-3").is_ok());
     }
 
     #[tokio::test]

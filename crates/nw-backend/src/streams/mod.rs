@@ -12,7 +12,9 @@
 //!
 //! Nothing here decodes: decoding stays with desktop viewing, opt-in
 //! analysis and, only for a browser session that asked and an H.265 stream,
-//! [`transcode`] (see the performance rules in `CLAUDE.md`).
+//! [`transcode`] (see the performance rules in `CLAUDE.md`). The one
+//! exception is a camera with privacy masks: its connection decodes, masks
+//! and encodes again ([`privacy`]), so nothing unmasked ever leaves it.
 //!
 //! Subscribers so far: the recorder (`pipeline::ingest`), and through
 //! [`crate::app_state::AppState::subscribe_stream`] extensions (the cloud's
@@ -26,6 +28,7 @@ pub(crate) mod decoded;
 pub mod diagnostics;
 pub mod feed;
 pub mod frames;
+pub mod privacy;
 pub mod queue;
 mod rates;
 pub mod sound;
@@ -49,6 +52,13 @@ pub use queue::{Delivery, Media, Overflow, SubscriberPolicy, Unit};
 /// before (kept as a fallback while the shared one is qualified).
 pub fn enabled() -> bool {
     std::env::var("NW_STREAM_HUB").map_or(true, |value| value.trim() != "0")
+}
+
+/// Whether `camera`'s media goes through its shared connection: always for
+/// a camera with privacy masks, which only that connection blacks out
+/// ([`privacy`]), whatever `NW_STREAM_HUB` says; else [`enabled`].
+pub fn enabled_for(camera: &CameraConfig) -> bool {
+    camera.is_masked() || enabled()
 }
 
 /// Whether `camera`'s source can be shared (it has compressed video).
@@ -162,6 +172,9 @@ struct SourceKey {
     username: Option<String>,
     password_b64: Option<String>,
     tcp: bool,
+    /// The camera's privacy masks ([`privacy::mask_key`]): a connection
+    /// masks what it was opened with, so other masks need another one.
+    masks: String,
 }
 
 impl SourceKey {
@@ -172,6 +185,7 @@ impl SourceKey {
             username: camera.username.clone(),
             password_b64: camera.password_b64.clone(),
             tcp: matches!(camera.transport, Transport::Tcp),
+            masks: privacy::mask_key(camera),
         }
     }
 }
@@ -203,6 +217,12 @@ pub struct Hub {
     /// (`recording::progress::now_ms`).
     beat_ms: AtomicU64,
     hung_after: Duration,
+    /// Encoders a masked camera's connection gave up ([`privacy`]).
+    failed_encoders: Mutex<Vec<&'static str>>,
+    /// Tests: the encoder and parser for masked cameras, instead of a
+    /// hardware encoder ([`StreamHubs::with_mask_encoder`]).
+    #[cfg(test)]
+    mask_encoder: Option<String>,
 }
 
 /// A hub whose thread did not pass its loop for this long is stuck (its
@@ -374,12 +394,64 @@ pub struct StreamHubs {
     keyframe_timeout: Option<Duration>,
     /// Instead of [`HUB_HUNG_AFTER`] (tests).
     hung_after: Option<Duration>,
+    /// Each camera's privacy masks as configured now, by camera id, once
+    /// set ([`StreamHubs::set_privacy_masks`]). Every subscription uses
+    /// these, whatever copy of the camera's settings its subscriber holds.
+    masks: Arc<Mutex<HashMap<String, Vec<nw_core::privacy::PrivacyMask>>>>,
+    /// Instead of a hardware encoder for masked cameras (tests).
+    #[cfg(test)]
+    mask_encoder: Option<String>,
 }
 
 impl StreamHubs {
+    /// Make `masks` camera `camera_id`'s privacy masks from now on: every
+    /// subscription to the camera gets them, and its connections opened
+    /// with other masks are closed at once (their subscribers see the
+    /// connection end), so a session opened before the change, holding the
+    /// camera's old settings, never goes on reading unmasked video.
+    pub fn set_privacy_masks(&self, camera_id: &str, masks: &[nw_core::privacy::PrivacyMask]) {
+        let mut current = CameraConfig::new("", "");
+        current.privacy_masks = masks.to_vec();
+        let wanted = privacy::mask_key(&current);
+        let stale: Vec<Arc<Hub>> = {
+            // Under the registry lock, which `subscribe` reads the masks
+            // under: a subscription either comes first and is closed here,
+            // or opens its connection with the new masks.
+            let mut hubs = lock(&self.hubs);
+            {
+                let mut known = lock(&self.masks);
+                if known.get(camera_id).map(Vec::as_slice) == Some(masks) {
+                    return;
+                }
+                known.insert(camera_id.to_owned(), masks.to_vec());
+            }
+            let keys: Vec<SourceKey> = hubs
+                .keys()
+                .filter(|key| key.camera_id == camera_id && key.masks != wanted)
+                .cloned()
+                .collect();
+            keys.iter().filter_map(|key| hubs.remove(key)).collect()
+        };
+        for hub in stale {
+            tracing::info!(cam_id = %camera_id, "Camera connection closed: its privacy masks changed");
+            hub.close_now();
+        }
+    }
+
+    /// `camera` with its privacy masks as configured now (see
+    /// [`StreamHubs::set_privacy_masks`]); as it is for a camera never set.
+    fn current(&self, camera: &CameraConfig) -> CameraConfig {
+        let mut current = camera.clone();
+        if let Some(masks) = lock(&self.masks).get(&camera.id) {
+            current.privacy_masks.clone_from(masks);
+        }
+        current
+    }
+
     /// A stream of `camera` already connected and streaming, if any: its own
     /// URL first, else another (its sub stream). Asking opens nothing.
     pub fn streaming_source(&self, camera: &CameraConfig) -> Option<CameraConfig> {
+        let masks = privacy::mask_key(&self.current(camera));
         let hubs = lock(&self.hubs);
         let mut open: Vec<&Arc<Hub>> = hubs
             .iter()
@@ -388,6 +460,7 @@ impl StreamHubs {
                     && key.camera_id == camera.id
                     && key.username == camera.username
                     && key.password_b64 == camera.password_b64
+                    && key.masks == masks
                     && hub.state().phase == Phase::Streaming
             })
             .map(|(_, hub)| hub)
@@ -453,6 +526,7 @@ impl StreamHubs {
 
     /// Existing channels only: asking never opens or decodes another stream.
     pub(crate) fn decoded_candidates(&self, camera: &CameraConfig) -> Vec<Arc<decoded::Channel>> {
+        let masks = privacy::mask_key(&self.current(camera));
         lock(&self.hubs)
             .iter()
             .filter(|(key, hub)| {
@@ -460,6 +534,7 @@ impl StreamHubs {
                     && key.camera_id == camera.id
                     && key.username == camera.username
                     && key.password_b64 == camera.password_b64
+                    && key.masks == masks
                     && (key.url == camera.url
                         || camera.sub_url.as_deref() == Some(key.url.as_str()))
             })
@@ -475,8 +550,12 @@ impl StreamHubs {
         policy: SubscriberPolicy,
         reachability: Option<Arc<Reachability>>,
     ) -> Result<Subscription, String> {
-        let key = SourceKey::of(camera);
         let mut hubs = lock(&self.hubs);
+        // The masks are read under the registry lock (see
+        // `set_privacy_masks`).
+        let current = self.current(camera);
+        let camera = &current;
+        let key = SourceKey::of(camera);
         if self.shutdown.load(Ordering::SeqCst) {
             return Err("shutting down".into());
         }
@@ -517,6 +596,9 @@ impl StreamHubs {
                     reconnect: Mutex::new(None),
                     beat_ms: AtomicU64::new(crate::recording::progress::now_ms()),
                     hung_after: self.hung_after.unwrap_or(HUB_HUNG_AFTER),
+                    failed_encoders: Mutex::default(),
+                    #[cfg(test)]
+                    mask_encoder: self.mask_encoder.clone(),
                 });
                 let runner = Arc::clone(&hub);
                 std::thread::Builder::new()
@@ -539,8 +621,9 @@ impl StreamHubs {
     /// with a new parser. For a connection that delivers video nothing can
     /// use; `false` when none is open.
     pub fn reconnect(&self, camera: &CameraConfig, reason: &str) -> bool {
+        let key = SourceKey::of(&self.current(camera));
         let hubs = lock(&self.hubs);
-        match hubs.get(&SourceKey::of(camera)) {
+        match hubs.get(&key) {
             Some(hub) if !hub.closed.load(Ordering::SeqCst) => {
                 *lock(&hub.reconnect) = Some(reason.to_owned());
                 true
@@ -552,6 +635,16 @@ impl StreamHubs {
     #[cfg(test)]
     pub(crate) fn with_hung_after(mut self, limit: Duration) -> Self {
         self.hung_after = Some(limit);
+        self
+    }
+
+    /// Encode masked cameras with `chain` (an encoder named
+    /// `hub_mask_enc`, then its parser) instead of a hardware encoder: this
+    /// test computer may have none (tests only; the product never uses a
+    /// CPU encoder).
+    #[cfg(test)]
+    pub(crate) fn with_mask_encoder(mut self, chain: &str) -> Self {
+        self.mask_encoder = Some(chain.to_owned());
         self
     }
 

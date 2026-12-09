@@ -269,9 +269,12 @@ impl PipelineSupervisor {
 
     /// Whether this view decodes the camera's shared connection. Tests force
     /// it (`shared_any`) whatever `NW_STREAM_HUB` says.
+    /// A camera with privacy masks always does: only its shared connection
+    /// masks it.
     fn uses_hub(&self) -> bool {
         self.hubs.is_some()
-            && ((self.shared_any && crate::streams::shareable(&self.config))
+            && (((self.shared_any || self.config.is_masked())
+                && crate::streams::shareable(&self.config))
                 || (crate::streams::enabled() && builder::shared_view_supported(&self.config.url)))
     }
 
@@ -409,6 +412,13 @@ impl PipelineSupervisor {
             tracing::warn!(cam_id = %self.cam_id, attempt, "Reconnect attempt");
         }
         let shared = self.uses_hub();
+        if !shared && self.config.is_masked() {
+            // Its own connection would show the picture unmasked.
+            self.state = State::Error {
+                reason: crate::pipeline::UNMASKABLE_SOURCE.into(),
+            };
+            return;
+        }
         // A shared connection checks the camera itself.
         if !shared {
             if let Err(reason) = probe_source(&self.config.url) {

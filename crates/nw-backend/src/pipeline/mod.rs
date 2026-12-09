@@ -144,6 +144,12 @@ fn pull_probe_sample(
     }
 }
 
+/// Why a camera with privacy masks is not shown or captured on a path that
+/// would read it on a connection of its own (a local device, which NeuroWatch
+/// cannot share and so cannot mask).
+pub const UNMASKABLE_SOURCE: &str =
+    "This camera has privacy masks, and its source cannot be masked: it is not shown";
+
 /// Replace every URL in `input` with `[scheme source]`.
 ///
 /// The entire URL — scheme, authority (including any embedded credentials),

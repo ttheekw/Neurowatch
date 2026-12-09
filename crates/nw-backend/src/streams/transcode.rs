@@ -465,6 +465,10 @@ impl StreamHubs {
         cap_kbps: u32,
         sink: Arc<dyn TranscodeSink>,
     ) -> Result<TranscodeViewer, String> {
+        // With its privacy masks as configured now: a transcode opened with
+        // others is never joined (its cached pictures would be theirs).
+        let current = self.current(camera);
+        let camera = &current;
         let key = SourceKey::of(camera);
         let mut map = lock(&self.transcodes.map);
         if self.shutdown.load(Ordering::SeqCst) {
@@ -1105,7 +1109,7 @@ fn enum_nicks(element: &gstreamer::Element, name: &str) -> Vec<String> {
 }
 
 /// How an encoder's bit rate is held.
-enum Rate {
+pub(super) enum Rate {
     /// Nothing to adjust (the encoder's own constant / variable bit rate, or
     /// an encoder this does not know how to steer).
     None,
@@ -1114,7 +1118,7 @@ enum Rate {
     Qp(QpControl),
 }
 
-struct QpControl {
+pub(super) struct QpControl {
     qp: u32,
 }
 
@@ -1157,12 +1161,18 @@ fn apply_qp(encoder: &gstreamer::Element, qp: u32) {
 /// B-frames, constant (else variable) bit rate at `kbps`, a backstop
 /// keyframe interval. Properties it does not have are left alone.
 fn configure(encoder: &gstreamer::Element, kbps: u32) -> Rate {
+    configure_with_gop(encoder, kbps, BACKSTOP_GOP)
+}
+
+/// [`configure`] with a keyframe every `gop` pictures (a privacy-masked
+/// camera's stream, [`super::privacy`]).
+pub(super) fn configure_with_gop(encoder: &gstreamer::Element, kbps: u32, gop: u32) -> Rate {
     let factory = encoder
         .factory()
         .map(|factory| factory.name().to_string())
         .unwrap_or_default();
     for name in ["key-int-max", "gop-size"] {
-        set_property(encoder, name, &BACKSTOP_GOP.to_string());
+        set_property(encoder, name, &gop.to_string());
     }
     for name in ["b-frames", "bframes"] {
         set_property(encoder, name, "0");
@@ -1177,7 +1187,7 @@ fn configure(encoder: &gstreamer::Element, kbps: u32) -> Rate {
             encoder,
             "extra-controls",
             &format!(
-                "controls,video_bitrate_mode=1,video_bitrate={},h264_i_frame_period={BACKSTOP_GOP}",
+                "controls,video_bitrate_mode=1,video_bitrate={},h264_i_frame_period={gop}",
                 u64::from(kbps) * 1000
             ),
         );
