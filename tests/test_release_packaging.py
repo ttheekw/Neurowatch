@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tomllib
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -399,6 +400,46 @@ def test_linux_packages_carry_the_logo_and_software_centre_description() -> None
     for size in sizes:
         assert f"$ICON_DIR/{size}x{size}/apps/neurowatch.png" in rpm
     assert "$ICON_DIR/scalable/apps/neurowatch.svg" in rpm and "$METAINFO" in rpm
+
+
+def _metainfo_bullets(xml: str) -> list[str]:
+    root = ET.fromstring(xml)
+    return [" ".join((li.text or "").split()) for li in root.iter("li")]
+
+
+def test_software_centre_description_matches_each_edition(tmp_path: Path) -> None:
+    """The free packages run up to 16 cameras, so their software centre listing
+    makes no camera limit claim. The same file ships in the Unlimited packages,
+    whose bullet the build turns into "Open source"."""
+    source = (ROOT / "scripts/installer/linux/neurowatch.metainfo.xml").read_text()
+    description = source[source.index("<description>") : source.index("</description>")]
+    assert "camera limit" not in description.lower()
+    assert "unlimited" not in description.lower()
+    assert "Free and open source" in _metainfo_bullets(source)
+
+    text = LINUX_SCRIPT.read_text()
+    match = re.search(
+        r'\n    unlimited\) BACKEND_FEATURES=\(.*\) METAINFO_EDITION=\(-e "([^"]+)"\) ;;\n',
+        text,
+    )
+    assert match, "the unlimited edition rewrites the metainfo bullet"
+    assert '"${METAINFO_EDITION[@]}"' in text
+    staged = tmp_path / "unlimited.metainfo.xml"
+    staged.write_text(source)
+    subprocess.run(["sed", "-i", "-e", match.group(1), str(staged)], check=True)
+    unlimited = staged.read_text()
+    bullets = _metainfo_bullets(unlimited)
+    assert "Open source" in bullets
+    assert not any("free" in b.lower() or "camera limit" in b.lower() for b in bullets)
+    if shutil.which("appstreamcli"):
+        for path in (ROOT / "scripts/installer/linux/neurowatch.metainfo.xml", staged):
+            result = subprocess.run(
+                ["appstreamcli", "validate", "--no-net", str(path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_linux_launcher_opens_the_ui_and_leaves_the_service_running() -> None:
