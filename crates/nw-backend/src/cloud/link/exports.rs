@@ -114,6 +114,8 @@ pub type SegmentLookup = Arc<
 pub struct ExportSource {
     pub service: Arc<ExportService>,
     pub segments: SegmentLookup,
+    /// Where each finished job is recorded (`crate::audit`); None in tests.
+    pub audit: Option<Arc<crate::audit::AuditLog>>,
 }
 
 fn valid_job(job: &ExportJob) -> bool {
@@ -437,14 +439,66 @@ fn cancelled() -> ExportProgress {
     }
 }
 
+/// How a portal export ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Outcome {
+    Delivered,
+    Failed(String),
+    Cancelled,
+}
+
+/// Run a portal export, then record how it ended in the audit log.
 async fn run_job(node: &CloudNode, source: &ExportSource, job: ExportJob) {
+    let (camera_id, start_ms, end_ms) = (job.camera_id.clone(), job.start_ms, job.end_ms);
+    let (export_id, timelapse) = (job.export_id.clone(), job.timelapse.is_some());
+    let outcome = run_job_steps(node, source, job).await;
+    let Some(audit) = &source.audit else {
+        return;
+    };
+    let mut details = json!({
+        "camera_id": camera_id,
+        "start_ms": start_ms,
+        "end_ms": end_ms,
+        "timelapse": timelapse,
+        "export_id": export_id,
+    });
+    match &outcome {
+        Outcome::Delivered => {}
+        Outcome::Failed(error) => {
+            details.set("error", json!(crate::audit::redact::scrub_text(error)));
+        }
+        Outcome::Cancelled => {
+            details.set("cancelled", json!(true));
+        }
+    }
+    audit.record(crate::audit::NewEntry::new(
+        &crate::audit::Caller::portal(),
+        crate::audit::Action::RecordingExported,
+        camera_id,
+        details,
+        outcome == Outcome::Delivered,
+    ));
+}
+
+/// How a local export that [`follow_local_job`] gave up on ended.
+fn local_outcome(service: &ExportService, local_id: &str) -> Outcome {
+    match service.status(local_id) {
+        Some(status) if status.state == "cancelled" => Outcome::Cancelled,
+        Some(status) => {
+            Outcome::Failed(status.error.unwrap_or_else(|| "The export failed.".into()))
+        }
+        None => Outcome::Failed("The export was lost.".into()),
+    }
+}
+
+async fn run_job_steps(node: &CloudNode, source: &ExportSource, job: ExportJob) -> Outcome {
     let export_id = job.export_id.clone();
     tracing::info!(export_id = %export_id, camera_id = %job.camera_id, "Web portal export started");
     let segments = match (source.segments)(job.camera_id.clone(), job.start_ms, job.end_ms).await {
         Ok(segments) => segments,
         Err(error) => {
-            report_final(node, &export_id, failed(error)).await;
-            return;
+            report_final(node, &export_id, failed(error.clone())).await;
+            return Outcome::Failed(error);
         }
     };
     let request = ExportRequest {
@@ -466,24 +520,26 @@ async fn run_job(node: &CloudNode, source: &ExportSource, job: ExportJob) {
         Ok(Ok(status)) => status,
         Ok(Err(error)) => {
             report_final(node, &export_id, failed(error.to_string())).await;
-            return;
+            return Outcome::Failed(error.to_string());
         }
         Err(_) => {
-            report_final(node, &export_id, failed("The export could not start.")).await;
-            return;
+            let error = "The export could not start.";
+            report_final(node, &export_id, failed(error)).await;
+            return Outcome::Failed(error.into());
         }
     };
     let local_id = started.job_id.clone();
     let done = match follow_local_job(node, source, &export_id, &local_id).await {
         Some(done) => done,
-        None => return,
+        None => return local_outcome(&source.service, &local_id),
     };
     let path = PathBuf::from(&done.path);
-    deliver(node, &export_id, &job, &done, &path).await;
+    let outcome = deliver(node, &export_id, &job, &done, &path).await;
     let _ = tokio::fs::remove_file(&path).await;
     if let Some(sidecar) = done.analytics_path {
         let _ = tokio::fs::remove_file(sidecar).await;
     }
+    outcome
 }
 
 /// Report the local job's progress until it ends; `Some` with its status
@@ -540,23 +596,20 @@ async fn deliver(
     job: &ExportJob,
     done: &ExportStatus,
     path: &Path,
-) {
+) -> Outcome {
     let size = done.size_bytes.unwrap_or(0);
     if size == 0 {
-        report_final(node, export_id, failed("The clip is empty.")).await;
-        return;
+        let error = "The clip is empty.";
+        report_final(node, export_id, failed(error)).await;
+        return Outcome::Failed(error.into());
     }
     if size > job.max_bytes {
-        report_final(
-            node,
-            export_id,
-            failed(format!(
-                "The clip is larger than {} MB; export a shorter one.",
-                job.max_bytes / 1_000_000
-            )),
-        )
-        .await;
-        return;
+        let error = format!(
+            "The clip is larger than {} MB; export a shorter one.",
+            job.max_bytes / 1_000_000
+        );
+        report_final(node, export_id, failed(error.clone())).await;
+        return Outcome::Failed(error);
     }
     let ready = ExportProgress {
         state: "ready",
@@ -570,16 +623,17 @@ async fn deliver(
     let reply = report(node, export_id, &ready).await;
     let Some(url) = reply.as_ref().and_then(|reply| reply.upload_url.clone()) else {
         if reply.is_some_and(|reply| reply.cancel) {
-            return;
+            return Outcome::Cancelled;
         }
-        report_final(node, export_id, failed("No upload address was given.")).await;
-        return;
+        let error = "No upload address was given.";
+        report_final(node, export_id, failed(error)).await;
+        return Outcome::Failed(error.into());
     };
     let (url, client) = match upload_client(&url, node.allows_loopback_http()).await {
         Ok(checked) => checked,
         Err(error) => {
             report_final(node, export_id, failed(error.to_string())).await;
-            return;
+            return Outcome::Failed(error.to_string());
         }
     };
     let sent = Arc::new(AtomicU64::new(0));
@@ -597,7 +651,7 @@ async fn deliver(
                 if report(node, export_id, &progress).await.is_some_and(|reply| reply.cancel) {
                     tracing::info!(export_id = %export_id, "Web portal export cancelled while uploading");
                     report_final(node, export_id, cancelled()).await;
-                    return;
+                    return Outcome::Cancelled;
                 }
             }
         }
@@ -615,10 +669,12 @@ async fn deliver(
                 },
             )
             .await;
+            Outcome::Delivered
         }
         Err(error) => {
             tracing::warn!(export_id = %export_id, %error, "Web portal export upload failed");
             report_final(node, export_id, failed(error.to_string())).await;
+            Outcome::Failed(error.to_string())
         }
     }
 }
@@ -1097,6 +1153,7 @@ mod run_tests {
                 };
                 Box::pin(async move { result })
             }),
+            audit: None,
         }
     }
 
@@ -1171,6 +1228,44 @@ mod run_tests {
         assert_eq!(fake.reports[0]["export_id"], ID);
         drop(fake);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_portal_export_is_audited_as_portal_when_it_ends() {
+        let fake = Shared::default();
+        let (node, dir) = linked(&fake_cloud(Arc::clone(&fake)).await);
+        let db = Arc::new(Mutex::new(crate::db::connection::open_in_memory().unwrap()));
+        let audit = Arc::new(crate::audit::AuditLog::new(Arc::clone(&db)));
+        let mut audited = source(Some("database busy"));
+        audited.audit = Some(Arc::clone(&audit));
+        run_job(&node, &audited, job(ID)).await;
+        audit.flush().await;
+        let entries = crate::audit::store::list(
+            &db.lock().unwrap(),
+            &crate::audit::store::Filter {
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(
+            (entry.actor.as_str(), entry.source.as_str()),
+            ("portal", "cloud")
+        );
+        assert_eq!(
+            (entry.action.as_str(), entry.target.as_str(), entry.result),
+            ("recording_exported", "cam-1", "failed")
+        );
+        let details: Value = serde_json::from_str(&entry.details).unwrap();
+        assert_eq!(details["error"], "database busy");
+        assert_eq!(details["export_id"], ID);
+        assert_eq!(
+            (details["start_ms"].as_i64(), details["end_ms"].as_i64()),
+            (Some(1_000), Some(61_000))
+        );
     }
 
     #[tokio::test]

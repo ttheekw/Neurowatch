@@ -42,6 +42,17 @@ Two-step sign-in for local accounts.
   when they save, so those users then sign in with their password alone.
   Desktop apps older than this version cannot sign in to an account that
   has it on; they show a message asking to update.
+- **Audit log of who did what.** Admins open **≡ → Audit Log…** to see
+  sign-ins (and failed ones), sign-outs, password changes, users added, changed
+  or removed, turning required sign-in on or off, settings changes with the old
+  and new value, cameras added, changed or removed, clips exported and events
+  deleted, each with the time, the user, the address of the computer it came
+  from (for connections from another computer) and whether it succeeded.
+  Passwords, logins, tokens and other secrets appear as `[redacted]`. Filter by
+  time, user, action and text, and export the entries as CSV. Entries cannot be
+  changed or deleted through NeuroWatch; they are kept 90 days (set it in
+  **Settings → Recording → Audit log**) and at most 100,000 entries, the oldest
+  going first.
 
 ## 0.2.4 (2026-12-05)
 

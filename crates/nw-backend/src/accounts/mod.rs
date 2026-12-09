@@ -55,6 +55,9 @@ const FAILURES: u32 = 5;
 /// [`MAX_LOCKOUT`].
 const LOCKOUT: Duration = Duration::from_secs(30);
 const MAX_LOCKOUT: Duration = Duration::from_secs(15 * 60);
+/// How a refused sign-in during a wait begins (the audit log tells a
+/// lockout from a wrong password by it).
+pub(crate) const LOCKED_OUT_PREFIX: &str = "too many wrong attempts";
 /// Failures of names nobody has share one counter, so the table never holds
 /// more than the users plus this.
 const UNKNOWN_NAMES: &str = "";
@@ -374,7 +377,7 @@ impl Failures {
 
 fn waiting(left: Duration) -> String {
     format!(
-        "too many wrong attempts; wait {} seconds and try again",
+        "{LOCKED_OUT_PREFIX}; wait {} seconds and try again",
         left.as_secs().max(1)
     )
 }

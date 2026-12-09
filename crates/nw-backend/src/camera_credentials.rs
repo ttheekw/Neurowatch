@@ -17,7 +17,7 @@ fn userinfo(url: &str) -> Option<Range<usize>> {
     Some(start..at + 1)
 }
 
-fn without_userinfo(url: &str) -> String {
+pub(crate) fn without_userinfo(url: &str) -> String {
     let Some(range) = userinfo(url) else {
         return url.to_owned();
     };

@@ -362,3 +362,32 @@ async fn config_get_never_carries_two_step_data() {
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_file(path);
 }
+
+#[tokio::test]
+async fn audit_methods_are_admin_only() {
+    let (state, handler, path) = security_handler("audit-admin-only");
+    let admin = security_login(&handler, "admin").await;
+    for (user, role) in [("viewer", "viewer"), ("operator", "operator")] {
+        let token = security_login(&handler, user).await;
+        for method in ["audit.list", "audit.export"] {
+            let denied = security_call(&handler, &token, method, json!({})).await;
+            assert_eq!(denied["error"]["code"], NOT_ALLOWED, "{method}: {denied}");
+            assert_eq!(
+                denied["error"]["message"],
+                format!("Your account ({role}) may not do this")
+            );
+        }
+    }
+    let listed = security_call(&handler, &admin, "audit.list", json!({})).await;
+    let exported = security_call(&handler, &admin, "audit.export", json!({})).await;
+    state.write().await.stop_all();
+    let _ = std::fs::remove_file(&path);
+    let actions: Vec<_> = listed["result"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["action"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(actions.iter().filter(|a| *a == "sign_in_ok").count(), 3);
+    assert!(exported["result"]["csv"].as_str().unwrap().starts_with("id,time_utc,"));
+}

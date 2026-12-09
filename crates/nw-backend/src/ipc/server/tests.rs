@@ -74,6 +74,7 @@ impl Fixture {
             metrics.handle(),
             transport,
             token,
+            None,
         ));
         client.write_all(input).await.unwrap();
         client.shutdown().await.unwrap();

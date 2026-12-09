@@ -209,6 +209,8 @@ async fn run() -> anyhow::Result<()> {
             // Old events: every 10 minutes is plenty.
             if passes.is_multiple_of(20) {
                 events::prune_old(&retention_state).await;
+                // The audit log: past its retention, or over its cap.
+                crate::audit::prune_old(&retention_state).await;
                 // Exported clips older than the user asked to keep.
                 let keep_days = retention_state.read().await.config.exports.keep_days;
                 let _ = tokio::task::spawn_blocking(move || {
@@ -395,10 +397,11 @@ async fn run() -> anyhow::Result<()> {
     // One camera-search service for every client: they share its result
     // cache and its one-search-at-a-time limit.
     let discovery = Arc::new(discovery::DiscoveryService::new());
-    let (exports, overlays, backup) = {
+    let (exports, audit, overlays, backup) = {
         let st = state.read().await;
         (
             Arc::clone(&st.exports),
+            Arc::clone(&st.audit),
             Arc::clone(&st.plugins.overlays),
             Arc::clone(&st.backup),
         )
@@ -409,6 +412,7 @@ async fn run() -> anyhow::Result<()> {
         stats: Arc::clone(&aggregator),
         discovery: Arc::clone(&discovery),
         exports,
+        audit,
         overlays,
         backup,
         config_path: config_path.clone(),
@@ -471,6 +475,8 @@ async fn run() -> anyhow::Result<()> {
     // Recordings are finished: close any camera connection still open.
     state.read().await.streams.shutdown();
     state.read().await.events.flush();
+    let audit = Arc::clone(&state.read().await.audit);
+    audit.flush().await;
 
     tracing::info!("Neurowatch backend stopped");
     if ipc_failed.load(std::sync::atomic::Ordering::SeqCst) {

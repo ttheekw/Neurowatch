@@ -46,6 +46,8 @@ pub struct Services {
     pub discovery: Arc<DiscoveryService>,
     /// Clip export jobs, shared by every client.
     pub exports: Arc<crate::export::ExportService>,
+    /// The audit log (`AppState::audit`): the portal's clip exports.
+    pub audit: Arc<crate::audit::AuditLog>,
     /// Analytics plugins' drawings, sent to browsers watching a camera live.
     pub overlays: Arc<crate::plugin_host::OverlayStore>,
     /// Cloud Backup's status, shared with health events and `system.status`
@@ -197,6 +199,7 @@ fn start(cloud: Cloud, services: Services) -> RunningCloud {
         stats: aggregator,
         discovery,
         exports: export_service,
+        audit,
         overlays,
         backup: backup_status,
         config_path,
@@ -494,6 +497,7 @@ fn start(cloud: Cloud, services: Services) -> RunningCloud {
     scheduler = scheduler.with_exports(link::ExportSource {
         service: Arc::clone(&export_service),
         segments,
+        audit: Some(audit),
     });
     {
         let publisher = Arc::clone(&publisher);
@@ -661,8 +665,9 @@ mod tests {
         );
         let cloud = Cloud::new();
         cloud.prepare(&mut app);
-        let (exports, overlays, backup) = (
+        let (exports, audit, overlays, backup) = (
             Arc::clone(&app.exports),
+            Arc::clone(&app.audit),
             Arc::clone(&app.plugins.overlays),
             Arc::clone(&app.backup),
         );
@@ -690,6 +695,7 @@ mod tests {
             stats,
             discovery: Arc::new(DiscoveryService::new()),
             exports,
+            audit,
             overlays,
             backup,
             config_path,

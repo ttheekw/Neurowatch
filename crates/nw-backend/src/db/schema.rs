@@ -191,6 +191,29 @@ pub fn apply_migrations(conn: &rusqlite::Connection) -> anyhow::Result<()> {
         conn.execute_batch("ALTER TABLE events ADD COLUMN detection INTEGER NOT NULL DEFAULT 0;")?;
     }
     conn.execute_batch("INSERT OR IGNORE INTO schema_version VALUES (12);")?;
+
+    // ── Schema version 13: audit log ─────────────────────────────────
+    // Who did what (`crate::audit`). Append-only: a trigger refuses every
+    // UPDATE, and only retention pruning deletes (oldest first). AUTOINCREMENT
+    // keeps ids increasing and never reused after pruning. Older versions
+    // open the database unchanged and leave the table unused.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS audit_log (
+             id      INTEGER PRIMARY KEY AUTOINCREMENT,
+             ts      INTEGER NOT NULL,
+             actor   TEXT    NOT NULL,
+             source  TEXT    NOT NULL DEFAULT '',
+             action  TEXT    NOT NULL,
+             target  TEXT    NOT NULL DEFAULT '',
+             details TEXT    NOT NULL DEFAULT '',
+             ok      INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log (ts);
+         CREATE TRIGGER IF NOT EXISTS audit_log_append_only BEFORE UPDATE ON audit_log
+             BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
+         INSERT OR IGNORE INTO schema_version VALUES (13);",
+    )
+    .context("Failed to apply DB migrations v13")?;
     Ok(())
 }
 
@@ -248,7 +271,45 @@ mod tests {
         let version: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 12);
+        assert_eq!(version, 13);
+    }
+
+    #[test]
+    fn audit_table_is_added_to_an_existing_database_and_reapplying_is_harmless() {
+        let conn = Connection::open_in_memory().unwrap();
+        apply_migrations(&conn).unwrap();
+        // A database from the version before: everything but the audit log.
+        conn.execute_batch(
+            "DROP TABLE audit_log;
+             DELETE FROM schema_version WHERE version = 13;
+             INSERT INTO events (ts, event_type) VALUES (1, 'motion');",
+        )
+        .unwrap();
+        apply_migrations(&conn).unwrap();
+        apply_migrations(&conn).unwrap();
+        assert!(has_column(&conn, "audit_log", "actor"));
+        assert!(has_column(&conn, "audit_log", "details"));
+        let events: i64 = conn
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(events, 1, "existing rows are kept");
+        conn.execute(
+            "INSERT INTO audit_log (ts, actor, action, ok) VALUES (5, 'ann', 'sign_in_ok', 1)",
+            [],
+        )
+        .unwrap();
+        let refused = conn.execute("UPDATE audit_log SET actor = 'bob'", []);
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("the audit log is append-only"),
+            "entries cannot be edited"
+        );
+        let actor: String = conn
+            .query_row("SELECT actor FROM audit_log", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(actor, "ann");
     }
 
     #[test]
