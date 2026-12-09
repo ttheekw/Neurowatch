@@ -1490,6 +1490,38 @@ def test_background_portal_answers_in_plain_words() -> None:
 
 
 @_linux_only
+def test_background_portal_never_starts_a_session_bus_of_its_own(tmp_path, monkeypatch) -> None:
+    """With no bus to connect to, D-Bus would run ``dbus-launch`` to start one
+    (which can wait on X11): the portal call says so at once instead."""
+    import socket
+
+    from neurowatch.service.background_portal import (
+        BackgroundPortalError,
+        has_session_bus,
+        request_background,
+    )
+
+    runtime = tmp_path / "run"
+    runtime.mkdir()
+    assert not has_session_bus({})
+    assert not has_session_bus({"XDG_RUNTIME_DIR": str(runtime)})
+    (runtime / "bus").write_text("not a socket")
+    assert not has_session_bus({"XDG_RUNTIME_DIR": str(runtime)})
+    assert not has_session_bus({"DBUS_SESSION_BUS_ADDRESS": "autolaunch:"})
+    assert has_session_bus({"DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"})
+    assert has_session_bus({"DBUS_SESSION_BUS_ADDRESS": "autolaunch:;unix:path=/x/bus"})
+    (runtime / "bus").unlink()
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(runtime / "bus"))
+        assert has_session_bus({"XDG_RUNTIME_DIR": str(runtime)})
+
+    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "missing"))
+    with pytest.raises(BackgroundPortalError, match="there is no desktop session bus"):
+        request_background(autostart=True, commandline=["neurowatch-ui"], timeout=1)
+
+
+@_linux_only
 def test_background_portal_without_a_session_bus_says_so(tmp_path) -> None:
     code = (
         "from neurowatch.service.background_portal import BackgroundPortalError,"

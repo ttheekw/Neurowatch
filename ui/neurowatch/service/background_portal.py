@@ -12,8 +12,11 @@ thread) up to a time limit.
 
 from __future__ import annotations
 
+import os
 import secrets
-from collections.abc import Sequence
+import stat
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 PORTAL_SERVICE = "org.freedesktop.portal.Desktop"
 PORTAL_PATH = "/org/freedesktop/portal/desktop"
@@ -38,6 +41,25 @@ def request_path(unique_name: str, token: str) -> str:
     return f"{PORTAL_PATH}/request/{sender}/{token}"
 
 
+def has_session_bus(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether there is a desktop session bus to connect to, judged without
+    connecting. With no bus address set and no ``$XDG_RUNTIME_DIR/bus``
+    socket, D-Bus would otherwise "autolaunch" a bus of its own (running
+    ``dbus-launch``), which can wait on X11 and leaves a stray bus behind."""
+    env = os.environ if environ is None else environ
+    address = env.get("DBUS_SESSION_BUS_ADDRESS", "")
+    entries = [entry.strip() for entry in address.split(";") if entry.strip()]
+    if entries:
+        return any(not entry.startswith("autolaunch:") for entry in entries)
+    runtime = env.get("XDG_RUNTIME_DIR", "")
+    if not runtime:
+        return False
+    try:
+        return stat.S_ISSOCK((Path(runtime) / "bus").stat().st_mode)
+    except OSError:
+        return False
+
+
 def response_problem(code: int, results: dict, autostart: bool) -> str | None:
     """Why a ``Response`` means the request did not do what was asked, or None."""
     if code == 1:
@@ -60,6 +82,8 @@ def request_background(
     to stop doing so. Returns once the desktop agreed; raises
     ``BackgroundPortalError`` when the portal is missing, fails, refuses or
     does not answer in ``timeout`` seconds."""
+    if not has_session_bus():
+        raise BackgroundPortalError("there is no desktop session bus")
     from PySide6.QtCore import SLOT, QCoreApplication, QEventLoop, QObject, QTimer, Slot
     from PySide6.QtDBus import QDBusConnection, QDBusMessage
 
