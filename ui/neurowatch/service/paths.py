@@ -32,6 +32,15 @@ def is_frozen() -> bool:
     return bool(getattr(sys, "frozen", False))
 
 
+def in_flatpak(
+    environ: Mapping[str, str] | None = None, info: Path = Path("/.flatpak-info")
+) -> bool:
+    """Running inside a Flatpak sandbox: Flatpak sets ``FLATPAK_ID`` and
+    mounts ``/.flatpak-info`` in every sandbox it starts."""
+    env = os.environ if environ is None else environ
+    return bool(env.get("FLATPAK_ID")) or info.is_file()
+
+
 def source_root() -> Path | None:
     """The source checkout this package runs from (development mode), or None.
 

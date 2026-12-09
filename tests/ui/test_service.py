@@ -1299,3 +1299,212 @@ def test_login_runtime_dir_is_only_the_users_own(tmp_path) -> None:
     assert login_runtime_dir(uid, root=tmp_path) == tmp_path / str(uid)
     (tmp_path / str(uid + 1)).mkdir()
     assert login_runtime_dir(uid + 1, root=tmp_path) is None, "owned by someone else"
+
+
+# -- start at sign-in under Flatpak -----------------------------------------
+# Inside a Flatpak sandbox the XDG autostart folder is the sandbox's own, which
+# the desktop session never reads: the desktop's Background portal registers
+# the command on the host instead.
+
+
+class FakePortal:
+    """Records Background portal requests; refuses them with ``error``."""
+
+    def __init__(self, error: str | None = None) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.error = error
+
+    def __call__(self, **request: Any) -> None:
+        self.calls.append(request)
+        if self.error is not None:
+            from neurowatch.service.background_portal import BackgroundPortalError
+
+            raise BackgroundPortalError(self.error)
+
+
+def _flatpak_controller(tmp_path, portal: FakePortal, *, flatpak: bool = True):
+    backend = FakeBackend()
+    items = LoginItems(
+        autostart_dir=tmp_path / "autostart",
+        flatpak=flatpak,
+        portal=portal,
+        record=tmp_path / "record" / "start-at-sign-in.json",
+    )
+    controller = ServiceController(
+        # No user manager inside the sandbox.
+        systemd=SystemdUser(runner=FakeSystemctl(available=False), unit_dir=tmp_path / "units"),
+        login_items=items,
+        spawn=lambda command, _log: backend.started(command.env["NW_HEADLESS"] == "1"),
+        status=backend.status,
+        shutdown=backend.shutdown,
+        sleep=lambda _s: None,
+    )
+    return controller, items
+
+
+def test_in_flatpak_detects_the_sandbox(tmp_path) -> None:
+    from neurowatch.service.paths import in_flatpak
+
+    info = tmp_path / ".flatpak-info"
+    assert not in_flatpak({}, info)
+    assert in_flatpak({"FLATPAK_ID": "org.example.NeuroWatch"}, info)
+    info.write_text("[Application]\n")
+    assert in_flatpak({}, info)
+
+
+def test_flatpak_start_at_sign_in_asks_the_desktop_with_the_same_command(
+    tmp_path, packaged
+) -> None:
+    from neurowatch.service.manager import shown_startup_prefs
+    from neurowatch.service.startup import StartupPrefs, load_prefs
+
+    # What the XDG autostart entry runs outside Flatpak.
+    plain, _ = _flatpak_controller(tmp_path / "plain", FakePortal(), flatpak=False)
+    assert plain.apply_startup(StartupPrefs(at_login=True)) == []
+    plain_entry = (tmp_path / "plain" / "autostart" / "neurowatch-tray.desktop").read_text()
+
+    portal = FakePortal()
+    controller, items = _flatpak_controller(tmp_path, portal)
+
+    assert controller.apply_startup(StartupPrefs(at_login=True)) == []
+    [request] = portal.calls
+    assert request["autostart"] is True
+    assert tray_desktop_entry(request["commandline"]) == plain_entry, "same command"
+    assert not (tmp_path / "autostart").exists(), "no autostart file inside the sandbox"
+    assert controller.starts_at_login()
+    assert shown_startup_prefs(load_prefs(), items).at_login
+
+    # Opening the window instead of the tray changes the registered command.
+    assert controller.apply_startup(StartupPrefs(at_login=True, open_window=True)) == []
+    assert "neurowatch.tray" not in portal.calls[-1]["commandline"]
+
+    assert controller.apply_startup(StartupPrefs(at_login=False)) == []
+    assert portal.calls[-1] == {"autostart": False}
+    assert not controller.starts_at_login()
+    assert not shown_startup_prefs(load_prefs(), items).at_login
+    assert not (tmp_path / "autostart").exists()
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "it was refused",
+        "the desktop's background portal is not available (no such interface)",
+        "the desktop did not answer",
+    ],
+)
+def test_flatpak_start_at_sign_in_not_allowed_shows_off_and_says_why(
+    tmp_path, packaged, reason
+) -> None:
+    from neurowatch.service.manager import shown_startup_prefs
+    from neurowatch.service.startup import StartupPrefs, load_prefs
+
+    controller, items = _flatpak_controller(tmp_path, FakePortal(error=reason))
+
+    problems = controller.apply_startup(StartupPrefs(at_login=True))
+
+    assert problems == [f"Could not turn on starting at sign-in: {reason}."]
+    assert not load_prefs().at_login, "saved as off"
+    assert not shown_startup_prefs(load_prefs(), items).at_login, "Settings shows it off"
+    assert not controller.starts_at_login()
+    assert not (tmp_path / "autostart").exists()
+
+
+def test_flatpak_turning_off_refused_keeps_it_shown_on(tmp_path, packaged) -> None:
+    from neurowatch.service.manager import shown_startup_prefs
+    from neurowatch.service.startup import StartupPrefs, load_prefs
+
+    portal = FakePortal()
+    controller, items = _flatpak_controller(tmp_path, portal)
+    assert controller.apply_startup(StartupPrefs(at_login=True)) == []
+
+    portal.error = "the desktop did not answer"
+    [problem] = controller.apply_startup(StartupPrefs(at_login=False))
+
+    assert problem == "Could not turn off starting at sign-in: the desktop did not answer."
+    assert load_prefs().at_login and shown_startup_prefs(load_prefs(), items).at_login
+    assert controller.starts_at_login()
+
+
+def test_flatpak_opening_the_app_does_not_ask_the_desktop(tmp_path, packaged) -> None:
+    """Every launch registers what starts at sign-in; under Flatpak the desktop
+    may ask the user, so a launch only refreshes what they already turned on."""
+    from neurowatch.service.manager import shown_startup_prefs
+    from neurowatch.service.startup import StartupPrefs, load_prefs
+
+    portal = FakePortal()
+    controller, items = _flatpak_controller(tmp_path, portal)
+
+    assert controller.ensure_running(autostart=True)
+    assert portal.calls == []
+    assert not shown_startup_prefs(load_prefs(), items).at_login, "off until turned on"
+
+    assert controller.apply_startup(StartupPrefs(at_login=True)) == []
+    assert controller.ensure_running(autostart=True)
+    assert len(portal.calls) == 1, "already registered with this command"
+
+
+def test_flatpak_cli_install_refused_says_why(tmp_path, packaged, capsys) -> None:
+    controller, _ = _flatpak_controller(tmp_path, FakePortal(error="it was refused"))
+
+    assert cli.main(["install"], controller=controller) == 1
+    assert "error: it was refused" in capsys.readouterr().err
+    assert cli.main(["status"], controller=controller) == 3
+    assert "starts at login: no" in capsys.readouterr().out
+
+
+def test_outside_flatpak_the_portal_is_never_asked(tmp_path) -> None:
+    from neurowatch.service.manager import shown_startup_prefs
+    from neurowatch.service.startup import StartupPrefs
+
+    portal = FakePortal(error="must not be asked")
+    record = tmp_path / "record.json"
+    items = LoginItems(
+        autostart_dir=tmp_path / "autostart", flatpak=False, portal=portal, record=record
+    )
+    argv = ["/opt/neurowatch/neurowatch-ui", "--tray"]
+
+    items.install(argv)
+    assert (tmp_path / "autostart" / "neurowatch-tray.desktop").read_text() == (
+        tray_desktop_entry(argv)
+    )
+    assert items.installed()
+    items.uninstall()
+    assert not items.installed()
+    assert portal.calls == [] and not record.exists()
+    prefs = StartupPrefs(at_login=True, open_window=True)
+    assert shown_startup_prefs(prefs, items) == prefs
+
+
+def test_background_portal_answers_in_plain_words() -> None:
+    from neurowatch.service.background_portal import request_path, response_problem
+
+    assert request_path(":1.42", "neurowatch_ab") == (
+        "/org/freedesktop/portal/desktop/request/1_42/neurowatch_ab"
+    )
+    assert response_problem(0, {"autostart": True}, True) is None
+    assert response_problem(0, {}, False) is None
+    assert response_problem(0, {"autostart": False}, True) == "the desktop did not allow it"
+    assert response_problem(1, {}, True) == "it was refused"
+    assert response_problem(2, {}, True) == "the desktop could not complete the request"
+
+
+@_linux_only
+def test_background_portal_without_a_session_bus_says_so(tmp_path) -> None:
+    code = (
+        "from neurowatch.service.background_portal import BackgroundPortalError,"
+        " request_background\n"
+        "try:\n"
+        "    request_background(autostart=True, commandline=['neurowatch-ui'], timeout=1)\n"
+        "except BackgroundPortalError as error:\n"
+        "    print(error)\n"
+    )
+    env = {
+        **os.environ,
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={tmp_path}/no-bus",
+        "QT_QPA_PLATFORM": "offscreen",
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60
+    )
+    assert result.stdout.strip() == "there is no desktop session bus", result.stderr

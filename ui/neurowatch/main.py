@@ -82,7 +82,7 @@ from neurowatch.models.video_decoder import DRIVER_MISSING_TITLE, restart_reply
 from neurowatch.models.wall_layout import Placement, square_grid
 from neurowatch.models.window_session import saved_windows
 from neurowatch.service.leftovers import clean_portable_copy, leftovers_message
-from neurowatch.service.manager import ServiceController
+from neurowatch.service.manager import ServiceController, shown_startup_prefs
 from neurowatch.service.paths import service_endpoint
 from neurowatch.service.startup import StartupPrefs, load_prefs
 from neurowatch.theme import app_icon, apply_app_theme, icon_path
@@ -2346,7 +2346,7 @@ class MainWindow(QMainWindow):
         if self._settings_worker is not None and self._settings_worker.isRunning():
             show_message(self, "Settings", "Settings are still being saved.")
             return
-        startup = load_prefs()
+        startup = shown_startup_prefs(load_prefs())
         dlg = SettingsDialog(
             self._config,
             self,
