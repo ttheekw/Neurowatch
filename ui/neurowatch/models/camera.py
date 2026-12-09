@@ -7,6 +7,8 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from neurowatch.models.privacy import valid_masks
+
 
 def connection_status(state: str) -> str:
     """Map pipeline readiness to connectivity without changing the IPC contract.
@@ -115,6 +117,11 @@ class CameraConfig:
     # Streams the recorder keeps decoding for analytics plugins whether or not
     # a desktop shows them: "main", "sub" or a stream id.
     always_decode: list[str] = field(default_factory=list)
+    # Areas blacked out of everything the recorder shows and records
+    # (``models.privacy``). Sent only once edited (``privacy_masks_edited``):
+    # a copy of the camera from before another change never undoes it.
+    privacy_masks: list[dict[str, Any]] = field(default_factory=list)
+    privacy_masks_edited: bool = False
 
     def stream_options(self) -> list[CameraStream]:
         """Streams a viewer may pick; main and sub for a camera without a list."""
@@ -155,6 +162,8 @@ class CameraConfig:
             d.pop("motion", None)
         if d.get("onvif") is None:
             d.pop("onvif", None)
+        if not d.pop("privacy_masks_edited"):
+            d.pop("privacy_masks", None)
         return d
 
     @classmethod
@@ -171,6 +180,8 @@ class CameraConfig:
             obj.motion = copy.deepcopy(motion)
         if isinstance(onvif, dict):
             obj.onvif = dict(onvif)
+        obj.privacy_masks = valid_masks(d.get("privacy_masks"))
+        obj.privacy_masks_edited = False
         always = d.get("always_decode")
         obj.always_decode = (
             [item for item in always if isinstance(item, str)] if isinstance(always, list) else []

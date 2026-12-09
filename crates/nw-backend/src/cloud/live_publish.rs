@@ -161,7 +161,7 @@ impl LiveSourceOpener for CameraLiveSourceOpener {
         representation: Representation,
         units: Arc<EncodedSubmitter>,
     ) -> Result<Box<dyn LiveSourceRun>, PublishError> {
-        if crate::streams::enabled() {
+        if crate::streams::enabled() || self.masked(camera_id) {
             return self.open_shared(camera_id, representation, units, None);
         }
         // Called from the runtime, so the config is only peeked at; the
@@ -224,7 +224,7 @@ impl LiveSourceOpener for CameraLiveSourceOpener {
         units: Arc<EncodedSubmitter>,
         max_bitrate_kbps: u32,
     ) -> Result<Box<dyn LiveSourceRun>, PublishError> {
-        if crate::streams::enabled() {
+        if crate::streams::enabled() || self.masked(camera_id) {
             return self.open_shared(camera_id, representation, units, Some(max_bitrate_kbps));
         }
         self.open(camera_id, representation, units)
@@ -232,6 +232,19 @@ impl LiveSourceOpener for CameraLiveSourceOpener {
 }
 
 impl CameraLiveSourceOpener {
+    /// Whether the camera has privacy masks (so only its shared connection,
+    /// which masks it, may be read), or might: when the configuration cannot
+    /// be read now, `false`, and the dedicated source checks again.
+    fn masked(&self, camera_id: &str) -> bool {
+        self.state.try_read().is_ok_and(|state| {
+            state
+                .config
+                .cameras
+                .iter()
+                .any(|camera| camera.id == camera_id && camera.is_masked())
+        })
+    }
+
     fn open_shared(
         &self,
         camera_id: &str,
@@ -661,6 +674,19 @@ impl DedicatedSource {
         self.stop.load(Ordering::Relaxed)
     }
 
+    /// Whether the camera has privacy masks now: added while this connection
+    /// of its own, which does not mask, was running. While the settings are
+    /// being changed it is not known yet, and asked again on the next turn.
+    fn masked_now(&self) -> bool {
+        self.state.try_read().is_ok_and(|state| {
+            state
+                .config
+                .cameras
+                .iter()
+                .any(|camera| camera.id == self.camera_id && camera.is_masked())
+        })
+    }
+
     fn run(self) {
         tracing::info!(
             cam_id = %self.camera_id,
@@ -734,6 +760,10 @@ impl DedicatedSource {
             Ok(found) => found,
             Err(error) => return Attempt::GaveUp(error),
         };
+        if camera.is_masked() {
+            // A connection of its own would forward the picture unmasked.
+            return Attempt::GaveUp(PublishError::UnsupportedSource);
+        }
         let Some((description, live)) = encoded::source_description(&camera) else {
             return Attempt::GaveUp(PublishError::UnsupportedSource);
         };
@@ -795,6 +825,9 @@ impl DedicatedSource {
         loop {
             if self.stopped() {
                 return Attempt::Stopped;
+            }
+            if self.masked_now() {
+                return Attempt::GaveUp(PublishError::UnsupportedSource);
             }
             let count = delivered.load(Ordering::Relaxed);
             if count != last_count {
@@ -1339,6 +1372,44 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(first.keyframe);
+    }
+
+    /// A browser session on a connection of its own (`NW_STREAM_HUB=0`)
+    /// ends when privacy masks are added to its camera while it runs: that
+    /// connection would go on forwarding the picture unmasked.
+    #[test]
+    fn a_dedicated_source_ends_when_masks_are_added_while_it_runs() {
+        gstreamer::init().unwrap();
+        if gstreamer::ElementFactory::find("x264enc").is_none() {
+            eprintln!("skipping: x264enc is not installed to make the camera file");
+            return;
+        }
+        let fixture = CameraFile::new(1500);
+        let state = state_with(vec![file_camera(&fixture)]);
+        let (units, feed) = channel();
+        let source = DedicatedSource {
+            state: Arc::clone(&state),
+            codecs: Arc::new(StreamCodecs::default()),
+            camera_id: "cam-1".into(),
+            representation: Representation::Main,
+            units,
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let running = std::thread::spawn(move || source.attempt());
+        let rt = runtime();
+        let first = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), feed.next()).await })
+            .unwrap();
+        assert!(first.is_some(), "the camera is forwarded");
+        state.blocking_write().config.cameras[0].privacy_masks =
+            vec![nw_core::privacy::PrivacyMask::rect(0.0, 0.0, 0.5, 0.5)];
+        let masked_at = Instant::now();
+        let outcome = running.join().unwrap();
+        assert!(
+            matches!(outcome, Attempt::GaveUp(PublishError::UnsupportedSource)),
+            "it ends for good"
+        );
+        assert!(masked_at.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

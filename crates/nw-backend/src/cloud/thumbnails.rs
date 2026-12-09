@@ -68,9 +68,10 @@ impl KeyframeStore {
         }
     }
 
+    /// Forgets the camera's keyframes under any of its masks too.
     pub fn forget(&self, camera_id: &str) {
         if let Ok(mut latest) = self.latest.lock() {
-            latest.remove(camera_id);
+            latest.retain(|key, _| !crate::streams::privacy::cache_id_of(key, camera_id));
         }
     }
 
@@ -123,7 +124,8 @@ impl Thumbnails {
         camera: &CameraConfig,
         streams: &crate::streams::StreamHubs,
     ) -> Option<String> {
-        if let Some((caps, buffer)) = self.keyframes.latest(&camera.id) {
+        let cache_id = crate::streams::privacy::picture_cache_id(camera);
+        if let Some((caps, buffer)) = self.keyframes.latest(&cache_id) {
             let decoded = self
                 .decode_capped(move || decode_keyframe(&caps, &buffer))
                 .await;
@@ -140,6 +142,12 @@ impl Thumbnails {
             .await;
         if decoded.is_some() {
             return decoded;
+        }
+        if camera.is_masked() {
+            // The camera's own picture and a connection of its own would
+            // both be unmasked: a masked camera's thumbnail comes from its
+            // shared connection or not at all.
+            return None;
         }
         if let Some(jpeg) = self.snapshots.fetch(camera).await {
             return Some(jpeg);

@@ -38,12 +38,16 @@ const BACKOFF: [Duration; 4] = [
 pub struct AlwaysDecoder {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// The privacy masks of the connection it decodes
+    /// ([`super::privacy::mask_key`]).
+    masks: String,
 }
 
 impl AlwaysDecoder {
     /// Decode `source` (a camera whose `url` is the chosen stream) until dropped.
     pub fn start(hubs: StreamHubs, source: CameraConfig, label: String) -> std::io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
+        let masks = super::privacy::mask_key(&source);
         let thread = {
             let stop = Arc::clone(&stop);
             std::thread::Builder::new()
@@ -53,7 +57,13 @@ impl AlwaysDecoder {
         Ok(Self {
             stop,
             thread: Some(thread),
+            masks,
         })
+    }
+
+    /// Whether it decodes `source`'s stream with `source`'s privacy masks.
+    pub fn masks_match(&self, source: &CameraConfig) -> bool {
+        self.masks == super::privacy::mask_key(source)
     }
 }
 

@@ -242,6 +242,9 @@ impl AppState {
     /// Start (or restart) a camera: its ingest, and its desktop view if a
     /// desktop UI shows it. Used when a camera is added or its config changed.
     pub fn spawn_supervisor(&mut self, cam: &CameraConfig) {
+        // First: whatever reads the camera from now on is masked as it is
+        // configured now, and connections masked otherwise are closed.
+        self.streams.set_privacy_masks(&cam.id, &cam.privacy_masks);
         self.restart_ingest(cam);
         if self.desired_views().contains(&cam.id) {
             self.spawn_view(cam);
@@ -604,7 +607,8 @@ impl AppState {
     // -- streams decoded for plugins ------------------------------------------------
 
     /// Keep decoding exactly the streams cameras ask for (`always_decode`):
-    /// start the missing, stop the unwanted, restart one whose URL changed.
+    /// start the missing, stop the unwanted, restart one whose URL or
+    /// privacy masks changed.
     /// Cheap when nothing changed (run every second).
     pub fn reconcile_always_decoders(&mut self) {
         let mut wanted: HashMap<(CameraId, String), CameraConfig> = HashMap::new();
@@ -631,7 +635,11 @@ impl AppState {
         let stale: Vec<(CameraId, String)> = self
             .always_decoders
             .iter()
-            .filter(|(key, (url, _))| wanted.get(*key).is_none_or(|source| &source.url != url))
+            .filter(|(key, (url, decoder))| {
+                wanted
+                    .get(*key)
+                    .is_none_or(|source| &source.url != url || !decoder.masks_match(source))
+            })
             .map(|(key, _)| key.clone())
             .collect();
         // Views of a camera whose always-on decoding changes are rebuilt below:

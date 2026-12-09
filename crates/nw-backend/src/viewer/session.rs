@@ -102,9 +102,13 @@ impl ViewerSession {
             camera_id: camera.id.clone(),
             class: PipelineErrorClass::Build,
         };
+        // A camera with privacy masks is only ever read through its shared
+        // connection, which masks it.
+        let masked = camera.is_masked();
         let subscription = match hubs.filter(|_| {
-            crate::streams::enabled()
-                && crate::pipeline::builder::shared_view_supported(&camera.url)
+            (crate::streams::enabled()
+                && crate::pipeline::builder::shared_view_supported(&camera.url))
+                || (masked && crate::streams::shareable(camera))
         }) {
             Some(hubs) => Some(
                 hubs.subscribe(
@@ -114,6 +118,10 @@ impl ViewerSession {
                 )
                 .map_err(|_| build_error())?,
             ),
+            None if masked => {
+                tracing::warn!(cam_id = %camera.id, "{}", crate::pipeline::UNMASKABLE_SOURCE);
+                return Err(build_error());
+            }
             None => None,
         };
         let pipeline_str = if subscription.is_some() {
@@ -183,9 +191,27 @@ impl ViewerSession {
         })
     }
 
-    #[allow(dead_code)]
     pub fn camera_id(&self) -> &str {
         &self.camera_id
+    }
+
+    /// A session of `camera_id` that shows nothing (tests of the registry).
+    #[cfg(test)]
+    pub(crate) fn idle(id: &str, camera_id: &str) -> Self {
+        gstreamer::init().unwrap();
+        let pipeline = gstreamer::Pipeline::new();
+        let videosink = gstreamer::ElementFactory::make("fakesink")
+            .name("viewer_sink")
+            .build()
+            .unwrap();
+        pipeline.add(&videosink).unwrap();
+        Self {
+            id: id.to_owned(),
+            camera_id: camera_id.to_owned(),
+            pipeline,
+            videosink,
+            pump: None,
+        }
     }
 
     /// Rebind the running pipeline to a new UI window handle.

@@ -153,6 +153,33 @@ impl ViewerManager {
             .count()
     }
 
+    /// Stop every session of camera `camera_id`; returns how many. Used when
+    /// its privacy masks change: a session that reads the camera on a
+    /// connection of its own would go on showing it without them.
+    pub fn detach_camera(&self, camera_id: &str) -> usize {
+        let of_camera: Vec<ViewerSessionId> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(_, session)| session.camera_id() == camera_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        of_camera
+            .iter()
+            .filter(|session| self.detach(session).is_ok())
+            .count()
+    }
+
+    /// Register `session` as if attached (tests).
+    #[cfg(test)]
+    pub(crate) fn insert(&self, session_id: &str, session: ViewerSession) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.to_owned(), session);
+    }
+
     /// Stop and forget a session.  Errors if `session_id` is unknown.
     pub fn detach(&self, session_id: &str) -> Result<(), ViewerError> {
         if let Ok(mut owners) = self.owners.lock() {

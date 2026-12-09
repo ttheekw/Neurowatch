@@ -17,7 +17,16 @@ const KEYFRAME_WAIT: Duration = Duration::from_secs(4);
 /// long after the picture's time.
 const DRAWING_DELAY_US: i64 = 800_000;
 const MAX_KEYFRAME_BYTES: usize = 8 * 1024 * 1024;
-const TAIL: &str = "videoconvert ! videoscale ! video/x-raw,width=640,height=360,pixel-aspect-ratio=1/1 ! jpegenc quality=75 snapshot=true ! appsink name=snapshot_sink max-buffers=1 drop=true sync=false";
+const TAIL: &str = "videoconvert ! videoscale name=snapshot_scale ! video/x-raw,width=640,height=360,pixel-aspect-ratio=1/1 ! jpegenc quality=75 snapshot=true ! appsink name=snapshot_sink max-buffers=1 drop=true sync=false";
+
+/// A snapshot: a 640 × 360 JPEG, and the shape (width / height, as shown)
+/// of the camera's picture in it. A picture of another shape is centred
+/// between black bars.
+#[derive(Debug)]
+pub struct Picture {
+    pub jpeg: Vec<u8>,
+    pub aspect: Option<f64>,
+}
 
 #[derive(Clone)]
 struct Keyframe {
@@ -72,14 +81,36 @@ impl KeyframeSink for SnapshotService {
             }
         }
     }
+    /// Forgets the camera's pictures under any of its masks too.
     fn forget(&self, id: &str) {
         if let Ok(mut cache) = self.cache.lock() {
-            if let Some(old) = cache.remove(id) {
-                self.used.fetch_sub(old.buffer.size(), Ordering::Relaxed);
+            let cached: Vec<String> = cache
+                .keys()
+                .filter(|key| crate::streams::privacy::cache_id_of(key, id))
+                .cloned()
+                .collect();
+            for key in cached {
+                if let Some(old) = cache.remove(&key) {
+                    self.used.fetch_sub(old.buffer.size(), Ordering::Relaxed);
+                }
             }
         }
     }
 }
+/// Whether a picture of `camera` is taken from its shared connection. A
+/// camera with privacy masks always is (only that connection masks it); one
+/// whose source cannot be shared is not captured at all.
+fn shared_capture(camera: &nw_core::camera::CameraConfig) -> Result<bool, String> {
+    if camera.is_masked() {
+        return if crate::streams::shareable(camera) {
+            Ok(true)
+        } else {
+            Err(crate::pipeline::UNMASKABLE_SOURCE.into())
+        };
+    }
+    Ok(crate::streams::enabled() && crate::pipeline::builder::shared_view_supported(&camera.url))
+}
+
 impl SnapshotService {
     pub fn new(streams: Arc<crate::streams::StreamHubs>) -> Self {
         Self {
@@ -96,8 +127,17 @@ impl SnapshotService {
             .cloned()
     }
     pub async fn capture(&self, camera: nw_core::camera::CameraConfig) -> Result<Vec<u8>, String> {
-        let shared = crate::streams::enabled()
-            && crate::pipeline::builder::shared_view_supported(&camera.url);
+        self.capture_picture(camera)
+            .await
+            .map(|picture| picture.jpeg)
+    }
+
+    /// [`Self::capture`] with where the camera's picture is in it.
+    pub async fn capture_picture(
+        &self,
+        camera: nw_core::camera::CameraConfig,
+    ) -> Result<Picture, String> {
+        let shared = shared_capture(&camera)?;
         self.capture_from(camera, shared).await
     }
 
@@ -105,10 +145,10 @@ impl SnapshotService {
         &self,
         camera: nw_core::camera::CameraConfig,
         shared: bool,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Picture, String> {
         self.capture_inner(camera, shared, None)
             .await
-            .map(|(jpeg, _)| jpeg)
+            .map(|(picture, _)| picture)
     }
 
     /// A picture of the first keyframe whose time is at or after `min_us`
@@ -121,9 +161,10 @@ impl SnapshotService {
         camera: nw_core::camera::CameraConfig,
         min_us: i64,
     ) -> Result<(Vec<u8>, Option<i64>), String> {
-        let shared = crate::streams::enabled()
-            && crate::pipeline::builder::shared_view_supported(&camera.url);
-        self.capture_inner(camera, shared, Some(min_us)).await
+        let shared = shared_capture(&camera)?;
+        self.capture_inner(camera, shared, Some(min_us))
+            .await
+            .map(|(picture, time)| (picture.jpeg, time))
     }
 
     async fn capture_inner(
@@ -131,13 +172,13 @@ impl SnapshotService {
         camera: nw_core::camera::CameraConfig,
         shared: bool,
         since_us: Option<i64>,
-    ) -> Result<(Vec<u8>, Option<i64>), String> {
+    ) -> Result<(Picture, Option<i64>), String> {
         let permit = self
             .slots
             .clone()
             .try_acquire_owned()
             .map_err(|_| "Snapshot workers are busy; try again".to_owned())?;
-        let frame = self.latest(&camera.id);
+        let frame = self.latest(&crate::streams::privacy::picture_cache_id(&camera));
         let streams = Arc::clone(&self.streams);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -150,23 +191,23 @@ impl SnapshotService {
                         buffer,
                         seen: Instant::now(),
                     };
-                    if let Ok(jpeg) = decode_keyframe(&picked) {
-                        return Ok((jpeg, Some(time_us)));
+                    if let Ok(picture) = decode_keyframe(&picked) {
+                        return Ok((picture, Some(time_us)));
                     }
                 }
             }
             if let Some(frame) = frame {
-                if let Ok(jpeg) = decode_keyframe(&frame) {
-                    return Ok((jpeg, None));
+                if let Ok(picture) = decode_keyframe(&frame) {
+                    return Ok((picture, None));
                 }
             }
             if shared {
                 return decode_keyframe(&shared_keyframe(&streams, &camera)?)
-                    .map(|jpeg| (jpeg, None));
+                    .map(|picture| (picture, None));
             }
             let pipeline = crate::pipeline::builder::build(&stream_snapshot_pipeline(&camera))
                 .map_err(|_| "The snapshot stream could not be opened".to_owned())?;
-            take_picture(&pipeline).map(|jpeg| (jpeg, None))
+            take_picture(&pipeline).map(|picture| (picture, None))
         })
         .await
         .map_err(|_| "Snapshot worker stopped".to_owned())?
@@ -252,7 +293,7 @@ impl KeyframeSink for KeyframeFanout {
     }
 }
 
-fn decode_keyframe(frame: &Keyframe) -> Result<Vec<u8>, String> {
+fn decode_keyframe(frame: &Keyframe) -> Result<Picture, String> {
     let pipeline = crate::pipeline::builder::build(&format!(
         "appsrc name=snapshot_source format=time ! decodebin ! {TAIL}"
     ))
@@ -281,7 +322,7 @@ impl Drop for StopPipeline {
         let _ = self.0.set_state(gstreamer::State::Null);
     }
 }
-fn take_picture(pipeline: &gstreamer::Pipeline) -> Result<Vec<u8>, String> {
+fn take_picture(pipeline: &gstreamer::Pipeline) -> Result<Picture, String> {
     let _guard = StopPipeline(pipeline.clone());
     let sink = pipeline
         .by_name("snapshot_sink")
@@ -303,7 +344,21 @@ fn take_picture(pipeline: &gstreamer::Pipeline) -> Result<Vec<u8>, String> {
     if data.len() > MAX_JPEG_BYTES || !data.as_slice().starts_with(&[255, 216]) {
         return Err("Snapshot picture is too large or invalid".into());
     }
-    Ok(data.as_slice().to_vec())
+    // The decoded picture's shape as shown (its pixels need not be square).
+    let aspect = pipeline
+        .by_name("snapshot_scale")
+        .and_then(|scale| scale.static_pad("sink"))
+        .and_then(|pad| pad.current_caps())
+        .and_then(|caps| gstreamer_video::VideoInfo::from_caps(&caps).ok())
+        .filter(|info| info.width() > 0 && info.height() > 0 && info.par().denom() > 0)
+        .map(|info| {
+            f64::from(info.width()) * f64::from(info.par().numer())
+                / (f64::from(info.height()) * f64::from(info.par().denom()))
+        });
+    Ok(Picture {
+        jpeg: data.as_slice().to_vec(),
+        aspect,
+    })
 }
 
 pub fn thumbnail_path(relative: &str) -> Result<PathBuf, String> {
@@ -409,6 +464,117 @@ mod tests {
     /// Tests that point event pictures at a private data directory run one at a time.
     static DATA_HOME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    #[test]
+    fn a_masked_camera_is_only_captured_from_its_shared_connection() {
+        let mut file = nw_core::camera::CameraConfig::new("Cam", "http://cam.invalid/video.mjpg");
+        assert_eq!(shared_capture(&file), Ok(false), "HTTP: its own connection");
+        file.privacy_masks = vec![nw_core::privacy::PrivacyMask::rect(0.0, 0.0, 0.5, 0.5)];
+        assert_eq!(shared_capture(&file), Ok(true), "masked: the shared one");
+        let mut device = nw_core::camera::CameraConfig::new("Cam", "/dev/video0");
+        device.privacy_masks = file.privacy_masks.clone();
+        assert_eq!(
+            shared_capture(&device),
+            Err(crate::pipeline::UNMASKABLE_SOURCE.to_owned())
+        );
+    }
+
+    #[test]
+    fn forgetting_a_camera_forgets_its_pictures_under_every_mask() {
+        gstreamer::init().unwrap();
+        let service = SnapshotService::default();
+        let caps = gstreamer::Caps::new_empty_simple("video/x-h264");
+        for id in ["cam", "cam#0011", "cam#0022", "cam2"] {
+            service.record(id, caps.clone(), gstreamer::Buffer::with_size(10).unwrap());
+        }
+        service.forget("cam");
+        assert!(service.latest("cam").is_none());
+        assert!(service.latest("cam#0011").is_none() && service.latest("cam#0022").is_none());
+        assert!(
+            service.latest("cam2").is_some(),
+            "another camera keeps its picture"
+        );
+    }
+
+    /// A snapshot of a camera with a privacy mask (here an MJPEG camera,
+    /// which without masks would be captured on a connection of its own) is
+    /// taken from its masked shared connection: black where the mask is.
+    #[tokio::test]
+    async fn a_snapshot_of_a_masked_camera_is_masked() {
+        use crate::streams::{StreamHubs, SubscriberPolicy};
+        gstreamer::init().unwrap();
+        let chain = if gstreamer::ElementFactory::find("x264enc").is_some() {
+            "x264enc speed-preset=ultrafast tune=zerolatency name=hub_mask_enc ! h264parse config-interval=-1"
+        } else if gstreamer::ElementFactory::find("vp8enc").is_some() {
+            "vp8enc deadline=1 name=hub_mask_enc"
+        } else {
+            eprintln!("skipping: neither x264enc nor vp8enc is installed");
+            return;
+        };
+        let fixture = crate::streams::testing::CameraFile::white_mjpeg(500);
+        let mut camera = fixture.camera.clone();
+        camera.privacy_masks = vec![nw_core::privacy::PrivacyMask::rect(0.0, 0.0, 0.5, 1.0)];
+        let streams = Arc::new(StreamHubs::default().with_mask_encoder(chain));
+        // Something records it, so its connection is open.
+        let _open = streams
+            .subscribe(&camera, SubscriberPolicy::recorder(), None)
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let service = SnapshotService::new(Arc::clone(&streams));
+        let jpeg = service.capture(camera).await.expect("a picture");
+        let pipeline = crate::pipeline::builder::build(
+            "appsrc name=jpeg ! jpegdec ! videoconvert ! video/x-raw,format=GRAY8 ! \
+             appsink name=out sync=false",
+        )
+        .unwrap();
+        let source = pipeline
+            .by_name("jpeg")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSrc>()
+            .unwrap();
+        source.set_caps(Some(&gstreamer::Caps::new_empty_simple("image/jpeg")));
+        let sink = pipeline
+            .by_name("out")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSink>()
+            .unwrap();
+        pipeline.set_state(gstreamer::State::Playing).unwrap();
+        source
+            .push_buffer(gstreamer::Buffer::from_slice(jpeg))
+            .unwrap();
+        source.end_of_stream().unwrap();
+        let sample = sink
+            .try_pull_sample(gstreamer::ClockTime::from_seconds(5))
+            .expect("the picture decodes");
+        pipeline.set_state(gstreamer::State::Null).unwrap();
+        streams.shutdown();
+        let info = gstreamer_video::VideoInfo::from_caps(sample.caps().unwrap()).unwrap();
+        let frame = gstreamer_video::VideoFrame::from_buffer_readable(
+            sample.buffer_owned().unwrap(),
+            &info,
+        )
+        .unwrap();
+        use gstreamer_video::prelude::VideoFrameExt;
+        let (width, height) = (info.width() as usize, info.height() as usize);
+        let stride = frame.plane_stride()[0] as usize;
+        let luma = frame.plane_data(0).unwrap();
+        let at = |x: usize, y: usize| luma[y * stride + x];
+        // The 4:3 picture sits between black bars in the 16:9 snapshot: the
+        // middle `height * 4 / 3` columns.
+        let left = (width - height * 4 / 3) / 2;
+        let picture = height * 4 / 3;
+        let masked = [
+            at(left + picture / 8, height / 2),
+            at(left + picture / 2 - 4, height - 1),
+        ];
+        let open = [
+            at(left + picture * 3 / 4, height / 2),
+            at(left + picture - 5, 5),
+        ];
+        eprintln!("snapshot {width}x{height}: masked luma {masked:?}, unmasked luma {open:?}");
+        assert!(masked.iter().all(|&y| y <= 24), "{masked:?}");
+        assert!(open.iter().all(|&y| y >= 200), "{open:?}");
+    }
+
     /// A camera whose sub stream is open (a plugin watches it) gives its
     /// snapshot from there: its main stream is never connected for a picture.
     #[tokio::test]
@@ -445,7 +611,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let started = Instant::now();
-        let jpeg = service.capture_from(camera, true).await.unwrap();
+        let jpeg = service.capture_from(camera, true).await.unwrap().jpeg;
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "the cached keyframe, at once"
@@ -479,7 +645,8 @@ mod tests {
         let jpeg = service
             .capture_from(fixture.camera.clone(), true)
             .await
-            .unwrap();
+            .unwrap()
+            .jpeg;
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(jpeg.starts_with(&[255, 216]) && jpeg.len() <= MAX_JPEG_BYTES);
         assert_eq!(streams.open_count(), 1);
@@ -494,7 +661,8 @@ mod tests {
         let jpeg = service
             .capture_from(fixture.camera.clone(), true)
             .await
-            .unwrap();
+            .unwrap()
+            .jpeg;
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(jpeg.starts_with(&[255, 216]) && jpeg.len() <= MAX_JPEG_BYTES);
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -530,7 +698,7 @@ mod tests {
             sample.buffer().unwrap().to_owned(),
         );
         let cached = service.latest("test").unwrap();
-        let jpeg = decode_keyframe(&cached).unwrap();
+        let jpeg = decode_keyframe(&cached).unwrap().jpeg;
         assert_eq!(&jpeg[..2], &[255, 216]);
         assert!(jpeg.len() < MAX_JPEG_BYTES);
         service.forget("test");
@@ -662,7 +830,7 @@ mod tests {
         // A cached picture is served from the decoder, never from the camera.
         let (caps, buffer) = jpeg_sample();
         service.record(&camera.id, caps, buffer);
-        let jpeg = service.capture_from(camera, false).await.unwrap();
+        let jpeg = service.capture_from(camera, false).await.unwrap().jpeg;
         assert!(jpeg.starts_with(&[255, 216]));
     }
 
@@ -708,6 +876,28 @@ mod tests {
         assert!(local.latest("cam").is_some());
         local_only.forget("cam");
         assert!(local.latest("cam").is_none());
+    }
+
+    /// A picture of another shape than the snapshot's is centred between
+    /// black bars; the snapshot says the picture's shape, as shown (here
+    /// 4:3, once from square pixels and once from wide ones), so a mask
+    /// editor can leave the bars out.
+    #[test]
+    fn a_snapshot_says_the_shape_of_the_camera_picture_in_it() {
+        gstreamer::init().unwrap();
+        for (caps, expected) in [
+            ("width=320,height=240", 4.0 / 3.0),
+            ("width=240,height=240,pixel-aspect-ratio=4/3", 4.0 / 3.0),
+            ("width=640,height=360", 16.0 / 9.0),
+        ] {
+            let pipeline = crate::pipeline::builder::build(&format!(
+                "videotestsrc num-buffers=1 ! video/x-raw,{caps} ! {TAIL}"
+            ))
+            .unwrap();
+            let picture = take_picture(&pipeline).unwrap();
+            let aspect = picture.aspect.expect("the shape is known");
+            assert!((aspect - expected).abs() < 1e-6, "{caps}: {aspect}");
+        }
     }
 
     #[test]

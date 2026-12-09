@@ -63,6 +63,19 @@ impl CameraFile {
         ))
     }
 
+    /// A white MJPEG camera, 320 × 240 at 25 pictures a second (needs no
+    /// H.264 encoder, nor a JPEG parser: Matroska takes `jpegenc`'s output).
+    pub fn white_mjpeg(frames: u32) -> Self {
+        Self::encoded_with(
+            &format!(
+                "videotestsrc num-buffers={frames} pattern=white ! \
+                 video/x-raw,width=320,height=240,framerate=25/1 ! jpegenc"
+            ),
+            "identity",
+            30,
+        )
+    }
+
     /// Native-resolution detail and motion make decoder CPU worth measuring.
     fn encoded(source: &str, timeout_sec: u64) -> Self {
         Self::encoded_with(source, "h264parse", timeout_sec)
