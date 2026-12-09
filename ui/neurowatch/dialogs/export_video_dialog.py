@@ -6,7 +6,9 @@ timeline's yellow handles (or type the clip's start and end, or set them at
 the playhead), then **Export…** asks where to save the file. The backend
 writes the MP4 (``export.start``, ``crates/nw-backend/src/export``); the
 dialog follows its progress (``export.status``) and can cancel it
-(``export.cancel``). Every IPC call runs on a worker thread.
+(``export.cancel``). A finished export says whether the recorder signed it.
+**Verify Export…** checks an exported clip against its signed manifest
+(``export.verify``). Every IPC call runs on a worker thread.
 """
 
 from __future__ import annotations
@@ -37,7 +39,7 @@ from PySide6.QtWidgets import (
 from neurowatch.dialogs.message import ask
 from neurowatch.ipc.frame_reader import FrameReaderThread
 from neurowatch.ipc.sync_client import SyncIpcClient
-from neurowatch.models import clip_export
+from neurowatch.models import clip_export, export_verify
 from neurowatch.models.camera import CameraConfig
 from neurowatch.models.event_clips import event_clip
 from neurowatch.models.events import Event
@@ -342,6 +344,13 @@ class ExportVideoDialog(QDialog):
         set_button_variant(self.cancel_export_button, "danger")
         self.cancel_export_button.clicked.connect(self._cancel_export)
         self.cancel_export_button.hide()
+        self.verify_button = QPushButton("Verify Export…")
+        self.verify_button.setAccessibleName("Verify an exported clip")
+        self.verify_button.setToolTip(
+            "Check that an exported clip's files are as this recorder signed them"
+        )
+        set_button_variant(self.verify_button, "secondary")
+        self.verify_button.clicked.connect(self._on_verify)
         self.close_button = QPushButton("Close")
         set_button_variant(self.close_button, "secondary")
         self.close_button.clicked.connect(self.reject)
@@ -351,6 +360,7 @@ class ExportVideoDialog(QDialog):
         self.export_button.clicked.connect(self._on_export)
         row.addWidget(self.show_button)
         row.addWidget(self.cancel_export_button)
+        row.addWidget(self.verify_button)
         row.addStretch()
         row.addWidget(self.close_button)
         row.addWidget(self.export_button)
@@ -814,6 +824,25 @@ class ExportVideoDialog(QDialog):
         self.cancel_export_button.setEnabled(False)
         self._set_status("Cancelling the export…", "muted")
         self._run([("export.cancel", {"job_id": self._job.job_id})])
+
+    def _on_verify(self) -> None:
+        folder = self._save_folder()
+        if self._job is not None and self._job.path:
+            folder = os.path.dirname(self._job.path)
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Verify Export", folder, export_verify.FILE_FILTER
+        )
+        if not path:
+            return
+        self.verify_button.setEnabled(False)
+        self._set_status(f"Checking {os.path.basename(path)}…", "muted")
+        self._run([("export.verify", {"path": path})], self._on_verified)
+
+    def _on_verified(self, result: object) -> None:
+        self.verify_button.setEnabled(True)
+        answer = result[0] if isinstance(result, list) and result else result
+        text, tone = export_verify.verification_text(answer)
+        self._set_status(text, tone)
 
     def _show_in_folder(self) -> None:
         if self._job is not None and self._job.path:

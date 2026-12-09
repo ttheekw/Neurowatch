@@ -5,6 +5,21 @@ publishes each version's section as its release notes, so every version needs on
 before it is tagged (`scripts/release_notes.py`). Earlier releases are listed on
 the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
+## Unreleased
+
+- **Exported clips are signed.** Next to each clip saved with **Export Video**
+  (or **Export Clip…** on an event) the recorder writes a manifest listing the
+  SHA-256 checksum of every exported file, the camera, the recorded time range,
+  the export time and the NeuroWatch version, signed with the recorder's own
+  Ed25519 key (made on the first export, kept beside the settings file). The
+  window shows the key's fingerprint, or why the clip was saved unsigned.
+  **Verify Export…** checks a clip: valid, modified (and which file), unsigned,
+  bad signature, or signed by a different recorder. The same check runs
+  without the app (`nw-backend --verify-export`, `scripts/verify_export.py`,
+  or `openssl` and `sha256sum`). Web portal exports are not signed yet. See
+  [Signed exports](docs/signed-exports.md) for what a signature does and does
+  not prove.
+
 ## 0.2.4 (2026-12-05)
 
 Square grids up to 8×8, and cameras that move between windows one at a time.

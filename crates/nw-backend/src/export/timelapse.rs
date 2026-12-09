@@ -305,8 +305,10 @@ mod additional_tests {
             end_ms: 14000,
             output: Some(root.join("job.mp4")),
             overwrite: false,
+            sign_as: Some("Site".into()),
         };
-        let service = crate::export::ExportService::new();
+        let service = crate::export::ExportService::new()
+            .with_signing_key(root.join(crate::export::signing::KEY_FILE));
         let job = service
             .start_timelapse(&request, segments, options)
             .unwrap();
@@ -319,6 +321,16 @@ mod additional_tests {
                 assert_eq!(status.duration_ms, Some(2000));
                 assert_eq!(status.audio, Some(false));
                 assert!(Path::new(&status.path).exists());
+                let verified = service.verify(Path::new(&status.path));
+                assert_eq!(
+                    verified.status,
+                    crate::export::signing::Verdict::Valid,
+                    "{}",
+                    verified.detail
+                );
+                let manifest = verified.manifest.unwrap();
+                assert_eq!(manifest["kind"], "timelapse");
+                assert_eq!(manifest["timelapse"]["fps"], 5);
                 break;
             }
             assert!(Instant::now() < deadline);

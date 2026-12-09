@@ -287,3 +287,20 @@ async fn security_an_operator_exports_only_to_the_default_folder() {
     assert_ne!(admin_call["error"]["code"], NOT_ALLOWED, "{admin_call}");
     teardown(&state, &path).await;
 }
+
+#[tokio::test]
+async fn security_an_operator_verifies_only_in_the_default_folder() {
+    let (state, handler, path) = security_handler("export-verify");
+    let operator = security_login(&handler, "operator").await;
+    let admin = security_login(&handler, "admin").await;
+    let outside = std::env::temp_dir().join("nw-operator-chosen.mp4");
+    let params = json!({"path": outside.to_string_lossy()});
+    let denied = security_call(&handler, &operator, "export.verify", params.clone()).await;
+    assert_eq!(denied["error"]["code"], NOT_ALLOWED, "{denied}");
+    let missing = security_call(&handler, &operator, "export.verify", json!({})).await;
+    assert_eq!(missing["error"]["code"], NOT_ALLOWED, "{missing}");
+    // An administrator may check any file (this one has no manifest).
+    let checked = security_call(&handler, &admin, "export.verify", params).await;
+    assert_eq!(checked["result"]["status"], "unsigned", "{checked}");
+    teardown(&state, &path).await;
+}

@@ -5,10 +5,13 @@
 //!   export.status — {job_id} → job status
 //!   export.cancel — {job_id} → {cancelled}
 //!   export.list   — {} → [job status], oldest first
+//!   export.verify: {path} → [`crate::export::signing::Verification`]
 //!
 //! `path` is where the MP4 goes (absolute; `.mp4` is added when missing);
 //! left out, the clip goes to the default export folder. A job status is
-//! [`crate::export::ExportStatus`].
+//! [`crate::export::ExportStatus`]; exports started here are signed as this
+//! recorder ([`crate::export::signing`]). `export.verify` checks an exported
+//! file (or its manifest) on this computer.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -57,6 +60,7 @@ impl ExportHandler {
             "export.status" => self.status(params).await,
             "export.cancel" => self.cancel(params).await,
             "export.list" => self.list().await,
+            "export.verify" => self.verify(params).await,
             _ => Err(RpcError::method_not_found()),
         }
     }
@@ -80,6 +84,20 @@ impl ExportHandler {
                         data: None,
                     });
                 }
+            }
+        }
+        // Verifying reads (and hashes) files: others than an administrator
+        // only in the export folder, as for exporting.
+        if method == "export.verify" && session.role < crate::accounts::Role::Admin {
+            let path = params["path"].as_str().unwrap_or_default();
+            if !inside_export_folder(std::path::Path::new(path)) {
+                return Err(RpcError {
+                    code: super::handler::NOT_ALLOWED as i32,
+                    message: "Only an administrator may verify files outside the default export \
+                              folder"
+                        .into(),
+                    data: None,
+                });
             }
         }
         if session.cameras.is_empty() || !matches!(method, "export.status" | "export.cancel") {
@@ -128,7 +146,7 @@ impl ExportHandler {
             export::validate_range(start_ms, end_ms).map_err(rpc_error)?;
         }
 
-        let (camera_name, exports) = {
+        let (camera_name, recorder_name, exports) = {
             let st = self.state.read().await;
             let camera = st
                 .config
@@ -136,7 +154,11 @@ impl ExportHandler {
                 .iter()
                 .find(|c| c.id == camera_id)
                 .ok_or_else(|| RpcError::invalid_params(format!("Unknown camera '{camera_id}'")))?;
-            (camera.name.clone(), Arc::clone(&st.exports))
+            (
+                camera.name.clone(),
+                st.config.site_name.clone(),
+                Arc::clone(&st.exports),
+            )
         };
         let segments = self
             .playback
@@ -150,6 +172,7 @@ impl ExportHandler {
             end_ms,
             output,
             overwrite,
+            sign_as: Some(recorder_name),
         };
         // Checking the destination touches the disk.
         let status = tokio::task::spawn_blocking(move || match timelapse {
@@ -175,6 +198,23 @@ impl ExportHandler {
         let job_id = job_id(params)?;
         let exports = Arc::clone(&self.state.read().await.exports);
         Ok(json!({ "cancelled": exports.cancel(job_id) }))
+    }
+
+    async fn verify(&self, params: &Value) -> Result<Value, RpcError> {
+        let path = params["path"]
+            .as_str()
+            .filter(|path| !path.trim().is_empty())
+            .ok_or_else(|| RpcError::invalid_params("Missing 'path'"))?;
+        let path = PathBuf::from(path);
+        if !path.is_absolute() {
+            return Err(RpcError::invalid_params("'path' must be a full path"));
+        }
+        let exports = Arc::clone(&self.state.read().await.exports);
+        // Hashing a clip reads all of it.
+        let result = tokio::task::spawn_blocking(move || exports.verify(&path))
+            .await
+            .map_err(|e| RpcError::internal(e.to_string()))?;
+        serde_json::to_value(result).map_err(|e| RpcError::internal(e.to_string()))
     }
 
     async fn list(&self) -> Result<Value, RpcError> {

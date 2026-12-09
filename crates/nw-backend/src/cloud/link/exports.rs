@@ -454,6 +454,8 @@ async fn run_job(node: &CloudNode, source: &ExportSource, job: ExportJob) {
         end_ms: job.end_ms,
         output: None,
         overwrite: false,
+        // The portal takes the MP4 alone; a manifest would stay behind.
+        sign_as: None,
     };
     let service = Arc::clone(&source.service);
     let timelapse = job.timelapse;
@@ -1156,6 +1158,7 @@ mod run_tests {
             skipped_files: None,
             truncated: None,
             error: None,
+            signature: None,
         }
     }
 

@@ -224,6 +224,15 @@ pub fn filter_result(session: &Session, method: &str, mut result: Value) -> Resu
         "events.get" if !keep_event(session, &result) => {
             return Err("you may not see this camera's events".into());
         }
+        // A camera-limited user learns nothing about another camera's export.
+        "export.verify" => {
+            let camera = result
+                .pointer("/manifest/camera/id")
+                .and_then(Value::as_str);
+            if camera.is_some_and(|id| !session.sees(id)) {
+                return Err("you may not see this camera's exports".into());
+            }
+        }
         "export.list" => {
             if let Some(jobs) = result.as_array_mut() {
                 jobs.retain(|job| {
@@ -393,6 +402,11 @@ mod tests {
         .unwrap();
         assert_eq!(events["notices"].as_array().unwrap().len(), 2);
         assert!(filter_result(&session, "events.get", json!({"camera_id": "cam-2"})).is_err());
+        let verified =
+            |camera: &str| json!({"status": "valid", "manifest": {"camera": {"id": camera}}});
+        assert!(filter_result(&session, "export.verify", verified("cam-2")).is_err());
+        assert!(filter_result(&session, "export.verify", verified("cam-1")).is_ok());
+        assert!(filter_result(&session, "export.verify", json!({"status": "unsigned"})).is_ok());
         let everyone = Session {
             cameras: vec![],
             ..limited()

@@ -31,6 +31,10 @@ pub fn main() -> anyhow::Result<()> {
     if crate::supervise::requested() {
         std::process::exit(crate::supervise::main());
     }
+    // `--verify-export <path>`: check an export and exit, no recorder started.
+    if let Some(code) = crate::export::signing::command_line(config_path) {
+        std::process::exit(code);
+    }
     // Before any thread: glibc's malloc settings are process-wide.
     resource_limits::configure_memory();
     let result = tokio::runtime::Builder::new_multi_thread()
@@ -45,15 +49,20 @@ pub fn main() -> anyhow::Result<()> {
     result
 }
 
-async fn run() -> anyhow::Result<()> {
-    let config_path = PathBuf::from(std::env::var("NW_CONFIG").unwrap_or_else(|_| {
+/// The settings file: `NW_CONFIG`, else `<config dir>/neurowatch/config.json`.
+fn config_path() -> PathBuf {
+    PathBuf::from(std::env::var("NW_CONFIG").unwrap_or_else(|_| {
         dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("neurowatch")
             .join("config.json")
             .to_string_lossy()
             .into_owned()
-    }));
+    }))
+}
+
+async fn run() -> anyhow::Result<()> {
+    let config_path = config_path();
 
     let cfg = crate::config::AppConfig::load_or_default(&config_path).with_context(|| {
         format!(

@@ -165,6 +165,7 @@ impl AppState {
         let plugins = Arc::new(crate::plugin_host::PluginHost::with_database(Arc::clone(
             &db,
         )));
+        let signing_key = crate::export::signing::key_path(&config_path);
         Self {
             config,
             config_path,
@@ -204,7 +205,8 @@ impl AppState {
             reachability: HashMap::new(),
             exports: Arc::new(
                 crate::export::ExportService::new()
-                    .with_drawing_history(plugins.overlays.history.clone()),
+                    .with_drawing_history(plugins.overlays.history.clone())
+                    .with_signing_key(signing_key),
             ),
             events,
             onvif_events: Arc::new(crate::onvif_events::OnvifEvents::new()),
