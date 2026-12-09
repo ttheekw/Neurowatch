@@ -1520,6 +1520,66 @@ mod tests {
         let _ = std::fs::remove_file(source);
     }
 
+    /// The recording of a camera with a privacy mask, played back, has the
+    /// camera's own colours outside the mask and black inside it, on every
+    /// picture checked (not a green picture with the mask on it).
+    #[test]
+    fn a_masked_camera_is_recorded_in_its_own_colours_outside_the_mask() {
+        use crate::streams::testing::{mask_test_encoder, CameraFile, Rgb};
+        let Some(encoder) = mask_test_encoder() else {
+            eprintln!("skipping: neither x264enc nor vp8enc is installed");
+            return;
+        };
+        let fixture = CameraFile::orange_mjpeg(150);
+        let mut camera = fixture.camera.clone();
+        camera.privacy_masks = vec![nw_core::privacy::PrivacyMask::rect(0.0, 0.0, 0.5, 1.0)];
+        let dir = recordings_dir("masked-colours");
+        let hubs = Arc::new(crate::streams::StreamHubs::default().with_mask_encoder(encoder));
+        let health = Arc::new(HealthCounters::default());
+        let recorder = start(
+            |s| {
+                s.with_recording(dir.to_string_lossy().into(), 1)
+                    .with_stream_hubs(Arc::clone(&hubs))
+                    .with_health_counters(Arc::clone(&health))
+            },
+            camera,
+        );
+        assert!(
+            wait_until(Duration::from_secs(20), || health.recording.written() > 50),
+            "the masked camera is recorded"
+        );
+        recorder.stop.send(true).unwrap();
+        recorder.task.join().unwrap();
+        hubs.shutdown();
+
+        let files = recorded_files(&dir);
+        assert!(!files.is_empty(), "a recording was written");
+        let pipeline = builder::build(&format!(
+            "filesrc location=\"{}\" ! matroskademux ! decodebin ! videoconvert ! \
+             appsink name=out sync=false",
+            files[0].display()
+        ))
+        .unwrap();
+        let sink = pipeline
+            .by_name("out")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSink>()
+            .unwrap();
+        pipeline.set_state(gstreamer::State::Playing).unwrap();
+        let mut checked = 0;
+        while checked < 25 {
+            let Some(sample) = sink.try_pull_sample(gstreamer::ClockTime::from_seconds(5)) else {
+                break;
+            };
+            Rgb::of(&sample)
+                .assert_orange_masked_on_the_left(&format!("recorded picture {checked}"));
+            checked += 1;
+        }
+        pipeline.set_state(gstreamer::State::Null).unwrap();
+        assert_eq!(checked, 25, "the recording plays back");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A camera is being recorded and its keyframes stop while video keeps
     /// arriving: its connection fails with the reason within the keyframe
     /// limit, and it no longer reads "recording_ready".
