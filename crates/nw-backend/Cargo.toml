@@ -119,3 +119,7 @@ path = "../../tests/rust/test_runtime_mode.rs"
 [[test]]
 name = "test_camera_assignment"
 path = "../../tests/rust/test_camera_assignment.rs"
+
+[[test]]
+name = "test_backend_cli"
+path = "../../tests/rust/test_backend_cli.rs"
