@@ -446,6 +446,7 @@ mod tests {
                 hash: format!("{name}-hash"),
                 iterations: 1,
             },
+            two_step: None,
         };
         let mut before = AppConfig::default();
         before.accounts.users = vec![user("root", Role::Admin), user("guard", Role::Viewer)];

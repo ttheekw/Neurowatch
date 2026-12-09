@@ -314,6 +314,7 @@ mod tests {
             role,
             cameras: vec![],
             password: PasswordHash::new(password).unwrap(),
+            two_step: None,
         }
     }
 
