@@ -120,6 +120,8 @@ pub struct AppState {
     pub mqtt: Arc<crate::mqtt::MqttService>,
     /// Signed-in local accounts (`crate::accounts`).
     pub sessions: Arc<crate::accounts::Sessions>,
+    /// Who did what (`crate::audit`): written on its own thread.
+    pub audit: Arc<crate::audit::AuditLog>,
     /// Two-way audio: who talks through which camera (`crate::talk`).
     pub talk: Arc<crate::talk::TalkService>,
     /// Analytics plugin sessions (`crate::plugin_host`).
@@ -160,6 +162,7 @@ impl AppState {
     ) -> Self {
         let db = Arc::new(Mutex::new(db));
         let events = Arc::new(crate::events::EventHub::new(Arc::clone(&db)));
+        let audit = Arc::new(crate::audit::AuditLog::new(Arc::clone(&db)));
         let streams = Arc::new(crate::streams::StreamHubs::default());
         let snapshots = Arc::new(crate::snapshot::SnapshotService::new(Arc::clone(&streams)));
         let plugins = Arc::new(crate::plugin_host::PluginHost::with_database(Arc::clone(
@@ -212,6 +215,7 @@ impl AppState {
             alerts: Arc::new(crate::alerts::AlertService::default()),
             mqtt: Arc::new(crate::mqtt::MqttService::default()),
             sessions: Arc::new(crate::accounts::Sessions::default()),
+            audit,
             talk: Arc::new(crate::talk::TalkService::default()),
             plugins,
             snapshots,
@@ -1111,6 +1115,11 @@ impl AppState {
             .filter(|v| v.is_object())
             .map(|exports| crate::config::ExportsConfig::changed(&self.config.exports, exports))
             .transpose()?;
+        let audit = value
+            .get("audit")
+            .filter(|v| v.is_object())
+            .map(|audit| crate::audit::AuditConfig::changed(&self.config.audit, audit))
+            .transpose()?;
         let video = value
             .get("video")
             .filter(|v| v.is_object())
@@ -1242,6 +1251,10 @@ impl AppState {
         if let Some(exports) = exports {
             // Applies on the next cleanup of the exports folder.
             self.config.exports = exports;
+        }
+        if let Some(audit) = audit {
+            // Applies on the next pruning of the audit log.
+            self.config.audit = audit;
         }
 
         let local_all_after = self.config.recording.local_all_cameras;

@@ -95,6 +95,14 @@ def test_menus_offer_only_what_the_account_may_do(qtbot):
     assert "PTZ Controls…" in texts and "Edit Camera" not in texts
     labels = [a.text() for a in bar._build_file_menu().actions() if not a.isSeparator()]
     assert "Export Video…" in labels and "Settings" not in labels
+    assert "Audit Log…" not in labels, "the audit log is for administrators"
+    auth.set_session("t", {"username": "root", "role": "admin", "cameras": []})
+    labels = [a.text() for a in bar._build_file_menu().actions() if not a.isSeparator()]
+    assert labels.index("Audit Log…") == labels.index("Users && Permissions…") + 1
+    requested: list[bool] = []
+    bar.audit_log_requested.connect(lambda: requested.append(True))
+    next(a for a in bar._build_file_menu().actions() if a.text() == "Audit Log…").trigger()
+    assert requested == [True]
 
 
 def test_user_editor_checks_names_passwords_and_cameras(qtbot):

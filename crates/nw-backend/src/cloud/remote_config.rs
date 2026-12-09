@@ -34,7 +34,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::RwLock;
 
 use crate::app_state::AppState;
-use crate::ipc::handler::RpcHandler;
+use crate::ipc::handler::{IpcTransport, RpcHandler};
 use nw_core::json::ValueExt;
 
 pub struct RemoteConfig {
@@ -462,9 +462,15 @@ impl RemoteConfig {
     }
 
     async fn call(&self, method: &str, params: Value) -> Outcome {
+        // Named `portal` in the audit log: the portal's requests carry no
+        // local account.
         let response = self
             .rpc
-            .dispatch(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+            .dispatch_as(
+                &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+                IpcTransport::Protected,
+                &crate::audit::Caller::portal(),
+            )
             .await;
         match response.get("error") {
             Some(error) => Err(error
@@ -1717,6 +1723,64 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].password_b64.as_deref(), Some("c2VjcmV0"));
         assert!(!listed.expect("listed").to_string().contains("c2VjcmV0"));
+    }
+
+    #[tokio::test]
+    async fn portal_camera_changes_are_audited_as_portal() {
+        let (remote, state, path) = remote("audited");
+        let added = remote
+            .execute(
+                "camera.add",
+                &json!({"name": "Gate", "url": "rtsp://cam.invalid/1", "username": "admin", "password_b64": "c2VjcmV0"}),
+            )
+            .await
+            .expect("camera added");
+        let id = added["id"].as_str().unwrap().to_owned();
+        remote
+            .execute("camera.remove", &json!({"id": id}))
+            .await
+            .expect("camera removed");
+        let refused = remote.execute("audit.list", &json!({})).await;
+        let (audit, db) = {
+            let st = state.read().await;
+            (Arc::clone(&st.audit), Arc::clone(&st.db))
+        };
+        audit.flush().await;
+        let mut entries = crate::audit::store::list(
+            &db.lock().unwrap(),
+            &crate::audit::store::Filter {
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        entries.reverse();
+        done(&state, &path).await;
+
+        assert_eq!(
+            refused.unwrap_err(),
+            "this request is not allowed from the web portal"
+        );
+        let seen: Vec<_> = entries
+            .iter()
+            .map(|e| {
+                (
+                    e.actor.as_str(),
+                    e.source.as_str(),
+                    e.action.as_str(),
+                    e.target.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("portal", "cloud", "camera_added", "Gate"),
+                ("portal", "cloud", "camera_removed", "Gate"),
+            ]
+        );
+        let all: String = entries.iter().map(|e| e.details.clone()).collect();
+        assert!(!all.contains("c2VjcmV0") && !all.contains("admin"), "{all}");
     }
 
     #[tokio::test]
