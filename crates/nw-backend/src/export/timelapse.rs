@@ -12,6 +12,23 @@ pub fn remux_timelapse(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f64),
 ) -> Result<RemuxSummary, ExportError> {
+    remux_timelapse_with(
+        segments, start_ms, end_ms, output, options, None, cancel, progress,
+    )
+}
+
+/// [`remux_timelapse`], watermarked when `burn` is given.
+#[allow(clippy::too_many_arguments)]
+pub fn remux_timelapse_with(
+    segments: &[PlaybackSegment],
+    start_ms: i64,
+    end_ms: i64,
+    output: &Path,
+    options: TimelapseOptions,
+    burn: Option<&Burn>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f64),
+) -> Result<RemuxSummary, ExportError> {
     options.validate(start_ms, end_ms)?;
     let scratch = sibling(output, ".moov");
     let result = (|| {
@@ -117,7 +134,7 @@ pub fn remux_timelapse(
                         break 'files;
                     }
                 } else {
-                    writer = Some(Writer::new(&caps, codec, None, output, &scratch)?);
+                    writer = Some(Writer::new(&caps, codec, None, output, &scratch, burn)?);
                     first_caps = Some(caps);
                 }
                 let out = writer.as_mut().ok_or(ExportError::Unreadable)?;
@@ -139,6 +156,7 @@ pub fn remux_timelapse(
                 b.set_duration(gstreamer::ClockTime::from_nseconds(end - pts));
                 b.set_offset(out.frames);
                 b.set_offset_end(out.frames + 1);
+                out.note_wall(gstreamer::ClockTime::from_nseconds(pts), unit.wall_us);
                 out.push_video(buffer)?;
                 out.throttle(cancel)?;
                 out.first_wall_us.get_or_insert(unit.wall_us);
@@ -306,6 +324,7 @@ mod additional_tests {
             output: Some(root.join("job.mp4")),
             overwrite: false,
             sign_as: Some("Site".into()),
+            watermark: None,
         };
         let service = crate::export::ExportService::new()
             .with_signing_key(root.join(crate::export::signing::KEY_FILE));

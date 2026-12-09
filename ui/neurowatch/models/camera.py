@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from neurowatch.models.privacy import valid_masks
+from neurowatch.models.watermark import camera_mode
 
 
 def connection_status(state: str) -> str:
@@ -114,6 +115,9 @@ class CameraConfig:
     # left out of updates, so the backend keeps what it has.
     motion: dict[str, Any] = field(default_factory=dict)
     onvif: dict[str, Any] | None = None
+    # Export and snapshot watermark: "inherit" (the recorder's setting),
+    # "on" or "off". Always sent, so choosing "inherit" again takes effect.
+    watermark: str = "inherit"
     # Streams the recorder keeps decoding for analytics plugins whether or not
     # a desktop shows them: "main", "sub" or a stream id.
     always_decode: list[str] = field(default_factory=list)
@@ -181,7 +185,9 @@ class CameraConfig:
         motion = data.pop("motion", None)
         onvif = data.pop("onvif", None)
         tls = data.pop("tls", None)
+        watermark = data.pop("watermark", None)
         obj = cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+        obj.watermark = camera_mode(watermark)
         if isinstance(motion, dict):
             obj.motion = copy.deepcopy(motion)
         if isinstance(onvif, dict):

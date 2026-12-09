@@ -1164,6 +1164,13 @@ fn configure(encoder: &gstreamer::Element, kbps: u32) -> Rate {
     configure_with_gop(encoder, kbps, BACKSTOP_GOP)
 }
 
+/// [`configure_with_gop`] for an encoder nothing steers afterwards (a
+/// watermarked export, `crate::export::watermark`): an encoder offering
+/// only a constant quantiser keeps its starting one.
+pub(crate) fn configure_unsteered(encoder: &gstreamer::Element, kbps: u32, gop: u32) {
+    let _ = configure_with_gop(encoder, kbps, gop);
+}
+
 /// [`configure`] with a keyframe every `gop` pictures (a privacy-masked
 /// camera's stream, [`super::privacy`]).
 pub(super) fn configure_with_gop(encoder: &gstreamer::Element, kbps: u32, gop: u32) -> Rate {

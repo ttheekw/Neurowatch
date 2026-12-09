@@ -31,7 +31,7 @@
 
 #[path = "timelapse.rs"]
 mod timelapse;
-pub use timelapse::remux_timelapse;
+pub use timelapse::{remux_timelapse, remux_timelapse_with};
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -43,6 +43,7 @@ use std::time::{Duration, Instant};
 use gstreamer::prelude::*;
 use nw_core::encoded::VideoCodec;
 
+use super::watermark::{self, Burn, Tally, Walls};
 use super::ExportError;
 use crate::pipeline::{audio, builder, encoded};
 use crate::playback::session::PlaybackSegment;
@@ -115,6 +116,20 @@ pub fn remux(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f64),
 ) -> Result<RemuxSummary, ExportError> {
+    remux_with(segments, start_ms, end_ms, output, None, cancel, progress)
+}
+
+/// [`remux`], with the pictures decoded, watermarked and encoded again when
+/// `burn` is given ([`watermark`]); copied as they are when not.
+pub fn remux_with(
+    segments: &[PlaybackSegment],
+    start_ms: i64,
+    end_ms: i64,
+    output: &Path,
+    burn: Option<&Burn>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f64),
+) -> Result<RemuxSummary, ExportError> {
     gstreamer::init().map_err(|error| ExportError::Output(error.to_string()))?;
     let range = Range {
         start_us: start_ms.saturating_mul(1000),
@@ -146,8 +161,8 @@ pub fn remux(
                 segment,
                 &range,
                 &mut writer,
-                output,
-                &scratch,
+                (output, &scratch),
+                burn,
                 cancel,
                 &mut report,
             ) {
@@ -435,8 +450,8 @@ fn read_file(
     segment: &PlaybackSegment,
     range: &Range,
     writer: &mut Option<Writer>,
-    output: &Path,
-    scratch: &Path,
+    (output, scratch): (&Path, &Path),
+    burn: Option<&Burn>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(i64),
 ) -> Result<FileEnd, ExportError> {
@@ -557,7 +572,7 @@ fn read_file(
                 first_caps.as_ref(),
                 codec,
                 &sound_slot,
-                (output, scratch),
+                (output, scratch, burn),
                 &mut sound,
                 cancel,
                 &mut last_wall_us,
@@ -604,7 +619,7 @@ fn read_file(
             first_caps.as_ref(),
             codec,
             &sound_slot,
-            (output, scratch),
+            (output, scratch, burn),
             &mut sound,
             cancel,
             &mut last_wall_us,
@@ -630,7 +645,7 @@ fn open_writer(
     caps: Option<&gstreamer::Caps>,
     codec: VideoCodec,
     sound_slot: &FileSoundSlot,
-    (output, scratch): (&Path, &Path),
+    (output, scratch, burn): (&Path, &Path, Option<&Burn>),
     sound: &mut SoundQueue,
     cancel: &AtomicBool,
     last_wall_us: &mut Option<i64>,
@@ -641,7 +656,7 @@ fn open_writer(
         .ok()
         .and_then(|s| s.as_ref().map(|s| s.kind.clone()));
     let file_has_sound = kind.is_some();
-    let mut w = Writer::new(caps, codec, kind, output, scratch)?;
+    let mut w = Writer::new(caps, codec, kind, output, scratch, burn)?;
     w.begin_clip(waiting);
     let units = std::mem::take(waiting);
     let result = write_units(&mut w, units, sound, file_has_sound, cancel, last_wall_us);
@@ -876,6 +891,10 @@ struct Writer {
     /// How far decoding times run before presentation times.
     dts_delay_us: i64,
     last_dts_us: Option<i64>,
+    /// A watermarked export: the recorded time of each picture going in,
+    /// and the pictures watermarked ([`watermark::install`]).
+    walls: Option<Arc<Walls>>,
+    tally: Option<Arc<Tally>>,
 }
 
 impl Drop for Writer {
@@ -885,13 +904,15 @@ impl Drop for Writer {
 }
 
 impl Writer {
-    /// `sound`: the first file's sound, which decides the clip's.
+    /// `sound`: the first file's sound, which decides the clip's. `burn`:
+    /// the pictures are decoded, watermarked and encoded again.
     fn new(
         caps: &gstreamer::Caps,
         codec: VideoCodec,
         sound: Option<SoundKind>,
         output: &Path,
         scratch: &Path,
+        burn: Option<&Burn>,
     ) -> Result<Self, ExportError> {
         let failed = |error: &dyn std::fmt::Display| ExportError::Output(error.to_string());
         let parser = match codec {
@@ -909,10 +930,14 @@ impl Writer {
             },
             None => None,
         };
+        let video = match burn {
+            Some(burn) => watermark::video_chain(parser, &burn.encoder),
+            None => parser.to_owned(),
+        };
         // faststart: the index goes at the front, so the file plays while it
         // downloads (web portal); it is built in a scratch file beside it.
         let mut description = format!(
-            "appsrc name=export_video format=time ! {parser} ! \
+            "appsrc name=export_video format=time ! {video} ! \
              mp4mux name=export_mux faststart=true ! filesink name=export_file"
         );
         match &track {
@@ -948,6 +973,30 @@ impl Writer {
             Ok(src)
         };
         let video = appsrc("export_video", caps)?;
+        let (walls, tally) = match burn {
+            Some(burn) => {
+                let (walls, tally) = (Arc::new(Walls::default()), Arc::new(Tally::default()));
+                crate::pipeline::hwaccel::software_only_in(pipeline.upcast_ref());
+                watermark::whole_pictures_in(pipeline.upcast_ref());
+                let (_, width, height) = video_format(caps).unwrap_or_default();
+                watermark::configure_encoder(
+                    &named(watermark::ENCODER)?,
+                    u32::try_from(width).unwrap_or(0),
+                    u32::try_from(height).unwrap_or(0),
+                );
+                let pad = named(watermark::POINT)?
+                    .static_pad("src")
+                    .ok_or_else(|| ExportError::Watermark("watermark point missing".into()))?;
+                watermark::install(
+                    &pad,
+                    burn.watermark.clone(),
+                    Arc::clone(&walls),
+                    Arc::clone(&tally),
+                );
+                (Some(walls), Some(tally))
+            }
+            None => (None, None),
+        };
         let sound = match track {
             Some(kind) => {
                 let caps = match &kind {
@@ -992,7 +1041,17 @@ impl Writer {
             reorder_pts: BinaryHeap::new(),
             dts_delay_us: 0,
             last_dts_us: None,
+            walls,
+            tally,
         })
+    }
+
+    /// The picture at clip time `pts` was recorded at `wall_us` (kept only
+    /// for a watermarked export, which draws that time into it).
+    fn note_wall(&self, pts: gstreamer::ClockTime, wall_us: i64) {
+        if let Some(walls) = &self.walls {
+            walls.note(pts, wall_us);
+        }
     }
 
     /// How later files' sound is read.
@@ -1062,6 +1121,7 @@ impl Writer {
             }
         }
         let pts_us = unit.wall_us - self.shift_us;
+        self.note_wall(clock(pts_us), unit.wall_us);
         let mut buffer = unit.buffer;
         buffer.make_mut().set_pts(clock(pts_us));
         match unit.dts_wall_us {
@@ -1312,6 +1372,18 @@ impl Writer {
             break;
         }
         let _ = self.pipeline.set_state(gstreamer::State::Null);
+        if let Some(tally) = &self.tally {
+            // The file holds the pictures that were watermarked.
+            let stamped = tally.check().map_err(ExportError::Watermark)?;
+            if stamped < self.frames {
+                tracing::warn!(
+                    sent = self.frames,
+                    stamped,
+                    "The decoder gave back fewer pictures than the watermarked export sent"
+                );
+            }
+            self.frames = stamped;
+        }
         let first_wall_us = self.first_wall_us.unwrap_or(0);
         Ok(RemuxSummary {
             first_ms: first_wall_us / 1000,
