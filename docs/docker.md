@@ -53,7 +53,8 @@ docker run -d --name neurowatch-gui --network host \
   configurations record (`~/Videos/neurowatch` is a link to it). Defaults:
   `~/.local/share/neurowatch-docker/{data,recordings}`, or `--data`/`--recordings`.
   To record to another drive, mount it (`-- -v /mnt/nas:/mnt/nas`) and choose
-  it in **Settings → Recording**, or from the web portal.
+  it in **Settings → Recording**, from the web portal, or with
+  `storage set` (see [Recording to a ZFS dataset or a NAS share](#recording-to-a-zfs-dataset-or-a-nas-share)).
 - **User:** the container runs as you (`--user $(id -u):$(id -g)`), so the
   files are yours, and `exec` uses the same user (the IPC socket accepts only
   its own user).
@@ -76,6 +77,40 @@ docker run -d --name neurowatch-gui --network host \
   stops too; use headless for around-the-clock recording. Only one runs at a
   time (they share the data folder). `docker stop` gives the backend 30 s to
   finish its recordings.
+
+### Recording to a ZFS dataset or a NAS share
+
+Recordings can go to a local disk, a ZFS dataset (`zfs`) or a network share
+mounted on the host (NFS: `nfs`, `nfs4`; SMB: `cifs`, `smb3`). Mount the
+folder into the container, for example
+`scripts/docker.sh headless -- -v /mnt/tank/cctv:/mnt/tank/cctv` (or add it
+under `volumes:` in `docker/compose.yml`), then choose it from the command
+line:
+
+```bash
+scripts/docker.sh exec storage list                  # drives, free space, which one is in use
+scripts/docker.sh exec storage list --all            # also drives under 128 GB
+scripts/docker.sh exec storage set /mnt/tank/cctv    # record to this folder from now on
+```
+
+Without the run script, use `docker exec --user "$(id -u):$(id -g)" neurowatch
+neurowatch-docker storage list` (and `storage set PATH`). On a recorder
+installed from a package, the same commands are `neurowatch storage list` and
+`neurowatch storage set PATH`.
+
+`storage list` labels each drive **Local disk**, **ZFS dataset** or **Network
+share**; **Settings → Recording → Choose Drive…** in the desktop app shows the
+same list. Read-only mounts, FUSE mounts (such as `sshfs`), `tmpfs`, and ZFS
+datasets or shares mounted under `/etc`, `/opt`, `/root`, `/tmp`, `/usr` or
+`/var` are not listed.
+
+`storage set` records into the folder itself. It refuses a folder that does not
+exist, is not on one of those kinds of drive (for example a `tmpfs`, or the
+container's own `overlay` file system), lies under an `/etc/fstab` mount point that is not
+mounted, or that NeuroWatch cannot write to (it writes and removes a test
+file). The container runs as you, so your user needs write access to the
+folder. Recordings made so far stay where they are; nothing is moved or
+deleted.
 
 ## Decoding on the graphics card (VA-API, NVIDIA)
 
@@ -319,6 +354,8 @@ VA-API was checked by hand on an Intel UHD 620 (headless image: the backend
 chose VA-API, `vah264dec` decoded H.264 to NV12; also after a first run
 without the GPU). NVIDIA (NVDEC and OpenGL), hardware OpenGL in the gui
 window, sound through the PulseAudio socket, the Wayland path, X11 native
-overlays and real cameras have not been tested in a container. Docker Desktop
-(macOS, Windows) has no usable host networking or host display for these
-images.
+overlays and real cameras have not been tested in a container. `storage list`
+and `storage set` were checked with mount tables that include ZFS, NFS and SMB
+entries and with local folders, not on a real ZFS dataset or NAS share. Docker
+Desktop (macOS, Windows) has no usable host networking or host display for
+these images.

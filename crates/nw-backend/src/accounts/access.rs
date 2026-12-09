@@ -282,6 +282,7 @@ mod tests {
             "system.shutdown",
             "events.delete",
             "storage.select",
+            "storage.use_folder",
             "camera.discovery.start",
             "some.future_method",
         ] {

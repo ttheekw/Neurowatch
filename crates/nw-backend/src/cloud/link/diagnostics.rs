@@ -254,6 +254,7 @@ mod tests {
             mount_point: mount_point.into(),
             device: "/dev/sda1".into(),
             filesystem: "ext4".into(),
+            kind: crate::storage_drives::DriveKind::Disk,
             total_bytes: 500,
             available_bytes: 200,
             recommended: true,

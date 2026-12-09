@@ -18,7 +18,7 @@ NO_AUTOSTART=0
 FOREGROUND=0
 SERVICE_ARGS=()
 # Further --headless options (the cloud's --link/--name) and a command with its
-# arguments (events, cloud); both go to neurowatch.headless.
+# arguments (events, cloud, storage); both go to neurowatch.headless.
 EXTRA_ARGS=()
 COMMAND_ARGS=()
 
@@ -29,6 +29,7 @@ Usage: ./neurowatch.sh [--no-autostart]
        ./neurowatch.sh service (status | start | stop | restart | install | uninstall)
        ./neurowatch.sh events [--follow] [--camera NAME] [--limit N]
        ./neurowatch.sh cloud (status | link CODE --name NAME | unlink --yes)
+       ./neurowatch.sh storage (list [--all] | set PATH)
        ./neurowatch.sh docker (headless | gui | stop | logs | status | exec ... | build ...)
        ./neurowatch.sh [--check | --bootstrap [--system --yes]]
 
@@ -61,6 +62,9 @@ Usage: ./neurowatch.sh [--no-autostart]
                    with --headless: link to NeuroWatch Cloud first (an
                    enrollment code from the web portal)
   cloud            NeuroWatch Cloud: status, link CODE --name NAME, unlink --yes
+  storage          the recording folder: list the drives recordings can go to
+                   (disks, ZFS datasets, NFS or SMB shares); set PATH records
+                   to an existing folder on one of them
   docker           run the container images instead (scripts/docker.sh: headless
                    recorder or desktop window, built from a release package;
                    ./neurowatch.sh docker --help)
@@ -492,7 +496,7 @@ case "$MODE" in
         exec "$VENV/bin/python" -m neurowatch.service "${SERVICE_ARGS[@]}"
         ;;
     command)
-        # `events` or `cloud`; neurowatch.headless rejects unknown ones.
+        # `events`, `cloud` or `storage`; neurowatch.headless rejects unknown ones.
         (( INSTALL_SYSTEM == 0 && CONFIRM_SYSTEM == 0 )) || fail '--system/--yes require --bootstrap'
         [[ -x "$VENV/bin/python" ]] || fail 'Python environment missing; run ./neurowatch.sh --bootstrap'
         configure_ipc_endpoint

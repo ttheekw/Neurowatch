@@ -382,3 +382,144 @@ def test_events_is_a_launcher_command():
 
     launch = parse_launch_args(["neurowatch-ui", "events", "--follow"])
     assert (launch.mode, launch.rest) == ("command", ("events", "--follow"))
+
+
+# ── Recording folder ───────────────────────────────────────────────────────
+
+
+def _drive(mount: str, kind: str, filesystem: str, total: int, **extra: Any) -> dict:
+    return {
+        "mount_point": mount,
+        "device": "dev",
+        "filesystem": filesystem,
+        "kind": kind,
+        "total_bytes": total,
+        "available_bytes": total // 2,
+        "recommended": total >= 128_000_000_000,
+        "selected": False,
+        "folder": f"{mount.rstrip('/')}/nw-storage",
+        "writable": True,
+        **extra,
+    }
+
+
+STORAGE_LIST = {
+    "drives": [
+        _drive("/", "disk", "ext4", 500_000_000_000, selected=True),
+        _drive("/mnt/nas", "network", "nfs4", 4_000_000_000_000, writable=False),
+        _drive("/mnt/tank/cctv", "zfs", "zfs", 8_000_000_000_000),
+        _drive("/mnt/usb", "disk", "exfat", 64_000_000_000),
+    ],
+    "storage_path": "/recordings",
+    "recommended_min_bytes": 128_000_000_000,
+    "folder": "nw-storage",
+}
+
+
+def test_storage_list_names_each_kind_of_drive_and_where_it_records():
+    seen: list[dict] = []
+    backend = FakeBackend({"storage.list": lambda p: seen.append(p) or STORAGE_LIST})
+    said: list[str] = []
+
+    assert headless.print_drives(backend, said.append) == 0
+
+    assert seen == [{"all": True}]
+    assert said == [
+        "Recording folder: /recordings",
+        "/ · Local disk (ext4) · 250 GB free of 500 GB · in use · suggested folder /nw-storage",
+        "/mnt/nas · Network share (nfs4) · 2 TB free of 4 TB · NeuroWatch cannot write there",
+        "/mnt/tank/cctv · ZFS dataset (zfs) · 4 TB free of 8 TB · "
+        "suggested folder /mnt/tank/cctv/nw-storage",
+        "1 smaller drive hidden (under 128 GB); --all lists them",
+        "To record to another folder on one of these: neurowatch storage set PATH",
+    ]
+    said.clear()
+    assert headless.print_drives(backend, said.append, show_all=True) == 0
+    assert any(line.startswith("/mnt/usb · Local disk (exfat)") for line in said)
+    assert not any("hidden" in line for line in said)
+
+
+def test_storage_set_sends_the_full_path_and_says_old_recordings_stay(monkeypatch, tmp_path):
+    seen: list[dict] = []
+
+    def use_folder(params: dict) -> dict:
+        seen.append(params)
+        return {"storage_path": params["path"], "previous": "/recordings"}
+
+    backend = FakeBackend({"storage.use_folder": use_folder})
+    monkeypatch.setattr(headless, "client_rpc", lambda _endpoint: backend)
+    monkeypatch.chdir(tmp_path)
+
+    out = io.StringIO()
+    assert headless.main(["storage", "set", "cctv"], out=out) == 0
+
+    folder = str(tmp_path / "cctv")
+    assert seen == [{"path": folder}]
+    lines = [line.split("  ", 1)[1] for line in out.getvalue().splitlines()]
+    assert lines == [
+        f"Recording to {folder} from now on",
+        "Recordings made so far stay in /recordings; nothing was moved or deleted",
+    ]
+
+
+def test_storage_set_to_the_current_folder_changes_nothing(tmp_path):
+    backend = FakeBackend(
+        {"storage.use_folder": {"storage_path": str(tmp_path), "previous": str(tmp_path)}}
+    )
+    said: list[str] = []
+    assert headless.set_folder(backend, str(tmp_path), said.append) == 0
+    assert said == [f"Already recording to {tmp_path}"]
+
+
+def test_storage_set_prints_why_the_folder_was_refused():
+    from neurowatch.ipc.sync_client import BackendOfflineError, IpcError
+
+    refused = IpcError(
+        -32603,
+        "/tmp/x is not on a drive NeuroWatch records to (tmpfs at /tmp); choose a folder on a "
+        "local disk, a ZFS dataset or a network share (NFS or SMB)",
+    )
+    said: list[str] = []
+    assert headless.set_folder(FakeBackend({"storage.use_folder": refused}), "/tmp/x", said.append)
+    assert said == [f"Cannot record to /tmp/x: {refused.message}"]
+
+    said.clear()
+    old = IpcError(-32601, "Method not found")
+    assert headless.set_folder(FakeBackend({"storage.use_folder": old}), "/srv", said.append) == 1
+    assert said == [
+        "Cannot record to /srv: the running NeuroWatch backend is older than this command; "
+        "update NeuroWatch"
+    ]
+
+    said.clear()
+    offline = BackendOfflineError("Backend not reachable: no socket")
+    assert headless.print_drives(FakeBackend({"storage.list": offline}), said.append) == 1
+    assert said[0].startswith("Backend not reachable (no socket)")
+
+
+def test_storage_needs_a_subcommand_and_set_needs_a_path():
+    for argv in (["storage"], ["storage", "set"]):
+        try:
+            headless.main(argv, out=io.StringIO())
+        except SystemExit as exit_:
+            assert exit_.code == 2
+        else:
+            raise AssertionError(f"{argv} was accepted")
+
+
+def test_storage_is_a_launcher_command():
+    from neurowatch.app_launch import parse_launch_args
+
+    launch = parse_launch_args(["neurowatch-ui", "storage", "set", "/mnt/tank/cctv"])
+    assert (launch.mode, launch.rest) == ("command", ("storage", "set", "/mnt/tank/cctv"))
+
+
+def test_the_storage_commands_do_not_load_qt():
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, neurowatch.headless, neurowatch.models.storage; "
+        "sys.exit(any(m.startswith('PySide6') for m in sys.modules))"
+    )
+    assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0

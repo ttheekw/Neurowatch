@@ -8,9 +8,6 @@ is saved). Drives smaller than the recommended size are hidden unless asked.
 from __future__ import annotations
 
 import logging
-import ntpath
-import os
-from dataclasses import dataclass
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -26,6 +23,14 @@ from PySide6.QtWidgets import (
 )
 
 from neurowatch.ipc.sync_client import SyncIpcClient
+from neurowatch.models.storage import (
+    Drive,
+    StorageScan,
+    describe_space,
+    format_bytes,
+    kind_label,
+    normalized_path,
+)
 from neurowatch.theme import (
     apply_dialog_theme,
     set_button_variant,
@@ -36,108 +41,7 @@ from neurowatch.theme import (
 from neurowatch.utils.threads import Worker
 from neurowatch.widgets.window_chrome import install_dialog_chrome
 
-DEFAULT_FOLDER = "nw-storage"
-DEFAULT_RECOMMENDED_MIN_BYTES = 128_000_000_000
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class Drive:
-    mount_point: str
-    device: str
-    filesystem: str
-    total_bytes: int
-    available_bytes: int
-    #: At least the recommended size for recordings.
-    recommended: bool
-    #: The backend records to this drive now.
-    selected: bool
-    #: Where choosing it records to (empty from older backends: ``<drive>/<folder>``).
-    folder: str = ""
-    #: NeuroWatch can write that folder (older backends: assumed).
-    writable: bool = True
-
-    @classmethod
-    def from_json(cls, value: dict) -> Drive:
-        return cls(
-            mount_point=str(value.get("mount_point", "")),
-            device=str(value.get("device", "")),
-            filesystem=str(value.get("filesystem", "")),
-            total_bytes=int(value.get("total_bytes", 0)),
-            available_bytes=int(value.get("available_bytes", 0)),
-            recommended=bool(value.get("recommended", False)),
-            selected=bool(value.get("selected", False)),
-            folder=str(value.get("folder") or ""),
-            writable=bool(value.get("writable", True)),
-        )
-
-
-@dataclass(frozen=True)
-class StorageScan:
-    """A ``storage.list`` answer."""
-
-    drives: tuple[Drive, ...]
-    storage_path: str
-    recommended_min_bytes: int = DEFAULT_RECOMMENDED_MIN_BYTES
-    folder: str = DEFAULT_FOLDER
-
-    @classmethod
-    def from_json(cls, value: dict) -> StorageScan:
-        drives = tuple(Drive.from_json(d) for d in value.get("drives", []) if isinstance(d, dict))
-        return cls(
-            drives=drives,
-            storage_path=str(value.get("storage_path", "")),
-            recommended_min_bytes=int(
-                value.get("recommended_min_bytes", DEFAULT_RECOMMENDED_MIN_BYTES)
-            ),
-            folder=str(value.get("folder", DEFAULT_FOLDER)),
-        )
-
-    def folder_on(self, drive: Drive) -> str:
-        """The recording folder a drive gets when chosen."""
-        if drive.folder:
-            return drive.folder
-        if ntpath.splitdrive(drive.mount_point)[0]:
-            return ntpath.join(drive.mount_point, self.folder)
-        return f"{drive.mount_point.rstrip('/')}/{self.folder}"
-
-    def drive_of(self, path: str) -> Drive | None:
-        """The drive holding ``path``: the longest mount point it lies under."""
-        if not path:
-            return None
-        full = _normalized_path(path)
-        holding = [d for d in self.drives if _under(full, d.mount_point)]
-        return max(holding, key=lambda d: len(d.mount_point), default=None)
-
-
-def _normalized_path(path: str) -> str:
-    expanded = os.path.expanduser(path)
-    if ntpath.splitdrive(expanded)[0]:
-        return ntpath.normcase(ntpath.normpath(expanded))
-    return os.path.normpath(expanded)
-
-
-def _under(path: str, mount_point: str) -> bool:
-    separator = "\\" if ntpath.splitdrive(mount_point)[0] else "/"
-    mount = _normalized_path(mount_point).rstrip(separator)
-    full = _normalized_path(path)
-    return full == mount or full.startswith(f"{mount}{separator}")
-
-
-def format_bytes(count: int) -> str:
-    """Decimal units, like the size printed on a drive (as the web portal)."""
-    units = ("B", "KB", "MB", "GB", "TB", "PB")
-    value = float(count)
-    unit = 0
-    while value >= 1000 and unit < len(units) - 1:
-        value /= 1000
-        unit += 1
-    shown = str(round(value)) if value >= 10 else f"{value:.1f}".removesuffix(".0")
-    return f"{shown} {units[unit]}"
-
-
-def describe_space(drive: Drive) -> str:
-    return f"{format_bytes(drive.available_bytes)} free of {format_bytes(drive.total_bytes)}"
 
 
 class DriveScanWorker(Worker):
@@ -179,7 +83,8 @@ class _DriveRow(QFrame):
         mount.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         set_label_role(mount, "emphasis")
         text.addWidget(mount)
-        detail = QLabel(f"{describe_space(drive)} · {drive.filesystem} · {drive.device}")
+        kind = "" if drive.kind == "disk" else f"{kind_label(drive)} · "
+        detail = QLabel(f"{kind}{describe_space(drive)} · {drive.filesystem} · {drive.device}")
         set_label_role(detail, "hint")
         text.addWidget(detail)
         if folder:
@@ -271,13 +176,13 @@ class DrivePickerDialog(QDialog):
         for row in self.rows():
             row.setParent(None)
             row.deleteLater()
-        pending = _normalized_path(self._pending_path)
+        pending = normalized_path(self._pending_path)
         drives = self.visible_drives()
         for drive in drives:
             row = _DriveRow(
                 drive,
                 in_use=drive.selected,
-                pending=_normalized_path(self._scan.folder_on(drive)) == pending,
+                pending=normalized_path(self._scan.folder_on(drive)) == pending,
                 folder=self._scan.folder_on(drive),
             )
             row.chosen.connect(self._choose)

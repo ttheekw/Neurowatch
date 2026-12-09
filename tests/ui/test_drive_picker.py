@@ -81,6 +81,45 @@ def test_small_drives_are_hidden_until_asked(qtbot) -> None:
     assert [row.drive for row in picker.rows() if not row.isHidden()] == [ROOT, BIG, USB]
 
 
+def test_zfs_datasets_and_network_shares_are_labelled_in_the_picker(qtbot) -> None:
+    from PySide6.QtWidgets import QLabel
+
+    zfs = Drive(
+        "/mnt/tank/cctv",
+        "tank/cctv",
+        "zfs",
+        8_000_000_000_000,
+        6_000_000_000_000,
+        True,
+        False,
+        kind="zfs",
+    )
+    share = Drive.from_json(
+        {
+            "mount_point": "/mnt/nas",
+            "device": "nas:/cctv",
+            "filesystem": "nfs4",
+            "kind": "network",
+            "total_bytes": 4_000_000_000_000,
+            "recommended": True,
+        }
+    )
+    scan = StorageScan(drives=(ROOT, zfs, share), storage_path=SCAN.storage_path)
+    picker = DrivePickerDialog(scan, scan.storage_path)
+    qtbot.addWidget(picker)
+    details = {
+        row.drive.mount_point: [label.text() for label in row.findChildren(QLabel)][1]
+        for row in picker.rows()
+    }
+    assert details == {
+        "/": "200 GB free of 500 GB · ext4 · /dev/nvme0n1p2",
+        "/mnt/tank/cctv": "ZFS dataset · 6 TB free of 8 TB · zfs · tank/cctv",
+        "/mnt/nas": "Network share · 0 B free of 4 TB · nfs4 · nas:/cctv",
+    }
+    # Older backends send no kind: their drives are disks.
+    assert Drive.from_json({"mount_point": "/x"}).kind == "disk"
+
+
 def test_choosing_a_drive_closes_the_picker_with_it(qtbot) -> None:
     picker = DrivePickerDialog(SCAN, "/media/nw/Big Disk/nw-storage")
     qtbot.addWidget(picker)

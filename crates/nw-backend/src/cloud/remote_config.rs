@@ -8,7 +8,8 @@
 //! with these extra rules:
 //!
 //! * a recording location is only ever one of this node's drives
-//!   (`storage.select`), never a path from the request;
+//!   (`storage.select`), never a path from the request (`storage.use_folder`
+//!   is refused);
 //! * a camera address is a network address (`rtsp`, `rtsps`, `rtmp`, `http`,
 //!   `https` with a host), never a local file, capture device or other scheme;
 //! * stored camera passwords are never sent back (`has_password` instead), and
@@ -1986,12 +1987,22 @@ mod tests {
             .await;
         let unlink = remote.execute("cloud.unlink", &json!({})).await;
         let playback = remote.execute("playback.open", &json!({})).await;
+        let folder = std::env::temp_dir();
+        let by_folder = remote
+            .execute(
+                "storage.use_folder",
+                &json!({"path": folder.to_string_lossy()}),
+            )
+            .await;
         let config = state.read().await.config.clone();
         done(&state, &path).await;
 
         assert!(changed.is_ok());
         assert_eq!(config.recording.segment_minutes, 5);
         assert!(by_path.is_err() && debug.is_err() && unlink.is_err() && playback.is_err());
+        assert!(by_folder
+            .unwrap_err()
+            .contains("not allowed from the web portal"));
         assert_ne!(config.recording.storage_path, "/etc");
         assert_eq!(config.debug.gst_log, "warn");
     }

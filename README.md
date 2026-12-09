@@ -426,6 +426,8 @@ neurowatch --headless
 
 NeuroWatch starts as a background service. On Linux with systemd, it enables startup at boot using user lingering; if permission is needed, follow the command shown or see Troubleshooting below. The terminal shows what it's doing: cameras coming online, recording starting, events such as motion or a camera going offline, and the cloud connection. Press **Ctrl+C** to stop watching; NeuroWatch keeps recording. `neurowatch events` lists what happened while you weren't watching.
 
+To record to another folder, for example on a ZFS dataset or an NFS or SMB share, `neurowatch storage list` shows the drives recordings can go to and `neurowatch storage set PATH` records to an existing folder on one of them. Recordings made so far stay where they are. See [Recording to a ZFS dataset or a NAS share](docs/docker.md#recording-to-a-zfs-dataset-or-a-nas-share).
+
 With NeuroWatch Cloud:
 - Once linked, manage its cameras, recording and drive from the web portal (open the recorder, then **Settings**).
 - From another terminal: `neurowatch cloud status`, `neurowatch cloud link CODE --name NAME`, `neurowatch cloud unlink --yes`.
