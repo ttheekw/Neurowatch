@@ -80,31 +80,65 @@ class _UpdateWorker(Worker):
 
 
 class UpdateChecker(QObject):
+    """Checks at start and every hour while enabled.
+
+    When disabled, no request is made and a result that arrives is ignored. The
+    notice, timer and shutdown hook exist either way. ``set_enabled`` turns checks
+    off and on while the window is open; only one check runs at a time."""
+
     def __init__(
         self,
         current: str,
         parent: QWidget | None = None,
         *,
         fetch: Callable[[str], str | None] = read_latest,
+        enabled: bool = True,
     ) -> None:
         super().__init__(parent)
         self.current = current
         self.fetch = fetch
         self.notice = UpdateNotice(parent)
         self.worker: _UpdateWorker | None = None
-        self._stopped = False
+        self._stopped = False  # The window shut down.
+        self._enabled = enabled  # The user's choice.
+        self._dropped = False  # The running check's result arrived while checks were off.
         self.timer = QTimer(self)
         self.timer.setInterval(CHECK_INTERVAL_MS)
         self.timer.timeout.connect(self.check)
 
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
     def start(self) -> None:
         self._stopped = False
+        if not self._enabled:
+            return
         self.timer.start()
         QTimer.singleShot(0, self.check)
 
-    def check(self) -> None:
-        if self._stopped or self.worker is not None:
+    def set_enabled(self, enabled: bool) -> None:
+        """Turn checks off or on at once. Does nothing after the window shut down.
+
+        Off: the timer stops and no new check starts. A notice already showing
+        stays as it is; a result that arrives while off is ignored.
+        On: the hourly timer restarts and a check runs straight away. When a check
+        is still running, no second one starts: its result is used if checks are on
+        when it arrives, and one more check runs when it ends if it arrived while off.
+        """
+        if self._stopped or enabled == self._enabled:
             return
+        self._enabled = enabled
+        if not enabled:
+            self.timer.stop()
+            return
+        self.timer.start()
+        self.check()
+
+    def check(self) -> None:
+        if self._stopped or not self._enabled or self.worker is not None:
+            return
+        self._dropped = False
         worker = _UpdateWorker(self.current, self.fetch)
         self.worker = worker
         worker.done.connect(self._received)
@@ -112,11 +146,19 @@ class UpdateChecker(QObject):
         worker.start()
 
     def _received(self, success: bool, version: object) -> None:
-        if success and not self._stopped:
+        if self._stopped:
+            return
+        if not self._enabled:
+            self._dropped = True
+            return
+        if success:
             self.notice.set_version(version if isinstance(version, str) else None)
 
     def _finished(self) -> None:
         self.worker = None
+        if self._dropped and self._enabled:
+            # Turned back on after this check's result was ignored: check again now.
+            self.check()
 
     def stop(self) -> None:
         self._stopped = True
@@ -124,8 +166,8 @@ class UpdateChecker(QObject):
         retire(self.worker)
 
 
-def install(window: Any) -> UpdateChecker:
-    checker = UpdateChecker(build_identity().label, window)
+def install(window: Any, *, enabled: bool = True) -> UpdateChecker:
+    checker = UpdateChecker(build_identity().label, window, enabled=enabled)
     window.add_status_indicator(checker.notice)
     window.add_shutdown_callback(checker.stop)
     checker.start()

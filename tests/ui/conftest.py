@@ -13,6 +13,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # a NeuroWatch the user has open.
 os.environ["NW_SERVICE"] = "external"
 os.environ["NW_UI_INSTANCE"] = f"neurowatch-ui-test-{os.getpid()}"
+# A NW_UPDATE_CHECK exported in the developer's shell must not change results.
+os.environ.pop("NW_UPDATE_CHECK", None)
 
 import pytest
 
