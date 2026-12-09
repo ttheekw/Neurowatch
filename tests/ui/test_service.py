@@ -305,6 +305,17 @@ def test_the_service_gets_the_backend_settings_of_its_session(packaged, monkeypa
     assert "NW_SERVICE" not in env and "UNRELATED" not in env
 
 
+def test_the_service_sees_the_snap_instance_name_its_frame_rings_use(packaged, monkeypatch) -> None:
+    # In a snap the frame rings are named snap.<instance>.neurowatch_*: the
+    # backend writes them under the name the app reads.
+    monkeypatch.setenv("SNAP_INSTANCE_NAME", "neurowatch")
+    assert service_command().env["SNAP_INSTANCE_NAME"] == "neurowatch"
+    unit = systemd_unit(service_command())
+    assert 'Environment="SNAP_INSTANCE_NAME=neurowatch"' in unit
+    monkeypatch.delenv("SNAP_INSTANCE_NAME")
+    assert "SNAP_INSTANCE_NAME" not in service_command().env
+
+
 def test_systemd_unit_restarts_on_failure_and_starts_at_login() -> None:
     unit = systemd_unit(
         ServiceCommand(

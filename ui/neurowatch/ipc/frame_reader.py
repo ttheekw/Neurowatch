@@ -6,6 +6,7 @@ import contextlib
 import logging
 import mmap
 import os
+import re
 import struct
 import sys
 import threading
@@ -32,7 +33,39 @@ LEGACY_TOTAL_BYTES = FRAME_IDENTITIES_OFFSET
 IDENTIFIED_TOTAL_BYTES = FRAME_IDENTITIES_OFFSET + SLOT_COUNT * FRAME_IDENTITY_BYTES
 FRAME_OBSERVED_OFFSET = IDENTIFIED_TOTAL_BYTES
 TOTAL_BYTES = FRAME_OBSERVED_OFFSET + SLOT_COUNT * 8
-SHM_PREFIX = "/dev/shm/neurowatch_"
+DEFAULT_SHM_NAME_PREFIX = "neurowatch_"
+# snapd's rules for SNAP_INSTANCE_NAME: a snap name, then an optional "_<key>".
+_SNAP_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*", re.ASCII)
+_SNAP_INSTANCE_KEY = re.compile(r"[a-z0-9]{1,10}", re.ASCII)
+
+
+def is_snap_instance_name(value: str) -> bool:
+    """A snap name (2 to 40 of a-z, 0-9 and -, at least one letter, no hyphen at
+    either end or twice in a row), optionally followed by ``_`` and an instance
+    key (1 to 10 of a-z and 0-9)."""
+    name, separator, key = value.partition("_")
+    return (
+        2 <= len(name) <= 40
+        and _SNAP_NAME.fullmatch(name) is not None
+        and any("a" <= char <= "z" for char in name)
+        and (not separator or _SNAP_INSTANCE_KEY.fullmatch(key) is not None)
+    )
+
+
+def shm_name_prefix(snap_instance_name: str | None) -> str:
+    """Prefix of the ring file names in /dev/shm, the same rule as the backend's
+    (``nw_core::frame::shm::shm_name_prefix``).
+
+    Strict snap confinement only allows shared memory named
+    ``snap.<SNAP_INSTANCE_NAME>.*``. Not in a snap, or a malformed name: the usual
+    ``neurowatch_``.
+    """
+    if snap_instance_name and is_snap_instance_name(snap_instance_name):
+        return f"snap.{snap_instance_name}.{DEFAULT_SHM_NAME_PREFIX}"
+    return DEFAULT_SHM_NAME_PREFIX
+
+
+SHM_PREFIX = "/dev/shm/" + shm_name_prefix(os.environ.get("SNAP_INSTANCE_NAME"))
 # Windows has no /dev/shm: the backend creates a named, pagefile-backed section.
 WINDOWS_MAPPING_PREFIX = "Local\\neurowatch_"
 _IS_WINDOWS = sys.platform == "win32"

@@ -1,0 +1,24 @@
+{
+  "about": "Shared-memory frame ring name prefix for a given SNAP_INSTANCE_NAME (null: not set). Checked by nw-core (frame.rs) and the desktop app (tests/ui/test_shm_ring_names.py). The ring for key K is /dev/shm/<prefix>K.",
+  "cases": [
+    {"snap_instance_name": null, "prefix": "neurowatch_"},
+    {"snap_instance_name": "", "prefix": "neurowatch_"},
+    {"snap_instance_name": "neurowatch", "prefix": "snap.neurowatch.neurowatch_"},
+    {"snap_instance_name": "neurowatch_dev", "prefix": "snap.neurowatch_dev.neurowatch_"},
+    {"snap_instance_name": "nw-2", "prefix": "snap.nw-2.neurowatch_"},
+    {"snap_instance_name": "NeuroWatch", "prefix": "neurowatch_"},
+    {"snap_instance_name": "../neurowatch", "prefix": "neurowatch_"},
+    {"snap_instance_name": "neurowatch/x", "prefix": "neurowatch_"},
+    {"snap_instance_name": "n", "prefix": "neurowatch_"},
+    {"snap_instance_name": "-neurowatch", "prefix": "neurowatch_"},
+    {"snap_instance_name": "neurowatch-", "prefix": "neurowatch_"},
+    {"snap_instance_name": "neuro--watch", "prefix": "neurowatch_"},
+    {"snap_instance_name": "2024", "prefix": "neurowatch_"},
+    {"snap_instance_name": "neurowatch_", "prefix": "neurowatch_"},
+    {"snap_instance_name": "neurowatch_a_b", "prefix": "neurowatch_"},
+    {"snap_instance_name": "neurowatch_abcdefghijk", "prefix": "neurowatch_"},
+    {"snap_instance_name": "neurowatch.x", "prefix": "neurowatch_"},
+    {"snap_instance_name": "neuro watch", "prefix": "neurowatch_"},
+    {"snap_instance_name": "neurow\u00e4tch", "prefix": "neurowatch_"}
+  ]
+}

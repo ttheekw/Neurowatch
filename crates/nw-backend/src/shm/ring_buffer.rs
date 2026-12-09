@@ -1,7 +1,9 @@
 //! Shared memory ring buffer writer (Rust backend side).
 //!
 //! Transport per platform:
-//!   Unix:    file-backed mapping at `/dev/shm/neurowatch_{key}`
+//!   Unix:    file-backed mapping at `/dev/shm/neurowatch_{key}`, or
+//!            `/dev/shm/snap.<instance>.neurowatch_{key}` in a snap
+//!            (`nw_core::frame::shm::shm_name_prefix`)
 //!   Windows: named pagefile-backed section `Local\neurowatch_{key}`
 //!
 //! Global header layout (64 bytes):
@@ -32,6 +34,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 pub fn windows_mapping_name(key: &str) -> String {
     let prefix = nw_core::frame::shm::SHM_PREFIX.trim_start_matches('/');
     format!("Local\\{prefix}{key}")
+}
+
+/// File the UI maps on Unix: `/dev/shm/neurowatch_{key}`, or
+/// `/dev/shm/snap.<instance>.neurowatch_{key}` inside a snap.
+#[cfg(unix)]
+pub fn ring_path(key: &str) -> String {
+    format!("/dev/shm/{}{key}", nw_core::frame::shm::shm_name_prefix())
 }
 
 pub struct ShmRingBufferWriter {
@@ -241,8 +250,9 @@ fn write_identity(
 
 #[cfg(unix)]
 mod platform {
+    use super::ring_path;
     use memmap2::MmapMut;
-    use nw_core::frame::shm::{SHM_PREFIX, TOTAL_BYTES};
+    use nw_core::frame::shm::TOTAL_BYTES;
     use std::os::unix::fs::MetadataExt;
 
     pub struct Mapping {
@@ -255,7 +265,7 @@ mod platform {
 
     impl Mapping {
         pub fn create(key: &str) -> std::io::Result<Self> {
-            let path = format!("/dev/shm{SHM_PREFIX}{key}");
+            let path = ring_path(key);
 
             // Unlink the old file *before* creating a new one.  This is critical:
             // if a previous supervisor still has the file mmap'd and we truncate it
@@ -400,7 +410,6 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nw_core::frame::shm::SHM_PREFIX;
 
     #[test]
     fn rgb_and_nv12_publish_observation_with_the_same_picture_slot() {
@@ -582,7 +591,7 @@ mod tests {
     #[test]
     fn writes_frame_layout_and_removes_owned_file() {
         let key = CameraId::from(format!("test-ring-{}", std::process::id()));
-        let path = format!("/dev/shm{SHM_PREFIX}{key}");
+        let path = ring_path(key.as_str());
         let mut writer = ShmRingBufferWriter::create(&key).expect("create ring");
         assert!(writer.write_frame(2, 1, 6, &[1, 2, 3, 4, 5, 6]));
 
@@ -621,7 +630,7 @@ mod tests {
     #[test]
     fn a_planted_link_is_replaced_not_followed() {
         let key = CameraId::from(format!("test-ring-link-{}", std::process::id()));
-        let path = format!("/dev/shm{SHM_PREFIX}{key}");
+        let path = ring_path(key.as_str());
         let target = std::env::temp_dir().join(format!("nw-ring-target-{}", std::process::id()));
         std::fs::write(&target, b"keep").expect("target");
         let _ = std::fs::remove_file(&path);
