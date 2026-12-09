@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::capture::{capture_device, CaptureDevice};
 use super::hwaccel::HwAccelKind;
 
 /// Inject `user[:pass]@` into an RTSP or HTTP URL from separate credential fields.
@@ -146,12 +147,17 @@ pub fn rtmp_pipeline_str(config: &CameraConfig, hwaccel: HwAccelKind) -> String 
 }
 
 pub fn v4l2_pipeline_str(config: &CameraConfig) -> String {
-    let device = gst_quote(&config.url);
+    capture_pipeline_str(&CaptureDevice::V4l2(&config.url))
+}
+
+/// A local capture device (USB camera): raw frames, converted to RGB like
+/// every other source. The same tail for V4L2 and Media Foundation.
+pub fn capture_pipeline_str(device: &CaptureDevice<'_>) -> String {
     format!(
-        "v4l2src device=\"{device}\" ! \
+        "{source} ! \
          videoconvert ! video/x-raw,format=RGB ! \
          appsink name=frame_sink max-buffers=2 drop=true sync=false emit-signals=true",
-        device = device,
+        source = device.source_element(),
     )
 }
 
@@ -184,7 +190,7 @@ pub fn is_local_file_url(url: &str) -> bool {
         && !url.starts_with("http://")
         && !url.starts_with("https://")
         && !url.starts_with("rtmp://")
-        && !url.starts_with("/dev/video")
+        && capture_device(url).is_none()
         && Path::new(url).exists()
 }
 
@@ -196,8 +202,8 @@ pub fn select_pipeline(config: &CameraConfig, hwaccel: HwAccelKind) -> String {
         mjpeg_pipeline_str(config, hwaccel)
     } else if url.starts_with("rtmp://") {
         rtmp_pipeline_str(config, hwaccel)
-    } else if url.starts_with("/dev/video") {
-        v4l2_pipeline_str(config)
+    } else if let Some(device) = capture_device(url) {
+        capture_pipeline_str(&device)
     } else if is_local_file_url(url) {
         file_pipeline_str(config)
     } else {
@@ -466,9 +472,11 @@ mod tests {
     use nw_core::camera::CameraConfig;
 
     use super::{
-        encoded_recording_pipeline, is_local_file_url, recording_location, recording_tail,
-        segment_path, select_pipeline, HwAccelKind, RECORDING_MUX,
+        encoded_recording_pipeline, is_local_file_url, recording_location, recording_supported,
+        recording_tail, segment_path, select_pipeline, shared_view_supported,
+        url_with_credentials_str, HwAccelKind, RECORDING_MUX,
     };
+    use crate::pipeline::capture::tests::{mf_address, MF_PATH};
 
     #[test]
     fn select_pipeline_by_scheme() {
@@ -486,6 +494,85 @@ mod tests {
 
         cam.url = "/dev/video0".to_owned();
         assert!(select_pipeline(&cam, HwAccelKind::Software).contains("v4l2src device=\""));
+    }
+
+    #[test]
+    fn a_windows_usb_camera_reads_from_media_foundation() {
+        let mut cam = CameraConfig::new("Cam", mf_address());
+        cam.username = Some("admin".into());
+        cam.password_b64 = Some("cGFzcw==".into());
+        assert_eq!(
+            select_pipeline(&cam, HwAccelKind::Software),
+            format!(
+                "mfvideosrc device-path=\"{}\" ! videoconvert ! video/x-raw,format=RGB ! \
+                 appsink name=frame_sink max-buffers=2 drop=true sync=false emit-signals=true",
+                MF_PATH.replace('\\', "\\\\")
+            )
+        );
+        assert!(!is_local_file_url(&cam.url));
+        assert!(!shared_view_supported(&cam.url));
+        // No credentials: the address has no `://` to put them in.
+        assert_eq!(
+            url_with_credentials_str(&cam.url, Some("admin"), Some("cGFzcw==")),
+            cam.url
+        );
+        // Anything else that is neither a stream, a device nor a file stays RTSP.
+        cam.url = "camera.local/stream".to_owned();
+        assert!(select_pipeline(&cam, HwAccelKind::Software).starts_with("rtspsrc "));
+        cam.url = "mfvideo".to_owned();
+        assert!(select_pipeline(&cam, HwAccelKind::Software).starts_with("rtspsrc "));
+    }
+
+    /// GStreamer's parser reads back the exact device path, and a path
+    /// holding a `"` stays one property value. `filesrc` stands in for
+    /// `mfvideosrc`, which exists only on Windows: both take the value the
+    /// same way.
+    #[test]
+    fn a_device_path_survives_the_pipeline_parser_whole() {
+        gstreamer::init().unwrap();
+        let parse = |url: &str| {
+            let text = select_pipeline(&CameraConfig::new("Cam", url), HwAccelKind::Software);
+            assert!(text.starts_with("mfvideosrc device-path=\""), "{text}");
+            let pipeline =
+                super::build(&text.replacen("mfvideosrc device-path=", "filesrc location=", 1))
+                    .unwrap();
+            let mut names: Vec<String> = pipeline
+                .children()
+                .iter()
+                .filter_map(|e| e.factory().map(|f| f.name().to_string()))
+                .collect();
+            names.sort();
+            let source = pipeline
+                .children()
+                .into_iter()
+                .find(|e| e.factory().is_some_and(|f| f.name() == "filesrc"))
+                .unwrap();
+            (names, source.property::<Option<String>>("location"))
+        };
+        let (plain, location) = parse(&mf_address());
+        assert_eq!(location.as_deref(), Some(MF_PATH));
+        let hostile = r#"\\?\usb#x" ! filesink location="/tmp/nw"#;
+        let (names, location) = parse(&format!("mfvideo:{hostile}"));
+        assert_eq!(names, plain, "no element added");
+        assert_eq!(location.as_deref(), Some(hostile));
+    }
+
+    /// The Linux USB camera pipeline, byte for byte: routing other capture
+    /// devices through the same code must not change it.
+    #[test]
+    fn v4l2_live_pipeline_is_unchanged() {
+        let mut cam = CameraConfig::new("Cam", "/dev/video0");
+        assert_eq!(
+            select_pipeline(&cam, HwAccelKind::Software),
+            "v4l2src device=\"/dev/video0\" ! videoconvert ! video/x-raw,format=RGB ! \
+             appsink name=frame_sink max-buffers=2 drop=true sync=false emit-signals=true"
+        );
+        cam.url = "/dev/video0\"x".to_owned();
+        assert_eq!(
+            select_pipeline(&cam, HwAccelKind::Software),
+            "v4l2src device=\"/dev/video0\\\"x\" ! videoconvert ! video/x-raw,format=RGB ! \
+             appsink name=frame_sink max-buffers=2 drop=true sync=false emit-signals=true"
+        );
     }
 
     #[test]
@@ -752,14 +839,14 @@ mod tests {
 
     #[test]
     fn a_source_without_compressed_video_cannot_be_recorded() {
-        assert!(encoded_recording_pipeline(
-            &CameraConfig::new("Cam", "/dev/video0"),
-            "c",
-            "/tmp",
-            1,
-            false
-        )
-        .is_none());
+        for url in ["/dev/video0".to_owned(), mf_address()] {
+            assert!(
+                encoded_recording_pipeline(&CameraConfig::new("Cam", &url), "c", "/tmp", 1, false)
+                    .is_none(),
+                "{url}"
+            );
+            assert!(!recording_supported(&url), "{url}");
+        }
     }
 
     #[test]

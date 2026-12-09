@@ -5,6 +5,21 @@ publishes each version's section as its release notes, so every version needs on
 before it is tagged (`scripts/release_notes.py`). Earlier releases are listed on
 the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
+## Unreleased
+
+- **Choose a USB camera from a list.** In **Add Camera → Stream URLs**, the
+  **USB camera…** button beside **Main URL** lists the USB cameras plugged into
+  this computer; choosing one fills in its address. A camera already added shows
+  as "(already added)" and cannot be chosen twice. As before, a USB camera takes
+  no username or password, is shown live and is not recorded. The web portal
+  cannot list or add them.
+- **Windows: groundwork for USB cameras.** A USB camera on Windows is read
+  through Media Foundation, with an address of the form
+  `mfvideo:<device path>`, which the list above fills in. This is not yet tested
+  on Windows, so USB cameras are still listed as not supported there. On other
+  systems such an address is refused with a clear message instead of being
+  tried as a network stream.
+
 ## 0.2.4 (2026-12-05)
 
 Square grids up to 8×8, and cameras that move between windows one at a time.

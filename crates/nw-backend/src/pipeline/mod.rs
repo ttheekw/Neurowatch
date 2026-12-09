@@ -12,11 +12,13 @@ use self::hwaccel::HwAccelKind;
 
 pub mod audio;
 pub mod builder;
+pub mod capture;
 pub mod decoder_driver;
 pub(crate) mod decoder_health;
 pub mod encoded;
 pub mod hwaccel;
 pub mod ingest;
+pub mod local_cameras;
 pub(crate) mod preview_format;
 mod preview_rate;
 pub mod reachability;
@@ -50,9 +52,9 @@ pub fn encoded_probe_pipeline_str(url: &str) -> String {
         format!("rtmpsrc location=\"{location}\" ! flvdemux ! h264parse")
     } else if url.starts_with("http://") || url.starts_with("https://") {
         format!("souphttpsrc location=\"{location}\" is-live=true ! multipartdemux ! jpegparse")
-    } else if url.starts_with("/dev/video") {
+    } else if let Some(device) = capture::capture_device(url) {
         // Raw device frames: nothing to decode, only the negotiated format.
-        format!("v4l2src device=\"{location}\"")
+        device.source_element()
     } else {
         let path = url.strip_prefix("file://").unwrap_or(url);
         format!(
@@ -68,6 +70,7 @@ pub fn encoded_probe_pipeline_str(url: &str) -> String {
 }
 
 fn probe_encoded_blocking(url: &str) -> anyhow::Result<ProbeResult> {
+    capture::check(url).map_err(|e| anyhow::anyhow!(e))?;
     let pipeline = builder::build(&encoded_probe_pipeline_str(url))
         .map_err(|e| anyhow::anyhow!("{}", sanitize_credentials(&e.to_string())))?;
     let appsink = pipeline
@@ -196,9 +199,10 @@ pub async fn probe_url(url: &str, _hwaccel: HwAccelKind) -> anyhow::Result<Probe
 
 /// Build the pipeline string used to test-connect `url`, routing each source
 /// through the same source element `builder::select_pipeline` would use for a
-/// live pipeline (`rtmpsrc` for `rtmp://`, `v4l2src` for `/dev/video*`), so a
-/// scheme `uridecodebin` cannot resolve is never sent through file URI
-/// handling. RTSP/HTTP/file inputs keep the existing `uridecodebin` behavior.
+/// live pipeline (`rtmpsrc` for `rtmp://`, the [`capture`] device's source
+/// for a USB camera), so a scheme `uridecodebin` cannot resolve is never sent
+/// through file URI handling. RTSP/HTTP/file inputs keep the existing
+/// `uridecodebin` behavior.
 fn probe_pipeline_str(url: &str) -> String {
     // The address is quoted like every other source's: unquoted, an address
     // holding a `"` ended the property and the rest was read as more pipeline
@@ -214,11 +218,12 @@ fn probe_pipeline_str(url: &str) -> String {
              appsink name=probe_sink max-buffers=1 drop=true sync=false"
         );
     }
-    if raw.starts_with("/dev/video") {
+    if let Some(device) = capture::capture_device(raw) {
         return format!(
-            "v4l2src device=\"{url}\" ! \
+            "{} ! \
              videoconvert ! video/x-raw,format=RGB ! \
-             appsink name=probe_sink max-buffers=1 drop=true sync=false"
+             appsink name=probe_sink max-buffers=1 drop=true sync=false",
+            device.source_element()
         );
     }
 
@@ -241,6 +246,7 @@ fn probe_pipeline_str(url: &str) -> String {
 }
 
 fn probe_url_blocking(url: &str) -> anyhow::Result<ProbeResult> {
+    capture::check(url).map_err(|e| anyhow::anyhow!(e))?;
     let pipeline_str = probe_pipeline_str(url);
     let pipeline = builder::build(&pipeline_str)
         .map_err(|e| anyhow::anyhow!("{}", sanitize_credentials(&e.to_string())))?;
@@ -426,6 +432,77 @@ mod tests {
                 text.contains("\\\" ! fakesink"),
                 "the quote is escaped: {text}"
             );
+        }
+    }
+
+    /// The Linux USB camera connection tests, byte for byte: routing other
+    /// capture devices through the same code must not change them.
+    #[test]
+    fn v4l2_probe_pipelines_are_unchanged() {
+        assert_eq!(
+            encoded_probe_pipeline_str("/dev/video0"),
+            "v4l2src device=\"/dev/video0\" ! appsink name=probe_sink max-buffers=1 drop=true sync=false"
+        );
+        assert_eq!(
+            encoded_probe_pipeline_str("/dev/video0\"x"),
+            "v4l2src device=\"/dev/video0\\\"x\" ! appsink name=probe_sink max-buffers=1 drop=true sync=false"
+        );
+        assert_eq!(
+            probe_pipeline_str("/dev/video0"),
+            "v4l2src device=\"/dev/video0\" ! videoconvert ! video/x-raw,format=RGB ! \
+             appsink name=probe_sink max-buffers=1 drop=true sync=false"
+        );
+        assert_eq!(
+            probe_pipeline_str("/dev/video0\"x"),
+            "v4l2src device=\"/dev/video0\\\"x\" ! videoconvert ! video/x-raw,format=RGB ! \
+             appsink name=probe_sink max-buffers=1 drop=true sync=false"
+        );
+    }
+
+    #[test]
+    fn a_windows_usb_camera_is_tested_through_media_foundation() {
+        use crate::pipeline::capture::tests::{mf_address, MF_PATH};
+        let quoted = MF_PATH.replace('\\', "\\\\");
+        assert_eq!(
+            encoded_probe_pipeline_str(&mf_address()),
+            format!(
+                "mfvideosrc device-path=\"{quoted}\" ! \
+                 appsink name=probe_sink max-buffers=1 drop=true sync=false"
+            )
+        );
+        assert_eq!(
+            probe_pipeline_str(&mf_address()),
+            format!(
+                "mfvideosrc device-path=\"{quoted}\" ! videoconvert ! video/x-raw,format=RGB ! \
+                 appsink name=probe_sink max-buffers=1 drop=true sync=false"
+            )
+        );
+        // A `"` in the path is escaped, so it cannot end the value.
+        let hostile = "mfvideo:\\\\?\\usb#x\" ! fakesink filesrc location=\"/etc/hostname";
+        for text in [
+            encoded_probe_pipeline_str(hostile),
+            probe_pipeline_str(hostile),
+        ] {
+            assert!(text.starts_with("mfvideosrc"), "{text}");
+            assert_eq!(text.matches("filesrc").count(), 1, "{text}");
+            assert!(
+                text.contains("\\\" ! fakesink"),
+                "the quote is escaped: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_windows_usb_camera_test_says_it_works_only_on_windows() {
+        if cfg!(windows) {
+            return;
+        }
+        let address = crate::pipeline::capture::tests::mf_address();
+        for error in [
+            super::probe_encoded_blocking(&address).err().unwrap(),
+            super::probe_url_blocking(&address).err().unwrap(),
+        ] {
+            assert_eq!(error.to_string(), crate::pipeline::capture::WINDOWS_ONLY);
         }
     }
 

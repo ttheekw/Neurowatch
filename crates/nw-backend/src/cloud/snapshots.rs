@@ -279,6 +279,10 @@ mod tests {
         );
         assert_eq!(camera_address("rtsp://camera.example.com/stream"), None);
         assert_eq!(camera_address("/dev/video0"), None);
+        assert_eq!(
+            camera_address(&crate::pipeline::capture::tests::mf_address()),
+            None
+        );
     }
 
     #[test]

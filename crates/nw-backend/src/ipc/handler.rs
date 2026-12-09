@@ -213,6 +213,7 @@ impl RpcHandler {
             "camera.codec_all" => self.camera_codec_all().await,
             "camera.stream_info_all" => self.camera_stream_info_all().await,
             "camera.test" => self.camera_test(params).await,
+            "camera.local_devices" => self.camera_local_devices().await,
             "camera.set_quality" => self.camera_set_quality(params).await,
             "camera.set_stream" => self.camera_set_stream(params).await,
             "view.update" => self.view_update(params).await,
@@ -718,6 +719,17 @@ impl RpcHandler {
             params.at("preview").as_bool().unwrap_or(false),
         )
         .await
+    }
+
+    /// The USB cameras plugged into this computer, for the Camera dialog.
+    /// Not under `camera.discovery.`, which the web portal may call: the
+    /// portal never lists or adds the node's own devices.
+    async fn camera_local_devices(&self) -> Result<Value, RpcError> {
+        let devices = pipeline::local_cameras::list_local_cameras()
+            .await
+            .map_err(|e| RpcError::internal(e.to_string()))?;
+        let st = self.state.read().await;
+        Ok(local_devices_json(&devices, &st.config.cameras))
     }
 
     /// Connect to a stream once and report its format; with `preview`, also a
@@ -1269,6 +1281,36 @@ impl RpcHandler {
             _ => Err(RpcError::method_not_found()),
         }
     }
+}
+
+/// `camera.local_devices`' answer: each device, with the id of the camera
+/// already reading it (its main, sub or any listed stream), if any.
+fn local_devices_json(
+    devices: &[pipeline::local_cameras::LocalCamera],
+    cameras: &[CameraConfig],
+) -> Value {
+    use pipeline::capture::capture_device;
+    let devices: Vec<Value> = devices
+        .iter()
+        .map(|device| {
+            let added = capture_device(&device.url).and_then(|wanted| {
+                cameras.iter().find(|camera| {
+                    std::iter::once(camera.url.as_str())
+                        .chain(camera.sub_url.as_deref())
+                        .chain(camera.streams.iter().map(|stream| stream.url.as_str()))
+                        .filter_map(capture_device)
+                        .any(|used| used.same_device(&wanted))
+                })
+            });
+            json!({
+                "name": device.name,
+                "url": device.url,
+                "api": device.api,
+                "camera_id": added.map(|camera| camera.id.clone()),
+            })
+        })
+        .collect();
+    json!({ "devices": devices })
 }
 
 /// What a failed camera test tells the operator: a refused password in plain
@@ -2674,6 +2716,62 @@ mod tests {
         assert_eq!(error_code(&ghost), -32602);
         assert_eq!(same_url["result"], json!({ "ok": true }));
         assert!(supervisors.is_empty(), "an unchanged URL must not restart");
+    }
+
+    #[tokio::test]
+    async fn the_desktop_lists_the_usb_cameras_plugged_in() {
+        let (state, handler, cfg_path) = handler_with_config("usb", AppConfig::default());
+        let listed = dispatch(&handler, "camera.local_devices", json!({})).await;
+        teardown(&state, &cfg_path).await;
+        // What this machine has (often nothing on a server or in CI), or
+        // why it could not look: never an unknown method.
+        assert_ne!(listed["error"]["code"], -32601, "{listed}");
+        if listed.get("error").is_none() {
+            assert!(listed["result"]["devices"].is_array(), "{listed}");
+        }
+    }
+
+    #[test]
+    fn a_usb_camera_already_added_is_marked_with_its_camera() {
+        use crate::pipeline::capture::tests::{mf_address, MF_PATH};
+        use crate::pipeline::local_cameras::LocalCamera;
+        use nw_core::camera::{CameraConfig, CameraStream};
+        let device = |name: &str, url: &str, api: &'static str| LocalCamera {
+            name: name.to_owned(),
+            url: url.to_owned(),
+            api,
+        };
+        let devices = [
+            device("Desk", &mf_address(), "mediafoundation"),
+            device("Door", r"mfvideo:\\?\usb#door\global", "mediafoundation"),
+            device("Bench", "/dev/video0", "v4l2"),
+            device("Shelf", "/dev/video2", "v4l2"),
+        ];
+        // Windows gives the path in either case.
+        let mut desk =
+            CameraConfig::new("Desk", format!("mfvideo:{}", MF_PATH.to_ascii_uppercase()));
+        desk.id = "desk".into();
+        let mut bench = CameraConfig::new("Front", "rtsp://cam.invalid/1");
+        bench.id = "bench".into();
+        bench.streams = vec![CameraStream {
+            id: "1".into(),
+            name: "USB".into(),
+            url: "/dev/video0".into(),
+            width: None,
+            height: None,
+        }];
+        let mut other = CameraConfig::new("Other", "/dev/video20");
+        other.sub_url = Some("/dev/video21".into());
+        let answer = super::local_devices_json(&devices, &[other, desk, bench]);
+        assert_eq!(
+            answer,
+            json!({"devices": [
+                {"name": "Desk", "url": mf_address(), "api": "mediafoundation", "camera_id": "desk"},
+                {"name": "Door", "url": r"mfvideo:\\?\usb#door\global", "api": "mediafoundation", "camera_id": null},
+                {"name": "Bench", "url": "/dev/video0", "api": "v4l2", "camera_id": "bench"},
+                {"name": "Shelf", "url": "/dev/video2", "api": "v4l2", "camera_id": null},
+            ]})
+        );
     }
 
     #[tokio::test]

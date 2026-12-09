@@ -429,6 +429,10 @@ mod tests {
             Some("cam.local")
         );
         assert_eq!(url_host("/dev/video0"), None);
+        assert_eq!(
+            url_host(&crate::pipeline::capture::tests::mf_address()),
+            None
+        );
     }
 
     #[test]

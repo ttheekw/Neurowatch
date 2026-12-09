@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QRadioButton,
@@ -77,6 +78,7 @@ from neurowatch.theme import (
     set_label_role,
     set_status_tone,
     style_button_box,
+    themed_menu,
 )
 from neurowatch.utils.screens import screen_of
 from neurowatch.utils.threads import Worker, retire
@@ -91,9 +93,14 @@ from neurowatch.widgets.window_chrome import (
 logger = logging.getLogger(__name__)
 
 
+#: Address prefixes of USB cameras on this computer: Linux (V4L2) and
+#: Windows (Media Foundation). The backend reads the same forms.
+LOCAL_DEVICE_PREFIXES = ("/dev/video", "mfvideo:")
+
+
 def _is_local_device(url: str) -> bool:
-    """True for V4L2 capture devices, which take no credentials."""
-    return url.strip().startswith("/dev/video")
+    """True for USB cameras on this computer, which take no credentials."""
+    return url.strip().startswith(LOCAL_DEVICE_PREFIXES)
 
 
 def _inject_creds(url: str, user: str, password: str) -> str:
@@ -534,6 +541,12 @@ class AddEditCameraDialog(QDialog):
         self._streams_worker: _StreamsWorker | None = None
         self._scan_worker: _ScanWorker | None = None
         self._interfaces_worker: _RpcWorker | None = None
+        # The USB cameras on this computer, asked for by "USB camera…".
+        self._usb_worker: _RpcWorker | None = None
+        self._usb_menu: QMenu | None = None
+        # The address chosen from that menu: while it is the main URL, the
+        # camera is that USB camera and keeps no network identity.
+        self._usb_address: str | None = None
         # Search tab: the ticked cameras, their progress, and those added.
         self._batch_worker: _BatchWorker | None = None
         self._ticked: dict[str, bool] = {}
@@ -1595,7 +1608,18 @@ class AddEditCameraDialog(QDialog):
         self._a_url = QLineEdit()
         self._a_url.setPlaceholderText("rtsp://192.168.1.100:554/stream1")
         self._a_url.setToolTip("Recorded, and shown in single view. Leave the password out.")
-        form.addRow("Main URL:", self._a_url)
+        main_row = QWidget()
+        main_layout = QHBoxLayout(main_row)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(6)
+        main_layout.addWidget(self._a_url, stretch=1)
+        self._usb_btn = QPushButton("USB camera…")
+        self._usb_btn.setAccessibleName("Choose a USB camera")
+        self._usb_btn.setToolTip("Use a USB camera plugged into this computer")
+        set_button_variant(self._usb_btn, "secondary")
+        self._usb_btn.clicked.connect(self._on_usb_cameras)
+        main_layout.addWidget(self._usb_btn)
+        form.addRow("Main URL:", main_row)
 
         self._a_sub_url = QLineEdit()
         self._a_sub_url.setPlaceholderText("rtsp://…  (optional: a smaller stream for grids)")
@@ -1637,6 +1661,60 @@ class AddEditCameraDialog(QDialog):
         enabled = not (self._mode() == "urls" and _is_local_device(self._a_url.text()))
         self._user.setEnabled(enabled)
         self._pass.setEnabled(enabled)
+
+    def _on_usb_cameras(self) -> None:
+        """Ask the backend for the USB cameras plugged into this computer."""
+        if self._usb_worker is not None:
+            return
+        self._usb_btn.setEnabled(False)
+        worker = _RpcWorker(self._endpoint, "camera.local_devices")
+        worker.done.connect(self._on_usb_devices)
+        worker.finished.connect(worker.deleteLater)
+        self._usb_worker = worker
+        worker.start()
+
+    def _on_usb_devices(self, result: object) -> None:
+        """Offer the cameras found; those another camera uses cannot be chosen."""
+        self._usb_worker = None
+        self._usb_btn.setEnabled(True)
+        menu = themed_menu(self._usb_btn)
+        # One menu per answer: it goes once it hides (after a choice is made,
+        # the choice runs first), so clicks do not pile menus on the button.
+        menu.aboutToHide.connect(menu.deleteLater)
+        if isinstance(result, BackendOfflineError):
+            menu.addAction("The recorder's backend is offline").setEnabled(False)
+        elif isinstance(result, Exception):
+            message = result.message if isinstance(result, IpcError) else str(result)
+            menu.addAction(message or "Could not look for USB cameras").setEnabled(False)
+        else:
+            devices = result.get("devices", []) if isinstance(result, dict) else []
+            devices = [d for d in devices if isinstance(d, dict) and d.get("url")]
+            if not devices:
+                menu.addAction("No USB cameras found").setEnabled(False)
+            for device in devices:
+                name = str(device.get("name") or "USB camera")
+                url = str(device["url"])
+                used_by = device.get("camera_id")
+                if used_by and used_by != self._camera_id:
+                    menu.addAction(f"{name} (already added)").setEnabled(False)
+                    continue
+                action = menu.addAction(name)
+                action.setToolTip(url)
+                action.triggered.connect(
+                    lambda _checked=False, n=name, u=url: self._use_usb_camera(n, u)
+                )
+        self._usb_menu = menu
+        menu.popup(self._usb_btn.mapToGlobal(self._usb_btn.rect().bottomLeft()))
+
+    def _use_usb_camera(self, name: str, url: str) -> None:
+        """Fill the stream URLs for a USB camera: one stream, no login."""
+        self._usb_address = url.strip()
+        self._a_url.setText(url)
+        self._a_sub_url.clear()
+        self._a_more_streams.clear()
+        self._a_protocol.setCurrentIndex(0)  # Auto: the address says what it is
+        if not self._name.text().strip():
+            self._name.setText(name)
 
     # ------------------------------------------------------------------
     # Recording tab
@@ -2246,6 +2324,14 @@ class AddEditCameraDialog(QDialog):
                 pass
             retire(motion)
             self._motion_worker = None
+        usb = self._usb_worker
+        if usb is not None:
+            try:
+                usb.done.disconnect(self._on_usb_devices)
+            except Exception:
+                pass
+            retire(usb)
+            self._usb_worker = None
 
     # ------------------------------------------------------------------
     # Test connection
@@ -2477,7 +2563,10 @@ class AddEditCameraDialog(QDialog):
             cam.streams = _manual_streams(url, sub_url, extra, self._original_streams)
             cam.url = url
             cam.sub_url = sub_url
-            cam.discovery = self._original_discovery if self._is_edit else None
+            # A network camera switched to a USB camera is no longer the one a
+            # network search finds.
+            usb_chosen = self._usb_address is not None and url == self._usb_address
+            cam.discovery = self._original_discovery if self._is_edit and not usb_chosen else None
             cam.name = self._name.text().strip() or url.split("/")[-1] or "Camera"
             cam.protocol = self._a_protocol.currentText().lower()
         cam.transport = "udp" if self._a_udp.isChecked() else "tcp"
