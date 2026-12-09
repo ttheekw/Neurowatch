@@ -233,6 +233,9 @@ impl RpcHandler {
             "camera.local_devices" => self.camera_local_devices().await,
             "camera.set_quality" => self.camera_set_quality(params).await,
             "camera.set_stream" => self.camera_set_stream(params).await,
+            "camera.certificate.status" => self.camera_certificate_status(params).await,
+            "camera.certificate.reset" => self.camera_certificate_reset(params).await,
+            "camera.certificate.accept" => self.camera_certificate_accept(params).await,
             "view.update" => self.view_update(params).await,
             "view.release" => self.view_release(params).await,
             "config.get" => self.config_get().await,
@@ -603,6 +606,14 @@ impl RpcHandler {
         crate::recording::policy::validate_settings(&cam.recording)
             .map_err(RpcError::invalid_params)?;
         validate_always_decode(&cam).map_err(RpcError::invalid_params)?;
+        // A pin given with a new camera (a restored config) in the saved form.
+        if let Some(pinned) = cam.tls.pinned_sha256.take() {
+            cam.tls.pinned_sha256 = Some(
+                crate::camera_tls::normalize_fingerprint(&pinned).ok_or_else(|| {
+                    RpcError::invalid_params("'tls.pinned_sha256' must be a SHA-256 fingerprint")
+                })?,
+            );
+        }
         self.add_camera(cam).await
     }
 
@@ -644,6 +655,8 @@ impl RpcHandler {
             )));
         }
         tracing::info!(cam_id = %cam.id, name = %cam.name, "Camera added");
+        // Nothing of an earlier camera with this id carries over.
+        crate::camera_tls::forget(&cam.id);
         st.spawn_supervisor(&cam);
         st.config.cameras.push(cam.clone());
         st.save_config()
@@ -661,6 +674,7 @@ impl RpcHandler {
         if let Some(held) = st.config.cameras_over_limit.iter().position(|c| c.id == id) {
             // Over the camera limit: never started, so nothing to stop.
             tracing::info!(cam_id = %id, "Camera removed (over the camera limit)");
+            crate::camera_tls::forget(&id);
             st.config.cameras_over_limit.remove(held);
             st.config
                 .plugins
@@ -676,6 +690,7 @@ impl RpcHandler {
             .position(|c| c.id == id)
             .ok_or_else(|| RpcError::invalid_params("Camera not found"))?;
         tracing::info!(cam_id = %id, "Camera removed");
+        crate::camera_tls::forget(&id);
         st.stop_supervisor(&id);
         st.clear_live_stream(&id);
         st.stream_health.forget(&id);
@@ -904,6 +919,22 @@ impl RpcHandler {
         if masks_changed {
             tracing::info!(cam_id = %cam.id, masks = cam.privacy_masks.len(), "Privacy masks changed");
         }
+        // The certificate pin changes only on first use and through
+        // `camera.certificate.reset` / `.accept`, never with an edit (a dialog
+        // opened before the first connection would erase it); a camera moved
+        // to another address starts without one (`camera_tls::sync` drops a
+        // first-use pin not saved yet when it takes the new address, in the
+        // same step). Clients that do not know the skip option keep it.
+        let same_endpoint =
+            crate::camera_tls::endpoint(&old.url) == crate::camera_tls::endpoint(&cam.url);
+        cam.tls.pinned_sha256 = if same_endpoint {
+            old.tls.pinned_sha256.clone()
+        } else {
+            None
+        };
+        if params.at("tls").get("skip_check").is_none() {
+            cam.tls.skip_check = old.tls.skip_check;
+        }
         let mut pipeline_config = cam.clone();
         pipeline_config.recording.mode = old.recording.mode;
         pipeline_config
@@ -931,6 +962,7 @@ impl RpcHandler {
             next.save(&st.config_path)
                 .map_err(|e| RpcError::internal(e.to_string()))?;
             st.config = next;
+            crate::camera_tls::sync(&cam);
             st.reconcile_recording_policies();
             return serde_json::to_value(&cam).map_err(|e| RpcError::internal(e.to_string()));
         }
@@ -949,6 +981,46 @@ impl RpcHandler {
         st.save_config()
             .map_err(|e| RpcError::internal(e.to_string()))?;
         serde_json::to_value(&cam).map_err(|e| RpcError::internal(e.to_string()))
+    }
+
+    /// `{"id"}` → the camera's certificate trust now: `pinned_sha256` (or
+    /// null), `rejected_sha256` (the certificate last refused because it is
+    /// not the pinned one, or null) and `skip_check`.
+    async fn camera_certificate_status(&self, params: &Value) -> Result<Value, RpcError> {
+        let id = required_camera_id(params)?;
+        let st = self.state.read().await;
+        if !st
+            .config
+            .cameras
+            .iter()
+            .chain(&st.config.cameras_over_limit)
+            .any(|c| c.id == id)
+        {
+            return Err(RpcError::invalid_params("Camera not found"));
+        }
+        to_value(&crate::camera_tls::status(&id))
+    }
+
+    /// `{"id"}`: forget the pinned certificate; the camera reconnects and
+    /// pins the one it presents then.
+    async fn camera_certificate_reset(&self, params: &Value) -> Result<Value, RpcError> {
+        let id = required_camera_id(params)?;
+        let mut st = self.state.write().await;
+        set_certificate_pin(&mut st, &id, None)
+    }
+
+    /// `{"id", "sha256"}`: pin the certificate the camera was last refused
+    /// for (`camera.certificate.status`'s `rejected_sha256`), and reconnect.
+    /// Only that one: a fingerprint the camera no longer presents is refused.
+    async fn camera_certificate_accept(&self, params: &Value) -> Result<Value, RpcError> {
+        let id = required_camera_id(params)?;
+        let sha256 = params
+            .at("sha256")
+            .as_str()
+            .and_then(crate::camera_tls::normalize_fingerprint)
+            .ok_or_else(|| RpcError::invalid_params("'sha256' must be a SHA-256 fingerprint"))?;
+        let mut st = self.state.write().await;
+        set_certificate_pin(&mut st, &id, Some(sha256))
     }
 
     /// Legacy main/sub switch; `camera.set_stream` also selects listed streams.
@@ -1369,7 +1441,9 @@ fn local_devices_json(
 /// words (GStreamer says "Unauthorized: ../gst/rtsp/gstrtspsrc.c(7071): …").
 fn test_failure_message(error: String) -> String {
     let lower = error.to_ascii_lowercase();
-    if pipeline::supervisor::refused_credentials(&error) {
+    if crate::camera_tls::certificate_changed(&error) {
+        crate::camera_tls::CERTIFICATE_CHANGED_MESSAGE.into()
+    } else if pipeline::supervisor::refused_credentials(&error) {
         "The camera refused the username or password. Check them and try again.".into()
     } else if lower.contains("failed to connect")
         || lower.contains("could not open resource for reading and writing")
@@ -1379,6 +1453,56 @@ fn test_failure_message(error: String) -> String {
     } else {
         error
     }
+}
+
+/// Save `pinned` as the camera's certificate pin (`None`: reset it) and
+/// reconnect the camera. A pin is taken only if it is the certificate the
+/// camera was last refused for, checked in the same step as it is pinned.
+fn set_certificate_pin(
+    st: &mut AppState,
+    id: &str,
+    pinned: Option<String>,
+) -> Result<Value, RpcError> {
+    let config = &mut st.config;
+    let camera = config
+        .cameras
+        .iter_mut()
+        .chain(config.cameras_over_limit.iter_mut())
+        .find(|c| c.id == id)
+        .ok_or_else(|| RpcError::invalid_params("Camera not found"))?;
+    match &pinned {
+        Some(sha256) => {
+            if !crate::camera_tls::accept_rejected(id, sha256) {
+                return Err(RpcError::invalid_params(
+                    "The camera is not presenting this certificate now. Close the camera settings, open them again and review the certificate shown.",
+                ));
+            }
+            tracing::info!(cam_id = %id, sha256 = %sha256, "Camera certificate accepted and pinned");
+        }
+        None => {
+            tracing::info!(cam_id = %id, "Camera certificate pin reset");
+            crate::camera_tls::reset(id);
+        }
+    }
+    camera.tls.pinned_sha256 = pinned;
+    let camera = camera.clone();
+    st.save_config()
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    // A running camera connects again at once, with the new trust.
+    if st.config.cameras.iter().any(|c| c.id == id) {
+        st.stop_supervisor(&camera.id);
+        st.clear_live_stream(&camera.id);
+        st.spawn_supervisor(&camera);
+    }
+    to_value(&crate::camera_tls::status(id))
+}
+
+fn required_camera_id(params: &Value) -> Result<String, RpcError> {
+    params
+        .at("id")
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| RpcError::invalid_params("Missing 'id'"))
 }
 
 fn to_value<T: serde::Serialize>(value: &T) -> Result<Value, RpcError> {
@@ -2445,6 +2569,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn certificate_trust_is_kept_by_edits_and_changed_by_its_own_methods_only() {
+        use crate::camera_tls::{fingerprint, verdict, Verdict};
+        const LOCATION: &str = "rtsps://192.0.2.20/a";
+        let first = fingerprint(b"first certificate");
+        let mut config = config_with_camera("cam-tls-rpc", LOCATION);
+        config.cameras[0].tls.pinned_sha256 = Some(first.clone());
+        let (state, handler, cfg_path) = handler_with_config("tls-rpc", config);
+        let stored = serde_json::to_value(&state.read().await.config.cameras[0]).unwrap();
+        let id = json!({"id": "cam-tls-rpc"});
+        let saved_pin = || {
+            AppConfig::load_or_default(&cfg_path)
+                .unwrap()
+                .cameras
+                .first()
+                .and_then(|camera| camera.tls.pinned_sha256.clone())
+        };
+
+        let status = dispatch(&handler, "camera.certificate.status", id.clone()).await;
+        assert_eq!(
+            status["result"],
+            json!({"pinned_sha256": first, "rejected_sha256": null, "skip_check": false})
+        );
+        // An older client's edit (no `tls`) keeps it all.
+        let mut older = stored.clone();
+        older.as_object_mut().unwrap().remove("tls");
+        older["name"] = json!("Older");
+        assert!(dispatch(&handler, "camera.update", older).await["result"].is_object());
+        assert_eq!(
+            state.read().await.config.cameras[0].tls.pinned_sha256,
+            Some(first.clone())
+        );
+        // An edit cannot set the pin; it sets the skip option.
+        let mut edited = stored.clone();
+        edited["tls"] = json!({"pinned_sha256": fingerprint(b"forged"), "skip_check": true});
+        assert!(dispatch(&handler, "camera.update", edited).await["result"].is_object());
+        let tls = state.read().await.config.cameras[0].tls.clone();
+        assert_eq!(tls.pinned_sha256, Some(first.clone()));
+        assert!(tls.skip_check);
+        let mut checked = stored.clone();
+        checked["tls"] = json!({"skip_check": false});
+        assert!(dispatch(&handler, "camera.update", checked).await["result"].is_object());
+        assert!(!state.read().await.config.cameras[0].tls.skip_check);
+
+        // The camera presents another certificate: refused, the pin kept.
+        let second = fingerprint(b"second certificate");
+        assert!(matches!(
+            verdict(LOCATION, b"second certificate", true),
+            Verdict::Reject { .. }
+        ));
+        let status = dispatch(&handler, "camera.certificate.status", id.clone()).await;
+        assert_eq!(status["result"]["rejected_sha256"], json!(second));
+        assert_eq!(status["result"]["pinned_sha256"], json!(first));
+        // Only the certificate presented can be accepted.
+        let other = dispatch(
+            &handler,
+            "camera.certificate.accept",
+            json!({"id": "cam-tls-rpc", "sha256": fingerprint(b"other")}),
+        )
+        .await;
+        assert_eq!(error_code(&other), -32602);
+        let accepted = dispatch(
+            &handler,
+            "camera.certificate.accept",
+            json!({"id": "cam-tls-rpc", "sha256": second.replace(':', "").to_lowercase()}),
+        )
+        .await;
+        assert_eq!(
+            accepted["result"]["pinned_sha256"],
+            json!(second),
+            "{accepted}"
+        );
+        assert_eq!(accepted["result"]["rejected_sha256"], Value::Null);
+        assert_eq!(saved_pin(), Some(second.clone()));
+        assert_eq!(
+            verdict(LOCATION, b"second certificate", true),
+            Verdict::Accept
+        );
+
+        // Reset: the next connection pins what it is shown, saved within a second.
+        let reset = dispatch(&handler, "camera.certificate.reset", id.clone()).await;
+        assert_eq!(reset["result"]["pinned_sha256"], Value::Null, "{reset}");
+        assert_eq!(saved_pin(), None);
+        assert_eq!(
+            verdict(LOCATION, b"third certificate", true),
+            Verdict::Accept
+        );
+        state.write().await.save_certificate_pins();
+        let third = fingerprint(b"third certificate");
+        assert_eq!(saved_pin(), Some(third.clone()));
+
+        // Moved to another address: another camera, no pin.
+        let mut moved = stored.clone();
+        moved["url"] = json!("rtsps://192.0.2.21/a");
+        assert!(dispatch(&handler, "camera.update", moved).await["result"].is_object());
+        assert_eq!(state.read().await.config.cameras[0].tls.pinned_sha256, None);
+        assert_eq!(crate::camera_tls::status("cam-tls-rpc").pinned_sha256, None);
+        // Its pipelines still reaching the old address are refused, not
+        // taken for a connection test.
+        assert_eq!(verdict(LOCATION, b"intercepted", true), Verdict::Refuse);
+        let unknown = dispatch(
+            &handler,
+            "camera.certificate.status",
+            json!({"id": "no-such-camera"}),
+        )
+        .await;
+        teardown(&state, &cfg_path).await;
+        crate::camera_tls::forget("cam-tls-rpc");
+        assert_eq!(error_code(&unknown), -32602);
+    }
+
+    #[tokio::test]
+    async fn a_new_camera_may_bring_a_pin_in_any_usual_form_but_not_a_malformed_one() {
+        let (state, handler, cfg_path) = handler_with_config("tls-add", AppConfig::default());
+        let pin = crate::camera_tls::fingerprint(b"restored");
+        let mut params = new_camera_params("cam-tls-add");
+        params["url"] = json!("rtsps://192.0.2.22/a");
+        params["tls"] = json!({"pinned_sha256": pin.replace(':', "").to_lowercase()});
+        let added = dispatch(&handler, "camera.add", params.clone()).await;
+        params["id"] = json!("cam-tls-bad");
+        params["url"] = json!("rtsps://192.0.2.23/a");
+        params["tls"] = json!({"pinned_sha256": "not a fingerprint"});
+        let bad = dispatch(&handler, "camera.add", params).await;
+        teardown(&state, &cfg_path).await;
+        crate::camera_tls::forget("cam-tls-add");
+
+        assert_eq!(
+            added["result"]["tls"]["pinned_sha256"],
+            json!(pin),
+            "{added}"
+        );
+        assert_eq!(error_code(&bad), -32602);
+    }
+
+    #[tokio::test]
     async fn always_decode_is_kept_when_left_out_checked_and_restarts_nothing() {
         let mut config = config_with_camera("cam-always", "rtsp://example.invalid/a");
         config.cameras[0].sub_url = Some("rtsp://example.invalid/b".into());
@@ -3490,5 +3748,19 @@ mod test_message_tests {
         // GStreamer's rtspsrc on a closed port.
         let raw = "Could not open resource for reading and writing.: ../gst/rtsp/gstrtspsrc.c(8273): gst_rtspsrc_retrieve_sdp (): Failed to connect. (Generic error)";
         assert!(test_failure_message(raw.into()).starts_with("Nothing answered at that address."));
+    }
+
+    #[test]
+    fn a_changed_certificate_is_said_in_plain_words() {
+        // The error `camera_tls` posts, then what rtspsrc adds after it.
+        let raw = format!(
+            "{}: camera c: presented certificate SHA-256 AA, pinned BB",
+            crate::camera_tls::CERTIFICATE_CHANGED_MESSAGE
+        );
+        let said = test_failure_message(raw);
+        assert_eq!(said, crate::camera_tls::CERTIFICATE_CHANGED_MESSAGE);
+        assert!(said.starts_with("The camera's certificate changed since it was first trusted."));
+        assert!(said.contains("intercepting"));
+        assert!(said.ends_with("in camera settings if you expect this change."));
     }
 }

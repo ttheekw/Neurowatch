@@ -739,6 +739,9 @@ impl RemoteConfig {
         }
         check_camera_id(camera.get("id").unwrap_or(&Value::Null))?;
         check_network_addresses(&Value::Object(camera.clone()))?;
+        if camera.contains_key("tls") {
+            return Err(not_remote(CERTIFICATE_TRUST));
+        }
         if local_storage_path(&camera).is_some() {
             return Err(not_remote("a per-camera recording folder"));
         }
@@ -769,6 +772,9 @@ impl RemoteConfig {
         // Only what the request sets: a camera the desktop gave a local
         // source keeps it when the portal edits something else.
         check_network_addresses(&Value::Object(params.clone()))?;
+        if params.contains_key("tls") {
+            return Err(not_remote(CERTIFICATE_TRUST));
+        }
         let current = {
             let st = self.state.read().await;
             let camera = st
@@ -1053,6 +1059,10 @@ fn privacy_masks(camera: &Map<String, Value>) -> Value {
         .cloned()
         .unwrap_or(Value::Null)
 }
+/// A camera's `rtsps://` certificate trust (`tls`: its pin, and skipping the
+/// check) is set on the recorder's own desktop only: a portal request turning
+/// the check off would let anyone on the camera's network path read the video.
+const CERTIFICATE_TRUST: &str = "A camera's certificate settings";
 
 fn not_remote(what: &str) -> String {
     format!("{what} cannot be changed from the web portal")
@@ -1822,6 +1832,60 @@ mod tests {
             );
         }
         assert_eq!(stored.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_portal_cannot_change_a_cameras_certificate_trust() {
+        let (remote, state, path) = remote("tls");
+        let refused_add = remote
+            .execute(
+                "camera.add",
+                &json!({"name": "Gate", "url": "rtsps://cam.invalid/1", "tls": {"skip_check": true}}),
+            )
+            .await;
+        let id = remote
+            .execute(
+                "camera.add",
+                &json!({"name": "Gate", "url": "rtsps://cam.invalid/1"}),
+            )
+            .await
+            .expect("camera added")["id"]
+            .clone();
+        let refused_update = remote
+            .execute(
+                "camera.update",
+                &json!({"id": id, "tls": {"skip_check": true}}),
+            )
+            .await;
+        let renamed = remote
+            .execute("camera.update", &json!({"id": id, "name": "Front gate"}))
+            .await;
+        let mut methods = Vec::new();
+        for method in [
+            "camera.certificate.status",
+            "camera.certificate.reset",
+            "camera.certificate.accept",
+        ] {
+            methods.push(
+                remote
+                    .execute(method, &json!({"id": id, "sha256": "00".repeat(32)}))
+                    .await,
+            );
+        }
+        let stored = state.read().await.config.cameras.clone();
+        done(&state, &path).await;
+
+        for refused in [refused_add, refused_update] {
+            assert!(refused.unwrap_err().contains("certificate"));
+        }
+        assert!(renamed.is_ok());
+        assert_eq!(stored.len(), 1);
+        assert!(!stored[0].tls.skip_check);
+        for refused in methods {
+            assert!(refused
+                .unwrap_err()
+                .contains("not allowed from the web portal"));
+        }
     }
 
     #[tokio::test]

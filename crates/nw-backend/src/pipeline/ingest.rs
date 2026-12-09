@@ -45,8 +45,8 @@ use super::builder;
 use super::capture::{capture_device, CaptureDevice};
 use super::supervisor::{
     backoff_slice, codec_from_structure, failure_status, probe_source, refused_credentials,
-    resolution_from_structure, retry_delay, StreamInfo, NO_FRAME_TIMEOUT, OFFLINE_AFTER_FAILURES,
-    UNAUTHORIZED,
+    resolution_from_structure, retry_delay, StreamInfo, CERTIFICATE_CHANGED, NO_FRAME_TIMEOUT,
+    OFFLINE_AFTER_FAILURES, UNAUTHORIZED,
 };
 use crate::recording::progress::{Progress, WriteWatch};
 use crate::stats::HealthCounters;
@@ -416,8 +416,11 @@ impl IngestSupervisor {
 
     /// The status after a failed attempt for `reason`.
     fn failed_status(&mut self, reason: &str) -> &'static str {
-        self.refused = refused_credentials(reason);
-        if self.refused {
+        let changed_certificate = crate::camera_tls::certificate_changed(reason);
+        self.refused = changed_certificate || refused_credentials(reason);
+        if changed_certificate {
+            CERTIFICATE_CHANGED
+        } else if self.refused {
             UNAUTHORIZED
         } else {
             failure_status(self.failures)
@@ -955,6 +958,35 @@ mod tests {
             };
             assert_eq!(reason, crate::pipeline::capture::WINDOWS_ONLY);
         }
+    }
+
+    #[test]
+    fn a_changed_certificate_is_shown_as_such_while_it_retries() {
+        let (_stop, stop_rx) = watch::channel(false);
+        let (state_tx, states) = watch::channel(String::new());
+        let (info_tx, _infos) = watch::channel(StreamInfo::default());
+        let mut ingest = IngestSupervisor::new(
+            CameraConfig::new("Door", "rtsps://127.0.0.1:9/unreachable"),
+            Arc::new(LogEventBus),
+            stop_rx,
+            state_tx,
+            info_tx,
+        );
+        // The error `camera_tls` posts, as the bus loop words it.
+        let refused = format!(
+            "{}: camera c: presented certificate SHA-256 AA, pinned BB",
+            crate::camera_tls::CERTIFICATE_CHANGED_MESSAGE
+        );
+        ingest.failures = 1;
+        let status = ingest.failed_status(&refused);
+        assert_eq!(status, CERTIFICATE_CHANGED);
+        ingest.publish_state(status);
+        ingest.announce_attempt();
+        assert_eq!(states.borrow().as_str(), CERTIFICATE_CHANGED);
+        assert_eq!(
+            ingest.failed_status("Could not read from resource."),
+            "reconnecting"
+        );
     }
 
     #[test]

@@ -295,9 +295,14 @@ mod tests {
             "storage.use_folder",
             "camera.discovery.start",
             "camera.local_devices",
+            // A camera's certificate trust: what it pins, and the change shown.
+            "camera.certificate.status",
+            "camera.certificate.reset",
+            "camera.certificate.accept",
             "some.future_method",
         ] {
             assert_eq!(required_role(admin), Role::Admin, "{admin}");
+            assert!(!open(admin), "{admin}");
         }
         assert!(open("auth.login") && open("system.status") && !open("camera.list"));
         // A live view's plugin marker and drawings; managing plugins is admin.

@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (
 )
 
 from neurowatch.ipc.auth import may
+from neurowatch.dialogs.confirm import confirm_action
 from neurowatch.ipc.sync_client import BackendOfflineError, IpcError, SyncIpcClient
 from neurowatch.models import bulk_add
 from neurowatch.models.camera import (
@@ -53,6 +54,13 @@ from neurowatch.models.camera import (
     CameraStream,
     DiscoveryIdentity,
     LocalRecordingDest,
+)
+from neurowatch.models.certificate import (
+    SKIP_CHECK_DETAIL,
+    SKIP_CHECK_TEXT,
+    CertificateState,
+    format_fingerprint,
+    is_rtsps,
 )
 from neurowatch.models.discovery import (
     Candidate,
@@ -575,6 +583,11 @@ class AddEditCameraDialog(QDialog):
         #: Streams decoded all the time for plugins (``always_decode``).
         self._always_decode: list[str] = list(camera.always_decode) if camera else []
         self._onvif: dict | None = camera.onvif if camera else None
+        # rtsps:// certificate trust: what the camera's config says until the
+        # recorder answers (``camera.certificate.status``).
+        pinned = camera.tls.get("pinned_sha256") if camera else None
+        self._cert_state = CertificateState(pinned=pinned if isinstance(pinned, str) else None)
+        self._cert_worker: _RpcWorker | None = None
         self._motion_worker: _RpcWorker | None = None
         self._policy_worker: _RpcWorker | None = None
         self._record_action_worker: _RpcWorker | None = None
@@ -667,6 +680,8 @@ class AddEditCameraDialog(QDialog):
         if camera:
             self._fill(camera)
             self._tabs.setCurrentWidget(self._camera_tab)
+            if is_rtsps(camera.url):
+                self._load_certificate_status()
         self._interfaces_loaded = False
 
     #: Share of the screen's height the stacked layout may use before the
@@ -1472,6 +1487,7 @@ class AddEditCameraDialog(QDialog):
         self._source_stack.addWidget(self._simple_tab)
         self._source_stack.addWidget(self._advanced_tab)
         vl.addWidget(self._source_stack)
+        vl.addWidget(self._build_certificate_section())
 
         notes_form = QFormLayout()
         notes_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
@@ -1484,6 +1500,157 @@ class AddEditCameraDialog(QDialog):
         self._mode_onvif.setChecked(True)
         self._mode_onvif.toggled.connect(self._on_mode_toggled)
         return w
+
+    def _build_certificate_section(self) -> QWidget:
+        """How the camera's certificate is trusted; shown for rtsps:// only."""
+        self._cert_box = QWidget()
+        form = QFormLayout(self._cert_box)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        selectable = Qt.TextInteractionFlag.TextSelectableByMouse
+        self._cert_label = QLabel()
+        self._cert_label.setWordWrap(True)
+        self._cert_label.setTextInteractionFlags(selectable)
+        self._cert_label.setAccessibleName("Camera certificate")
+        form.addRow("Certificate:", self._cert_label)
+        self._cert_changed = QLabel()
+        self._cert_changed.setWordWrap(True)
+        self._cert_changed.setTextInteractionFlags(selectable)
+        set_status_tone(self._cert_changed, "error")
+        form.addRow("", self._cert_changed)
+        actions = QWidget()
+        actions_layout = QHBoxLayout(actions)
+        actions_layout.setContentsMargins(0, 0, 0, 0)
+        self._cert_accept_btn = QPushButton("Accept New Certificate")
+        set_button_variant(self._cert_accept_btn, "secondary")
+        self._cert_accept_btn.clicked.connect(self._on_accept_certificate)
+        self._cert_reset_btn = QPushButton("Reset Pinned Certificate")
+        set_button_variant(self._cert_reset_btn, "secondary")
+        self._cert_reset_btn.setToolTip(
+            "Forget the pinned certificate: the next connection trusts and pins the one "
+            "the camera presents then."
+        )
+        self._cert_reset_btn.clicked.connect(self._on_reset_certificate)
+        actions_layout.addWidget(self._cert_accept_btn)
+        actions_layout.addWidget(self._cert_reset_btn)
+        actions_layout.addStretch()
+        form.addRow("", actions)
+        self._cert_status = QLabel()
+        self._cert_status.setWordWrap(True)
+        form.addRow("", self._cert_status)
+        self._skip_check = QCheckBox(SKIP_CHECK_TEXT)
+        self._skip_check.setToolTip(SKIP_CHECK_DETAIL)
+        form.addRow("", self._skip_check)
+        skip_hint = QLabel(SKIP_CHECK_DETAIL)
+        skip_hint.setWordWrap(True)
+        set_label_role(skip_hint, "hint")
+        form.addRow("", skip_hint)
+        # Follows the main stream, whichever way it is chosen.
+        self._a_url.textChanged.connect(self._sync_certificate_section)
+        self._s_main_combo.currentIndexChanged.connect(self._sync_certificate_section)
+        self._sync_certificate_section()
+        return self._cert_box
+
+    def _sync_certificate_section(self) -> None:
+        """Certificates exist for rtsps:// streams only: hidden (and the skip
+        option off) for any other."""
+        rtsps = is_rtsps(self._main_url())
+        self._cert_box.setHidden(not rtsps)
+        self._skip_check.setEnabled(rtsps)
+        self._show_certificate()
+
+    def _show_certificate(self) -> None:
+        state = self._cert_state
+        self._cert_label.setText(state.pinned_text())
+        changed = state.changed_text()
+        self._cert_changed.setText(changed)
+        self._cert_changed.setHidden(not changed)
+        # Reset and accept act on the saved camera, so only when editing one.
+        saved = self._is_edit and self._camera_id is not None
+        self._cert_accept_btn.setHidden(not (saved and state.rejected))
+        self._cert_reset_btn.setHidden(not (saved and state.pinned))
+        idle = self._cert_worker is None
+        self._cert_accept_btn.setEnabled(idle)
+        self._cert_reset_btn.setEnabled(idle)
+        self._cert_status.setHidden(not self._cert_status.text())
+
+    def _load_certificate_status(self) -> None:
+        if not self._camera_id or self._cert_worker is not None:
+            return
+        worker = _RpcWorker(self._endpoint, "camera.certificate.status", {"id": self._camera_id})
+        worker.done.connect(self._on_certificate_status)
+        worker.finished.connect(worker.deleteLater)
+        self._cert_worker = worker
+        worker.start()
+
+    def _on_certificate_status(self, result: object) -> None:
+        # An error (or an older recorder) leaves what the config says.
+        self._cert_worker = None
+        state = CertificateState.from_reply(result)
+        if state is not None:
+            self._cert_state = state
+        self._show_certificate()
+
+    def _on_reset_certificate(self) -> None:
+        if not self._camera_id or self._cert_worker is not None:
+            return
+        if not confirm_action(
+            self,
+            "Reset pinned certificate",
+            "Forget the certificate pinned for this camera?",
+            confirm_text="Reset Certificate",
+            destructive=True,
+            informative_text="The camera connects again now, and the certificate it presents "
+            "then is trusted and pinned.",
+        ):
+            return
+        self._run_certificate_call("camera.certificate.reset", {"id": self._camera_id})
+
+    def _on_accept_certificate(self) -> None:
+        rejected = self._cert_state.rejected
+        if not self._camera_id or not rejected or self._cert_worker is not None:
+            return
+        if not confirm_action(
+            self,
+            "Accept new certificate",
+            "Trust the camera's new certificate?",
+            confirm_text="Accept Certificate",
+            informative_text="Only if you expect this change. If you can, compare this "
+            "fingerprint with the one in the camera's own settings:\n"
+            + format_fingerprint(rejected),
+        ):
+            return
+        self._run_certificate_call(
+            "camera.certificate.accept", {"id": self._camera_id, "sha256": rejected}
+        )
+
+    def _run_certificate_call(self, method: str, params: dict) -> None:
+        worker = _RpcWorker(self._endpoint, method, params)
+        worker.done.connect(self._on_certificate_reply)
+        worker.finished.connect(worker.deleteLater)
+        self._cert_worker = worker
+        set_status_tone(self._cert_status, "info")
+        self._cert_status.setText("Saving…")
+        self._show_certificate()
+        worker.start()
+
+    def _on_certificate_reply(self, result: object) -> None:
+        self._cert_worker = None
+        state = CertificateState.from_reply(result)
+        if state is None:
+            if isinstance(result, IpcError):
+                reason = result.message
+            elif isinstance(result, Exception):
+                reason = str(result)
+            else:
+                reason = "the recorder did not answer as expected"
+            set_status_tone(self._cert_status, "error")
+            self._cert_status.setText(f"The certificate was not changed: {reason}")
+        else:
+            self._cert_state = state
+            set_status_tone(self._cert_status, "success")
+            self._cert_status.setText("Saved. The camera connects again now.")
+        self._show_certificate()
 
     def _mode(self) -> str:
         """``"onvif"`` or ``"urls"``: how this camera's streams are chosen."""
@@ -1511,6 +1678,7 @@ class AddEditCameraDialog(QDialog):
                 rest = [c.url for c in self._discovered if c.url and c not in (main, sub)]
                 self._a_more_streams.setPlainText("\n".join(u for u in rest if u))
         self._update_credential_fields()
+        self._sync_certificate_section()
 
     def _chosen_streams(self) -> tuple[StreamChoice | None, StreamChoice | None]:
         """The ONVIF main and grid streams chosen, if any."""
@@ -2161,6 +2329,7 @@ class AddEditCameraDialog(QDialog):
         host, _port = _url_host_port(url)
         self._s_host.setText(host)
         self._allow_password_text.setChecked(bool((cam.onvif or {}).get("allow_password_text")))
+        self._skip_check.setChecked(cam.tls.get("skip_check") is True)
         onvif_url = (cam.onvif or {}).get("device_url")
         onvif_port = _url_host_port(onvif_url)[1] if isinstance(onvif_url, str) else None
         if onvif_port:
@@ -2405,6 +2574,14 @@ class AddEditCameraDialog(QDialog):
                 pass
             retire(usb)
             self._usb_worker = None
+        certificate = self._cert_worker
+        if certificate is not None:
+            try:
+                certificate.done.disconnect()
+            except Exception:
+                pass
+            retire(certificate)
+            self._cert_worker = None
 
     # ------------------------------------------------------------------
     # Test connection
@@ -2489,6 +2666,10 @@ class AddEditCameraDialog(QDialog):
             logger.warning("Camera test returned failure: %s", error)
             set_status_tone(self._status_label, "error")
             self._status_label.setText(f"Failed: {error}")
+        # A test of a saved rtsps:// camera may pin its certificate on first
+        # use, or be refused for a changed one: show what the recorder holds now.
+        if isinstance(result, dict) and self._is_edit and is_rtsps(self._main_url()):
+            self._load_certificate_status()
 
     def _stop_test_worker(self, wait: bool = True) -> None:
         w = self._test_worker
@@ -2654,6 +2835,9 @@ class AddEditCameraDialog(QDialog):
         cam.password_b64 = _password_b64(password) if user else ""
         cam.notes = self._notes.text().strip()
         cam.onvif = self._onvif_endpoint(cam.url)
+        # rtsps:// only. The pin is the recorder's own (first use, reset,
+        # accept) and never sent from here.
+        cam.tls = {"skip_check": self._skip_check.isChecked() and is_rtsps(cam.url)}
         # Main and Sub from the boxes; any other stream already listed stays.
         cam.always_decode = [
             *(item for item in self._always_decode if item not in ("main", "sub")),

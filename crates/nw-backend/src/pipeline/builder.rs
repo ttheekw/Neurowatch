@@ -456,12 +456,16 @@ pub(crate) fn shared_recording_pipeline(
     )
 }
 
-/// Parse the pipeline string and return a `gstreamer::Pipeline`.
+/// Parse the pipeline string and return a `gstreamer::Pipeline`. Its RTSP
+/// sources check `rtsps://` certificates as the camera's settings say
+/// (`crate::camera_tls`).
 pub fn build(pipeline_str: &str) -> anyhow::Result<gstreamer::Pipeline> {
-    gstreamer::parse::launch(pipeline_str)
+    let pipeline = gstreamer::parse::launch(pipeline_str)
         .context("GStreamer failed to parse pipeline")?
         .downcast::<gstreamer::Pipeline>()
-        .map_err(|_| anyhow::anyhow!("parse::launch did not return a Pipeline element"))
+        .map_err(|_| anyhow::anyhow!("parse::launch did not return a Pipeline element"))?;
+    crate::camera_tls::guard(pipeline.upcast_ref());
+    Ok(pipeline)
 }
 
 #[cfg(test)]

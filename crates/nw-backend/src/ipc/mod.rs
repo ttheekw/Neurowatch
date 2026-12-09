@@ -9,6 +9,8 @@ pub mod handler;
 pub mod mqtt_handler;
 pub mod plugins_handler;
 pub mod recording_handler;
+#[cfg(test)]
+mod rtsps_smoke_tests;
 pub mod server;
 pub mod storage_handler;
 pub mod token;

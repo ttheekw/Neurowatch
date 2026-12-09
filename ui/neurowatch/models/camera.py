@@ -122,6 +122,9 @@ class CameraConfig:
     # a copy of the camera from before another change never undoes it.
     privacy_masks: list[dict[str, Any]] = field(default_factory=list)
     privacy_masks_edited: bool = False
+    # rtsps:// certificate trust (``models.certificate``): ``pinned_sha256``
+    # as the backend saved it, and ``skip_check``. Empty: left out of updates.
+    tls: dict[str, Any] = field(default_factory=dict)
 
     def stream_options(self) -> list[CameraStream]:
         """Streams a viewer may pick; main and sub for a camera without a list."""
@@ -164,6 +167,8 @@ class CameraConfig:
             d.pop("onvif", None)
         if not d.pop("privacy_masks_edited"):
             d.pop("privacy_masks", None)
+        if not d.get("tls"):
+            d.pop("tls", None)
         return d
 
     @classmethod
@@ -175,6 +180,7 @@ class CameraConfig:
         discovery = data.pop("discovery", None)
         motion = data.pop("motion", None)
         onvif = data.pop("onvif", None)
+        tls = data.pop("tls", None)
         obj = cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
         if isinstance(motion, dict):
             obj.motion = copy.deepcopy(motion)
@@ -182,6 +188,8 @@ class CameraConfig:
             obj.onvif = dict(onvif)
         obj.privacy_masks = valid_masks(d.get("privacy_masks"))
         obj.privacy_masks_edited = False
+        if isinstance(tls, dict):
+            obj.tls = dict(tls)
         always = d.get("always_decode")
         obj.always_decode = (
             [item for item in always if isinstance(item, str)] if isinstance(always, list) else []

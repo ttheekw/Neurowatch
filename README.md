@@ -97,6 +97,16 @@ NeuroWatch is **free and open source** ([Apache-2.0](LICENSE)), including its Ne
 - **Two-way audio:** right-click a live camera → **Talk…**, then hold **Hold to Talk** or the Space bar to speak through its speaker. Requires a microphone and a camera with a supported ONVIF G.711 audio backchannel; a test tone is available to check the speaker.
 - NeuroWatch won't add the same camera twice, and reconnects by itself when a camera drops out.
 
+#### RTSPS cameras and their certificates
+
+Most cameras that offer RTSPS (`rtsps://`, RTSP over TLS) use a self-signed certificate, which no certificate authority vouches for. NeuroWatch trusts such a certificate the first time it connects to the camera (trust on first use) and saves its SHA-256 fingerprint with the camera. From then on it connects only while the camera presents that same certificate. The first connection has nothing to compare with, so add RTSPS cameras over a network you trust. A certificate signed by an authority this computer trusts is accepted as before, with nothing to pin. **Test Connection** for a camera not added yet accepts the certificate it is shown without pinning it; a camera moved to another address starts again without a pin.
+
+- **Edit Camera** shows the pinned fingerprint on the **Camera** tab (for `rtsps://` streams only), or "No certificate pinned yet; it will be trusted on first connect".
+- **If the certificate changes**, NeuroWatch refuses the connection, keeps the pinned one and shows the camera as **Certificate changed**. The camera may have been reset or replaced, or someone may be intercepting the connection. Edit the camera to see the new fingerprint; if you expect the change (compare it with the one in the camera's own settings if you can), click **Accept New Certificate**.
+- **Reset Pinned Certificate** forgets the pin: the camera connects again, and the certificate it presents then is trusted and pinned.
+- **Skip certificate check (not recommended)** accepts any certificate and pins none. This exposes the stream to man-in-the-middle attacks: anyone on the network path could impersonate the camera, capture the login NeuroWatch sends to it, and read or alter the video. The connection is still encrypted, but not to a camera you have verified. It is off unless you turn it on for a camera.
+- These settings are made on the recorder's own desktop; the web portal cannot change them.
+
 ### Motion detection
 
 Motion detection is a free plugin, **[NeuroWatch Motion](https://github.com/ttheekw/Neurowatch-Motion)**, installed separately. It finds movement in your cameras' video and reports **Motion** events, with a box over what moved on the live wall. It runs as its own program, so recording carries on even if it stops (the status bar and tray then show **Plugin offline**), and it keeps working whether or not the NeuroWatch window is open.
@@ -519,6 +529,8 @@ From a copy of this repository, `scripts/docker.sh headless` or `scripts/docker.
 **No picture from any camera.** Check each camera with **Test Connection** in its settings, and make sure this computer can reach it.
 
 **One camera shows no picture.** Check its address and password with **Test Connection** in the camera's settings. Make sure the camera is reachable from this computer. TCP (the default) works through most networks; UDP doesn't always.
+
+**A camera shows "Certificate changed".** The camera presented another RTSPS certificate than the one NeuroWatch trusted when it first connected, so NeuroWatch does not connect to it. See [RTSPS cameras and their certificates](#rtsps-cameras-and-their-certificates) to review and accept the new certificate, or reset the pinned one.
 
 **A camera shows a picture but "Recording failed".** NeuroWatch checks that video is actually being saved, not only that the camera is connected. If nothing reaches the recording drive, it restarts that camera's recording and then reconnects the camera. If that doesn't help, within a few minutes a **Recording failed** entry in Events says why: for example the drive is full, read-only or not writable, or the camera sends video nothing can be made of. It keeps trying, and recording resumes by itself once the cause is gone.
 

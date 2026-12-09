@@ -169,6 +169,7 @@ class _CameraItem(QWidget):
             "reconnecting": _DOT_AMBER,
             "error": _DOT_RED,
             "unauthorized": _DOT_RED,
+            "certificate_changed": _DOT_RED,
             "offline": _DOT_GRAY,
         }
         self._dot.setStyleSheet(f"color: {colors.get(status, _DOT_GRAY)}; font-size: 9px;")
@@ -203,8 +204,12 @@ class _CameraItem(QWidget):
                 "background: #78350f; color: #fde68a; font-size: 9px;"
                 " padding: 0 5px; border-radius: 3px;"
             )
-        elif status in {"error", "unauthorized"}:
-            self._badge.setText("Wrong password" if status == "unauthorized" else "Error")
+        elif status in {"error", "unauthorized", "certificate_changed"}:
+            badges = {
+                "unauthorized": "Wrong password",
+                "certificate_changed": "Certificate changed",
+            }
+            self._badge.setText(badges.get(status, "Error"))
             self._badge.setStyleSheet(
                 "background: #3f1414; color: #fca5a5; font-size: 9px;"
                 " padding: 0 5px; border-radius: 3px;"
@@ -428,6 +433,7 @@ class CameraPanel(QWidget):
             "offline": 3,
             "error": 4,
             "unauthorized": 4,
+            "certificate_changed": 4,
         }
         key = self._sort_key
         if key == "name_asc":

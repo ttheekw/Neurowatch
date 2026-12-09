@@ -229,7 +229,11 @@ fn samples(st: &AppState) -> Vec<(Sample, Arc<Progress>)> {
                     && !st.recording_unsupported(&cam.id),
                 camera_down: matches!(
                     state,
-                    Some("offline" | crate::pipeline::supervisor::UNAUTHORIZED)
+                    Some(
+                        "offline"
+                            | crate::pipeline::supervisor::UNAUTHORIZED
+                            | crate::pipeline::supervisor::CERTIFICATE_CHANGED
+                    )
                 ),
                 written: progress.written(),
                 since_beat: progress.since_beat(),

@@ -133,10 +133,13 @@ impl HealthTracker {
             let failed_key = Key::RecordingFailed(camera.id.clone());
             known.insert(offline_key.clone());
             known.insert(failed_key.clone());
-            // A camera refusing its password is as unreachable as an offline one.
+            // A camera refusing its password, or refused for a changed
+            // certificate, is as unreachable as an offline one.
             let offline = matches!(
                 camera.state.as_str(),
-                "offline" | crate::pipeline::supervisor::UNAUTHORIZED
+                "offline"
+                    | crate::pipeline::supervisor::UNAUTHORIZED
+                    | crate::pipeline::supervisor::CERTIFICATE_CHANGED
             );
             let online = matches!(camera.state.as_str(), "streaming" | "recording_ready");
             if offline || (self.open.contains_key(&offline_key) && !online) {

@@ -249,8 +249,14 @@ fn cloud_status(state: Option<&str>) -> &'static str {
         Some("streaming" | "recording_ready") => "streaming",
         Some("connecting") => "connecting",
         Some("reconnecting") => "reconnecting",
-        // The portal knows no "unauthorized" (wrong password): an error.
-        Some("error" | "teardown_failed" | crate::pipeline::supervisor::UNAUTHORIZED) => "error",
+        // The portal knows no "unauthorized" (wrong password) and no
+        // "certificate_changed": errors.
+        Some(
+            "error"
+            | "teardown_failed"
+            | crate::pipeline::supervisor::UNAUTHORIZED
+            | crate::pipeline::supervisor::CERTIFICATE_CHANGED,
+        ) => "error",
         Some("offline") => "offline",
         _ => "stopped",
     }
@@ -412,6 +418,7 @@ mod status_tests {
         // The portal accepts only its own states; an unknown one would refuse
         // the whole inventory.
         assert_eq!(cloud_status(Some("unauthorized")), "error");
+        assert_eq!(cloud_status(Some("certificate_changed")), "error");
         assert_eq!(cloud_status(Some("offline")), "offline");
         assert_eq!(cloud_status(Some("recording_ready")), "streaming");
     }
