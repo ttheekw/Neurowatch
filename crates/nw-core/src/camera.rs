@@ -57,6 +57,34 @@ pub struct CameraConfig {
     /// the recorder's pictures instead of decoding the camera again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub always_decode: Vec<String>,
+    /// How the camera's TLS certificate is trusted (`rtsps://` only).
+    /// Absent in configs written before it existed: nothing pinned, checked.
+    #[serde(default, skip_serializing_if = "CameraTls::is_default")]
+    pub tls: CameraTls,
+}
+
+/// Trust in an `rtsps://` camera's certificate. A certificate the system's
+/// certificate authorities vouch for is accepted as it always was; any other
+/// is trusted on first use: its SHA-256 fingerprint is pinned here, and a
+/// later connection presenting another certificate is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraTls {
+    /// SHA-256 of the certificate trusted on first use (DER), as colon-separated
+    /// uppercase hex (`AB:CD:…`). `None`: the next connection pins one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned_sha256: Option<String>,
+    /// Accept any certificate, pinning none. Off by default: it exposes the
+    /// stream to man-in-the-middle attacks (anyone on the network path could
+    /// impersonate the camera, capture its login and read the video).
+    #[serde(skip_serializing_if = "is_false")]
+    pub skip_check: bool,
+}
+
+impl CameraTls {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Where a camera answers ONVIF. URLs are pinned to the camera's address.
@@ -172,6 +200,7 @@ impl CameraConfig {
             discovery: None,
             onvif: None,
             always_decode: Vec::new(),
+            tls: CameraTls::default(),
         }
     }
 }
@@ -502,6 +531,36 @@ mod tests {
         let back: CameraConfig =
             serde_json::from_value(serde_json::to_value(&cam).unwrap()).unwrap();
         assert_eq!(back.streams, cam.streams);
+    }
+
+    #[test]
+    fn a_config_without_certificate_trust_loads_unpinned_and_checked() {
+        let raw = serde_json::json!({
+            "id": "cam-1", "name": "Cam 1", "url": "rtsps://example/stream",
+            "sub_url": null, "username": null, "password_b64": null,
+            "transport": "tcp", "notes": "", "wall_position": null
+        });
+        let cam: CameraConfig = serde_json::from_value(raw).unwrap();
+        assert_eq!(cam.tls, super::CameraTls::default());
+        assert!(!cam.tls.skip_check);
+        assert!(cam.tls.pinned_sha256.is_none());
+        // Written back without the field, as before.
+        assert!(serde_json::to_value(&cam).unwrap().get("tls").is_none());
+    }
+
+    #[test]
+    fn certificate_trust_round_trips_and_takes_defaults_per_field() {
+        let mut cam = CameraConfig::new("Cam", "rtsps://cam/a");
+        cam.tls.pinned_sha256 = Some("AB:CD".to_owned());
+        let saved = serde_json::to_value(&cam).unwrap();
+        assert_eq!(saved["tls"], serde_json::json!({"pinned_sha256": "AB:CD"}));
+        let back: CameraConfig = serde_json::from_value(saved).unwrap();
+        assert_eq!(back.tls, cam.tls);
+
+        let partial: super::CameraTls =
+            serde_json::from_value(serde_json::json!({"skip_check": true})).unwrap();
+        assert!(partial.skip_check);
+        assert!(partial.pinned_sha256.is_none());
     }
 
     #[test]

@@ -1289,6 +1289,11 @@ pub(crate) fn jittered(base: Duration, cam_id: &CameraId, attempt: u32) -> Durat
 /// an offline or reconnecting camera.
 pub(crate) const UNAUTHORIZED: &str = "unauthorized";
 
+/// Status of an `rtsps://` camera that presented a certificate other than the
+/// one pinned (`crate::camera_tls`): refused until the change is accepted in
+/// the camera's settings. Shown as "Certificate changed".
+pub(crate) const CERTIFICATE_CHANGED: &str = "certificate_changed";
+
 /// The wait after a refused username or password. Cameras lock a client out
 /// after a few wrong logins (Hikvision for 30 minutes), and every attempt
 /// builds a connection: retrying every half minute kept the account locked
@@ -1365,7 +1370,7 @@ pub(super) fn failure_status(failures: u32) -> &'static str {
 
 /// Network endpoint (`host`, `port`) of a camera URL, or `None` for local
 /// sources (files, V4L2 devices) that have nothing to probe.
-fn source_endpoint(url: &str) -> Option<(String, u16)> {
+pub(crate) fn source_endpoint(url: &str) -> Option<(String, u16)> {
     let (scheme, rest) = url.split_once("://")?;
     let default_port = match scheme.to_ascii_lowercase().as_str() {
         "rtsp" => 554,

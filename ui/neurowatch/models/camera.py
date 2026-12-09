@@ -115,6 +115,9 @@ class CameraConfig:
     # Streams the recorder keeps decoding for analytics plugins whether or not
     # a desktop shows them: "main", "sub" or a stream id.
     always_decode: list[str] = field(default_factory=list)
+    # rtsps:// certificate trust (``models.certificate``): ``pinned_sha256``
+    # as the backend saved it, and ``skip_check``. Empty: left out of updates.
+    tls: dict[str, Any] = field(default_factory=dict)
 
     def stream_options(self) -> list[CameraStream]:
         """Streams a viewer may pick; main and sub for a camera without a list."""
@@ -155,6 +158,8 @@ class CameraConfig:
             d.pop("motion", None)
         if d.get("onvif") is None:
             d.pop("onvif", None)
+        if not d.get("tls"):
+            d.pop("tls", None)
         return d
 
     @classmethod
@@ -166,11 +171,14 @@ class CameraConfig:
         discovery = data.pop("discovery", None)
         motion = data.pop("motion", None)
         onvif = data.pop("onvif", None)
+        tls = data.pop("tls", None)
         obj = cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
         if isinstance(motion, dict):
             obj.motion = copy.deepcopy(motion)
         if isinstance(onvif, dict):
             obj.onvif = dict(onvif)
+        if isinstance(tls, dict):
+            obj.tls = dict(tls)
         always = d.get("always_decode")
         obj.always_decode = (
             [item for item in always if isinstance(item, str)] if isinstance(always, list) else []

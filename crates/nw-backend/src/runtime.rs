@@ -354,6 +354,8 @@ async fn run() -> anyhow::Result<()> {
                 let lapsed = {
                     let mut st = state.write().await;
                     st.reconcile_always_decoders();
+                    // Certificates trusted on first use, saved with their cameras.
+                    st.save_certificate_pins();
                     st.expire_playback_sessions(std::time::Instant::now());
                     st.expire_view_demand(std::time::Instant::now())
                 };

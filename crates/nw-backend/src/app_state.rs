@@ -165,6 +165,7 @@ impl AppState {
         let plugins = Arc::new(crate::plugin_host::PluginHost::with_database(Arc::clone(
             &db,
         )));
+        crate::camera_tls::sync_all(config.cameras.iter().chain(&config.cameras_over_limit));
         Self {
             config,
             config_path,
@@ -309,6 +310,8 @@ impl AppState {
     /// (Re)start the camera's encoded ingest, picking up recording changes.
     /// Desktop views and browser live view are not touched.
     pub fn restart_ingest(&mut self, cam: &CameraConfig) {
+        // Its connections check `rtsps://` certificates as its settings say now.
+        crate::camera_tls::sync(cam);
         self.recording_intervals.observe(&cam.id, "", false, 0);
         if let Some(old) = self.ingest.remove(&cam.id) {
             let _ = old.stop_tx.send(true);
@@ -1045,6 +1048,12 @@ impl AppState {
 
     /// Atomically save config to disk.
     pub fn save_config(&self) -> anyhow::Result<()> {
+        crate::camera_tls::sync_all(
+            self.config
+                .cameras
+                .iter()
+                .chain(&self.config.cameras_over_limit),
+        );
         match self.config.save(&self.config_path) {
             Ok(()) => {
                 tracing::debug!(path = %self.config_path.display(), "Config saved to disk");
@@ -1054,6 +1063,35 @@ impl AppState {
                 tracing::error!(path = %self.config_path.display(), error = %e, "Failed to save config");
                 Err(e)
             }
+        }
+    }
+
+    /// Save the certificates pinned on first use since the last call
+    /// (`crate::camera_tls`) with their cameras. A camera that has a pin
+    /// already, or skips the check, keeps its settings. Called every second.
+    pub fn save_certificate_pins(&mut self) {
+        let pins = crate::camera_tls::unsaved_pins();
+        if pins.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for (id, pinned) in &pins {
+            let camera = self
+                .config
+                .cameras
+                .iter_mut()
+                .chain(self.config.cameras_over_limit.iter_mut())
+                .find(|camera| camera.id == *id);
+            if let Some(camera) = camera {
+                if camera.tls.pinned_sha256.is_none() && !camera.tls.skip_check {
+                    camera.tls.pinned_sha256 = Some(pinned.clone());
+                    changed = true;
+                }
+            }
+        }
+        // A failed save is tried again on the next call.
+        if !changed || self.save_config().is_ok() {
+            crate::camera_tls::mark_saved(&pins);
         }
     }
 

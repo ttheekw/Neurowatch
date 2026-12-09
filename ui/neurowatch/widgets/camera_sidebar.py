@@ -142,6 +142,7 @@ class CameraSidebar(QWidget):
             "connecting": "#e6c820",
             "error": "#dc3232",
             "unauthorized": "#dc3232",
+            "certificate_changed": "#dc3232",
             "offline": "#606070",
         }
         color = color_map.get(status, "#606070")

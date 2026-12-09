@@ -299,6 +299,8 @@ fn talk(
         .property("latency", 100u32)
         .build()
         .map_err(|_| "the RTSP source is missing".to_owned())?;
+    // The camera's `rtsps://` certificate checked as for its video.
+    crate::camera_tls::guard_source(&rtsp);
     let found: Arc<Mutex<Option<Backchannel>>> = Arc::default();
     // When the camera last offered a stream: its offer is complete a moment
     // after the last one (the source plays at once, long before that).

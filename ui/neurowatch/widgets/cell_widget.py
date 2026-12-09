@@ -149,6 +149,9 @@ class CellStatus:
     RECONNECTING = "reconnecting"
     # The camera refused the username or password: retrying cannot help.
     UNAUTHORIZED = "unauthorized"
+    # An rtsps:// camera presented another certificate than the one trusted
+    # first: refused until the change is accepted in its settings.
+    CERTIFICATE_CHANGED = "certificate_changed"
     NO_SUB = "no_sub"  # grid view but camera has no sub stream configured
 
 
@@ -801,7 +804,12 @@ class CellWidget(QWidget):
                 )
 
             # Dim overlay for OFFLINE / RECONNECTING / NO_SUB states
-            if self._status in (CellStatus.OFFLINE, CellStatus.ERROR, CellStatus.UNAUTHORIZED):
+            if self._status in (
+                CellStatus.OFFLINE,
+                CellStatus.ERROR,
+                CellStatus.UNAUTHORIZED,
+                CellStatus.CERTIFICATE_CHANGED,
+            ):
                 painter.fillRect(rect, QColor(0, 0, 0, 100))
                 self._draw_offline_text(painter, rect)
             elif self._status == CellStatus.RECONNECTING:
@@ -1259,6 +1267,17 @@ class CellWidget(QWidget):
                 "The camera refused the username or password. Edit the camera to fix them.",
             )
             return
+        if self._status == CellStatus.CERTIFICATE_CHANGED:
+            painter.drawText(
+                rect.adjusted(0, -14, 0, 0), Qt.AlignmentFlag.AlignCenter, "CERTIFICATE CHANGED"
+            )
+            painter.setFont(ui_font(9))
+            painter.drawText(
+                rect.adjusted(0, 22, 0, 0),
+                Qt.AlignmentFlag.AlignCenter,
+                "Not connected: review the new certificate in the camera's settings.",
+            )
+            return
         text = "ERROR" if self._status == CellStatus.ERROR else "OFFLINE"
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
 
@@ -1287,6 +1306,8 @@ class CellWidget(QWidget):
             return "ERROR", _OFFLINE_BADGE_BG
         if self._status == CellStatus.UNAUTHORIZED:
             return "WRONG PASSWORD", _OFFLINE_BADGE_BG
+        if self._status == CellStatus.CERTIFICATE_CHANGED:
+            return "CERTIFICATE CHANGED", _OFFLINE_BADGE_BG
         return "OFFLINE", _OFFLINE_BADGE_BG
 
     def _cached_strip(
