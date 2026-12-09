@@ -140,8 +140,37 @@ begin
   Result := True;
 end;
 
+// What NeuroWatch does on the internet by itself, shown after the license on
+// every install and update, before anything is installed. A silent install
+// shows no wizard pages, so it never waits on this one.
+procedure AddInternetUsePage();
+begin
+  CreateOutputMsgMemoPage(wpLicense, 'Internet use',
+    'What NeuroWatch does on the internet by itself.',
+    'Please read this before you continue.',
+    'Checking for new versions' + #13#10 +
+    'By default, while the NeuroWatch window is open, NeuroWatch checks for a new ' +
+    'version when the window opens and about once an hour after that. It downloads ' +
+    'the public list of releases from ' +
+    'https://neurowatch.app/v1/downloads?version=latest.' + #13#10#13#10 +
+    'Apart from what every web request carries, the request contains only that ' +
+    'address and the name NeuroWatch-UpdateCheck. It does not contain your NeuroWatch ' +
+    'version, cameras, recordings, settings, account or any ID for you or this ' +
+    'computer. Like any website, neurowatch.app sees your IP address.' + #13#10#13#10 +
+    'When a new version is out, NeuroWatch shows a notice. It never downloads or ' +
+    'installs a new version by itself.' + #13#10#13#10 +
+    'This is the only connection NeuroWatch makes to the internet by itself.' + #13#10#13#10 +
+    'Your video stays on this computer' + #13#10 +
+    'Video, recordings and camera events leave this computer only if you set that up ' +
+    'yourself, for example NeuroWatch Cloud, Cloud Backup, alerts, MQTT or analytics ' +
+    'plugins.' + #13#10#13#10 +
+    'NeuroWatch also connects to the cameras you add, and searches your local network ' +
+    'for cameras when you ask it to.');
+end;
+
 procedure InitializeWizard();
 begin
+  AddInternetUsePage();
   if PreviousVersion <> '' then
     CreateOutputMsgPage(wpWelcome, 'Update NeuroWatch',
       'NeuroWatch ' + PreviousVersion + ' is installed on this computer.',
