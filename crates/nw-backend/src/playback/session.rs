@@ -1122,7 +1122,8 @@ mod tests {
         pipeline.set_state(gstreamer::State::Null).expect("stop");
         assert!(message.is_some_and(|m| m.type_() == gstreamer::MessageType::Eos));
 
-        let file = std::fs::File::open(format!("/dev/shm/neurowatch_{key}")).expect("open ring");
+        let file =
+            std::fs::File::open(crate::shm::ring_buffer::ring_path(&key)).expect("open ring");
         let ring = unsafe { memmap2::Mmap::map(&file) }.expect("map ring");
         let u32_at =
             |offset: usize| u32::from_le_bytes(ring[offset..offset + 4].try_into().unwrap());

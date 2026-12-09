@@ -89,7 +89,9 @@ _DEV_ENV = (
     "PKG_CONFIG_PATH",
 )
 _BACKEND_ENV_PREFIXES = ("NW_",)
-_BACKEND_ENV = ("RUST_LOG", "GST_DEBUG")
+#: SNAP_INSTANCE_NAME: in a snap the frame rings' names include it, so the
+#: backend must see the value the app sees (``frame_reader.shm_name_prefix``).
+_BACKEND_ENV = ("RUST_LOG", "GST_DEBUG", "SNAP_INSTANCE_NAME")
 #: Launcher and UI settings that are not the backend's.
 _NOT_BACKEND_ENV = {"NW_IPC_ENDPOINT", "NW_HEADLESS", "NW_SOURCE_ROOT", "NW_SERVICE"}
 _DISPLAY_ENV = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY")
