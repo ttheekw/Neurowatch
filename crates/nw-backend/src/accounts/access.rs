@@ -11,12 +11,16 @@ use super::{Role, Session};
 
 /// Methods anyone may call without signing in: the sign-in itself, and
 /// status reads the tray shows (no pictures, settings or secrets).
+/// `auth.login_code` is the sign-in's second step: the caller has no session
+/// yet, only the challenge a right password gave, which is single-use,
+/// short-lived, bound to one user and ends after a few wrong codes.
 pub fn open(method: &str) -> bool {
     matches!(
         method,
         "system.status"
             | "system.capabilities"
             | "auth.login"
+            | "auth.login_code"
             | "auth.logout"
             | "auth.status"
             | "camera.status_all"
@@ -56,6 +60,12 @@ pub fn required_role(method: &str) -> Role {
         "alerts.desktop",
         "accounts.me",
         "auth.change_password",
+        // A user's own two-step sign-in (`accounts.reset_two_step`, for
+        // another user, needs an admin).
+        "auth.two_step_begin",
+        "auth.two_step_confirm",
+        "auth.two_step_recovery_codes",
+        "auth.two_step_disable",
     ];
     const OPERATOR: &[&str] = &[
         "events.bookmark",
@@ -296,6 +306,22 @@ mod tests {
         for admin in ["plugins.get", "plugins.set", "plugins.status"] {
             assert_eq!(required_role(admin), Role::Admin, "{admin}");
         }
+    }
+
+    #[test]
+    fn login_code_is_open_two_step_methods_need_a_session_and_reset_needs_an_admin() {
+        assert!(open("auth.login_code"));
+        for own in [
+            "auth.two_step_begin",
+            "auth.two_step_confirm",
+            "auth.two_step_recovery_codes",
+            "auth.two_step_disable",
+        ] {
+            assert!(!open(own), "{own}");
+            assert_eq!(required_role(own), Role::Viewer, "{own}");
+        }
+        assert!(!open("accounts.reset_two_step"));
+        assert_eq!(required_role("accounts.reset_two_step"), Role::Admin);
     }
 
     #[test]

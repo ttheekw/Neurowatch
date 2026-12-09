@@ -1216,6 +1216,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_step_methods_are_not_allowed_from_the_portal() {
+        let (remote, state, path) = remote("two-step");
+        let mut answers = Vec::new();
+        for method in [
+            "auth.login",
+            "auth.login_code",
+            "auth.two_step_begin",
+            "auth.two_step_confirm",
+            "auth.two_step_recovery_codes",
+            "auth.two_step_disable",
+            "accounts.get",
+            "accounts.reset_two_step",
+        ] {
+            for sealed in [false, true] {
+                let params = json!({"username": "ann"});
+                let outcome = remote.execute_from_portal(method, &params, sealed).await;
+                answers.push((method, sealed, outcome));
+            }
+        }
+        done(&state, &path).await;
+        for (method, sealed, outcome) in answers {
+            let error = outcome.err().unwrap_or_default();
+            // Unsealed ones may be refused sooner (they name a user); none is relayed.
+            assert!(
+                error.contains("not allowed from the web portal")
+                    || (!sealed && error.contains("encrypted")),
+                "{method} (sealed: {sealed}): {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn pictures_come_several_at_a_time_and_plugin_status_only_for_managers() {
         use crate::events::NewEvent;
         use nw_core::event::{EventKind, EventSource};

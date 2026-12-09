@@ -323,6 +323,15 @@ def tray_running() -> bool:
     return True
 
 
+def _remind_recovery_codes(parent: QWidget | None) -> None:
+    """After a two-step sign-in, say so when few recovery codes are left."""
+    from neurowatch.dialogs.sign_in import recovery_codes_note
+
+    note = recovery_codes_note()
+    if note:
+        show_message(parent, "Recovery Codes", note)
+
+
 class MainWindow(QMainWindow):
     """Neurowatch main window — frameless with custom title bar."""
 
@@ -442,6 +451,7 @@ class MainWindow(QMainWindow):
         self._title_bar.alerts_requested.connect(self._open_alerts)
         self._title_bar.users_requested.connect(self._open_users)
         self._title_bar.change_password_requested.connect(self._change_password)
+        self._title_bar.two_step_requested.connect(self._two_step)
         self._title_bar.sign_out_requested.connect(self._sign_out)
         self._title_bar.apply_role()
         self._title_bar.about_requested.connect(self._on_about)
@@ -955,11 +965,14 @@ class MainWindow(QMainWindow):
         run_dialog(dialog)
 
     def _open_users(self) -> None:
+        from neurowatch.dialogs.sign_in import refresh_user
         from neurowatch.dialogs.users_dialog import UsersDialog
 
         cameras = [(cam.id, cam.name) for cam in self._cameras]
         dialog = UsersDialog(self._ipc_endpoint(), cameras, self)
         run_dialog(dialog)
+        # An admin may have changed their own account here (two-step reset).
+        refresh_user(self._ipc_endpoint())
         if dialog.requires_sign_in_now:
             self._sign_in_again("Sign-in is now required. Sign in with an admin account.")
 
@@ -970,6 +983,17 @@ class MainWindow(QMainWindow):
         changed = run_dialog(dialog)
         if changed:
             self._sign_in_again("Your password was changed. Sign in with the new one.")
+
+    def _two_step(self) -> None:
+        from neurowatch.dialogs.sign_in import refresh_user
+        from neurowatch.dialogs.two_step_dialog import TwoStepDialog
+
+        # As the recorder has it now: another admin may have reset it.
+        refresh_user(self._ipc_endpoint())
+        dialog = TwoStepDialog(self._ipc_endpoint(), self)
+        run_dialog(dialog)
+        if dialog.changed:
+            refresh_user(self._ipc_endpoint())
 
     def _sign_out(self) -> None:
         from neurowatch.dialogs.sign_in import sign_out
@@ -985,6 +1009,7 @@ class MainWindow(QMainWindow):
         if SignInPrompt(self._ipc_endpoint(), note=note).choose() != "sign_in":
             QApplication.quit()
             return
+        _remind_recovery_codes(self)
         self._title_bar.apply_role()
         self._toolbar.apply_role()
         self._load_from_backend()
@@ -2908,9 +2933,11 @@ def _start_main_window(
         # A recorder with local accounts asks who is using it first.
         from neurowatch.dialogs.sign_in import SignInPrompt, sign_in_required
 
-        if sign_in_required() and SignInPrompt().choose() != "sign_in":
-            welcome.dismiss()
-            sys.exit(0)
+        if sign_in_required():
+            if SignInPrompt().choose() != "sign_in":
+                welcome.dismiss()
+                sys.exit(0)
+            _remind_recovery_codes(None)
     try:
         window = MainWindow(progress=welcome.set_stage)
     except BackendUnavailableError as exc:

@@ -88,6 +88,22 @@ this variable on: untick **Check for updates every hour** in
 **Settings > General > Updates** instead. The choice is stored in the data
 folder as `/data/state/neurowatch/updates.json`, so it is kept across
 container restarts.
+### Accounts and two-step sign-in
+
+- The configuration is `/data/config/neurowatch/config.json` in the
+  container, so `<data folder>/config/neurowatch/config.json` on the host
+  (`~/.local/share/neurowatch-docker/data` by default).
+- With [two-step sign-in](../README.md#local-accounts-and-permissions) turned
+  on for any user, the key that seals the authenticator secrets is
+  `/data/config/neurowatch/accounts/two-step.key`, next to the configuration.
+  The recorder writes it readable only by the user it runs as. Back it up with `config.json`
+  and keep it private: without it, those users' 6-digit codes are refused
+  until an admin resets their two-step sign-in (recovery codes still work).
+- Locked out as the last admin: stop the container (`scripts/docker.sh stop`
+  or `docker stop neurowatch`) first, because the recorder rewrites its
+  configuration when it saves. Then edit `config.json` on the host as your
+  own user: delete that user's `"two_step"` block, or set `"enabled": false`
+  under `"accounts"` to turn sign-in off. Start the container again.
 
 ## Decoding on the graphics card (VA-API, NVIDIA)
 
