@@ -44,8 +44,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from neurowatch.ipc.auth import may
 from neurowatch.dialogs.confirm import confirm_action
+from neurowatch.ipc.auth import may
 from neurowatch.ipc.sync_client import BackendOfflineError, IpcError, SyncIpcClient
 from neurowatch.models import bulk_add
 from neurowatch.models.camera import (
