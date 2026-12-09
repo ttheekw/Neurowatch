@@ -7,12 +7,20 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **USB cameras are recorded.** A USB camera sends uncompressed pictures (or
+  MJPEG), so it was shown live but never recorded. When its recording is on,
+  NeuroWatch now compresses its pictures once, as H.264, with the computer's
+  hardware encoder (VA-API, NVENC, Quick Sync, Media Foundation or V4L2), and
+  records that; while it is recorded, the live view shows the same video. A
+  USB camera that is not recorded is shown live exactly as before. A software
+  H.264 encoder is never used: on a computer without a hardware encoder that
+  works, the camera is shown live as before and its recording says why it
+  fails.
 - **Choose a USB camera from a list.** In **Add Camera → Stream URLs**, the
   **USB camera…** button beside **Main URL** lists the USB cameras plugged into
   this computer; choosing one fills in its address. A camera already added shows
   as "(already added)" and cannot be chosen twice. As before, a USB camera takes
-  no username or password, is shown live and is not recorded. The web portal
-  cannot list or add them.
+  no username or password. The web portal cannot list or add them.
 - **Windows: groundwork for USB cameras.** A USB camera on Windows is read
   through Media Foundation, with an address of the form
   `mfvideo:<device path>`, which the list above fills in. This is not yet tested
