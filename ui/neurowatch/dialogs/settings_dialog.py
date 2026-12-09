@@ -149,6 +149,23 @@ class _DecoderStatusWorker(Worker):
 EXPORT_KEEP_DAYS_MAX = 3650
 AUDIT_RETENTION_DAYS_MAX = 3650
 
+
+def boot_hint_text(platform: str) -> str:
+    """What "Record from boot" does on ``platform`` (``sys.platform``)."""
+    if platform == "win32":
+        return (
+            "Cameras record as soon as Windows starts, even before anyone signs in."
+            " Windows asks for an administrator's"
+            " permission to turn this on or off. Started this way, NeuroWatch runs"
+            " without your Windows password: it records to this computer's own drives"
+            " only, and NeuroWatch Cloud may not connect."
+        )
+    return (
+        "Cameras record as soon as the computer starts, even before you sign in."
+        " It may ask for an administrator's permission once."
+    )
+
+
 TABS = {
     "general": "General",
     "wall": "Video Wall",
@@ -755,14 +772,11 @@ class SettingsDialog(QDialog):
         self._at_boot.setEnabled(prefs.at_login)
         self._at_login.toggled.connect(self._at_boot.setEnabled)
         boot_layout.addWidget(self._at_boot)
-        boot_hint = QLabel(
-            "Cameras record as soon as the computer starts, even before you sign in."
-            " Linux only; it may ask for an administrator's permission once."
-        )
+        boot_hint = QLabel(boot_hint_text(sys.platform))
         boot_hint.setWordWrap(True)
         set_label_role(boot_hint, "hint")
         boot_layout.addWidget(boot_hint)
-        boot.setVisible(sys.platform.startswith("linux"))
+        boot.setVisible(sys.platform.startswith("linux") or sys.platform == "win32")
         page.addWidget(boot)
 
         window, window_layout, _ = settings_card("Window")
