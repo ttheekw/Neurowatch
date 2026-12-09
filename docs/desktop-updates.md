@@ -5,6 +5,12 @@ The desktop checks the public release catalog at
 hour. It offers a newer stable semantic version; development commit labels
 are not comparable and prereleases are not advertised as stable upgrades.
 
+The Windows installer describes this check on its **Internet use** page, shown
+after the license and before anything is installed, on new installs and
+updates alike. Silent installs (`/SILENT`, `/VERYSILENT`) skip it like every
+other wizard page. The page text lives in `AddInternetUsePage` in
+`scripts/installer/windows.iss`: keep it in step with this file.
+
 `models/updates.py` bounds the HTTPS request to 8 seconds and 256 KiB.
 `widgets/update_notice.py` runs one check at a time on a worker and installs a
 keyboard-accessible status-bar button next to the current version. Clicking

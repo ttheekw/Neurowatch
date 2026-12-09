@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -742,6 +744,133 @@ def test_windows_installer_announces_updates_and_removes_leftovers() -> None:
     smoke = (ROOT / "scripts/smoke_windows_installer.ps1").read_text()
     assert "The update left old files behind" in smoke
     assert "Removed [1-9][0-9]* file\\(s\\) left over" in smoke
+
+
+def _pascal_call_arguments(code: str, call: str) -> tuple[str, list[str]]:
+    """The first ``call(...)`` in Inno Setup Pascal ``code``: its first argument
+    as written and the rest as the strings Setup shows ('' is a quote, #13#10 a
+    line break, + joins). Fails on anything else, so the text cannot drift
+    into a form these tests do not read."""
+    start = code.index(call + "(") + len(call) + 1
+    args: list[str] = []
+    current: list[str] = []
+    raw = ""
+    index = start
+    while True:
+        char = code[index]
+        if char == "'":
+            end = index + 1
+            while True:
+                end = code.index("'", end)
+                if code[end + 1 : end + 2] == "'":
+                    end += 2
+                    continue
+                break
+            current.append(code[index + 1 : end].replace("''", "'"))
+            index = end + 1
+        elif char == "#":
+            number = re.match(r"#(\d+)", code[index:])
+            assert number is not None
+            current.append(chr(int(number[1])))
+            index += len(number[0])
+        elif char in "+ \t\r\n":
+            index += 1
+        elif char in ",)":
+            if not args and not raw:
+                raw = "".join(current)
+            args.append("".join(current))
+            current = []
+            index += 1
+            if char == ")":
+                return raw, args[1:]
+        elif not args:
+            # The first argument is a page ID, not a string.
+            ident = re.match(r"\w+", code[index:])
+            assert ident is not None, code[index : index + 40]
+            raw = ident[0]
+            index += len(raw)
+        else:
+            raise AssertionError(f"Unexpected Pascal in {call}: {code[index : index + 40]!r}")
+
+
+def _internet_use_page() -> tuple[str, list[str], str]:
+    script = (ROOT / "scripts/installer/windows.iss").read_text()
+    code = script[script.index("[Code]") :]
+    procedure = code[code.index("procedure AddInternetUsePage();") :]
+    procedure = procedure[: procedure.index("\nend;") + 5]
+    after, (caption, description, sub_caption, text) = _pascal_call_arguments(
+        procedure, "CreateOutputMsgMemoPage"
+    )
+    return after, [caption, description, sub_caption], text
+
+
+def test_windows_installer_tells_what_neurowatch_does_on_the_internet() -> None:
+    # The text must say what the update check really does: the same address,
+    # user agent and interval as the code (models/updates.py, update_notice.py).
+    from neurowatch.models import updates
+    from neurowatch.widgets import update_notice
+
+    _after, (caption, _description, _sub), text = _internet_use_page()
+    assert caption == "Internet use"
+    assert updates.CATALOG_URL in text
+    assert urlsplit(updates.CATALOG_URL).hostname == "neurowatch.app"
+    agent = re.search(r'"User-Agent": "([^"]+)"', inspect.getsource(updates.read_latest))
+    assert agent is not None and f"the name {agent[1]}" in text
+    assert update_notice.CHECK_INTERVAL_MS == 60 * 60 * 1000
+    assert "when the window opens and about once an hour after that" in text
+    # What it does not send, and that it is the only automatic connection.
+    assert "does not contain your NeuroWatch version, cameras, recordings" in text
+    assert "only connection NeuroWatch makes to the internet by itself" in text
+    assert "Video, recordings and camera events leave this computer only if you set" in text
+    # Plain text the wizard shows as is: no RTF, no characters an AnsiString
+    # page would garble, no dashes standing in for punctuation.
+    assert text.isascii() and not text.startswith("{\\rtf")
+    assert not re.search(r"\bbeta\b", text, re.IGNORECASE)
+
+
+def test_windows_installer_does_not_promise_an_update_check_switch_the_app_lacks() -> None:
+    # The page may only say the check can be turned off once the app can.
+    _after, _labels, text = _internet_use_page()
+    claims_switch = re.search(r"\b(turn|switch)(ed)? (it |the check )?off\b", text, re.I)
+    has_switch = (ROOT / "ui/neurowatch/service/update_prefs.py").exists()
+    assert has_switch or not claims_switch, "the update check has no off switch on this branch"
+
+
+def test_windows_installer_internet_use_page_comes_before_install_on_every_run() -> None:
+    script = (ROOT / "scripts/installer/windows.iss").read_text()
+    after, _labels, _text = _internet_use_page()
+    # Right after the license (which every run shows), before the folder,
+    # tasks and Ready pages, so before anything is copied.
+    assert after == "wpLicense"
+    assert re.search(r"^LicenseFile=", script, re.MULTILINE)
+    before_install = {
+        "wpWelcome", "wpLicense", "wpPassword", "wpInfoBefore", "wpUserInfo",
+        "wpSelectDir", "wpSelectComponents", "wpSelectProgramGroup", "wpSelectTasks",
+    }  # fmt: skip
+    assert after in before_install
+    # On new installs and updates alike, beside the update page, not instead of it.
+    wizard = script[script.index("procedure InitializeWizard();") :]
+    wizard = wizard[: wizard.index("\nend;")]
+    lines = [line.strip() for line in wizard.splitlines()]
+    assert lines[1:3] == ["begin", "AddInternetUsePage();"]
+    assert "CreateOutputMsgPage(wpWelcome, 'Update NeuroWatch'" in wizard
+
+
+def test_windows_installer_internet_use_page_never_holds_up_a_silent_install() -> None:
+    # /SILENT and /VERYSILENT skip wizard pages; a page that only shows text
+    # and code that never asks or waits keeps it that way.
+    script = (ROOT / "scripts/installer/windows.iss").read_text()
+    code = script[script.index("[Code]") :]
+    procedure = code[code.index("procedure AddInternetUsePage();") :]
+    procedure = procedure[: procedure.index("\nend;")]
+    assert "MsgBox" not in procedure and "SuppressibleMsgBox" not in procedure
+    for asks in ("CreateInputQueryPage", "CreateInputOptionPage", "CreateInputDirPage"):
+        assert asks not in script
+    for gate in ("function ShouldSkipPage", "function NextButtonClick"):
+        assert gate not in code
+    assert not re.search(r"^Disable(Ready|Finished)Page=no", script, re.MULTILINE)
+    smoke = (ROOT / "scripts/smoke_windows_installer.ps1").read_text()
+    assert smoke.count("'/VERYSILENT', '/SUPPRESSMSGBOXES'") >= 2
 
 
 def test_windows_installer_recognizes_every_packaged_top_level_entry() -> None:
