@@ -198,6 +198,34 @@ def host_environment(
     return env
 
 
+def inherited_library_path(
+    environ: Mapping[str, str] | None = None, *, bundle: str | None = None
+) -> list[str]:
+    """The library path the user's session gave this program, without the
+    packaged build's own folder.
+
+    PyInstaller keeps the value it found in ``LD_LIBRARY_PATH_ORIG`` and puts
+    its bundle folder (``sys._MEIPASS``) first in ``LD_LIBRARY_PATH``; the
+    packaged entry point then restores the original (``restore_host_environment``).
+    Either way this is that original value: empty entries, and the bundle
+    folder or anything inside it, are left out. ``bundle`` defaults to
+    ``sys._MEIPASS``, which only a packaged build has.
+    """
+    env = os.environ if environ is None else environ
+    value = env.get("LD_LIBRARY_PATH_ORIG") or env.get("LD_LIBRARY_PATH") or ""
+    bundle = bundle if bundle is not None else getattr(sys, "_MEIPASS", None)
+    root = os.path.normpath(bundle) if bundle else None
+    paths = []
+    for entry in value.split(os.pathsep):
+        if not entry:
+            continue
+        normal = os.path.normpath(entry)
+        if root and (normal == root or normal.startswith(root.rstrip(os.sep) + os.sep)):
+            continue
+        paths.append(entry)
+    return paths
+
+
 def restore_host_environment(*, frozen: bool | None = None) -> None:
     """Give every program this process starts the system's own library path
     (see ``host_environment``); this process keeps its own, which the dynamic
