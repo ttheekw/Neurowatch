@@ -2977,6 +2977,19 @@ mod tests {
         )
         .await;
         let missing = dispatch(&handler, "storage.select", json!({})).await;
+        let no_folder = dispatch(&handler, "storage.use_folder", json!({})).await;
+        let gone = dispatch(
+            &handler,
+            "storage.use_folder",
+            json!({ "path": "/not/a/folder/here" }),
+        )
+        .await;
+        let relative = dispatch(
+            &handler,
+            "storage.use_folder",
+            json!({ "path": "recordings" }),
+        )
+        .await;
         let storage_path = state.read().await.config.recording.storage_path.clone();
         teardown(&state, &cfg_path).await;
 
@@ -2988,6 +3001,20 @@ mod tests {
             .as_str()
             .is_some_and(|message| message.contains("not available")));
         assert_eq!(error_code(&missing), -32602);
+        assert_eq!(error_code(&no_folder), -32602);
+        assert_eq!(no_folder["error"]["message"], "Missing 'path'");
+        assert!(
+            gone["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("does not exist")),
+            "{gone}"
+        );
+        assert!(
+            relative["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("not a full path")),
+            "{relative}"
+        );
         assert_eq!(
             state.read().await.config.recording.storage_path,
             storage_path

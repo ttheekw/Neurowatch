@@ -26,6 +26,7 @@ Usage: scripts/docker.sh headless [RUN OPTIONS] [-- DOCKER RUN ARGS]
                scripts/docker.sh exec cloud link CODE --name "Front office"
                scripts/docker.sh exec cloud status
                scripts/docker.sh exec events --follow
+               scripts/docker.sh exec storage set /mnt/tank/cctv
   shell      open a shell in it
   build      build images locally from a release .deb: dist/release/*.deb for
              this machine's architecture if there is one, else --deb FILE (for

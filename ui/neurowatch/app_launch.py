@@ -42,7 +42,7 @@ _ACTIVATE = b"activate\n"
 
 
 #: Commands of ``neurowatch.headless`` the launcher passes on as they are.
-CORE_COMMANDS = ("events", "cloud")
+CORE_COMMANDS = ("events", "cloud", "storage")
 
 
 @dataclass(frozen=True)
@@ -58,7 +58,7 @@ class LaunchOptions:
 def parse_launch_args(argv: list[str]) -> LaunchOptions:
     """``neurowatch-ui [--no-autostart] | --tray | --headless ... | service ... | COMMAND ...``.
 
-    ``COMMAND`` is ``events`` or ``cloud``; its arguments go to
+    ``COMMAND`` is ``events``, ``cloud`` or ``storage``; its arguments go to
     ``neurowatch.headless`` as they are.
     """
     args = argv[1:]

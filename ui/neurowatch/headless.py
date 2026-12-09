@@ -9,8 +9,11 @@ plus a periodic summary. Ctrl+C ends the monitor; the service keeps running.
 (``--foreground`` instead runs the backend in the launcher's terminal, as
 before.) ``status`` prints the same once, from any terminal; ``events``
 lists recent events and, with ``--follow``, prints new ones as they happen.
-NeuroWatch Cloud (``neurowatch.cloud.headless``) adds its status line,
-``--link CODE --name NAME`` for ``--headless`` and the ``cloud`` commands.
+``storage list`` shows the drives recordings can go to (disks, ZFS datasets,
+network shares) and ``storage set PATH`` records to an existing folder on one
+of them (``storage.use_folder``). NeuroWatch Cloud (``neurowatch.cloud.headless``)
+adds its status line, ``--link CODE --name NAME`` for ``--headless`` and the
+``cloud`` commands.
 
 This module must not import Qt, so it also runs on servers without a display.
 """
@@ -28,16 +31,21 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, TextIO
 
-from neurowatch.ipc.sync_client import SyncIpcClient
+from neurowatch.ipc.sync_client import IpcError, SyncIpcClient
 from neurowatch.models.camera import connection_status
 from neurowatch.models.events import END_LABELS
 from neurowatch.models.events import label as event_label
+from neurowatch.models.storage import StorageScan, describe_space, format_bytes, kind_label
 
 logger = logging.getLogger(__name__)
 
 Rpc = Callable[[str, dict[str, Any], float], Any]
 
 _STATUS_TIMEOUT_S = 5.0
+# A share that does not answer is given a few seconds in the drive list;
+# choosing a folder writes a test file there and may restart recording.
+_STORAGE_TIMEOUT_S = 30.0
+_METHOD_NOT_FOUND = -32601
 # Past this many camera changes in one poll, print a summary instead of a
 # line per camera (a 128-camera wall coming up would otherwise flood).
 _MAX_CAMERA_LINES = 5
@@ -381,7 +389,7 @@ NO_WARRANTY = (
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="neurowatch-headless",
-        description="NeuroWatch without the desktop UI: status.",
+        description="NeuroWatch without the desktop UI: status, events, recording folder.",
         epilog=NO_WARRANTY,
     )
     parser.add_argument(
@@ -410,6 +418,22 @@ def _parser() -> argparse.ArgumentParser:
     events.add_argument("--limit", type=int, default=20, help="how many recent events to list")
     events.add_argument("--camera", help="only this camera (its id or name)")
     events.add_argument("--follow", action="store_true", help="then print new events until Ctrl+C")
+    storage = commands.add_parser(
+        "storage", help="the recording folder: list the drives, choose a folder"
+    )
+    storage_actions = storage.add_subparsers(dest="storage_command", required=True)
+    listing = storage_actions.add_parser(
+        "list", help="list the drives recordings can go to (disks, ZFS datasets, network shares)"
+    )
+    listing.add_argument(
+        "--all", action="store_true", help="also list drives smaller than the recommended size"
+    )
+    choose = storage_actions.add_parser(
+        "set", help="record to an existing folder on one of those drives from now on"
+    )
+    choose.add_argument(
+        "path", help="the folder; it must exist and NeuroWatch must be able to write to it"
+    )
     from neurowatch.cloud import headless as cloud_cli  # it imports this module
 
     cloud_cli.add_monitor_arguments(watch)
@@ -532,6 +556,68 @@ def print_events(
                 say(text)
 
 
+def print_drives(rpc: Rpc, say: Callable[[str], None], *, show_all: bool = False) -> int:
+    """The recording folder and the drives it can be put on (``storage.list``)."""
+    try:
+        listed = rpc("storage.list", {"all": True}, _STORAGE_TIMEOUT_S)
+    except Exception as exc:
+        say(_storage_failure(exc))
+        return 1
+    scan = StorageScan.from_json(listed if isinstance(listed, dict) else {})
+    say(f"Recording folder: {scan.storage_path or 'the default'}")
+    shown = [d for d in scan.drives if show_all or d.recommended or d.selected]
+    for drive in shown:
+        notes = [f"{kind_label(drive)} ({drive.filesystem})", describe_space(drive)]
+        if drive.selected:
+            notes.append("in use")
+        if drive.writable:
+            notes.append(f"suggested folder {scan.folder_on(drive)}")
+        else:
+            notes.append("NeuroWatch cannot write there")
+        say(" · ".join([drive.mount_point, *notes]))
+    if not scan.drives:
+        say("No drives found")
+    hidden = len(scan.drives) - len(shown)
+    if hidden:
+        say(
+            f"{hidden} smaller drive{'s' if hidden != 1 else ''} hidden "
+            f"(under {format_bytes(scan.recommended_min_bytes)}); --all lists them"
+        )
+    say("To record to another folder on one of these: neurowatch storage set PATH")
+    return 0
+
+
+def set_folder(rpc: Rpc, path: str, say: Callable[[str], None]) -> int:
+    """Record to ``path`` from now on (``storage.use_folder``: the backend checks
+    that it exists, is on a listed kind of drive and can be written)."""
+    folder = os.path.abspath(os.path.expanduser(path))
+    try:
+        result = rpc("storage.use_folder", {"path": folder}, _STORAGE_TIMEOUT_S)
+    except Exception as exc:
+        say(_storage_failure(exc, f"Cannot record to {folder}"))
+        return 1
+    now = result.get("storage_path") if isinstance(result, dict) else None
+    before = result.get("previous") if isinstance(result, dict) else None
+    now = now if isinstance(now, str) and now else folder
+    if isinstance(before, str) and os.path.realpath(os.path.expanduser(before)) == now:
+        say(f"Already recording to {now}")
+        return 0
+    say(f"Recording to {now} from now on")
+    if isinstance(before, str) and before:
+        say(f"Recordings made so far stay in {before}; nothing was moved or deleted")
+    return 0
+
+
+def _storage_failure(exc: Exception, doing: str | None = None) -> str:
+    """The backend's reason in plain words, or why it could not be asked."""
+    if not isinstance(exc, IpcError):
+        return _unreachable(exc)
+    message = exc.message
+    if exc.code == _METHOD_NOT_FOUND:
+        message = "the running NeuroWatch backend is older than this command; update NeuroWatch"
+    return f"{doing}: {message}" if doing else message
+
+
 def _unreachable(exc: Exception) -> str:
     from neurowatch.service.failure import start_failure
 
@@ -583,6 +669,10 @@ def main(argv: list[str] | None = None, out: TextIO = sys.stdout) -> int:
             return print_status(rpc, say)
         if args.command == "events":
             return print_events(rpc, say, limit=args.limit, camera=args.camera, follow=args.follow)
+        if args.command == "storage":
+            if args.storage_command == "list":
+                return print_drives(rpc, say, show_all=args.all)
+            return set_folder(rpc, args.path, say)
         result = cloud_cli.run_command(args, rpc, say)
         if result is not None:
             return int(result)

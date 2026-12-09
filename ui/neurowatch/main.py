@@ -3020,7 +3020,7 @@ def main() -> None:
 
         sys.exit(service_main(list(launch.rest)))
     if launch.mode == "command":
-        # `neurowatch events ...` or `neurowatch cloud ...`.
+        # `neurowatch events ...`, `neurowatch cloud ...` or `neurowatch storage ...`.
         from neurowatch.headless import main as headless_main
 
         sys.exit(headless_main(list(launch.rest)))

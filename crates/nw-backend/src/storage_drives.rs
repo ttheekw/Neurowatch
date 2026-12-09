@@ -6,10 +6,17 @@
 //! they go to `~/Videos/neurowatch` instead (2026-11-15: choosing the system
 //! drive failed with "cannot create /nw-storage: permission denied"). Each
 //! listed drive says where it would record (`folder`) and whether NeuroWatch
-//! can write there (`writable`). Only real disk partitions are listed (no
-//! pseudo, network, loop or boot filesystems).
+//! can write there (`writable`). Listed are disk partitions, ZFS datasets and
+//! network shares (NFS, SMB), each with its `kind`; never pseudo, loop, boot,
+//! FUSE or read-only filesystems.
+//!
+//! [`prepare_folder`] instead takes a folder that already exists, for the
+//! command line of a headless recorder (`storage.use_folder`); it must be on a
+//! filesystem of the same kinds.
 
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
+use std::time::Duration;
 
 use serde::Serialize;
 
@@ -24,6 +31,13 @@ const DISK_FILESYSTEMS: &[&str] = &[
     "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "jfs", "vfat", "exfat", "ntfs", "ntfs3",
     "fuseblk",
 ];
+/// Network shares. FUSE filesystems (sshfs, rclone, desktop helpers) are left
+/// out: many cannot take a growing video file or hang without a timeout.
+const NETWORK_FILESYSTEMS: &[&str] = &["nfs", "nfs4", "cifs", "smb3"];
+/// ZFS datasets and network shares mounted in these operating-system folders
+/// are not listed (a ZFS root file system mounts a dataset at many of them).
+#[cfg(any(not(windows), test))]
+const SYSTEM_FOLDERS: &[&str] = &["/etc", "/opt", "/root", "/tmp", "/usr", "/var"];
 #[cfg(any(not(windows), test))]
 const SYSTEM_MOUNTS: &[&str] = &[
     "/boot",
@@ -35,11 +49,24 @@ const SYSTEM_MOUNTS: &[&str] = &[
     "/dev",
 ];
 
+/// What a drive is, for the picker's label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DriveKind {
+    /// A disk partition (Windows: a fixed or removable volume).
+    Disk,
+    /// A ZFS dataset.
+    Zfs,
+    /// An NFS or SMB share.
+    Network,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Drive {
     pub mount_point: String,
     pub device: String,
     pub filesystem: String,
+    pub kind: DriveKind,
     pub total_bytes: u64,
     pub available_bytes: u64,
     /// At least [`RECOMMENDED_MIN_BYTES`].
@@ -109,18 +136,57 @@ fn is_system_mount(mount_point: &str) -> bool {
         .any(|prefix| mount_point == *prefix || mount_point.starts_with(&format!("{prefix}/")))
 }
 
-/// Writable disk partitions, one per device (a device mounted twice, e.g. by
-/// a bind mount, is listed at its shortest mount point).
+/// `zfs` is a ZFS dataset, [`NETWORK_FILESYSTEMS`] a share, anything else a disk.
+fn kind_of(filesystem: &str) -> DriveKind {
+    if NETWORK_FILESYSTEMS.contains(&filesystem) {
+        DriveKind::Network
+    } else if filesystem == "zfs" {
+        DriveKind::Zfs
+    } else {
+        DriveKind::Disk
+    }
+}
+
+/// Whether recordings may go on `mount`: a writable disk partition, ZFS
+/// dataset or network share outside the boot and pseudo file systems.
+#[cfg(any(not(windows), test))]
+fn recordable(mount: &Mount) -> bool {
+    if mount.read_only || is_system_mount(&mount.mount_point) {
+        return false;
+    }
+    let filesystem = mount.filesystem.as_str();
+    if DISK_FILESYSTEMS.contains(&filesystem) {
+        return mount.device.starts_with("/dev/") && !mount.device.starts_with("/dev/loop");
+    }
+    filesystem == "zfs" || NETWORK_FILESYSTEMS.contains(&filesystem)
+}
+
+/// Whether the list offers `mount`: [`recordable`], and for ZFS datasets and
+/// shares also not in an operating-system or hidden folder.
+#[cfg(any(not(windows), test))]
+fn listed(mount: &Mount) -> bool {
+    if !recordable(mount) {
+        return false;
+    }
+    if kind_of(&mount.filesystem) == DriveKind::Disk {
+        return true;
+    }
+    let path = Path::new(&mount.mount_point);
+    let hidden = path.components().any(|part| {
+        matches!(part, std::path::Component::Normal(name)
+            if name.to_string_lossy().starts_with('.'))
+    });
+    !hidden && !SYSTEM_FOLDERS.iter().any(|folder| path.starts_with(folder))
+}
+
+/// Writable disk partitions, ZFS datasets and network shares, one per device
+/// (a device mounted twice, e.g. by a bind mount, is listed at its shortest
+/// mount point).
 #[cfg(any(not(windows), test))]
 pub(crate) fn disk_mounts(mounts: Vec<Mount>) -> Vec<Mount> {
     let mut kept: Vec<Mount> = Vec::new();
     for mount in mounts {
-        if mount.read_only
-            || !mount.device.starts_with("/dev/")
-            || mount.device.starts_with("/dev/loop")
-            || !DISK_FILESYSTEMS.contains(&mount.filesystem.as_str())
-            || is_system_mount(&mount.mount_point)
-        {
+        if !listed(&mount) {
             continue;
         }
         match kept.iter_mut().find(|seen| seen.device == mount.device) {
@@ -180,6 +246,63 @@ pub(crate) fn space(path: &str) -> Option<(u64, u64)> {
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn space(_path: &str) -> Option<(u64, u64)> {
     None
+}
+
+/// Free space of a listed mount. A network share that stopped answering
+/// blocks `statvfs` until it answers again (a hard NFS mount: for ever), so
+/// shares are asked on a helper thread for at most
+/// [`crate::storage_guard::CHECK_TIMEOUT`]; while that thread still waits,
+/// the share is left out without asking again.
+fn mount_space(mount: &Mount) -> Option<(u64, u64)> {
+    #[cfg(not(windows))]
+    if kind_of(&mount.filesystem) == DriveKind::Network {
+        static WAITING: std::sync::Mutex<std::collections::BTreeSet<String>> =
+            std::sync::Mutex::new(std::collections::BTreeSet::new());
+        return bounded_space(
+            &mount.mount_point,
+            &WAITING,
+            crate::storage_guard::CHECK_TIMEOUT,
+            space,
+        );
+    }
+    space(&mount.mount_point)
+}
+
+/// `query(path)` on a helper thread, given at most `timeout`. `None` when it
+/// does not answer in time, or an earlier query of `path` still waits.
+#[cfg(not(windows))]
+fn bounded_space(
+    path: &str,
+    waiting: &'static std::sync::Mutex<std::collections::BTreeSet<String>>,
+    timeout: Duration,
+    query: impl FnOnce(&str) -> Option<(u64, u64)> + Send + 'static,
+) -> Option<(u64, u64)> {
+    let lock = || {
+        waiting
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
+    if !lock().insert(path.to_owned()) {
+        return None;
+    }
+    let (done, answer) = std::sync::mpsc::channel();
+    let owned = path.to_owned();
+    let spawned = std::thread::Builder::new()
+        .name("drive-space".into())
+        .spawn(move || {
+            let answer = query(&owned);
+            // Done before answering, so the next query is not refused.
+            waiting
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&owned);
+            let _ = done.send(answer);
+        });
+    if spawned.is_err() {
+        lock().remove(path);
+        return None;
+    }
+    answer.recv_timeout(timeout).ok().flatten()
 }
 
 #[cfg(not(windows))]
@@ -354,19 +477,24 @@ pub(crate) fn drives_from(
     space: impl Fn(&str) -> Option<(u64, u64)>,
     current_storage: &Path,
 ) -> Vec<Drive> {
-    drives_on(disk_mounts(mounts), space, current_storage)
+    drives_on(
+        disk_mounts(mounts),
+        |mount| space(&mount.mount_point),
+        current_storage,
+    )
 }
 
 fn drives_on(
     mounts: Vec<Mount>,
-    space: impl Fn(&str) -> Option<(u64, u64)>,
+    space: impl Fn(&Mount) -> Option<(u64, u64)>,
     current_storage: &Path,
 ) -> Vec<Drive> {
     let mut drives: Vec<Drive> = mounts
         .into_iter()
         .filter_map(|mount| {
-            let (total_bytes, available_bytes) = space(&mount.mount_point)?;
+            let (total_bytes, available_bytes) = space(&mount)?;
             Some(Drive {
+                kind: kind_of(&mount.filesystem),
                 recommended: total_bytes >= RECOMMENDED_MIN_BYTES,
                 folder: Path::new(&mount.mount_point)
                     .join(STORAGE_FOLDER)
@@ -452,7 +580,7 @@ fn writable_by_us(_path: &Path) -> bool {
 /// Mounted drives a recording location can be put on. Unless `all`, only
 /// drives of at least [`RECOMMENDED_MIN_BYTES`] (and the current one).
 pub fn list(all: bool, current_storage: &Path) -> Result<Vec<Drive>, String> {
-    let drives = with_folders(drives_on(mounted_disks()?, space, current_storage));
+    let drives = with_folders(drives_on(mounted_disks()?, mount_space, current_storage));
     Ok(drives
         .into_iter()
         .filter(|drive| all || drive.recommended || drive.selected)
@@ -462,7 +590,7 @@ pub fn list(all: bool, current_storage: &Path) -> Result<Vec<Drive>, String> {
 /// Create `<mount_point>/nw-storage` on a drive the scan reports and check it
 /// can be written. Any other path is refused.
 pub fn prepare(mount_point: &str) -> Result<PathBuf, String> {
-    let drives = with_folders(drives_on(mounted_disks()?, space, Path::new("")));
+    let drives = with_folders(drives_on(mounted_disks()?, mount_space, Path::new("")));
     prepare_on(&drives, mount_point)
 }
 
@@ -482,9 +610,102 @@ pub(crate) fn prepare_on(drives: &[Drive], mount_point: &str) -> Result<PathBuf,
         }
     };
     std::fs::create_dir_all(&folder).map_err(denied)?;
+    write_test(&folder).map_err(denied)?;
+    Ok(folder)
+}
+
+/// Write and remove a small file in `folder`.
+fn write_test(folder: &Path) -> std::io::Result<()> {
     let probe = folder.join(".nw-write-test");
-    std::fs::write(&probe, b"ok").map_err(denied)?;
+    std::fs::write(&probe, b"ok")?;
     let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+/// Record straight into `path`, a folder that already exists on a disk
+/// partition, ZFS dataset or network share, once NeuroWatch has written a
+/// test file there. Returns the folder with links resolved. Refused under an
+/// `/etc/fstab` mount point that is not mounted (that folder is on the wrong
+/// disk).
+#[cfg(not(windows))]
+pub fn prepare_folder(path: &str) -> Result<PathBuf, String> {
+    let text = std::fs::read_to_string("/proc/mounts")
+        .map_err(|_| "choosing a folder by path is only supported on Linux".to_owned())?;
+    let folder = check_folder(
+        Path::new(path),
+        &parse_mounts(&text),
+        crate::storage_guard::unmounted_mount_point,
+    )?;
+    write_test(&folder).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            format!(
+                "cannot write to {}: permission denied (give the user running NeuroWatch write access to it)",
+                folder.display()
+            )
+        } else {
+            format!("cannot write to {}: {error}", folder.display())
+        }
+    })?;
+    Ok(folder)
+}
+
+#[cfg(windows)]
+pub fn prepare_folder(_path: &str) -> Result<PathBuf, String> {
+    Err("choosing a folder by path is only supported on Linux; choose it in Settings".to_owned())
+}
+
+/// The checks of [`prepare_folder`] before its write test, given the mount
+/// table and how to find an unmounted `/etc/fstab` mount point.
+#[cfg(not(windows))]
+pub(crate) fn check_folder(
+    path: &Path,
+    mounts: &[Mount],
+    unmounted: impl Fn(&Path) -> Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("give the folder to record to".to_owned());
+    }
+    if !path.is_absolute() {
+        return Err(format!(
+            "{} is not a full path; give one that starts with /",
+            path.display()
+        ));
+    }
+    let folder = std::fs::canonicalize(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => format!("{} does not exist", path.display()),
+        _ => format!("cannot open {}: {error}", path.display()),
+    })?;
+    if !folder.is_dir() {
+        return Err(format!("{} is not a folder", folder.display()));
+    }
+    // The last of equally long mount points is the one on top.
+    let holding = mounts
+        .iter()
+        .enumerate()
+        .filter(|(_, mount)| folder.starts_with(&mount.mount_point))
+        .max_by_key(|(index, mount)| (mount.mount_point.len(), *index))
+        .map(|(_, mount)| mount);
+    let Some(mount) = holding.filter(|mount| recordable(mount)) else {
+        let on = holding.map_or_else(String::new, |mount| {
+            format!(" ({} at {})", mount.filesystem, mount.mount_point)
+        });
+        return Err(format!(
+            "{} is not on a drive NeuroWatch records to{on}; choose a folder on a local disk, a ZFS dataset or a network share (NFS or SMB)",
+            folder.display()
+        ));
+    };
+    if let Some(mount_point) = unmounted(&folder) {
+        return Err(format!(
+            "{} is not mounted: connect its drive or network share",
+            mount_point.display()
+        ));
+    }
+    if mount_space(mount).is_none() {
+        return Err(format!(
+            "cannot read the free space of {}",
+            mount.mount_point
+        ));
+    }
     Ok(folder)
 }
 
@@ -505,6 +726,9 @@ tmpfs /run tmpfs rw 0 0
 /dev/sdb1 /media/nw/Big\\040Disk/bind ext4 rw 0 0
 server:/share /mnt/nas nfs4 rw 0 0
 /dev/sde1 /mnt/readonly ext4 ro 0 0
+tank/media /mnt/tank/media zfs rw,xattr,noacl 0 0
+//nas/cctv /mnt/smb cifs rw,vers=3.1.1 0 0
+tank/backup /mnt/tank/backup zfs ro 0 0
 ";
 
     fn space(mount: &str) -> Option<(u64, u64)> {
@@ -512,6 +736,9 @@ server:/share /mnt/nas nfs4 rw 0 0
             "/" => Some((500_000_000_000, 200_000_000_000)),
             "/media/nw/Big Disk" => Some((2_000_000_000_000, 1_500_000_000_000)),
             "/mnt/usb" => Some((64_000_000_000, 60_000_000_000)),
+            "/mnt/nas" | "/mnt/smb" => Some((4_000_000_000_000, 3_000_000_000_000)),
+            "/mnt/tank/media" => Some((8_000_000_000_000, 6_000_000_000_000)),
+            "/mnt/tank/backup" => Some((8_000_000_000_000, 6_000_000_000_000)),
             _ => None,
         }
     }
@@ -519,17 +746,257 @@ server:/share /mnt/nas nfs4 rw 0 0
     #[test]
     fn only_writable_disk_partitions_are_listed_once_each() {
         let drives = drives_from(parse_mounts(MOUNTS), space, Path::new("/home/nw/Videos"));
-        let mounts: Vec<_> = drives.iter().map(|d| d.mount_point.as_str()).collect();
+        let disks: Vec<_> = drives
+            .iter()
+            .filter(|d| d.kind == DriveKind::Disk)
+            .collect();
+        let mounts: Vec<_> = disks.iter().map(|d| d.mount_point.as_str()).collect();
         assert_eq!(mounts, ["/", "/media/nw/Big Disk", "/mnt/usb"]);
         assert_eq!(
-            drives.iter().map(|d| d.recommended).collect::<Vec<_>>(),
+            disks.iter().map(|d| d.recommended).collect::<Vec<_>>(),
             [true, true, false]
         );
         // The current location (under /home on the root drive) is marked.
         assert_eq!(
             drives.iter().map(|d| d.selected).collect::<Vec<_>>(),
-            [true, false, false]
+            [true, false, false, false, false, false]
         );
+    }
+
+    #[test]
+    fn zfs_datasets_and_network_shares_are_listed_with_their_kind() {
+        let drives = drives_from(parse_mounts(MOUNTS), space, Path::new("/mnt/smb/nw"));
+        let listed: Vec<_> = drives
+            .iter()
+            .map(|d| (d.mount_point.as_str(), d.kind, d.device.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("/", DriveKind::Disk, "/dev/nvme0n1p2"),
+                ("/media/nw/Big Disk", DriveKind::Disk, "/dev/sdb1"),
+                ("/mnt/nas", DriveKind::Network, "server:/share"),
+                ("/mnt/smb", DriveKind::Network, "//nas/cctv"),
+                ("/mnt/tank/media", DriveKind::Zfs, "tank/media"),
+                ("/mnt/usb", DriveKind::Disk, "/dev/sdc1"),
+            ]
+        );
+        // Read-only datasets are left out; a share can be the current one.
+        assert!(drives.iter().all(|d| d.mount_point != "/mnt/tank/backup"));
+        let selected: Vec<_> = drives.iter().filter(|d| d.selected).collect();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].mount_point, "/mnt/smb");
+        assert_eq!(drives[4].folder, "/mnt/tank/media/nw-storage");
+        // The picker reads `kind` from the drive list.
+        let json = serde_json::to_value(&drives).unwrap();
+        assert_eq!(json[0]["kind"], "disk");
+        assert_eq!(json[2]["kind"], "network");
+        assert_eq!(json[4]["kind"], "zfs");
+    }
+
+    #[test]
+    fn system_hidden_fuse_and_read_only_mounts_are_not_listed() {
+        let mounts = parse_mounts(
+            "\
+rpool/ROOT/ubuntu / zfs rw 0 0
+rpool/ROOT/ubuntu/var/lib /var/lib zfs rw 0 0
+rpool/ROOT/ubuntu/usr/local /usr/local zfs rw 0 0
+rpool/USERDATA/home /home zfs rw 0 0
+bpool/BOOT/ubuntu /boot zfs rw 0 0
+tank /mnt/tank zfs rw 0 0
+tank/.ix-apps /mnt/.ix-apps zfs rw 0 0
+nas:/export/cctv /mnt/nfs nfs rw,vers=3 0 0
+nas.local:/cctv /srv/cctv nfs4 rw,vers=4.2 0 0
+//nas/new /mnt/smb3 smb3 rw 0 0
+//nas/ro /mnt/smb-ro cifs ro 0 0
+nas:/scratch /tmp/nfs nfs4 rw 0 0
+nas:/snap /var/snap/nfs nfs4 rw 0 0
+me@host: /mnt/ssh fuse.sshfs rw 0 0
+gvfsd-fuse /run/user/1000/gvfs fuse.gvfsd-fuse rw 0 0
+shfs /mnt/user fuse.shfs rw 0 0
+overlay /var/lib/docker/overlay2/x/merged overlay rw 0 0
+",
+        );
+        let kept: Vec<_> = disk_mounts(mounts)
+            .into_iter()
+            .map(|m| (m.mount_point, kind_of(&m.filesystem)))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("/".to_owned(), DriveKind::Zfs),
+                ("/home".to_owned(), DriveKind::Zfs),
+                ("/mnt/nfs".to_owned(), DriveKind::Network),
+                ("/mnt/smb3".to_owned(), DriveKind::Network),
+                ("/mnt/tank".to_owned(), DriveKind::Zfs),
+                ("/srv/cctv".to_owned(), DriveKind::Network),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_share_that_does_not_answer_is_left_out_and_not_asked_again() {
+        static WAITING: std::sync::Mutex<std::collections::BTreeSet<String>> =
+            std::sync::Mutex::new(std::collections::BTreeSet::new());
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release, hung) = std::sync::mpsc::channel::<()>();
+        let counter = std::sync::Arc::clone(&asked);
+        let first = bounded_space(
+            "/mnt/hung",
+            &WAITING,
+            Duration::from_millis(50),
+            move |_| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = hung.recv();
+                Some((1, 1))
+            },
+        );
+        assert_eq!(first, None);
+        // Still hanging: answered at once, without another query.
+        let counter = std::sync::Arc::clone(&asked);
+        let again = bounded_space("/mnt/hung", &WAITING, Duration::from_secs(5), move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some((2, 2))
+        });
+        assert_eq!(again, None);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Once it answers, it is asked again normally.
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while WAITING.lock().unwrap().contains("/mnt/hung") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the query never ended"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let answered = bounded_space("/mnt/hung", &WAITING, Duration::from_secs(5), |_| {
+            Some((3, 3))
+        });
+        assert_eq!(answered, Some((3, 3)));
+        // An answered query never blocks the next one.
+        for _ in 0..50 {
+            let next = bounded_space("/mnt/hung", &WAITING, Duration::from_secs(5), |_| {
+                Some((4, 4))
+            });
+            assert_eq!(next, Some((4, 4)));
+        }
+    }
+
+    #[cfg(unix)]
+    fn temp_folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nw-folder-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::canonicalize(dir).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn mount(device: &str, mount_point: &Path, filesystem: &str) -> Mount {
+        Mount {
+            device: device.into(),
+            mount_point: mount_point.to_string_lossy().into_owned(),
+            filesystem: filesystem.into(),
+            read_only: false,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_on_a_zfs_dataset_or_share_can_be_chosen() {
+        let dir = temp_folder("ok");
+        let cameras = dir.join("cameras");
+        std::fs::create_dir_all(&cameras).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&cameras, &link).unwrap();
+        let never = |_: &Path| None;
+        for (device, filesystem) in [
+            ("tank/cctv", "zfs"),
+            ("nas:/cctv", "nfs4"),
+            ("nas:/cctv", "nfs"),
+            ("//nas/cctv", "cifs"),
+            ("//nas/cctv", "smb3"),
+            ("/dev/sdb1", "ext4"),
+        ] {
+            let mounts = [
+                mount("overlay", Path::new("/"), "overlay"),
+                mount(device, &dir, filesystem),
+            ];
+            assert_eq!(
+                check_folder(&cameras, &mounts, never),
+                Ok(cameras.clone()),
+                "{filesystem}"
+            );
+            // Links are resolved: the folder saved is the real one.
+            assert_eq!(check_folder(&link, &mounts, never), Ok(cameras.clone()));
+        }
+        // A ZFS dataset in an operating-system folder is not listed, but a
+        // folder on it can still be named.
+        let mounts = [mount("rpool/ROOT/ubuntu/var/lib", &dir, "zfs")];
+        assert_eq!(check_folder(&cameras, &mounts, never), Ok(cameras.clone()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_is_missing_relative_a_file_or_on_another_filesystem_is_refused() {
+        let dir = temp_folder("refused");
+        let file = dir.join("file.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let inner = dir.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        let never = |_: &Path| None;
+        let on_zfs = [
+            mount("overlay", Path::new("/"), "overlay"),
+            mount("tank/cctv", &dir, "zfs"),
+        ];
+        let error = |path: &Path, mounts: &[Mount]| check_folder(path, mounts, never).unwrap_err();
+
+        assert!(error(Path::new(""), &on_zfs).contains("give the folder"));
+        assert!(error(Path::new("cctv/cameras"), &on_zfs).contains("not a full path"));
+        assert!(error(&dir.join("nope"), &on_zfs).contains("does not exist"));
+        assert!(error(&file, &on_zfs).contains("is not a folder"));
+        // The container's own file system, a RAM disk, FUSE, read-only.
+        let overlay = error(&std::env::temp_dir(), &on_zfs[..1]);
+        assert!(
+            overlay.contains("not on a drive NeuroWatch records to (overlay at /)"),
+            "{overlay}"
+        );
+        for (device, filesystem) in [("tmpfs", "tmpfs"), ("me@host:", "fuse.sshfs")] {
+            let mounts = [on_zfs[1].clone(), mount(device, &inner, filesystem)];
+            assert!(error(&inner, &mounts).contains(filesystem));
+        }
+        let mut read_only = on_zfs[1].clone();
+        read_only.read_only = true;
+        assert!(error(&inner, &[read_only]).contains("not on a drive"));
+        // Stacked on the same mount point, the last mount is the one in use.
+        let stacked = [on_zfs[1].clone(), mount("tmpfs", &dir, "tmpfs")];
+        assert!(error(&inner, &stacked).contains("tmpfs"));
+        // An empty mount point of an unmounted fstab entry.
+        let unmounted = check_folder(&inner, &on_zfs, |_: &Path| Some(dir.clone())).unwrap_err();
+        assert!(unmounted.contains("is not mounted"), "{unmounted}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_write_test_leaves_nothing_and_fails_where_nothing_can_be_written() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_folder("write");
+        write_test(&dir).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // SAFETY: geteuid has no preconditions.
+        let root = unsafe { libc::geteuid() } == 0;
+        if !root {
+            assert_eq!(
+                write_test(&dir).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -553,6 +1020,7 @@ server:/share /mnt/nas nfs4 rw 0 0
             mount_point: mount.clone(),
             device: "/dev/sdz1".into(),
             filesystem: "ext4".into(),
+            kind: DriveKind::Disk,
             total_bytes: 1,
             available_bytes: 1,
             recommended: false,
@@ -575,6 +1043,7 @@ server:/share /mnt/nas nfs4 rw 0 0
             mount_point: mount.into(),
             device: "/dev/sdz1".into(),
             filesystem: "ext4".into(),
+            kind: DriveKind::Disk,
             total_bytes: 1,
             available_bytes: 1,
             recommended: true,
@@ -625,7 +1094,7 @@ server:/share /mnt/nas nfs4 rw 0 0
         ]);
         let drives = drives_on(
             mounts,
-            |path| match path {
+            |mount| match mount.mount_point.as_str() {
                 "C:\\" => Some((500_000_000_000, 120_000_000_000)),
                 "E:\\" => Some((64_000_000_000, 40_000_000_000)),
                 _ => None,
