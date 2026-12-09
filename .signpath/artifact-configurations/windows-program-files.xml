@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SignPath artifact configuration, slug "windows-program-files".
+
+  The workflow artifact that .github/workflows/release.yml uploads for the
+  first signing request holds NeuroWatch's own two executables, at the same
+  paths as in the bundle:
+
+    bin/nw-backend.exe
+    app/neurowatch-ui/neurowatch-ui.exe
+
+  Each must carry the product name NeuroWatch and the release version
+  (without the leading v) as its product version. See docs/code-signing.md.
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <directory path="bin">
+      <pe-file path="nw-backend.exe" product-name="NeuroWatch" product-version="${version}">
+        <authenticode-sign />
+      </pe-file>
+    </directory>
+    <directory path="app/neurowatch-ui">
+      <pe-file path="neurowatch-ui.exe" product-name="NeuroWatch" product-version="${version}">
+        <authenticode-sign />
+      </pe-file>
+    </directory>
+  </zip-file>
+</artifact-configuration>

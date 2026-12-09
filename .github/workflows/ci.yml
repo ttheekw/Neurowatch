@@ -132,7 +132,7 @@ jobs:
       # Also when the app tests failed, so every result is reported.
       - name: pytest (release packaging and CI contracts)
         if: ${{ !cancelled() }}
-        run: uv run pytest tests/test_release_packaging.py tests/test_release_smoke.py tests/test_ci_workflow.py tests/test_docker.py tests/test_core_ci.py --tb=short -q --junitxml=reports/contracts.xml
+        run: uv run pytest tests/test_release_packaging.py tests/test_release_smoke.py tests/test_ci_workflow.py tests/test_docker.py tests/test_core_ci.py tests/test_release_signpath_gate.py --tb=short -q --junitxml=reports/contracts.xml
       # The plugin SDKs' own unit tests: standard library only, no browser, no
       # extra packages (the runner's Node; `node:test` needs 18 or newer).
       - name: Web plugin SDK tests

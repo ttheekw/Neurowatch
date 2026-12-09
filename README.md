@@ -564,6 +564,7 @@ When launched from a source checkout, the desktop app stops the development reco
 More detail:
 - [docs/system-requirements.md](docs/system-requirements.md): minimum OS version for each download
 - [docs/releasing.md](docs/releasing.md): building and publishing releases (pushing a `v*` tag builds and publishes one)
+- [docs/code-signing.md](docs/code-signing.md): Windows code signing through SignPath (prepared, off until configured)
 
 **Tests.** Pushes to `main` or `develop`, and pull requests targeting those branches, run Rust formatting, lints and workspace tests (with an 85% line-coverage gate on the Rust code), and Python lint, format, type and app tests, plus release and CI contract checks. Every push also runs the core guarantee scenarios: the real recorder against mock cameras and a fake cloud, checking that footage keeps being recorded and the cloud link survives. Optional media tests are separate. The **Rust** and **UI** badges at the top show how many of the tests that ran in the last run on `main` passed (UI: the desktop app's tests with the release and CI contract checks; skipped tests are not counted) and turn red when any failed; the **coverage** badge shows the Rust code's line coverage. Open a [run](https://github.com/ttheekw/Neurowatch/actions/workflows/ci.yml) to see its summary, a table of passed, failed and skipped tests per suite with the names of any failures, and the coverage report. To run the checks locally, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
