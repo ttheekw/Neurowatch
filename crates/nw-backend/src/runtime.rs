@@ -9,6 +9,7 @@
 //!
 //! `nw-backend --supervise` runs [`crate::supervise`] instead, which runs
 //! the backend as its child and starts it again after a crash.
+//! `nw-backend --version` and `--help` only print ([`crate::cli`]).
 
 use anyhow::Context as _;
 use std::path::PathBuf;
@@ -28,6 +29,10 @@ use crate::{discovery, events, ipc, pipeline, playback, recording, resource_limi
 
 /// Run the backend until it is stopped.
 pub fn main() -> anyhow::Result<()> {
+    // First: `--version` and `--help` print and exit, with nothing started.
+    if crate::cli::answer(crate::cli::parse(std::env::args_os().skip(1))) {
+        return Ok(());
+    }
     if crate::supervise::requested() {
         std::process::exit(crate::supervise::main());
     }
