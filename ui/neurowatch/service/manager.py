@@ -37,6 +37,7 @@ code changes.
 from __future__ import annotations
 
 import getpass
+import json
 import logging
 import os
 import shlex
@@ -50,12 +51,14 @@ from pathlib import Path
 from typing import Any
 
 from neurowatch.service import probe
+from neurowatch.service.background_portal import BackgroundPortalError, request_background
 from neurowatch.service.lock import InstanceLock
 from neurowatch.service.paths import (
     IS_WINDOWS,
     SERVICE_NAME,
     host_environment,
     inherited_library_path,
+    in_flatpak,
     lock_path,
     log_path,
     login_runtime_dir,
@@ -103,6 +106,8 @@ _NOT_BACKEND_ENV = {
 }
 _DISPLAY_ENV = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY")
 _TRAY_DESKTOP = "neurowatch-tray.desktop"
+#: Under Flatpak: the command the desktop agreed to start at sign-in.
+_PORTAL_RECORD = "start-at-sign-in.json"
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _RUN_VALUE = "NeuroWatch"
 
@@ -117,6 +122,10 @@ Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
 class ServiceError(RuntimeError):
     """The service could not be installed, started or stopped."""
+
+
+class StartAtSignInError(ServiceError):
+    """Under Flatpak, the desktop did not change what starts at sign-in."""
 
 
 @dataclass
@@ -649,17 +658,37 @@ def _system_tool_env() -> dict[str, str]:
 
 
 class LoginItems:
-    """Start the tray at login: XDG autostart (Linux), a ``Run`` value (Windows)."""
+    """Start the tray at login: XDG autostart (Linux), a ``Run`` value (Windows).
 
-    def __init__(self, autostart_dir: Path | None = None, registry: Any = None) -> None:
+    Inside a Flatpak sandbox the XDG autostart folder is the sandbox's own,
+    which the desktop session never reads: the desktop's Background portal
+    adds (or removes) the entry on the host instead. The portal cannot be
+    asked what it registered, so the command it agreed to is kept in the
+    state folder (``_PORTAL_RECORD``)."""
+
+    def __init__(
+        self,
+        autostart_dir: Path | None = None,
+        registry: Any = None,
+        *,
+        flatpak: bool | None = None,
+        portal: Callable[..., None] = request_background,
+        record: Path | None = None,
+    ) -> None:
         self.autostart_dir = autostart_dir or (
             Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "autostart"
         )
         self._registry = registry
+        self.flatpak = in_flatpak() if flatpak is None else flatpak
+        self._portal = portal
+        self._record = record
 
     def install(self, argv: Sequence[str]) -> None:
         if IS_WINDOWS:
             self._set_run_value(subprocess.list2cmdline(list(argv)))
+            return
+        if self.flatpak:
+            self._portal_install([str(arg) for arg in argv])
             return
         path = self.autostart_dir / _TRAY_DESKTOP
         text = tray_desktop_entry(argv)
@@ -672,12 +701,52 @@ class LoginItems:
         if IS_WINDOWS:
             self._set_run_value(None)
             return
+        if self.flatpak:
+            self._portal_uninstall()
+            return
         (self.autostart_dir / _TRAY_DESKTOP).unlink(missing_ok=True)
 
     def installed(self) -> bool:
         if IS_WINDOWS:
             return self._get_run_value() is not None
+        if self.flatpak:
+            return self._recorded() is not None
         return (self.autostart_dir / _TRAY_DESKTOP).is_file()
+
+    # -- Flatpak: the desktop's Background portal -------------------------
+
+    def _record_path(self) -> Path:
+        return self._record or state_dir() / _PORTAL_RECORD
+
+    def _recorded(self) -> list[str] | None:
+        try:
+            value = json.loads(self._record_path().read_text())
+        except (OSError, ValueError):
+            return None
+        if isinstance(value, list) and value and all(isinstance(arg, str) for arg in value):
+            return value
+        return None
+
+    def _portal_install(self, argv: list[str]) -> None:
+        if self._recorded() == argv:
+            return
+        self._ask_portal(autostart=True, commandline=argv)
+        path = self._record_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(argv))
+        logger.info("Tray starts at login (desktop background portal): %s", shlex.join(argv))
+
+    def _portal_uninstall(self) -> None:
+        if self._recorded() is None:
+            return  # nothing was registered
+        self._ask_portal(autostart=False)
+        self._record_path().unlink(missing_ok=True)
+
+    def _ask_portal(self, **request: Any) -> None:
+        try:
+            self._portal(**request)
+        except BackgroundPortalError as error:
+            raise StartAtSignInError(str(error)) from error
 
     def _winreg(self) -> Any:
         if self._registry is not None:
@@ -705,6 +774,16 @@ class LoginItems:
         except FileNotFoundError:
             return None
         return str(value)
+
+
+def shown_startup_prefs(prefs: StartupPrefs, login_items: LoginItems | None = None) -> StartupPrefs:
+    """The startup choices as Settings shows them. Under Flatpak only the
+    desktop can start NeuroWatch at sign-in, so it shows as on only once the
+    desktop has agreed to."""
+    items = login_items if login_items is not None else LoginItems()
+    if items.flatpak:
+        return replace(prefs, at_login=items.installed())
+    return prefs
 
 
 # The largest capture of a detached service's raw output kept across a start.
@@ -911,6 +990,11 @@ class ServiceController:
                 self.install(autostart=True)
             else:
                 self.uninstall()
+        except StartAtSignInError as error:
+            # Keep the choice to what really starts at sign-in, so Settings shows that.
+            save_prefs(replace(prefs, at_login=self.login_items.installed()))
+            turn = "on" if prefs.at_login else "off"
+            problems.append(f"Could not turn {turn} starting at sign-in: {error}.")
         except (OSError, ServiceError) as error:
             problems.append(f"Could not change what starts at sign-in: {error}")
         if IS_WINDOWS or not self.uses_systemd():
@@ -1022,6 +1106,10 @@ class ServiceController:
     # -- internals -----------------------------------------------------
 
     def _register(self, autostart: bool, mode: str) -> None:
+        if autostart and self.login_items.flatpak and not self.login_items.installed():
+            # Under Flatpak the desktop may ask the user first: ask only when
+            # they turn starting at sign-in on, not every time the app opens.
+            return
         try:
             self.install(autostart=autostart, mode=mode)
         except (OSError, ServiceError) as error:
