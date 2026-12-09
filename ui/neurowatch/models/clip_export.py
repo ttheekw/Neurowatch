@@ -48,6 +48,13 @@ class ExportJob:
     analytics_path: str = ""
     analytics_error: str = ""
     analytics_truncated: bool = False
+    #: Done: ``signed``, ``unsigned`` or ``""`` (the service did not say).
+    signature_state: str = ""
+    #: Signed: the manifest beside the clip and the key's fingerprint.
+    manifest_path: str = ""
+    fingerprint: str = ""
+    #: Unsigned: why.
+    signature_reason: str = ""
 
     @classmethod
     def from_json(cls, value: dict[str, Any]) -> ExportJob:
@@ -56,6 +63,8 @@ class ExportJob:
             return int(raw) if isinstance(raw, int | float) else None
 
         audio = value.get("audio")
+        signature = value.get("signature")
+        signature = signature if isinstance(signature, dict) else {}
         return cls(
             job_id=str(value.get("job_id", "")),
             state=str(value.get("state", RUNNING)),
@@ -74,6 +83,10 @@ class ExportJob:
             analytics_path=str(value.get("analytics_path", "") or ""),
             analytics_error=str(value.get("analytics_error", "") or ""),
             analytics_truncated=bool(value.get("analytics_truncated", False)),
+            signature_state=str(signature.get("state", "") or ""),
+            manifest_path=str(signature.get("manifest_path", "") or ""),
+            fingerprint=str(signature.get("fingerprint", "") or ""),
+            signature_reason=str(signature.get("reason", "") or ""),
         )
 
     @property
@@ -168,7 +181,25 @@ def result_text(job: ExportJob) -> str:
         details.append(format_size(job.size_bytes))
     if details:
         parts[0] += f" ({', '.join(details)})"
-    return ". ".join([parts[0], *result_notes(job)]) + "."
+    return ". ".join([parts[0], *result_notes(job), signature_note(job)]) + "."
+
+
+def grouped_fingerprint(fingerprint: str) -> str:
+    """``ab12 cd34 …``: a key fingerprint in groups of four, easier to compare."""
+    return " ".join(fingerprint[at : at + 4] for at in range(0, len(fingerprint), 4))
+
+
+def signature_note(job: ExportJob) -> str:
+    """Whether a done export was signed, and with which key, or why not."""
+    if job.signature_state == "signed":
+        manifest = os.path.basename(job.manifest_path) or "a manifest"
+        return (
+            f"Signed by this recorder: {manifest} lists every file's checksum "
+            f"(key fingerprint {grouped_fingerprint(job.fingerprint)})"
+        )
+    if job.signature_state == "unsigned":
+        return f"Not signed: {job.signature_reason or 'no reason given'}"
+    return "Not signed: the NeuroWatch service did not sign this export"
 
 
 def result_notes(job: ExportJob) -> list[str]:

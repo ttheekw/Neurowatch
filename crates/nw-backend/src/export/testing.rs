@@ -17,6 +17,7 @@ pub(crate) fn running_job(service: &ExportService, camera_id: &str) -> String {
         state: Mutex::new(JobState::Running),
         history: None,
         drawing_result: Mutex::new(None),
+        signing: None,
     });
     let mut jobs = service.jobs.lock().unwrap();
     jobs.by_id.insert(id.clone(), job);

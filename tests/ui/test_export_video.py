@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QFileDialog
 
 from neurowatch.dialogs import export_video_dialog
 from neurowatch.dialogs.export_video_dialog import ExportVideoDialog
-from neurowatch.models import clip_export
+from neurowatch.models import clip_export, export_verify
 from neurowatch.models.camera import CameraConfig
 from neurowatch.widgets.trim_timeline import END, MIN_TRIM_MS, START, TrimTimeline
 from neurowatch.widgets.window_chrome import resize_window
@@ -72,7 +72,9 @@ def test_result_text_explains_what_the_clip_holds():
     exact = clip_export.ExportJob(
         job_id="j", state="done", progress=1, path="/a.mp4", start_ms=0, end_ms=1, first_ms=0
     )
-    assert clip_export.result_text(exact) == "Saved a.mp4."
+    assert clip_export.result_text(exact) == (
+        "Saved a.mp4. Not signed: the NeuroWatch service did not sign this export."
+    )
     failed = clip_export.ExportJob(
         job_id="j", state="failed", progress=0, path="", start_ms=0, end_ms=1, error="disk full"
     )
@@ -81,6 +83,87 @@ def test_result_text_explains_what_the_clip_holds():
         job_id="j", state="cancelled", progress=0, path="", start_ms=0, end_ms=1
     )
     assert "cancelled" in clip_export.result_text(cancelled)
+
+
+FINGERPRINT = "34750f98bd59fcfc946da45aaabe933be154a4b5094e1c4abf42866505f3c97e"
+
+
+def test_a_done_export_says_whether_and_with_which_key_it_was_signed():
+    signed = clip_export.ExportJob.from_json(
+        {
+            "job_id": "j",
+            "state": "done",
+            "path": "/v/Gate.mp4",
+            "signature": {
+                "state": "signed",
+                "manifest_path": "/v/Gate.manifest.json",
+                "signature_path": "/v/Gate.manifest.sig",
+                "public_key": "8a88",
+                "fingerprint": FINGERPRINT,
+            },
+        }
+    )
+    assert signed.signature_state == "signed" and signed.fingerprint == FINGERPRINT
+    assert clip_export.result_text(signed) == (
+        "Saved Gate.mp4. Signed by this recorder: Gate.manifest.json lists every file's "
+        "checksum (key fingerprint 3475 0f98 bd59 fcfc 946d a45a aabe 933b e154 a4b5 094e "
+        "1c4a bf42 8665 05f3 c97e)."
+    )
+    unsigned = clip_export.ExportJob.from_json(
+        {
+            "job_id": "j",
+            "state": "done",
+            "path": "/v/Gate.mp4",
+            "signature": {"state": "unsigned", "reason": "the key file is unreadable"},
+        }
+    )
+    assert clip_export.result_text(unsigned).endswith("Not signed: the key file is unreadable.")
+    odd = clip_export.ExportJob.from_json({"job_id": "j", "state": "done", "signature": 3})
+    assert odd.signature_state == ""
+
+
+def test_verification_results_read_as_sentences():
+    files = [{"name": "Gate.mp4", "state": "ok"}, {"name": "Gate.analytics.jsonl", "state": "ok"}]
+    text, tone = export_verify.verification_text(
+        {"status": "valid", "fingerprint": FINGERPRINT, "files": files}
+    )
+    assert tone == "success"
+    assert text.startswith("Valid: signed by this recorder (key fingerprint 3475 0f98 ")
+    assert text.endswith("as it was exported: Gate.mp4, Gate.analytics.jsonl.")
+
+    text, tone = export_verify.verification_text(
+        {
+            "status": "modified",
+            "fingerprint": FINGERPRINT,
+            "files": [
+                {"name": "Gate.mp4", "state": "changed"},
+                {"name": "Gate.analytics.jsonl", "state": "added"},
+                {"name": "x", "state": "ok"},
+            ],
+        }
+    )
+    assert tone == "error"
+    assert text.startswith("Modified: Gate.mp4 changed, Gate.analytics.jsonl added. ")
+
+    text, tone = export_verify.verification_text(
+        {"status": "other_recorder", "fingerprint": "ab" * 32, "recorder_fingerprint": FINGERPRINT}
+    )
+    assert tone == "warning"
+    assert text.startswith("Signed by a different recorder than this one (key fingerprint abab ")
+    assert "this recorder's is 3475 0f98" in text
+    text, _ = export_verify.verification_text({"status": "other_recorder", "fingerprint": "ab"})
+    assert "this recorder has signed nothing yet" in text
+
+    for status, start, expected_tone in (
+        ("unsigned", "Unsigned: why", "warning"),
+        ("bad_signature", "Bad signature: why", "error"),
+        ("invalid", "Not a valid export manifest: why", "error"),
+        ("something new", "The export could not be checked: why", "error"),
+    ):
+        text, tone = export_verify.verification_text({"status": status, "detail": "why"})
+        assert text == start and tone == expected_tone
+    text, tone = export_verify.verification_text(RuntimeError("socket closed"))
+    assert text == "The export could not be checked: socket closed" and tone == "error"
 
 
 def test_names_paths_and_ranges():
@@ -469,7 +552,10 @@ def test_export_asks_for_a_file_then_follows_the_job(dialog, monkeypatch, tmp_pa
             }
         ]
     )
-    assert dialog.status_label.text() == "Saved gate clip.mp4 (10:00, 5.0 MB)."
+    assert dialog.status_label.text() == (
+        "Saved gate clip.mp4 (10:00, 5.0 MB). "
+        "Not signed: the NeuroWatch service did not sign this export."
+    )
     assert not dialog.export_running()
     assert dialog.export_button.isEnabled()
     assert not dialog.show_button.isHidden()
@@ -675,3 +761,38 @@ def test_timelapse_range_limit_is_independent_of_normal_video_and_caps_picture_c
     assert clip_export.check_timelapse(0, 1000, 0, 25)
     assert clip_export.check_timelapse(0, 1000, 10, 61)
     assert clip_export.check_timelapse(0, 31 * clip_export.MAX_CLIP_MS, 1, 25)
+
+
+def test_verify_export_asks_for_a_file_and_shows_the_verdict(dialog, monkeypatch, tmp_path):
+    asked: list[tuple[str, str]] = []
+
+    def _open(_parent, _title, folder, file_filter):
+        asked.append((folder, file_filter))
+        return str(tmp_path / "Gate.mp4"), file_filter
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", _open)
+    assert dialog.verify_button.isEnabled(), "no recordings need loading first"
+    dialog.verify_button.click()
+    assert asked and asked[0][1] == export_verify.FILE_FILTER
+    params, handler = dialog.calls.last("export.verify")
+    assert params == {"path": str(tmp_path / "Gate.mp4")}
+    assert dialog.status_label.text() == "Checking Gate.mp4…"
+    assert not dialog.verify_button.isEnabled()
+    handler(
+        [
+            {
+                "status": "modified",
+                "fingerprint": FINGERPRINT,
+                "files": [{"name": "Gate.mp4", "state": "changed"}],
+            }
+        ]
+    )
+    assert dialog.status_label.text().startswith("Modified: Gate.mp4 changed.")
+    assert dialog.status_label.property("tone") == "error"
+    assert dialog.verify_button.isEnabled()
+
+    # Cancelling the file picker asks nothing.
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: ("", ""))
+    before = len(dialog.calls.batches)
+    dialog.verify_button.click()
+    assert len(dialog.calls.batches) == before

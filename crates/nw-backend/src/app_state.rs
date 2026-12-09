@@ -169,6 +169,7 @@ impl AppState {
             &db,
         )));
         crate::camera_tls::sync_all(config.cameras.iter().chain(&config.cameras_over_limit));
+        let signing_key = crate::export::signing::key_path(&config_path);
         Self {
             config,
             config_path,
@@ -208,7 +209,8 @@ impl AppState {
             reachability: HashMap::new(),
             exports: Arc::new(
                 crate::export::ExportService::new()
-                    .with_drawing_history(plugins.overlays.history.clone()),
+                    .with_drawing_history(plugins.overlays.history.clone())
+                    .with_signing_key(signing_key),
             ),
             events,
             onvif_events: Arc::new(crate::onvif_events::OnvifEvents::new()),

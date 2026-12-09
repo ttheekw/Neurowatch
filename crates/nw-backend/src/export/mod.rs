@@ -22,8 +22,14 @@
 //! A job writes `<name>.part` next to its destination and renames it once the
 //! MP4 is complete, so a failed or cancelled export never leaves a broken
 //! file under the chosen name.
+//!
+//! A desktop export is then signed ([`signing`]): a manifest of its files
+//! (the MP4 and any drawings file) and the recorder's signature go beside it.
+//! When signing fails the export still succeeds, unsigned, and its status says
+//! why: the footage matters more than the proof.
 
 pub mod remux;
+pub mod signing;
 #[cfg(test)]
 pub(crate) mod testing;
 
@@ -123,6 +129,9 @@ pub struct ExportRequest {
     pub output: Option<PathBuf>,
     /// Replace a file already at `output` (the user confirmed it).
     pub overwrite: bool,
+    /// Sign the export as the recorder of this name (its site name). `None`:
+    /// no manifest (web portal exports upload the MP4 alone).
+    pub sign_as: Option<String>,
 }
 
 /// Check an export range.
@@ -183,6 +192,10 @@ pub fn delete_older_than(dir: &Path, keep_days: u32, now: std::time::SystemTime)
             .unwrap_or_default();
         if age > limit && std::fs::remove_file(&path).is_ok() {
             deleted += 1;
+            // Only exports are MP4s: `clip.mkv` must not take `clip.mp4`'s.
+            if extension == "mp4" {
+                signing::remove_signature(&path);
+            }
         }
     }
     deleted
@@ -336,9 +349,19 @@ enum JobState {
     Done {
         summary: RemuxSummary,
         size_bytes: u64,
+        signature: Option<signing::SignatureStatus>,
     },
     Failed(String),
     Cancelled,
+}
+
+/// Who signs a job's export, and as what.
+#[derive(Debug, Clone)]
+struct Signing {
+    /// The recorder's key file; `None` when this service has none set up.
+    key: Option<PathBuf>,
+    recorder_name: String,
+    camera_name: String,
 }
 
 struct Job {
@@ -354,6 +377,8 @@ struct Job {
     state: Mutex<JobState>,
     history: Option<Arc<crate::plugin_host::history::History>>,
     drawing_result: Mutex<Option<Result<(PathBuf, bool), String>>>,
+    /// `None`: not signed.
+    signing: Option<Signing>,
 }
 
 impl Job {
@@ -399,14 +424,17 @@ impl Job {
             analytics_path: None,
             analytics_error: None,
             analytics_truncated: None,
+            signature: None,
         };
         match state {
             JobState::Running => {}
             JobState::Done {
                 summary,
                 size_bytes,
+                signature,
             } => {
                 status.state = "done";
+                status.signature = signature;
                 status.progress = 1.0;
                 status.first_ms = Some(summary.first_ms);
                 status.last_ms = Some(summary.last_ms);
@@ -488,6 +516,10 @@ pub struct ExportStatus {
     pub truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Done: whether the export was signed (with which key), or why not.
+    /// Absent for exports that are never signed (web portal).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<signing::SignatureStatus>,
 }
 
 #[derive(Default)]
@@ -502,6 +534,8 @@ struct Jobs {
 pub struct ExportService {
     jobs: Mutex<Jobs>,
     history: Option<Arc<crate::plugin_host::history::History>>,
+    /// The recorder's export signing key file ([`signing::key_path`]).
+    signing_key: Option<PathBuf>,
 }
 
 impl ExportService {
@@ -515,6 +549,23 @@ impl ExportService {
     ) -> Self {
         self.history = history;
         self
+    }
+
+    /// Sign exports with the key at `path` (made on the first signed export).
+    pub fn with_signing_key(mut self, path: PathBuf) -> Self {
+        self.signing_key = Some(path);
+        self
+    }
+
+    /// Check an export (any of its files, or its manifest) against its
+    /// manifest and signature, and its key against this recorder's.
+    pub fn verify(&self, path: &Path) -> signing::Verification {
+        let recorder = self
+            .signing_key
+            .as_deref()
+            .and_then(|key| signing::load_key(key).ok().flatten())
+            .map(|key| key.verifying_key());
+        signing::verify(path, recorder.as_ref())
     }
 
     /// Start exporting `segments` (the camera's recordings overlapping the
@@ -588,6 +639,11 @@ impl ExportService {
                 state: Mutex::new(JobState::Running),
                 history: self.history.clone(),
                 drawing_result: Mutex::new(None),
+                signing: request.sign_as.as_ref().map(|recorder_name| Signing {
+                    key: self.signing_key.clone(),
+                    recorder_name: recorder_name.clone(),
+                    camera_name: request.camera_name.clone(),
+                }),
             });
             jobs.by_id.insert(job.id.clone(), Arc::clone(&job));
             jobs.order.push_back(job.id.clone());
@@ -716,9 +772,23 @@ fn run(job: &Job, segments: &[PlaybackSegment]) {
         ),
     }
     .and_then(|summary| {
+        // An earlier export's manifest must not seem to vouch for this file,
+        // and its drawings file is not this clip's (left, it would block this
+        // clip's own and show as added to its manifest).
+        signing::remove_signature(&job.path);
+        let drawings = job.path.with_extension("analytics.jsonl");
+        match std::fs::remove_file(&drawings) {
+            Ok(()) => {
+                tracing::info!(path = %drawings.display(), "Removed an earlier export's drawings")
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(path = %drawings.display(), %error, "Could not remove an earlier export's drawings")
+            }
+        }
         std::fs::rename(&part, &job.path)?;
         if let Some(history) = &job.history {
-            let path = job.path.with_extension("analytics.jsonl");
+            let path = drawings;
             let result = history
                 .write_sidecar(
                     &path,
@@ -736,9 +806,14 @@ fn run(job: &Job, segments: &[PlaybackSegment]) {
             }
         }
         let size_bytes = std::fs::metadata(&job.path).map_or(0, |m| m.len());
+        let signature = job
+            .signing
+            .as_ref()
+            .map(|signing| sign(job, signing, &summary));
         Ok(JobState::Done {
             summary,
             size_bytes,
+            signature,
         })
     });
     let state = match outcome {
@@ -761,6 +836,52 @@ fn run(job: &Job, segments: &[PlaybackSegment]) {
     job.finish(state);
 }
 
+/// Sign a finished export: its MP4 and, when written, its drawings file.
+fn sign(job: &Job, signing: &Signing, summary: &RemuxSummary) -> signing::SignatureStatus {
+    let unsigned = |reason: String| {
+        tracing::warn!(job_id = %job.id, %reason, "Export saved unsigned");
+        signing::SignatureStatus::Unsigned { reason }
+    };
+    let Some(key_path) = &signing.key else {
+        return unsigned("this recorder has no signing key set up".into());
+    };
+    let key = match signing::load_or_create_key(key_path) {
+        Ok(key) => key,
+        Err(error) => {
+            return unsigned(format!(
+                "the recorder's signing key {} could not be used: {error}",
+                key_path.display()
+            ))
+        }
+    };
+    let mut files = vec![job.path.clone()];
+    if let Ok(Some(Ok((drawings, _)))) = job.drawing_result.lock().as_deref() {
+        if drawings.is_file() {
+            files.push(drawings.clone());
+        }
+    }
+    let facts = signing::ExportFacts {
+        camera_id: job.camera_id.clone(),
+        camera_name: signing.camera_name.clone(),
+        recorder_name: signing.recorder_name.clone(),
+        timelapse: job.timelapse,
+        requested_start_ms: job.start_ms,
+        requested_end_ms: job.end_ms,
+        first_ms: summary.first_ms,
+        last_ms: summary.last_ms,
+        exported_at_ms: now_ms(),
+    };
+    match signing::sign_export(&key, &facts, &files) {
+        Ok(status) => {
+            if let signing::SignatureStatus::Signed { fingerprint, .. } = &status {
+                tracing::info!(job_id = %job.id, %fingerprint, files = files.len(), "Export signed");
+            }
+            status
+        }
+        Err(error) => unsigned(format!("the manifest could not be made: {error}")),
+    }
+}
+
 #[cfg(test)]
 mod cleanup_tests {
     use super::delete_older_than;
@@ -775,6 +896,8 @@ mod cleanup_tests {
         std::fs::create_dir_all(dir.join("kept-by-user")).unwrap();
         for name in [
             "Door_2026-01-01_10-00-00.mp4",
+            "Door_2026-01-01_10-00-00.manifest.json",
+            "Door_2026-01-01_10-00-00.manifest.sig",
             "Yard.MKV",
             "half.mp4.part",
             "notes.txt",
@@ -806,6 +929,34 @@ mod cleanup_tests {
         assert_eq!(delete_older_than(&dir.join("missing"), 30, later(31)), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    /// An old `Gate.mkv` goes; the newer export `Gate.mp4` keeps its manifest.
+    #[test]
+    fn an_old_mkv_does_not_take_a_newer_clips_manifest() {
+        let dir =
+            std::env::temp_dir().join(format!("nw-exports-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "Gate.mkv",
+            "Gate.mp4",
+            "Gate.manifest.json",
+            "Gate.manifest.sig",
+        ] {
+            std::fs::write(dir.join(name), b"clip").unwrap();
+        }
+        let later = |days: u64| SystemTime::now() + Duration::from_secs(days * 86_400);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("Gate.mp4"))
+            .unwrap()
+            .set_modified(later(20))
+            .unwrap();
+        assert_eq!(delete_older_than(&dir, 30, later(31)), 1);
+        assert!(!dir.join("Gate.mkv").exists());
+        assert!(dir.join("Gate.manifest.json").exists());
+        assert!(dir.join("Gate.manifest.sig").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -820,6 +971,7 @@ mod tests {
             end_ms: 2_000,
             output,
             overwrite,
+            sign_as: None,
         }
     }
 
@@ -957,6 +1109,286 @@ mod tests {
         std::fs::remove_file(source).unwrap();
     }
 
+    /// A minute of H.264 a real recorder wrote (the upgrade test's fixture):
+    /// no encoder needed to make it. `None` (the test is skipped) where
+    /// GStreamer lacks what an export of it needs.
+    fn recorded_segment() -> Option<String> {
+        gstreamer::init().unwrap();
+        for factory in ["matroskademux", "parsebin", "h264parse", "mp4mux"] {
+            if gstreamer::ElementFactory::find(factory).is_none() {
+                eprintln!("skipping: GStreamer element {factory} is not installed");
+                return None;
+            }
+        }
+        Some(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/core/fixtures/v0.2.1/rec/cam0/2026-12-01/cam0_1796122529066_0_00000.mkv"
+            )
+            .into(),
+        )
+    }
+
+    #[test]
+    fn a_desktop_export_is_signed_and_verifies() {
+        let Some(source) = recorded_segment() else {
+            return;
+        };
+        let dir = temp_dir("signed");
+        let segments = || {
+            vec![PlaybackSegment {
+                path: source.clone(),
+                start_ts: 1_000,
+                end_ts: 61_000,
+            }]
+        };
+        let key = dir.join("keys").join(signing::KEY_FILE);
+        let service = ExportService::new().with_signing_key(key.clone());
+        let mut asked = request(Some(dir.join("clip.mp4")), true);
+        asked.sign_as = Some("Shop".into());
+        let started = service.start(&asked, segments()).unwrap();
+        let done = wait_until_finished(&service, &started.job_id);
+        assert_eq!(done.state, "done", "{:?}", done.error);
+        let Some(signing::SignatureStatus::Signed {
+            manifest_path,
+            fingerprint,
+            ..
+        }) = done.signature.clone()
+        else {
+            panic!("not signed: {:?}", done.signature);
+        };
+        assert_eq!(
+            manifest_path,
+            dir.join("clip.manifest.json").to_string_lossy()
+        );
+        assert!(key.is_file(), "the key is made on the first signed export");
+        let verified = service.verify(&dir.join("clip.mp4"));
+        assert_eq!(
+            verified.status,
+            signing::Verdict::Valid,
+            "{}",
+            verified.detail
+        );
+        assert_eq!(verified.fingerprint.as_deref(), Some(fingerprint.as_str()));
+        let manifest = verified.manifest.unwrap();
+        assert_eq!(manifest["camera"]["name"], "Front Door");
+        assert_eq!(manifest["recorder"]["name"], "Shop");
+        assert_eq!(manifest["range"]["first_ms"], 1_000);
+        let json = serde_json::to_value(&done).unwrap();
+        assert_eq!(json["signature"]["state"], "signed");
+        assert_eq!(json["signature"]["fingerprint"], fingerprint);
+
+        // Exported again over the same name, unsigned: the old manifest goes.
+        let service = ExportService::new();
+        let started = service.start(&asked, segments()).unwrap();
+        let done = wait_until_finished(&service, &started.job_id);
+        assert_eq!(done.state, "done", "{:?}", done.error);
+        assert!(matches!(
+            done.signature,
+            Some(signing::SignatureStatus::Unsigned { .. })
+        ));
+        assert!(!dir.join("clip.manifest.json").exists());
+        assert!(!dir.join("clip.manifest.sig").exists());
+        assert_eq!(
+            service.verify(&dir.join("clip.mp4")).status,
+            signing::Verdict::Unsigned
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn overwriting_an_export_drops_the_earlier_drawings_file() {
+        let Some(source) = recorded_segment() else {
+            return;
+        };
+        let dir = temp_dir("stale-drawings");
+        // An earlier export at the same name, with drawings; this one has none.
+        std::fs::write(dir.join("clip.mp4"), b"earlier clip").unwrap();
+        std::fs::write(dir.join("clip.analytics.jsonl"), b"{\"earlier\":1}\n").unwrap();
+        let service = ExportService::new().with_signing_key(dir.join(signing::KEY_FILE));
+        let mut asked = request(Some(dir.join("clip.mp4")), true);
+        asked.sign_as = Some("Shop".into());
+        let segments = vec![PlaybackSegment {
+            path: source,
+            start_ts: 1_000,
+            end_ts: 61_000,
+        }];
+        let started = service.start(&asked, segments).unwrap();
+        let done = wait_until_finished(&service, &started.job_id);
+        assert_eq!(done.state, "done", "{:?}", done.error);
+        assert!(!dir.join("clip.analytics.jsonl").exists());
+        let verified = service.verify(&dir.join("clip.mp4"));
+        assert_eq!(
+            verified.status,
+            signing::Verdict::Valid,
+            "{}",
+            verified.detail
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_timelapse_is_signed_too() {
+        let Some(source) = recorded_segment() else {
+            return;
+        };
+        let dir = temp_dir("signed-timelapse");
+        let service = ExportService::new().with_signing_key(dir.join(signing::KEY_FILE));
+        let mut asked = request(Some(dir.join("lapse.mp4")), false);
+        asked.sign_as = Some("Shop".into());
+        asked.end_ms = 21_000;
+        let segments = vec![PlaybackSegment {
+            path: source,
+            start_ts: 1_000,
+            end_ts: 61_000,
+        }];
+        let options = TimelapseOptions {
+            interval_sec: 2,
+            fps: 5,
+        };
+        let started = service.start_timelapse(&asked, segments, options).unwrap();
+        let done = wait_until_finished(&service, &started.job_id);
+        assert_eq!(done.state, "done", "{:?}", done.error);
+        assert!(matches!(
+            done.signature,
+            Some(signing::SignatureStatus::Signed { .. })
+        ));
+        let verified = service.verify(&dir.join("lapse.mp4"));
+        assert_eq!(
+            verified.status,
+            signing::Verdict::Valid,
+            "{}",
+            verified.detail
+        );
+        let manifest = verified.manifest.unwrap();
+        assert_eq!(manifest["kind"], "timelapse");
+        assert_eq!(
+            manifest["timelapse"],
+            serde_json::json!({"interval_sec": 2, "fps": 5})
+        );
+        assert_eq!(manifest["range"]["requested_end_ms"], 21_000);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The signed export the standalone verifier's tests read
+    /// (`scripts/verify_export.py`, `tests/ui/test_verify_export_script.py`).
+    const SIGNED_FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/signed-export"
+    );
+    /// The fixture's key: a test key, never a recorder's.
+    const FIXTURE_SEED: [u8; 32] = [1; 32];
+
+    #[test]
+    #[ignore = "writes the shared fixture"]
+    fn write_signed_export_fixture() {
+        let Some(source) = recorded_segment() else {
+            return;
+        };
+        let dir = PathBuf::from(SIGNED_FIXTURE);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let keys = temp_dir("fixture-key");
+        let key = keys.join(signing::KEY_FILE);
+        nw_analytics_sdk::secrets::write(
+            &key,
+            b"NeuroWatch export signing key v1",
+            &FIXTURE_SEED,
+            false,
+        )
+        .unwrap();
+        let service = ExportService::new().with_signing_key(key);
+        let mut asked = request(Some(dir.join("clip.mp4")), false);
+        asked.sign_as = Some("Test Site".into());
+        let segments = vec![PlaybackSegment {
+            path: source,
+            start_ts: 1_796_122_529_066,
+            end_ts: 1_796_122_589_066,
+        }];
+        asked.start_ms = 1_796_122_531_000;
+        asked.end_ms = 1_796_122_532_000;
+        let started = service.start(&asked, segments).unwrap();
+        let done = wait_until_finished(&service, &started.job_id);
+        assert!(matches!(
+            done.signature,
+            Some(signing::SignatureStatus::Signed { .. })
+        ));
+        std::fs::remove_dir_all(keys).unwrap();
+    }
+
+    #[test]
+    fn the_shared_signed_fixture_verifies() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&FIXTURE_SEED).verifying_key();
+        let clip = PathBuf::from(SIGNED_FIXTURE).join("clip.mp4");
+        let verified = signing::verify(&clip, Some(&key));
+        assert_eq!(
+            verified.status,
+            signing::Verdict::Valid,
+            "{}",
+            verified.detail
+        );
+        assert_eq!(verified.manifest.unwrap()["camera"]["name"], "Front Door");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_export_whose_key_cannot_be_used_is_saved_unsigned_with_the_reason() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(source) = recorded_segment() else {
+            return;
+        };
+        let dir = temp_dir("unusable-key");
+        let key = dir.join(signing::KEY_FILE);
+        std::fs::write(&key, [1_u8; 32]).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let service = ExportService::new().with_signing_key(key);
+        let mut asked = request(Some(dir.join("clip.mp4")), false);
+        asked.sign_as = Some("Shop".into());
+        let segments = vec![PlaybackSegment {
+            path: source.clone(),
+            start_ts: 1_000,
+            end_ts: 61_000,
+        }];
+        let started = service.start(&asked, segments).unwrap();
+        let done = wait_until_finished(&service, &started.job_id);
+        assert_eq!(done.state, "done", "the footage is saved anyway");
+        assert!(dir.join("clip.mp4").is_file());
+        match done.signature {
+            Some(signing::SignatureStatus::Unsigned { reason }) => {
+                assert!(reason.contains("signing key"), "{reason}")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!dir.join("clip.manifest.json").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn web_portal_exports_are_not_signed() {
+        let Some(source) = recorded_segment() else {
+            return;
+        };
+        let dir = temp_dir("portal");
+        let service = ExportService::new().with_signing_key(dir.join(signing::KEY_FILE));
+        let segments = vec![PlaybackSegment {
+            path: source.clone(),
+            start_ts: 1_000,
+            end_ts: 61_000,
+        }];
+        let started = service
+            .start(&request(Some(dir.join("clip.mp4")), false), segments)
+            .unwrap();
+        let done = wait_until_finished(&service, &started.job_id);
+        assert_eq!(done.state, "done", "{:?}", done.error);
+        assert!(done.signature.is_none());
+        assert!(serde_json::to_value(&done)
+            .unwrap()
+            .get("signature")
+            .is_none());
+        assert!(!dir.join(signing::KEY_FILE).exists(), "no key made");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_job_that_fails_leaves_no_file() {
         let dir = temp_dir("failed");
@@ -996,6 +1428,7 @@ mod tests {
                 progress: AtomicU32::new(0),
                 history: None,
                 drawing_result: Mutex::new(None),
+                signing: None,
                 state: Mutex::new(if n == 0 {
                     JobState::Running
                 } else {

@@ -132,6 +132,11 @@ def test_r7_the_previous_releases_data_keeps_recording_and_stays_linked(
     done = wait_for("the old footage to export", lambda: _finished(box, job["job_id"]), 90, 1)
     assert done["state"] == "done", done
     assert media.probe(out)["video"] and media.decodes(out) is None
+    # Signed by this recorder, and the signature checks out.
+    assert done["signature"]["state"] == "signed", done
+    verified = box.rpc("export.verify", {"path": str(out)})
+    assert verified["status"] == "valid", verified
+    assert verified["fingerprint"] == done["signature"]["fingerprint"]
     assert box.backends[0].alive()
 
 
