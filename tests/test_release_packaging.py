@@ -1775,3 +1775,69 @@ def test_the_ci_gate_asks_github_for_this_commits_ci_runs(tmp_path: Path) -> Non
         "--json",
         "databaseId,status,conclusion,createdAt,event,headSha,url",
     ]
+
+
+def test_windows_installer_offers_recording_from_boot_unticked() -> None:
+    script = (ROOT / "scripts/installer/windows.iss").read_text()
+    tasks = script[script.index("[Tasks]") : script.index("[Files]")]
+    line = next(line for line in tasks.splitlines() if line.startswith("Name: bootrecord;"))
+    assert "Flags: unchecked" in line and "before anyone signs in" in line
+    assert "administrator" in line
+    # Never ticked again by an update after it was turned off in Settings.
+    assert "UsePreviousTasks=no" in script
+    assert "PrivilegesRequired=lowest" in script, "per-user install; only the task asks"
+
+
+def test_windows_installer_registers_the_startup_task_before_restarting_the_recorder() -> None:
+    script = (ROOT / "scripts/installer/windows.iss").read_text()
+    register = script[
+        script.index("procedure RegisterBootStart();") : script.index("function PrepareToInstall")
+    ]
+    assert "WizardIsTaskSelected('bootrecord')" in register
+    assert "RunServiceCommand('install --at-boot')" in register
+    post_install = script[script.index("procedure CurStepChanged") :]
+    # Registered first, so the update's restart goes through the task.
+    assert (
+        post_install.index("RemoveLeftovers();")
+        < post_install.index("RegisterBootStart();")
+        < post_install.index("RestartService();")
+    )
+    finished = script[script.index("procedure CurPageChanged") :]
+    assert "NeuroWatch records from boot" in finished
+    assert "could not be set to record from boot" in finished
+
+
+def test_windows_uninstall_removes_the_startup_task_or_stops() -> None:
+    script = (ROOT / "scripts/installer/windows.iss").read_text()
+    uninstall = script[
+        script.index("function InitializeUninstall") : script.index("function InitializeSetup")
+    ]
+    # `service uninstall` removes the Run value and the startup task; it fails
+    # (and the uninstall stops, saying why) when the task cannot be removed.
+    assert uninstall.index("RunServiceCommand('stop')") < uninstall.index(
+        "RunServiceCommand('uninstall')"
+    )
+    assert "administrator" in uninstall
+    manager = (ROOT / "ui/neurowatch/service/manager.py").read_text()
+    body = manager[
+        manager.index("    def uninstall(self)") : manager.index("    def set_start_at_boot")
+    ]
+    assert "self.set_start_at_boot(False)" in body and "raise ServiceError" in body
+
+
+def test_windows_installer_smoke_checks_the_startup_task_is_registered_and_removed() -> None:
+    smoke = (ROOT / "scripts/smoke_windows_installer.ps1").read_text()
+    assert "'/TASKS=\"bootrecord\"'" in smoke
+    assert "schtasks.exe /Query /TN $BootTask /XML" in smoke
+    for checked in ("'S4U'", "'LeastPrivilege'", "'PT0S'", "'service boot'"):
+        assert checked in smoke
+    after_uninstall = smoke[smoke.index("Uninstaller left the backend installed") :]
+    assert "Uninstaller left the startup task registered" in after_uninstall
+    assert "$global:LASTEXITCODE = 0" in after_uninstall
+
+
+def test_the_startup_task_name_matches_the_smoke_check() -> None:
+    from neurowatch.service.boot_task import TASK_NAME
+
+    smoke = (ROOT / "scripts/smoke_windows_installer.ps1").read_text()
+    assert f"$BootTask = '{TASK_NAME}'" in smoke
