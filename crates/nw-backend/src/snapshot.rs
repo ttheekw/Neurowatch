@@ -575,6 +575,56 @@ mod tests {
         assert!(open.iter().all(|&y| y >= 200), "{open:?}");
     }
 
+    /// A snapshot of a camera with a privacy mask has the camera's own
+    /// colours outside the mask and black inside it (not a green picture).
+    #[tokio::test]
+    async fn a_snapshot_of_a_masked_camera_keeps_its_colours_outside_the_mask() {
+        use crate::streams::testing::{mask_test_encoder, CameraFile, Rgb};
+        use crate::streams::{StreamHubs, SubscriberPolicy};
+        let Some(encoder) = mask_test_encoder() else {
+            eprintln!("skipping: neither x264enc nor vp8enc is installed");
+            return;
+        };
+        let fixture = CameraFile::orange_mjpeg(500);
+        let mut camera = fixture.camera.clone();
+        camera.privacy_masks = vec![nw_core::privacy::PrivacyMask::rect(0.0, 0.0, 0.5, 1.0)];
+        let streams = Arc::new(StreamHubs::default().with_mask_encoder(encoder));
+        // Something records it, so its connection is open.
+        let _open = streams
+            .subscribe(&camera, SubscriberPolicy::recorder(), None)
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let service = SnapshotService::new(Arc::clone(&streams));
+        let jpeg = service.capture(camera).await.expect("a picture");
+        streams.shutdown();
+        let pipeline = crate::pipeline::builder::build(
+            "appsrc name=jpeg ! jpegdec ! appsink name=out sync=false",
+        )
+        .unwrap();
+        let source = pipeline
+            .by_name("jpeg")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSrc>()
+            .unwrap();
+        source.set_caps(Some(&gstreamer::Caps::new_empty_simple("image/jpeg")));
+        let sink = pipeline
+            .by_name("out")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSink>()
+            .unwrap();
+        pipeline.set_state(gstreamer::State::Playing).unwrap();
+        source
+            .push_buffer(gstreamer::Buffer::from_slice(jpeg))
+            .unwrap();
+        source.end_of_stream().unwrap();
+        let sample = sink
+            .try_pull_sample(gstreamer::ClockTime::from_seconds(5))
+            .expect("the picture decodes");
+        pipeline.set_state(gstreamer::State::Null).unwrap();
+        // The 16:9 camera fills the 16:9 snapshot: no bars.
+        Rgb::of(&sample).assert_orange_masked_on_the_left("the snapshot");
+    }
+
     /// A camera whose sub stream is open (a plugin watches it) gives its
     /// snapshot from there: its main stream is never connected for a picture.
     #[tokio::test]
