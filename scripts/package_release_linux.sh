@@ -125,8 +125,8 @@ done
 [[ -n "$ARCH" ]] || { usage >&2; fail '--arch is required'; }
 [[ ${#FORMATS[@]} -gt 0 ]] || { usage >&2; fail '--format is required'; }
 case "$EDITION" in
-    free) BACKEND_FEATURES=() ;;
-    unlimited) BACKEND_FEATURES=(--features nw-backend/unlimited) ;;
+    free) BACKEND_FEATURES=() METAINFO_EDITION=() ;;
+    unlimited) BACKEND_FEATURES=(--features nw-backend/unlimited) METAINFO_EDITION=(-e "s|<li>Free and open source</li>|<li>Open source</li>|") ;;
     *) usage >&2; fail "--edition must be free or unlimited, not: $EDITION" ;;
 esac
 
@@ -324,12 +324,15 @@ for size in 48 64 128 256; do
     install -D -m 0644 "$LINUX_FILES/icons/neurowatch-$size.png" \
         "$STAGE$ICON_DIR/${size}x${size}/apps/neurowatch.png"
 done
+# The software centre listing: the free edition's bullet says "Free and open
+# source"; the Unlimited edition's says "Open source" (METAINFO_EDITION).
 METAINFO="/usr/share/metainfo/$APP_ID.metainfo.xml"
 install -D -m 0644 "$LINUX_FILES/neurowatch.metainfo.xml" "$STAGE$METAINFO"
 RELEASE_DATE="$(date -u -d "@${SOURCE_DATE_EPOCH:-$(date +%s)}" +%Y-%m-%d)"
 sed -i \
     -e "s|<project_license>.*</project_license>|<project_license>$PKG_LICENSE</project_license>|" \
     -e "s|<release version=\"[^\"]*\" date=\"[^\"]*\"/>|<release version=\"$VERSION\" date=\"$RELEASE_DATE\"/>|" \
+    "${METAINFO_EDITION[@]}" \
     "$STAGE$METAINFO"
 # Licence files live in the distro's licence directory (rpm, Arch); build_deb
 # moves them to /usr/share/doc/$PKG_NAME, the Debian location.
