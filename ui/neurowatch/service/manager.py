@@ -55,6 +55,7 @@ from neurowatch.service.paths import (
     IS_WINDOWS,
     SERVICE_NAME,
     host_environment,
+    inherited_library_path,
     lock_path,
     log_path,
     login_runtime_dir,
@@ -343,10 +344,31 @@ def bundled_gstreamer_env(base: Path) -> dict[str, str]:
     if IS_WINDOWS:
         env["GIO_MODULE_DIR"] = str(gst / "lib" / "gio" / "modules")
     else:
-        # Do not inherit PyInstaller's LD_LIBRARY_PATH: it belongs to the UI's
-        # Python/Qt bundle and can substitute incompatible backend libraries.
-        env["LD_LIBRARY_PATH"] = bundled_library_path(gst)
+        env["LD_LIBRARY_PATH"] = backend_library_path(gst)
     return env
+
+
+def backend_library_path(
+    gst: Path,
+    environ: Mapping[str, str] | None = None,
+    *,
+    bundle: str | None = None,
+    has_library: Callable[[str], bool] | None = None,
+) -> str:
+    """The bundled GStreamer's libraries first, then the library path the
+    session started NeuroWatch with: packaging such as a Snap puts libraries
+    it ships there, and plugins load their dependencies (the ALSA, Opus,
+    PulseAudio and V4L2 plugins link system libraries) from it. The UI's
+    PyInstaller folder is never inherited: it belongs to the
+    UI's Python/Qt bundle and can substitute incompatible backend libraries.
+    Without an inherited path this is ``bundled_library_path`` alone."""
+    paths: dict[str, str] = {}
+    for entry in [
+        *bundled_library_path(gst, has_library).split(os.pathsep),
+        *inherited_library_path(environ, bundle=bundle),
+    ]:
+        paths.setdefault(os.path.normpath(entry), entry)
+    return os.pathsep.join(paths.values())
 
 
 def bundled_library_path(gst: Path, has_library: Callable[[str], bool] | None = None) -> str:

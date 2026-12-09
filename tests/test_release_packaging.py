@@ -444,7 +444,10 @@ def test_linux_bundle_ignores_pyinstaller_libraries_and_uses_writable_cache(tmp_
     from neurowatch.service import manager
 
     monkeypatch.setattr(manager, "IS_WINDOWS", False)
+    # PyInstaller's bundle folder, on LD_LIBRARY_PATH as its bootloader leaves it.
+    monkeypatch.setattr(sys, "_MEIPASS", "/tmp/pyinstaller/_internal", raising=False)
     monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/pyinstaller/_internal")
+    monkeypatch.delenv("LD_LIBRARY_PATH_ORIG", raising=False)
     monkeypatch.setenv("GST_PLUGIN_PATH_1_0", "/usr/lib/old-gstreamer-plugins")
     cache = tmp_path / "user-cache"
     monkeypatch.setenv("XDG_CACHE_HOME", str(cache))

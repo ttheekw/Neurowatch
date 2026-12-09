@@ -1067,6 +1067,83 @@ def test_the_packaged_entry_point_restores_the_environment_before_anything_else(
     assert text.index("restore_host_environment()") < text.index("from neurowatch.main import")
 
 
+# -- the backend's library path under a packaged build -------------------------
+# Packaging that puts libraries it ships on LD_LIBRARY_PATH (a Snap does, under
+# $SNAP/usr/lib) needs that path to reach the backend, after the bundled
+# GStreamer, or plugins linking those libraries fail to load. The UI bundle's
+# own libraries never do.
+
+_SNAP_LIBS = "/snap/neurowatch/x1/usr/lib/x86_64-linux-gnu"
+_SNAP_PULSE = f"{_SNAP_LIBS}/pulseaudio"
+
+
+@pytest.mark.parametrize("nettle3", [False, True])
+def test_without_an_inherited_library_path_the_backend_gets_the_bundles_alone(
+    tmp_path, nettle3: bool
+) -> None:
+    from neurowatch.service.manager import backend_library_path, bundled_library_path
+
+    gst = tmp_path / "gstreamer"
+    (gst / "lib" / "nettle3").mkdir(parents=True)
+
+    def has_library(_soname: str) -> bool:
+        return not nettle3  # no nettle 3 of its own: the bundled one is added
+
+    expected = bundled_library_path(gst, has_library=has_library)
+    for environ in ({}, {"LD_LIBRARY_PATH": ""}, {"LD_LIBRARY_PATH": _BUNDLE}):
+        got = backend_library_path(gst, environ, bundle=_BUNDLE, has_library=has_library)
+        assert got == expected, environ
+
+
+def test_the_backend_keeps_the_library_path_the_packaged_app_was_started_with(tmp_path) -> None:
+    from neurowatch.service.manager import backend_library_path
+
+    gst = tmp_path / "gstreamer"
+    inherited = f"{_SNAP_LIBS}:{_SNAP_PULSE}"
+    # As PyInstaller leaves it: the original kept aside in LD_LIBRARY_PATH_ORIG.
+    started = {"LD_LIBRARY_PATH": f"{_BUNDLE}:{inherited}", "LD_LIBRARY_PATH_ORIG": inherited}
+    # As the packaged entry point leaves it (restore_host_environment).
+    restored = {"LD_LIBRARY_PATH": inherited}
+    for environ in (started, restored):
+        got = backend_library_path(gst, environ, bundle=_BUNDLE, has_library=lambda _s: True)
+        assert got.split(os.pathsep) == [str(gst / "lib"), _SNAP_LIBS, _SNAP_PULSE], environ
+
+
+def test_the_ui_bundles_libraries_never_reach_the_backend(tmp_path) -> None:
+    from neurowatch.service.manager import backend_library_path
+
+    gst = tmp_path / "gstreamer"
+    environ = {
+        "LD_LIBRARY_PATH_ORIG": f"{_BUNDLE}:{_SNAP_LIBS}:{_BUNDLE}/PySide6/Qt/lib:{_BUNDLE}/",
+    }
+    got = backend_library_path(gst, environ, bundle=_BUNDLE, has_library=lambda _s: True)
+    assert got.split(os.pathsep) == [str(gst / "lib"), _SNAP_LIBS]
+
+
+def test_the_backends_library_path_has_no_repeats_or_empty_entries(tmp_path) -> None:
+    from neurowatch.service.manager import backend_library_path
+
+    gst = tmp_path / "gstreamer"
+    environ = {"LD_LIBRARY_PATH": f"::{_SNAP_LIBS}:{_SNAP_LIBS}/:{gst / 'lib'}/:{_SNAP_PULSE}:"}
+    got = backend_library_path(gst, environ, bundle=_BUNDLE, has_library=lambda _s: True)
+    assert got.split(os.pathsep) == [str(gst / "lib"), _SNAP_LIBS, _SNAP_PULSE]
+
+
+@_linux_only
+def test_the_service_passes_the_inherited_library_path_to_the_bundled_backend(
+    tmp_path, monkeypatch
+) -> None:
+    from neurowatch.service import manager
+
+    monkeypatch.setattr(manager, "IS_WINDOWS", False)
+    monkeypatch.setattr(sys, "_MEIPASS", _BUNDLE, raising=False)
+    monkeypatch.setenv("LD_LIBRARY_PATH", f"{_BUNDLE}:{_SNAP_LIBS}")
+    monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", _SNAP_LIBS)
+    (tmp_path / "gstreamer").mkdir()
+    env = manager.bundled_gstreamer_env(tmp_path)
+    assert env["LD_LIBRARY_PATH"].split(os.pathsep) == [str(tmp_path / "gstreamer/lib"), _SNAP_LIBS]
+
+
 @_linux_only
 def test_systemctl_and_loginctl_run_with_the_systems_libraries(tmp_path, monkeypatch) -> None:
     seen: list[tuple[str, dict[str, str]]] = []
