@@ -84,6 +84,7 @@ class TitleBar(QWidget):
     settings_requested = Signal()
     alerts_requested = Signal()
     users_requested = Signal()
+    audit_log_requested = Signal()
     change_password_requested = Signal()
     sign_out_requested = Signal()
     about_requested = Signal()
@@ -344,6 +345,7 @@ class TitleBar(QWidget):
             menu.addAction("Settings", lambda: self.settings_requested.emit())
             menu.addAction("Alert Notifications…", lambda: self.alerts_requested.emit())
             menu.addAction("Users && Permissions…", lambda: self.users_requested.emit())
+            menu.addAction("Audit Log…", lambda: self.audit_log_requested.emit())
         menu.addAction("Diagnostics", lambda: self._activate("diagnostics"))
         for text, callback in self._extra_actions:
             menu.addAction(text, callback)

@@ -193,6 +193,16 @@ People, cars, animals and other objects are found by a second free plugin, **[Ne
 - **Viewers** watch live video and recordings and review events. **Operators** can also control PTZ, talk, add bookmarks, export clips and start or stop recording. **Admins** manage cameras, settings, alerts and accounts.
 - Limit viewers and operators to selected cameras. Local accounts control access through the app; keep the computer account and configuration files secure too.
 
+### Audit log
+
+- Admins open **≡ → Audit Log…** to see who did what on this recorder. Viewers and operators do not see it, and the recorder refuses them if they ask for it.
+- **What is recorded:** sign-ins (and failed ones: wrong password, unknown user name, or a name locked after too many wrong passwords), sign-outs, password changes, users added, changed (role, cameras, password reset) or removed, turning required sign-in on or off, settings changes with the old and new value, cameras added, changed (which fields) or removed, clips exported (from the app or the web portal), events and bookmarks deleted, and exports of the audit log itself. Failed attempts are recorded too, marked **Failed**.
+- **Secrets are never written:** passwords, camera and broker logins, tokens, keys, webhook addresses and plugin credentials appear as `[redacted]`, and user names and passwords are removed from camera addresses.
+- **Who:** the signed-in user. With sign-in off nobody is named, so entries say **unknown**; changes the recorder makes by itself say **system**, and requests from the NeuroWatch Cloud web portal say **portal**. **Source** is the other computer's address for connections from another computer, and empty for this computer.
+- **Not recorded:** automatic clean-ups (recording retention, disk cleanup, archive moves, deleting old exported clips), the wall layout, window positions and display preferences the app saves as you use it, and changes made outside the app by editing or importing the configuration file.
+- **Kept** for 90 days (change it in **Settings → Recording → Audit log**, 1 to 3650 days) and at most 100,000 entries; the oldest go first. Entries cannot be changed or deleted through NeuroWatch. Like the configuration, the database file can still be changed by the computer account NeuroWatch runs as.
+- Filter by time, user, action and text; times are shown in this computer's time zone. **Export CSV…** saves the entries that match the filters, with times in UTC. A cell that starts with `=`, `+`, `-` or `@` gets a leading apostrophe, so a spreadsheet shows it as text instead of running it as a formula.
+
 ### Recording and playback
 - Record all cameras or only the ones you choose, around the clock, to your computer's drive.
 - **Weekly recording schedules:** right-click a camera tile, choose **Edit Camera → Recording**, then choose Continuous, Events only or Off, then drag across the weekly grid to paint hours or 15-minute intervals. Use **Exact Times…** for minute precision, including overnight. Faint cells use the default; erase restores it and **Undo** reverses edits. Schedules follow the recorder’s local clock through daylight-saving changes. Manual Start/Stop overrides the schedule until the recorder restarts. The hosted portal offers the same policy controls.

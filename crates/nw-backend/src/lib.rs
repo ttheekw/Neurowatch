@@ -7,6 +7,7 @@ pub mod accounts;
 pub mod alerts;
 pub mod app_state;
 pub mod assignment;
+pub mod audit;
 mod camera_credentials;
 pub mod camera_identity;
 pub mod cloud;

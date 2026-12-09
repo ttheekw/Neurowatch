@@ -32,6 +32,10 @@ pub struct AppConfig {
     /// Exported clips (`crate::export`).
     #[serde(default, skip_serializing_if = "is_default_exports")]
     pub exports: ExportsConfig,
+    /// The audit log's retention (`crate::audit`). Always written, so
+    /// clients can tell a recorder that has the audit log.
+    #[serde(default)]
+    pub audit: crate::audit::AuditConfig,
     /// Alert notifications: channels and rules (`crate::alerts`).
     #[serde(default, skip_serializing_if = "is_default_alerts")]
     pub alerts: crate::alerts::AlertsConfig,
@@ -106,6 +110,26 @@ mod private_file_tests {
         assert_eq!(mode, 0o600);
         assert_eq!(std::fs::read(&elsewhere).unwrap(), b"untouched");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod audit_config_tests {
+    use super::*;
+
+    #[test]
+    fn a_config_without_an_audit_section_keeps_90_days_and_a_saved_one_has_it() {
+        let mut old = serde_json::to_value(AppConfig::default()).unwrap();
+        old.as_object_mut().unwrap().remove("audit");
+        let config: AppConfig = serde_json::from_value(old).unwrap();
+        assert_eq!(config.audit.retention_days, 90);
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["audit"]["retention_days"], 90);
+        let mut changed = config;
+        changed.audit.retention_days = 30;
+        let text = serde_json::to_string(&changed).unwrap();
+        let back: AppConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.audit.retention_days, 30);
     }
 }
 
@@ -857,6 +881,7 @@ impl Default for AppConfig {
             motion: MotionGlobalConfig::default(),
             events: EventsConfig::default(),
             exports: ExportsConfig::default(),
+            audit: crate::audit::AuditConfig::default(),
             alerts: crate::alerts::AlertsConfig::default(),
             mqtt: crate::mqtt::MqttConfig::default(),
             accounts: crate::accounts::AccountsConfig::default(),

@@ -185,7 +185,7 @@ async fn run_unix(
                 let conn_metrics = metrics.handle();
                 tracing::debug!(transport = "unix", "IPC client connected");
                 tokio::spawn(async move {
-                    if let Err(e) = handle_connection(stream, handler, conn_metrics, IpcTransport::Protected, None).await {
+                    if let Err(e) = handle_connection(stream, handler, conn_metrics, IpcTransport::Protected, None, None).await {
                         tracing::warn!("IPC connection closed: {e}");
                     } else {
                         tracing::debug!(transport = "unix", "IPC client disconnected");
@@ -239,7 +239,7 @@ async fn run_tcp(
                 let token = token.clone();
                 tracing::debug!(transport = "tcp", peer = %peer, "IPC client connected");
                 tokio::spawn(async move {
-                    if let Err(e) = handle_connection(stream, handler, conn_metrics, IpcTransport::Tcp, token).await {
+                    if let Err(e) = handle_connection(stream, handler, conn_metrics, IpcTransport::Tcp, token, Some(peer)).await {
                         tracing::warn!("IPC connection closed: {e}");
                     } else {
                         tracing::debug!(transport = "tcp", peer = %peer, "IPC client disconnected");
@@ -302,6 +302,7 @@ async fn handle_connection<S>(
     metrics: crate::stats::IpcMetricsHandle,
     transport: IpcTransport,
     token: Option<Arc<str>>,
+    peer: Option<std::net::SocketAddr>,
 ) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -331,9 +332,10 @@ where
             && request.at("params").at("timeout_ms").is_null())
         .then(|| request.at("method").as_str().unwrap_or("?").to_owned());
         let started = std::time::Instant::now();
-        let (response, idle) =
-            crate::stats::ipc_metrics::measure_handler(handler.dispatch_gated(request, transport))
-                .await;
+        let (response, idle) = crate::stats::ipc_metrics::measure_handler(
+            handler.dispatch_gated_from(request, transport, peer),
+        )
+        .await;
         if let Some(method) = method {
             let elapsed = started.elapsed();
             if elapsed >= SLOW_REQUEST {

@@ -138,6 +138,7 @@ class _DecoderStatusWorker(Worker):
 #: The tabs, in order: key → title (``SettingsDialog(tab=key)`` opens one).
 #: The most days exported clips can be kept (the recorder's limit).
 EXPORT_KEEP_DAYS_MAX = 3650
+AUDIT_RETENTION_DAYS_MAX = 3650
 
 TABS = {
     "general": "General",
@@ -467,6 +468,9 @@ class SettingsDialog(QDialog):
         self._pages["recording"].addWidget(recording)
         self._pages["archive"].addWidget(self._build_archive(rec_cfg.get("archive")))
         self._pages["recording"].addWidget(self._build_exports())
+        audit = self._build_audit()
+        if audit is not None:
+            self._pages["recording"].addWidget(audit)
 
         # ------------------------------------------------------------------
         # Storage Calculator
@@ -1016,6 +1020,35 @@ class SettingsDialog(QDialog):
         form.addRow("", hint)
         return card
 
+    def _build_audit(self) -> QFrame | None:
+        """How long the recorder keeps its audit log; None for an older
+        recorder without one (nothing is shown or sent)."""
+        audit = self._config.get("audit")
+        self._has_audit_setting = isinstance(audit, dict) and "retention_days" in audit
+        self._audit_retention_days: QSpinBox | None = None
+        if not self._has_audit_setting or not isinstance(audit, dict):
+            return None
+        try:
+            days = int(audit.get("retention_days", 90))
+        except (TypeError, ValueError):
+            days = 90
+        card, form = self._card("Audit log")
+        box = QSpinBox()
+        box.setRange(1, AUDIT_RETENTION_DAYS_MAX)
+        box.setSuffix(" days")
+        box.setAccessibleName("Keep audit log for")
+        box.setValue(max(1, min(AUDIT_RETENTION_DAYS_MAX, days)))
+        self._audit_retention_days = box
+        form.addRow("Keep audit log for:", box)
+        hint = QLabel(
+            "Sign-ins and changes made on this recorder. "
+            "At most 100,000 entries are kept; the oldest go first."
+        )
+        hint.setWordWrap(True)
+        set_label_role(hint, "hint")
+        form.addRow("", hint)
+        return card
+
     def _browse_archive(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "Select Archive Folder")
         if path:
@@ -1272,6 +1305,10 @@ class SettingsDialog(QDialog):
             exports = cfg.get("exports")
             cfg["exports"] = dict(exports) if isinstance(exports, dict) else {}
             cfg["exports"]["keep_days"] = keep_days
+        if self._audit_retention_days is not None:
+            audit = cfg.get("audit")
+            cfg["audit"] = dict(audit) if isinstance(audit, dict) else {}
+            cfg["audit"]["retention_days"] = int(self._audit_retention_days.value())
         cfg.setdefault("video", {})
         cfg["video"]["decoder"] = self.video_decoder()
         return cfg

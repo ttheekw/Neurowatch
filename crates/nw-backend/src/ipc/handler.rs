@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
 use crate::app_state::AppState;
+use crate::audit::Caller;
 use crate::cloud::cloud_handler::CloudHandler;
 use crate::discovery::{self, DiscoveryService};
 use crate::ipc::events_handler::EventsHandler;
@@ -45,6 +46,7 @@ pub struct RpcHandler {
     mqtt: super::mqtt_handler::MqttHandler,
     plugins: super::plugins_handler::PluginsHandler,
     accounts: super::accounts_handler::AccountsHandler,
+    audit: super::audit_handler::AuditHandler,
     events: EventsHandler,
     viewer: ViewerHandler,
     viewer_manager: Arc<ViewerManager>,
@@ -147,6 +149,7 @@ impl RpcHandler {
         let mqtt = super::mqtt_handler::MqttHandler::new(Arc::clone(&state));
         let plugins = super::plugins_handler::PluginsHandler::new(Arc::clone(&state));
         let accounts = super::accounts_handler::AccountsHandler::new(Arc::clone(&state));
+        let audit = super::audit_handler::AuditHandler::new(Arc::clone(&state));
         let events = EventsHandler::new(Arc::clone(&state));
         let viewer = ViewerHandler::new(Arc::clone(&state), Arc::clone(&viewer_manager));
         Self {
@@ -159,6 +162,7 @@ impl RpcHandler {
             mqtt,
             plugins,
             accounts,
+            audit,
             events,
             viewer,
             viewer_manager,
@@ -194,13 +198,26 @@ impl RpcHandler {
         self.dispatch_from(req, IpcTransport::Protected).await
     }
 
+    /// A request from inside the recorder (`system` in the audit log).
     pub async fn dispatch_from(&self, req: &Value, transport: IpcTransport) -> Value {
+        self.dispatch_as(req, transport, &Caller::system()).await
+    }
+
+    /// A request made by `caller`, who is named in the audit log.
+    pub async fn dispatch_as(
+        &self,
+        req: &Value,
+        transport: IpcTransport,
+        caller: &Caller,
+    ) -> Value {
         let method = req.at("method").as_str().unwrap_or("");
         let params = &req.at("params");
         let id = &req.at("id");
 
         tracing::debug!(method = %method, "IPC command received");
 
+        // None for methods that are not audited (no lock taken).
+        let pending = crate::audit::hook::before(method, params, &self.state).await;
         let result = match method {
             "system.capabilities" => self.system_capabilities().await,
             "system.status" => self.system_status().await,
@@ -258,6 +275,7 @@ impl RpcHandler {
                 self.accounts.dispatch(m, params).await
             }
             m if m.starts_with("viewer.") => self.viewer.dispatch(m, params).await,
+            m if m.starts_with("audit.") => self.audit.dispatch(m, params, caller).await,
             m if m.starts_with("motion.") || m.starts_with("events.") => {
                 self.events.dispatch(m, params).await
             }
@@ -273,6 +291,9 @@ impl RpcHandler {
             },
             _ => Err(RpcError::method_not_found()),
         };
+        if let Some(pending) = pending {
+            crate::audit::hook::after(pending, caller, &result, &self.state).await;
+        }
 
         match result {
             Ok(val) => json!({"jsonrpc":"2.0","id":id,"result":val}),
@@ -290,7 +311,18 @@ impl RpcHandler {
     /// A request from the IPC server: with local accounts on, only for a
     /// signed-in user whose role and cameras allow it, with other cameras
     /// left out of what it returns (see [`crate::accounts::access`]).
-    pub async fn dispatch_gated(&self, mut req: Value, transport: IpcTransport) -> Value {
+    pub async fn dispatch_gated(&self, req: Value, transport: IpcTransport) -> Value {
+        self.dispatch_gated_from(req, transport, None).await
+    }
+
+    /// [`Self::dispatch_gated`] for a request from `peer` (a TCP client's
+    /// address; None for the Unix socket), named in the audit log.
+    pub async fn dispatch_gated_from(
+        &self,
+        mut req: Value,
+        transport: IpcTransport,
+        peer: Option<std::net::SocketAddr>,
+    ) -> Value {
         use crate::accounts::access;
         let method = req.at("method").as_str().unwrap_or("").to_owned();
         if let Some(params) = req.get_mut("params").and_then(Value::as_object_mut) {
@@ -328,7 +360,8 @@ impl RpcHandler {
             return refuse(-32602, "Plugin page parameters must be an object".into());
         }
         let Some(session) = session else {
-            let mut response = self.dispatch_from(&req, transport).await;
+            let caller = Caller::ipc(status_viewer.as_ref(), peer);
+            let mut response = self.dispatch_as(&req, transport, &caller).await;
             if let (Some(viewer), Some(result)) = (status_viewer, response.get_mut("result")) {
                 if let Ok(filtered) = access::filter_result(&viewer, &method, result.take()) {
                     *result = filtered;
@@ -391,7 +424,8 @@ impl RpcHandler {
                 params.set("_nw_web_viewer", viewer);
             }
         }
-        let mut response = self.dispatch_from(&req, transport).await;
+        let caller = Caller::ipc(Some(&session), peer);
+        let mut response = self.dispatch_as(&req, transport, &caller).await;
         if let Some(result) = response.get_mut("result") {
             match access::filter_result(&session, &method, result.take()) {
                 Ok(filtered) => *result = filtered,
@@ -1027,6 +1061,9 @@ impl RpcHandler {
             },
             "exports": {
                 "keep_days": cfg.exports.keep_days,
+            },
+            "audit": {
+                "retention_days": cfg.audit.retention_days,
             },
             "desktop": cfg.desktop,
         }))
@@ -2921,6 +2958,38 @@ mod tests {
         assert!(too_long.get("error").is_some(), "{too_long}");
         assert_eq!(events.retention_days, 90);
         assert_eq!(events.push_port, 0);
+    }
+
+    #[tokio::test]
+    async fn audit_retention_is_shown_set_and_checked() {
+        let (state, handler, cfg_path) =
+            handler_with_config("audit-retention", AppConfig::default());
+        let shown = dispatch(&handler, "config.get", json!({})).await;
+        assert_eq!(shown["result"]["audit"]["retention_days"], 90);
+        let changed = dispatch(
+            &handler,
+            "config.set",
+            json!({"audit": {"retention_days": 30}}),
+        )
+        .await;
+        assert!(changed.get("error").is_none(), "{changed}");
+        let refused = dispatch(
+            &handler,
+            "config.set",
+            json!({"audit": {"retention_days": 0}, "site_name": "Elsewhere"}),
+        )
+        .await;
+        let kept = state.read().await.config.clone();
+        teardown(&state, &cfg_path).await;
+        assert_eq!(
+            refused["error"]["message"],
+            "the audit log must be kept 1 to 3650 days"
+        );
+        assert_eq!(kept.audit.retention_days, 30);
+        assert_ne!(
+            kept.site_name, "Elsewhere",
+            "a refused change changes nothing"
+        );
     }
 
     #[tokio::test]

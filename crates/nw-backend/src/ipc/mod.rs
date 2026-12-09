@@ -2,6 +2,7 @@
 
 pub mod accounts_handler;
 pub mod alerts_handler;
+pub mod audit_handler;
 pub mod events_handler;
 pub mod export_handler;
 pub mod handler;

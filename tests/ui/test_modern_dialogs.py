@@ -260,6 +260,7 @@ def test_title_bar_file_menu_is_themed_and_accessible(qtbot):
         "Settings",
         "Alert Notifications…",
         "Users && Permissions…",  # "&&": a single "&" underlines the next letter
+        "Audit Log…",
         "Diagnostics",
         "Example…",
         "About NeuroWatch",
