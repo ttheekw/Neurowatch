@@ -258,6 +258,38 @@ def test_one_flipped_byte_is_reported_as_the_changed_file(export: Path):
     assert "clip.mp4 changed" in result["detail"]
 
 
+def test_a_watermarked_export_verifies_and_names_its_watermark(tmp_path: Path, capsys):
+    """A watermarked export's manifest has a ``watermark`` object; it is signed
+    like the rest and a changed byte of the watermarked clip is found."""
+    clip = tmp_path / "gate.mp4"
+    clip.write_bytes(b"watermarked pictures " * 64)
+    manifest = json.loads((FIXTURE / "clip.manifest.json").read_bytes())
+    data = clip.read_bytes()
+    manifest["files"] = [
+        {"name": clip.name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+    ]
+    manifest["watermark"] = {"opacity": 80, "position": "top-right", "user": "alice"}
+    seed = bytes([7] * 32)
+    public, _ = _sign(seed, b"")
+    manifest["signer"]["public_key"] = public.hex()
+    fingerprint = hashlib.sha256(public).hexdigest()
+    manifest["signer"]["fingerprint"] = fingerprint
+    stored = verifier._canonical(manifest)
+    (tmp_path / "gate.manifest.json").write_bytes(stored)
+    (tmp_path / "gate.manifest.sig").write_bytes(_sign(seed, stored)[1])
+
+    assert verifier.main([str(clip), "--expect-fingerprint", fingerprint]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("VALID: ")
+    assert "Watermark: drawn into the pictures, naming alice" in out
+    flipped = bytearray(data)
+    flipped[len(flipped) // 2] ^= 0x01
+    clip.write_bytes(bytes(flipped))
+    result = verifier.verify(str(clip), fingerprint)
+    assert result["status"] == "modified"
+    assert result["files"] == [{"name": "gate.mp4", "state": "changed"}]
+
+
 def test_removed_and_added_files_are_reported(export: Path):
     folder = export.parent
     (folder / "clip.analytics.jsonl").write_text('{"forged": true}\n')

@@ -80,6 +80,7 @@ from neurowatch.models.plugins import offline_plugin_names
 from neurowatch.models.preview_fps import PreviewFps
 from neurowatch.models.video_decoder import DRIVER_MISSING_TITLE, restart_reply
 from neurowatch.models.wall_layout import Placement, square_grid
+from neurowatch.models.watermark import WatermarkSettings
 from neurowatch.models.window_session import saved_windows
 from neurowatch.service.leftovers import clean_portable_copy, leftovers_message
 from neurowatch.service.manager import ServiceController, shown_startup_prefs
@@ -798,6 +799,7 @@ class MainWindow(QMainWindow):
             ipc_endpoint=self._ipc_endpoint() or None,
             existing_names=[c.name for c in self._cameras],
             records_all_cameras=self._records_all_cameras(),
+            watermark_default=self._watermark_default(),
         )
         accepted = run_dialog(dlg) == AddEditCameraDialog.DialogCode.Accepted
         # Cameras added from the search (the backend already has them), also
@@ -1057,6 +1059,10 @@ class MainWindow(QMainWindow):
     def _records_all_cameras(self) -> bool:
         return (self._config.get("recording") or {}).get("local_all_cameras") is True
 
+    def _watermark_default(self) -> bool:
+        """Whether the recorder watermarks exports of cameras that do not choose."""
+        return WatermarkSettings.from_config(self._config).enabled
+
     def _on_edit_camera_selected(self) -> None:
         if self._selected_cam_id:
             self._on_edit_camera(self._selected_cam_id)
@@ -1073,6 +1079,7 @@ class MainWindow(QMainWindow):
             parent=self,
             ipc_endpoint=self._ipc_endpoint() or None,
             records_all_cameras=self._records_all_cameras(),
+            watermark_default=self._watermark_default(),
         )
         dlg.recording_policy_copied.connect(self._on_recording_policy_copied)
         if run_dialog(dlg) != AddEditCameraDialog.DialogCode.Accepted:
@@ -2491,7 +2498,9 @@ class MainWindow(QMainWindow):
     def _on_export_video(self) -> None:
         """Cut a clip from a camera's recordings and save it as an MP4."""
         endpoint = str(getattr(self._ipc, "endpoint", ""))
-        dialog = ExportVideoDialog(self._cameras, endpoint, self)
+        dialog = ExportVideoDialog(
+            self._cameras, endpoint, self, watermark_default=self._watermark_default()
+        )
         try:
             run_dialog(dialog)
         finally:
@@ -2502,7 +2511,13 @@ class MainWindow(QMainWindow):
         if not isinstance(event, Event) or event.camera_id is None:
             return
         endpoint = str(getattr(self._ipc, "endpoint", ""))
-        dialog = ExportVideoDialog(self._cameras, endpoint, self, camera_id=event.camera_id)
+        dialog = ExportVideoDialog(
+            self._cameras,
+            endpoint,
+            self,
+            camera_id=event.camera_id,
+            watermark_default=self._watermark_default(),
+        )
         try:
             dialog.load_event(event)
             run_dialog(dialog)

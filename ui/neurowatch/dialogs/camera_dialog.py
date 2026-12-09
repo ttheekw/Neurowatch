@@ -47,7 +47,7 @@ from PySide6.QtWidgets import (
 from neurowatch.dialogs.confirm import confirm_action
 from neurowatch.ipc.auth import may
 from neurowatch.ipc.sync_client import BackendOfflineError, IpcError, SyncIpcClient
-from neurowatch.models import bulk_add
+from neurowatch.models import bulk_add, watermark
 from neurowatch.models.camera import (
     CameraConfig,
     CameraRecordingConfig,
@@ -530,8 +530,12 @@ class AddEditCameraDialog(QDialog):
         ipc_endpoint: str | None = None,
         existing_names: Iterable[str] = (),
         records_all_cameras: bool = False,
+        watermark_default: bool = False,
     ) -> None:
         super().__init__(parent)
+        #: The recorder's export watermark setting, which ``inherit`` follows.
+        self._watermark_default = watermark_default
+        self._watermark_mode = watermark.camera_mode(camera.watermark if camera else None)
         self._endpoint = ipc_endpoint or None
         #: Names in use, so cameras added from a search get distinct ones.
         self._camera_names: set[str] = set(existing_names)
@@ -1999,6 +2003,23 @@ class AddEditCameraDialog(QDialog):
         storage.addWidget(self._local_quota, 1, 1, Qt.AlignmentFlag.AlignLeft)
         body.addLayout(storage)
         vl.addWidget(card)
+
+        # ── Export watermark ───────────────────────────────────────────
+        card, body, _ = settings_card(
+            "Export watermark",
+            "Burned into this camera's exported clips and snapshots (not its recordings).",
+        )
+        self._watermark_combo = QComboBox()
+        self._watermark_combo.setAccessibleName("Export watermark")
+        for mode in watermark.CAMERA_MODES:
+            self._watermark_combo.addItem(
+                watermark.camera_mode_label(mode, self._watermark_default), mode
+            )
+        self._watermark_combo.setCurrentIndex(
+            max(0, self._watermark_combo.findData(self._watermark_mode))
+        )
+        body.addWidget(self._watermark_combo)
+        vl.addWidget(card)
         vl.addStretch()
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -2838,6 +2859,7 @@ class AddEditCameraDialog(QDialog):
         # rtsps:// only. The pin is the recorder's own (first use, reset,
         # accept) and never sent from here.
         cam.tls = {"skip_check": self._skip_check.isChecked() and is_rtsps(cam.url)}
+        cam.watermark = watermark.camera_mode(self._watermark_combo.currentData())
         # Main and Sub from the boxes; any other stream already listed stays.
         cam.always_decode = [
             *(item for item in self._always_decode if item not in ("main", "sub")),

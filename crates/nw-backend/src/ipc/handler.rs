@@ -332,6 +332,7 @@ impl RpcHandler {
         if let Some(params) = req.get_mut("params").and_then(Value::as_object_mut) {
             params.remove("_nw_web_viewer");
         }
+        name_watermark_user(&method, req.get_mut("params"), None);
         let id = req.at("id").clone();
         let refuse = |code: i64, message: String| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
         // Status reads need no sign-in (the tray shows them), but a signed-in
@@ -412,6 +413,7 @@ impl RpcHandler {
         {
             return refuse(i64::from(error.code), error.message);
         }
+        name_watermark_user(&method, req.get_mut("params"), Some(&session.username));
         if method == "plugins.pages" || method.starts_with("plugins.web.") {
             let viewer = json!(crate::plugin_host::web::Viewer {
                 user: format!("local:{}", session.username),
@@ -860,6 +862,12 @@ impl RpcHandler {
                 cam.motion = old.motion.clone();
             }
         }
+        // Clients that do not know the export watermark never change it.
+        if params.get("watermark").is_none() {
+            if let Some(old) = st.config.cameras.get(idx) {
+                cam.watermark = old.watermark;
+            }
+        }
         let old = st
             .config
             .cameras
@@ -1160,6 +1168,7 @@ impl RpcHandler {
             },
             "exports": {
                 "keep_days": cfg.exports.keep_days,
+                "watermark": cfg.exports.watermark,
             },
             "audit": {
                 "retention_days": cfg.audit.retention_days,
@@ -1609,6 +1618,20 @@ fn add_decoder_choice(value: &mut Value) {
 }
 
 /// `always_decode`: streams of this camera, each once, at most one per stream.
+/// The user a request's export or snapshot watermark names
+/// ([`crate::export::watermark::USER_PARAM`]): what a client sent there is
+/// always removed; `user`, the signed-in user, is set for the requests that
+/// make a watermarked file or picture.
+fn name_watermark_user(method: &str, params: Option<&mut Value>, user: Option<&str>) {
+    let Some(params) = params.and_then(Value::as_object_mut) else {
+        return;
+    };
+    params.remove(crate::export::watermark::USER_PARAM);
+    if let Some(user) = user.filter(|_| matches!(method, "export.start" | "snapshot.capture")) {
+        params.insert(crate::export::watermark::USER_PARAM.to_owned(), json!(user));
+    }
+}
+
 fn validate_always_decode(camera: &CameraConfig) -> Result<(), String> {
     let mut seen = std::collections::HashSet::new();
     if camera.always_decode.len() > 16 {
@@ -1659,7 +1682,7 @@ mod tests {
 
     use crate::app_state::AppState;
     use crate::config::AppConfig;
-    use crate::ipc::handler::{IpcTransport, RpcHandler};
+    use crate::ipc::handler::{name_watermark_user, IpcTransport, RpcHandler};
     use crate::pipeline::hwaccel::HwAccelKind;
     use crate::stats::test_support::{StaticCameras, StaticGpu, StaticIpc, StaticSystem};
     use crate::stats::{
@@ -2505,6 +2528,90 @@ mod tests {
         assert!(events["result"]["events"].is_array(), "{events}");
         assert_eq!(status["result"]["cameras"]["cam-ev"]["source"], "off");
         assert_eq!(error_code(&unknown), -32601);
+    }
+
+    #[test]
+    fn a_client_never_names_the_watermark_user_itself() {
+        use crate::export::watermark::USER_PARAM;
+        let mut forged = json!({"camera_id": "cam", (USER_PARAM): "someone else"});
+        name_watermark_user("export.start", Some(&mut forged), None);
+        assert_eq!(forged, json!({"camera_id": "cam"}), "accounts off: removed");
+        for method in ["export.start", "snapshot.capture"] {
+            let mut params = json!({"camera_id": "cam", (USER_PARAM): "someone else"});
+            name_watermark_user(method, Some(&mut params), Some("alice"));
+            assert_eq!(params[USER_PARAM], "alice", "{method}");
+        }
+        let mut other = json!({"camera_id": "cam", (USER_PARAM): "someone else"});
+        name_watermark_user("export.status", Some(&mut other), Some("alice"));
+        assert!(other.get(USER_PARAM).is_none());
+        name_watermark_user("export.start", None, Some("alice"));
+        let mut not_an_object = json!([1]);
+        name_watermark_user("export.start", Some(&mut not_an_object), Some("alice"));
+        assert_eq!(not_an_object, json!([1]));
+    }
+
+    #[tokio::test]
+    async fn camera_update_keeps_the_watermark_choice_unless_the_request_sets_it() {
+        use nw_core::camera::WatermarkMode;
+        let mut config = config_with_camera("cam-wm", "rtsp://example.invalid/a");
+        config.cameras[0].watermark = WatermarkMode::On;
+        let (state, handler, cfg_path) = handler_with_config("watermark", config);
+        let mut edited = serde_json::to_value(&state.read().await.config.cameras[0]).unwrap();
+        edited.as_object_mut().unwrap().remove("watermark");
+        edited["name"] = json!("Renamed");
+        let reply = dispatch(&handler, "camera.update", edited.clone()).await;
+        assert!(reply["result"].is_object(), "{reply}");
+        let kept = state.read().await.config.cameras[0].watermark;
+        edited["watermark"] = json!("inherit");
+        let reply = dispatch(&handler, "camera.update", edited.clone()).await;
+        assert!(reply["result"].is_object(), "{reply}");
+        let inherited = state.read().await.config.cameras[0].watermark;
+        edited["watermark"] = json!("always");
+        let refused = dispatch(&handler, "camera.update", edited).await;
+        let after_refusal = state.read().await.config.cameras[0].watermark;
+        teardown(&state, &cfg_path).await;
+
+        assert_eq!(
+            kept,
+            WatermarkMode::On,
+            "an older client never turns it off"
+        );
+        assert_eq!(inherited, WatermarkMode::Inherit);
+        assert!(refused["error"].is_object(), "{refused}");
+        assert_eq!(after_refusal, WatermarkMode::Inherit);
+    }
+
+    #[tokio::test]
+    async fn config_get_shows_and_config_set_changes_the_watermark() {
+        let (state, handler, cfg_path) = handler_with_config(
+            "watermark-config",
+            config_with_camera("cam-wmc", "rtsp://example.invalid/a"),
+        );
+        let got = dispatch(&handler, "config.get", json!({})).await;
+        assert_eq!(
+            got["result"]["exports"]["watermark"],
+            json!({"enabled": false, "position": "top-right", "opacity": 80})
+        );
+        let set = dispatch(
+            &handler,
+            "config.set",
+            json!({"exports": {"watermark": {"enabled": true, "opacity": 50}}}),
+        )
+        .await;
+        assert!(set["result"].is_object(), "{set}");
+        let bad = dispatch(
+            &handler,
+            "config.set",
+            json!({"exports": {"watermark": {"position": "middle"}}}),
+        )
+        .await;
+        let saved = state.read().await.config.exports.watermark.clone();
+        teardown(&state, &cfg_path).await;
+
+        assert!(bad["error"].is_object(), "{bad}");
+        assert!(saved.enabled);
+        assert_eq!(saved.opacity, 50);
+        assert_eq!(saved.position, crate::export::watermark::Position::TopRight);
     }
 
     #[tokio::test]

@@ -325,6 +325,7 @@ def test_camera_save_uses_background_update_without_creating_manual_recording_ov
         _edit_workers={},
         _ipc_endpoint=lambda: "unix:/isolated-test",
         _records_all_cameras=lambda: False,
+        _watermark_default=lambda: False,
         _on_camera_updated=lambda result: None,
         _on_recording_policy_copied=lambda ids, policy: None,
     )

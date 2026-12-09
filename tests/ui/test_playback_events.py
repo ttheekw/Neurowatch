@@ -196,7 +196,7 @@ def test_window_event_export_uses_existing_dialog_lifecycle(monkeypatch):
     calls = []
 
     class Dialog:
-        def __init__(self, cameras, endpoint, parent, *, camera_id):
+        def __init__(self, cameras, endpoint, parent, *, camera_id, watermark_default):
             calls.append(("construct", cameras, endpoint, camera_id))
 
         def load_event(self, event):
@@ -209,7 +209,11 @@ def test_window_event_export_uses_existing_dialog_lifecycle(monkeypatch):
             calls.append("shutdown")
 
     monkeypatch.setattr(main, "ExportVideoDialog", Dialog)
-    window = SimpleNamespace(_cameras=[], _ipc=SimpleNamespace(endpoint="unix:/tmp/fake.sock"))
+    window = SimpleNamespace(
+        _cameras=[],
+        _ipc=SimpleNamespace(endpoint="unix:/tmp/fake.sock"),
+        _watermark_default=lambda: False,
+    )
     event = Event(91, "motion", "gate", 1_800_000_000_000, 1_800_000_001_000)
     main.MainWindow._export_event(window, event)
     assert calls == [
