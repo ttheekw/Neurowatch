@@ -4,6 +4,8 @@ What each downloadable release needs to run. Python, Qt, GStreamer 1.28.8 (with
 Orc 0.4.44) and FFmpeg 6.1.5 are bundled; nothing else from that stack needs to be installed.
 Building from source has different requirements (see "For developers" in the README).
 
+How many cameras a machine can take depends on the cameras and on what is shown on screen; [Sizing a recorder](sizing.md) explains how to plan one from measured runs.
+
 USB cameras: Linux only (V4L2). Not supported on Windows.
 
 The Linux minimums come from the build machine (see [How the minimums are
@@ -89,7 +91,7 @@ What to know before using one:
 | Bookworm is too old | Most installed Pis run Raspberry Pi OS Bookworm (Debian 12, glibc 2.36). The arm64 build needs glibc 2.39 because the PySide6 aarch64 wheels do, so the package refuses to install. Trixie (glibc 2.41) is required. |
 | 32-bit installs | 32-bit Raspberry Pi OS (armhf) and Pi Zero/1 (armv6) have no build. A Pi 3 or Zero 2 W needs the 64-bit OS. |
 | Hardware decoding varies by model | The backend tries VA-API, NVDEC, then V4L2 (`v4l2h264dec`), then the CPU. A Pi 4 has a V4L2 H.264 decoder, which the backend tries before the CPU (untested, see below). A **Pi 5 has no H.264 hardware decoder**, so every H.264 camera decodes on the CPU. H.265 hardware decoding on a Pi 4/5 uses stateless V4L2 decoders, which are not in the bundled GStreamer, so H.265 also decodes on the CPU. The V4L2 path has never been tested in a release build. A stream the hardware decoder fails on before its first picture (a Pi 4's decoder takes at most 1080p H.264) is decoded on the CPU from then on, for that camera only. |
-| CPU and memory | With CPU decoding, a dense wall can saturate a Pi. Recording does not decode, so it is less affected. No camera counts have been measured. |
+| CPU and memory | With CPU decoding, a dense wall can saturate a Pi. Recording does not decode, so it is less affected: a Pi 3 B+ recorded six 1080p cameras on about 37% of one core and under 75 MB of memory ([measured run](technical/performance.md#continuous)). Live view on a Pi has not been measured. |
 | Not the CI environment | CI tests a plain `debian:13` container on a GitHub arm64 server. Raspberry Pi OS has its own kernel, Mesa (VideoCore), Wayland compositor (labwc) and firmware. Qt's OpenGL tiles, the NV12 GPU path and audio output on Pi hardware are unverified. |
 
 To qualify a Pi, run the [release qualification](release-qualification.md)

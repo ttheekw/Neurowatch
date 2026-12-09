@@ -293,6 +293,8 @@ Results are for these machines and cameras; other setups differ.
 
 ***Two monitors, one window each:** 41 of the 64 cameras live on screen while all 64 record. Footage: MEVA (Kitware, IARPA), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).*
 
+To plan a recorder from these runs (disk space per camera, what runs out first, and how to check your own machine), see [Sizing a recorder](docs/sizing.md).
+
 ---
 
 ## Installing
@@ -563,6 +565,7 @@ When launched from a source checkout, the desktop app stops the development reco
 
 More detail:
 - [docs/system-requirements.md](docs/system-requirements.md): minimum OS version for each download
+- [docs/sizing.md](docs/sizing.md): planning disk space and hardware for a recorder
 - [docs/releasing.md](docs/releasing.md): building and publishing releases (pushing a `v*` tag builds and publishes one)
 - [docs/code-signing.md](docs/code-signing.md): Windows code signing through SignPath (prepared, off until configured)
 
