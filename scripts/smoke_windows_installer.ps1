@@ -39,17 +39,32 @@ if ($Updated -notmatch 'NeuroWatch records from boot') { Get-Content $UpdateLog;
 $TaskText = (& schtasks.exe /Query /TN $BootTask /XML | Out-String)
 if ($LASTEXITCODE -ne 0) { throw 'The startup task is not registered' }
 [xml]$TaskXml = $TaskText
+# The task XML leaves out an optional element that holds its default value
+# (RunLevel when it is LeastPrivilege), and strict mode throws on reading a
+# missing property: read optional elements through this, with their default.
+function Get-TaskValue($Node, [string]$Name, [string]$Default) {
+    if ($null -ne $Node -and $null -ne $Node.PSObject.Properties[$Name]) { return [string]$Node.$Name }
+    return $Default
+}
 $Me = [System.Security.Principal.WindowsIdentity]::GetCurrent()
 $Principal = $TaskXml.Task.Principals.Principal
+$TaskUser = Get-TaskValue $Principal 'UserId' '(no user)'
+$TaskLogon = Get-TaskValue $Principal 'LogonType' '(no logon type)'
+$TaskRunLevel = Get-TaskValue $Principal 'RunLevel' 'LeastPrivilege'
 # Registered with the SID; Windows may show the account's name instead.
 $MeNames = @($Me.User.Value, $Me.Name, $env:USERNAME)
-if ($MeNames -notcontains $Principal.UserId -or $Principal.LogonType -ne 'S4U' -or $Principal.RunLevel -ne 'LeastPrivilege') {
-    throw "The startup task runs as $($Principal.UserId) $($Principal.LogonType) $($Principal.RunLevel)"
+if ($MeNames -notcontains $TaskUser -or $TaskLogon -ne 'S4U' -or $TaskRunLevel -ne 'LeastPrivilege') {
+    throw "The startup task runs as $TaskUser $TaskLogon $TaskRunLevel"
 }
-if ($TaskXml.Task.Settings.ExecutionTimeLimit -ne 'PT0S') { throw 'The startup task would be stopped after a time limit' }
+# Left out, the limit is the default of 72 hours.
+$TaskTimeLimit = Get-TaskValue $TaskXml.Task.Settings 'ExecutionTimeLimit' 'PT72H'
+if ($TaskTimeLimit -ne 'PT0S') { throw "The startup task would be stopped after a time limit ($TaskTimeLimit)" }
+if ($null -eq $TaskXml.Task.Actions.PSObject.Properties['Exec']) { throw 'The startup task does not run a program' }
 $Action = $TaskXml.Task.Actions.Exec
-if ($Action.Command -ne (Join-Path $Destination 'app\neurowatch-ui\neurowatch-ui.exe') -or $Action.Arguments -ne 'service boot') {
-    throw "The startup task runs $($Action.Command) $($Action.Arguments)"
+$TaskCommand = Get-TaskValue $Action 'Command' '(no command)'
+$TaskArguments = Get-TaskValue $Action 'Arguments' ''
+if ($TaskCommand -ne (Join-Path $Destination 'app\neurowatch-ui\neurowatch-ui.exe') -or $TaskArguments -ne 'service boot') {
+    throw "The startup task runs $TaskCommand $TaskArguments"
 }
 # The build SDK must not satisfy missing runtime DLLs or plugins during testing.
 $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notmatch 'gstreamer' }) -join ';'

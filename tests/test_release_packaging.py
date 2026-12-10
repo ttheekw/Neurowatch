@@ -1987,6 +1987,13 @@ def test_windows_installer_smoke_checks_the_startup_task_is_registered_and_remov
     assert "schtasks.exe /Query /TN $BootTask /XML" in smoke
     for checked in ("'S4U'", "'LeastPrivilege'", "'PT0S'", "'service boot'"):
         assert checked in smoke
+    # Windows leaves RunLevel out of the task XML when it is LeastPrivilege, and
+    # strict mode throws on a missing property: the default must be read safely.
+    assert "Set-StrictMode -Version Latest" in smoke
+    assert "$Node.PSObject.Properties[$Name]" in smoke
+    assert "Get-TaskValue $Principal 'RunLevel' 'LeastPrivilege'" in smoke
+    assert "$Principal.RunLevel" not in smoke
+    assert "$TaskRunLevel -ne 'LeastPrivilege'" in smoke
     after_uninstall = smoke[smoke.index("Uninstaller left the backend installed") :]
     assert "Uninstaller left the startup task registered" in after_uninstall
     assert "$global:LASTEXITCODE = 0" in after_uninstall
