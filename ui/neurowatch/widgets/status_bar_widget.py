@@ -270,6 +270,8 @@ class StatusBarWidget(QWidget):
 
         # Free disk space is read here; the other readings come from the backend.
         self._storage_path = ""
+        # The last free space read of the current recording folder, in bytes.
+        self._disk_free: int | None = None
         self._disk_pending = False
         self._disk_started = 0.0
         self._disk_reads: dict[str, float] = {}
@@ -378,6 +380,7 @@ class StatusBarWidget(QWidget):
         if path == self._storage_path:
             return
         self._storage_path = path
+        self._disk_free = None
         self._disk_pending = False
         self._disk_lbl.setText("Disk: --")
         self._disk_lbl.setToolTip(f"Free space where recordings are saved: {path}")
@@ -423,10 +426,16 @@ class StatusBarWidget(QWidget):
             self._update_disk()  # A Settings change superseded this read.
         else:
             self._disk_pending = False
+            self._disk_free = free
             if free is None:
                 self._disk_lbl.setText("Disk: --")
             else:
                 self._disk_lbl.setText(f"Disk: {free / (1024**3):.0f} GB Free")
+
+    def disk_free(self) -> int | None:
+        """Free bytes where recordings are saved, from the last reading of the
+        current recording folder; None before one, or when it failed."""
+        return self._disk_free
 
     def set_performance(self, snapshot: object) -> None:
         """Show the backend's CPU, memory and network readings (the

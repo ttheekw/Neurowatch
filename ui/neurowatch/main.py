@@ -393,10 +393,45 @@ class MainWindow(QMainWindow):
         from neurowatch.widgets.update_notice import install as install_updates
 
         self._update_checker = install_updates(self, enabled=update_check_enabled())
+        self._install_first_run()
         self._progress(StartupStage.LOADING_CAMERAS, "")
         # Startup load errors are deferred until the welcome screen is gone.
         self._startup_load_error: tuple[bool, str, str] | None = None
         self._load_from_backend(during_startup=True)
+
+    def _install_first_run(self) -> None:
+        """Getting started: a checklist over the wall for a new setup, for
+        admins (``widgets/first_run_checklist.py``). It only reads what the
+        window already has and calls the window's own actions. A failure here
+        is logged: it must never stop the window opening."""
+        self._first_run: QWidget | None = None  # the FirstRunChecklist
+        try:
+            from neurowatch.widgets.first_run_checklist import ChecklistHooks, install
+
+            self._first_run = install(
+                self,
+                anchor=self._wall,
+                poll_done=self._poll_worker.poll_done,
+                hooks=ChecklistHooks(
+                    cameras=lambda: self._cameras,
+                    free_bytes=self._status_bar.disk_free,
+                    plugin_cameras=lambda: self._analytics_cameras,
+                    panels_shown=lambda: not self._compact and not self.isFullScreen(),
+                    actions={
+                        "camera": self._on_add_camera,
+                        "recording": lambda: self._open_settings(tab="recording"),
+                        "storage": lambda: self._open_settings(tab="recording"),
+                        "cloud": lambda: self._open_settings(tab="cloud"),
+                        "plugin": lambda: self._title_bar.select_tab("plugins"),
+                        "live": lambda: self._title_bar.select_tab("live"),
+                    },
+                    endpoint=self._ipc_endpoint(),
+                ),
+                add_menu_action=self._title_bar.add_menu_action,
+                add_shutdown_callback=self.add_shutdown_callback,
+            )
+        except Exception:
+            logger.exception("The first-run checklist could not be set up")
 
     # ------------------------------------------------------------------
     # Backend startup guard
