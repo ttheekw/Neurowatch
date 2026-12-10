@@ -494,10 +494,27 @@ fn start(cloud: Cloud, services: Services) -> RunningCloud {
         let handler = Arc::clone(&export_lookup);
         Box::pin(async move { handler.segments_between(&camera_id, start_ms, end_ms).await })
     });
+    // A camera with a watermark gets it on portal exports too, naming the
+    // web portal as who exported (it does not say which of its users).
+    let watermark_state = Arc::clone(&state);
+    let watermark: link::WatermarkLookup = Arc::new(move |camera_id| {
+        let state = Arc::clone(&watermark_state);
+        Box::pin(async move {
+            let st = state.read().await;
+            crate::export::watermark::for_camera(
+                &st.config,
+                &camera_id,
+                crate::export::watermark::PORTAL_USER,
+                crate::events::now_ms(),
+                crate::export::watermark::Made::Export,
+            )
+        })
+    });
     scheduler = scheduler.with_exports(link::ExportSource {
         service: Arc::clone(&export_service),
         segments,
         audit: Some(audit),
+        watermark,
     });
     {
         let publisher = Arc::clone(&publisher);

@@ -17,7 +17,10 @@
 //! - [`ExportService::status`] / [`ExportService::list`]: progress and
 //!   outcome, for polling; [`ExportService::cancel`] stops a job.
 //! - [`remux`]: the worker. Video is copied, never re-encoded (see there for
-//!   what that means for where a clip starts).
+//!   what that means for where a clip starts), except for a camera whose
+//!   exports carry a visible [`watermark`]: its pictures are decoded,
+//!   watermarked and encoded again, and the export is refused rather than
+//!   written without the watermark when that cannot be done.
 //!
 //! A job writes `<name>.part` next to its destination and renames it once the
 //! MP4 is complete, so a failed or cancelled export never leaves a broken
@@ -32,6 +35,7 @@ pub mod remux;
 pub mod signing;
 #[cfg(test)]
 pub(crate) mod testing;
+pub mod watermark;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -103,6 +107,10 @@ pub enum ExportError {
     Cancelled,
     #[error("Writing the MP4 failed: {0}")]
     Output(String),
+    /// The camera's exports are watermarked and the watermark cannot be
+    /// applied: nothing is written without it.
+    #[error("{0}")]
+    Watermark(String),
     #[error("{0}")]
     Io(#[from] std::io::Error),
 }
@@ -132,6 +140,9 @@ pub struct ExportRequest {
     /// Sign the export as the recorder of this name (its site name). `None`:
     /// no manifest (web portal exports upload the MP4 alone).
     pub sign_as: Option<String>,
+    /// Burn this visible watermark into the pictures
+    /// ([`watermark::for_camera`]); `None`: the video is copied as recorded.
+    pub watermark: Option<watermark::Watermark>,
 }
 
 /// Check an export range.
@@ -372,6 +383,7 @@ struct Job {
     path: PathBuf,
     created_ms: i64,
     timelapse: Option<TimelapseOptions>,
+    burn: Option<watermark::Burn>,
     cancel: AtomicBool,
     progress: AtomicU32,
     state: Mutex<JobState>,
@@ -425,6 +437,7 @@ impl Job {
             analytics_error: None,
             analytics_truncated: None,
             signature: None,
+            watermarked: self.burn.is_some(),
         };
         match state {
             JobState::Running => {}
@@ -520,6 +533,10 @@ pub struct ExportStatus {
     /// Absent for exports that are never signed (web portal).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature: Option<signing::SignatureStatus>,
+    /// The pictures carry a visible watermark ([`watermark`]); absent when
+    /// they do not.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub watermarked: bool,
 }
 
 #[derive(Default)]
@@ -608,6 +625,14 @@ impl ExportService {
                 estimated_bytes(&segments, request.start_ms, request.end_ms),
             )?;
         }
+        // A watermarked export needs an encoder: refused now, before any
+        // file is made, when there is none.
+        let burn = request
+            .watermark
+            .clone()
+            .map(watermark::Burn::prepare)
+            .transpose()
+            .map_err(ExportError::Watermark)?;
 
         let job = {
             let mut jobs = self
@@ -634,6 +659,7 @@ impl ExportService {
                 path,
                 created_ms: now_ms(),
                 timelapse,
+                burn,
                 cancel: AtomicBool::new(false),
                 progress: AtomicU32::new(0),
                 state: Mutex::new(JobState::Running),
@@ -753,20 +779,22 @@ fn run(job: &Job, segments: &[PlaybackSegment]) {
         job.progress.fetch_max(scaled, Ordering::Relaxed);
     };
     let outcome = match job.timelapse {
-        Some(options) => remux::remux_timelapse(
+        Some(options) => remux::remux_timelapse_with(
             segments,
             job.start_ms,
             job.end_ms,
             &part,
             options,
+            job.burn.as_ref(),
             &job.cancel,
             &mut report,
         ),
-        None => remux::remux(
+        None => remux::remux_with(
             segments,
             job.start_ms,
             job.end_ms,
             &part,
+            job.burn.as_ref(),
             &job.cancel,
             &mut report,
         ),
@@ -870,6 +898,11 @@ fn sign(job: &Job, signing: &Signing, summary: &RemuxSummary) -> signing::Signat
         first_ms: summary.first_ms,
         last_ms: summary.last_ms,
         exported_at_ms: now_ms(),
+        watermark: job.burn.as_ref().map(|burn| signing::WatermarkFacts {
+            user: burn.watermark.user.clone(),
+            position: burn.watermark.position.id().to_owned(),
+            opacity: burn.watermark.opacity,
+        }),
     };
     match signing::sign_export(&key, &facts, &files) {
         Ok(status) => {
@@ -972,6 +1005,7 @@ mod tests {
             output,
             overwrite,
             sign_as: None,
+            watermark: None,
         }
     }
 
@@ -1412,6 +1446,44 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Without a hardware H.264 encoder a watermarked export is refused
+    /// before any file is made: never written without its watermark.
+    #[test]
+    fn a_watermarked_export_without_an_encoder_is_refused_and_writes_nothing() {
+        gstreamer::init().unwrap();
+        if crate::streams::transcode::ENCODERS
+            .iter()
+            .any(|e| gstreamer::ElementFactory::find(e.factory).is_some())
+        {
+            eprintln!("skipping: this computer has a hardware H.264 encoder");
+            return;
+        }
+        let dir = temp_dir("watermark");
+        let segments = vec![PlaybackSegment {
+            path: dir.join("recording.mkv").to_string_lossy().into_owned(),
+            start_ts: 1_000,
+            end_ts: 3_000,
+        }];
+        let mut asked = request(Some(dir.join("clip.mp4")), false);
+        asked.watermark = Some(watermark::Watermark {
+            camera_name: "Front Door".into(),
+            site_name: "Site".into(),
+            user: "operator".into(),
+            made_ms: 0,
+            made: watermark::Made::Export,
+            position: watermark::Position::TopLeft,
+            opacity: 80,
+        });
+        let service = ExportService::new();
+        match service.start(&asked, segments) {
+            Err(ExportError::Watermark(message)) => assert_eq!(message, watermark::NO_ENCODER),
+            other => panic!("not refused: {other:?}"),
+        }
+        assert!(service.list().is_empty(), "no job");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no file");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn old_finished_jobs_are_forgotten() {
         let mut jobs = Jobs::default();
@@ -1424,6 +1496,7 @@ mod tests {
                 path: PathBuf::from(format!("/tmp/{n}.mp4")),
                 created_ms: 0,
                 timelapse: None,
+                burn: None,
                 cancel: AtomicBool::new(false),
                 progress: AtomicU32::new(0),
                 history: None,

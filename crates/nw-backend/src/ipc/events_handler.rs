@@ -364,7 +364,7 @@ impl EventsHandler {
             .at("camera_id")
             .as_str()
             .ok_or_else(|| RpcError::invalid_params("Missing camera_id"))?;
-        let (camera, pictures) = {
+        let (camera, pictures, watermark) = {
             let state = self.state.read().await;
             (
                 state
@@ -375,17 +375,27 @@ impl EventsHandler {
                     .cloned()
                     .ok_or_else(|| RpcError::invalid_params("Camera not found"))?,
                 Arc::clone(&state.snapshots),
+                crate::export::watermark::for_camera(
+                    &state.config,
+                    id,
+                    &crate::export::watermark::user_of(params),
+                    events::now_ms(),
+                    crate::export::watermark::Made::Snapshot,
+                ),
             )
         };
         let picture = pictures
             .capture_picture(camera)
             .await
             .map_err(RpcError::internal)?;
+        // The watermark goes on the final JPEG, after the masks: it never
+        // hides less of a masked camera than the masks do.
+        let jpeg = stamp_snapshot(picture.jpeg, watermark).await?;
         // `aspect`: the camera picture's width / height. Another shape than
         // 16:9 is centred between black bars, which a drawing editor leaves
         // out so its coordinates are the camera picture's.
         Ok(
-            json!({"jpeg_b64":base64::engine::general_purpose::STANDARD.encode(picture.jpeg),
+            json!({"jpeg_b64":base64::engine::general_purpose::STANDARD.encode(jpeg),
             "mime":"image/jpeg", "width":640, "height":360, "aspect":picture.aspect,
             "captured_ms":events::now_ms()}),
         )
@@ -737,6 +747,28 @@ fn apply_motion_params(motion: &mut CameraMotionConfig, params: &Value) -> Resul
     Ok(())
 }
 
+/// A snapshot with the camera's watermark drawn in, when it has one; never
+/// the picture without it when drawing fails.
+async fn stamp_snapshot(
+    jpeg: Vec<u8>,
+    watermark: Option<crate::export::watermark::Watermark>,
+) -> Result<Vec<u8>, RpcError> {
+    let Some(watermark) = watermark else {
+        return Ok(jpeg);
+    };
+    tokio::task::spawn_blocking(move || {
+        crate::export::watermark::stamp_jpeg(
+            &jpeg,
+            &watermark,
+            watermark.made_ms,
+            crate::snapshot::MAX_JPEG_BYTES,
+        )
+    })
+    .await
+    .map_err(|_| RpcError::internal("Snapshot worker stopped"))?
+    .map_err(RpcError::internal)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -756,6 +788,89 @@ mod tests {
             HwAccelKind::Software,
         )));
         (EventsHandler::new(Arc::clone(&state)), state, dir)
+    }
+
+    /// `snapshot.capture` of a watermarked camera: the corner carries the
+    /// watermark, the rest is the camera's picture; off, the very same JPEG
+    /// as without the feature.
+    #[tokio::test]
+    async fn a_snapshot_is_watermarked_only_when_the_camera_is() {
+        use crate::export::watermark::{Position, USER_PARAM};
+        use crate::taps::KeyframeSink as _;
+        use base64::Engine as _;
+        use gstreamer::prelude::*;
+        gstreamer::init().unwrap();
+        let (handler, state, _dir) = handler();
+        // A camera keyframe in the cache, as the recorder keeps them.
+        let pipeline = crate::pipeline::builder::build(
+            "videotestsrc num-buffers=1 pattern=solid-color foreground-color=0xff4080c0 ! \
+             video/x-raw,width=1280,height=720 ! jpegenc ! appsink name=out sync=false",
+        )
+        .unwrap();
+        let sink = pipeline
+            .by_name("out")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSink>()
+            .unwrap();
+        pipeline.set_state(gstreamer::State::Playing).unwrap();
+        let sample = sink
+            .try_pull_sample(gstreamer::ClockTime::from_seconds(5))
+            .unwrap();
+        pipeline.set_state(gstreamer::State::Null).unwrap();
+        let snapshots = Arc::clone(&state.read().await.snapshots);
+        let snap = || async {
+            let record = sample.clone();
+            snapshots.record(
+                "cam-1",
+                record.caps().unwrap().to_owned(),
+                record.buffer().unwrap().copy(),
+            );
+            let reply = handler
+                .dispatch(
+                    "snapshot.capture",
+                    &json!({"camera_id": "cam-1", (USER_PARAM): "operator"}),
+                )
+                .await
+                .unwrap();
+            base64::engine::general_purpose::STANDARD
+                .decode(reply["jpeg_b64"].as_str().unwrap())
+                .unwrap()
+        };
+        let plain = snap().await;
+        {
+            let mut st = state.write().await;
+            st.config.exports.watermark.enabled = true;
+            st.config.exports.watermark.position = Position::BottomRight;
+        }
+        let marked = snap().await;
+        assert!(marked.len() <= crate::snapshot::MAX_JPEG_BYTES);
+        let (plain_rgb, marked_rgb) = (
+            image::load_from_memory(&plain).unwrap().to_rgb8(),
+            image::load_from_memory(&marked).unwrap().to_rgb8(),
+        );
+        assert_eq!(marked_rgb.dimensions(), (640, 360));
+        let mean_difference = |x0: u32, y0: u32, x1: u32, y1: u32| {
+            let mut total = 0u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let (a, b) = (plain_rgb.get_pixel(x, y).0, marked_rgb.get_pixel(x, y).0);
+                    total += a
+                        .iter()
+                        .zip(b)
+                        .map(|(a, b)| u64::from(a.abs_diff(b)))
+                        .sum::<u64>();
+                }
+            }
+            total as f64 / f64::from((x1 - x0) * (y1 - y0) * 3)
+        };
+        // The bottom-right corner (where the box is) against the top-left.
+        let corner = mean_difference(400, 330, 630, 350);
+        let elsewhere = mean_difference(0, 0, 320, 180);
+        assert!(corner > 30.0, "watermark in the corner: {corner}");
+        assert!(elsewhere < 3.0, "the rest as it was: {elsewhere}");
+        // A camera set to off: exactly the JPEG it was before.
+        state.write().await.config.cameras[0].watermark = nw_core::camera::WatermarkMode::Off;
+        assert_eq!(snap().await, plain);
     }
 
     #[tokio::test]

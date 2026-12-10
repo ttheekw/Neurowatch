@@ -9,6 +9,10 @@
 //! One thread per hub runs [`run`]: connect, watch the bus and the video's
 //! progress, and on failure tell every subscriber (a discontinuity), back
 //! off (as the desktop view does) and connect again, while anyone subscribes.
+//!
+//! Two kinds of connection encode here: a camera with privacy masks
+//! ([`privacy`]) and a USB camera, whose raw pictures have nothing to keep as
+//! they are ([`local`]).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -17,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gstreamer::prelude::*;
 use nw_core::camera::{CameraConfig, Transport};
 
-use super::{lock, privacy, Hub, Media, Phase, SharedUnit};
+use super::{local, lock, privacy, Hub, Media, Phase, SharedUnit};
 use crate::pipeline::builder::{self, gst_quote, is_local_file_url, url_with_credentials_str};
 use crate::pipeline::supervisor::{
     backoff_slice, camera_was_unreachable, probe_source, retry_delay, NO_FRAME_TIMEOUT,
@@ -56,8 +60,12 @@ enum Outcome {
 struct Arrived {
     units: AtomicU64,
     keyframes: AtomicU64,
-    /// Pictures of a masked camera masked so far ([`privacy::install`]).
-    masked: Arc<AtomicU64>,
+    /// Pictures handed to this connection's encoder so far: a masked
+    /// camera's once masked ([`privacy::install`]), a USB camera's
+    /// ([`local::count_pictures`]).
+    to_encoder: Arc<AtomicU64>,
+    /// A USB camera's encoder raised an error (it does not work here).
+    encoder_error: std::sync::atomic::AtomicBool,
 }
 
 /// Why a connection that is up counts as failed.
@@ -118,6 +126,23 @@ pub(super) fn description(camera: &CameraConfig) -> Option<(String, bool)> {
 /// before the video appsink.
 pub(super) fn masked_description(camera: &CameraConfig, encoder: &str) -> Option<(String, bool)> {
     described(camera, &privacy::masked_video_tail(encoder, VIDEO_SINK))
+}
+
+/// A USB camera's pipeline: its device (or, in tests, `source` standing in
+/// for it), its pictures encoded with `encoder` ([`privacy::encoder_chain`])
+/// before the video appsink ([`local::video_tail`]). Never paced: the device
+/// is live. `None` for any other camera.
+pub(super) fn device_description(
+    camera: &CameraConfig,
+    encoder: &str,
+    source: Option<&str>,
+) -> Option<(String, bool)> {
+    let device = crate::pipeline::capture::capture_device(&camera.url)?;
+    let source = source.map_or_else(|| device.source_element(), str::to_owned);
+    Some((
+        format!("{source} ! {}", local::video_tail(encoder, VIDEO_SINK)),
+        false,
+    ))
 }
 
 /// The pipeline for `camera`'s URL with its parsed video going into `video`.
@@ -284,6 +309,16 @@ pub(super) fn run(hub: Arc<Hub>) {
         hub.set_state(Phase::Connecting, failures, None, false);
         match connect(&hub) {
             Outcome::Closed => break,
+            Outcome::Failed { reason, .. }
+                if reason == local::NO_ENCODER && local::is_device(&hub.camera) =>
+            {
+                // Every encoder failed on this USB camera: its readers go
+                // back to reading the device themselves (`local`).
+                tracing::warn!(cam_id = %cam_id, "No H.264 encoder works for this USB camera; it is shown live but not recorded");
+                local::give_up(&hub.camera.url);
+                hub.give_up(reason);
+                break;
+            }
             Outcome::Failed { reason, delivered } => {
                 let reason = crate::pipeline::sanitize_credentials(&reason);
                 lock(&hub.frames).restart();
@@ -347,6 +382,18 @@ fn test_encoder(hub: &Hub) -> Option<String> {
     }
 }
 
+/// What a test gave its hubs instead of a USB camera's device
+/// (`StreamHubs::with_capture_source`); never set outside tests.
+fn test_capture_source(hub: &Hub) -> Option<String> {
+    #[cfg(test)]
+    return hub.capture_source.clone();
+    #[cfg(not(test))]
+    {
+        let _ = hub;
+        None
+    }
+}
+
 fn connect(hub: &Arc<Hub>) -> Outcome {
     let failed = |reason: String| Outcome::Failed {
         reason,
@@ -356,15 +403,20 @@ fn connect(hub: &Arc<Hub>) -> Outcome {
         return failed(reason);
     }
     // A masked camera is decoded, masked and encoded again here; never
-    // shared as the camera sent it.
+    // shared as the camera sent it. A USB camera's raw pictures are encoded.
     let masked = hub.camera.is_masked();
-    let encoder = if masked && test_encoder(hub).is_none() {
+    let device = local::is_device(&hub.camera);
+    if device && local::given_up(&hub.camera.url) {
+        return failed(local::NO_ENCODER.into());
+    }
+    let encoder = if (masked || device) && test_encoder(hub).is_none() {
         let given_up = lock(&hub.failed_encoders).clone();
         match privacy::next_encoder(
             |name| gstreamer::ElementFactory::find(name).is_some(),
             &given_up,
         ) {
             Some(encoder) => Some(encoder),
+            None if device => return failed(local::NO_ENCODER.into()),
             None => {
                 // Every encoder failed: all are tried again after the backoff.
                 lock(&hub.failed_encoders).clear();
@@ -374,11 +426,15 @@ fn connect(hub: &Arc<Hub>) -> Outcome {
     } else {
         None
     };
-    let described = if masked {
-        let chain = test_encoder(hub)
+    let chain = || {
+        test_encoder(hub)
             .or_else(|| encoder.map(privacy::encoder_chain))
-            .unwrap_or_default();
-        masked_description(&hub.camera, &chain)
+            .unwrap_or_default()
+    };
+    let described = if masked {
+        masked_description(&hub.camera, &chain())
+    } else if device {
+        device_description(&hub.camera, &chain(), test_capture_source(hub).as_deref())
     } else {
         description(&hub.camera)
     };
@@ -402,8 +458,19 @@ fn connect(hub: &Arc<Hub>) -> Outcome {
         privacy::install(
             &mask_point,
             hub.camera.privacy_masks.clone(),
-            Arc::clone(&arrived.masked),
+            Arc::clone(&arrived.to_encoder),
         );
+        privacy::configure_encoder(&encoder);
+    } else if device {
+        let encode_point = pipeline
+            .by_name(local::ENCODE_POINT)
+            .and_then(|element| element.static_pad("src"));
+        let (Some(encode_point), Some(encoder)) =
+            (encode_point, pipeline.by_name(privacy::MASK_ENCODER))
+        else {
+            return failed("the USB camera's encoder could not be set up".into());
+        };
+        local::count_pictures(&encode_point, Arc::clone(&arrived.to_encoder));
         privacy::configure_encoder(&encoder);
     }
     connect_sink(&pipeline, VIDEO_SINK, Media::Video, paced, hub, &arrived);
@@ -439,15 +506,39 @@ fn connect(hub: &Arc<Hub>) -> Outcome {
     let _ = pipeline.set_state(gstreamer::State::Null);
     let _ = pipeline.state(Some(gstreamer::ClockTime::from_seconds(5)));
     if let (Some(encoder), Outcome::Failed { reason, .. }) = (encoder, &outcome) {
-        // Pictures were decoded and masked, and nothing came out: the
-        // encoder does not work here. The next attempt tries the next one.
-        if arrived.masked.load(Ordering::Relaxed) > 0 && arrived.units.load(Ordering::Relaxed) == 0
+        // Pictures were decoded (and masked), and nothing came out, or a USB
+        // camera's encoder raised an error: the encoder does not work here.
+        // The next attempt tries the next one.
+        let raised = device && arrived.encoder_error.load(Ordering::Relaxed);
+        if raised
+            || (arrived.to_encoder.load(Ordering::Relaxed) > 0
+                && arrived.units.load(Ordering::Relaxed) == 0)
         {
-            tracing::warn!(cam_id = %hub.camera.id, encoder, reason = %crate::pipeline::sanitize_credentials(reason), "Encoder for privacy masks gave up");
+            let reason = crate::pipeline::sanitize_credentials(reason);
+            if device {
+                tracing::warn!(cam_id = %hub.camera.id, encoder, reason = %reason, "Encoder for the USB camera gave up");
+            } else {
+                tracing::warn!(cam_id = %hub.camera.id, encoder, reason = %reason, "Encoder for privacy masks gave up");
+            }
             lock(&hub.failed_encoders).push(encoder);
         }
     }
     outcome
+}
+
+/// Note in `arrived` that `message` (an error) was raised by the
+/// connection's encoder or inside it.
+fn note_encoder_error(
+    pipeline: &gstreamer::Pipeline,
+    message: &gstreamer::Message,
+    arrived: &Arrived,
+) {
+    if pipeline
+        .by_name(privacy::MASK_ENCODER)
+        .is_some_and(|encoder| crate::pipeline::decoder_health::raised_by(message, &encoder))
+    {
+        arrived.encoder_error.store(true, Ordering::Relaxed);
+    }
 }
 
 fn stream(hub: &Arc<Hub>, pipeline: &gstreamer::Pipeline, arrived: &Arrived) -> Outcome {
@@ -458,12 +549,19 @@ fn stream(hub: &Arc<Hub>, pipeline: &gstreamer::Pipeline, arrived: &Arrived) -> 
         reason,
         delivered: keyframes > 0,
     };
-    if pipeline.set_state(gstreamer::State::Playing).is_err() {
-        return failed("the camera connection would not start".into(), 0);
-    }
+    let device = local::is_device(&hub.camera);
     let Some(bus) = pipeline.bus() else {
         return failed("the camera connection has no bus".into(), 0);
     };
+    if pipeline.set_state(gstreamer::State::Playing).is_err() {
+        if device {
+            // An encoder that cannot start says so on the bus.
+            while let Some(message) = bus.pop_filtered(&[gstreamer::MessageType::Error]) {
+                note_encoder_error(pipeline, &message, arrived);
+            }
+        }
+        return failed("the camera connection would not start".into(), 0);
+    }
     let mut progress = Progress::new(Instant::now(), hub.keyframe_timeout);
     // A masked camera: when its first picture was masked.
     let mut first_masked: Option<Instant> = None;
@@ -487,12 +585,17 @@ fn stream(hub: &Arc<Hub>, pipeline: &gstreamer::Pipeline, arrived: &Arrived) -> 
                 delivered: true,
             };
         }
-        if first_masked.is_none() && arrived.masked.load(Ordering::Relaxed) > 0 {
+        if first_masked.is_none() && arrived.to_encoder.load(Ordering::Relaxed) > 0 {
             first_masked = Some(Instant::now());
         }
         if units == 0 && first_masked.is_some_and(|at| at.elapsed() >= privacy::ENCODER_TRIAL) {
             return failed(
-                "The encoder for this camera's privacy masks gave no video".into(),
+                if device {
+                    "The H.264 encoder for this USB camera gave no video"
+                } else {
+                    "The encoder for this camera's privacy masks gave no video"
+                }
+                .into(),
                 0,
             );
         }
@@ -531,6 +634,9 @@ fn stream(hub: &Arc<Hub>, pipeline: &gstreamer::Pipeline, arrived: &Arrived) -> 
         };
         match message.view() {
             gstreamer::MessageView::Error(error) => {
+                if device {
+                    note_encoder_error(pipeline, &message, arrived);
+                }
                 return failed(
                     format!("{}: {}", error.error(), error.debug().unwrap_or_default()),
                     keyframes,
@@ -829,6 +935,59 @@ mod tests {
             .count();
         pipeline.set_state(gstreamer::State::Null).unwrap();
         assert_eq!(samples, 3, "video arrives although no sound ever does");
+    }
+
+    /// A USB camera's connection reads its device (Linux V4L2, Windows Media
+    /// Foundation) and encodes its pictures before the shared video sink;
+    /// without an encoder there is nothing to share (see the test below).
+    #[test]
+    fn usb_cameras_are_read_from_their_device_and_encoded() {
+        let chain = |factory| privacy::encoder_chain(factory);
+        let tail = |factory| local::video_tail(&chain(factory), VIDEO_SINK);
+        let linux = CameraConfig::new("USB", "/dev/video0");
+        assert_eq!(
+            device_description(&linux, &chain("vah264enc"), None),
+            Some((
+                format!("v4l2src device=\"/dev/video0\" ! {}", tail("vah264enc")),
+                false
+            ))
+        );
+        let windows = CameraConfig::new("USB", crate::pipeline::capture::tests::mf_address());
+        let (pipeline, paced) = device_description(&windows, &chain("mfh264enc"), None).unwrap();
+        assert!(!paced, "a device is live");
+        assert_eq!(
+            pipeline,
+            format!(
+                "mfvideosrc device-path=\"{}\" ! {}",
+                gst_quote(crate::pipeline::capture::tests::MF_PATH),
+                tail("mfh264enc")
+            )
+        );
+        assert!(pipeline.contains(
+            "decodebin ! queue max-size-buffers=3 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
+             videoconvert name=hub_encode_in ! mfh264enc name=hub_mask_enc ! \
+             h264parse config-interval=-1 ! appsink name=hub_video"
+        ));
+        // A test stands in for the device; other sources have no such pipeline.
+        assert!(device_description(
+            &linux,
+            &chain("nvh264enc"),
+            Some("videotestsrc is-live=true")
+        )
+        .unwrap()
+        .0
+        .starts_with("videotestsrc is-live=true ! decodebin ! "));
+        for other in [
+            "rtsp://cam/main",
+            "http://cam/video.mjpg",
+            "/videos/clip.mkv",
+        ] {
+            assert!(
+                device_description(&CameraConfig::new("Cam", other), &chain("vah264enc"), None)
+                    .is_none(),
+                "{other}"
+            );
+        }
     }
 
     #[test]

@@ -39,7 +39,7 @@ from PySide6.QtWidgets import (
 from neurowatch.dialogs.message import ask
 from neurowatch.ipc.frame_reader import FrameReaderThread
 from neurowatch.ipc.sync_client import SyncIpcClient
-from neurowatch.models import clip_export, export_verify
+from neurowatch.models import clip_export, export_verify, watermark
 from neurowatch.models.camera import CameraConfig
 from neurowatch.models.event_clips import event_clip
 from neurowatch.models.events import Event
@@ -125,9 +125,12 @@ class ExportVideoDialog(QDialog):
         parent: QWidget | None = None,
         *,
         camera_id: str | None = None,
+        watermark_default: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Export Video")
+        #: The recorder's export watermark setting (a camera may override it).
+        self._watermark_default = watermark_default
         apply_dialog_theme(self)
         self._cameras = list(cameras)
         self._endpoint = endpoint
@@ -189,6 +192,11 @@ class ExportVideoDialog(QDialog):
 
         layout.addLayout(self._build_clip_row())
         layout.addLayout(self._build_export_options())
+        self.watermark_note = QLabel(watermark.EXPORT_NOTE)
+        self.watermark_note.setWordWrap(True)
+        set_label_role(self.watermark_note, "hint")
+        layout.addWidget(self.watermark_note)
+        self.camera_combo.currentIndexChanged.connect(self._show_watermark_note)
 
         self.status_label = QLabel("")
         self.status_label.setWordWrap(True)
@@ -219,6 +227,7 @@ class ExportVideoDialog(QDialog):
             index = self.camera_combo.findData(camera_id)
             if index >= 0:
                 self.camera_combo.setCurrentIndex(index)
+        self._show_watermark_note()
         if not self._cameras:
             self.load_button.setEnabled(False)
             self._set_status("Add a camera first: there is nothing to export.", "muted")
@@ -312,6 +321,17 @@ class ExportVideoDialog(QDialog):
         self.output_fps.hide()
         self.timelapse_hint.hide()
         return row
+
+    def will_be_watermarked(self) -> bool:
+        """Whether the chosen camera's clips carry the recorder's watermark."""
+        camera_id = self.camera_combo.currentData()
+        camera = next((c for c in self._cameras if c.id == camera_id), None)
+        if camera is None:
+            return False
+        return watermark.watermarked(camera.watermark, self._watermark_default)
+
+    def _show_watermark_note(self) -> None:
+        self.watermark_note.setVisible(self.will_be_watermarked())
 
     def _export_options_changed(self) -> None:
         timelapse = self.export_mode.currentData() == "timelapse"

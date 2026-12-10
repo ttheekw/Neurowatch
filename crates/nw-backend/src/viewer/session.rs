@@ -106,10 +106,13 @@ impl ViewerSession {
         // A camera with privacy masks is only ever read through its shared
         // connection, which masks it.
         let masked = camera.is_masked();
-        let subscription = match hubs.filter(|_| {
+        // So is a recorded USB camera that connection encodes (one reader at
+        // a time).
+        let subscription = match hubs.filter(|hubs| {
             (crate::streams::enabled()
                 && crate::pipeline::builder::shared_view_supported(&camera.url))
                 || (masked && crate::streams::shareable(camera))
+                || hubs.encodes_capture(camera)
         }) {
             Some(hubs) => Some(
                 hubs.subscribe(

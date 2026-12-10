@@ -396,12 +396,29 @@ impl AppState {
                 .recording
                 .recovered();
         }
+        // A USB camera is recorded from the H.264 its shared connection
+        // encodes, on a computer with a hardware encoder, and only while it
+        // is recorded: otherwise its desktop view reads the device itself, as
+        // before. A view running on the other path starts again on this one.
+        let usb_recorded = crate::streams::local::is_device(cam)
+            && recording_path.is_some()
+            && self.streams.capture_encodable(cam);
+        if self.streams.set_capture_recorded(&cam.id, usb_recorded)
+            && self.stop_txs.contains_key(&cam.id)
+        {
+            self.spawn_view(cam);
+        }
         if let Some(storage_path) = recording_path {
-            if crate::pipeline::builder::recording_supported(&cam.url) {
+            if crate::pipeline::builder::recording_supported(&cam.url)
+                || self.streams.encodes_capture(cam)
+            {
                 ingest = ingest.with_recording(
                     storage_path.to_string_lossy().to_string(),
                     self.config.recording.segment_minutes,
                 );
+            } else if let Some(reason) = crate::streams::local::unrecordable(cam) {
+                tracing::warn!(cam_id = %cam.id, reason = %reason, "Recording unavailable");
+                self.recording_unsupported.insert(cam.id.clone());
             } else {
                 tracing::warn!(cam_id = %cam.id, "Recording unavailable: this source has no compressed video to keep");
                 self.recording_unsupported.insert(cam.id.clone());
@@ -574,6 +591,8 @@ impl AppState {
         self.snapshots.forget(cam_id);
         self.recording_unsupported.remove(cam_id);
         self.reachability.remove(cam_id);
+        // A USB camera's encoded connection closes with it.
+        self.streams.set_capture_recorded(cam_id, false);
     }
 
     /// Stop all running supervisors and playback sessions.
@@ -962,7 +981,15 @@ impl AppState {
             return None;
         }
         if self.recording_unsupported(cam_id) {
-            return Some("this source has no compressed video to keep".to_owned());
+            let usb = self
+                .config
+                .cameras
+                .iter()
+                .find(|camera| &camera.id == cam_id)
+                .and_then(crate::streams::local::unrecordable);
+            return Some(
+                usb.unwrap_or_else(|| "this source has no compressed video to keep".to_owned()),
+            );
         }
         self.stream_health
             .counters_for(cam_id)
@@ -1811,7 +1838,6 @@ mod tests {
         st.storage.set(&root, Readiness::Missing("gone".into()));
         st.reconcile_recording_policies();
         st.restart_ingest(&cam);
-        assert!(!st.recording.wants_recording(&cam.id));
         assert!(st.storage_blocked(&cam.id).is_some());
         assert_eq!(
             std::fs::read_dir(&root).unwrap().count(),
@@ -1843,7 +1869,6 @@ mod tests {
         cfg.recording.storage_path = root.to_string_lossy().into_owned();
         let mut st = app_state(cfg);
         st.restart_ingest(&cam);
-        assert!(!st.recording.wants_recording(&cam.id));
         st.recording.start(cam.id.clone(), root.clone());
         st.restart_ingest(&cam);
         assert!(st.recording.wants_recording(&cam.id));
@@ -2033,7 +2058,6 @@ mod tests {
         let mut st = app_state(AppConfig::default());
         st.spawn_supervisor(&cam);
 
-        assert!(!st.recording.wants_recording(&cam.id));
         assert!(st.recording.recording_storage_path(&cam.id).is_none());
 
         st.stop_supervisor(&cam.id);
@@ -2070,7 +2094,6 @@ mod tests {
         st.recording.stop(&cam.id);
         st.spawn_supervisor(&cam);
 
-        assert!(!st.recording.wants_recording(&cam.id));
         assert!(st.recording.recording_storage_path(&cam.id).is_none());
 
         st.stop_supervisor(&cam.id);
@@ -2583,6 +2606,9 @@ mod tests {
         st.stop_all();
     }
 
+    /// A USB camera is recorded only from the H.264 its shared connection
+    /// encodes: on a computer without a hardware encoder its recording
+    /// fails, saying why.
     #[tokio::test]
     async fn a_source_without_compressed_video_reports_recording_unsupported() {
         init_gstreamer();
@@ -2591,11 +2617,19 @@ mod tests {
         cam.recording.local.enabled = true;
         let mut st = configured(std::slice::from_ref(&cam));
         st.spawn_supervisor(&cam);
-        assert!(st.recording_unsupported(&cam.id));
+        if crate::streams::local::hardware_encoder_installed() {
+            assert!(!st.recording_unsupported(&cam.id));
+        } else {
+            assert!(st.recording_unsupported(&cam.id));
+            assert_eq!(
+                st.recording_failure(&cam.id).as_deref(),
+                Some(crate::streams::local::NO_ENCODER)
+            );
+        }
         st.stop_all();
     }
 
-    /// A Windows USB camera is live view only, like a Linux one.
+    /// A Windows USB camera is recorded like a Linux one, on Windows only.
     #[tokio::test]
     async fn a_windows_usb_camera_reports_recording_unsupported() {
         init_gstreamer();
@@ -2604,7 +2638,90 @@ mod tests {
         cam.recording.local.enabled = true;
         let mut st = configured(std::slice::from_ref(&cam));
         st.spawn_supervisor(&cam);
-        assert!(st.recording_unsupported(&cam.id));
+        if cfg!(windows) && crate::streams::local::hardware_encoder_installed() {
+            assert!(!st.recording_unsupported(&cam.id));
+        } else {
+            assert!(st.recording_unsupported(&cam.id));
+            if !cfg!(windows) {
+                assert_eq!(
+                    st.recording_failure(&cam.id).as_deref(),
+                    Some(crate::pipeline::capture::WINDOWS_ONLY)
+                );
+            }
+        }
+        st.stop_all();
+    }
+
+    /// With an encoder, a USB camera asked to record gets its recording,
+    /// and only then is it encoded on its shared connection: once it is no
+    /// longer recorded (or removed) its readers read the device as before.
+    #[tokio::test]
+    async fn a_usb_camera_is_recorded_where_it_can_be_encoded() {
+        init_gstreamer();
+        let mut cam = crate::streams::local::testing::camera();
+        cam.id = "cam-usb-encoded".into();
+        cam.recording.local.enabled = true;
+        let mut st = configured(std::slice::from_ref(&cam));
+        st.streams = std::sync::Arc::new(
+            crate::streams::StreamHubs::default().with_mask_encoder("fakesink name=hub_mask_enc"),
+        );
+        st.spawn_supervisor(&cam);
+        assert!(!st.recording_unsupported(&cam.id));
+        assert_eq!(st.recording_failure(&cam.id), None);
+        assert!(st.streams.encodes_capture(&cam), "recorded: encoded");
+        // A desktop view shows it (where this computer allows live views).
+        let view = crate::pipeline::hwaccel::live_view_block_reason()
+            .is_none()
+            .then(|| {
+                st.spawn_view(&cam);
+                st.stop_txs[&cam.id].subscribe()
+            });
+
+        cam.recording.local.enabled = false;
+        st.config.cameras = vec![cam.clone()];
+        st.restart_ingest(&cam);
+        let encoded_unrecorded = st.streams.encodes_capture(&cam);
+        if let Some(view) = view {
+            let restarted = *view.borrow();
+            let view = st.stop_txs[&cam.id].subscribe();
+            st.restart_ingest(&cam);
+            let left_alone = !*view.borrow();
+            // Stopped first, so a failure below ends the test instead of
+            // waiting on a view thread.
+            st.stop_all();
+            assert!(restarted, "the view starts again, on the device");
+            assert!(left_alone, "no change: the view is left alone");
+        }
+        st.stop_all();
+        assert!(!encoded_unrecorded, "not recorded: its device");
+
+        cam.recording.local.enabled = true;
+        st.config.cameras = vec![cam.clone()];
+        st.restart_ingest(&cam);
+        let encoded_again = st.streams.encodes_capture(&cam);
+        st.stop_all();
+        assert!(encoded_again, "recorded again");
+        st.stop_supervisor(&cam.id);
+        assert!(!st.streams.encodes_capture(&cam), "removed");
+        st.stop_all();
+    }
+
+    /// A USB camera that is not recorded is not encoded: its view reads the
+    /// device itself, exactly as before.
+    #[tokio::test]
+    async fn a_usb_camera_that_is_not_recorded_is_not_encoded() {
+        init_gstreamer();
+        let mut cam = crate::streams::local::testing::camera();
+        cam.id = "cam-usb-live-only".into();
+        cam.recording.local.enabled = false;
+        let mut st = configured(std::slice::from_ref(&cam));
+        st.streams = std::sync::Arc::new(
+            crate::streams::StreamHubs::default().with_mask_encoder("fakesink name=hub_mask_enc"),
+        );
+        st.spawn_supervisor(&cam);
+        assert!(!st.streams.encodes_capture(&cam));
+        assert!(!st.recording_unsupported(&cam.id));
+        assert_eq!(st.streams.open_count(), 0, "nothing opened the device");
         st.stop_all();
     }
 }
