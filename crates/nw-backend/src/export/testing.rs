@@ -12,6 +12,7 @@ pub(crate) fn running_job(service: &ExportService, camera_id: &str) -> String {
         path: std::env::temp_dir().join(format!("{id}.mp4")),
         created_ms: 1000,
         timelapse: None,
+        burn: None,
         cancel: AtomicBool::new(false),
         progress: AtomicU32::new(0),
         state: Mutex::new(JobState::Running),

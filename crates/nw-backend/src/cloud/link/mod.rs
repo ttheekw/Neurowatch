@@ -48,7 +48,9 @@ mod websocket;
 mod windows_zone;
 pub use clock::CloudClock;
 pub use diagnostics::{diagnostics_snapshot, with_cleanup, SystemInfo, MAX_DIAGNOSTICS_BYTES};
-pub use exports::{ExportSource, SegmentLookup, EXPORT_PULL_OPERATION, EXPORT_REPORT_OPERATION};
+pub use exports::{
+    ExportSource, SegmentLookup, WatermarkLookup, EXPORT_PULL_OPERATION, EXPORT_REPORT_OPERATION,
+};
 #[cfg(test)]
 pub use inventory::camera_inventory;
 pub use inventory::{

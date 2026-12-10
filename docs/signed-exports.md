@@ -40,7 +40,9 @@ It does **not** prove:
   separately (from the recorder itself, or from whoever is responsible for it)
   ties the export to that recorder.
 - **Who the operator was.** The manifest says which recorder exported the clip,
-  not which person did.
+  not which person did. A watermarked export's manifest names the user the
+  recorder's watermark shows (see [Export watermark](watermark.md)): what the
+  recorder was told, signed by it, not proof of who sat at the keyboard.
 
 ## The files of an export
 
@@ -207,6 +209,7 @@ so that every JSON reader sees the same fields. The signature is Ed25519
 | `range` | the requested start and end, and the recording time of the first and last picture in the file (a clip starts at the keyframe at or before the requested start); UTC text and milliseconds since 1970 |
 | `exported_at` | when the manifest was signed, by the recorder's clock |
 | `files` | every file of the export: name (no path), size in bytes, SHA-256 in lowercase hex. The first is the MP4 |
+| `watermark` | only in the manifest of an export that carries the [export watermark](watermark.md): `user` (the name the watermark shows), `position` and `opacity`. Manifests of other exports have no such field |
 
 ## The signing key
 

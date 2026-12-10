@@ -361,6 +361,9 @@ def describe(result: dict[str, Any]) -> str:
             f"Exported: {manifest.get('exported_at')} (recorder clock) "
             f"by {app.get('name')} {app.get('version')}"
         )
+        watermark = manifest.get("watermark")
+        if isinstance(watermark, dict) and isinstance(watermark.get("user"), str):
+            lines.append(f"Watermark: drawn into the pictures, naming {watermark['user']}")
     lines.extend(f"  {f['state']:<8} {f['name']}" for f in result["files"])
     return "\n".join(lines) + "\n"
 

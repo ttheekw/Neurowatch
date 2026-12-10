@@ -52,6 +52,11 @@ pub struct CameraConfig {
     /// is added from a network search or found later (camera events, PTZ).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onvif: Option<OnvifEndpoint>,
+    /// Whether this camera's exports and snapshots carry a visible
+    /// watermark: the recorder's setting, or always or never for this
+    /// camera. Absent (the recorder's setting) for cameras saved before it.
+    #[serde(default, skip_serializing_if = "WatermarkMode::is_inherit")]
+    pub watermark: WatermarkMode,
     /// Streams the recorder keeps decoding whether or not a desktop shows
     /// them (`"main"`, `"sub"` or a stream id), so analytics plugins can use
     /// the recorder's pictures instead of decoding the camera again.
@@ -112,6 +117,33 @@ pub struct OnvifEndpoint {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+/// A camera's choice about the export watermark.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WatermarkMode {
+    /// As the recorder's setting says.
+    #[default]
+    Inherit,
+    On,
+    Off,
+}
+
+impl WatermarkMode {
+    pub fn is_inherit(&self) -> bool {
+        matches!(self, Self::Inherit)
+    }
+
+    /// Whether the camera is watermarked when the recorder's setting is
+    /// `recorder`.
+    pub fn applies(self, recorder: bool) -> bool {
+        match self {
+            Self::Inherit => recorder,
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
 }
 
 /// Stream selectors that name a role rather than a listed stream.
@@ -204,6 +236,7 @@ impl CameraConfig {
             streams: Vec::new(),
             discovery: None,
             onvif: None,
+            watermark: WatermarkMode::Inherit,
             always_decode: Vec::new(),
             privacy_masks: Vec::new(),
             tls: CameraTls::default(),
@@ -383,6 +416,36 @@ impl Default for CameraMotionConfig {
 #[cfg(test)]
 mod tests {
     use super::{CameraConfig, CameraRecordingConfig, CameraStream, MAIN_STREAM, SUB_STREAM};
+
+    #[test]
+    fn a_camera_saved_before_the_watermark_reads_and_writes_as_before() {
+        use super::WatermarkMode;
+        let old = serde_json::json!({
+            "id": "cam-1", "name": "Door", "url": "rtsp://cam/a", "sub_url": null,
+            "username": null, "password_b64": null, "transport": "tcp", "notes": "",
+            "wall_position": null
+        });
+        let cam: CameraConfig = serde_json::from_value(old).unwrap();
+        assert_eq!(cam.watermark, WatermarkMode::Inherit);
+        let written = serde_json::to_value(&cam).unwrap();
+        assert!(written.get("watermark").is_none(), "{written}");
+        for (mode, text) in [(WatermarkMode::On, "on"), (WatermarkMode::Off, "off")] {
+            let mut set = cam.clone();
+            set.watermark = mode;
+            let value = serde_json::to_value(&set).unwrap();
+            assert_eq!(value["watermark"], text);
+            let back: CameraConfig = serde_json::from_value(value).unwrap();
+            assert_eq!(back.watermark, mode);
+        }
+        let mut bad = serde_json::to_value(&cam).unwrap();
+        bad["watermark"] = serde_json::json!("sometimes");
+        assert!(serde_json::from_value::<CameraConfig>(bad).is_err());
+        // The camera's choice over the recorder's.
+        assert!(WatermarkMode::Inherit.applies(true));
+        assert!(!WatermarkMode::Inherit.applies(false));
+        assert!(WatermarkMode::On.applies(false));
+        assert!(!WatermarkMode::Off.applies(true));
+    }
 
     #[test]
     fn recording_policy_defaults_preserve_continuous_capture_and_accept_weekly_rules() {

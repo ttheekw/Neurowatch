@@ -75,6 +75,17 @@ Two-step sign-in for local accounts.
   or `openssl` and `sha256sum`). Web portal exports are not signed yet. See
   [Signed exports](docs/signed-exports.md) for what a signature does and does
   not prove.
+- **Export watermark (off by default).** An administrator can burn a visible
+  watermark into exported clips (desktop and web portal, clips and timelapses)
+  and snapshots: the camera name and the recorded time of each picture, the
+  site name, and when and by whom it was exported. Turn it on in **Settings →
+  Recording → Export watermark** (corner and opacity), or per camera in its
+  **Recording** tab (always or never). Recordings and live view are not
+  changed. A watermarked export is decoded and encoded again as H.264, which
+  needs a hardware H.264 encoder; without one the export is refused rather
+  than written without the watermark. A signed export's manifest covers the
+  watermarked file and names the watermark. The web portal cannot change a
+  camera's watermark choice. See [Export watermark](docs/watermark.md).
 
 ## 0.2.4 (2026-12-05)
 

@@ -349,6 +349,32 @@ mod tests {
         assert!(entries.iter().all(|e| e.ok));
     }
 
+    /// Turning the export watermark on, and a camera's own choice, are
+    /// recorded like any other setting and camera change.
+    #[test]
+    fn the_export_watermark_settings_are_recorded() {
+        let mut before = AppConfig::default();
+        before.cameras.push(camera("cam-1", "rtsp://192.0.2.5/1"));
+        let mut after = before.clone();
+        after.exports.watermark.enabled = true;
+        after.cameras[0].watermark = nw_core::camera::WatermarkMode::Off;
+        let entries = entries(&caller(), &json_of(&before), &json_of(&after));
+        assert_eq!(
+            summary(&entries),
+            [
+                ("camera_changed", "cam-1".to_owned()),
+                // The exports section is written only once something in it
+                // differs from the default, so its other value appears too.
+                ("setting_changed", "exports.keep_days".to_owned()),
+                ("setting_changed", "exports.watermark.enabled".to_owned()),
+                ("setting_changed", "exports.watermark.opacity".to_owned()),
+                ("setting_changed", "exports.watermark.position".to_owned()),
+            ]
+        );
+        assert_eq!(entries[0].details["changed"]["watermark"]["new"], "off");
+        assert_eq!(entries[2].details["new"], true);
+    }
+
     #[test]
     fn secret_settings_are_redacted() {
         let before = AppConfig::default();

@@ -93,7 +93,7 @@ pub(super) fn encoder_chain(factory: &str) -> String {
 
 /// The first installed encoder not in `failed`, in [`transcode::ENCODERS`]
 /// order.
-pub(super) fn next_encoder(
+pub(crate) fn next_encoder(
     installed: impl Fn(&str) -> bool,
     failed: &[&'static str],
 ) -> Option<&'static str> {

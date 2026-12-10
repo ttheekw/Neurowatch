@@ -372,6 +372,10 @@ pub async fn after(
                     if let Some(job_id) = job.get("job_id") {
                         details.set("job_id", job_id.clone());
                     }
+                    // Only when it is: entries of other exports stay as they were.
+                    if job.get("watermarked") == Some(&Value::Bool(true)) {
+                        details.set("watermarked", json!(true));
+                    }
                 }
                 Err(error) => {
                     details.set("error", json!(scrub_text(&error.message)));
@@ -441,6 +445,43 @@ mod tests {
                 matches!(pending, Ok(None)),
                 "{method} must not be audited nor wait for a lock"
             );
+        }
+    }
+
+    /// A watermarked export says so in its audit entry; any other export's
+    /// entry stays as it was.
+    #[tokio::test]
+    async fn a_watermarked_export_is_audited_as_watermarked() {
+        let state = Arc::new(RwLock::new(AppState::new(
+            AppConfig::default(),
+            std::env::temp_dir().join(format!("nw-audit-hook-{}.json", uuid::Uuid::new_v4())),
+            HwAccelKind::Software,
+        )));
+        let audit = Arc::clone(&state.read().await.audit);
+        for (job, watermarked) in [
+            (json!({"job_id": "a", "watermarked": true}), Some(true)),
+            (json!({"job_id": "b"}), None),
+        ] {
+            let pending = Pending::Export {
+                camera_name: "Gate".into(),
+                details: json!({"camera_id": "cam"}),
+            };
+            after(pending, &Caller::system(), &Ok(job), &state).await;
+            audit.flush().await;
+            let entries = {
+                let st = state.read().await;
+                let db = st.db.lock().unwrap();
+                crate::audit::store::list(
+                    &db,
+                    &crate::audit::store::Filter {
+                        limit: 1,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            };
+            let details: Value = serde_json::from_str(&entries[0].details).unwrap();
+            assert_eq!(details["watermarked"].as_bool(), watermarked, "{details}");
         }
     }
 

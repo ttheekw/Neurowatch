@@ -209,6 +209,21 @@ pub struct ExportFacts {
     pub last_ms: i64,
     /// When the export was signed, by the recorder's clock.
     pub exported_at_ms: i64,
+    /// The visible watermark drawn into the pictures, when there is one
+    /// (`crate::export::watermark`).
+    pub watermark: Option<WatermarkFacts>,
+}
+
+/// What a watermarked export's manifest says about its watermark.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatermarkFacts {
+    /// The user the watermark names (an account name, `local user` or
+    /// `web portal`).
+    pub user: String,
+    /// The corner (`top-right`, ...).
+    pub position: String,
+    /// Percent.
+    pub opacity: u8,
 }
 
 /// The manifest of `files` (each in the same folder as the manifest).
@@ -253,6 +268,17 @@ pub fn manifest(key: &VerifyingKey, facts: &ExportFacts, files: &[PathBuf]) -> i
         object.insert(
             "timelapse".into(),
             json!({"interval_sec": options.interval_sec, "fps": options.fps}),
+        );
+    }
+    // Only for a watermarked export: every other manifest stays as it was.
+    if let (Some(watermark), Some(object)) = (&facts.watermark, manifest.as_object_mut()) {
+        object.insert(
+            "watermark".into(),
+            json!({
+                "opacity": watermark.opacity,
+                "position": watermark.position,
+                "user": watermark.user,
+            }),
         );
     }
     Ok(manifest)
@@ -795,6 +821,11 @@ pub fn describe(result: &Verification) -> String {
             text_of(field(manifest, "/app/name")),
             text_of(field(manifest, "/app/version")),
         ));
+        if let Some(user) = field(manifest, "/watermark/user").as_str() {
+            text.push_str(&format!(
+                "Watermark: drawn into the pictures, naming {user}\n"
+            ));
+        }
     }
     for file in &result.files {
         text.push_str(&format!("  {:<8} {}\n", file.state, file.name));
@@ -826,6 +857,7 @@ mod tests {
             first_ms: 1_699_999_999_500,
             last_ms: 1_700_000_059_960,
             exported_at_ms: 1_700_000_100_123,
+            watermark: None,
         }
     }
 
