@@ -101,8 +101,8 @@ class TitleBar(QWidget):
         self._drag_pos: QPoint | None = None
         self._native_drag_active = False
         self._current_tab = "live"
-        # Extra ≡ menu entries (text, callback) added by extensions.
-        self._extra_actions: list[tuple[str, Callable[[], object]]] = []
+        # Extra ≡ menu entries (text, callback, role needed or None).
+        self._extra_actions: list[tuple[str, Callable[[], object], str | None]] = []
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(12, 0, 0, 0)
@@ -320,9 +320,12 @@ class TitleBar(QWidget):
     def set_site_name(self, name: str) -> None:
         self._site_label.setText(name or "My Site")
 
-    def add_menu_action(self, text: str, callback: Callable[[], object]) -> None:
-        """Add an entry to the ≡ menu, after Settings (extensions)."""
-        self._extra_actions.append((text, callback))
+    def add_menu_action(
+        self, text: str, callback: Callable[[], object], role: str | None = None
+    ) -> None:
+        """Add an entry to the ≡ menu, after Settings; with ``role``, only for
+        accounts that may act as it (``may(role)``)."""
+        self._extra_actions.append((text, callback, role))
 
     def _show_file_menu(self) -> None:
         menu = self._build_file_menu()
@@ -348,8 +351,9 @@ class TitleBar(QWidget):
             menu.addAction("Users && Permissions…", lambda: self.users_requested.emit())
             menu.addAction("Audit Log…", lambda: self.audit_log_requested.emit())
         menu.addAction("Diagnostics", lambda: self._activate("diagnostics"))
-        for text, callback in self._extra_actions:
-            menu.addAction(text, callback)
+        for text, callback, role in self._extra_actions:
+            if role is None or may(role):
+                menu.addAction(text, callback)
         menu.addSeparator()
         user = current_user()
         if user is not None:

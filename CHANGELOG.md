@@ -17,6 +17,14 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   on or off asks for an administrator's permission; it is off unless you turn
   it on, and uninstalling removes it. Started this way the recorder can reach
   only this computer's own drives.
+- **Getting started checklist.** A new setup shows a small checklist in the
+  corner of the live wall: add a camera, record video, and a recording drive
+  with at least 10 GB free, then optionally link NeuroWatch Cloud and add a
+  plugin. Each step is ticked only once it is really done (recording counts
+  only while video is being written to disk) and has a button that opens the
+  place to do it. It closes by itself once the required steps are done, or
+  with its ✕, and **≡ → Getting Started** shows it again. Only administrators
+  see it; a recorder that already has cameras does not show it by itself.
 - **Choose a USB camera from a list.** In **Add Camera → Stream URLs**, the
   **USB camera…** button beside **Main URL** lists the USB cameras plugged into
   this computer; choosing one fills in its address. A camera already added shows
