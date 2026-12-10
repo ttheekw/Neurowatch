@@ -214,7 +214,8 @@ impl Action {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Caller {
     /// A user name; `system` (the recorder itself), `portal` (the web
-    /// portal) or `unknown` (sign-in is off, so nobody is named).
+    /// portal), `portal:<user id>` (a web portal user the portal names) or
+    /// `unknown` (sign-in is off, so nobody is named).
     pub actor: String,
     /// The peer's IP address for TCP connections from another computer;
     /// `cloud` for the web portal; empty when local or unknown.
@@ -232,6 +233,15 @@ impl Caller {
     pub fn portal() -> Self {
         Self {
             actor: "portal".into(),
+            source: "cloud".into(),
+        }
+    }
+
+    /// A web portal user the portal names (by its portal user id), as
+    /// `portal:<id>`.
+    pub fn portal_user(id: &str) -> Self {
+        Self {
+            actor: format!("portal:{id}"),
             source: "cloud".into(),
         }
     }
@@ -570,6 +580,11 @@ mod tests {
         assert_eq!(
             (Caller::portal().actor, Caller::portal().source),
             ("portal".into(), "cloud".into())
+        );
+        let user = Caller::portal_user("2b9e4c1a-6f0d-4a52-9d3e-7c1b0a8f5e21");
+        assert_eq!(
+            (user.actor.as_str(), user.source.as_str()),
+            ("portal:2b9e4c1a-6f0d-4a52-9d3e-7c1b0a8f5e21", "cloud")
         );
     }
 }

@@ -232,8 +232,58 @@ fn cameras(caller: &Caller, before: &Value, after: &Value, out: &mut Vec<NewEntr
     }
 }
 
+/// The sections a saved configuration leaves out while they are at their
+/// defaults (`skip_serializing_if`), by JSON pointer, with those defaults.
+/// A parent comes before the sections inside it. A section added to the
+/// configuration with `skip_serializing_if` belongs here too.
+fn omitted_sections() -> [(&'static str, Value); 6] {
+    fn default_of<T: Default + serde::Serialize>() -> Value {
+        serde_json::to_value(T::default()).unwrap_or_default()
+    }
+    [
+        ("/exports", default_of::<crate::config::ExportsConfig>()),
+        (
+            "/exports/watermark",
+            default_of::<crate::export::watermark::WatermarkConfig>(),
+        ),
+        (
+            "/recording/archive",
+            default_of::<crate::config::ArchiveConfig>(),
+        ),
+        ("/alerts", default_of::<crate::alerts::AlertsConfig>()),
+        ("/mqtt", default_of::<crate::mqtt::MqttConfig>()),
+        (
+            "/plugins",
+            default_of::<crate::plugin_host::PluginsConfig>(),
+        ),
+    ]
+}
+
+/// `config` with each section it leaves out at its defaults written out in
+/// full. Otherwise the first change in such a section (turning the export
+/// watermark on writes `exports`) would list its other values as changed
+/// from nothing. A section that is written is never mixed with defaults.
+fn with_omitted_sections(config: &Value) -> Value {
+    let mut config = config.clone();
+    for (pointer, default) in omitted_sections() {
+        let Some((parent, key)) = pointer.rsplit_once('/') else {
+            continue;
+        };
+        let parent = if parent.is_empty() {
+            Some(&mut config)
+        } else {
+            config.pointer_mut(parent)
+        };
+        if let Some(fields) = parent.and_then(Value::as_object_mut) {
+            fields.entry(key).or_insert(default);
+        }
+    }
+    config
+}
+
 fn settings(caller: &Caller, before: &Value, after: &Value, out: &mut Vec<NewEntry>) {
     let collect = |config: &Value| {
+        let config = with_omitted_sections(config);
         let mut found = BTreeMap::new();
         for (key, value) in config.as_object().into_iter().flatten() {
             if !NOT_SETTINGS.contains(&key.as_str()) {
@@ -363,16 +413,86 @@ mod tests {
             summary(&entries),
             [
                 ("camera_changed", "cam-1".to_owned()),
-                // The exports section is written only once something in it
-                // differs from the default, so its other value appears too.
-                ("setting_changed", "exports.keep_days".to_owned()),
                 ("setting_changed", "exports.watermark.enabled".to_owned()),
-                ("setting_changed", "exports.watermark.opacity".to_owned()),
-                ("setting_changed", "exports.watermark.position".to_owned()),
             ]
         );
         assert_eq!(entries[0].details["changed"]["watermark"]["new"], "off");
-        assert_eq!(entries[2].details["new"], true);
+        assert_eq!(entries[1].details["old"], false);
+        assert_eq!(entries[1].details["new"], true);
+    }
+
+    /// Regression: the first watermark change wrote the `exports` section,
+    /// which a configuration leaves out while it is at its defaults, and the
+    /// other values in it (`exports.keep_days` and the watermark's corner
+    /// and opacity) were logged as changed from nothing.
+    #[test]
+    fn a_section_first_written_logs_only_what_changed_in_it() {
+        let before = AppConfig::default();
+        assert!(
+            json_of(&before).get("exports").is_none(),
+            "the section is left out while it is at its defaults"
+        );
+        let mut after = before.clone();
+        after.exports.watermark.enabled = true;
+        let entries = entries(&caller(), &json_of(&before), &json_of(&after));
+        assert_eq!(
+            summary(&entries),
+            [("setting_changed", "exports.watermark.enabled".to_owned())]
+        );
+        // And back: the section is left out again, nothing else changed.
+        let back = super::entries(&caller(), &json_of(&after), &json_of(&before));
+        assert_eq!(
+            summary(&back),
+            [("setting_changed", "exports.watermark.enabled".to_owned())]
+        );
+        assert_eq!(back[0].details["new"], false);
+
+        // Other sections left out at their defaults behave the same.
+        let mut archived = before.clone();
+        archived.recording.archive.enabled = true;
+        let archive_entries = super::entries(&caller(), &json_of(&before), &json_of(&archived));
+        assert_eq!(
+            summary(&archive_entries),
+            [("setting_changed", "recording.archive.enabled".to_owned())]
+        );
+    }
+
+    /// Filling in the defaults hides nothing: a real `keep_days` change is
+    /// still logged, with its real old and new values, whether the section
+    /// appears, disappears or stays.
+    #[test]
+    fn real_keep_days_changes_are_still_logged() {
+        let default = AppConfig::default();
+        let mut kept = default.clone();
+        kept.exports.keep_days = 30;
+        let mut kept_and_marked = kept.clone();
+        kept_and_marked.exports.watermark.enabled = true;
+        let mut marked = default.clone();
+        marked.exports.watermark.enabled = true;
+
+        for (before, after, old, new) in [
+            (&default, &kept, 0, 30),
+            (&kept, &default, 30, 0),
+            (&kept_and_marked, &marked, 30, 0),
+            (&marked, &kept_and_marked, 0, 30),
+        ] {
+            let entries = entries(&caller(), &json_of(before), &json_of(after));
+            assert_eq!(
+                summary(&entries),
+                [("setting_changed", "exports.keep_days".to_owned())]
+            );
+            assert_eq!(entries[0].details["old"], old);
+            assert_eq!(entries[0].details["new"], new);
+        }
+        // Both at once: both logged.
+        let entries = entries(&caller(), &json_of(&default), &json_of(&kept_and_marked));
+        assert_eq!(
+            summary(&entries),
+            [
+                ("setting_changed", "exports.keep_days".to_owned()),
+                ("setting_changed", "exports.watermark.enabled".to_owned()),
+            ]
+        );
     }
 
     #[test]
@@ -396,8 +516,9 @@ mod tests {
             .iter()
             .find(|e| e.target == "mqtt.password")
             .unwrap();
-        // A default MQTT section is not saved: there was no password.
-        assert_eq!(password.details, json!({"old": null, "new": "[redacted]"}));
+        // A default MQTT section is not saved: it is compared as its
+        // defaults, an empty password.
+        assert_eq!(password.details, json!({"old": "", "new": "[redacted]"}));
         let host = entries.iter().find(|e| e.target == "mqtt.host").unwrap();
         assert_eq!(host.details["new"], "broker.local");
     }

@@ -27,7 +27,12 @@
 //!   sound itself arrives over the live view room, never through this relay;
 //! * event lists say whether a picture was saved (`has_image`), never its file;
 //! * analytics plugins (`plugins.*`, sealed: their addresses are local) are
-//!   managed as on the desktop's Plugins tab.
+//!   managed as on the desktop's Plugins tab;
+//! * a camera's export watermark choice is changed only by a portal owner or
+//!   admin, as the relay vouches (`_portal_viewer`, from the request's
+//!   `requester`, never from the browser's sealed input); the audit log
+//!   names that portal user. The recorder's own watermark setting
+//!   (`exports`) is not reachable.
 
 use std::sync::Arc;
 
@@ -65,6 +70,20 @@ fn portal_manager(params: &Map<String, Value>) -> bool {
             .and_then(Value::as_str),
         Some("owner" | "admin")
     )
+}
+
+/// Who a portal request is from in the audit log: the portal user the relay
+/// names (`portal:<user id>`), or the portal itself when it names nobody.
+fn portal_caller(params: &Map<String, Value>) -> crate::audit::Caller {
+    params
+        .get("_portal_viewer")
+        .and_then(|viewer| viewer.get("id"))
+        .and_then(Value::as_str)
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        .map_or_else(
+            crate::audit::Caller::portal,
+            crate::audit::Caller::portal_user,
+        )
 }
 
 /// Why a camera's data is not relayed.
@@ -471,12 +490,18 @@ impl RemoteConfig {
     async fn call(&self, method: &str, params: Value) -> Outcome {
         // Named `portal` in the audit log: the portal's requests carry no
         // local account.
+        self.call_as(method, params, &crate::audit::Caller::portal())
+            .await
+    }
+
+    /// [`Self::call`], named `caller` in the audit log.
+    async fn call_as(&self, method: &str, params: Value, caller: &crate::audit::Caller) -> Outcome {
         let response = self
             .rpc
             .dispatch_as(
                 &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
                 IpcTransport::Protected,
-                &crate::audit::Caller::portal(),
+                caller,
             )
             .await;
         match response.get("error") {
@@ -740,6 +765,8 @@ impl RemoteConfig {
             crate::onvif_events::validate_settings(motion)?;
         }
         let mut camera = params.clone();
+        // Who asked is the relay's word, never a camera field.
+        camera.remove("_portal_viewer");
         if !camera.contains_key("id") {
             camera.insert("id".into(), uuid::Uuid::new_v4().to_string().into());
         }
@@ -754,8 +781,8 @@ impl RemoteConfig {
         if privacy_masks(&camera) != Value::Null {
             return Err(not_remote("Privacy masks"));
         }
-        if watermark_choice(&camera) != Value::Null {
-            return Err(not_remote(EXPORT_WATERMARK));
+        if watermark_choice(&camera) != Value::Null && !portal_manager(params) {
+            return Err(WATERMARK_MANAGERS_ONLY.into());
         }
         for (key, default) in [
             ("notes", json!("")),
@@ -768,7 +795,8 @@ impl RemoteConfig {
             camera.entry(key).or_insert(default);
         }
         Ok(redact(
-            self.call("camera.add", Value::Object(camera)).await?,
+            self.call_as("camera.add", Value::Object(camera), &portal_caller(params))
+                .await?,
         ))
     }
 
@@ -795,7 +823,10 @@ impl RemoteConfig {
             serde_json::to_value(camera).map_err(|e| e.to_string())?
         };
         let mut camera = current.as_object().cloned().unwrap_or_default();
-        let mut changes = Value::Object(params.clone());
+        let mut changes = params.clone();
+        // Who asked is the relay's word, never a camera field.
+        changes.remove("_portal_viewer");
+        let mut changes = Value::Object(changes);
         crate::camera_credentials::preserve_url_credentials(&current, &mut changes);
         let changes = changes
             .as_object()
@@ -844,14 +875,22 @@ impl RemoteConfig {
         if privacy_masks(&camera) != privacy_masks(current.as_object().unwrap_or(&Map::new())) {
             return Err(not_remote("Privacy masks"));
         }
-        // And whether its exports and snapshots are watermarked: the portal
-        // could otherwise leave the watermark out of its own exports.
+        // Whether its exports and snapshots are watermarked: changed only by
+        // a portal owner or admin, as the relay vouches (anyone else could
+        // otherwise leave the watermark out of the portal's own exports).
         if watermark_choice(&camera) != watermark_choice(current.as_object().unwrap_or(&Map::new()))
+            && !portal_manager(params)
         {
-            return Err(not_remote(EXPORT_WATERMARK));
+            return Err(WATERMARK_MANAGERS_ONLY.into());
         }
+        // The audit log names the portal user the relay names.
         Ok(redact(
-            self.call("camera.update", Value::Object(camera)).await?,
+            self.call_as(
+                "camera.update",
+                Value::Object(camera),
+                &portal_caller(params),
+            )
+            .await?,
         ))
     }
 }
@@ -1076,7 +1115,7 @@ fn privacy_masks(camera: &Map<String, Value>) -> Value {
 }
 /// A camera's own export watermark choice (`watermark`): Null when it
 /// follows the recorder (absent or `inherit`). Set on the recorder's desktop
-/// only, by an administrator, like privacy masks.
+/// by an administrator, or from the portal by its owners and admins.
 fn watermark_choice(camera: &Map<String, Value>) -> Value {
     camera
         .get("watermark")
@@ -1085,7 +1124,10 @@ fn watermark_choice(camera: &Map<String, Value>) -> Value {
         .unwrap_or(Value::Null)
 }
 
-const EXPORT_WATERMARK: &str = "A camera's export watermark";
+/// Why a portal request changing a camera's watermark choice was refused:
+/// the relay did not name an owner or admin as who sent it (a viewer, or a
+/// portal that does not say who asked).
+const WATERMARK_MANAGERS_ONLY: &str = "Only an owner or admin of this recorder in NeuroWatch Cloud can change a camera's export watermark from the web portal";
 
 /// A camera's `rtsps://` certificate trust (`tls`: its pin, and skipping the
 /// check) is set on the recorder's own desktop only: a portal request turning
@@ -1862,11 +1904,54 @@ mod tests {
         assert_eq!(stored.len(), 1);
     }
 
-    /// The portal could otherwise switch the watermark off for a camera and
-    /// export it without one.
-    #[tokio::test]
-    async fn the_portal_cannot_change_a_cameras_export_watermark() {
-        let (remote, state, path) = remote("watermark");
+    const PORTAL_USER_ID: &str = "2b9e4c1a-6f0d-4a52-9d3e-7c1b0a8f5e21";
+
+    /// `params` as the relay hands them on when its `requester` names a
+    /// portal user of `role` (`run_remote_request`).
+    fn from_portal_user(role: &str, mut params: Value) -> Value {
+        params.set(
+            "_portal_viewer",
+            json!({"id": PORTAL_USER_ID, "tenant_id": "6a1f0e2d-3c4b-4d5e-8f70-91a2b3c4d5e6", "role": role}),
+        );
+        params
+    }
+
+    /// `params` as the relay hands them on when it names nobody.
+    fn from_nobody(mut params: Value) -> Value {
+        params.set("_portal_viewer", Value::Null);
+        params
+    }
+
+    /// The audit log so far, oldest first.
+    async fn audit_entries(state: &Arc<RwLock<AppState>>) -> Vec<crate::audit::AuditRecord> {
+        let (audit, db) = {
+            let st = state.read().await;
+            (Arc::clone(&st.audit), Arc::clone(&st.db))
+        };
+        audit.flush().await;
+        let mut entries = crate::audit::store::list(
+            &db.lock().unwrap(),
+            &crate::audit::store::Filter {
+                limit: 200,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        entries.reverse();
+        entries
+    }
+
+    /// A recorder with one portal camera whose watermark choice is `mode`.
+    async fn with_camera(
+        name: &str,
+        mode: nw_core::camera::WatermarkMode,
+    ) -> (
+        RemoteConfig,
+        Arc<RwLock<AppState>>,
+        std::path::PathBuf,
+        Value,
+    ) {
+        let (remote, state, path) = remote(name);
         let id = remote
             .execute(
                 "camera.add",
@@ -1875,47 +1960,218 @@ mod tests {
             .await
             .expect("camera added")["id"]
             .clone();
-        state.write().await.config.cameras[0].watermark = nw_core::camera::WatermarkMode::On;
-        let renamed = remote
-            .execute("camera.update", &json!({"id": id, "name": "Back yard"}))
-            .await;
-        let unchanged = remote
-            .execute("camera.update", &json!({"id": id, "watermark": "on"}))
-            .await;
-        let off = remote
-            .execute("camera.update", &json!({"id": id, "watermark": "off"}))
-            .await;
-        let inherit = remote
-            .execute("camera.update", &json!({"id": id, "watermark": "inherit"}))
-            .await;
-        let added_off = remote
+        state.write().await.config.cameras[0].watermark = mode;
+        (remote, state, path, id)
+    }
+
+    /// A portal owner or admin, as the relay names them, changes a camera's
+    /// watermark choice; the audit log names that portal user, from the cloud.
+    #[tokio::test]
+    async fn a_portal_owner_or_admin_changes_a_cameras_export_watermark() {
+        use nw_core::camera::WatermarkMode;
+        let (remote, state, path, id) = with_camera("watermark-admin", WatermarkMode::On).await;
+
+        let by_admin = remote
             .execute(
-                "camera.add",
-                &json!({"name": "Gate", "url": "rtsp://cam.invalid/2", "watermark": "off"}),
+                "camera.update",
+                &from_portal_user("admin", json!({"id": id, "watermark": "off"})),
             )
             .await;
-        let added_inherit = remote
+        let after_admin = state.read().await.config.cameras[0].watermark;
+        let by_owner = remote
+            .execute(
+                "camera.update",
+                &from_portal_user("owner", json!({"id": id, "watermark": "inherit"})),
+            )
+            .await;
+        let after_owner = state.read().await.config.cameras[0].watermark;
+        let added = remote
             .execute(
                 "camera.add",
-                &json!({"name": "Door", "url": "rtsp://cam.invalid/3", "watermark": "inherit"}),
+                &from_portal_user(
+                    "admin",
+                    json!({"name": "Gate", "url": "rtsp://cam.invalid/2", "watermark": "on"}),
+                ),
             )
             .await;
         let stored = state.read().await.config.cameras.clone();
+        let entries = audit_entries(&state).await;
         done(&state, &path).await;
 
-        assert_eq!(renamed.expect("renamed")["name"], "Back yard");
-        assert!(unchanged.is_ok(), "{unchanged:?}");
-        for refused in [off, inherit, added_off] {
-            assert!(
-                refused
-                    .as_ref()
-                    .is_err_and(|e| e.contains("export watermark cannot be changed")),
-                "{refused:?}"
+        assert!(by_admin.is_ok(), "{by_admin:?}");
+        assert_eq!(after_admin, WatermarkMode::Off);
+        assert!(by_owner.is_ok(), "{by_owner:?}");
+        assert_eq!(after_owner, WatermarkMode::Inherit);
+        assert!(added.is_ok(), "{added:?}");
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[1].watermark, WatermarkMode::On);
+
+        let actor = format!("portal:{PORTAL_USER_ID}");
+        let by_user: Vec<(String, Value)> = entries
+            .iter()
+            .filter(|e| e.actor == actor)
+            .map(|e| {
+                assert_eq!(e.source, "cloud");
+                assert_eq!(e.result, "ok");
+                (
+                    e.action.clone(),
+                    serde_json::from_str::<Value>(&e.details).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(by_user.len(), 3, "{by_user:?}");
+        assert_eq!(by_user[0].0, "camera_changed");
+        assert_eq!(
+            by_user[0].1["changed"]["watermark"],
+            json!({"old": "on", "new": "off"})
+        );
+        assert_eq!(by_user[1].0, "camera_changed");
+        assert_eq!(
+            by_user[1].1["changed"]["watermark"],
+            json!({"old": "off", "new": null})
+        );
+        assert_eq!(by_user[2].0, "camera_added");
+        assert_eq!(by_user[2].1["fields"]["watermark"], "on");
+    }
+
+    /// Anyone else (a viewer, an operator, a request the relay names nobody
+    /// for, a role the browser sealed itself) could otherwise switch the
+    /// watermark off for a camera and export it without one. The camera is
+    /// left as it was and nothing is logged as changed.
+    #[tokio::test]
+    async fn only_a_portal_owner_or_admin_changes_a_cameras_export_watermark() {
+        use nw_core::camera::WatermarkMode;
+        let (remote, state, path, id) = with_camera("watermark-refused", WatermarkMode::On).await;
+        let logged_before = audit_entries(&state).await.len();
+
+        let mut refused = Vec::new();
+        let requesters: [&dyn Fn(Value) -> Value; 6] = [
+            &|params| params,
+            &from_nobody,
+            &|params| from_portal_user("viewer", params),
+            &|params| from_portal_user("operator", params),
+            &|params| from_portal_user("", params),
+            &|mut params| {
+                params.set("_portal_viewer", json!("admin"));
+                params
+            },
+        ];
+        for with in requesters {
+            for (method, params) in [
+                ("camera.update", json!({"id": id, "watermark": "off"})),
+                ("camera.update", json!({"id": id, "watermark": "inherit"})),
+                (
+                    "camera.update",
+                    json!({"id": id, "name": "Back yard", "watermark": "off"}),
+                ),
+                (
+                    "camera.add",
+                    json!({"name": "Gate", "url": "rtsp://cam.invalid/2", "watermark": "off"}),
+                ),
+            ] {
+                refused.push(remote.execute(method, &with(params)).await);
+            }
+        }
+        let stored = state.read().await.config.cameras.clone();
+        let logged_after = audit_entries(&state).await.len();
+        done(&state, &path).await;
+
+        assert_eq!(refused.len(), 24);
+        for refusal in &refused {
+            assert_eq!(
+                refusal.as_ref().unwrap_err(),
+                WATERMARK_MANAGERS_ONLY,
+                "{refusal:?}"
             );
         }
-        assert!(added_inherit.is_ok(), "{added_inherit:?}");
-        assert_eq!(stored[0].watermark, nw_core::camera::WatermarkMode::On);
-        assert_eq!(stored.len(), 2);
+        assert_eq!(stored.len(), 1, "no camera added");
+        assert_eq!(stored[0].watermark, WatermarkMode::On);
+        assert_eq!(stored[0].name, "Yard", "a refused edit changes nothing");
+        assert_eq!(logged_after, logged_before, "nothing logged as changed");
+    }
+
+    /// Editing a camera's other settings from the portal keeps its watermark
+    /// choice, whoever asks (a portal that does not know the watermark
+    /// leaves it out, or sends it back as it read it).
+    #[tokio::test]
+    async fn a_portal_edit_of_other_settings_keeps_the_cameras_export_watermark() {
+        use nw_core::camera::WatermarkMode;
+        for mode in [WatermarkMode::On, WatermarkMode::Off] {
+            let (remote, state, path, id) = with_camera("watermark-kept", mode).await;
+            let listed = remote.execute("camera.list", &json!({})).await.unwrap();
+            let as_listed = listed
+                .as_array()
+                .or_else(|| listed.get("cameras").and_then(Value::as_array))
+                .and_then(|cameras| cameras.first())
+                .and_then(|camera| camera.get("watermark"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let requesters: [&dyn Fn(Value) -> Value; 5] = [
+                &|params| params,
+                &from_nobody,
+                &|params| from_portal_user("viewer", params),
+                &|params| from_portal_user("operator", params),
+                &|params| from_portal_user("admin", params),
+            ];
+            let mut edits = Vec::new();
+            for (n, with) in requesters.into_iter().enumerate() {
+                edits.push(
+                    remote
+                        .execute(
+                            "camera.update",
+                            &with(json!({"id": id, "name": format!("Yard {n}")})),
+                        )
+                        .await,
+                );
+                edits.push(
+                    remote
+                        .execute(
+                            "camera.update",
+                            &with(json!({"id": id, "notes": format!("gate {n}"), "watermark": as_listed})),
+                        )
+                        .await,
+                );
+            }
+            let stored = state.read().await.config.cameras.clone();
+            let entries = audit_entries(&state).await;
+            done(&state, &path).await;
+
+            for edit in &edits {
+                assert!(edit.is_ok(), "{edit:?}");
+            }
+            assert_eq!(stored[0].name, "Yard 4");
+            assert_eq!(stored[0].watermark, mode, "kept as it was");
+            assert!(
+                !serde_json::to_string(&stored)
+                    .unwrap()
+                    .contains("_portal_viewer"),
+                "who asked is never stored with a camera"
+            );
+            assert!(
+                entries.iter().all(|e| !e.details.contains("\"watermark\"")),
+                "{entries:?}"
+            );
+        }
+    }
+
+    /// The recorder's own watermark setting stays on its desktop.
+    #[tokio::test]
+    async fn the_portal_cannot_change_the_recorders_watermark_setting() {
+        let (remote, state, path) = remote("watermark-recorder");
+        let by_admin = remote
+            .execute(
+                "config.set",
+                &json!({"exports": {"watermark": {"enabled": true}}}),
+            )
+            .await;
+        let enabled = state.read().await.config.exports.watermark.enabled;
+        done(&state, &path).await;
+
+        assert_eq!(
+            by_admin.unwrap_err(),
+            "exports cannot be changed from the web portal"
+        );
+        assert!(!enabled);
     }
 
     #[tokio::test]
