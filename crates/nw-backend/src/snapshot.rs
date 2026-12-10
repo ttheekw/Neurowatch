@@ -99,8 +99,13 @@ impl KeyframeSink for SnapshotService {
 }
 /// Whether a picture of `camera` is taken from its shared connection. A
 /// camera with privacy masks always is (only that connection masks it); one
-/// whose source cannot be shared is not captured at all.
-fn shared_capture(camera: &nw_core::camera::CameraConfig) -> Result<bool, String> {
+/// whose source cannot be shared is not captured at all. A recorded USB
+/// camera that connection encodes is too: its device takes one reader at a
+/// time.
+fn shared_capture(
+    streams: &crate::streams::StreamHubs,
+    camera: &nw_core::camera::CameraConfig,
+) -> Result<bool, String> {
     if camera.is_masked() {
         return if crate::streams::shareable(camera) {
             Ok(true)
@@ -108,7 +113,10 @@ fn shared_capture(camera: &nw_core::camera::CameraConfig) -> Result<bool, String
             Err(crate::pipeline::UNMASKABLE_SOURCE.into())
         };
     }
-    Ok(crate::streams::enabled() && crate::pipeline::builder::shared_view_supported(&camera.url))
+    Ok(
+        (crate::streams::enabled() && crate::pipeline::builder::shared_view_supported(&camera.url))
+            || streams.encodes_capture(camera),
+    )
 }
 
 impl SnapshotService {
@@ -137,7 +145,7 @@ impl SnapshotService {
         &self,
         camera: nw_core::camera::CameraConfig,
     ) -> Result<Picture, String> {
-        let shared = shared_capture(&camera)?;
+        let shared = shared_capture(&self.streams, &camera)?;
         self.capture_from(camera, shared).await
     }
 
@@ -161,7 +169,7 @@ impl SnapshotService {
         camera: nw_core::camera::CameraConfig,
         min_us: i64,
     ) -> Result<(Vec<u8>, Option<i64>), String> {
-        let shared = shared_capture(&camera)?;
+        let shared = shared_capture(&self.streams, &camera)?;
         self.capture_inner(camera, shared, Some(min_us))
             .await
             .map(|(picture, time)| (picture.jpeg, time))
@@ -466,15 +474,49 @@ mod tests {
 
     #[test]
     fn a_masked_camera_is_only_captured_from_its_shared_connection() {
+        let streams = crate::streams::StreamHubs::default();
         let mut file = nw_core::camera::CameraConfig::new("Cam", "http://cam.invalid/video.mjpg");
-        assert_eq!(shared_capture(&file), Ok(false), "HTTP: its own connection");
+        assert_eq!(
+            shared_capture(&streams, &file),
+            Ok(false),
+            "HTTP: its own connection"
+        );
         file.privacy_masks = vec![nw_core::privacy::PrivacyMask::rect(0.0, 0.0, 0.5, 0.5)];
-        assert_eq!(shared_capture(&file), Ok(true), "masked: the shared one");
+        assert_eq!(
+            shared_capture(&streams, &file),
+            Ok(true),
+            "masked: the shared one"
+        );
         let mut device = nw_core::camera::CameraConfig::new("Cam", "/dev/video0");
         device.privacy_masks = file.privacy_masks.clone();
         assert_eq!(
-            shared_capture(&device),
+            shared_capture(&streams, &device),
             Err(crate::pipeline::UNMASKABLE_SOURCE.to_owned())
+        );
+    }
+
+    /// A recorded USB camera its shared connection encodes is captured
+    /// there (its device takes one reader at a time); otherwise from the
+    /// device, as before.
+    #[test]
+    fn a_usb_camera_is_captured_where_it_is_encoded() {
+        let streams = crate::streams::StreamHubs::default();
+        let camera = crate::streams::local::testing::camera();
+        assert_eq!(
+            shared_capture(&streams, &camera),
+            Ok(false),
+            "not recorded: the device"
+        );
+        streams.set_capture_recorded(&camera.id, true);
+        assert_eq!(
+            shared_capture(&streams, &camera),
+            Ok(crate::streams::local::hardware_encoder_installed())
+        );
+        crate::streams::local::give_up(&camera.url);
+        assert_eq!(
+            shared_capture(&streams, &camera),
+            Ok(false),
+            "given up: the device"
         );
     }
 

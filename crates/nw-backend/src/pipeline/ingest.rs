@@ -1580,6 +1580,105 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A USB camera is recorded: its shared connection encodes the pictures
+    /// its device sends (raw YUY2 or NV12, MJPEG, H.264), and the recorded
+    /// files hold those pictures, decodable from the first one of the first
+    /// file, placed when recording started. A live test source stands in
+    /// for the device; the encoder is `x264enc` where installed, else
+    /// `vp8enc` (a test computer may have no hardware encoder; the product
+    /// only uses hardware ones). If every encoder then stops working, the
+    /// recorder does not end: it goes on, saying why it does not record.
+    #[test]
+    fn a_usb_camera_is_recorded_from_its_first_pictures() {
+        use crate::streams::local::testing;
+        gstreamer::init().unwrap();
+        let Some(chain) = testing::encoder_chain() else {
+            eprintln!("skipping: neither x264enc nor vp8enc is installed");
+            return;
+        };
+        for (form, stand_in) in testing::stand_ins() {
+            let camera = testing::camera();
+            let dir = recordings_dir("usb");
+            let hubs = Arc::new(
+                crate::streams::StreamHubs::default()
+                    .with_mask_encoder(chain)
+                    .with_capture_source(&stand_in),
+            );
+            // As `AppState` notes it for a USB camera given a folder.
+            hubs.set_capture_recorded(&camera.id, true);
+            let health = Arc::new(HealthCounters::default());
+            let started_ms = builder_now_ms();
+            let recorder = start(
+                |s| {
+                    s.with_recording(dir.to_string_lossy().into(), 1)
+                        .with_stream_hubs(Arc::clone(&hubs))
+                        .with_health_counters(Arc::clone(&health))
+                },
+                camera.clone(),
+            );
+            assert!(
+                wait_until(Duration::from_secs(20), || health.recording.written() > 50),
+                "{form}: the USB camera is recorded (status {:?})",
+                recorder.states.borrow().as_str()
+            );
+            assert_eq!(
+                recorder.states.borrow().as_str(),
+                "recording_ready",
+                "{form}"
+            );
+            assert_eq!(hubs.open_count(), 1, "{form}: one reader of the device");
+
+            // Every encoder stops working: the recording says so and the
+            // recorder goes on (the camera may still be shown live).
+            crate::streams::local::give_up(&camera.url);
+            assert!(hubs.reconnect(&camera, "test"));
+            assert!(
+                wait_until(Duration::from_secs(10), || hubs.open_count() == 0),
+                "{form}: the connection closes"
+            );
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(!recorder.task.is_finished(), "{form}: the recorder goes on");
+            assert_ne!(
+                recorder.states.borrow().as_str(),
+                "recording_ready",
+                "{form}"
+            );
+            recorder.stop.send(true).unwrap();
+            recorder.task.join().unwrap();
+            hubs.shutdown();
+
+            let files = recorded_files(&dir);
+            assert!(!files.is_empty(), "{form}: a recording was written");
+            let (codec, pictures, size) = recorded_luma(&files[0], 25);
+            eprintln!(
+                "{form}: {} files, the first one {codec} {size:?}, {} pictures checked",
+                files.len(),
+                pictures.len()
+            );
+            assert_eq!(size, (320, 240), "{form}");
+            assert!(pictures.len() >= 10, "{form}: the first file plays");
+            for (index, picture) in pictures.iter().enumerate() {
+                let mean =
+                    picture.iter().map(|&y| u64::from(y)).sum::<u64>() / picture.len() as u64;
+                assert!(
+                    mean >= 200,
+                    "{form}: picture {index} is the camera's (white), mean luma {mean}"
+                );
+            }
+            let name = files[0].file_name().unwrap().to_string_lossy().to_string();
+            let epoch_ms: i64 = name
+                .strip_prefix(&format!("{}_", camera.id))
+                .and_then(|rest| rest.split('_').next())
+                .and_then(|epoch| epoch.parse().ok())
+                .expect("{camera}_{epoch}_{run}_{fragment}.mkv");
+            assert!(
+                (started_ms..started_ms + 5000).contains(&epoch_ms),
+                "{form}: the first file starts when recording started: {epoch_ms} vs {started_ms}"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     /// A camera is being recorded and its keyframes stop while video keeps
     /// arriving: its connection fails with the reason within the keyframe
     /// limit, and it no longer reads "recording_ready".

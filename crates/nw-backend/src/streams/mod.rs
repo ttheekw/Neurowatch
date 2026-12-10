@@ -14,7 +14,8 @@
 //! analysis and, only for a browser session that asked and an H.265 stream,
 //! [`transcode`] (see the performance rules in `CLAUDE.md`). The one
 //! exception is a camera with privacy masks: its connection decodes, masks
-//! and encodes again ([`privacy`]), so nothing unmasked ever leaves it.
+//! and encodes again ([`privacy`]), so nothing unmasked ever leaves it. A USB
+//! camera's connection encodes its raw pictures ([`local`]).
 //!
 //! Subscribers so far: the recorder (`pipeline::ingest`), and through
 //! [`crate::app_state::AppState::subscribe_stream`] extensions (the cloud's
@@ -28,6 +29,7 @@ pub(crate) mod decoded;
 pub mod diagnostics;
 pub mod feed;
 pub mod frames;
+pub mod local;
 pub mod privacy;
 pub mod queue;
 mod rates;
@@ -37,7 +39,7 @@ mod source;
 pub(crate) mod testing;
 pub mod transcode;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -56,9 +58,11 @@ pub fn enabled() -> bool {
 
 /// Whether `camera`'s media goes through its shared connection: always for
 /// a camera with privacy masks, which only that connection blacks out
-/// ([`privacy`]), whatever `NW_STREAM_HUB` says; else [`enabled`].
+/// ([`privacy`]), and for a USB camera, whose raw pictures only that
+/// connection encodes ([`local`]), whatever `NW_STREAM_HUB` says; else
+/// [`enabled`].
 pub fn enabled_for(camera: &CameraConfig) -> bool {
-    camera.is_masked() || enabled()
+    camera.is_masked() || local::is_device(camera) || enabled()
 }
 
 /// Whether `camera`'s source can be shared (it has compressed video).
@@ -223,6 +227,10 @@ pub struct Hub {
     /// hardware encoder ([`StreamHubs::with_mask_encoder`]).
     #[cfg(test)]
     mask_encoder: Option<String>,
+    /// Tests: what stands in for a USB camera's device
+    /// ([`StreamHubs::with_capture_source`]).
+    #[cfg(test)]
+    capture_source: Option<String>,
 }
 
 /// A hub whose thread did not pass its loop for this long is stuck (its
@@ -331,10 +339,31 @@ impl Hub {
     }
 
     fn close_now(&self) {
+        self.close_with(None);
+    }
+
+    /// Close now, saying why to its subscribers (`reason` in its state).
+    fn close_with(&self, reason: Option<String>) {
         self.closed.store(true, Ordering::SeqCst);
         lock(&self.core).close();
         let failures = lock(&self.state).failures;
-        self.set_state(Phase::Closed, failures, None, false);
+        self.set_state(Phase::Closed, failures, reason, false);
+    }
+
+    /// A USB camera whose every encoder failed ([`local`]): leave the
+    /// registry and close with `reason`. A later subscriber gets a new hub,
+    /// which closes the same way.
+    fn give_up(self: &Arc<Self>, reason: String) {
+        if let Some(registry) = self.registry.upgrade() {
+            let mut hubs = lock(&registry);
+            if hubs
+                .get(&self.key)
+                .is_some_and(|hub| Arc::ptr_eq(hub, self))
+            {
+                hubs.remove(&self.key);
+            }
+        }
+        self.close_with(Some(reason));
     }
 }
 
@@ -398,9 +427,16 @@ pub struct StreamHubs {
     /// set ([`StreamHubs::set_privacy_masks`]). Every subscription uses
     /// these, whatever copy of the camera's settings its subscriber holds.
     masks: Arc<Mutex<HashMap<String, Vec<nw_core::privacy::PrivacyMask>>>>,
+    /// USB cameras being recorded, by camera id
+    /// ([`StreamHubs::set_capture_recorded`]): only these are encoded on
+    /// their shared connection.
+    recorded_captures: Arc<Mutex<HashSet<String>>>,
     /// Instead of a hardware encoder for masked cameras (tests).
     #[cfg(test)]
     mask_encoder: Option<String>,
+    /// Instead of a USB camera's device (tests).
+    #[cfg(test)]
+    capture_source: Option<String>,
 }
 
 impl StreamHubs {
@@ -599,6 +635,8 @@ impl StreamHubs {
                     failed_encoders: Mutex::default(),
                     #[cfg(test)]
                     mask_encoder: self.mask_encoder.clone(),
+                    #[cfg(test)]
+                    capture_source: self.capture_source.clone(),
                 });
                 let runner = Arc::clone(&hub);
                 std::thread::Builder::new()
@@ -638,7 +676,7 @@ impl StreamHubs {
         self
     }
 
-    /// Encode masked cameras with `chain` (an encoder named
+    /// Encode masked cameras and USB cameras with `chain` (an encoder named
     /// `hub_mask_enc`, then its parser) instead of a hardware encoder: this
     /// test computer may have none (tests only; the product never uses a
     /// CPU encoder).
@@ -646,6 +684,66 @@ impl StreamHubs {
     pub(crate) fn with_mask_encoder(mut self, chain: &str) -> Self {
         self.mask_encoder = Some(chain.to_owned());
         self
+    }
+
+    /// Read USB cameras from `source` (elements giving raw pictures, e.g.
+    /// `videotestsrc`) instead of their device, which this test computer
+    /// does not have (tests only).
+    #[cfg(test)]
+    pub(crate) fn with_capture_source(mut self, source: &str) -> Self {
+        self.capture_source = Some(source.to_owned());
+        self
+    }
+
+    /// Whether `camera` is a USB camera its shared connection could encode
+    /// ([`local::encodes`]), recorded or not.
+    pub fn capture_encodable(&self, camera: &CameraConfig) -> bool {
+        #[cfg(test)]
+        if self.mask_encoder.is_some() {
+            return local::encodes_with(camera, || true);
+        }
+        local::encodes(camera)
+    }
+
+    /// Whether `camera` is a USB camera that is being recorded and its
+    /// shared connection encodes ([`Self::capture_encodable`]); then
+    /// everything on this computer reads it there. A USB camera that is not
+    /// recorded is read from its device, as before.
+    pub fn encodes_capture(&self, camera: &CameraConfig) -> bool {
+        lock(&self.recorded_captures).contains(&camera.id) && self.capture_encodable(camera)
+    }
+
+    /// Note whether USB camera `camera_id` is being recorded (given a recording
+    /// folder); whether that changed. When it stops being recorded, its open
+    /// connections close at once, so its device is free for the desktop
+    /// view's own pipeline without waiting for a linger.
+    pub fn set_capture_recorded(&self, camera_id: &str, recorded: bool) -> bool {
+        let changed = {
+            let mut recorded_captures = lock(&self.recorded_captures);
+            if recorded {
+                recorded_captures.insert(camera_id.to_owned())
+            } else {
+                recorded_captures.remove(camera_id)
+            }
+        };
+        if changed && !recorded {
+            let open: Vec<Arc<Hub>> = {
+                let mut hubs = lock(&self.hubs);
+                let keys: Vec<SourceKey> = hubs
+                    .iter()
+                    .filter(|(key, hub)| {
+                        key.camera_id == camera_id && local::is_device(&hub.camera)
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                keys.iter().filter_map(|key| hubs.remove(key)).collect()
+            };
+            for hub in open {
+                tracing::info!(cam_id = %camera_id, "USB camera connection closed: it is no longer recorded");
+                hub.close_now();
+            }
+        }
+        changed
     }
 
     /// A shorter keyframe limit than a camera gets (tests).

@@ -24,6 +24,10 @@
 //! Sound never holds up the picture: when a run's sound stops, or sound
 //! appears that the run does not record, a new run starts at the next
 //! keyframe; sound the writer does not take is dropped.
+//!
+//! A USB camera is recorded from the H.264 its shared connection encodes
+//! (`crate::streams::local`). Without an encoder that works, its recording
+//! fails with the reason while the camera itself is checked as before.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -234,7 +238,11 @@ impl IngestSupervisor {
         let Some((storage_path, segment_minutes)) = self.recording.clone() else {
             return failed("not recording".into());
         };
-        if !crate::streams::shareable(&self.source) {
+        if crate::streams::local::is_device(&self.source) {
+            if !self.hubs.encodes_capture(&self.source) {
+                return self.unencodable();
+            }
+        } else if !crate::streams::shareable(&self.source) {
             return failed("this source has no compressed video to record".into());
         }
         let subscription = match self.hubs.subscribe(
@@ -252,7 +260,7 @@ impl IngestSupervisor {
                 Some(first) => first,
                 None => match self.await_keyframe(&subscription, &mut seen) {
                     Some(first) => first,
-                    None => return Attempt::Stopped,
+                    None => return self.after_close(&subscription),
                 },
             };
             match self.record_run(
@@ -262,7 +270,7 @@ impl IngestSupervisor {
                 segment_minutes,
                 &mut seen,
             ) {
-                RunEnd::Stopped => return Attempt::Stopped,
+                RunEnd::Stopped => return self.after_close(&subscription),
                 RunEnd::Discontinuity => {}
                 RunEnd::NewRun { first, why } => {
                     tracing::info!(cam_id = %self.cam_id, why, "Starting new recording files");
@@ -275,6 +283,31 @@ impl IngestSupervisor {
                 RunEnd::Failed(attempt) => return attempt,
             }
         }
+    }
+
+    /// A USB camera that cannot be encoded here: the camera is checked as
+    /// one that is not recorded (it may be shown live), and its recording
+    /// fails with the reason.
+    fn unencodable(&mut self) -> Attempt {
+        match self.check() {
+            Attempt::Healthy => Attempt::RecordingFailed {
+                reason: crate::streams::local::unrecordable(&self.source)
+                    .unwrap_or_else(|| crate::streams::local::NO_ENCODER.to_owned()),
+            },
+            other => other,
+        }
+    }
+
+    /// How a recording ends whose connection closed: stopped, unless a USB
+    /// camera's connection closed because no encoder works for it.
+    fn after_close(&mut self, subscription: &Subscription) -> Attempt {
+        if !self.stopped()
+            && subscription.state().phase == Phase::Closed
+            && subscription.state().reason.as_deref() == Some(crate::streams::local::NO_ENCODER)
+        {
+            return self.unencodable();
+        }
+        Attempt::Stopped
     }
 
     /// Say what is wrong with a recording that does record, or that it is
