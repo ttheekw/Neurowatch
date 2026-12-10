@@ -1153,6 +1153,7 @@ impl RpcHandler {
                 "local_all_cameras": cfg.recording.local_all_cameras,
                 "disk_threshold_percent": cfg.recording.disk_threshold_percent,
                 "archive": cfg.recording.archive,
+                "failover_path": cfg.recording.failover_path.clone().unwrap_or_default(),
             },
             "debug": {
                 "gst_log": cfg.debug.gst_log,

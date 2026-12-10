@@ -248,3 +248,55 @@ fn a_detector_that_reported_nothing_for_a_day_is_noticed() {
     event("object", "cam", now - 3_600_000);
     assert!(detector_reported(&conn, "cam", now - day));
 }
+
+/// Recordings in the failover folder (`recording::failover`) are cleaned up
+/// on its drive like any recording location's, also while the location
+/// whose cameras failed over is missing. Without a failover folder the same
+/// files are not a cleanup location's and stay.
+#[tokio::test]
+async fn the_failover_folder_is_cleaned_up_while_the_recording_folder_is_missing() {
+    let fixture = Fixture::new();
+    let spare = fixture.root.join("spare");
+    let path = spare
+        .join("cam")
+        .join("2026-12-11")
+        .join("cam_1_0_00000.mkv");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(4).unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(120))
+        .unwrap();
+    {
+        let st = fixture.state.read().await;
+        st.db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO segments(camera_id,start_ts,end_ts,path,size_bytes,tier,timing_exact) \
+                 VALUES('cam',1,1001,?1,4,'local',1)",
+                [path.to_string_lossy()],
+            )
+            .unwrap();
+        let main = PathBuf::from(&st.config.recording.storage_path);
+        st.storage.set(&main, Readiness::Missing("gone".into()));
+    }
+    // Any real drive is over a 1 % threshold.
+    fixture
+        .state
+        .write()
+        .await
+        .config
+        .recording
+        .disk_threshold_percent = 1;
+    let mut retention = Retention::default();
+    retention.run_once(&fixture.state).await;
+    assert!(
+        path.exists() && fixture.indexed(&path).await,
+        "not a cleanup location yet"
+    );
+
+    fixture.state.write().await.config.recording.failover_path =
+        Some(spare.to_string_lossy().into_owned());
+    retention.run_once(&fixture.state).await;
+    assert!(!path.exists(), "deleted by the disk threshold on its drive");
+}

@@ -61,6 +61,7 @@ impl RecordingHandler {
             "recording.set_config" => self.set_config(params).await,
             "recording.archive_status" => self.archive_status().await,
             "recording.use_location" => self.use_location(params).await,
+            "recording.failover_status" => self.failover_status().await,
             _ => Err(RpcError::method_not_found()),
         }
     }
@@ -78,6 +79,75 @@ impl RecordingHandler {
             .await
             .map_err(RpcError::invalid_params)?;
         Ok(json!({"path": path, "ready": true}))
+    }
+
+    /// The failover folder (`recording::failover`): `{configured, path,
+    /// ready, reason?, locations: [{path, reason, since_ms, cameras}]}`.
+    async fn failover_status(&self) -> Result<Value, RpcError> {
+        let st = self.state.read().await;
+        let path = st
+            .config
+            .recording
+            .failover_path
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let configured = !path.is_empty();
+        let root = st.failover_root();
+        let reason = match &root {
+            None if configured => crate::app_state::expand_user_path(&path)
+                .is_absolute()
+                .then(|| {
+                    st.failover_overlap(&crate::app_state::expand_user_path(&path), None, None)
+                })
+                .flatten()
+                .or_else(|| Some("the failover folder must be a full path".to_owned())),
+            None => None,
+            Some(root) => st
+                .storage
+                .status(root)
+                .and_then(|status| status.reason().map(str::to_owned))
+                .or_else(|| st.failover.failover_problem().map(str::to_owned)),
+        };
+        let locations: Vec<Value> = match &root {
+            Some(failover) => st
+                .failover
+                .active()
+                .map(|(main, active)| {
+                    let cameras: Vec<&str> = st
+                        .config
+                        .cameras
+                        .iter()
+                        .filter(|cam| {
+                            st.recording
+                                .recording_storage_path(&cam.id)
+                                .is_some_and(|dir| dir.starts_with(failover))
+                                && (st.camera_storage_root(cam) == *main
+                                    || st.global_storage_root() == *main)
+                        })
+                        .map(|cam| cam.id.as_str())
+                        .collect();
+                    json!({
+                        "path": main.to_string_lossy(),
+                        "reason": active.reason,
+                        "since_ms": active.since_ms,
+                        "cameras": cameras,
+                    })
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let mut result = json!({
+            "configured": configured,
+            "path": path,
+            "ready": configured && reason.is_none(),
+            "locations": locations,
+        });
+        if let (Some(reason), Some(map)) = (reason, result.as_object_mut()) {
+            map.insert("reason".to_owned(), json!(reason));
+        }
+        Ok(result)
     }
 
     async fn archive_status(&self) -> Result<Value, RpcError> {
@@ -1668,5 +1738,56 @@ mod tests {
         assert_eq!(rows[0]["path"], expected_path.as_str());
         assert_eq!(rows[0]["camera_id"], cam.id.as_str());
         assert_eq!(rows[0]["size_bytes"], 8);
+    }
+
+    /// `recording.failover_status` (`recording::failover`): off, ready, and
+    /// which location records to the failover folder, with why and its cameras.
+    #[tokio::test]
+    async fn failover_status_says_whether_it_is_on_ready_and_in_use() {
+        let mut config = AppConfig::default();
+        let base = test_config_path("failover").with_extension("");
+        let (main, spare) = (base.join("main"), base.join("spare"));
+        config.recording.storage_path = main.to_string_lossy().into_owned();
+        let mut cam = camera("fo-cam");
+        cam.recording.local.enabled = true;
+        config.cameras.push(cam.clone());
+        let state = state_with_config(config);
+        let handler = RpcHandler::new(Arc::clone(&state), test_viewer_manager(), test_aggregator());
+
+        let off = rpc(&handler, "recording.failover_status", json!({})).await;
+        assert_eq!(
+            off,
+            json!({"configured": false, "path": "", "ready": false, "locations": []})
+        );
+
+        rpc(
+            &handler,
+            "config.set",
+            json!({"recording": {"failover_path": spare.to_string_lossy()}}),
+        )
+        .await;
+        let ready = rpc(&handler, "recording.failover_status", json!({})).await;
+        assert_eq!(ready["ready"], true, "{ready}");
+        assert_eq!(ready["path"], spare.to_string_lossy().as_ref());
+
+        {
+            let mut st = state.write().await;
+            st.storage.set(
+                &main,
+                crate::storage_guard::Readiness::Missing("main is gone".into()),
+            );
+            st.restart_ingest(&cam);
+        }
+        let active = rpc(&handler, "recording.failover_status", json!({})).await;
+        assert_eq!(
+            active["locations"][0]["path"],
+            main.to_string_lossy().as_ref()
+        );
+        assert_eq!(active["locations"][0]["reason"], "main is gone");
+        assert_eq!(active["locations"][0]["cameras"], json!(["fo-cam"]));
+        assert!(active["locations"][0]["since_ms"].as_i64().unwrap() > 0);
+
+        state.write().await.stop_supervisor(&cam.id);
+        let _ = std::fs::remove_dir_all(base);
     }
 }
