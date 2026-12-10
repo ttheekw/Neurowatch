@@ -102,6 +102,16 @@ Two-step sign-in for local accounts.
   than written without the watermark. A signed export's manifest covers the
   watermarked file and names the watermark. The web portal cannot change a
   camera's watermark choice. See [Export watermark](docs/watermark.md).
+- **Privacy masks.** An administrator can black out parts of a camera's
+  picture (**Edit Camera → Privacy**: rectangles and polygons). Live view,
+  recordings made after the mask was saved, exports, snapshots, the web portal
+  and analytics plugins all get the masked picture. If your camera has privacy
+  masking of its own, use that first: NeuroWatch masks decode, mask and
+  re-encode the video, which uses extra CPU or GPU. See
+  [Privacy masks](docs/privacy-masks.md).
+- **Fixed: a masked camera showed a green picture with hardware decoding.**
+  The masks are now applied to a copy of each decoded picture, so the camera
+  keeps its colours in live view, snapshots and recordings.
 
 ## 0.2.4 (2026-12-05)
 
