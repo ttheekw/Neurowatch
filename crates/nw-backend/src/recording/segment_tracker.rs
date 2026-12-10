@@ -1,7 +1,7 @@
 //! Segment tracker — scans a camera's recording directory and inserts/updates
 //! rows in the `segments` SQLite table.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -83,6 +83,12 @@ fn run_continues_at(
         .then(|| run_epoch_ms.saturating_add(next.saturating_mul(segment_duration_ms)))
 }
 
+/// The most a finished fragment's indexed end may fall short of where the
+/// next fragment of its run starts and still be joined to it
+/// ([`join_run_fragments`]): the same 2 s that cloud coverage and exports
+/// already read as one recording.
+const RUN_JOIN_MS: i64 = 2_000;
+
 /// `timing_exact` values (see the v6 migration).
 const TIMING_PENDING: i64 = 0;
 const TIMING_FROM_FILE: i64 = 1;
@@ -153,6 +159,84 @@ fn note_index_write(written: bool, error: Option<&str>) {
     *failure = (!written).then(|| error.unwrap_or("the index could not be written").to_owned());
 }
 
+/// A run fragment's row as this scan left it.
+struct Indexed {
+    path: String,
+    start_ts: i64,
+    end_ts: Option<i64>,
+    exact: i64,
+}
+
+/// End each finished fragment where the next fragment of its run starts,
+/// when its indexed end falls short of that by at most [`RUN_JOIN_MS`].
+///
+/// `splitmuxsink` loses nothing between a run's files, but the `Duration`
+/// the muxer writes ends at the last picture's start when pictures carry no
+/// duration (a camera whose video has no frame timing): read as the end, it
+/// left one frame interval between every two files (40 ms at 25 fps), drawn
+/// as a gap at each segment boundary on the playback timeline. Rows indexed
+/// that way earlier are corrected on their folder's next scan, without
+/// reading their files again. A larger hole stays: it is not a boundary.
+/// The next fragment is looked for in this folder, then in the index (a run
+/// that crosses midnight writes the next day's files into the next folder).
+fn join_run_fragments(
+    conn: &Connection,
+    cam_id: &str,
+    fragments: &HashMap<(i64, u64, i64), Indexed>,
+) {
+    for (&(run, sequence, fragment), indexed) in fragments {
+        let Some(end_ts) = indexed.end_ts else {
+            continue;
+        };
+        if indexed.exact == TIMING_PENDING {
+            continue;
+        }
+        let Some(next) = fragment.checked_add(1).map(|next| (run, sequence, next)) else {
+            continue;
+        };
+        let next_start = match fragments.get(&next) {
+            Some(next) => Some(next.start_ts),
+            None => indexed_start_of(conn, cam_id, next, end_ts),
+        };
+        let Some(next_start) = next_start else {
+            continue;
+        };
+        if next_start > end_ts && next_start - end_ts <= RUN_JOIN_MS {
+            let _ = conn.execute(
+                "UPDATE segments SET end_ts = ?1 WHERE path = ?2 AND end_ts < ?1",
+                rusqlite::params![next_start, &indexed.path],
+            );
+        }
+    }
+}
+
+/// Where the indexed fragment `wanted` of `cam_id` starts, if it starts
+/// within [`RUN_JOIN_MS`] after `after_ts`.
+fn indexed_start_of(
+    conn: &Connection,
+    cam_id: &str,
+    wanted: (i64, u64, i64),
+    after_ts: i64,
+) -> Option<i64> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT path, start_ts FROM segments WHERE camera_id = ?1 \
+             AND start_ts > ?2 AND start_ts <= ?3 AND local_deleted = 0",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![cam_id, after_ts, after_ts.saturating_add(RUN_JOIN_MS)],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .ok()?;
+    let start = rows.flatten().find_map(|(path, start_ts)| {
+        let name = Path::new(&path).file_name()?.to_str()?;
+        (splitmux_parts(name, cam_id)? == wanted).then_some(start_ts)
+    });
+    start
+}
+
 /// Scan `storage_dir` for `.mkv` files belonging to `cam_id` (named
 /// `{cam_id}_*.mkv`) and ensure each has a row in the `segments` table.
 ///
@@ -209,6 +293,8 @@ pub fn scan_and_record(
 
     let mut not_registered = 0usize;
     let mut last_error: Option<String> = None;
+    // This folder's run fragments as indexed, to join each to the next.
+    let mut fragments: HashMap<(i64, u64, i64), Indexed> = HashMap::new();
     for path in files {
         let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let path_str = path.to_string_lossy().to_string();
@@ -219,15 +305,29 @@ pub fn scan_and_record(
 
         // A finished segment whose timing was read from the file is not
         // read again while it is unchanged: a pass covers days of files.
-        let known: Option<(i64, i64)> = conn
+        let known: Option<(i64, i64, i64, Option<i64>)> = conn
             .query_row(
-                "SELECT COALESCE(size_bytes, -1), timing_exact FROM segments WHERE path = ?1",
+                "SELECT COALESCE(size_bytes, -1), timing_exact, start_ts, end_ts \
+                 FROM segments WHERE path = ?1",
                 [&path_str],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .ok();
-        if matches!(known, Some((size, exact)) if size == size_bytes && exact != TIMING_PENDING) {
-            continue;
+        if let Some((size, exact, start_ts, end_ts)) = known {
+            if size == size_bytes && exact != TIMING_PENDING {
+                if let Some(parts) = splitmux_parts(fname, cam_id) {
+                    fragments.insert(
+                        parts,
+                        Indexed {
+                            path: path_str,
+                            start_ts,
+                            end_ts,
+                            exact,
+                        },
+                    );
+                }
+                continue;
+            }
         }
 
         // An empty segment long untouched holds nothing: a run that failed
@@ -282,6 +382,17 @@ pub fn scan_and_record(
             &present,
         );
 
+        if let Some(parts) = splitmux_parts(fname, cam_id) {
+            fragments.insert(
+                parts,
+                Indexed {
+                    path: path_str.clone(),
+                    start_ts,
+                    end_ts: Some(end_ts),
+                    exact: timing_exact,
+                },
+            );
+        }
         if known.is_some() {
             let _ = conn.execute(
                 "UPDATE segments SET size_bytes = ?1, start_ts = ?2, end_ts = ?3, \
@@ -315,6 +426,7 @@ pub fn scan_and_record(
             }
         }
     }
+    join_run_fragments(&conn, cam_id, &fragments);
     let committed = conn.commit();
     if let Err(e) = &committed {
         last_error = Some(e.to_string());
@@ -856,6 +968,172 @@ pub(crate) mod tests {
             "a folder named before the window but written to now is scanned"
         );
         let _ = fs::remove_dir_all(cam_root.parent().unwrap());
+    }
+
+    /// The head of a finished Matroska segment as `matroskamux` writes it:
+    /// millisecond timestamps, its `Duration` and its first cluster's time.
+    fn finished_segment(path: &std::path::Path, first_ms: u64, duration_ms: f64) {
+        fn el(id: &[u8], body: &[u8]) -> Vec<u8> {
+            let mut out = id.to_vec();
+            out.push(0x80 | u8::try_from(body.len()).expect("short element"));
+            out.extend_from_slice(body);
+            out
+        }
+        let mut info = el(&[0x2A, 0xD7, 0xB1], &[0x0F, 0x42, 0x40]);
+        info.extend(el(&[0x44, 0x89], &duration_ms.to_be_bytes()));
+        let mut segment = el(&[0x15, 0x49, 0xA9, 0x66], &info);
+        segment.extend(el(
+            &[0x1F, 0x43, 0xB6, 0x75],
+            &el(&[0xE7], &first_ms.to_be_bytes()),
+        ));
+        let mut file = el(&[0x1A, 0x45, 0xDF, 0xA3], &el(&[0x42, 0x86], &[1]));
+        file.extend(el(&[0x18, 0x53, 0x80, 0x67], &segment));
+        fs::write(path, file).expect("write segment");
+    }
+
+    fn indexed_times(db: &Arc<Mutex<Connection>>) -> Vec<(i64, i64)> {
+        let conn = db.lock().expect("db lock");
+        let mut stmt = conn
+            .prepare("SELECT start_ts, end_ts FROM segments ORDER BY start_ts")
+            .expect("prepare");
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    }
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("nw-{name}-{now_ns}"));
+        fs::create_dir_all(&dir).expect("create dir");
+        dir
+    }
+
+    /// A camera whose video has no frame timing: its pictures carry no
+    /// duration, so each file's `Duration` stops at its last picture's start,
+    /// one frame (40 ms at 25 fps) before the next file of the run starts.
+    /// Measured on a real recorder; the playback timeline drew a gap at every
+    /// segment boundary of a continuous recording.
+    #[test]
+    fn a_continuous_run_without_frame_timing_is_indexed_without_gaps() {
+        let dir = scratch_dir("segjoin-timing");
+        let cam = "cam-nt";
+        let run: i64 = 1_796_918_439_853;
+        for (fragment, first_ms, duration_ms) in [
+            (0, 0, 59_960.0),
+            (1, 60_000, 59_960.0),
+            (2, 120_000, 20_240.0),
+        ] {
+            finished_segment(
+                &dir.join(format!("{cam}_{run}_0_{fragment:05}.mkv")),
+                first_ms,
+                duration_ms,
+            );
+        }
+        // A real hole inside a run (5 s) and another run: never joined.
+        let other: i64 = run + 600_000;
+        finished_segment(&dir.join(format!("{cam}_{other}_1_00000.mkv")), 0, 55_000.0);
+        finished_segment(
+            &dir.join(format!("{cam}_{other}_1_00001.mkv")),
+            60_000,
+            1_000.0,
+        );
+        let next_run = other + 61_040;
+        finished_segment(
+            &dir.join(format!("{cam}_{next_run}_2_00000.mkv")),
+            0,
+            1_000.0,
+        );
+        let db = segment_db();
+
+        scan_and_record(&db, &cam.to_owned(), &dir, 60_000);
+
+        assert_eq!(
+            indexed_times(&db),
+            vec![
+                (run, run + 60_000),
+                (run + 60_000, run + 120_000),
+                (run + 120_000, run + 140_240), // the run's last file: its own end
+                (other, other + 55_000),        // 5 s missing: a gap
+                (other + 60_000, other + 61_000),
+                (next_run, next_run + 1_000), // another run: not joined
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Recordings indexed before the fix keep their rows, and their files are
+    /// not read again once finished: the next scan corrects their ends.
+    #[test]
+    fn rows_indexed_with_a_short_end_are_corrected_on_the_next_scan() {
+        let dir = scratch_dir("segjoin-existing");
+        let cam = "cam-old";
+        let run: i64 = 1_796_000_000_000;
+        let db = segment_db();
+        for (fragment, first_ms) in [(0u64, 0u64), (1, 60_000), (2, 120_000)] {
+            let path = dir.join(format!("{cam}_{run}_0_{fragment:05}.mkv"));
+            finished_segment(&path, first_ms, 59_933.0);
+            let start = run + first_ms as i64;
+            db.lock()
+                .expect("db lock")
+                .execute(
+                    "INSERT INTO segments (camera_id, start_ts, end_ts, path, size_bytes, \
+                     timing_exact) VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+                    rusqlite::params![
+                        cam,
+                        start,
+                        start + 59_933,
+                        path.to_string_lossy(),
+                        fs::metadata(&path).expect("size").len() as i64
+                    ],
+                )
+                .expect("index as before");
+        }
+
+        scan_and_record(&db, &cam.to_owned(), &dir, 60_000);
+
+        assert_eq!(
+            indexed_times(&db),
+            vec![
+                (run, run + 60_000),
+                (run + 60_000, run + 120_000),
+                (run + 120_000, run + 179_933),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A run that crosses midnight writes its next file into the next day's
+    /// folder: the last file of the day is joined to it all the same.
+    #[test]
+    fn a_run_is_joined_across_its_day_folders() {
+        let root = scratch_dir("segjoin-midnight");
+        let cam = "cam-mid";
+        let cam_root = root.join(cam);
+        let (day1, day2) = (cam_root.join("2026-12-10"), cam_root.join("2026-12-11"));
+        fs::create_dir_all(&day1).expect("day 1");
+        fs::create_dir_all(&day2).expect("day 2");
+        let run: i64 = 1_796_900_000_000;
+        finished_segment(&day1.join(format!("{cam}_{run}_0_00000.mkv")), 0, 59_960.0);
+        finished_segment(
+            &day2.join(format!("{cam}_{run}_0_00001.mkv")),
+            60_000,
+            9_960.0,
+        );
+        let db = segment_db();
+
+        // Whichever folder is read first, the next pass joins them.
+        scan_camera_tree(&db, &cam.to_owned(), &cam_root, 60_000);
+        scan_camera_tree(&db, &cam.to_owned(), &cam_root, 60_000);
+
+        assert_eq!(
+            indexed_times(&db),
+            vec![(run, run + 60_000), (run + 60_000, run + 69_960)]
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

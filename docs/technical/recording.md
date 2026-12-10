@@ -18,7 +18,7 @@ Sound is recorded when the camera describes a track Matroska can keep (AAC, G.71
 <a id="index"></a>
 ## The SQLite index
 
-The index (`neurowatch.db`, in WAL mode) holds segments (camera, stream, times, codec and which tier they are on) and events. A scanner runs every 30 seconds: each camera's whole folder once, then only the last two days. It indexes only files that start with a Matroska header, and it reads a segment's start from its name, so a short fragment is never drawn as a full-length one.
+The index (`neurowatch.db`, in WAL mode) holds segments (camera, stream, times, codec and which tier they are on) and events. A scanner runs every 30 seconds: each camera's whole folder once, then only the last two days. It indexes only files that start with a Matroska header, and it reads a segment's start from its name, so a short fragment is never drawn as a full-length one. A finished segment ends where the next segment of the same recording run starts, when that is at most 2 seconds after the end its file records: the segment writer loses nothing between a run's files, but for a camera whose video carries no frame timing the file's recorded length stops at the start of its last picture, one frame short.
 
 <a id="retention"></a>
 ## Retention and quotas
