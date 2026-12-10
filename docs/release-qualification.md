@@ -1,7 +1,7 @@
 # Release qualification
 
-Recommended before a stable release; optional for prereleases (betas and
-release candidates), which users test (see [releasing](releasing.md)). Run the
+Recommended before a stable release; optional for prereleases (release
+candidates), which users test (see [releasing](releasing.md)). Run the
 non-publishing Release workflow for the exact commit first, download all
 artifacts and `SHA256SUMS`, then copy this page into the release issue and fill
 it in. The stable tag must point to the same commit. Release CI proves build,
