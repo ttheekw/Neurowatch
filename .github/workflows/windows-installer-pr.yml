@@ -1,0 +1,107 @@
+name: Windows installer (pull request)
+
+# The release workflow's silent install, packaged service and uninstall test
+# (scripts/smoke_windows_installer.ps1), on a pull request that changes the
+# Windows installer or what it packages, and on no other pull request. Its
+# build steps are release.yml's package-windows steps (a contract test keeps
+# them the same). It builds the free edition only: the editions differ only
+# by the camera limit, the installer, service and uninstall code is the same.
+# Nothing is signed, uploaded or published, and no secret is used: pull
+# requests from forks run it the same way.
+on:
+  pull_request:
+    branches: [develop, main]
+    paths:
+      - 'scripts/installer/**'
+      - 'scripts/smoke_windows_installer.ps1'
+      - 'scripts/smoke_release.py'
+      - 'scripts/package_windows.ps1'
+      - 'scripts/collect_backend_notices.py'
+      - 'scripts/entrypoints/**'
+      - 'ui/neurowatch/service/**'
+      - 'ui/neurowatch/app_launch.py'
+      - 'ui/neurowatch/resources/icons/neurowatch.ico'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - '.cargo/config.toml'
+      - '.github/workflows/release.yml'
+      - '.github/workflows/windows-installer-pr.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-installer-pr-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  installer-smoke:
+    name: Windows installer smoke (free)
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # The Visual Studio developer environment (cl, link, INCLUDE, LIB) for
+      # x64, as in release.yml.
+      - name: Set up MSVC (x64)
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual Studio with the x64 C++ tools was not found' }
+          $devcmd = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+          $after = cmd /c "`"$devcmd`" -no_logo -arch=amd64 -host_arch=amd64 && set"
+          if ($LASTEXITCODE -ne 0) { throw "VsDevCmd failed: $LASTEXITCODE" }
+          foreach ($line in $after) {
+            if ($line -notmatch '^([^=]+)=(.*)$') { continue }
+            $name, $value = $Matches[1], $Matches[2]
+            if ($name -like 'GITHUB_*' -or $name -like 'RUNNER_*') { continue }
+            if ([Environment]::GetEnvironmentVariable($name) -ne $value) {
+              "$name=$value" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
+          where.exe cl link
+      # The same GStreamer as release.yml (version and checksum).
+      - name: Install GStreamer (MSVC)
+        shell: pwsh
+        run: |
+          $ver = "1.28.8"
+          $installer = "gstreamer-1.0-msvc-x86_64-$ver.exe"
+          Invoke-WebRequest "https://gstreamer.freedesktop.org/data/pkg/windows/$ver/msvc/$installer" -OutFile $installer
+          $hash = 'e4c41ee6ee9c6c32a45d198463ec08d79bac3bd5fa58adc93d13fe4a08abc9d9'
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne $hash) { throw "Checksum mismatch: $installer" }
+          $gstRoot = 'C:\gstreamer\1.0\msvc_x86_64'
+          $log = Join-Path $env:RUNNER_TEMP 'gstreamer-install.log'
+          $p = Start-Process ".\$installer" -Wait -PassThru -ArgumentList @(
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/TYPE=devel', "/DIR=$gstRoot", "/LOG=$log")
+          if ($p.ExitCode -ne 0) {
+            if (Test-Path $log) { Get-Content $log -Tail 40 }
+            throw "$installer failed: $($p.ExitCode)"
+          }
+          foreach ($file in @('bin\gst-launch-1.0.exe', 'bin\gstreamer-1.0-0.dll', 'lib\pkgconfig\gstreamer-1.0.pc',
+              'include\gstreamer-1.0\gst\gst.h', 'lib\gstreamer-1.0\gstlibav.dll')) {
+            if (-not (Test-Path (Join-Path $gstRoot $file))) { throw "GStreamer install lacks $file" }
+          }
+          Write-Host "GStreamer: $gstRoot"
+          echo "GSTREAMER_1_0_ROOT_MSVC_X86_64=$gstRoot" >> $env:GITHUB_ENV
+          echo "PKG_CONFIG_PATH=$gstRoot\lib\pkgconfig" >> $env:GITHUB_ENV
+          echo "$gstRoot\bin" >> $env:GITHUB_PATH
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      # A test version (never a release tag): 0.0.0-pr.<number>.
+      - name: Build Windows installer and zip
+        shell: pwsh
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: ./scripts/package_windows.ps1 -Version "0.0.0-pr.$env:PR_NUMBER" -Edition free -OutDir dist/release
+      - name: Test silent install, packaged service and uninstall
+        shell: pwsh
+        env:
+          NW_EXPECT_EDITION: free
+        run: ./scripts/smoke_windows_installer.ps1 -OutDir dist/release
