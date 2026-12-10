@@ -4,6 +4,7 @@ use nw_core::json::ValueExt;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
+use crate::cloud::link::key_handover::{self, KeyHandover};
 use crate::cloud::link::{CloudError, CloudNode, EnrollmentInput};
 use crate::cloud::media_publish::PublisherSupervisor;
 
@@ -172,6 +173,57 @@ impl CloudHandler {
     }
 }
 
+/// The `cloud.*` methods the IPC serves (protected transport only): those of
+/// the [`CloudHandler`] once the cloud runs, and `cloud.key_handover`.
+///
+/// A recorder that started without its cloud key (Windows, started at boot)
+/// has no handler until the user's app hands the key over; until then every
+/// other `cloud.*` method answers `method not found`, as when the cloud could
+/// not start at all.
+#[derive(Clone)]
+pub struct CloudMethods {
+    handler: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<CloudHandler>>>,
+    handover: Option<std::sync::Arc<KeyHandover>>,
+}
+
+impl From<std::sync::Arc<CloudHandler>> for CloudMethods {
+    fn from(handler: std::sync::Arc<CloudHandler>) -> Self {
+        let slot = std::sync::OnceLock::new();
+        let _ = slot.set(handler);
+        Self {
+            handler: std::sync::Arc::new(slot),
+            handover: None,
+        }
+    }
+}
+
+impl CloudMethods {
+    /// A cloud waiting for its key: `slot` is filled when `handover` starts it.
+    pub fn waiting(
+        slot: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<CloudHandler>>>,
+        handover: std::sync::Arc<KeyHandover>,
+    ) -> Self {
+        Self {
+            handler: slot,
+            handover: Some(handover),
+        }
+    }
+
+    pub async fn dispatch(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        if method == key_handover::METHOD {
+            return match &self.handover {
+                Some(handover) if self.handler.get().is_none() => handover.dispatch(params),
+                // Has its key: a handover is never needed.
+                _ => Ok(json!({"needed": false})),
+            };
+        }
+        match self.handler.get() {
+            Some(handler) => handler.dispatch(method, params).await,
+            None => Err(RpcError::method_not_found()),
+        }
+    }
+}
+
 /// Every status-shaped reply carries the same fields, so a UI reading one
 /// never has to guess whether a cloud is configured or an enrollment expired.
 fn report(node: &CloudNode) -> Result<Value, RpcError> {
@@ -193,6 +245,7 @@ fn cloud_error(e: CloudError) -> RpcError {
         // Nothing the caller sent is wrong: this installation has no cloud.
         CloudError::NotConfigured => internal(e),
         CloudError::Store(_)
+        | CloudError::KeyUnavailable(_)
         | CloudError::Network(_)
         | CloudError::Refused(_)
         | CloudError::Declined(_)
