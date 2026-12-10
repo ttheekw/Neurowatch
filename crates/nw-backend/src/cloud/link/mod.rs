@@ -3648,9 +3648,14 @@ async fn run_remote_request(
         Some(envelope) => match node.open_sealed(&method, envelope) {
             Ok(opened) => {
                 let mut params = opened.params.clone();
+                // Who asked, as the relay vouches (never what the browser
+                // sealed): plugin pages, the activity marks, and camera
+                // changes (a camera's export watermark is for managers).
                 if method == "plugins.pages"
                     || method.starts_with("plugins.web.")
                     || method == "events.activity"
+                    || method == "camera.add"
+                    || method == "camera.update"
                 {
                     if let Some(params) = params.as_object_mut() {
                         params.insert(
