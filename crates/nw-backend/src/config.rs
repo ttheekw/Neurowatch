@@ -731,6 +731,14 @@ pub struct ExportsConfig {
     /// only when asked, and only in that folder.
     #[serde(default)]
     pub keep_days: u32,
+    /// The visible watermark on exports and snapshots, for every camera
+    /// that does not choose for itself (`crate::export::watermark`). Off by
+    /// default, and not written while it is as by default.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::export::watermark::WatermarkConfig::is_default"
+    )]
+    pub watermark: crate::export::watermark::WatermarkConfig,
 }
 
 impl ExportsConfig {
@@ -745,6 +753,10 @@ impl ExportsConfig {
                 .ok_or_else(|| {
                     anyhow::anyhow!("exported clips must be kept 0 (forever) to 3650 days")
                 })? as u32;
+        }
+        if let Some(value) = changes.get("watermark") {
+            next.watermark =
+                crate::export::watermark::WatermarkConfig::changed(&current.watermark, value)?;
         }
         Ok(next)
     }

@@ -122,6 +122,23 @@ def test_masks_are_not_editable_without_the_administrator_role(qtbot):
     assert editor.masks() == [RECT]
     assert not editor.remove_button.isEnabled() and not editor.clear_button.isEnabled()
     assert not editor.canvas.isEnabled()
+    assert not editor.tip.isVisible(), "the tip is for those who may draw masks"
+
+
+def test_the_editor_recommends_the_cameras_own_masking_first(qtbot):
+    from neurowatch.widgets.privacy_mask_editor import PrivacyMaskEditor
+
+    editor = PrivacyMaskEditor([], camera_id="cam")
+    qtbot.addWidget(editor)
+    editor.resize(900, 500)
+    editor.show()
+    assert editor.tip.isVisible()
+    text = editor.tip.text()
+    assert "camera has its own privacy masking" in text
+    assert "decode and re-encode" in text
+    # Below the picture, so the drawing area keeps its space.
+    assert editor.tip.geometry().top() >= editor.canvas.geometry().bottom()
+    assert editor.canvas.height() > 300
 
 
 def test_the_camera_dialog_saves_masks_only_when_changed(qtbot, monkeypatch):

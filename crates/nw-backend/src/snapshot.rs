@@ -99,8 +99,13 @@ impl KeyframeSink for SnapshotService {
 }
 /// Whether a picture of `camera` is taken from its shared connection. A
 /// camera with privacy masks always is (only that connection masks it); one
-/// whose source cannot be shared is not captured at all.
-fn shared_capture(camera: &nw_core::camera::CameraConfig) -> Result<bool, String> {
+/// whose source cannot be shared is not captured at all. A recorded USB
+/// camera that connection encodes is too: its device takes one reader at a
+/// time.
+fn shared_capture(
+    streams: &crate::streams::StreamHubs,
+    camera: &nw_core::camera::CameraConfig,
+) -> Result<bool, String> {
     if camera.is_masked() {
         return if crate::streams::shareable(camera) {
             Ok(true)
@@ -108,7 +113,10 @@ fn shared_capture(camera: &nw_core::camera::CameraConfig) -> Result<bool, String
             Err(crate::pipeline::UNMASKABLE_SOURCE.into())
         };
     }
-    Ok(crate::streams::enabled() && crate::pipeline::builder::shared_view_supported(&camera.url))
+    Ok(
+        (crate::streams::enabled() && crate::pipeline::builder::shared_view_supported(&camera.url))
+            || streams.encodes_capture(camera),
+    )
 }
 
 impl SnapshotService {
@@ -137,7 +145,7 @@ impl SnapshotService {
         &self,
         camera: nw_core::camera::CameraConfig,
     ) -> Result<Picture, String> {
-        let shared = shared_capture(&camera)?;
+        let shared = shared_capture(&self.streams, &camera)?;
         self.capture_from(camera, shared).await
     }
 
@@ -161,7 +169,7 @@ impl SnapshotService {
         camera: nw_core::camera::CameraConfig,
         min_us: i64,
     ) -> Result<(Vec<u8>, Option<i64>), String> {
-        let shared = shared_capture(&camera)?;
+        let shared = shared_capture(&self.streams, &camera)?;
         self.capture_inner(camera, shared, Some(min_us))
             .await
             .map(|(picture, time)| (picture.jpeg, time))
@@ -466,15 +474,49 @@ mod tests {
 
     #[test]
     fn a_masked_camera_is_only_captured_from_its_shared_connection() {
+        let streams = crate::streams::StreamHubs::default();
         let mut file = nw_core::camera::CameraConfig::new("Cam", "http://cam.invalid/video.mjpg");
-        assert_eq!(shared_capture(&file), Ok(false), "HTTP: its own connection");
+        assert_eq!(
+            shared_capture(&streams, &file),
+            Ok(false),
+            "HTTP: its own connection"
+        );
         file.privacy_masks = vec![nw_core::privacy::PrivacyMask::rect(0.0, 0.0, 0.5, 0.5)];
-        assert_eq!(shared_capture(&file), Ok(true), "masked: the shared one");
+        assert_eq!(
+            shared_capture(&streams, &file),
+            Ok(true),
+            "masked: the shared one"
+        );
         let mut device = nw_core::camera::CameraConfig::new("Cam", "/dev/video0");
         device.privacy_masks = file.privacy_masks.clone();
         assert_eq!(
-            shared_capture(&device),
+            shared_capture(&streams, &device),
             Err(crate::pipeline::UNMASKABLE_SOURCE.to_owned())
+        );
+    }
+
+    /// A recorded USB camera its shared connection encodes is captured
+    /// there (its device takes one reader at a time); otherwise from the
+    /// device, as before.
+    #[test]
+    fn a_usb_camera_is_captured_where_it_is_encoded() {
+        let streams = crate::streams::StreamHubs::default();
+        let camera = crate::streams::local::testing::camera();
+        assert_eq!(
+            shared_capture(&streams, &camera),
+            Ok(false),
+            "not recorded: the device"
+        );
+        streams.set_capture_recorded(&camera.id, true);
+        assert_eq!(
+            shared_capture(&streams, &camera),
+            Ok(crate::streams::local::hardware_encoder_installed())
+        );
+        crate::streams::local::give_up(&camera.url);
+        assert_eq!(
+            shared_capture(&streams, &camera),
+            Ok(false),
+            "given up: the device"
         );
     }
 
@@ -573,6 +615,56 @@ mod tests {
         eprintln!("snapshot {width}x{height}: masked luma {masked:?}, unmasked luma {open:?}");
         assert!(masked.iter().all(|&y| y <= 24), "{masked:?}");
         assert!(open.iter().all(|&y| y >= 200), "{open:?}");
+    }
+
+    /// A snapshot of a camera with a privacy mask has the camera's own
+    /// colours outside the mask and black inside it (not a green picture).
+    #[tokio::test]
+    async fn a_snapshot_of_a_masked_camera_keeps_its_colours_outside_the_mask() {
+        use crate::streams::testing::{mask_test_encoder, CameraFile, Rgb};
+        use crate::streams::{StreamHubs, SubscriberPolicy};
+        let Some(encoder) = mask_test_encoder() else {
+            eprintln!("skipping: neither x264enc nor vp8enc is installed");
+            return;
+        };
+        let fixture = CameraFile::orange_mjpeg(500);
+        let mut camera = fixture.camera.clone();
+        camera.privacy_masks = vec![nw_core::privacy::PrivacyMask::rect(0.0, 0.0, 0.5, 1.0)];
+        let streams = Arc::new(StreamHubs::default().with_mask_encoder(encoder));
+        // Something records it, so its connection is open.
+        let _open = streams
+            .subscribe(&camera, SubscriberPolicy::recorder(), None)
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let service = SnapshotService::new(Arc::clone(&streams));
+        let jpeg = service.capture(camera).await.expect("a picture");
+        streams.shutdown();
+        let pipeline = crate::pipeline::builder::build(
+            "appsrc name=jpeg ! jpegdec ! appsink name=out sync=false",
+        )
+        .unwrap();
+        let source = pipeline
+            .by_name("jpeg")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSrc>()
+            .unwrap();
+        source.set_caps(Some(&gstreamer::Caps::new_empty_simple("image/jpeg")));
+        let sink = pipeline
+            .by_name("out")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSink>()
+            .unwrap();
+        pipeline.set_state(gstreamer::State::Playing).unwrap();
+        source
+            .push_buffer(gstreamer::Buffer::from_slice(jpeg))
+            .unwrap();
+        source.end_of_stream().unwrap();
+        let sample = sink
+            .try_pull_sample(gstreamer::ClockTime::from_seconds(5))
+            .expect("the picture decodes");
+        pipeline.set_state(gstreamer::State::Null).unwrap();
+        // The 16:9 camera fills the 16:9 snapshot: no bars.
+        Rgb::of(&sample).assert_orange_masked_on_the_left("the snapshot");
     }
 
     /// A camera whose sub stream is open (a plugin watches it) gives its

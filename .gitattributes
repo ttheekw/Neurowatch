@@ -5,6 +5,9 @@
 # The core suite's frozen v0.2.1 fixture (236 KB) must be real video in every
 # checkout: CI checks out without LFS, and a pointer is "not a recording".
 tests/core/fixtures/**/*.mkv -filter -diff -merge -text
+# The signed export fixture must be real bytes too (CI checks out without LFS):
+# its manifest signs the clip's SHA-256, which a pointer does not match.
+tests/fixtures/signed-export/** -filter -diff -merge -text
 
 # Line endings
 *.rs     text eol=lf

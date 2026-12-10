@@ -12,6 +12,9 @@
 //! [`crate::export::ExportStatus`]; exports started here are signed as this
 //! recorder ([`crate::export::signing`]). `export.verify` checks an exported
 //! file (or its manifest) on this computer.
+//! A camera whose exports are watermarked ([`crate::export::watermark`]) is
+//! exported with the watermark, naming the signed-in user; a request cannot
+//! ask for it to be left out.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -146,7 +149,7 @@ impl ExportHandler {
             export::validate_range(start_ms, end_ms).map_err(rpc_error)?;
         }
 
-        let (camera_name, recorder_name, exports) = {
+        let (camera_name, recorder_name, watermark, exports) = {
             let st = self.state.read().await;
             let camera = st
                 .config
@@ -154,9 +157,17 @@ impl ExportHandler {
                 .iter()
                 .find(|c| c.id == camera_id)
                 .ok_or_else(|| RpcError::invalid_params(format!("Unknown camera '{camera_id}'")))?;
+            let watermark = export::watermark::for_camera(
+                &st.config,
+                camera_id,
+                &export::watermark::user_of(params),
+                crate::events::now_ms(),
+                export::watermark::Made::Export,
+            );
             (
                 camera.name.clone(),
                 st.config.site_name.clone(),
+                watermark,
                 Arc::clone(&st.exports),
             )
         };
@@ -173,6 +184,7 @@ impl ExportHandler {
             output,
             overwrite,
             sign_as: Some(recorder_name),
+            watermark,
         };
         // Checking the destination touches the disk.
         let status = tokio::task::spawn_blocking(move || match timelapse {

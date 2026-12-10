@@ -270,12 +270,16 @@ impl PipelineSupervisor {
     /// Whether this view decodes the camera's shared connection. Tests force
     /// it (`shared_any`) whatever `NW_STREAM_HUB` says.
     /// A camera with privacy masks always does: only its shared connection
-    /// masks it.
+    /// masks it. So does a recorded USB camera that connection encodes: the
+    /// device takes one reader at a time (`crate::streams::local`). A USB
+    /// camera that is not recorded is read from its device, as before.
     fn uses_hub(&self) -> bool {
-        self.hubs.is_some()
-            && (((self.shared_any || self.config.is_masked())
+        self.hubs.as_ref().is_some_and(|hubs| {
+            ((self.shared_any || self.config.is_masked())
                 && crate::streams::shareable(&self.config))
-                || (crate::streams::enabled() && builder::shared_view_supported(&self.config.url)))
+                || (crate::streams::enabled() && builder::shared_view_supported(&self.config.url))
+                || hubs.encodes_capture(&self.config)
+        })
     }
 
     /// Attach health counters that will be incremented as frames flow.
@@ -1920,6 +1924,95 @@ pub(crate) mod tests {
         view.join().unwrap();
     }
 
+    /// A USB camera that its shared connection encodes is shown from that
+    /// connection, the one the recorder reads: its device takes one reader
+    /// at a time. Once no encoder works for it, the view leaves the
+    /// connection and reads the device itself, as before.
+    #[test]
+    fn a_usb_camera_is_shown_from_the_connection_that_records_it() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        use crate::streams::local::testing;
+        use crate::streams::queue::ConsumerKind;
+        use crate::streams::{StreamHubs, SubscriberPolicy};
+
+        #[derive(Default)]
+        struct Count(AtomicU64);
+        impl crate::taps::FrameTap for Count {
+            fn wants(&self, _camera_id: &str) -> bool {
+                true
+            }
+            fn submit_sample(&self, _camera_id: &str, _sample: &gstreamer::Sample) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        gstreamer::init().unwrap();
+        let Some(chain) = testing::encoder_chain() else {
+            eprintln!("skipping: neither x264enc nor vp8enc is installed");
+            return;
+        };
+        let (_, stand_in) = testing::stand_ins().remove(0);
+        let camera = testing::camera();
+        let hubs = Arc::new(
+            StreamHubs::default()
+                .with_mask_encoder(chain)
+                .with_capture_source(&stand_in),
+        );
+        assert!(!hubs.encodes_capture(&camera), "not recorded: its device");
+        hubs.set_capture_recorded(&camera.id, true);
+        let recorder = hubs
+            .subscribe(&camera, SubscriberPolicy::recorder(), None)
+            .unwrap();
+        let (assignment, registry) = fenced(&camera);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (state_tx, state_rx) = tokio::sync::watch::channel(String::new());
+        let (info_tx, _info_rx) = tokio::sync::watch::channel(super::StreamInfo::default());
+        let frames = Arc::new(Count::default());
+        let supervisor = super::PipelineSupervisor::new(
+            camera.clone(),
+            crate::pipeline::hwaccel::HwAccelKind::Software,
+            Arc::new(nw_core::traits::LogEventBus),
+            stop_rx,
+            state_tx,
+            info_tx,
+        )
+        .with_assignment(assignment, registry)
+        .with_headless(true)
+        .with_frame_tap(frames.clone())
+        .with_stream_hubs(Arc::clone(&hubs));
+        assert!(supervisor.uses_hub(), "a USB camera encoded here");
+        let view = std::thread::spawn(move || supervisor.run());
+        let wait = |what: &str, done: &dyn Fn() -> bool, seconds: u64| {
+            let deadline = Instant::now() + Duration::from_secs(seconds);
+            while !done() {
+                assert!(Instant::now() < deadline, "timed out: {what}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        wait(
+            "the USB camera's pictures on screen",
+            &|| state_rx.borrow().as_str() == "streaming" && frames.0.load(Ordering::Relaxed) > 5,
+            20,
+        );
+        assert_eq!(hubs.open_count(), 1, "one reader of the device");
+        let row = hubs.diagnostics(std::slice::from_ref(&camera)).remove(0);
+        assert_eq!(row.roles.get(&ConsumerKind::Desktop), Some(&1), "{row:?}");
+        assert_eq!(row.roles.get(&ConsumerKind::Recording), Some(&1), "{row:?}");
+
+        // No encoder works for it any more: its connection closes for good.
+        crate::streams::local::give_up(&camera.url);
+        assert!(hubs.reconnect(&camera, "test"));
+        wait("the connection closed", &|| hubs.open_count() == 0, 10);
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(hubs.open_count(), 0, "the view reads the device itself");
+        assert!(!hubs.encodes_capture(&camera));
+        drop(recorder);
+        stop_tx.send(true).unwrap();
+        view.join().unwrap();
+    }
+
     /// Shared-streams stage 3 gate: a desktop view decodes the camera's
     /// shared connection (here held open by a recorder) instead of opening
     /// its own, reports the stream, and starting or stopping it never
@@ -2028,6 +2121,74 @@ pub(crate) mod tests {
         assert_eq!(recorder.dropped(), 0);
         drop(recorder);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A desktop view of a camera with a privacy mask shows what a user
+    /// expects on the wall: black where the mask is and the camera's own
+    /// colours everywhere else (not a green picture with the mask on it).
+    #[test]
+    fn a_desktop_view_of_a_masked_camera_shows_its_colours_outside_the_mask() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::streams::testing::{mask_test_encoder, CameraFile, Rgb};
+        use crate::streams::StreamHubs;
+
+        /// Keeps the newest frame shown.
+        #[derive(Default)]
+        struct Latest(Mutex<Option<gstreamer::Sample>>);
+        impl crate::taps::FrameTap for Latest {
+            fn wants(&self, _camera_id: &str) -> bool {
+                true
+            }
+            fn submit_sample(&self, _camera_id: &str, sample: &gstreamer::Sample) {
+                *self.0.lock().unwrap() = Some(sample.clone());
+            }
+        }
+
+        let Some(encoder) = mask_test_encoder() else {
+            eprintln!("skipping: neither x264enc nor vp8enc is installed");
+            return;
+        };
+        let fixture = CameraFile::orange_mjpeg(500);
+        let mut camera = fixture.camera.clone();
+        camera.privacy_masks = vec![nw_core::privacy::PrivacyMask::rect(0.0, 0.0, 0.5, 1.0)];
+        let hubs = Arc::new(StreamHubs::default().with_mask_encoder(encoder));
+        let (assignment, registry) = fenced(&camera);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (state_tx, state_rx) = tokio::sync::watch::channel(String::new());
+        let (info_tx, _info_rx) = tokio::sync::watch::channel(super::StreamInfo::default());
+        let frames = Arc::new(Latest::default());
+        let supervisor = super::PipelineSupervisor::new(
+            camera,
+            crate::pipeline::hwaccel::HwAccelKind::Software,
+            Arc::new(nw_core::traits::LogEventBus),
+            stop_rx,
+            state_tx,
+            info_tx,
+        )
+        .with_assignment(assignment, registry)
+        .with_headless(true)
+        .with_frame_tap(frames.clone())
+        .with_stream_hubs(Arc::clone(&hubs));
+        let view = std::thread::spawn(move || supervisor.run());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while (state_rx.borrow().as_str() != "streaming" || frames.0.lock().unwrap().is_none())
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // A second in, past the encoder's first pictures.
+        std::thread::sleep(Duration::from_secs(1));
+        let shown = frames
+            .0
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the view shows pictures");
+        stop_tx.send(true).unwrap();
+        view.join().unwrap();
+        hubs.shutdown();
+        Rgb::of(&shown).assert_orange_masked_on_the_left("the desktop view");
     }
 
     /// When the shared connection loses the camera and reconnects (here a

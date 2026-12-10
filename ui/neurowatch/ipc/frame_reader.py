@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import logging
 import mmap
 import os
@@ -11,7 +12,8 @@ import struct
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from typing import Any
 
 from PySide6.QtCore import Signal
 
@@ -112,6 +114,79 @@ def _windows_mapping_exists(name: str) -> bool:
         return False
     kernel32.CloseHandle(handle)
     return True
+
+
+def global_mapping_name(name: str) -> str:
+    """The same ring in the global namespace (``Global\\neurowatch_{key}``).
+
+    A recorder started by Windows before anyone signed in ("Record from boot")
+    runs in session 0, whose ``Local\\`` names are global ones: the desktop app
+    in the user's session finds its rings there.
+    """
+    return "Global\\" + name.removeprefix("Local\\")
+
+
+def section_view(address: int, length: int, release: Callable[[], None]) -> Any:
+    """``length`` bytes of mapped memory at ``address`` read and written as an
+    ``mmap`` is (``struct`` packing, slices as bytes, ``len``); ``close()``
+    calls ``release`` once, after which the view must not be used."""
+
+    class _SectionView(ctypes.c_char * length):  # type: ignore[misc]
+        _release: Callable[[], None] | None = None
+
+        def close(self) -> None:
+            done, self._release = self._release, None
+            if done is not None:
+                done()
+
+    view = _SectionView.from_address(address)
+    view._release = release
+    return view
+
+
+def _open_global_section(name: str) -> Any | None:
+    """Map a ring in the global namespace for reading and writing; None when
+    there is none (or this is not Windows).
+
+    ``mmap(tagname=...)`` cannot open it: it calls ``CreateFileMappingW``, which
+    outside session 0 needs a privilege for a global name even when the
+    section exists. ``OpenFileMappingW`` does not.
+    """
+    if not hasattr(ctypes, "WinDLL"):
+        return None
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+    kernel32.OpenFileMappingW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.OpenFileMappingW.restype = wintypes.HANDLE
+    kernel32.MapViewOfFile.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_size_t,
+    ]
+    kernel32.MapViewOfFile.restype = ctypes.c_void_p
+    kernel32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    access = 0x0004 | 0x0002  # FILE_MAP_READ | FILE_MAP_WRITE
+    handle = kernel32.OpenFileMappingW(access, False, name)
+    if not handle:
+        error = ctypes.get_last_error()  # type: ignore[attr-defined,unused-ignore]
+        if error == 2:  # ERROR_FILE_NOT_FOUND
+            return None
+        raise OSError(f"{name} could not be opened (Windows error {error})")
+    for length in (TOTAL_BYTES, IDENTIFIED_TOTAL_BYTES, LEGACY_TOTAL_BYTES):
+        address = kernel32.MapViewOfFile(handle, access, 0, 0, length)
+        if address:
+
+            def release(address: int = address) -> None:
+                kernel32.UnmapViewOfFile(address)
+                kernel32.CloseHandle(handle)
+
+            return section_view(address, length, release)
+    kernel32.CloseHandle(handle)
+    raise OSError(f"{name} could not be mapped")
 
 
 class FrameReaderThread(Worker):
@@ -314,7 +389,12 @@ class FrameReaderThread(Worker):
         """
         if _IS_WINDOWS:
             if not _windows_mapping_exists(path):
-                raise FileNotFoundError(path)
+                # The recorder may run in session 0 (started before sign-in).
+                section = _open_global_section(global_mapping_name(path))
+                if section is None:
+                    raise FileNotFoundError(path)
+                yield section, None
+                return
             # ``tagname`` exists only in the Windows stubs.
             try:
                 ring = mmap.mmap(-1, TOTAL_BYTES, tagname=path)  # type: ignore[call-arg,unused-ignore]

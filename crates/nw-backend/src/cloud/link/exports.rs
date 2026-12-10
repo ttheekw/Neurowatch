@@ -3,7 +3,9 @@
 //! A recorder manager asks the portal for a clip; the portal queues a job and
 //! wakes this node (`export_pull` event). The node takes the job with a
 //! signed `export_pull`, cuts the clip with the same engine as the desktop
-//! (`crate::export`: the video is copied, never re-encoded), and reports with
+//! (`crate::export`: the video is copied, never re-encoded, unless the
+//! camera's exports carry a visible watermark, which then names
+//! [`crate::export::watermark::PORTAL_USER`] as who exported), and reports with
 //! signed `export_report`s every [`REPORT_INTERVAL`]:
 //!
 //! 1. `running` with its progress;
@@ -110,12 +112,27 @@ pub type SegmentLookup = Arc<
         + Sync,
 >;
 
+/// The watermark a portal export of a camera carries, if any
+/// ([`crate::export::watermark::for_camera`]).
+pub type WatermarkLookup = Arc<
+    dyn Fn(
+            String,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Option<crate::export::watermark::Watermark>>
+                    + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+
 #[derive(Clone)]
 pub struct ExportSource {
     pub service: Arc<ExportService>,
     pub segments: SegmentLookup,
     /// Where each finished job is recorded (`crate::audit`); None in tests.
     pub audit: Option<Arc<crate::audit::AuditLog>>,
+    pub watermark: WatermarkLookup,
 }
 
 fn valid_job(job: &ExportJob) -> bool {
@@ -451,7 +468,9 @@ enum Outcome {
 async fn run_job(node: &CloudNode, source: &ExportSource, job: ExportJob) {
     let (camera_id, start_ms, end_ms) = (job.camera_id.clone(), job.start_ms, job.end_ms);
     let (export_id, timelapse) = (job.export_id.clone(), job.timelapse.is_some());
-    let outcome = run_job_steps(node, source, job).await;
+    let watermark = (source.watermark)(job.camera_id.clone()).await;
+    let watermarked = watermark.is_some();
+    let outcome = run_job_steps(node, source, job, watermark).await;
     let Some(audit) = &source.audit else {
         return;
     };
@@ -462,6 +481,9 @@ async fn run_job(node: &CloudNode, source: &ExportSource, job: ExportJob) {
         "timelapse": timelapse,
         "export_id": export_id,
     });
+    if watermarked {
+        details.set("watermarked", json!(true));
+    }
     match &outcome {
         Outcome::Delivered => {}
         Outcome::Failed(error) => {
@@ -491,7 +513,12 @@ fn local_outcome(service: &ExportService, local_id: &str) -> Outcome {
     }
 }
 
-async fn run_job_steps(node: &CloudNode, source: &ExportSource, job: ExportJob) -> Outcome {
+async fn run_job_steps(
+    node: &CloudNode,
+    source: &ExportSource,
+    job: ExportJob,
+    watermark: Option<crate::export::watermark::Watermark>,
+) -> Outcome {
     let export_id = job.export_id.clone();
     tracing::info!(export_id = %export_id, camera_id = %job.camera_id, "Web portal export started");
     let segments = match (source.segments)(job.camera_id.clone(), job.start_ms, job.end_ms).await {
@@ -510,6 +537,7 @@ async fn run_job_steps(node: &CloudNode, source: &ExportSource, job: ExportJob) 
         overwrite: false,
         // The portal takes the MP4 alone; a manifest would stay behind.
         sign_as: None,
+        watermark,
     };
     let service = Arc::clone(&source.service);
     let timelapse = job.timelapse;
@@ -1156,6 +1184,7 @@ mod run_tests {
                 Box::pin(async move { result })
             }),
             audit: None,
+            watermark: Arc::new(|_| Box::pin(async { None })),
         }
     }
 
@@ -1216,6 +1245,7 @@ mod run_tests {
             truncated: None,
             error: None,
             signature: None,
+            watermarked: false,
         }
     }
 
@@ -1269,6 +1299,47 @@ mod run_tests {
             (details["start_ms"].as_i64(), details["end_ms"].as_i64()),
             (Some(1_000), Some(61_000))
         );
+    }
+
+    /// A portal export of a watermarked camera says so in the audit log; a
+    /// camera without one leaves the entry as it was (above).
+    #[tokio::test]
+    async fn a_watermarked_portal_export_is_audited_as_watermarked() {
+        let fake = Shared::default();
+        let (node, dir) = linked(&fake_cloud(Arc::clone(&fake)).await);
+        let db = Arc::new(Mutex::new(crate::db::connection::open_in_memory().unwrap()));
+        let audit = Arc::new(crate::audit::AuditLog::new(Arc::clone(&db)));
+        let mut audited = source(Some("database busy"));
+        audited.audit = Some(Arc::clone(&audit));
+        audited.watermark = Arc::new(|camera_id| {
+            Box::pin(async move {
+                Some(crate::export::watermark::Watermark {
+                    camera_name: camera_id,
+                    site_name: "Site".into(),
+                    user: crate::export::watermark::PORTAL_USER.into(),
+                    made_ms: 0,
+                    made: crate::export::watermark::Made::Export,
+                    position: crate::export::watermark::Position::TopRight,
+                    opacity: 80,
+                })
+            })
+        });
+        run_job(&node, &audited, job(ID)).await;
+        audit.flush().await;
+        let entries = crate::audit::store::list(
+            &db.lock().unwrap(),
+            &crate::audit::store::Filter {
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(entries.len(), 1);
+        let details: Value = serde_json::from_str(&entries[0].details).unwrap();
+        assert_eq!(details["watermarked"], true);
+        let plain = source(None);
+        assert!((plain.watermark)("cam-1".into()).await.is_none());
     }
 
     #[tokio::test]

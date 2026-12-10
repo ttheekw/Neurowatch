@@ -341,8 +341,14 @@ impl RemoteConfig {
                     .await
             }
             "camera.snapshot" => {
-                self.call("snapshot.capture", json!({"camera_id":id_of(params)?}))
-                    .await
+                self.call(
+                    "snapshot.capture",
+                    json!({
+                        "camera_id": id_of(params)?,
+                        (crate::export::watermark::USER_PARAM): crate::export::watermark::PORTAL_USER,
+                    }),
+                )
+                .await
             }
             "events.acknowledge" => self.acknowledge_activity(params).await,
             // Bookmarks: a camera's moment or span with a note, optionally
@@ -748,6 +754,9 @@ impl RemoteConfig {
         if privacy_masks(&camera) != Value::Null {
             return Err(not_remote("Privacy masks"));
         }
+        if watermark_choice(&camera) != Value::Null {
+            return Err(not_remote(EXPORT_WATERMARK));
+        }
         for (key, default) in [
             ("notes", json!("")),
             ("transport", json!("tcp")),
@@ -834,6 +843,12 @@ impl RemoteConfig {
         // administrator. The portal neither adds nor removes them.
         if privacy_masks(&camera) != privacy_masks(current.as_object().unwrap_or(&Map::new())) {
             return Err(not_remote("Privacy masks"));
+        }
+        // And whether its exports and snapshots are watermarked: the portal
+        // could otherwise leave the watermark out of its own exports.
+        if watermark_choice(&camera) != watermark_choice(current.as_object().unwrap_or(&Map::new()))
+        {
+            return Err(not_remote(EXPORT_WATERMARK));
         }
         Ok(redact(
             self.call("camera.update", Value::Object(camera)).await?,
@@ -1059,6 +1074,19 @@ fn privacy_masks(camera: &Map<String, Value>) -> Value {
         .cloned()
         .unwrap_or(Value::Null)
 }
+/// A camera's own export watermark choice (`watermark`): Null when it
+/// follows the recorder (absent or `inherit`). Set on the recorder's desktop
+/// only, by an administrator, like privacy masks.
+fn watermark_choice(camera: &Map<String, Value>) -> Value {
+    camera
+        .get("watermark")
+        .filter(|choice| choice.as_str() != Some("inherit"))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+const EXPORT_WATERMARK: &str = "A camera's export watermark";
+
 /// A camera's `rtsps://` certificate trust (`tls`: its pin, and skipping the
 /// check) is set on the recorder's own desktop only: a portal request turning
 /// the check off would let anyone on the camera's network path read the video.
@@ -1832,6 +1860,62 @@ mod tests {
             );
         }
         assert_eq!(stored.len(), 1);
+    }
+
+    /// The portal could otherwise switch the watermark off for a camera and
+    /// export it without one.
+    #[tokio::test]
+    async fn the_portal_cannot_change_a_cameras_export_watermark() {
+        let (remote, state, path) = remote("watermark");
+        let id = remote
+            .execute(
+                "camera.add",
+                &json!({"name": "Yard", "url": "rtsp://cam.invalid/1"}),
+            )
+            .await
+            .expect("camera added")["id"]
+            .clone();
+        state.write().await.config.cameras[0].watermark = nw_core::camera::WatermarkMode::On;
+        let renamed = remote
+            .execute("camera.update", &json!({"id": id, "name": "Back yard"}))
+            .await;
+        let unchanged = remote
+            .execute("camera.update", &json!({"id": id, "watermark": "on"}))
+            .await;
+        let off = remote
+            .execute("camera.update", &json!({"id": id, "watermark": "off"}))
+            .await;
+        let inherit = remote
+            .execute("camera.update", &json!({"id": id, "watermark": "inherit"}))
+            .await;
+        let added_off = remote
+            .execute(
+                "camera.add",
+                &json!({"name": "Gate", "url": "rtsp://cam.invalid/2", "watermark": "off"}),
+            )
+            .await;
+        let added_inherit = remote
+            .execute(
+                "camera.add",
+                &json!({"name": "Door", "url": "rtsp://cam.invalid/3", "watermark": "inherit"}),
+            )
+            .await;
+        let stored = state.read().await.config.cameras.clone();
+        done(&state, &path).await;
+
+        assert_eq!(renamed.expect("renamed")["name"], "Back yard");
+        assert!(unchanged.is_ok(), "{unchanged:?}");
+        for refused in [off, inherit, added_off] {
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.contains("export watermark cannot be changed")),
+                "{refused:?}"
+            );
+        }
+        assert!(added_inherit.is_ok(), "{added_inherit:?}");
+        assert_eq!(stored[0].watermark, nw_core::camera::WatermarkMode::On);
+        assert_eq!(stored.len(), 2);
     }
 
     #[tokio::test]

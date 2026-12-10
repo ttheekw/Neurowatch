@@ -93,7 +93,7 @@ pub(super) fn encoder_chain(factory: &str) -> String {
 
 /// The first installed encoder not in `failed`, in [`transcode::ENCODERS`]
 /// order.
-pub(super) fn next_encoder(
+pub(crate) fn next_encoder(
     installed: impl Fn(&str) -> bool,
     failed: &[&'static str],
 ) -> Option<&'static str> {
@@ -167,9 +167,46 @@ impl Masker {
         })
     }
 
+    /// `picture` (as `info` describes it) copied into new system memory, with
+    /// the masks blacked out in the copy. `picture` is only read: a hardware
+    /// decoder's picture is GPU memory the decoder still holds as a reference,
+    /// and writing to it in place makes GStreamer copy that memory through
+    /// the GPU's allocator, which can give an empty surface (the masks drawn
+    /// on a green picture).
+    pub fn masked_copy(
+        &mut self,
+        picture: &gstreamer::BufferRef,
+        info: &VideoInfo,
+    ) -> Result<gstreamer::Buffer, String> {
+        let mut copy = gstreamer::Buffer::with_size(info.size())
+            .map_err(|_| "no memory for the masked picture".to_owned())?;
+        let target = copy
+            .get_mut()
+            .ok_or_else(|| "the masked picture cannot be written".to_owned())?;
+        picture
+            .copy_into(
+                target,
+                gstreamer::BufferCopyFlags::FLAGS | gstreamer::BufferCopyFlags::TIMESTAMPS,
+                ..,
+            )
+            .map_err(|_| "the picture's timing cannot be copied".to_owned())?;
+        {
+            let source = gstreamer_video::VideoFrameRef::from_buffer_ref_readable(picture, info)
+                .map_err(|_| "the picture cannot be read".to_owned())?;
+            let mut frame = gstreamer_video::VideoFrameRef::from_buffer_ref_writable(target, info)
+                .map_err(|_| "the masked picture cannot be written".to_owned())?;
+            source
+                .copy(&mut frame)
+                .map_err(|_| "the picture cannot be copied".to_owned())?;
+        }
+        self.apply(target, info)?;
+        Ok(copy)
+    }
+
     /// Black out the masks in `buffer`, a picture as `info` describes it
-    /// (NV12 or I420). `Err` for anything else: the caller must not let such
-    /// a picture through.
+    /// (NV12 or I420), in place: only for a picture in memory the caller
+    /// owns ([`Self::masked_copy`]). `Err` for any other format: the caller
+    /// must not let such a picture through.
     pub fn apply(
         &mut self,
         buffer: &mut gstreamer::BufferRef,
@@ -235,8 +272,9 @@ fn fill(
     Ok(())
 }
 
-/// Mask every picture that leaves `pad`. A picture that cannot be masked is
-/// dropped, never passed on. `masked` counts the pictures masked.
+/// Mask every picture that leaves `pad`: each is replaced by its masked copy
+/// ([`Masker::masked_copy`]). A picture that cannot be masked is dropped,
+/// never passed on. `masked` counts the pictures masked.
 pub(super) fn install(pad: &gstreamer::Pad, masks: Vec<PrivacyMask>, masked: Arc<AtomicU64>) {
     let masker = Mutex::new(Masker::new(masks));
     let info: Mutex<Option<(gstreamer::Caps, VideoInfo)>> = Mutex::new(None);
@@ -257,8 +295,9 @@ pub(super) fn install(pad: &gstreamer::Pad, masks: Vec<PrivacyMask>, masked: Arc
         let Some(buffer) = probe.buffer_mut() else {
             return gstreamer::PadProbeReturn::Drop;
         };
-        match super::lock(&masker).apply(buffer.make_mut(), video) {
-            Ok(()) => {
+        match super::lock(&masker).masked_copy(buffer, video) {
+            Ok(copy) => {
+                *buffer = copy;
                 masked.fetch_add(1, Ordering::Relaxed);
                 gstreamer::PadProbeReturn::Ok
             }
@@ -537,6 +576,257 @@ mod tests {
             ),
             description,
             "nothing else changes"
+        );
+    }
+
+    /// Memory standing in for a hardware decoder's picture (a GPU surface
+    /// that system memory caps describe): it reads as the decoded picture,
+    /// but a copy made by its allocator is a new surface the picture was
+    /// never copied into, all zeros (green in YUV).
+    mod surface {
+        use std::{alloc, ptr};
+
+        use gstreamer::glib;
+        use gstreamer::prelude::*;
+        use gstreamer::subclass::prelude::*;
+
+        #[repr(C)]
+        struct Surface {
+            mem: gstreamer::ffi::GstMemory,
+            data: *mut u8,
+            layout: alloc::Layout,
+        }
+
+        const SURFACE: alloc::Layout = alloc::Layout::new::<Surface>();
+
+        #[derive(Default)]
+        pub struct Imp;
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for Imp {
+            const NAME: &'static str = "NwTestSurfaceAllocator";
+            type Type = SurfaceAllocator;
+            type ParentType = gstreamer::Allocator;
+
+            fn instance_init(obj: &glib::subclass::InitializingObject<Self>) {
+                static MEMORY_TYPE: &[u8] = b"NwTestSurface\0";
+                // SAFETY: the allocator is being initialised; these are its
+                // own function slots.
+                unsafe {
+                    let allocator = obj.as_ptr() as *mut gstreamer::ffi::GstAllocator;
+                    (*allocator).mem_type = MEMORY_TYPE.as_ptr() as *const _;
+                    (*allocator).mem_map = Some(map);
+                    (*allocator).mem_unmap = Some(unmap);
+                    (*allocator).mem_copy = Some(copy);
+                    (*allocator).mem_share = Some(share);
+                }
+            }
+        }
+
+        impl ObjectImpl for Imp {}
+        impl GstObjectImpl for Imp {}
+
+        // SAFETY: memories are `Surface`s made and freed only here.
+        unsafe impl AllocatorImpl for Imp {
+            unsafe fn alloc(
+                &self,
+                size: usize,
+                _params: &gstreamer::AllocationParams,
+            ) -> *mut gstreamer::ffi::GstMemory {
+                unsafe {
+                    let Ok(layout) = alloc::Layout::from_size_align(size.max(1), 64) else {
+                        return ptr::null_mut();
+                    };
+                    let data = alloc::alloc_zeroed(layout);
+                    if data.is_null() {
+                        return ptr::null_mut();
+                    }
+                    let surface = alloc::alloc(SURFACE) as *mut Surface;
+                    if surface.is_null() {
+                        alloc::dealloc(data, layout);
+                        return ptr::null_mut();
+                    }
+                    gstreamer::ffi::gst_memory_init(
+                        ptr::addr_of_mut!((*surface).mem),
+                        0,
+                        self.obj().as_ptr() as *mut gstreamer::ffi::GstAllocator,
+                        ptr::null_mut(),
+                        size,
+                        0,
+                        0,
+                        size,
+                    );
+                    ptr::write(ptr::addr_of_mut!((*surface).data), data);
+                    ptr::write(ptr::addr_of_mut!((*surface).layout), layout);
+                    surface as *mut gstreamer::ffi::GstMemory
+                }
+            }
+
+            unsafe fn free(&self, memory: *mut gstreamer::ffi::GstMemory) {
+                unsafe {
+                    let surface = memory as *mut Surface;
+                    alloc::dealloc((*surface).data, (*surface).layout);
+                    alloc::dealloc(surface as *mut u8, SURFACE);
+                }
+            }
+        }
+
+        unsafe extern "C" fn map(
+            memory: *mut gstreamer::ffi::GstMemory,
+            _maxsize: usize,
+            _flags: gstreamer::ffi::GstMapFlags,
+        ) -> glib::ffi::gpointer {
+            unsafe { (*(memory as *mut Surface)).data as glib::ffi::gpointer }
+        }
+
+        unsafe extern "C" fn unmap(_memory: *mut gstreamer::ffi::GstMemory) {}
+
+        /// A new surface of the same size; the picture is not copied into it.
+        unsafe extern "C" fn copy(
+            memory: *mut gstreamer::ffi::GstMemory,
+            offset: isize,
+            size: isize,
+        ) -> *mut gstreamer::ffi::GstMemory {
+            unsafe {
+                let size = if size < 0 {
+                    (*memory).size.saturating_sub(offset.max(0) as usize)
+                } else {
+                    size as usize
+                };
+                gstreamer::ffi::gst_allocator_alloc((*memory).allocator, size, ptr::null_mut())
+            }
+        }
+
+        unsafe extern "C" fn share(
+            _memory: *mut gstreamer::ffi::GstMemory,
+            _offset: isize,
+            _size: isize,
+        ) -> *mut gstreamer::ffi::GstMemory {
+            ptr::null_mut()
+        }
+
+        glib::wrapper! {
+            pub struct SurfaceAllocator(ObjectSubclass<Imp>)
+                @extends gstreamer::Allocator, gstreamer::Object;
+        }
+
+        impl Default for SurfaceAllocator {
+            fn default() -> Self {
+                glib::Object::new()
+            }
+        }
+    }
+
+    /// A camera decoded by a hardware decoder: its decoded picture lives in
+    /// the decoder's memory, which the decoder keeps as a reference for the
+    /// pictures after it. The masked picture keeps the camera's colours
+    /// outside the masks (it was green there: only the masks were drawn into
+    /// an empty copy), is black inside them, and the decoder's own picture is
+    /// never written.
+    #[test]
+    fn a_hardware_decoded_picture_keeps_its_colours_outside_the_masks() {
+        use gstreamer::prelude::*;
+        gstreamer::init().unwrap();
+        let (width, height) = (64usize, 36usize);
+        // Colorimetry bt601 is limited range: black luma 16.
+        let caps: gstreamer::Caps = format!(
+            "video/x-raw,format=NV12,width={width},height={height},framerate=25/1,\
+             colorimetry=bt601,pixel-aspect-ratio=1/1"
+        )
+        .parse()
+        .unwrap();
+        let info = VideoInfo::from_caps(&caps).unwrap();
+        let pipeline = crate::pipeline::builder::build(&format!(
+            "appsrc name=decoder format=time ! \
+             capsfilter name={MASK_POINT} caps=video/x-raw,format=NV12 ! appsink name=out sync=false"
+        ))
+        .unwrap();
+        let source = pipeline
+            .by_name("decoder")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSrc>()
+            .unwrap();
+        source.set_caps(Some(&caps));
+        let sink = pipeline
+            .by_name("out")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSink>()
+            .unwrap();
+        let masked = Arc::new(AtomicU64::new(0));
+        install(
+            &pipeline
+                .by_name(MASK_POINT)
+                .unwrap()
+                .static_pad("src")
+                .unwrap(),
+            vec![PrivacyMask::rect(0.0, 0.0, 0.5, 1.0)],
+            Arc::clone(&masked),
+        );
+        pipeline.set_state(gstreamer::State::Playing).unwrap();
+
+        // An orange picture: luma 150, colour (70, 190).
+        let (luma, blue, red) = (150u8, 70u8, 190u8);
+        let allocator = surface::SurfaceAllocator::default();
+        let memory = allocator.alloc(info.size(), None).unwrap();
+        let mut picture = gstreamer::Buffer::new();
+        {
+            let picture = picture.get_mut().unwrap();
+            picture.append_memory(memory);
+            picture.set_pts(gstreamer::ClockTime::ZERO);
+            let mut frame =
+                gstreamer_video::VideoFrameRef::from_buffer_ref_writable(picture, &info).unwrap();
+            frame.plane_data_mut(0).unwrap().fill(luma);
+            for (index, sample) in frame.plane_data_mut(1).unwrap().iter_mut().enumerate() {
+                *sample = if index % 2 == 0 { blue } else { red };
+            }
+        }
+        // The decoder holds on to it while it goes downstream.
+        let reference = picture.clone();
+        source.push_buffer(picture).unwrap();
+        let sample = sink
+            .try_pull_sample(gstreamer::ClockTime::from_seconds(5))
+            .expect("the masked picture is passed on");
+        pipeline.set_state(gstreamer::State::Null).unwrap();
+        assert_eq!(masked.load(Ordering::Relaxed), 1);
+
+        let out_info = VideoInfo::from_caps(sample.caps().unwrap()).unwrap();
+        let frame = gstreamer_video::VideoFrame::from_buffer_readable(
+            sample.buffer_owned().unwrap(),
+            &out_info,
+        )
+        .unwrap();
+        let pixel = |x: usize, y: usize| {
+            let (luma_stride, chroma_stride) = (
+                frame.plane_stride()[0] as usize,
+                frame.plane_stride()[1] as usize,
+            );
+            let chroma = frame.plane_data(1).unwrap();
+            let at = (y / 2) * chroma_stride + (x / 2) * 2;
+            (
+                frame.plane_data(0).unwrap()[y * luma_stride + x],
+                chroma[at],
+                chroma[at + 1],
+            )
+        };
+        for (x, y) in [(32, 0), (48, 18), (63, 35)] {
+            assert_eq!(
+                pixel(x, y),
+                (luma, blue, red),
+                "outside the mask at ({x}, {y}): the camera's picture, not green"
+            );
+        }
+        for (x, y) in [(0, 0), (16, 18), (31, 35)] {
+            assert_eq!(
+                pixel(x, y),
+                (16, 128, 128),
+                "inside the mask at ({x}, {y}): black"
+            );
+        }
+        let reference =
+            gstreamer_video::VideoFrame::from_buffer_readable(reference, &info).unwrap();
+        assert!(
+            reference.plane_data(0).unwrap().iter().all(|&y| y == luma),
+            "the decoder's own picture is not written"
         );
     }
 

@@ -6,6 +6,11 @@ receives the camera's video, before anything else uses it. Live view,
 recordings, exports, snapshots, the web portal and analytics plugins all get
 the masked picture.
 
+If your camera has its own privacy masking built in, use that first. Use
+NeuroWatch privacy masks only when the camera has no masking of its own:
+NeuroWatch decodes, masks and re-encodes the video, which uses extra CPU or GPU
+(see [What it costs](#what-it-costs)).
+
 ## Drawing masks
 
 Masks are set per camera by an administrator in the desktop app: **Edit
@@ -86,7 +91,8 @@ A camera with masks is different:
 - Encoding needs a hardware H.264 encoder: VA-API (Intel or AMD graphics on
   Linux), NVENC (NVIDIA), Quick Sync (Intel), Media Foundation (Windows) or
   V4L2 (some single-board computers). NeuroWatch does not use a software H.264
-  encoder.
+  encoder such as x264. On some Windows PCs, the Media Foundation encoder may
+  run on the CPU rather than the graphics hardware.
 
 If no encoder works on the computer, a masked camera is **not shown and not
 recorded**. It stays offline and NeuroWatch keeps trying. It never falls back
@@ -95,9 +101,8 @@ to the unmasked picture.
 ## Sources that cannot be masked
 
 Masks need a camera stream that NeuroWatch receives once and shares: RTSP,
-RTMP, MJPEG over HTTP, or a video file. A local video device (`/dev/video*`) is
-not shared this way, so a camera with such a source cannot have masks. Saving
-masks on one is refused.
+RTMP, MJPEG over HTTP, or a video file. A local video device (a USB camera,
+`/dev/video*`) cannot have masks. Saving masks on one is refused.
 
 `NW_STREAM_HUB=0` turns off shared connections for testing. It does not apply
 to masked cameras, which always use their shared, masked connection.

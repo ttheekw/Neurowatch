@@ -7,6 +7,34 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Windows: record from boot, before anyone signs in.** After a restart,
+  Windows recorded nothing until someone signed in, because NeuroWatch started
+  with the user's sign-in. **Settings → Startup → Record from boot** (or the
+  installer's new **Start recording when Windows starts** option) now registers
+  a Task Scheduler task that starts the recorder when Windows starts, as your
+  account and without storing your password. The window and tray icon connect
+  to that recorder when you sign in instead of starting another one. Turning it
+  on or off asks for an administrator's permission; it is off unless you turn
+  it on, and uninstalling removes it. Started this way the recorder can reach
+  only this computer's own drives.
+- **Getting started checklist.** A new setup shows a small checklist in the
+  corner of the live wall: add a camera, record video, and a recording drive
+  with at least 10 GB free, then optionally link NeuroWatch Cloud and add a
+  plugin. Each step is ticked only once it is really done (recording counts
+  only while video is being written to disk) and has a button that opens the
+  place to do it. It closes by itself once the required steps are done, or
+  with its ✕, and **≡ → Getting Started** shows it again. Only administrators
+  see it; a recorder that already has cameras does not show it by itself.
+- **USB cameras are recorded.** A USB camera sends uncompressed pictures (or
+  MJPEG), so it was shown live but never recorded. When its recording is on,
+  NeuroWatch now compresses its pictures once, as H.264, with the computer's
+  hardware encoder (VA-API, NVENC, Quick Sync, Media Foundation or V4L2), and
+  records that; while it is recorded, the live view shows the same video. A
+  USB camera that is not recorded is shown live exactly as before. A software
+  H.264 encoder such as x264 is never used, but on some Windows PCs the Media
+  Foundation encoder may run on the CPU. On a computer without a hardware
+  encoder that works, the camera is shown live as before and its recording
+  says why it fails.
 - **Floor plans.** A new **Floor plans** tab shows pictures of your site with
   your cameras placed on them. An administrator adds a plan (a PNG or JPEG
   image of up to 5 MB) with **Add plan…**, then uses **Place cameras** to
@@ -21,8 +49,7 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   **USB camera…** button beside **Main URL** lists the USB cameras plugged into
   this computer; choosing one fills in its address. A camera already added shows
   as "(already added)" and cannot be chosen twice. As before, a USB camera takes
-  no username or password, is shown live and is not recorded. The web portal
-  cannot list or add them.
+  no username or password. The web portal cannot list or add them.
 - **Windows: groundwork for USB cameras.** A USB camera on Windows is read
   through Media Foundation, with an address of the form
   `mfvideo:<device path>`, which the list above fills in. This is not yet tested
@@ -75,6 +102,27 @@ Two-step sign-in for local accounts.
   or `openssl` and `sha256sum`). Web portal exports are not signed yet. See
   [Signed exports](docs/signed-exports.md) for what a signature does and does
   not prove.
+- **Export watermark (off by default).** An administrator can burn a visible
+  watermark into exported clips (desktop and web portal, clips and timelapses)
+  and snapshots: the camera name and the recorded time of each picture, the
+  site name, and when and by whom it was exported. Turn it on in **Settings →
+  Recording → Export watermark** (corner and opacity), or per camera in its
+  **Recording** tab (always or never). Recordings and live view are not
+  changed. A watermarked export is decoded and encoded again as H.264, which
+  needs a hardware H.264 encoder; without one the export is refused rather
+  than written without the watermark. A signed export's manifest covers the
+  watermarked file and names the watermark. The web portal cannot change a
+  camera's watermark choice. See [Export watermark](docs/watermark.md).
+- **Privacy masks.** An administrator can black out parts of a camera's
+  picture (**Edit Camera → Privacy**: rectangles and polygons). Live view,
+  recordings made after the mask was saved, exports, snapshots, the web portal
+  and analytics plugins all get the masked picture. If your camera has privacy
+  masking of its own, use that first: NeuroWatch masks decode, mask and
+  re-encode the video, which uses extra CPU or GPU. See
+  [Privacy masks](docs/privacy-masks.md).
+- **Fixed: a masked camera showed a green picture with hardware decoding.**
+  The masks are now applied to a copy of each decoded picture, so the camera
+  keeps its colours in live view, snapshots and recordings.
 
 ## 0.2.4 (2026-12-05)
 

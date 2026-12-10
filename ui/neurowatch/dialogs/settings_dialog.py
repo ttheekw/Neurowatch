@@ -58,6 +58,13 @@ from neurowatch.models.video_decoder import (
     decoder_from_config,
 )
 from neurowatch.models.wall_layout import GRID_PRESETS, square_grid
+from neurowatch.models.watermark import (
+    MAX_OPACITY,
+    MIN_OPACITY,
+    POSITIONS,
+    WatermarkSettings,
+)
+from neurowatch.models.watermark import has_setting as has_watermark_setting
 from neurowatch.service.startup import StartupPrefs
 from neurowatch.theme import (
     apply_dialog_theme,
@@ -148,6 +155,23 @@ class _DecoderStatusWorker(Worker):
 #: The most days exported clips can be kept (the recorder's limit).
 EXPORT_KEEP_DAYS_MAX = 3650
 AUDIT_RETENTION_DAYS_MAX = 3650
+
+
+def boot_hint_text(platform: str) -> str:
+    """What "Record from boot" does on ``platform`` (``sys.platform``)."""
+    if platform == "win32":
+        return (
+            "Cameras record as soon as Windows starts, even before anyone signs in."
+            " Windows asks for an administrator's"
+            " permission to turn this on or off. Started this way, NeuroWatch runs"
+            " without your Windows password: it records to this computer's own drives"
+            " only, and NeuroWatch Cloud may not connect."
+        )
+    return (
+        "Cameras record as soon as the computer starts, even before you sign in."
+        " It may ask for an administrator's permission once."
+    )
+
 
 TABS = {
     "general": "General",
@@ -486,6 +510,7 @@ class SettingsDialog(QDialog):
         audit = self._build_audit()
         if audit is not None:
             self._pages["recording"].addWidget(audit)
+        self._pages["recording"].addWidget(self._build_watermark())
 
         # ------------------------------------------------------------------
         # Storage Calculator
@@ -755,14 +780,11 @@ class SettingsDialog(QDialog):
         self._at_boot.setEnabled(prefs.at_login)
         self._at_login.toggled.connect(self._at_boot.setEnabled)
         boot_layout.addWidget(self._at_boot)
-        boot_hint = QLabel(
-            "Cameras record as soon as the computer starts, even before you sign in."
-            " Linux only; it may ask for an administrator's permission once."
-        )
+        boot_hint = QLabel(boot_hint_text(sys.platform))
         boot_hint.setWordWrap(True)
         set_label_role(boot_hint, "hint")
         boot_layout.addWidget(boot_hint)
-        boot.setVisible(sys.platform.startswith("linux"))
+        boot.setVisible(sys.platform.startswith("linux") or sys.platform == "win32")
         page.addWidget(boot)
 
         window, window_layout, _ = settings_card("Window")
@@ -1094,6 +1116,56 @@ class SettingsDialog(QDialog):
         form.addRow("", hint)
         return card
 
+    def _build_watermark(self) -> QFrame:
+        """The visible watermark on exported clips and snapshots (recorder default)."""
+        card, form = self._card(
+            "Export watermark",
+            "Burned into exported clips and snapshots so a leaked copy can be traced",
+        )
+        # An older recorder has no such setting: nothing to show or send.
+        self._has_watermark_setting = has_watermark_setting(self._config)
+        settings = WatermarkSettings.from_config(self._config)
+        self._watermark_on = QCheckBox("Watermark exports and snapshots of every camera")
+        self._watermark_on.setChecked(settings.enabled)
+        form.addRow(self._watermark_on)
+        self._watermark_position = QComboBox()
+        self._watermark_position.setAccessibleName("Watermark position")
+        for key, label in POSITIONS:
+            self._watermark_position.addItem(label, key)
+        self._watermark_position.setCurrentIndex(
+            max(0, self._watermark_position.findData(settings.position))
+        )
+        form.addRow("Position:", self._watermark_position)
+        self._watermark_opacity = QSpinBox()
+        self._watermark_opacity.setRange(MIN_OPACITY, MAX_OPACITY)
+        self._watermark_opacity.setSuffix(" %")
+        self._watermark_opacity.setAccessibleName("Watermark opacity")
+        self._watermark_opacity.setValue(settings.opacity)
+        form.addRow("Opacity:", self._watermark_opacity)
+        hint = QLabel(
+            "Shows the camera name, the recording time of each picture, the site name, "
+            "who exported it and when. Recordings themselves are not changed, and live "
+            "view is not watermarked. A camera can choose always or never in its own "
+            "settings. Watermarked exports need a hardware H.264 encoder; without one "
+            "they are refused. A visible watermark can be cropped or blurred out: it "
+            "deters and helps tracing, it is not proof."
+        )
+        hint.setWordWrap(True)
+        set_label_role(hint, "hint")
+        form.addRow(hint)
+        if not self._has_watermark_setting:
+            for widget in (self._watermark_on, self._watermark_position, self._watermark_opacity):
+                widget.setEnabled(False)
+            hint.setText("This recorder does not support the export watermark.")
+        return card
+
+    def watermark_settings(self) -> WatermarkSettings:
+        return WatermarkSettings(
+            enabled=self._watermark_on.isChecked(),
+            position=str(self._watermark_position.currentData() or "top-right"),
+            opacity=int(self._watermark_opacity.value()),
+        )
+
     def _browse_archive(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "Select Archive Folder")
         if path:
@@ -1354,6 +1426,10 @@ class SettingsDialog(QDialog):
             audit = cfg.get("audit")
             cfg["audit"] = dict(audit) if isinstance(audit, dict) else {}
             cfg["audit"]["retention_days"] = int(self._audit_retention_days.value())
+        if self._has_watermark_setting:
+            exports = cfg.get("exports")
+            cfg["exports"] = dict(exports) if isinstance(exports, dict) else {}
+            cfg["exports"]["watermark"] = self.watermark_settings().to_json()
         cfg.setdefault("video", {})
         cfg["video"]["decoder"] = self.video_decoder()
         return cfg

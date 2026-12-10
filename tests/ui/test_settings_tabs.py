@@ -191,3 +191,21 @@ def test_an_older_recorder_without_exports_is_sent_nothing_until_changed(
 def test_exported_clips_value_out_of_range_is_clamped(qtbot, monkeypatch) -> None:
     dlg = _dialog(qtbot, monkeypatch, {"exports": {"keep_days": 99999}})
     assert dlg._export_keep_days.value() == 3650
+
+
+def test_record_from_boot_is_offered_on_windows_too(qtbot, monkeypatch) -> None:
+    for platform, shown in (("win32", True), ("linux", True), ("darwin", False)):
+        monkeypatch.setattr(settings_dialog.sys, "platform", platform)
+        dlg = _dialog(qtbot, monkeypatch, startup=StartupPrefs(at_login=True, at_boot=True))
+        assert dlg._at_boot.isChecked()
+        assert dlg._at_boot.parentWidget().isVisibleTo(dlg._stack.widget(4)) is shown, platform
+        hints = [label.text() for label in dlg._stack.widget(4).findChildren(QLabel)]
+        assert settings_dialog.boot_hint_text(platform) in hints
+
+
+def test_record_from_boot_on_windows_says_what_it_needs() -> None:
+    text = settings_dialog.boot_hint_text("win32")
+    assert "before anyone signs in" in text
+    assert "administrator's permission" in text
+    assert "own drives" in text, "S4U: no network credentials"
+    assert "Linux only" not in settings_dialog.boot_hint_text("linux")
