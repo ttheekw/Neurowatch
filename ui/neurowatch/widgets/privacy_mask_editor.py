@@ -47,6 +47,11 @@ RECT, POLYGON = "rect", "polygon"
 OUTLINE_COLOR = "#ef4444"
 #: Within this many pixels of a polygon's first corner, a click closes it.
 _CLOSE_DISTANCE = 12
+#: Masking here costs a decode and an encode; a camera's own masking costs nothing.
+CAMERA_MASKING_TIP = (
+    "Tip: if your camera has its own privacy masking, use that instead. NeuroWatch masks "
+    "use extra CPU or GPU to decode and re-encode the video."
+)
 
 
 class PrivacyMaskCanvas(SnapshotCanvas):
@@ -320,6 +325,12 @@ class PrivacyMaskEditor(QWidget):
         self.snapshot_button.clicked.connect(self.load_snapshot)
         self.snapshot_button.setEnabled(bool(camera_id))
         picture_column.addWidget(self.snapshot_button, 0, Qt.AlignmentFlag.AlignLeft)
+        #: Shown to those who may change the masks (``set_editable``).
+        self.tip = QLabel(CAMERA_MASKING_TIP)
+        self.tip.setObjectName("privacyMaskTip")
+        self.tip.setWordWrap(True)
+        set_label_role(self.tip, "hint")
+        picture_column.addWidget(self.tip)
         layout.addLayout(picture_column, 3)
 
         side = QVBoxLayout()
@@ -374,6 +385,7 @@ class PrivacyMaskEditor(QWidget):
         self._editable = editable
         self.canvas.setEnabled(editable)
         self.mode.setEnabled(editable)
+        self.tip.setVisible(editable)
         self._sync_buttons()
 
     # -- the picture -----------------------------------------------------------
