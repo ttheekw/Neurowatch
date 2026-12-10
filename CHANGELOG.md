@@ -31,9 +31,10 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   hardware encoder (VA-API, NVENC, Quick Sync, Media Foundation or V4L2), and
   records that; while it is recorded, the live view shows the same video. A
   USB camera that is not recorded is shown live exactly as before. A software
-  H.264 encoder is never used: on a computer without a hardware encoder that
-  works, the camera is shown live as before and its recording says why it
-  fails.
+  H.264 encoder such as x264 is never used, but on some Windows PCs the Media
+  Foundation encoder may run on the CPU. On a computer without a hardware
+  encoder that works, the camera is shown live as before and its recording
+  says why it fails.
 - **Choose a USB camera from a list.** In **Add Camera → Stream URLs**, the
   **USB camera…** button beside **Main URL** lists the USB cameras plugged into
   this computer; choosing one fills in its address. A camera already added shows
