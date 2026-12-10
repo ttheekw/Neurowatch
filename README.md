@@ -434,7 +434,8 @@ By default Windows starts NeuroWatch when you sign in, so after a restart nothin
 - NeuroWatch then registers a Windows Task Scheduler task, **NeuroWatch Recorder**, that starts the recorder 30 seconds after Windows starts, as your Windows account, without storing your password. It uses your settings, cameras and recordings.
 - When you sign in, the NeuroWatch window and tray icon connect to that recorder instead of starting another one.
 - Started this way, the recorder runs without your Windows password, so it can reach only this computer's own drives: keep recordings and exports on a local drive, not a network share or mapped drive. NeuroWatch Cloud may not connect.
-- To turn it off, untick **Record from boot**. Uninstalling NeuroWatch removes the task too (it asks for an administrator's permission).
+- To turn it off, untick **Record from boot**. Uninstalling NeuroWatch removes the task too (it asks for an administrator's permission). If you refuse that prompt, the uninstall stops: accept the prompt, or turn **Record from boot** off in **Settings → Startup**, then uninstall again.
+- Before going back to an older NeuroWatch version, turn **Record from boot** off in **Settings → Startup**: versions released before it do not know the startup task and cannot remove it, not even when uninstalling.
 
 ---
 

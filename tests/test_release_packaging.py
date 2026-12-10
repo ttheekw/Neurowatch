@@ -145,6 +145,136 @@ def test_workflow_direct_shell_scripts_are_executable_in_git_index(workflow: str
     assert _git_index_modes(scripts) == dict.fromkeys(scripts, "100755")
 
 
+# --- Windows installer smoke on pull requests ----------------------------------
+
+INSTALLER_PR_WORKFLOW = WORKFLOWS / "windows-installer-pr.yml"
+
+
+def _steps(job: str) -> dict[str, str]:
+    """A job's steps by name (or action), comment lines left out."""
+    body = job.split("\n    steps:\n", 1)[1]
+    steps: dict[str, str] = {}
+    for chunk in re.split(r"(?m)^      - ", body)[1:]:
+        text = "\n".join(
+            line.rstrip()
+            for line in ("        " + chunk).splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        )
+        label = re.search(r"^        (?:name|uses): (.+)$", text, re.MULTILINE)
+        assert label is not None, chunk
+        steps[label.group(1)] = text
+    return steps
+
+
+def _path_filter(text: str) -> list[str]:
+    paths = _block(_block(_block(text, "on", 0), "pull_request", 2), "paths", 4)
+    return re.findall(r"^      - '([^']+)'$", paths, re.MULTILINE)
+
+
+def _filtered(path: str, patterns: list[str]) -> bool:
+    return any(
+        path.startswith(pattern[:-2]) if pattern.endswith("/**") else path == pattern
+        for pattern in patterns
+    )
+
+
+def test_installer_pr_workflow_runs_only_on_pull_requests_that_touch_packaging() -> None:
+    text = INSTALLER_PR_WORKFLOW.read_text()
+    trigger = _block(text, "on", 0)
+    events = re.findall(r"^  ([a-z_]+):", trigger, re.MULTILINE)
+    # pull_request, never pull_request_target: a fork's pull request never
+    # gets this repository's secrets or a token that can write.
+    assert events == ["pull_request"]
+    paths = _path_filter(text)
+    for path in (
+        "scripts/installer/**",
+        "scripts/smoke_windows_installer.ps1",
+        "scripts/package_windows.ps1",
+        ".github/workflows/release.yml",
+        ".github/workflows/windows-installer-pr.yml",
+    ):
+        assert path in paths
+    # Unrelated changes do not run it.
+    for path in ("crates/nw-backend/src/lib.rs", "ui/neurowatch/main.py", "README.md", "docs/x"):
+        assert not _filtered(path, paths), path
+    # Tags and manual runs stay with release.yml, which keeps no pull request trigger.
+    assert "pull_request" not in _block(RELEASE_WORKFLOW.read_text(), "on", 0)
+
+
+def test_installer_pr_workflow_filter_covers_what_the_windows_package_reads() -> None:
+    paths = _path_filter(INSTALLER_PR_WORKFLOW.read_text())
+    package = WINDOWS_SCRIPT.read_text()
+    smoke = (ROOT / "scripts/smoke_windows_installer.ps1").read_text()
+    read = set(re.findall(r"Join-Path \$Root '((?:scripts|ui)/[^']+)'", package))
+    read |= {f"scripts/{name}" for name in re.findall(r"Join-Path \$PSScriptRoot '([^']+)'", smoke)}
+    assert {"scripts/installer/windows.iss", "scripts/smoke_release.py"} <= read
+    missing = sorted(path for path in read if not _filtered(path, paths))
+    assert missing == [], f"add to the pull request paths filter: {missing}"
+    # The installer runs `neurowatch-ui.exe service ...` (stop, uninstall,
+    # install --at-boot): the service code and the launcher that dispatches it.
+    for path in ("ui/neurowatch/service/cli.py", "ui/neurowatch/app_launch.py", "uv.lock"):
+        assert _filtered(path, paths), path
+
+
+def test_installer_pr_workflow_signs_publishes_and_reads_no_secret_or_variable() -> None:
+    text = INSTALLER_PR_WORKFLOW.read_text()
+    code = "\n".join(line for line in text.splitlines() if not line.strip().startswith("#"))
+    assert _block(text, "permissions", 0).split() == ["permissions:", "contents:", "read"]
+    for forbidden in (
+        "secrets.",
+        "vars.",
+        "signpath",
+        "SIGNPATH",
+        "Get-AuthenticodeSignature",
+        "upload-artifact",
+        "aws ",
+        "s3://",
+        "gh release",
+        "action-gh-release",
+        "docker push",
+        "GITHUB_TOKEN",
+        "github.token",
+        "pull_request_target",
+    ):
+        assert forbidden not in code, forbidden
+    assert not re.search(r":\s*write", code), "no write permission"
+    assert "persist-credentials: false" in code
+    [job] = _jobs(text).values()
+    # One edition on pull requests: the free one, no matrix.
+    assert "matrix" not in job
+    build = _steps(job)["Build Windows installer and zip"]
+    assert "-Edition free" in build
+    # A test version, never a release tag.
+    assert '-Version "0.0.0-pr.$env:PR_NUMBER"' in build
+
+
+def test_installer_pr_workflow_builds_and_tests_as_the_release_does() -> None:
+    release = _steps(_jobs(RELEASE_WORKFLOW.read_text())["package-windows"])
+    [job] = _jobs(INSTALLER_PR_WORKFLOW.read_text()).values()
+    pr = _steps(job)
+    runs_on = re.compile(r"^    runs-on: (\S+)$", re.MULTILINE)
+    release_job = _jobs(RELEASE_WORKFLOW.read_text())["package-windows"]
+    assert runs_on.findall(job) == runs_on.findall(release_job) == ["windows-2022"]
+    # The same toolchain set-up (MSVC, GStreamer and its checksum, Python, Rust).
+    for label in (
+        "Set up MSVC (x64)",
+        "Install GStreamer (MSVC)",
+        "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7",
+        "dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable",
+    ):
+        assert pr[label] == release[label], label
+    checkout = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7"
+    assert checkout in pr and checkout in release
+    # The same package script and the same smoke test, run last.
+    assert "./scripts/package_windows.ps1" in pr["Build Windows installer and zip"]
+    smoke = "Test silent install, packaged service and uninstall"
+    assert (
+        pr[smoke].replace("NW_EXPECT_EDITION: free", "NW_EXPECT_EDITION: ${{ matrix.edition }}")
+        == (release[smoke])
+    )
+    assert list(pr)[-1] == smoke
+
+
 # --- target matrix -------------------------------------------------------------
 
 
@@ -1823,6 +1953,32 @@ def test_windows_uninstall_removes_the_startup_task_or_stops() -> None:
         manager.index("    def uninstall(self)") : manager.index("    def set_start_at_boot")
     ]
     assert "self.set_start_at_boot(False)" in body and "raise ServiceError" in body
+
+
+def test_windows_uninstall_stops_and_says_what_to_do_when_the_task_stays() -> None:
+    script = (ROOT / "scripts/installer/windows.iss").read_text()
+    # A command that exits non-zero (a refused administrator prompt makes
+    # `service uninstall` exit 1) counts as failed.
+    run = script[
+        script.index("function RunServiceCommand") : script.index("function ServiceRunning")
+    ]
+    assert "ewWaitUntilTerminated, ExitCode) and (ExitCode = 0)" in run
+    uninstall = script[
+        script.index("function InitializeUninstall") : script.index("function InitializeSetup")
+    ]
+    # Nothing sets the result to True: the uninstall goes on only when both
+    # commands succeeded.
+    assert "Result := True" not in uninstall
+    stop, remove = uninstall.split("Result := RunServiceCommand('uninstall');")
+    assert "Result := RunServiceCommand('stop');" in stop
+    assert re.search(r"if not Result then\s+begin\s+MsgBox\('[^']*stop[^']*'.*\);\s+Exit;", stop)
+    failed = re.search(r"if not Result then\s+MsgBox\('((?:[^']|'')*)', mbError, MB_OK\);", remove)
+    assert failed is not None
+    assert failed.group(1).replace("''", "'") == (
+        "NeuroWatch could not remove its startup entries. Removing record from boot needs an"
+        " administrator's permission. Accept the prompt, or turn Record from boot off in"
+        " NeuroWatch, Settings, Startup, then uninstall again."
+    )
 
 
 def test_windows_installer_smoke_checks_the_startup_task_is_registered_and_removed() -> None:
