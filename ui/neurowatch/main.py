@@ -108,6 +108,7 @@ from neurowatch.widgets.decoder_notice import DecoderDriverNotice
 from neurowatch.widgets.detached_wall import DEFAULT_CYCLE_INTERVAL, DetachedWallWindow
 from neurowatch.widgets.edition_notice import EditionNotice, open_unlimited
 from neurowatch.widgets.events_view import EventsView
+from neurowatch.widgets.floor_plans_view import FloorPlansView
 from neurowatch.widgets.page_strip import PageStripWidget
 from neurowatch.widgets.performance_page import PerformancePage
 from neurowatch.widgets.playback_view import PlaybackView
@@ -535,6 +536,8 @@ class MainWindow(QMainWindow):
             lambda event: self._play_event(event.camera_id or "", event.start_ms)
         )
         self._events_view.export_requested.connect(self._export_event)
+        self._floor_plans_view = FloorPlansView(endpoint or None)
+        self._floor_plans_view.camera_opened.connect(self._open_live_from_plan)
 
         self._content_stack = QStackedWidget()
         self._content_stack.addWidget(live_content)  # index 0 — live
@@ -542,6 +545,7 @@ class MainWindow(QMainWindow):
         self._content_stack.addWidget(self._performance_page)  # index 2 — diagnostics
         self._content_stack.addWidget(self._events_view)  # index 3 — events
         self._content_stack.addWidget(self._plugins_view)  # index 4 — plugins
+        self._content_stack.addWidget(self._floor_plans_view)  # index 5: floor plans
 
         layout.addWidget(self._content_stack, stretch=1)
 
@@ -773,6 +777,7 @@ class MainWindow(QMainWindow):
         self._playback_view.refresh_camera_list(self._cameras)
         self._events_view.set_cameras(self._cameras)
         self._plugins_view.set_cameras(self._cameras)
+        self._floor_plans_view.set_cameras(self._cameras)
         self._performance_page.set_camera_names({c.id: c.name or c.id for c in self._cameras})
 
     def _refresh_walls(self, page: int | None = None) -> None:
@@ -1851,6 +1856,16 @@ class MainWindow(QMainWindow):
             # One camera full screen: the extra windows stay as they are.
             self._enter_fullscreen_mode(with_windows=False)
 
+    def _open_live_from_plan(self, cam_id: str) -> None:
+        """A camera clicked on a floor plan: that camera live, on its own
+        (as the camera list's full screen does)."""
+        if not any(cam.id == cam_id for cam in self._cameras):
+            return
+        self._title_bar.show_tab("live")
+        if self._pre_solo_grid is not None:
+            self._exit_solo()
+        self._on_expand_cell(cam_id)
+
     def _on_cell_single_click(self, cam_id: str) -> None:
         # Single-click in solo mode exits solo without touching fullscreen state.
         if self._pre_solo_grid is not None:
@@ -2044,6 +2059,11 @@ class MainWindow(QMainWindow):
             self._unseen_events = 0
             self._title_bar.set_tab_badge("events", 0)
             self._events_view.reload()
+        elif tab == "floorplans":
+            self._content_stack.setCurrentIndex(5)
+            self._toolbar.hide()
+            self._page_strip.hide()
+            self._floor_plans_view.activate()
         else:
             logger.info("Tab: %s (not yet implemented)", tab)
 
@@ -2125,6 +2145,7 @@ class MainWindow(QMainWindow):
             for wall in self._walls():
                 wall.set_motion_cameras(active)
             self._camera_panel.set_motion_cameras(active)
+            self._floor_plans_view.set_event_cameras(active)
         pending = self._activity.pending()
         if pending != self._pending_motion_cameras:
             self._pending_motion_cameras = pending
@@ -2206,6 +2227,7 @@ class MainWindow(QMainWindow):
                 applied = [wall.set_cell_status(cam_id, state) for wall in self._walls()]
                 shown = "streaming" if "streaming" in applied else state
                 self._camera_panel.set_camera_status(cam_id, shown)
+                self._floor_plans_view.set_camera_status(cam_id, shown)
         for cam_id, info in stream_infos.items():
             if isinstance(info, dict):
                 codec = info.get("codec")
@@ -2223,6 +2245,7 @@ class MainWindow(QMainWindow):
             for wall in self._walls():
                 wall.set_cell_recording(cam_id, rec_state)
             self._camera_panel.set_camera_recording(cam_id, rec_state)
+            self._floor_plans_view.set_camera_recording(cam_id, rec_state)
         if backend_ok != self._backend_online:
             self._backend_online = backend_ok
             self._status_bar.set_backend_status(backend_ok)
