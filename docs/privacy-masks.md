@@ -6,6 +6,11 @@ receives the camera's video, before anything else uses it. Live view,
 recordings, exports, snapshots, the web portal and analytics plugins all get
 the masked picture.
 
+If your camera has its own privacy masking built in, use that first. Use
+NeuroWatch privacy masks only when the camera has no masking of its own:
+NeuroWatch decodes, masks and re-encodes the video, which uses extra CPU or GPU
+(see [What it costs](#what-it-costs)).
+
 ## Drawing masks
 
 Masks are set per camera by an administrator in the desktop app: **Edit
