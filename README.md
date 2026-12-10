@@ -390,6 +390,8 @@ Replace `<owner>/<repo>` with this repository's name on GitHub. Windows installe
 4. **Watch recordings** in the **Playback** tab.
 5. **Optional:** link to NeuroWatch Cloud from **Settings → Cloud** to watch from a browser.
 
+On a new setup, a **Getting started** checklist in the corner of the live wall walks you through these steps. A step is ticked only once it is really done: a camera is added, video is being written to disk (a camera that is connected but not yet writing does not count), and the drive where recordings are saved has at least 10 GB free. Linking NeuroWatch Cloud and adding a plugin are optional steps. Each step has a button that opens the place to do it. The checklist closes by itself once the first three steps are done, or when you click its **✕**; **≡ → Getting Started** shows it again. Only administrators see it.
+
 ---
 
 ## Everyday use
