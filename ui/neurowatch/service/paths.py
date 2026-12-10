@@ -25,6 +25,8 @@ from neurowatch.utils.private_files import private_dir
 SERVICE_NAME = "neurowatch-backend"
 IS_WINDOWS = sys.platform == "win32"
 _WINDOWS_ENDPOINT = "tcp:127.0.0.1:7676"
+#: The endpoint of the recorder Windows' startup task runs ("Record from boot").
+DEFAULT_WINDOWS_ENDPOINT = _WINDOWS_ENDPOINT
 _BOGUS_ENDPOINT = "unix:/control.sock"  # an unexpanded launcher default
 
 

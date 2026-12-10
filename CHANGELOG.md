@@ -7,6 +7,16 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Windows: record from boot, before anyone signs in.** After a restart,
+  Windows recorded nothing until someone signed in, because NeuroWatch started
+  with the user's sign-in. **Settings → Startup → Record from boot** (or the
+  installer's new **Start recording when Windows starts** option) now registers
+  a Task Scheduler task that starts the recorder when Windows starts, as your
+  account and without storing your password. The window and tray icon connect
+  to that recorder when you sign in instead of starting another one. Turning it
+  on or off asks for an administrator's permission; it is off unless you turn
+  it on, and uninstalling removes it. Started this way the recorder can reach
+  only this computer's own drives.
 - **Choose a USB camera from a list.** In **Add Camera → Stream URLs**, the
   **USB camera…** button beside **Main URL** lists the USB cameras plugged into
   this computer; choosing one fills in its address. A camera already added shows

@@ -1,4 +1,7 @@
-; Per-user install: the backend, frame mappings and tray belong to this session.
+; Per-user install: the backend, frame mappings and tray belong to this user.
+; Optionally ("bootrecord") a Task Scheduler task starts the backend when Windows
+; starts, as this user, before anyone signs in; registering and removing it asks
+; for an administrator's permission (neurowatch-ui.exe service install --at-boot).
 #ifndef AppVersion
   #error AppVersion must be supplied by package_windows.ps1
 #endif
@@ -35,9 +38,13 @@ WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
 SetupLogging=yes
+; "Record from boot" is offered unticked on every run: ticking it turns it on,
+; and an update never turns it back on after it was turned off in Settings.
+UsePreviousTasks=no
 
 [Tasks]
 Name: desktopicon; Description: "Create a desktop shortcut"; Flags: unchecked
+Name: bootrecord; Description: "Start recording when Windows starts, before anyone signs in (asks for an administrator's permission)"; Flags: unchecked
 
 [Files]
 Source: "{#BundleDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -68,6 +75,9 @@ var
   // again on the new version (and the tray with it), so recording goes on.
   ServiceWasRunning: Boolean;
   ServiceRestarted: Boolean;
+  // "Record from boot" was ticked, and whether it was turned on.
+  BootStartWanted: Boolean;
+  BootStartRegistered: Boolean;
 
 function RunServiceCommand(const Command: String): Boolean;
 var
@@ -112,6 +122,22 @@ begin
       SW_SHOWNORMAL, ewNoWait, ExitCode);
 end;
 
+// "Record from boot", when ticked: NeuroWatch registers its startup task,
+// asking Windows for an administrator's permission. Before RestartService, so
+// the recorder starts again through that task, outside this sign-in session.
+procedure RegisterBootStart();
+begin
+  BootStartWanted := WizardIsTaskSelected('bootrecord');
+  if not BootStartWanted then
+    Exit;
+  WizardForm.StatusLabel.Caption := 'Setting NeuroWatch to record from boot...';
+  BootStartRegistered := RunServiceCommand('install --at-boot');
+  if BootStartRegistered then
+    Log('NeuroWatch records from boot (startup task registered)')
+  else
+    Log('NeuroWatch could not register its startup task');
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
@@ -128,7 +154,7 @@ begin
   if Result then
     Result := RunServiceCommand('uninstall');
   if not Result then
-    MsgBox('NeuroWatch could not stop or remove its startup entry. Stop it from the tray and retry.', mbError, MB_OK);
+    MsgBox('NeuroWatch could not stop or remove its startup entries. Removing "record from boot" needs an administrator''s permission. Stop NeuroWatch from the tray and retry.', mbError, MB_OK);
 end;
 
 function InitializeSetup(): Boolean;
@@ -291,6 +317,7 @@ begin
   begin
     WizardForm.StatusLabel.Caption := 'Removing files the previous version left behind...';
     RemoveLeftovers();
+    RegisterBootStart();
     RestartService();
   end;
 end;
@@ -300,15 +327,23 @@ var
   Note: String;
   Grown: Integer;
 begin
-  if (CurPageID = wpFinished) and (PreviousVersion <> '') then
+  if (CurPageID = wpFinished) and ((PreviousVersion <> '') or BootStartWanted) then
   begin
-    Note := 'NeuroWatch was updated from ' + PreviousVersion + ' to {#AppVersion}.';
-    if RemovedFiles > 0 then
-      Note := Note + ' ' + IntToStr(RemovedFiles) + ' file(s) left over from the old version were removed.';
-    if ServiceRestarted then
-      Note := Note + ' NeuroWatch is recording again on the new version.'
-    else if ServiceWasRunning then
-      Note := Note + ' NeuroWatch could not start again by itself: open NeuroWatch to start recording.';
+    Note := '';
+    if PreviousVersion <> '' then
+    begin
+      Note := 'NeuroWatch was updated from ' + PreviousVersion + ' to {#AppVersion}.';
+      if RemovedFiles > 0 then
+        Note := Note + ' ' + IntToStr(RemovedFiles) + ' file(s) left over from the old version were removed.';
+      if ServiceRestarted then
+        Note := Note + ' NeuroWatch is recording again on the new version.'
+      else if ServiceWasRunning then
+        Note := Note + ' NeuroWatch could not start again by itself: open NeuroWatch to start recording.';
+    end;
+    if BootStartRegistered then
+      Note := Trim(Note + ' NeuroWatch records from boot: it starts when Windows starts, before anyone signs in.')
+    else if BootStartWanted then
+      Note := Trim(Note + ' NeuroWatch could not be set to record from boot (it needs an administrator''s permission): turn it on in NeuroWatch, Settings, Startup.');
     WizardForm.FinishedLabel.Caption := Note + #13#10#13#10 + WizardForm.FinishedLabel.Caption;
     Grown := WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
     WizardForm.RunList.Top := WizardForm.RunList.Top + Grown;

@@ -239,7 +239,7 @@ People, cars, animals and other objects are found by a second free plugin, **[Ne
 - **Sound in the web portal:** live view and recordings watched in the portal carry the camera's sound too. It starts muted; click **Sound off** above the video to hear it. Recordings play their sound at 1× speed.
 
 ### Always recording, in the background
-- NeuroWatch keeps recording after you close the window. By default it starts by itself when you log in. Configure **Settings → Startup** to change this or, on Linux, enable recording from boot before sign-in.
+- NeuroWatch keeps recording after you close the window. By default it starts by itself when you log in. Configure **Settings → Startup** to change this or to record from boot, before anyone signs in (Linux and Windows; see [Recording before sign-in on Windows](#recording-before-sign-in-on-windows)).
 - A **tray icon** shows NeuroWatch's state at a glance. Hover over it for a short summary, or open its menu to open NeuroWatch or start, stop or restart recording.
   - The **bottom dot** is green when everything is fine, amber when something needs attention, red when NeuroWatch is stopped or every camera is offline, and grey while starting or stopping.
   - A small **red dot at the top** appears when there's a problem: cameras offline, a recording that failed, the cloud unreachable, or the computer struggling (CPU, memory or graphics). The menu names each problem.
@@ -350,7 +350,7 @@ On Ubuntu, Debian, Linux Mint and Fedora you can **double-click** the downloaded
 
 Double-clicking opens the package in your software centre (App Center on Ubuntu 24.04 and later, Software on Fedora), which asks for your password and installs the system libraries NeuroWatch needs as well; then open **NeuroWatch** from your applications. If double-clicking opens another program (for example on Ubuntu 22.04), use the terminal command instead, with the `./` so the required libraries are installed too. Downloads include the video components NeuroWatch needs; you don't have to install any yourself. Motion detection is a separate plugin: download [NeuroWatch Motion](https://github.com/ttheekw/Neurowatch-Motion#download) and add it in **Plugins** (see [Motion detection](#motion-detection)).
 
-On Linux the packages also add the account that runs the installation (through `sudo` or `pkexec`) to the `render` and `video` groups where those groups exist, so recording can access the graphics card, hardware video decoder and USB cameras before sign-in. Sign out and in again, or restart, for group changes to take effect. Other accounts, and the portable download, add themselves to the device groups their distribution uses; if both exist, run `sudo usermod -aG render,video "$USER"`. Windows starts NeuroWatch when you sign in.
+On Linux the packages also add the account that runs the installation (through `sudo` or `pkexec`) to the `render` and `video` groups where those groups exist, so recording can access the graphics card, hardware video decoder and USB cameras before sign-in. Sign out and in again, or restart, for group changes to take effect. Other accounts, and the portable download, add themselves to the device groups their distribution uses; if both exist, run `sudo usermod -aG render,video "$USER"`. Windows starts NeuroWatch when you sign in, or when Windows starts if you choose [recording before sign-in](#recording-before-sign-in-on-windows).
 
 The Windows installer installs for your account and adds a Start Menu shortcut. Uninstalling stops the service and removes its startup entry; your configuration and recordings are preserved. Before removing a Linux package, run `neurowatch service stop` and `neurowatch service uninstall` from your own account.
 
@@ -412,7 +412,7 @@ Replace `<owner>/<repo>` with this repository's name on GitHub. Windows installe
 
 ### The background service
 
-NeuroWatch's recorder keeps running when the window is closed. **Settings → Startup** chooses what happens when you sign in: start NeuroWatch or not, stay in the background (tray icon) or open the window, record from boot before anyone signs in (Linux), and open the window in fullscreen. Use the tray icon to stop or restart it, or these commands (Linux; on Windows, use the tray icon):
+NeuroWatch's recorder keeps running when the window is closed. **Settings → Startup** chooses what happens when you sign in: start NeuroWatch or not, stay in the background (tray icon) or open the window, record from boot before anyone signs in (Linux and Windows), and open the window in fullscreen. Use the tray icon to stop or restart it, or these commands (Linux; on Windows, use the tray icon):
 
 | Command | What it does |
 |---|---|
@@ -423,6 +423,15 @@ NeuroWatch's recorder keeps running when the window is closed. **Settings → St
 | `neurowatch --no-autostart` | Open NeuroWatch without setting it up to start at login |
 
 **Exit** in the tray menu asks whether to keep recording (only the icon closes) or to stop recording too.
+
+#### Recording before sign-in on Windows
+
+By default Windows starts NeuroWatch when you sign in, so after a restart nothing is recorded until someone signs in. To record from the moment Windows starts, tick **Record from boot** in **Settings → Startup**, or **Start recording when Windows starts** in the installer. Windows asks for an administrator's permission to turn it on, and again to turn it off.
+
+- NeuroWatch then registers a Windows Task Scheduler task, **NeuroWatch Recorder**, that starts the recorder 30 seconds after Windows starts, as your Windows account, without storing your password. It uses your settings, cameras and recordings.
+- When you sign in, the NeuroWatch window and tray icon connect to that recorder instead of starting another one.
+- Started this way, the recorder runs without your Windows password, so it can reach only this computer's own drives: keep recordings and exports on a local drive, not a network share or mapped drive. NeuroWatch Cloud may not connect.
+- To turn it off, untick **Record from boot**. Uninstalling NeuroWatch removes the task too (it asks for an administrator's permission).
 
 ---
 

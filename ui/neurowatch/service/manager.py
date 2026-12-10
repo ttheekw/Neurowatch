@@ -6,10 +6,10 @@ UI, so cameras keep recording with the window closed:
 * **Linux**: a systemd user service (``neurowatch-backend.service``), enabled
   so it starts at login and restarted if it crashes. Without a systemd user
   manager the backend is started as a detached process instead.
-* **Windows**: a detached per-user process. A Windows service would run in
-  session 0, which cannot share the frame memory or the GPU with the user's
-  desktop, so the service is started by the tray at login instead (a ``Run``
-  entry).
+* **Windows**: a detached per-user process, started by the tray at login (a
+  ``Run`` entry). With "Record from boot" a Task Scheduler task starts it when
+  Windows starts instead, as the same user without a sign-in
+  (``boot_task``); every start then goes through that task.
 
 A detached backend runs as ``nw-backend --supervise`` (``SUPERVISE_FLAG``):
 a small supervisor process that runs the backend and starts it again when it
@@ -52,8 +52,10 @@ from typing import Any
 
 from neurowatch.service import probe
 from neurowatch.service.background_portal import BackgroundPortalError, request_background
+from neurowatch.service.boot_task import TASK_NAME, BootTask, BootTaskError
 from neurowatch.service.lock import InstanceLock
 from neurowatch.service.paths import (
+    DEFAULT_WINDOWS_ENDPOINT,
     IS_WINDOWS,
     SERVICE_NAME,
     host_environment,
@@ -80,6 +82,14 @@ logger = logging.getLogger(__name__)
 START_TIMEOUT_S = 30.0
 #: The dev supervisor builds the backend first; a cold build takes minutes.
 DEV_START_TIMEOUT_S = 900.0
+#: Windows, "Record from boot": how long the startup task may take to begin
+#: running before a start falls back to a recorder for this session.
+BOOT_TASK_LAUNCH_S = 10.0
+#: The startup task's recorder failing at once is started again this many
+#: times, this long apart; a run this long starts the count over.
+BOOT_START_ATTEMPTS = 5
+BOOT_RETRY_PAUSE_S = 30.0
+BOOT_STABLE_AFTER_S = 600.0
 STOP_TIMEOUT_S = 35.0  # the backend bounds its own shutdown at 15 s
 #: Variables a systemd unit cannot inherit from the session that installs it:
 #: the dev build's toolchain, and the backend's own settings (``NW_*``).
@@ -806,6 +816,57 @@ def console_log() -> Path:
     return path
 
 
+def boot_log() -> Path:
+    """The startup task's own lines (``service boot``), set aside as ``.1``
+    once large, as ``console_log`` is."""
+    path = log_path("boot-task")
+    try:
+        if path.stat().st_size > CONSOLE_LOG_MAX_BYTES:
+            os.replace(path, path.with_name(path.name + ".1"))
+    except OSError:
+        pass
+    return path
+
+
+def boot_command() -> list[str]:
+    """What the Windows startup task runs: ``neurowatch-ui.exe service boot``."""
+    return python_command("neurowatch.service", "boot", windowless=True)
+
+
+def start_foreground(command: ServiceCommand, log_file: Path) -> subprocess.Popen[Any]:
+    """Start ``command`` as a child this process waits for (the startup task's
+    recorder: Task Scheduler sees it running for as long as it records)."""
+    env = {**os.environ, **command.env}
+    log = open_private(log_file)
+    kwargs: dict[str, Any] = {
+        "cwd": str(command.cwd) if command.cwd else None,
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": log,
+        "stderr": subprocess.STDOUT,
+        "close_fds": True,
+    }
+    if IS_WINDOWS:
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW  # type: ignore[attr-defined]
+    try:
+        return subprocess.Popen(command.argv, **kwargs)
+    finally:
+        log.close()
+
+
+def _boot_recorder_gone() -> bool:
+    """No startup task's ``service boot`` runs (it holds this lock while it does)."""
+    lock = InstanceLock(lock_path("boot-recorder"))
+    if not lock.acquire():
+        return False
+    lock.release()
+    return True
+
+
+def _boot_stop_note() -> Path:
+    return state_dir() / "boot-task-stop-request"
+
+
 def spawn_detached(command: ServiceCommand, log_file: Path) -> subprocess.Popen[Any]:
     """Start ``command`` so it outlives this process and its terminal."""
     env = {**os.environ, **command.env}
@@ -853,11 +914,16 @@ class ServiceController:
         shutdown: Callable[[str], Any] | None = None,
         sleep: Sleep = time.sleep,
         alive: Callable[[int], bool] = process_alive,
+        boot_task: BootTask | None = None,
+        run_child: Callable[[ServiceCommand, Path], Any] = start_foreground,
     ) -> None:
         self.endpoint = endpoint or service_endpoint()
         self.systemd = systemd if systemd is not None else SystemdUser()
         self.login_items = login_items if login_items is not None else LoginItems()
+        #: Windows: the task that starts the recorder when Windows starts.
+        self.boot_task = boot_task if boot_task is not None else BootTask()
         self._spawn = spawn
+        self._run_child = run_child
         self._status = status or (lambda ep: probe.backend_status(ep, timeout=1.0))
         self._shutdown = shutdown or (lambda ep: probe.request("system.shutdown", endpoint=ep))
         self._sleep = sleep
@@ -900,12 +966,26 @@ class ServiceController:
             self._systemd_ok = available
         return self._systemd_ok
 
+    def boot_task_applies(self) -> bool:
+        """Windows, an installed build, the default endpoint: the recorder may
+        start from the boot task. The task always runs the recorder on the
+        default endpoint, so a service on another one (a test's, a release
+        check's) never starts, stops or waits for it."""
+        return IS_WINDOWS and source_root() is None and self.endpoint == DEFAULT_WINDOWS_ENDPOINT
+
+    def starts_before_sign_in(self) -> bool:
+        """Windows: this user's startup task starts the recorder at boot."""
+        return self.boot_task_applies() and self.boot_task.installed()
+
     def describe(self) -> dict[str, Any]:
         """For ``neurowatch service status``."""
         status = self.status()
         systemd = self.uses_systemd() and self.systemd.installed()
+        at_boot_task = self.starts_before_sign_in()
         if systemd and (status is None or self.systemd.active()):
             manager = "systemd user service"
+        elif IS_WINDOWS and at_boot_task:
+            manager = f"Windows startup task ({TASK_NAME}, runs without a sign-in)"
         elif IS_WINDOWS:
             manager = "per-user background process"
         else:
@@ -917,7 +997,9 @@ class ServiceController:
             "mode": running_mode(status) if status else saved_mode(),
             "dev": source_root() is not None,
             "starts_at_login": self.starts_at_login(),
-            "starts_at_boot": saved_mode() == HEADLESS
+            "starts_at_boot": at_boot_task
+            if IS_WINDOWS
+            else saved_mode() == HEADLESS
             and self.uses_systemd()
             and self.starts_at_login()
             and self.systemd.lingering(),
@@ -997,7 +1079,14 @@ class ServiceController:
             problems.append(f"Could not turn {turn} starting at sign-in: {error}.")
         except (OSError, ServiceError) as error:
             problems.append(f"Could not change what starts at sign-in: {error}")
-        if IS_WINDOWS or not self.uses_systemd():
+        if IS_WINDOWS:
+            # Off with starting at sign-in: uninstall() removed the task.
+            if prefs.at_login:
+                problem = self.set_start_at_boot(prefs.at_boot)
+                if problem:
+                    problems.append(problem)
+            return problems
+        if not self.uses_systemd():
             return problems
         user = getpass.getuser()
         if prefs.at_login and prefs.at_boot:
@@ -1014,10 +1103,37 @@ class ServiceController:
         return problems
 
     def uninstall(self) -> None:
-        """Stop starting at login (the running service keeps running)."""
+        """Stop starting at login, and on Windows at boot (the running service
+        keeps running)."""
         if self.uses_systemd():
             self.systemd.uninstall()
         self.login_items.uninstall()
+        if IS_WINDOWS:
+            problem = self.set_start_at_boot(False)
+            if problem:
+                raise ServiceError(problem)
+
+    def set_start_at_boot(self, wanted: bool) -> str | None:
+        """Windows: register (or remove) the task that starts the recorder
+        when Windows starts, asking for an administrator's permission. The
+        saved choice follows what is registered. Returns what went wrong, in
+        plain words."""
+        helper = python_command("neurowatch.service", windowless=True)
+        try:
+            if wanted:
+                if not self.boot_task_applies():
+                    raise BootTaskError(
+                        "it needs an installed NeuroWatch (not a source checkout) on its"
+                        f" default connection ({DEFAULT_WINDOWS_ENDPOINT})"
+                    )
+                self.boot_task.enable(boot_command(), helper)
+            else:
+                self.boot_task.disable(helper)
+        except (OSError, BootTaskError) as error:
+            save_prefs(replace(load_prefs(), at_boot=self.boot_task.installed()))
+            return f"Could not turn {'on' if wanted else 'off'} recording from boot: {error}."
+        save_prefs(replace(load_prefs(), at_boot=wanted))
+        return None
 
     # -- lifecycle -----------------------------------------------------
 
@@ -1096,6 +1212,17 @@ class ServiceController:
             return False
         if source_root() is not None:
             return self._wait(_dev_supervisor_gone, deadline)
+        if self.boot_task_applies() and not _boot_recorder_gone():
+            # The startup task's `service boot` ends once its recorder has: an
+            # update must not find it holding the program's files, and it must
+            # not start the recorder again after a failure pause.
+            try:
+                _boot_stop_note().write_text("stop")
+            except OSError:
+                pass
+            if not self._wait(_boot_recorder_gone, deadline):
+                logger.warning("The Windows startup task still runs")
+                return False
         return True
 
     def restart(self, *, mode: str | None = None) -> bool:
@@ -1125,6 +1252,8 @@ class ServiceController:
             self._started_at = time.time()
             self.systemd.start()
             return
+        if self.starts_before_sign_in() and self._start_through_boot_task():
+            return
         command = supervised(command)
         log = log_path("service")
         logger.info("Starting NeuroWatch service: %s (log %s)", shlex.join(command.argv), log)
@@ -1136,6 +1265,109 @@ class ServiceController:
         # The backend writes its log itself, within a size limit.
         command = replace(command, env={**command.env, "NW_SERVICE_LOG_FILE": str(log)})
         self._process = self._spawn(command, console_log())
+
+    def _start_through_boot_task(self) -> bool:
+        """Windows, "Record from boot": start the recorder by running the
+        startup task, so it runs outside this sign-in session and keeps
+        recording after a sign-out. False when the task did not begin
+        running: the caller starts a recorder for this session instead."""
+        logger.info("Starting NeuroWatch through the Windows startup task %s", TASK_NAME)
+        self._started_at = time.time()
+        self._process = None
+        if self.boot_task.run():
+            launched = time.monotonic() + BOOT_TASK_LAUNCH_S
+            if self._wait(lambda: not _boot_recorder_gone() or self.running(), launched):
+                return True
+        # A task that begins late must not start a second recorder: without
+        # the request it waits for this start's lock, then finds it running.
+        self.boot_task.take_run_request()
+        logger.warning(
+            "The Windows startup task did not start the recorder; starting it for this"
+            " sign-in session instead (it stops when you sign out)"
+        )
+        return False
+
+    def run_at_boot(
+        self,
+        *,
+        attempts: int = BOOT_START_ATTEMPTS,
+        pause: float = BOOT_RETRY_PAUSE_S,
+    ) -> int:
+        """The Windows startup task's action (``service boot``): run the
+        supervised recorder in the foreground until it stops, unless one
+        already runs. A recorder failing at once (drivers or disks not ready
+        yet) is started again ``attempts`` times, ``pause`` seconds apart;
+        ``service stop`` ends the pauses."""
+        held = InstanceLock(lock_path("boot-recorder"))
+        # A start or stop checks this lock by taking it for a moment: only a
+        # lock held for a while is another startup task's.
+        for _ in range(20):
+            if held.acquire():
+                break
+            self._sleep(0.1)
+        else:
+            logger.info("The startup task's recorder already runs")
+            return 0
+        try:
+            _boot_stop_note().unlink(missing_ok=True)
+            failures = 0
+            while True:
+                code, ran_for = self._run_boot_recorder()
+                if code is None or code == 0:
+                    return 0
+                failures = 1 if ran_for >= BOOT_STABLE_AFTER_S else failures + 1
+                if failures >= attempts:
+                    logger.error("The recorder failed %d times; the startup task stops", failures)
+                    return code
+                logger.warning(
+                    "The recorder stopped (status %s); starting it again in %.0f s", code, pause
+                )
+                waited = 0.0
+                while waited < pause:
+                    if _boot_stop_note().exists():
+                        logger.info("Stopped on request")
+                        return 0
+                    self._sleep(1.0)
+                    waited += 1.0
+        finally:
+            _boot_stop_note().unlink(missing_ok=True)
+            held.release()
+
+    def _run_boot_recorder(self) -> tuple[int | None, float]:
+        """One run of the startup task's recorder: its exit status and how
+        long it ran, or None when another recorder already answers."""
+        asked = self.boot_task.take_run_request()
+        lock = InstanceLock(lock_path("service-start"))
+        if not asked:
+            # Not asked by a start that holds the lock: wait for any start in
+            # progress, which may be starting a recorder itself.
+            deadline = time.monotonic() + self._start_timeout()
+            while not lock.acquire():
+                if self.status() is not None or time.monotonic() > deadline:
+                    break
+                self._sleep(0.25)
+        try:
+            if self.status() is not None:
+                logger.info("A NeuroWatch recorder already runs; the startup task leaves it")
+                return None, 0.0
+            command = supervised(service_command(self.endpoint, saved_mode()))
+            log = log_path("service")
+            command = replace(command, env={**command.env, "NW_SERVICE_LOG_FILE": str(log)})
+            logger.info("Starting the NeuroWatch recorder: %s", shlex.join(command.argv))
+            started = time.monotonic()
+            process = self._run_child(command, console_log())
+            if lock.held:
+                deadline = started + self._start_timeout()
+                while process.poll() is None and not self.running():
+                    if time.monotonic() > deadline:
+                        break
+                    self._sleep(0.25)
+                lock.release()
+            code = process.wait()
+            logger.info("The recorder stopped (status %s)", code)
+            return int(code), time.monotonic() - started
+        finally:
+            lock.release()
 
     def _start_timeout(self) -> float:
         return DEV_START_TIMEOUT_S if source_root() is not None else START_TIMEOUT_S
