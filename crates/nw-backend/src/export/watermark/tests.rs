@@ -474,15 +474,15 @@ fn an_export_passes_only_if_every_picture_was_watermarked() {
 #[test]
 fn encoders_are_the_hardware_ones_in_order_and_never_a_software_one() {
     let all = |_: &str| true;
-    assert_eq!(pick_encoder(all, all), Some("vah264enc"));
+    assert_eq!(pick_encoder(all, &[], all).as_deref(), Some("vah264enc"));
     assert_eq!(
-        pick_encoder(all, |factory| factory == "nvh264enc"),
+        pick_encoder(all, &[], |factory| factory == "nvh264enc").as_deref(),
         Some("nvh264enc"),
         "one that fails its trial is passed over"
     );
     let software = |factory: &str| matches!(factory, "x264enc" | "openh264enc" | "avenc_h264");
-    assert_eq!(pick_encoder(software, all), None);
-    assert_eq!(pick_encoder(all, |_| false), None);
+    assert_eq!(pick_encoder(software, &[], all), None);
+    assert_eq!(pick_encoder(all, &[], |_| false), None);
     assert_eq!(
         encoder_chain("vah264enc"),
         "vah264enc name=export_enc ! h264parse"
@@ -496,11 +496,98 @@ fn encoders_are_the_hardware_ones_in_order_and_never_a_software_one() {
 }
 
 #[test]
+fn further_media_foundation_encoders_come_only_after_every_listed_one_failed() {
+    let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+    // GStreamer's names: the first is `mfh264enc` (listed), further ones
+    // `mfh264device<N>enc`, found in device order (the CPU encoder last).
+    let registered = names(&[
+        "mfh264device10enc",
+        "x264enc",
+        "openh264enc",
+        "avenc_h264",
+        "mfh264enc",
+        "mfh265device1enc",
+        "mfh264devicexenc",
+        "mfh264device+1enc",
+        "mfh264device1enc2",
+        "mfh264deviceenc",
+        "mfh264device2enc",
+        "mfh264device1enc",
+        "mfh264device2enc",
+    ]);
+    let further = further_media_foundation(registered);
+    assert_eq!(
+        further,
+        names(&["mfh264device1enc", "mfh264device2enc", "mfh264device10enc"]),
+        "only further Media Foundation H.264 encoders, in device order, once each"
+    );
+
+    let all = |_: &str| true;
+    // A listed encoder that works always wins: the further ones are not tried.
+    let tried = std::cell::RefCell::new(Vec::new());
+    let chosen = pick_encoder(all, &further, |factory| {
+        tried.borrow_mut().push(factory.to_owned());
+        factory == "v4l2h264enc"
+    });
+    assert_eq!(chosen.as_deref(), Some("v4l2h264enc"));
+    assert!(
+        tried.borrow().iter().all(|f| !further.contains(f)),
+        "{:?}",
+        tried.borrow()
+    );
+    // Every listed one fails: the further ones, in order, first working one.
+    tried.borrow_mut().clear();
+    let chosen = pick_encoder(all, &further, |factory| {
+        tried.borrow_mut().push(factory.to_owned());
+        factory == "mfh264device2enc"
+    });
+    assert_eq!(chosen.as_deref(), Some("mfh264device2enc"));
+    let listed: Vec<String> = crate::streams::transcode::ENCODERS
+        .iter()
+        .map(|e| e.factory.to_owned())
+        .collect();
+    let mut expected = listed.clone();
+    expected.extend(names(&["mfh264device1enc", "mfh264device2enc"]));
+    assert_eq!(
+        *tried.borrow(),
+        expected,
+        "listed first, then the further ones"
+    );
+    // None listed installed (a computer without hardware encoders).
+    assert_eq!(
+        pick_encoder(|_| false, &further, |f| f == "mfh264device10enc").as_deref(),
+        Some("mfh264device10enc")
+    );
+    // Nothing works: refused.
+    assert_eq!(pick_encoder(all, &further, |_| false), None);
+    assert_eq!(pick_encoder(|_| false, &[], all), None);
+
+    // The other users of the shared list (privacy masks, USB recording, the
+    // browser transcode) never get a further Media Foundation encoder.
+    let mut failed = Vec::new();
+    while let Some(factory) = crate::streams::privacy::next_encoder(all, &failed) {
+        assert!(media_foundation_device(factory).is_none(), "{factory}");
+        failed.push(factory);
+    }
+    assert_eq!(failed, listed);
+    assert!(crate::streams::transcode::ENCODERS
+        .iter()
+        .all(|e| media_foundation_device(e.factory).is_none()));
+}
+
+#[test]
 fn without_a_working_encoder_a_watermarked_export_is_refused() {
     gstreamer::init().unwrap();
     let installed = crate::streams::transcode::ENCODERS
         .iter()
-        .any(|e| gstreamer::ElementFactory::find(e.factory).is_some());
+        .any(|e| gstreamer::ElementFactory::find(e.factory).is_some())
+        || !further_media_foundation(
+            gstreamer::Registry::get()
+                .features(gstreamer::ElementFactory::static_type())
+                .into_iter()
+                .map(|feature| feature.name().to_string()),
+        )
+        .is_empty();
     if installed {
         eprintln!("skipping: this computer has a hardware H.264 encoder");
         return;
