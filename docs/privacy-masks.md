@@ -86,7 +86,8 @@ A camera with masks is different:
 - Encoding needs a hardware H.264 encoder: VA-API (Intel or AMD graphics on
   Linux), NVENC (NVIDIA), Quick Sync (Intel), Media Foundation (Windows) or
   V4L2 (some single-board computers). NeuroWatch does not use a software H.264
-  encoder.
+  encoder such as x264. On some Windows PCs, the Media Foundation encoder may
+  run on the CPU rather than the graphics hardware.
 
 If no encoder works on the computer, a masked camera is **not shown and not
 recorded**. It stays offline and NeuroWatch keeps trying. It never falls back
