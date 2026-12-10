@@ -118,9 +118,11 @@ Two-step sign-in for local accounts.
   was stored one picture short of where the next file starts (40 ms at 25 fps),
   so **Playback** drew a small gap at every segment boundary. No video was
   missing: the files follow each other without a break. Each file now ends
-  where the next file of the same recording starts, and recordings made
-  before this fix show without the gaps once **Playback** loads them. A real
-  break of more than 2 seconds is still shown as a gap.
+  where the next file of the same recording starts when the hole is about
+  one frame (up to 1.5 times the spacing of the file's last pictures).
+  Recordings made before this fix lose the gaps as the recorder rescans its
+  recording folders. Pictures lost at a boundary, even two at 25 fps, still
+  show as a gap.
 
 ## 0.2.4 (2026-12-05)
 

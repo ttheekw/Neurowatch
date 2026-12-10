@@ -83,11 +83,72 @@ fn run_continues_at(
         .then(|| run_epoch_ms.saturating_add(next.saturating_mul(segment_duration_ms)))
 }
 
-/// The most a finished fragment's indexed end may fall short of where the
-/// next fragment of its run starts and still be joined to it
-/// ([`join_run_fragments`]): the same 2 s that cloud coverage and exports
-/// already read as one recording.
-const RUN_JOIN_MS: i64 = 2_000;
+/// How much of a hole between a finished fragment's indexed end and the next
+/// fragment of its run is joined ([`join_run_fragments`]), in frame
+/// intervals of the fragment's last pictures: the hole a camera without
+/// frame timing leaves is one interval, and two (one picture lost) or more
+/// is a dropout that stays on the timeline. 3/2 keeps the timestamps'
+/// millisecond rounding and small jitter within it.
+const RUN_JOIN_FRAMES_NUM: i64 = 3;
+const RUN_JOIN_FRAMES_DEN: i64 = 2;
+
+/// The join for a fragment whose frame interval cannot be read
+/// (`mkv_timing::frame_interval_at_end` found no pictures: an unreadable
+/// or unusual file). 1.5 intervals of 15 fps: one frame at 15 fps and above
+/// is joined; at lower rates such a file may keep a one-frame line, as
+/// before the join existed, rather than hide a dropout.
+const UNKNOWN_RATE_JOIN_MS: i64 = 100;
+
+/// The most any hole is joined, whatever the frame interval: a camera whose
+/// last pictures are more than about 3.3 s apart (a still scene on a
+/// variable frame rate) is bridged up to this, and a longer hole shows.
+const MAX_RUN_JOIN_MS: i64 = 5_000;
+
+/// The longest hole after a fragment of `interval_ms` frames still joined.
+fn run_join_ms(interval_ms: Option<i64>) -> i64 {
+    interval_ms
+        .filter(|interval| *interval > 0)
+        .map_or(UNKNOWN_RATE_JOIN_MS, |interval| {
+            interval.saturating_mul(RUN_JOIN_FRAMES_NUM) / RUN_JOIN_FRAMES_DEN
+        })
+        .min(MAX_RUN_JOIN_MS)
+}
+
+/// Frame intervals already read, by path: a finished file does not change,
+/// and a fragment left with a real gap is looked at on every scan.
+static FRAME_INTERVALS: Mutex<Option<HashMap<String, i64>>> = Mutex::new(None);
+/// Past this many remembered files the memory starts over.
+const FRAME_INTERVALS_KEPT: usize = 4_096;
+/// The most files one folder scan reads a frame interval from (a few small
+/// reads each), so the first scan after an update, which finds every
+/// boundary of older recordings one frame short, holds the index for a short time;
+/// the scans that follow do the rest.
+const FRAME_INTERVAL_READS_PER_SCAN: usize = 120;
+
+/// The frame interval at the end of the finished file at `path` (ms):
+/// `Some(None)` when it cannot be read, `None` when `reads_left` is spent.
+fn frame_interval_of(path: &str, reads_left: &mut usize) -> Option<Option<i64>> {
+    let known = FRAME_INTERVALS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .and_then(|cache| cache.get(path).copied());
+    if known.is_some() {
+        return Some(known);
+    }
+    *reads_left = reads_left.checked_sub(1)?;
+    let interval = super::mkv_timing::frame_interval_at_end(Path::new(path));
+    // A file that could not be read is tried again on a later scan.
+    if let Some(interval) = interval {
+        let mut cache = FRAME_INTERVALS.lock().unwrap_or_else(|p| p.into_inner());
+        let cache = cache.get_or_insert_with(HashMap::new);
+        if cache.len() >= FRAME_INTERVALS_KEPT {
+            cache.clear();
+        }
+        cache.insert(path.to_owned(), interval);
+    }
+    Some(interval)
+}
 
 /// `timing_exact` values (see the v6 migration).
 const TIMING_PENDING: i64 = 0;
@@ -168,22 +229,26 @@ struct Indexed {
 }
 
 /// End each finished fragment where the next fragment of its run starts,
-/// when its indexed end falls short of that by at most [`RUN_JOIN_MS`].
+/// when its indexed end falls short of that by about one frame at most
+/// ([`run_join_ms`] of the frame interval of its last pictures).
 ///
 /// `splitmuxsink` loses nothing between a run's files, but the `Duration`
 /// the muxer writes ends at the last picture's start when pictures carry no
 /// duration (a camera whose video has no frame timing): read as the end, it
 /// left one frame interval between every two files (40 ms at 25 fps), drawn
 /// as a gap at each segment boundary on the playback timeline. Rows indexed
-/// that way earlier are corrected on their folder's next scan, without
-/// reading their files again. A larger hole stays: it is not a boundary.
-/// The next fragment is looked for in this folder, then in the index (a run
-/// that crosses midnight writes the next day's files into the next folder).
+/// that way earlier are corrected on their folder's next scan. A larger hole
+/// stays: pictures were lost there. The frame interval is read from the file
+/// only when there is a hole to judge, once per file and process, and for at
+/// most [`FRAME_INTERVAL_READS_PER_SCAN`] files a scan. The next
+/// fragment is looked for in this folder, then in the index (a run that
+/// crosses midnight writes the next day's files into the next folder).
 fn join_run_fragments(
     conn: &Connection,
     cam_id: &str,
     fragments: &HashMap<(i64, u64, i64), Indexed>,
 ) {
+    let mut reads_left = FRAME_INTERVAL_READS_PER_SCAN;
     for (&(run, sequence, fragment), indexed) in fragments {
         let Some(end_ts) = indexed.end_ts else {
             continue;
@@ -201,7 +266,15 @@ fn join_run_fragments(
         let Some(next_start) = next_start else {
             continue;
         };
-        if next_start > end_ts && next_start - end_ts <= RUN_JOIN_MS {
+        let hole = next_start - end_ts;
+        if hole <= 0 || hole > MAX_RUN_JOIN_MS {
+            continue;
+        }
+        // Over the budget: left for a later scan.
+        let Some(interval) = frame_interval_of(&indexed.path, &mut reads_left) else {
+            continue;
+        };
+        if hole <= run_join_ms(interval) {
             let _ = conn.execute(
                 "UPDATE segments SET end_ts = ?1 WHERE path = ?2 AND end_ts < ?1",
                 rusqlite::params![next_start, &indexed.path],
@@ -211,7 +284,7 @@ fn join_run_fragments(
 }
 
 /// Where the indexed fragment `wanted` of `cam_id` starts, if it starts
-/// within [`RUN_JOIN_MS`] after `after_ts`.
+/// within [`MAX_RUN_JOIN_MS`] after `after_ts`.
 fn indexed_start_of(
     conn: &Connection,
     cam_id: &str,
@@ -226,7 +299,7 @@ fn indexed_start_of(
         .ok()?;
     let rows = stmt
         .query_map(
-            rusqlite::params![cam_id, after_ts, after_ts.saturating_add(RUN_JOIN_MS)],
+            rusqlite::params![cam_id, after_ts, after_ts.saturating_add(MAX_RUN_JOIN_MS)],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
         )
         .ok()?;
@@ -532,7 +605,10 @@ pub(crate) mod tests {
 
     use rusqlite::Connection;
 
-    use super::{scan_and_record, scan_camera_tree, scan_camera_tree_since, segment_start_ts};
+    use super::{
+        scan_and_record, scan_camera_tree, scan_camera_tree_since, segment_start_ts,
+        FRAME_INTERVAL_READS_PER_SCAN,
+    };
 
     #[test]
     fn splitmux_filename_preserves_the_duration_of_short_fragments() {
@@ -1134,6 +1210,226 @@ pub(crate) mod tests {
             vec![(run, run + 60_000), (run + 60_000, run + 69_960)]
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The pictures a camera at `fps` sends in `[from_ms, to_ms)` of its run.
+    fn pictures(from_ms: u64, to_ms: u64, fps: f64) -> Vec<u64> {
+        let interval = 1_000.0 / fps;
+        let first = (from_ms as f64 / interval).ceil() as u64;
+        (first..)
+            .map(|k| (k as f64 * interval).round() as u64)
+            .take_while(|ms| *ms < to_ms)
+            .collect()
+    }
+
+    /// Write a run's files (`pictures` each; `frame_ms` None: video without
+    /// frame timing) and return the run's start.
+    fn write_run(
+        dir: &std::path::Path,
+        cam: &str,
+        run: i64,
+        files: &[(Vec<u64>, Option<u64>)],
+    ) -> i64 {
+        for (fragment, (pictures, frame_ms)) in files.iter().enumerate() {
+            fs::write(
+                dir.join(format!("{cam}_{run}_0_{fragment:05}.mkv")),
+                super::super::mkv_timing::testing::recorded_segment(pictures, *frame_ms),
+            )
+            .expect("write segment");
+        }
+        run
+    }
+
+    /// The indexed `(start, end)` of each file of the run starting at `run`,
+    /// relative to it.
+    fn run_times(db: &Arc<Mutex<Connection>>, run: i64) -> Vec<(i64, i64)> {
+        indexed_times(db)
+            .into_iter()
+            .filter(|(start, _)| (run..run + 100_000).contains(start))
+            .map(|(start, end)| (start - run, end - run))
+            .collect()
+    }
+
+    /// The join bridges about one frame only: pictures lost at a segment
+    /// boundary leave a gap on the timeline. The former 2 s join hid these.
+    #[test]
+    fn a_dropout_longer_than_about_one_frame_stays_a_gap() {
+        let dir = scratch_dir("segjoin-dropout");
+        let cam = "cam-drop";
+        // (fps, where the next file's first picture is, frame timing); the
+        // hole is from the file's indexed end to that picture.
+        let cases: [(f64, u64, Option<u64>); 6] = [
+            (25.0, 10_080, None),     // 2 pictures lost: a 120 ms hole
+            (25.0, 10_520, None),     // 520 ms lost: a 560 ms hole
+            (25.0, 10_080, Some(40)), // 2 pictures lost, frame timing: 80 ms
+            (30.0, 10_033, None),     // 1 picture lost at 30 fps: 66 ms
+            (1.0, 11_000, None),      // 1 picture lost at 1 fps: 2 s
+            (5.0, 11_400, None),      // 7 pictures lost at 5 fps: 1.6 s
+        ];
+        let runs: Vec<(i64, i64)> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, &(fps, resume, frame_ms))| {
+                let first = pictures(0, 10_000, fps);
+                let last = *first.last().expect("pictures");
+                let own_end = (last + frame_ms.unwrap_or(0)) as i64;
+                let run = 1_797_000_000_000 + i as i64 * 1_000_000;
+                write_run(
+                    &dir,
+                    cam,
+                    run,
+                    &[
+                        (first, frame_ms),
+                        (pictures(resume, resume + 3_000, fps), frame_ms),
+                    ],
+                );
+                (run, own_end)
+            })
+            .collect();
+        let db = segment_db();
+
+        scan_and_record(&db, &cam.to_owned(), &dir, 60_000);
+
+        for ((run, own_end), (fps, resume, _)) in runs.into_iter().zip(cases) {
+            let times = run_times(&db, run);
+            assert_eq!(
+                times[0],
+                (0, own_end),
+                "{fps} fps resuming at {resume} ms: the gap must stay"
+            );
+            assert_eq!(times[1].0, resume as i64);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Back-to-back files of a run stay one recording at any frame rate,
+    /// including a camera that sends fewer pictures while the scene is still.
+    #[test]
+    fn back_to_back_files_stay_continuous_at_any_frame_rate() {
+        let dir = scratch_dir("segjoin-rates");
+        let cam = "cam-rates";
+        let mut runs: Vec<(String, i64, Vec<(Vec<u64>, Option<u64>)>)> = Vec::new();
+        for fps in [30.0, 25.0, 15.0, 5.0, 1.0] {
+            let files = (0..3)
+                .map(|i| (pictures(i * 10_000, (i + 1) * 10_000, fps), None))
+                .collect();
+            runs.push((format!("{fps} fps"), 0, files));
+        }
+        // With frame timing the files already meet: nothing to join.
+        let timed = (0..3)
+            .map(|i| (pictures(i * 10_000, (i + 1) * 10_000, 25.0), Some(40)))
+            .collect();
+        runs.push(("25 fps, frame timing".into(), 0, timed));
+        // Variable frame rate: 25 fps, then a still scene with a picture
+        // every 3 s across the boundary, then 25 fps again.
+        let mut still = pictures(0, 5_000, 25.0);
+        still.extend([8_000, 11_000]);
+        let mut resumed = vec![14_000, 17_000];
+        resumed.extend(pictures(17_040, 25_000, 25.0));
+        runs.push((
+            "still scene".into(),
+            0,
+            vec![(still, None), (resumed, None)],
+        ));
+        // Irregular spacing (a smart codec): the last spacings vary.
+        let irregular = vec![0, 40, 80, 160, 200, 400, 440, 560, 600, 800];
+        let next = vec![1_000, 1_040, 1_120, 1_160];
+        runs.push(("irregular".into(), 0, vec![(irregular, None), (next, None)]));
+
+        for (i, run) in runs.iter_mut().enumerate() {
+            run.1 = write_run(&dir, cam, 1_797_000_000_000 + i as i64 * 1_000_000, &run.2);
+        }
+        let db = segment_db();
+
+        scan_and_record(&db, &cam.to_owned(), &dir, 60_000);
+
+        for (name, run, files) in &runs {
+            let times = run_times(&db, *run);
+            assert_eq!(times.len(), files.len(), "{name}");
+            for pair in times.windows(2) {
+                assert_eq!(pair[0].1, pair[1].0, "{name}: {times:?}");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A hole is never joined past 5 s, however slow the camera: one
+    /// sending a picture every 10 s shows a gap at its boundaries.
+    #[test]
+    fn a_hole_over_five_seconds_is_never_joined() {
+        let dir = scratch_dir("segjoin-slow");
+        let cam = "cam-slow";
+        let run = write_run(
+            &dir,
+            cam,
+            1_797_100_000_000,
+            &[
+                (vec![0, 10_000, 20_000, 30_000, 40_000, 50_000], None),
+                (vec![60_000, 70_000], None),
+            ],
+        );
+        let db = segment_db();
+
+        scan_and_record(&db, &cam.to_owned(), &dir, 60_000);
+
+        assert_eq!(run_times(&db, run), vec![(0, 50_000), (60_000, 70_000)]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// After an update every boundary of older recordings needs its file
+    /// read once: a scan reads a bounded number and the next ones go on.
+    #[test]
+    fn many_boundaries_are_joined_over_several_scans() {
+        let dir = scratch_dir("segjoin-budget");
+        let cam = "cam-many";
+        let count = FRAME_INTERVAL_READS_PER_SCAN as u64 + 10;
+        let files: Vec<(Vec<u64>, Option<u64>)> = (0..=count)
+            .map(|i| (pictures(i * 200, (i + 1) * 200, 25.0), None))
+            .collect();
+        let run = write_run(&dir, cam, 1_797_300_000_000, &files);
+        let db = segment_db();
+        let joined = |db: &Arc<Mutex<Connection>>| {
+            run_times(db, run)
+                .windows(2)
+                .filter(|pair| pair[0].1 == pair[1].0)
+                .count()
+        };
+
+        scan_and_record(&db, &cam.to_owned(), &dir, 60_000);
+        assert_eq!(joined(&db), FRAME_INTERVAL_READS_PER_SCAN);
+        scan_and_record(&db, &cam.to_owned(), &dir, 60_000);
+        assert_eq!(joined(&db), count as usize);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file whose pictures cannot be read joins a hole of up to 100 ms
+    /// (one frame at 15 fps and above), and no more.
+    #[test]
+    fn a_file_without_a_readable_frame_rate_uses_the_fallback() {
+        let dir = scratch_dir("segjoin-unknown");
+        let cam = "cam-unknown";
+        let run: i64 = 1_797_200_000_000;
+        // `finished_segment` writes no track and no pictures.
+        for (fragment, first_ms, duration_ms) in [
+            (0, 0, 9_900.0),      // 100 ms short of the next file: joined
+            (1, 10_000, 9_899.0), // 101 ms short: a gap
+            (2, 20_000, 1_000.0),
+        ] {
+            finished_segment(
+                &dir.join(format!("{cam}_{run}_0_{fragment:05}.mkv")),
+                first_ms,
+                duration_ms,
+            );
+        }
+        let db = segment_db();
+
+        scan_and_record(&db, &cam.to_owned(), &dir, 60_000);
+
+        assert_eq!(
+            run_times(&db, run),
+            vec![(0, 10_000), (10_000, 19_899), (20_000, 21_000)]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
