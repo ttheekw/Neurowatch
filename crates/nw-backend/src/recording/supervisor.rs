@@ -151,6 +151,14 @@ impl RecordingSupervisor {
         }
     }
 
+    /// Whether `cam_id` records because every camera is recorded (the global
+    /// location), not by itself or by hand (its own folder, when it has one).
+    pub fn records_as_one_of_all(&self, cam_id: &CameraId) -> bool {
+        self.cameras
+            .get(cam_id)
+            .is_some_and(|rec| rec.source == RecordingSource::GlobalAllLocal)
+    }
+
     pub fn has_manual_override(&self, cam_id: &CameraId) -> bool {
         self.cameras
             .get(cam_id)

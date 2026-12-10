@@ -17,7 +17,7 @@ use nw_core::event::{EventKind, EventSource};
 use tokio::sync::{broadcast, RwLock};
 
 use super::{EventHub, NewEvent};
-use crate::app_state::{expand_user_path, AppState};
+use crate::app_state::AppState;
 
 const POLL: Duration = Duration::from_secs(5);
 /// Open events are marked as still going on this often.
@@ -436,14 +436,8 @@ async fn snapshot(state: &Arc<RwLock<AppState>>) -> HealthSnapshot {
         let mut roots: Vec<PathBuf> = Vec::new();
         for cam in &st.config.cameras {
             if let Some(path) = st.recording.recording_storage_path(&cam.id) {
-                let root = cam
-                    .recording
-                    .local
-                    .storage_path
-                    .as_deref()
-                    .map(expand_user_path)
-                    .filter(|root| path.starts_with(root))
-                    .unwrap_or_else(|| expand_user_path(&st.config.recording.storage_path));
+                // Its own folder, the failover folder or the global one.
+                let root = st.storage_root_of(cam, path);
                 if !roots.contains(&root) {
                     roots.push(root);
                 }
@@ -453,12 +447,36 @@ async fn snapshot(state: &Arc<RwLock<AppState>>) -> HealthSnapshot {
             .into_iter()
             .map(|(root, _)| root)
             .collect();
-        let missing_storage: Vec<(PathBuf, String)> = st
+        // A location whose cameras record to the failover folder: its event
+        // says so (also when the drive is there but cannot be written or is
+        // full), instead of the plain "missing".
+        let failover_root = st
+            .failover_root()
+            .filter(|root| st.storage.is_ready(root) && st.failover.failover_problem().is_none());
+        let failed_over: Vec<(PathBuf, String)> = failover_root
+            .iter()
+            .flat_map(|failover| {
+                st.failover.active().map(move |(root, active)| {
+                    (
+                        root.clone(),
+                        format!(
+                            "{} cannot be used ({}): recording continues in the failover folder {}",
+                            root.display(),
+                            active.reason,
+                            failover.display()
+                        ),
+                    )
+                })
+            })
+            .collect();
+        let mut missing_storage: Vec<(PathBuf, String)> = st
             .storage
             .missing()
             .into_iter()
             .filter(|(root, _)| in_use.contains(root))
+            .filter(|(root, _)| !failed_over.iter().any(|(over, _)| over == root))
             .collect();
+        missing_storage.extend(failed_over);
         roots.retain(|root| st.storage.is_ready(root));
         let plugin_lagging = st.plugins.lagging(&st.config.plugins.servers);
         let cleanup_stuck: Vec<PathBuf> = st.cleanup_stuck.iter().cloned().collect();
@@ -1099,5 +1117,81 @@ mod tests {
             "the count starts over"
         );
         assert_eq!(human_bytes(3 * 1024 * 1024 * 1024 / 2), "1.5 GB");
+    }
+
+    /// A location whose cameras record to the failover folder
+    /// (`recording::failover`) is one "Recording storage missing" event that
+    /// says recording continues, also when its drive is there but full; with
+    /// the failover folder gone, the plain events as before.
+    #[tokio::test]
+    async fn a_failed_over_location_is_one_event_saying_recording_continues() {
+        use crate::storage_guard::Readiness;
+        let base = std::env::temp_dir().join(format!("nw-health-fo-{}", uuid::Uuid::new_v4()));
+        let (main, spare) = (base.join("main"), base.join("spare"));
+        let mut config = crate::config::AppConfig::default();
+        config.recording.storage_path = main.to_string_lossy().into_owned();
+        config.recording.failover_path = Some(spare.to_string_lossy().into_owned());
+        let mut st = AppState::new(
+            config,
+            base.join("config.json"),
+            crate::pipeline::hwaccel::HwAccelKind::Software,
+        );
+        st.storage
+            .set(&main, Readiness::Missing("main is gone".into()));
+        st.failover.activate(&main, "main is gone".into(), 1);
+        let state = Arc::new(RwLock::new(st));
+
+        let found = snapshot(&state).await.missing_storage;
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, main);
+        assert!(
+            found[0].1.ends_with(&format!(
+                "recording continues in the failover folder {}",
+                spare.display()
+            )),
+            "{}",
+            found[0].1
+        );
+        let mut tracker = HealthTracker::default();
+        let changes = tracker.observe(&HealthSnapshot {
+            missing_storage: found,
+            ..HealthSnapshot::default()
+        });
+        let [HealthChange::Start(spec)] = changes.as_slice() else {
+            panic!("one event: {changes:?}");
+        };
+        assert_eq!(spec.kind, EventKind::StorageMissing);
+
+        // Drive there but full: still the one event.
+        {
+            let st = state.write().await;
+            st.storage.set(&main, Readiness::Ready);
+        }
+        state
+            .write()
+            .await
+            .failover
+            .activate(&main, "its drive is full (12 MB free)".into(), 1);
+        let found = snapshot(&state).await.missing_storage;
+        assert_eq!(found.len(), 1);
+        assert!(found[0].1.contains("full"));
+
+        // The failover folder is gone too: the plain "missing" events.
+        {
+            let st = state.write().await;
+            st.storage
+                .set(&main, Readiness::Missing("main is gone".into()));
+            st.storage
+                .set(&spare, Readiness::Missing("spare is gone".into()));
+        }
+        let found = snapshot(&state).await.missing_storage;
+        assert_eq!(
+            found,
+            vec![
+                (main.clone(), "main is gone".to_owned()),
+                (spare.clone(), "spare is gone".to_owned())
+            ]
+        );
+        let _ = std::fs::remove_dir_all(base);
     }
 }

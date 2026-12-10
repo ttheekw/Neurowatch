@@ -7,6 +7,15 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Failover recording folder.** Recording can continue when the recording
+  drive fails. **Settings → Recording → Failover Folder** (or
+  `neurowatch storage failover PATH` on a headless recorder) names a second
+  folder, ideally on another drive. While the recording folder's drive is
+  missing, can't be written or is full, cameras record to the failover folder,
+  and a **Recording storage missing** event says that recording continues
+  there. Once the recording folder has worked again for two minutes, recording
+  goes back to it. Recordings made in the failover folder stay there, and
+  Playback, Export and cleanup include them. Off unless you set a folder.
 - **Windows: record from boot, before anyone signs in.** After a restart,
   Windows recorded nothing until someone signed in, because NeuroWatch started
   with the user's sign-in. **Settings → Startup → Record from boot** (or the

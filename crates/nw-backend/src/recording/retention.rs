@@ -71,6 +71,9 @@ impl Retention {
             let mut roots = vec![expand_user_path(&st.config.recording.storage_path)];
             let mut quotas = Vec::new();
             let mut event_policies = Vec::new();
+            // Recordings made while their location could not be used
+            // (`recording::failover`) are cleaned up like the others.
+            let failover = st.failover_root().filter(|root| ready(root));
             for cam in &st.config.cameras {
                 let root = expand_user_path(
                     cam.recording
@@ -79,15 +82,24 @@ impl Retention {
                         .as_deref()
                         .unwrap_or(&st.config.recording.storage_path),
                 );
-                if !ready(&root) {
+                let mut cleaned: Vec<PathBuf> = Some(root.clone())
+                    .filter(|root| ready(root))
+                    .into_iter()
+                    .chain(failover.clone())
+                    .collect();
+                cleaned.dedup();
+                if cleaned.is_empty() {
                     continue;
                 }
                 event_policies.push((
                     cam.id.clone(),
                     cam.recording.clone(),
-                    root,
+                    cleaned,
                     st.event_retention_since(&cam.id),
                 ));
+                if !ready(&root) {
+                    continue;
+                }
                 if let Some(path) = cam.recording.local.storage_path.as_deref() {
                     let root = expand_user_path(path);
                     if !roots.contains(&root) {
@@ -111,6 +123,11 @@ impl Retention {
                         .map(|gb| i64::from(gb) * 1024 * 1024 * 1024)
                 })
                 .flatten();
+            if let Some(root) = failover {
+                if !roots.contains(&root) {
+                    roots.push(root);
+                }
+            }
             roots.retain(|root| ready(root));
             (
                 Arc::clone(&st.db),
@@ -131,7 +148,7 @@ impl Retention {
             // Footage with an event outlives the rest only while the event is kept.
             let marks_since = quota::event_marks_since(event_days, now_ms);
             let mut silent = HashSet::new();
-            for (camera, settings, root, since) in event_policies {
+            for (camera, settings, cleaned, since) in event_policies {
                 // Only footage with events is kept, and the detector has said
                 // nothing for a day: everything this camera records is being
                 // deleted, which nobody was told.
@@ -150,10 +167,12 @@ impl Retention {
                 // saves space, not writes; retained files stay whole segments.
                 let keep_ms = i64::from(settings.non_event_keep_hours)*3_600_000
                     + i64::from(settings.event_pre_sec)*1000 + 300_000;
-                match crate::recording::event_retention::prune_unmarked(&db,&camera,&root,now_ms.saturating_sub(keep_ms),active_after) {
-                    Ok(deleted) if deleted>0 => tracing::info!(camera_id=%camera,deleted,"Unmarked event-policy recordings trimmed"),
-                    Err(error) => tracing::warn!(camera_id=%camera,%error,"Event retention skipped"),
-                    _ => {}
+                for root in &cleaned {
+                    match crate::recording::event_retention::prune_unmarked(&db,&camera,root,now_ms.saturating_sub(keep_ms),active_after) {
+                        Ok(deleted) if deleted>0 => tracing::info!(camera_id=%camera,deleted,"Unmarked event-policy recordings trimmed"),
+                        Err(error) => tracing::warn!(camera_id=%camera,%error,"Event retention skipped"),
+                        _ => {}
+                    }
                 }
             }
             for (cam_id, quota_bytes) in &quotas {

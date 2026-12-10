@@ -472,6 +472,10 @@ pub struct RecordingGlobalConfig {
     /// Move older recordings to a second location (`crate::recording::archive`).
     #[serde(default, skip_serializing_if = "ArchiveConfig::is_default")]
     pub archive: ArchiveConfig,
+    /// Record here while a recording location cannot be used
+    /// (`crate::recording::failover`); `None` (or empty): off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_path: Option<String>,
 }
 
 /// The archive tier: finished recordings older than `after_days` move from
@@ -661,6 +665,7 @@ impl Default for RecordingGlobalConfig {
             disk_threshold_percent: DEFAULT_DISK_THRESHOLD_PERCENT,
             storage_ids: std::collections::BTreeMap::new(),
             archive: ArchiveConfig::default(),
+            failover_path: None,
         }
     }
 }
