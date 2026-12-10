@@ -2030,6 +2030,74 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A desktop view of a camera with a privacy mask shows what a user
+    /// expects on the wall: black where the mask is and the camera's own
+    /// colours everywhere else (not a green picture with the mask on it).
+    #[test]
+    fn a_desktop_view_of_a_masked_camera_shows_its_colours_outside_the_mask() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::streams::testing::{mask_test_encoder, CameraFile, Rgb};
+        use crate::streams::StreamHubs;
+
+        /// Keeps the newest frame shown.
+        #[derive(Default)]
+        struct Latest(Mutex<Option<gstreamer::Sample>>);
+        impl crate::taps::FrameTap for Latest {
+            fn wants(&self, _camera_id: &str) -> bool {
+                true
+            }
+            fn submit_sample(&self, _camera_id: &str, sample: &gstreamer::Sample) {
+                *self.0.lock().unwrap() = Some(sample.clone());
+            }
+        }
+
+        let Some(encoder) = mask_test_encoder() else {
+            eprintln!("skipping: neither x264enc nor vp8enc is installed");
+            return;
+        };
+        let fixture = CameraFile::orange_mjpeg(500);
+        let mut camera = fixture.camera.clone();
+        camera.privacy_masks = vec![nw_core::privacy::PrivacyMask::rect(0.0, 0.0, 0.5, 1.0)];
+        let hubs = Arc::new(StreamHubs::default().with_mask_encoder(encoder));
+        let (assignment, registry) = fenced(&camera);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (state_tx, state_rx) = tokio::sync::watch::channel(String::new());
+        let (info_tx, _info_rx) = tokio::sync::watch::channel(super::StreamInfo::default());
+        let frames = Arc::new(Latest::default());
+        let supervisor = super::PipelineSupervisor::new(
+            camera,
+            crate::pipeline::hwaccel::HwAccelKind::Software,
+            Arc::new(nw_core::traits::LogEventBus),
+            stop_rx,
+            state_tx,
+            info_tx,
+        )
+        .with_assignment(assignment, registry)
+        .with_headless(true)
+        .with_frame_tap(frames.clone())
+        .with_stream_hubs(Arc::clone(&hubs));
+        let view = std::thread::spawn(move || supervisor.run());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while (state_rx.borrow().as_str() != "streaming" || frames.0.lock().unwrap().is_none())
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // A second in, past the encoder's first pictures.
+        std::thread::sleep(Duration::from_secs(1));
+        let shown = frames
+            .0
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the view shows pictures");
+        stop_tx.send(true).unwrap();
+        view.join().unwrap();
+        hubs.shutdown();
+        Rgb::of(&shown).assert_orange_masked_on_the_left("the desktop view");
+    }
+
     /// When the shared connection loses the camera and reconnects (here a
     /// 2 s file ends and is opened again), the view says `reconnecting`,
     /// keeps its decoder, and goes on decoding the new stream: `streaming`.
