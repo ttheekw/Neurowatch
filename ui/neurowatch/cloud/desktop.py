@@ -12,6 +12,7 @@ from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QWidget
 
 from neurowatch.cloud.cloud_link import CloudIndicator, clock_warning, cloud_indicator
+from neurowatch.cloud.key_handover import KeyHandoverPoll
 from neurowatch.ipc.sync_client import SyncIpcClient
 from neurowatch.utils.threads import Worker
 from neurowatch.widgets.status_bar_widget import StatusIndicator
@@ -92,7 +93,11 @@ class _CloudPoll(Worker):
         self._endpoint = endpoint
 
     def run(self) -> None:
+        # Windows: a recorder started at boot may wait for the cloud key,
+        # which only this signed-in session can decrypt (no-op elsewhere).
+        handover = KeyHandoverPoll()
         while not self.isInterruptionRequested():
+            handover.maybe(self._endpoint)
             try:
                 status = SyncIpcClient(endpoint=self._endpoint).call("cloud.status")
             except Exception:

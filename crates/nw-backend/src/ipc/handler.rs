@@ -9,7 +9,7 @@ use tokio::sync::RwLock;
 
 use crate::app_state::AppState;
 use crate::audit::Caller;
-use crate::cloud::cloud_handler::CloudHandler;
+use crate::cloud::cloud_handler::CloudMethods;
 use crate::discovery::{self, DiscoveryService};
 use crate::ipc::events_handler::EventsHandler;
 use crate::ipc::export_handler::ExportHandler;
@@ -53,7 +53,7 @@ pub struct RpcHandler {
     stats: Arc<PerformanceAggregator>,
     /// `cloud.*` methods (see [`crate::cloud`]); None when the cloud node
     /// could not start, and in the web portal's own handler.
-    cloud: Option<Arc<CloudHandler>>,
+    cloud: Option<CloudMethods>,
     discovery: Arc<DiscoveryService>,
     /// Stops the whole backend (`system.shutdown`); None in tests.
     shutdown: Option<tokio::sync::broadcast::Sender<()>>,
@@ -189,8 +189,8 @@ impl RpcHandler {
     }
 
     /// Serve the `cloud.*` methods (local socket only).
-    pub fn with_cloud(mut self, cloud: Arc<CloudHandler>) -> Self {
-        self.cloud = Some(cloud);
+    pub fn with_cloud(mut self, cloud: impl Into<CloudMethods>) -> Self {
+        self.cloud = Some(cloud.into());
         self
     }
 
@@ -3757,6 +3757,38 @@ mod tests {
         assert_eq!(tcp["error"]["code"], -32601, "never over plain TCP");
         assert_eq!(error_code(&without_cloud), -32601);
         assert_eq!(error_code(&unknown), -32601);
+    }
+
+    #[tokio::test]
+    async fn the_cloud_key_handover_is_served_on_the_protected_socket_only() {
+        let (state, handler, cfg_path) =
+            handler_with_config("cloud-key-handover", AppConfig::default());
+        let without_cloud =
+            dispatch(&handler, "cloud.key_handover", json!({"step": "query"})).await;
+        let node_dir =
+            std::env::temp_dir().join(format!("nw-cloud-handover-{}", uuid::Uuid::new_v4()));
+        let node = crate::cloud::link::CloudNode::open(node_dir.clone()).expect("node opens");
+        let handler = handler.with_cloud(Arc::new(crate::cloud::cloud_handler::CloudHandler::new(
+            node,
+        )));
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "cloud.key_handover",
+            "params": {"step": "query"},
+        });
+        let local = handler
+            .dispatch_from(&request, IpcTransport::Protected)
+            .await;
+        let tcp = handler.dispatch_from(&request, IpcTransport::Tcp).await;
+        teardown(&state, &cfg_path).await;
+        let _ = std::fs::remove_dir_all(node_dir);
+
+        // A recorder that opened its key never needs one.
+        assert_eq!(local["result"], json!({"needed": false}));
+        assert_eq!(tcp["error"]["code"], -32601, "never over plain TCP");
+        // Without a cloud (or on an older recorder): not found.
+        assert_eq!(error_code(&without_cloud), -32601);
     }
 }
 
