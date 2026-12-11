@@ -222,17 +222,39 @@ for.
 
 | Profile | What it covers | In NeuroWatch |
 |---|---|---|
-| **S** (video streaming) | Discovery, device information, media profiles and stream addresses, PTZ, events, audio | **Used:** WS-Discovery; device information and capabilities; `GetProfiles` and `GetStreamUri` on the Media service; PTZ (moves, presets, home); events (pull point and push); the audio backchannel for Talk (G.711 only). **Not used:** multicast streaming, relay outputs, changing video encoder or other camera settings, user management. |
-| **T** (advanced video streaming) | Streaming through the newer Media2 service, including H.265; imaging; motion and tampering events; PTZ; audio | **Used:** the motion alarm and tampering event topics (`VideoSource/MotionAlarm`, `VideoSource/GlobalSceneChange`) are recognised; PTZ and the audio backchannel as above. H.265 streams are recorded and shown when the camera's stream address carries them. **Not used:** the Media2 service (stream addresses come from the older Media service, so a stream a camera offers only through Media2 is not found by **Load Streams**; add its stream address under **Stream URLs**), imaging settings, OSD and any setting changes. |
-| **G** (recording and storage) | Recording on the camera or device, searching and replaying those recordings | **Not used.** NeuroWatch is the recorder: it records the camera's stream to its own drives. It does not search or play back recordings stored on a camera's memory card or on another recorder. |
-| **M** (metadata and analytics) | Analytics configuration, metadata streams, object classification events | **Not used:** NeuroWatch opens no metadata stream and configures no analytics on the camera. Analytics rule events the camera already sends (line crossing, intrusion) arrive through the event service listed under Profile S. |
-| **A, C, D** (access control) | Door and access control systems | **Not applicable.** |
+| **S** (video streaming) | Video streaming from a device to a client: discovery, device information and capabilities, user handling, media profiles, video encoder settings and stream addresses (MJPEG, MPEG-4 or H.264), and events; where a product has them, PTZ, audio from the camera, multicast streaming and relay outputs | **Used:** WS-Discovery; device information and capabilities; `GetProfiles` and `GetStreamUri` on the Media service; PTZ (moves, presets, home); events (pull point and push). Sound carried in the camera's RTSP stream is recorded and can be listened to; NeuroWatch does not set up the camera's audio over ONVIF. **Not used:** multicast streaming, relay outputs, changing video encoder or other camera settings, user management. |
+| **T** (advanced video streaming) | Streaming H.264 or H.265 through the newer Media2 service; imaging settings; motion alarm and tampering events; on-screen display and metadata streaming (required of devices); PTZ moves (required of clients); where a product has them, two-way audio (audio output, also called the audio backchannel), digital inputs, relay outputs and HTTPS streaming | **Used:** the motion alarm, tampering and digital input event topics (`VideoSource/MotionAlarm`, `VideoSource/GlobalSceneChange/…`, `Device/Trigger/DigitalInput`) are recognised; PTZ as under Profile S; the audio backchannel for Talk (G.711 only). H.265 streams are recorded and shown when the camera's stream address carries them. **Not used:** the Media2 service (stream addresses come from the older Media service, so a stream a camera offers only through Media2 is not found by **Load Streams**; add its stream address under **Stream URLs**), imaging settings, on-screen display, metadata streaming, relay outputs and any setting changes. |
+| **G** (recording and storage) | A device that records video (on the device itself or over the network), and clients that configure and control that recording, search it and replay it | **Not used.** NeuroWatch is the recorder: it records the camera's stream to its own drives. It does not search or play back recordings stored on a camera's memory card or on another recorder. |
+| **M** (metadata and analytics) | Analytics configuration; metadata configuration and streaming; object classification and metadata for vehicles, licence plates, faces, bodies and geolocation; events for object counting, face and licence plate recognition, also over MQTT; rule configuration | **Not used:** NeuroWatch opens no metadata stream and configures no analytics on the camera. Analytics rule events the camera already sends (line crossing, intrusion) arrive through the event service listed under Profile S. |
+| **A, C, D** (access control) | Electronic access control: access rules, credentials and schedules (A); site information, doors, and event and alarm management (C); peripherals such as card readers and locks (D) | **Not applicable.** |
+
+"Where a product has them" marks features the specifications make
+conditional: a product must support them only if it offers that feature.
+ONVIF is deprecating Profile S; its page gives March 31, 2027 as the last
+date for product conformance submissions.
+
+Source: the ONVIF profile pages
+([S](https://www.onvif.org/profiles/profile-s/),
+[T](https://www.onvif.org/profiles/profile-t/),
+[G](https://www.onvif.org/profiles/profile-g/),
+[M](https://www.onvif.org/profiles/profile-m/),
+[A](https://www.onvif.org/profiles/profile-a/),
+[C](https://www.onvif.org/profiles/profile-c/),
+[D](https://www.onvif.org/profiles/profile-d/)), the Profile S v1.3, T v1.0,
+G v1.1 and M v1.1 specifications linked from them, and the
+[ONVIF Profile Feature Overview v2.6](https://www.onvif.org/wp-content/uploads/2022/04/onvif-profile-feature-overview.pdf),
+read on 2026-12-11.
 
 ## Tested cameras
 
 A camera is listed here only after someone has tested it with a published
 NeuroWatch release, item by item, using the [checklist](#the-checklist) below,
-and the report is public. Each row links to its report.
+and the report is public.
+
+A row names its tester and links to the report only if the reporter ticked
+**Show my GitHub name next to this camera in the list** in the report form.
+Otherwise **Tested by** says **Anonymous** and **Report** says **Not linked**,
+because the report page shows who wrote it.
 
 **No cameras have been listed yet.** No test of a particular camera model has
 been published in this form so far. Tested one?
@@ -324,13 +346,21 @@ Open a [camera report](https://github.com/ttheekw/Neurowatch/issues/new?template
 on GitHub. The form asks for the items above. Do not include passwords, and
 remove any address or camera name you would rather not share.
 
+A camera report is a public GitHub issue, so it shows your GitHub name to
+anyone who opens it. The last box in the form, **Show my GitHub name next to
+this camera in the list**, starts unticked and only decides what the tested
+camera list shows: your name and a link to your report, or **Anonymous** and
+no link.
+
 ### How a report becomes a row
 
 A maintainer checks that the report names the camera, firmware, NeuroWatch
 version and computer, and gives a result for each item, then adds one row to
-the [tested cameras](#tested-cameras) table with the reporter's GitHub name and
-a link to the report. Results are copied as reported; **Does not work** is
-listed too. A later report for the same camera with another firmware or
+the [tested cameras](#tested-cameras) table. If the reporter ticked **Show my
+GitHub name next to this camera in the list**, the row gives their GitHub name
+under **Tested by** and a link to the report under **Report**; if not, it says
+**Anonymous** and **Not linked**. Results are copied as reported; **Does not
+work** is listed too. A later report for the same camera with another firmware or
 NeuroWatch version gets its own row.
 
 ---
