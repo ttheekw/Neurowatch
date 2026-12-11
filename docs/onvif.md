@@ -1,0 +1,340 @@
+# ONVIF in NeuroWatch
+
+NeuroWatch uses ONVIF to find cameras, ask them for their stream addresses,
+receive their own events (motion, tampering, line crossing and more), move PTZ
+cameras and talk through their speakers. This page lists exactly which ONVIF
+operations NeuroWatch calls, how they relate to the ONVIF profiles, and which
+cameras have been tested with it.
+
+**NeuroWatch is not an ONVIF conformant product** and does not claim
+conformance to any ONVIF profile. What this page gives instead is the list of
+operations below, each taken from the source code, so you can compare it with
+what your camera offers.
+
+The video itself does not travel over ONVIF. NeuroWatch records and shows the
+camera's RTSP stream; ONVIF is how it learns that stream's address. A camera
+without ONVIF can still be added by its stream address (**Edit Camera →
+Camera → Stream URLs**).
+
+## Contents
+
+- [What NeuroWatch uses ONVIF for](#what-neurowatch-uses-onvif-for)
+- [ONVIF operations NeuroWatch calls](#onvif-operations-neurowatch-calls)
+- [ONVIF profiles](#onvif-profiles)
+- [Tested cameras](#tested-cameras)
+- [Tested against sample replies and simulated cameras](#tested-against-sample-replies-and-simulated-cameras)
+- [Getting a camera listed](#getting-a-camera-listed)
+
+## What NeuroWatch uses ONVIF for
+
+### Finding cameras (Search Network)
+
+**Add Camera → Search Network** looks for cameras in three ways:
+
+- **ONVIF WS-Discovery:** a `Probe` for ONVIF video devices (and one for any
+  ONVIF device), sent to the multicast group 239.255.255.250 port 3702 and,
+  for the searched network, to each address in turn. A camera that answers is
+  then asked who it is (`GetDeviceInformation`) without a password, and, if it
+  allows that, for its streams.
+- **Hikvision SADP** (not ONVIF): the inquiry Hikvision's own tools use, which
+  also finds Hikvision cameras with ONVIF turned off or not yet activated.
+- **An RTSP port check** (not ONVIF): a connection to port 554 and one RTSP
+  `OPTIONS` request, for devices that answer neither of the above.
+
+Each result shows whether the camera is ready, needs a password, could not be
+reached, or is (or may be) a camera already added.
+
+### Loading a camera's streams (Automatic (ONVIF))
+
+When you give a camera's address, username and password (**Edit Camera →
+Camera → Automatic (ONVIF) → Load Streams**, or a camera chosen in the search),
+NeuroWatch:
+
+1. Finds the camera's ONVIF device service: the service address the camera
+   advertised in the search, or the paths `/onvif/device_service` and
+   `/onvif/device` on the port you typed, then on ports 80, 8080, 8899, 8000
+   and 5000.
+2. Reads the camera's clock (`GetSystemDateAndTime`), so its sign-in carries a
+   time the camera accepts even if the camera's clock is wrong.
+3. Asks for the camera's maker, model and firmware (`GetDeviceInformation`)
+   and for its media service address (`GetCapabilities`).
+4. Lists the camera's media profiles (`GetProfiles`: name, resolution and
+   codec of each) and asks for each profile's stream address (`GetStreamUri`,
+   unicast RTP over RTSP).
+
+You then pick the main stream (recorded) and the grid stream (shown in
+multi-camera views). If a Hikvision or Dahua camera's ONVIF service does not
+answer, NeuroWatch offers that maker's usual stream addresses instead and says
+so.
+
+NeuroWatch uses the older ONVIF Media service for this. It does not call the
+newer Media2 service.
+
+### Camera events
+
+With **Edit Camera → Detection → Use the camera's events** ticked,
+NeuroWatch subscribes to the camera's events:
+
+- It asks which events the camera can send (`GetEventProperties`).
+- **Push first:** it subscribes (`Subscribe`) with an address on this computer
+  (port 7681 by default, a random path for each subscription, accepted only
+  from that camera). If nothing arrives within 8 seconds, it cancels that
+  subscription (`Unsubscribe`) and pulls instead. With the event port turned
+  off, it only pulls.
+- **Pull:** it creates a pull point (`CreatePullPointSubscription`) and asks
+  for events (`PullMessages`, held open by the camera for up to 10 seconds, at
+  most 64 messages each time).
+- Either way it renews the subscription every 60 seconds (`Renew`) and cancels
+  it when it stops (`Unsubscribe`).
+
+Topics are turned into event kinds by name: motion (for example
+`RuleEngine/CellMotionDetector/Motion`, `VideoSource/MotionAlarm`), intrusion
+(`FieldDetector`), line crossing (`LineDetector`), tampering (`Tamper`,
+`VideoSource/GlobalSceneChange`) and digital (alarm) inputs
+(`Device/Trigger/DigitalInput`). Other analytics, video, audio and input topics become
+general camera events. More in
+[Events and integrations](technical/events.md#onvif).
+
+Event pictures do not come from the camera over ONVIF: NeuroWatch decodes one
+keyframe of the camera's video stream.
+
+### PTZ
+
+**PTZ Controls…** (right-click a live camera) finds the camera's PTZ service
+through `GetCapabilities`, the PTZ profile through `GetProfiles`, the axes and
+speeds the camera supports through `GetConfigurationOptions`, and whether it
+has a home position and presets through `GetNode`. Then:
+
+- Holding a direction or zoom button sends `ContinuousMove` with a short
+  timeout; releasing it sends `Stop`. If the client that is moving the camera
+  goes away, NeuroWatch stops the camera when its short lease runs out.
+- **Home** sends `GotoHomePosition`; presets use `GetPresets`, `GotoPreset`,
+  `SetPreset` and `RemovePreset`.
+- `RelativeMove` (a single step) is available through the recorder's control
+  interface; the desktop PTZ window does not use it.
+- After a step, a preset or Home, `GetStatus` tells NeuroWatch when the camera
+  has stopped. Motion, intrusion and line-crossing events while the camera
+  moves, and for a moment after, are held back, because the camera's own
+  movement would set them off; tampering and alarm inputs are not held back.
+
+NeuroWatch repeats a move or preset change only when the camera clearly
+refused it (a sign-in or SOAP version refusal), never after a failure that
+leaves it unclear whether the camera acted.
+
+### Two-way audio (Talk)
+
+**Talk…** uses the ONVIF audio backchannel: an RTSP session to the camera's
+stream address with `Require: www.onvif.org/ver20/backchannel`, set up for the
+camera's send-only audio stream only. NeuroWatch sends G.711 (µ-law or A-law),
+whichever the camera asks for. A camera whose backchannel wants another codec
+(AAC, for example) is refused with a message saying so. No SOAP call is made
+for Talk.
+
+### Camera snapshots (NeuroWatch Cloud thumbnails)
+
+The camera's own JPEG snapshot (`GetSnapshotUri`, for its smallest profile) is
+used only for NeuroWatch Cloud thumbnails, and only when no connection
+NeuroWatch already has open to the camera can give a picture. The JPEG is
+fetched with the camera's password (HTTP Basic or Digest) and passed on
+unchanged. A camera with
+[privacy masks](privacy-masks.md) never uses it, because the camera's own
+picture is not masked.
+
+### Knowing which camera is which
+
+To notice when a different camera is put at the same address, NeuroWatch asks
+each camera whose ONVIF service address it has stored for its serial number,
+maker and model (`GetDeviceInformation`) and its network hardware (MAC)
+address (`GetNetworkInterfaces`): every 10 minutes, and at once when the
+camera's address or MAC changes.
+
+### Signing in and safety
+
+- **SOAP 1.2 first, then SOAP 1.1.** The version and sign-in method a camera
+  accepted are tried first on its next requests.
+- **Sign-in:** WS-Security UsernameToken. NeuroWatch tries no sign-in first,
+  then a password digest (the password itself is never sent). A plain-text
+  password is sent only over HTTPS, or over plain HTTP when you tick **Allow
+  sending the password unencrypted (for older cameras on plain HTTP)** for
+  that camera. NeuroWatch does not answer HTTP Digest or Basic challenges on
+  ONVIF requests (only on the snapshot JPEG above).
+- **Replies are not trusted as destinations.** Every follow-up request and
+  every stream address goes to the camera's own IP address (the one that
+  answered, or the one you entered), whatever address the camera advertised;
+  redirects are never followed;
+  credentials a camera puts in a stream address are dropped; replies are
+  limited to 256 KiB and requests time out after 5 seconds (longer for a pull
+  or the list of event kinds).
+- **IPv4 only.** Cameras are reached by IPv4 address.
+- **Camera settings are left alone.** Apart from moving a PTZ camera, the only
+  ONVIF operations that change anything kept in the camera are `SetPreset` and
+  `RemovePreset`, when you save or delete a PTZ preset. NeuroWatch never
+  changes the camera's video, network, user or other settings over ONVIF.
+- If a camera says ONVIF is turned off ("ONVIF integrate function is
+  disabled"), NeuroWatch tells you to turn on ONVIF (on Hikvision cameras,
+  "Integration Protocol") in the camera's web settings.
+
+## ONVIF operations NeuroWatch calls
+
+The complete list, from the source code. A camera does not need all of them:
+each feature uses only its own.
+
+| Service | Operation | Used for | Code |
+|---|---|---|---|
+| WS-Discovery | `Probe` | Search Network | [discovery/onvif.rs](../crates/nw-backend/src/discovery/onvif.rs) |
+| Device | `GetSystemDateAndTime` | Finding the service; the camera's clock for sign-in | [discovery/onvif.rs](../crates/nw-backend/src/discovery/onvif.rs), [onvif_events/mod.rs](../crates/nw-backend/src/onvif_events/mod.rs) |
+| Device | `GetDeviceInformation` | Maker, model, firmware, serial number | [discovery/mod.rs](../crates/nw-backend/src/discovery/mod.rs), [camera_identity.rs](../crates/nw-backend/src/camera_identity.rs) |
+| Device | `GetCapabilities` | Addresses of the media, event and PTZ services | [discovery/mod.rs](../crates/nw-backend/src/discovery/mod.rs), [onvif_events/mod.rs](../crates/nw-backend/src/onvif_events/mod.rs), [ptz/mod.rs](../crates/nw-backend/src/ptz/mod.rs), [cloud/snapshots.rs](../crates/nw-backend/src/cloud/snapshots.rs) |
+| Device | `GetNetworkInterfaces` | The camera's MAC address | [camera_identity.rs](../crates/nw-backend/src/camera_identity.rs) |
+| Media | `GetProfiles` | Streams to choose from; the PTZ profile; the snapshot profile | [discovery/mod.rs](../crates/nw-backend/src/discovery/mod.rs), [ptz/mod.rs](../crates/nw-backend/src/ptz/mod.rs), [cloud/snapshots.rs](../crates/nw-backend/src/cloud/snapshots.rs) |
+| Media | `GetStreamUri` | Stream addresses (unicast RTP over RTSP) | [discovery/onvif.rs](../crates/nw-backend/src/discovery/onvif.rs) |
+| Media | `GetSnapshotUri` | NeuroWatch Cloud thumbnails | [cloud/snapshots.rs](../crates/nw-backend/src/cloud/snapshots.rs) |
+| Events | `GetEventProperties` | Which event kinds the camera offers | [onvif_events/subscriber.rs](../crates/nw-backend/src/onvif_events/subscriber.rs) |
+| Events | `CreatePullPointSubscription` | Pulling events | [onvif_events/subscriber.rs](../crates/nw-backend/src/onvif_events/subscriber.rs) |
+| Events | `PullMessages` | Pulling events | [onvif_events/subscriber.rs](../crates/nw-backend/src/onvif_events/subscriber.rs) |
+| Events (WS-BaseNotification) | `Subscribe` | Pushed events | [onvif_events/subscriber.rs](../crates/nw-backend/src/onvif_events/subscriber.rs) |
+| Events (WS-BaseNotification) | `Renew` | Keeping a subscription | [onvif_events/subscriber.rs](../crates/nw-backend/src/onvif_events/subscriber.rs) |
+| Events (WS-BaseNotification) | `Unsubscribe` | Ending a subscription | [onvif_events/subscriber.rs](../crates/nw-backend/src/onvif_events/subscriber.rs) |
+| PTZ | `GetConfigurationOptions` | Supported axes and speeds | [ptz/mod.rs](../crates/nw-backend/src/ptz/mod.rs) |
+| PTZ | `GetNode` | Home position and preset support | [ptz/mod.rs](../crates/nw-backend/src/ptz/mod.rs) |
+| PTZ | `ContinuousMove` | Hold-to-move | [ptz/mod.rs](../crates/nw-backend/src/ptz/mod.rs) |
+| PTZ | `RelativeMove` | Single step (control interface only) | [ptz/mod.rs](../crates/nw-backend/src/ptz/mod.rs) |
+| PTZ | `Stop` | Release, or a lapsed lease | [ptz/mod.rs](../crates/nw-backend/src/ptz/mod.rs) |
+| PTZ | `GetStatus` | Whether the camera has stopped moving | [ptz/mod.rs](../crates/nw-backend/src/ptz/mod.rs) |
+| PTZ | `GetPresets` | Listing presets | [ptz/mod.rs](../crates/nw-backend/src/ptz/mod.rs) |
+| PTZ | `GotoPreset` | Going to a preset | [ptz/mod.rs](../crates/nw-backend/src/ptz/mod.rs) |
+| PTZ | `SetPreset` | Saving a preset | [ptz/mod.rs](../crates/nw-backend/src/ptz/mod.rs) |
+| PTZ | `RemovePreset` | Deleting a preset | [ptz/mod.rs](../crates/nw-backend/src/ptz/mod.rs) |
+| PTZ | `GotoHomePosition` | Home | [ptz/mod.rs](../crates/nw-backend/src/ptz/mod.rs) |
+| Streaming (RTSP) | Audio backchannel | Talk | [talk.rs](../crates/nw-backend/src/talk.rs) |
+
+Every other ONVIF service and operation is unused, including Media2,
+`GetServices`, imaging, analytics configuration, recording search and replay,
+relay outputs and user management.
+
+## ONVIF profiles
+
+ONVIF groups features into profiles. NeuroWatch claims no profile; this table
+only says which of each profile's feature areas NeuroWatch's code uses. Your
+camera's profile tells you which of these it is likely to offer; whether a
+particular camera works is what the [tested cameras](#tested-cameras) list is
+for.
+
+| Profile | What it covers | In NeuroWatch |
+|---|---|---|
+| **S** (video streaming) | Discovery, device information, media profiles and stream addresses, PTZ, events, audio | **Used:** WS-Discovery; device information and capabilities; `GetProfiles` and `GetStreamUri` on the Media service; PTZ (moves, presets, home); events (pull point and push); the audio backchannel for Talk (G.711 only). **Not used:** multicast streaming, relay outputs, changing video encoder or other camera settings, user management. |
+| **T** (advanced video streaming) | Streaming through the newer Media2 service, including H.265; imaging; motion and tampering events; PTZ; audio | **Used:** the motion alarm and tampering event topics (`VideoSource/MotionAlarm`, `VideoSource/GlobalSceneChange`) are recognised; PTZ and the audio backchannel as above. H.265 streams are recorded and shown when the camera's stream address carries them. **Not used:** the Media2 service (stream addresses come from the older Media service, so a stream a camera offers only through Media2 is not found by **Load Streams**; add its stream address under **Stream URLs**), imaging settings, OSD and any setting changes. |
+| **G** (recording and storage) | Recording on the camera or device, searching and replaying those recordings | **Not used.** NeuroWatch is the recorder: it records the camera's stream to its own drives. It does not search or play back recordings stored on a camera's memory card or on another recorder. |
+| **M** (metadata and analytics) | Analytics configuration, metadata streams, object classification events | **Not used:** NeuroWatch opens no metadata stream and configures no analytics on the camera. Analytics rule events the camera already sends (line crossing, intrusion) arrive through the event service listed under Profile S. |
+| **A, C, D** (access control) | Door and access control systems | **Not applicable.** |
+
+## Tested cameras
+
+A camera is listed here only after someone has tested it with a published
+NeuroWatch release, item by item, using the [checklist](#the-checklist) below,
+and the report is public. Each row links to its report.
+
+**No cameras have been listed yet.** No test of a particular camera model has
+been published in this form so far. Tested one?
+[Send a camera report](#getting-a-camera-listed).
+
+Results: **Works**, **Does not work**, **Not tried**.
+
+| Camera (make and model) | Firmware | NeuroWatch | OS | Search Network | Load Streams | Live main stream | Live grid stream | Recording | H.265 | PTZ moves | PTZ presets and Home | Camera motion events | Other camera events | Event pictures | Talk | Tested on | Tested by | Report |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+
+A row says what worked for one camera, firmware and NeuroWatch version on the
+date shown. Another firmware or NeuroWatch version may behave differently.
+
+## Tested against sample replies and simulated cameras
+
+These are the repository's automated tests. They run on every pull request,
+against sample ONVIF replies written into the tests and small simulated
+cameras started on the test machine (loopback addresses only). They show that
+NeuroWatch builds its requests and reads replies as intended; they do not show
+that any real camera works. Some sample replies use a real camera's model name
+as example text: that is not a test of that camera.
+
+| What is tested | How | Tests |
+|---|---|---|
+| Search Network from the first probe to an added camera: WS-Discovery over UDP, SOAP over HTTP with a WS-Security password digest, the camera's own password, cameras already added, cloned camera identities, typed address ranges | Simulated ONVIF devices, Hikvision SADP responders and RTSP servers | `discovery/tests.rs`: `a_search_finds_the_camera_then_its_streams_with_its_own_password`, `an_open_camera_is_ready_and_recognised_from_its_streams`, `a_typed_address_is_looked_up_and_a_shared_address_is_only_a_possible_match`, `a_refusal_with_the_right_password_is_not_reported_as_a_wrong_password`, `sadp_finds_hikvision_cameras_with_onvif_off_and_flags_unactivated_ones`, `a_camera_found_by_onvif_and_sadp_is_one_result_with_both_details`, `the_rtsp_port_check_finds_devices_that_answer_nothing_else`, `cameras_sharing_a_cloned_identity_are_listed_once_per_address` |
+| Reading probe matches, device information, capabilities, media profiles (H.264 and H.265), the camera clock and stream addresses; the password digest; address pinning; when a plain-text password may be sent | Sample replies | `discovery/onvif.rs`: `a_probe_match_gives_identity_scopes_and_pinned_device_urls`, `replies_to_other_probes_and_junk_are_ignored`, `device_media_and_profile_replies_parse`, `stream_urls_are_pinned_and_lose_device_supplied_credentials`, `the_digest_matches_the_ws_security_example`, `an_address_alone_tries_the_usual_device_service_locations`, `a_clear_text_password_goes_only_over_https_or_when_opted_in`, `a_camera_that_allows_it_gets_the_clear_text_password_over_plain_http` |
+| Camera events: push with fallback to pull, pull points, renewing, unsubscribing, cameras without an event service, refusals and unreachable cameras | A simulated camera | `onvif_events/subscriber/tests.rs`: `pushed_events_open_hub_events_and_stopping_unsubscribes`, `push_that_the_camera_refuses_falls_back_to_pulling_with_a_note`, `pulled_events_open_hub_events_and_the_found_endpoint_is_reported`, `a_camera_without_an_event_service_is_unsupported`, `pull_point_creation_failures_map_to_states`, `the_camera_is_asked_which_events_it_sends_once_and_its_answer_is_kept` and others in that file |
+| Reading notifications and event properties; turning topics into event kinds | Sample replies | `onvif_events/parse.rs`: `notifications_carry_topic_operation_and_items`, `event_properties_list_the_marked_topics_without_prefixes`, `capabilities_give_pinned_event_and_ptz_urls`; `onvif_events/tracker.rs`: `topics_are_classified`, `a_digital_input_is_its_own_event_per_input` |
+| The event port: only the subscribed camera, only its path, size limits | Local connections | `onvif_events/push.rs`: `deliveries_reach_only_their_route_from_their_camera`, `oversized_and_malformed_requests_are_refused`, `unexpected_peers_and_extra_connections_are_closed` |
+| PTZ: supported axes, moves and stop, leases, presets, Home, no repeat of an unclear failure | A simulated PTZ camera | `ptz/tests.rs`: `ptz_parsing_advertises_only_safe_supported_axes_and_escapes_camera_values`, `ptz_lease_renewal_lost_client_and_foreign_stop_are_bounded`, `ptz_presets_save_update_goto_delete_and_home_use_the_camera`, `ptz_does_not_replay_ambiguous_preset_failures` and others in that file |
+| Talk: G.711 µ-law and A-law backchannels found and used; AAC and video-only cameras refused | A simulated RTSP camera | `talk.rs`: `a_probe_reports_the_speakers_codec_or_why_there_is_none`, `a_talk_session_starts_renews_and_stops_on_the_clients_say_so`, `only_a_send_only_audio_stream_is_a_backchannel_and_g711_is_encoded` |
+| Serial number, model and MAC address from a camera | A simulated camera | `camera_identity.rs`: `asking_a_device_gives_its_identity_and_survives_a_missing_interface_list`, `onvif_replies_give_the_serial_model_and_mac` |
+| Snapshot address pinning; fetching the JPEG with Basic or Digest sign-in | A sample reply and a local web server | `cloud/snapshots.rs`: `snapshot_urls_are_pinned_to_the_camera`, `a_basic_challenge_is_answered_with_basic_credentials`, `a_digest_challenge_is_answered_for_the_same_path_and_query` |
+
+Test files are under [crates/nw-backend/src](../crates/nw-backend/src). The
+sequence of SOAP calls that finds a camera's snapshot address
+(`GetCapabilities`, `GetProfiles`, `GetSnapshotUri`) is not covered by a test
+against a simulated camera; only reading its reply is.
+
+## Getting a camera listed
+
+### The checklist
+
+Test with a published NeuroWatch release, and give a result for each item:
+**Works**, **Does not work** or **Not tried**. "Not tried" is a fine answer: a
+camera without PTZ or a speaker leaves those items not tried.
+
+About the test:
+
+- **Camera:** make and model, as printed on the camera or its box.
+- **Firmware:** the camera's firmware version, from its web page.
+- **NeuroWatch version:** **≡ → About NeuroWatch**.
+- **Computer:** operating system and version (for example Windows 11, Ubuntu
+  24.04, Raspberry Pi OS 64-bit, Docker).
+- **Date tested.**
+
+The items:
+
+1. **Search Network:** the camera appears in **Add Camera → Search Network**.
+2. **Load Streams:** **Automatic (ONVIF) → Load Streams** lists the camera's
+   streams with the camera's username and password.
+3. **Live main stream:** the camera shown alone (double-click its tile) plays
+   its main stream.
+4. **Live grid stream:** the camera's tile in a multi-camera view plays its
+   grid (sub) stream.
+5. **Recording:** with recording on, **Playback** plays what was recorded.
+6. **H.265:** with the main or grid stream set to H.265 in the camera, the
+   stream records and shows live (say which stream).
+7. **PTZ moves:** **PTZ Controls…** pans, tilts or zooms while a button is
+   held, and stops on release.
+8. **PTZ presets and Home:** saving, going to and deleting a preset, and
+   **Home**.
+9. **Camera motion events:** with **Edit Camera → Detection → Use the
+   camera's events** ticked, motion in front of the camera makes a motion
+   event.
+10. **Other camera events:** tampering, line crossing, intrusion or an alarm
+    input set up in the camera make events (say which).
+11. **Event pictures:** a camera event shows a picture.
+12. **Talk:** **Talk…** plays your voice or the test tone through the camera's
+    speaker.
+
+Add anything else worth knowing in the notes: the stream codecs and sizes,
+settings you had to change in the camera (for example turning on ONVIF or
+creating an ONVIF user), and any error message, word for word.
+
+### How to send a report
+
+Open a [camera report](https://github.com/ttheekw/Neurowatch/issues/new?template=camera-report.yml)
+on GitHub. The form asks for the items above. Do not include passwords, and
+remove any address or camera name you would rather not share.
+
+### How a report becomes a row
+
+A maintainer checks that the report names the camera, firmware, NeuroWatch
+version and computer, and gives a result for each item, then adds one row to
+the [tested cameras](#tested-cameras) table with the reporter's GitHub name and
+a link to the report. Results are copied as reported; **Does not work** is
+listed too. A later report for the same camera with another firmware or
+NeuroWatch version gets its own row.
+
+---
+
+ONVIF is a trademark of ONVIF Inc. Camera makers' names and model names belong
+to their owners; a camera in the list means only that it was tested as its
+report says.
