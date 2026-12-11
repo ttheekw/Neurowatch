@@ -1,8 +1,9 @@
 //! A small MQTT 3.1.1 broker for tests, so the service is exercised end to
 //! end without a real one: connect, subscribe (with `+` and `#`), publish at
 //! QoS 0 and 1, retained messages (an empty one clears), ping, and the last
-//! will on a connection lost without a goodbye. Built on rumqttc's packet
-//! codec; nothing here is used outside tests.
+//! will on a connection lost without a goodbye; plain or over TLS
+//! ([`start_tls`]). Built on rumqttc's packet codec; nothing here is used
+//! outside tests.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -11,8 +12,8 @@ use bytes::BytesMut;
 use rumqttc::{
     ConnAck, ConnectReturnCode, Packet, PubAck, Publish, QoS, SubAck, SubscribeReasonCode,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 const MAX_PACKET: usize = 1 << 20;
@@ -21,6 +22,8 @@ const MAX_PACKET: usize = 1 << 20;
 struct Shared {
     subscribers: Vec<(Vec<String>, mpsc::UnboundedSender<Publish>)>,
     retained: BTreeMap<String, Publish>,
+    /// MQTT connects (logins) received.
+    connects: usize,
 }
 
 /// Whether `topic` matches the subscription `filter`.
@@ -50,6 +53,41 @@ pub(super) async fn start() -> u16 {
     port
 }
 
+/// A broker behind TLS ([`start_tls`]).
+pub(super) struct TlsBroker {
+    pub port: u16,
+    shared: Arc<Mutex<Shared>>,
+}
+
+impl TlsBroker {
+    /// The MQTT connects (logins) it received: none while every TLS
+    /// handshake fails, so no user name or password reached it.
+    pub fn connects(&self) -> usize {
+        self.shared.lock().expect("broker state").connects
+    }
+}
+
+/// Starts the broker behind TLS with `server` on a free local port; it runs
+/// until the test ends.
+pub(super) async fn start_tls(server: rustls::ServerConfig) -> TlsBroker {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+    let serving = Arc::clone(&shared);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (acceptor, shared) = (acceptor.clone(), Arc::clone(&serving));
+            tokio::spawn(async move {
+                if let Ok(stream) = acceptor.accept(stream).await {
+                    client(stream, shared).await;
+                }
+            });
+        }
+    });
+    TlsBroker { port, shared }
+}
+
 fn route(shared: &Mutex<Shared>, publish: &Publish) {
     let mut shared = shared.lock().expect("broker state");
     if publish.retain {
@@ -75,7 +113,7 @@ fn route(shared: &Mutex<Shared>, publish: &Publish) {
     });
 }
 
-async fn client(mut stream: TcpStream, shared: Arc<Mutex<Shared>>) {
+async fn client(mut stream: impl AsyncRead + AsyncWrite + Unpin, shared: Arc<Mutex<Shared>>) {
     let (tx, mut outgoing) = mpsc::unbounded_channel::<Publish>();
     let mut input = BytesMut::new();
     let mut will = None;
@@ -85,6 +123,7 @@ async fn client(mut stream: TcpStream, shared: Arc<Mutex<Shared>>) {
         while let Ok(packet) = Packet::read(&mut input, MAX_PACKET) {
             let reply = match packet {
                 Packet::Connect(connect) => {
+                    shared.lock().expect("broker state").connects += 1;
                     will = connect.last_will.map(|w| {
                         let mut publish = Publish::new(w.topic, w.qos, w.message.to_vec());
                         publish.retain = w.retain;

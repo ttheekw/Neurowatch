@@ -16,6 +16,7 @@ from typing import Any
 from PySide6.QtCore import QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -89,6 +90,8 @@ class MqttPanel(QWidget):
         self._rpc: MqttRpc = rpc or _client_rpc(endpoint)
         self._busy = False
         self._loaded = False
+        # The settings as the recorder last returned them (password masked).
+        self._saved: MqttSettings | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -130,6 +133,30 @@ class MqttPanel(QWidget):
         self.tls_box = QCheckBox("Encrypted connection (TLS)")
         self.tls_box.toggled.connect(self._on_tls_toggled)
         form.addRow(self.tls_box)
+        ca_row = QHBoxLayout()
+        ca_row.setSpacing(6)
+        self.ca_edit = QLineEdit()
+        self.ca_edit.setPlaceholderText("Optional: the broker's CA certificate (PEM)")
+        self.ca_edit.setToolTip(
+            "A broker with its own certificate authority (such as a Home Assistant "
+            "Mosquitto broker): the CA certificate file it was set up with. Only "
+            "certificates it signed are trusted, for the broker address above."
+        )
+        ca_row.addWidget(self.ca_edit, 1)
+        self.ca_button = QPushButton("Browse…")
+        set_button_variant(self.ca_button, "secondary")
+        self.ca_button.clicked.connect(self._on_browse_ca)
+        ca_row.addWidget(self.ca_button)
+        form.addRow("CA certificate:", ca_row)
+        self.fingerprint_edit = QLineEdit()
+        self.fingerprint_edit.setPlaceholderText(
+            "Optional: SHA-256 of a self-signed broker certificate"
+        )
+        self.fingerprint_edit.setToolTip(
+            "Trust this broker's own certificate: only the certificate with this SHA-256 "
+            "fingerprint (AB:CD:…, colons optional) is accepted."
+        )
+        form.addRow("Certificate fingerprint:", self.fingerprint_edit)
         self.username_edit = QLineEdit()
         self.username_edit.setPlaceholderText("Optional")
         form.addRow("User name:", self.username_edit)
@@ -153,6 +180,12 @@ class MqttPanel(QWidget):
         )
         form.addRow("Discovery prefix:", self.discovery_edit)
         layout.addWidget(card)
+
+        self.warning_label = QLabel()
+        self.warning_label.setWordWrap(True)
+        set_status_tone(self.warning_label, "warning")
+        self.warning_label.hide()
+        layout.addWidget(self.warning_label)
 
         self.help_label = QLabel()
         self.help_label.setWordWrap(True)
@@ -179,11 +212,17 @@ class MqttPanel(QWidget):
         self.enabled_box.toggled.connect(self._update_controls)
         self.host_edit.textChanged.connect(self._update_controls)
         self.discovery_box.toggled.connect(self._update_controls)
+        self.tls_box.toggled.connect(self._update_controls)
+        self.tls_box.toggled.connect(self._update_warning)
+        self.port_box.valueChanged.connect(self._update_warning)
+        self.username_edit.textChanged.connect(self._update_warning)
+        self.password_edit.textChanged.connect(self._update_warning)
         self._timer = QTimer(self)
         self._timer.setInterval(_STATUS_EVERY_MS)
         self._timer.timeout.connect(self._refresh_status)
         self._update_help()
         self._update_controls()
+        self._update_warning()
         self._run("mqtt.get", {}, _TIMEOUT_S)
 
     # -- the form ---------------------------------------------------------
@@ -194,6 +233,8 @@ class MqttPanel(QWidget):
             host=self.host_edit.text().strip(),
             port=self.port_box.value(),
             tls=self.tls_box.isChecked(),
+            ca_file=self.ca_edit.text().strip(),
+            fingerprint=self.fingerprint_edit.text().strip(),
             username=self.username_edit.text(),
             password=self.password_edit.text(),
             topic_prefix=self.prefix_edit.text().strip(),
@@ -208,6 +249,8 @@ class MqttPanel(QWidget):
         self.tls_box.setChecked(settings.tls)
         self.tls_box.blockSignals(False)
         self.port_box.setValue(settings.port)
+        self.ca_edit.setText(settings.ca_file)
+        self.fingerprint_edit.setText(settings.fingerprint)
         self.username_edit.setText(settings.username)
         self.password_edit.setText(settings.password)
         self.password_edit.setPlaceholderText(
@@ -216,6 +259,7 @@ class MqttPanel(QWidget):
         self.prefix_edit.setText(settings.topic_prefix)
         self.discovery_box.setChecked(settings.discovery)
         self.discovery_edit.setText(settings.discovery_prefix)
+        self._update_warning()
 
     def _on_tls_toggled(self, tls: bool) -> None:
         # Follow the usual port unless one of the user's own was entered.
@@ -223,6 +267,21 @@ class MqttPanel(QWidget):
             self.port_box.setValue(DEFAULT_TLS_PORT)
         elif not tls and self.port_box.value() == DEFAULT_TLS_PORT:
             self.port_box.setValue(DEFAULT_PORT)
+
+    def _on_browse_ca(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Broker's CA Certificate",
+            self.ca_edit.text().strip(),
+            "Certificates (*.pem *.crt *.cer);;All files (*)",
+        )
+        if path:
+            self.ca_edit.setText(path)
+
+    def _update_warning(self) -> None:
+        warning = self.settings().warning()
+        self.warning_label.setText(warning or "")
+        self.warning_label.setVisible(warning is not None)
 
     def _update_help(self) -> None:
         self.help_label.setText("Topics: " + topics_help(self.prefix_edit.text().strip()))
@@ -241,6 +300,9 @@ class MqttPanel(QWidget):
         ):
             widget.setEnabled(idle)
         self.discovery_edit.setEnabled(idle and self.discovery_box.isChecked())
+        tls = idle and self.tls_box.isChecked()
+        for tls_widget in (self.ca_edit, self.ca_button, self.fingerprint_edit):
+            tls_widget.setEnabled(tls)
         self.save_button.setEnabled(idle)
         self.test_button.setEnabled(idle and bool(self.host_edit.text().strip()))
 
@@ -250,9 +312,17 @@ class MqttPanel(QWidget):
 
     # -- actions ------------------------------------------------------------
 
+    def _password_needed(self, settings: MqttSettings) -> str | None:
+        """Ask for the saved password again when the recorder would not reuse it."""
+        reason = settings.password_reentry(self._saved) if self._saved else None
+        if reason:
+            self.password_edit.setFocus()
+            self.password_edit.selectAll()
+        return reason
+
     def _on_save(self) -> None:
         settings = self.settings()
-        problem = settings.problem()
+        problem = settings.problem() or self._password_needed(settings)
         if problem:
             self.error_label.setText(problem)
             return
@@ -261,6 +331,7 @@ class MqttPanel(QWidget):
     def _on_test(self) -> None:
         settings = self.settings()
         problem = settings.problem() if settings.host else "Enter the broker's address."
+        problem = problem or self._password_needed(settings)
         if problem:
             self.error_label.setText(problem)
             return
@@ -301,7 +372,8 @@ class MqttPanel(QWidget):
                 set_status_tone(self.status_label, "error")
         elif method in ("mqtt.get", "mqtt.set") and isinstance(result, dict):
             self._loaded = True
-            self._show(MqttSettings.from_json(result.get("config")))
+            self._saved = MqttSettings.from_json(result.get("config"))
+            self._show(self._saved)
             self._show_status(MqttStatus.from_json(result.get("status")))
             if method == "mqtt.set":
                 self.error_label.setText("")

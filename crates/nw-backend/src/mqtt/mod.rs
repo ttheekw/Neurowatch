@@ -10,6 +10,7 @@
 
 pub mod config;
 pub mod discovery;
+mod tls;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -129,7 +130,15 @@ impl MqttService {
     ) -> Ended {
         let broker = Some(format!("{}:{}", config.host, config.port));
         let topics = Topics::new(&config.topic_prefix, &config.discovery_prefix);
-        let options = match options(config, &topics, "") {
+        if config.credentials_without_tls() {
+            // Once per connection settings; never the user name or password.
+            tracing::warn!(
+                broker = ?broker,
+                "MQTT sends the broker's user name and password without TLS; turn on the \
+                 encrypted connection if the broker offers it"
+            );
+        }
+        let options = match options(config, &topics, "").await {
             Ok(options) => options,
             Err(error) => {
                 self.set_status("error", Some(error), broker);
@@ -219,7 +228,7 @@ impl MqttService {
     /// the running connection.
     pub async fn test(config: &MqttConfig) -> Result<(), String> {
         let topics = Topics::new(&config.topic_prefix, &config.discovery_prefix);
-        let options = options(config, &topics, "-test")?;
+        let options = options(config, &topics, "-test").await?;
         let (client, mut eventloop) = AsyncClient::new(options, 4);
         let result = tokio::time::timeout(Duration::from_secs(8), async {
             loop {
@@ -619,7 +628,11 @@ async fn send(client: &AsyncClient, topic: String, retain: bool, payload: impl I
     }
 }
 
-fn options(config: &MqttConfig, topics: &Topics, suffix: &str) -> Result<MqttOptions, String> {
+async fn options(
+    config: &MqttConfig,
+    topics: &Topics,
+    suffix: &str,
+) -> Result<MqttOptions, String> {
     let host = config
         .host
         .trim_start_matches('[')
@@ -647,15 +660,11 @@ fn options(config: &MqttConfig, topics: &Topics, suffix: &str) -> Result<MqttOpt
         options.set_credentials(config.username.clone(), config.password.clone());
     }
     if config.tls {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| "TLS could not be set up".to_owned())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        // A CA file is read from disk: off the runtime's threads.
+        let settings = config.clone();
+        let tls = tokio::task::spawn_blocking(move || tls::client_config(&settings))
+            .await
+            .map_err(|_| "TLS could not be set up".to_owned())??;
         options.set_transport(Transport::tls_with_config(TlsConfiguration::Rustls(
             Arc::new(tls),
         )));
@@ -673,7 +682,10 @@ fn describe(error: &ConnectionError) -> String {
             other => format!("The broker refused the connection ({other:?})"),
         },
         ConnectionError::Io(error) => format!("Could not reach the broker: {error}"),
-        ConnectionError::Tls(error) => format!("Secure connection failed: {error}"),
+        ConnectionError::Tls(error) => format!(
+            "Secure connection failed: {}",
+            tls::describe(error).unwrap_or_else(|| error.to_string())
+        ),
         ConnectionError::NetworkTimeout => "The broker did not answer".into(),
         other => other.to_string(),
     }
@@ -696,6 +708,68 @@ mod tests {
         };
         let error = MqttService::test(&config).await.unwrap_err();
         assert!(error.starts_with("Could not reach the broker"), "{error}");
+    }
+
+    /// Against a real TLS broker (`NW_MQTT_TEST_TLS_BROKER=127.0.0.1:8883`,
+    /// e.g. Mosquitto with a certificate of its own): trusted through
+    /// `NW_MQTT_TEST_TLS_CA` (a PEM file) when set, through
+    /// `NW_MQTT_TEST_TLS_FINGERPRINT` when set, and refused with only the
+    /// public authorities, `NW_MQTT_TEST_TLS_WRONG_CA` (another authority's
+    /// PEM file) or another fingerprint. `NW_MQTT_TEST_LOGIN=user:password`
+    /// when the broker asks for one.
+    #[tokio::test]
+    async fn a_real_tls_broker_is_trusted_through_its_ca_file_or_fingerprint() {
+        let Ok(broker) = std::env::var("NW_MQTT_TEST_TLS_BROKER") else {
+            eprintln!("NW_MQTT_TEST_TLS_BROKER is not set: skipped");
+            return;
+        };
+        let (host, port) = broker.rsplit_once(':').unwrap();
+        let mut config = MqttConfig {
+            enabled: true,
+            host: host.into(),
+            port: port.parse().unwrap(),
+            tls: true,
+            ..MqttConfig::default()
+        };
+        if let Ok(login) = std::env::var("NW_MQTT_TEST_LOGIN") {
+            let (user, password) = login.split_once(':').unwrap();
+            config.username = user.into();
+            config.password = password.into();
+        }
+        let public = MqttService::test(&config).await.unwrap_err();
+        eprintln!("public authorities only: {public}");
+        if let Ok(ca_file) = std::env::var("NW_MQTT_TEST_TLS_CA") {
+            let trusted = MqttConfig {
+                ca_file,
+                ..config.clone()
+            };
+            MqttService::test(&trusted).await.unwrap();
+            eprintln!("CA file: connected");
+        }
+        if let Ok(ca_file) = std::env::var("NW_MQTT_TEST_TLS_WRONG_CA") {
+            let wrong = MqttConfig {
+                ca_file,
+                ..config.clone()
+            };
+            let refused = MqttService::test(&wrong).await.unwrap_err();
+            eprintln!("another CA file: {refused}");
+            assert!(refused.starts_with("Secure connection failed"), "{refused}");
+        }
+        if let Ok(fingerprint) = std::env::var("NW_MQTT_TEST_TLS_FINGERPRINT") {
+            let pinned = MqttConfig {
+                fingerprint,
+                ..config.clone()
+            };
+            MqttService::test(&pinned).await.unwrap();
+            eprintln!("fingerprint: connected");
+            let other = MqttConfig {
+                fingerprint: "00".repeat(32),
+                ..config.clone()
+            };
+            let refused = MqttService::test(&other).await.unwrap_err();
+            eprintln!("another fingerprint: {refused}");
+            assert!(refused.contains(tls::FINGERPRINT_MISMATCH), "{refused}");
+        }
     }
 
     /// Against a real broker (`NW_MQTT_TEST_BROKER=127.0.0.1:1883`, e.g.
@@ -730,6 +804,354 @@ mod tests {
             ..MqttConfig::default()
         };
         MqttService::test(&config).await.unwrap();
+    }
+
+    /// A certificate authority and a broker certificate it signed for
+    /// `names`, and the broker's TLS settings with that certificate.
+    struct Issued {
+        ca_pem: String,
+        certificate: rustls::pki_types::CertificateDer<'static>,
+        server: rustls::ServerConfig,
+    }
+
+    fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+        Arc::new(rustls::crypto::ring::default_provider())
+    }
+
+    fn server_config(
+        certificate: rustls::pki_types::CertificateDer<'static>,
+        key: &rcgen::KeyPair,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> rustls::ServerConfig {
+        rustls::ServerConfig::builder_with_provider(provider())
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            )
+            .unwrap()
+    }
+
+    /// Generated only for these tests; no deployment keys.
+    fn issue(names: &[&str]) -> Issued {
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca.distinguished_name
+            .push(rcgen::DnType::CommonName, "NeuroWatch test CA");
+        let ca = ca.self_signed(&ca_key).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+        let certificate = rcgen::CertificateParams::new(names)
+            .unwrap()
+            .signed_by(&key, &ca, &ca_key)
+            .unwrap();
+        let der = certificate.der().clone();
+        Issued {
+            ca_pem: ca.pem(),
+            server: server_config(der.clone(), &key, rustls::DEFAULT_VERSIONS),
+            certificate: der,
+        }
+    }
+
+    fn tls_settings(port: u16) -> MqttConfig {
+        MqttConfig {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            port,
+            tls: true,
+            username: "nw".into(),
+            password: "s3cret".into(),
+            ..MqttConfig::default()
+        }
+    }
+
+    struct TempFile(std::path::PathBuf);
+    impl TempFile {
+        fn new(contents: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("nw-mqtt-ca-{}.pem", uuid::Uuid::new_v4()));
+            std::fs::write(&path, contents).unwrap();
+            Self(path)
+        }
+        fn path(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+    }
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_trusts_a_broker_certificate_signed_by_the_ca_file() {
+        let issued = issue(&["127.0.0.1", "localhost"]);
+        let broker = super::test_broker::start_tls(issued.server).await;
+        let ca = TempFile::new(&issued.ca_pem);
+        let config = MqttConfig {
+            ca_file: ca.path(),
+            ..tls_settings(broker.port)
+        };
+        MqttService::test(&config).await.unwrap();
+        assert_eq!(broker.connects(), 1);
+    }
+
+    /// A self-signed broker certificate (not marked as an authority) can be
+    /// the CA file itself; its name is still checked.
+    #[tokio::test]
+    async fn tls_trusts_a_self_signed_broker_certificate_given_as_the_ca_file() {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let made = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let broker = super::test_broker::start_tls(server_config(
+            made.der().clone(),
+            &key,
+            rustls::DEFAULT_VERSIONS,
+        ))
+        .await;
+        let own = TempFile::new(&made.pem());
+        let config = MqttConfig {
+            ca_file: own.path(),
+            ..tls_settings(broker.port)
+        };
+        MqttService::test(&config).await.unwrap();
+        assert_eq!(broker.connects(), 1);
+    }
+
+    #[tokio::test]
+    async fn tls_refuses_a_broker_the_ca_file_did_not_sign_and_sends_no_login() {
+        let issued = issue(&["127.0.0.1"]);
+        let other = issue(&["127.0.0.1"]);
+        let broker = super::test_broker::start_tls(issued.server).await;
+        let wrong = TempFile::new(&other.ca_pem);
+        let config = MqttConfig {
+            ca_file: wrong.path(),
+            ..tls_settings(broker.port)
+        };
+        let error = MqttService::test(&config).await.unwrap_err();
+        assert!(
+            error.starts_with("Secure connection failed")
+                && error.contains("not signed by a trusted certificate authority"),
+            "{error}"
+        );
+        // Without a CA file only the public authorities are trusted, as before.
+        let error = MqttService::test(&tls_settings(broker.port))
+            .await
+            .unwrap_err();
+        assert!(
+            error.starts_with("Secure connection failed")
+                && error.contains("not signed by a trusted certificate authority"),
+            "{error}"
+        );
+        assert_eq!(broker.connects(), 0, "no user name or password was sent");
+    }
+
+    #[tokio::test]
+    async fn tls_with_a_ca_file_still_checks_the_brokers_name() {
+        let issued = issue(&["broker.example"]);
+        let broker = super::test_broker::start_tls(issued.server).await;
+        let ca = TempFile::new(&issued.ca_pem);
+        let config = MqttConfig {
+            ca_file: ca.path(),
+            ..tls_settings(broker.port)
+        };
+        let error = MqttService::test(&config).await.unwrap_err();
+        assert!(
+            error.starts_with("Secure connection failed")
+                && error.contains("does not name the address"),
+            "{error}"
+        );
+        assert_eq!(broker.connects(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_ca_file_that_cannot_be_read_is_reported_before_connecting() {
+        let config = MqttConfig {
+            ca_file: std::env::temp_dir()
+                .join("nw-mqtt-missing-ca.pem")
+                .to_string_lossy()
+                .into_owned(),
+            ..tls_settings(1)
+        };
+        let error = MqttService::test(&config).await.unwrap_err();
+        assert!(
+            error.starts_with("Could not read the CA certificate file"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pinned_fingerprint_trusts_only_that_certificate_over_tls_1_2_and_1_3() {
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            // Self-signed, for a name other than the address: only the pin vouches.
+            let key = rcgen::KeyPair::generate().unwrap();
+            let made = rcgen::CertificateParams::new(vec!["core-mosquitto".to_owned()])
+                .unwrap()
+                .self_signed(&key)
+                .unwrap();
+            let der = made.der().clone();
+            let broker =
+                super::test_broker::start_tls(server_config(der.clone(), &key, &[version])).await;
+            let pinned = MqttConfig {
+                fingerprint: crate::camera_tls::fingerprint(&der).to_lowercase(),
+                ..tls_settings(broker.port)
+            };
+            MqttService::test(&pinned).await.unwrap();
+            assert_eq!(broker.connects(), 1);
+
+            let other = issue(&["127.0.0.1"]);
+            let mismatch = MqttConfig {
+                fingerprint: crate::camera_tls::fingerprint(&other.certificate),
+                ..tls_settings(broker.port)
+            };
+            let error = MqttService::test(&mismatch).await.unwrap_err();
+            assert!(error.contains(tls::FINGERPRINT_MISMATCH), "{error}");
+            assert_eq!(broker.connects(), 1, "no login after the mismatch");
+        }
+    }
+
+    /// A pinned certificate presented by a server without its private key
+    /// (it signs the handshake with another key) is refused.
+    #[tokio::test]
+    async fn a_pinned_certificate_without_its_private_key_is_refused() {
+        #[derive(Debug)]
+        struct Impostor(Arc<rustls::sign::CertifiedKey>);
+        impl rustls::server::ResolvesServerCert for Impostor {
+            fn resolve(
+                &self,
+                _: rustls::server::ClientHello<'_>,
+            ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                Some(Arc::clone(&self.0))
+            }
+        }
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            let real = rcgen::generate_simple_self_signed(vec!["broker".into()]).unwrap();
+            let other_key = rcgen::KeyPair::generate().unwrap();
+            let signing = provider()
+                .key_provider
+                .load_private_key(rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    other_key.serialize_der().into(),
+                ))
+                .unwrap();
+            let impostor = rustls::sign::CertifiedKey::new(vec![real.cert.der().clone()], signing);
+            let server = rustls::ServerConfig::builder_with_provider(provider())
+                .with_protocol_versions(&[version])
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(Impostor(Arc::new(impostor))));
+            let broker = super::test_broker::start_tls(server).await;
+            let config = MqttConfig {
+                fingerprint: crate::camera_tls::fingerprint(real.cert.der()),
+                ..tls_settings(broker.port)
+            };
+            let error = MqttService::test(&config).await.unwrap_err();
+            assert!(error.starts_with("Secure connection failed"), "{error}");
+            assert_eq!(broker.connects(), 0);
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// One warning when the connection starts, naming neither the user name
+    /// nor the password; none with TLS or without a login.
+    #[tokio::test]
+    async fn a_login_without_tls_is_warned_about_once_in_the_log() {
+        async fn logged(mqtt: MqttConfig) -> String {
+            let logs = Logs::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .without_time()
+                .with_env_filter(crate::logging::default_log_filter())
+                .with_writer(logs.clone())
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let config = crate::config::AppConfig {
+                mqtt,
+                ..crate::config::AppConfig::default()
+            };
+            let path =
+                std::env::temp_dir().join(format!("nw-mqtt-log-{}.json", uuid::Uuid::new_v4()));
+            let state = Arc::new(RwLock::new(AppState::with_database(
+                config,
+                path.clone(),
+                crate::pipeline::hwaccel::HwAccelKind::Software,
+                crate::db::connection::open_in_memory().unwrap(),
+            )));
+            let (hub, service) = {
+                let st = state.read().await;
+                (Arc::clone(&st.events), Arc::clone(&st.mqtt))
+            };
+            let (shutdown, _) = broadcast::channel(1);
+            let running = tokio::spawn(Arc::clone(&service).run(
+                Arc::clone(&state),
+                hub,
+                shutdown.subscribe(),
+            ));
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while !matches!(service.status().state, "connected" | "error") {
+                assert!(tokio::time::Instant::now() < deadline, "never connected");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            shutdown.send(()).unwrap();
+            running.await.unwrap();
+            let _ = std::fs::remove_file(path);
+            let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+            text
+        }
+        let port = super::test_broker::start().await;
+        let plain = MqttConfig {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            port,
+            username: "nw-login".into(),
+            password: "s3cret".into(),
+            ..MqttConfig::default()
+        };
+        let text = logged(plain.clone()).await;
+        assert_eq!(
+            text.matches("without TLS").count(),
+            1,
+            "one warning: {text}"
+        );
+        assert!(
+            !text.contains("s3cret") && !text.contains("nw-login"),
+            "{text}"
+        );
+        let anonymous = MqttConfig {
+            username: String::new(),
+            password: String::new(),
+            ..plain.clone()
+        };
+        assert!(!logged(anonymous).await.contains("without TLS"));
+        let issued = issue(&["127.0.0.1"]);
+        let tls_broker = super::test_broker::start_tls(issued.server).await;
+        let ca = TempFile::new(&issued.ca_pem);
+        let secure = MqttConfig {
+            ca_file: ca.path(),
+            ..tls_settings(tls_broker.port)
+        };
+        assert!(!logged(secure).await.contains("without TLS"));
     }
 
     async fn discovery_states_events_and_goodbye(host: &str, port: &str) {
