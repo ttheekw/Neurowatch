@@ -17,6 +17,12 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   on or off asks for an administrator's permission; it is off unless you turn
   it on, and uninstalling removes it. Started this way the recorder can reach
   only this computer's own drives.
+- **Windows: turn Record from boot off before going back to an older
+  version.** Before you install a NeuroWatch version older than this one, turn
+  **Record from boot** off (**Settings → Startup**): older versions do not know
+  its startup task and cannot remove it, not even when uninstalling. If you
+  refuse the administrator prompt while uninstalling, the uninstall stops
+  and says what to do: accept the prompt, or turn Record from boot off first.
 - **Getting started checklist.** A new setup shows a small checklist in the
   corner of the live wall: add a camera, record video, and a recording drive
   with at least 10 GB free, then optionally link NeuroWatch Cloud and add a

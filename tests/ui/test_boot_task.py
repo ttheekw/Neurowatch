@@ -765,6 +765,53 @@ def test_uninstall_command_fails_when_the_task_stays(tmp_path, windows, capsys) 
     assert "recording from boot" in capsys.readouterr().err
 
 
+def test_uninstall_command_fails_when_the_elevated_helper_fails(tmp_path, windows, capsys) -> None:
+    # The prompt was accepted but the helper could not remove the task: the
+    # uninstaller (InitializeUninstall) must stop, as for a refused prompt.
+    scheduler = FakeScheduler(_task())
+    calls: list[list[str]] = []
+
+    def failing_helper(argv: list[str]) -> int:
+        calls.append(list(argv))
+        return boot_task.EXIT_FAILED
+
+    controller, _ = _controller(tmp_path, Backend(), BootTask(scheduler, failing_helper))
+    assert cli.main(["uninstall"], controller=controller) == 1
+    assert "recording from boot" in capsys.readouterr().err
+    assert len(calls) == 1 and "remove-boot-task" in calls[0]
+    assert scheduler.task is not None
+
+
+def test_uninstall_command_succeeds_without_a_prompt_when_no_task_is_registered(
+    tmp_path, windows, capsys
+) -> None:
+    # A normal uninstall (record from boot never turned on) is never blocked
+    # and never asks for an administrator's permission.
+    scheduler = FakeScheduler()
+    elevation = FakeElevation(scheduler, refuse=True)
+    controller, _ = _controller(tmp_path, Backend(), BootTask(scheduler, elevation))
+    assert cli.main(["uninstall"], controller=controller) == 0
+    assert elevation.calls == []
+    assert capsys.readouterr().err == ""
+
+
+def test_uninstall_command_leaves_another_accounts_task_alone(tmp_path, windows) -> None:
+    scheduler = FakeScheduler(_task(OTHER_SID))
+    elevation = FakeElevation(scheduler, refuse=True)
+    controller, _ = _controller(tmp_path, Backend(), BootTask(scheduler, elevation))
+    assert cli.main(["uninstall"], controller=controller) == 0
+    assert elevation.calls == [] and scheduler.task is not None
+
+
+def test_uninstall_command_removes_the_task_when_the_prompt_is_accepted(tmp_path, windows) -> None:
+    scheduler = FakeScheduler(_task())
+    elevation = FakeElevation(scheduler)
+    controller, _ = _controller(tmp_path, Backend(), BootTask(scheduler, elevation))
+    assert cli.main(["uninstall"], controller=controller) == 0
+    assert scheduler.task is None and len(elevation.calls) == 1
+    assert not load_prefs().at_boot
+
+
 def test_the_task_commands_dispatch_and_check_their_input(tmp_path, windows, monkeypatch) -> None:
     monkeypatch.setattr(cli, "IS_WINDOWS", True)
     backend = Backend()

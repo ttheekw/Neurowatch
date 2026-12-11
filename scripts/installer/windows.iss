@@ -148,13 +148,21 @@ begin
     Result := 'NeuroWatch could not stop recording. Stop it from the tray, then retry the update.';
 end;
 
+// Stops the uninstall (False) when the recorder cannot be stopped, or when its
+// startup entries cannot be removed: `service uninstall` exits non-zero when
+// the startup task of "Record from boot" stays registered (the administrator
+// prompt was refused, or removing it failed), so it never outlives the app.
 function InitializeUninstall(): Boolean;
 begin
   Result := RunServiceCommand('stop');
-  if Result then
-    Result := RunServiceCommand('uninstall');
   if not Result then
-    MsgBox('NeuroWatch could not stop or remove its startup entries. Removing "record from boot" needs an administrator''s permission. Stop NeuroWatch from the tray and retry.', mbError, MB_OK);
+  begin
+    MsgBox('NeuroWatch could not stop recording. Stop it from the tray icon, then uninstall again.', mbError, MB_OK);
+    Exit;
+  end;
+  Result := RunServiceCommand('uninstall');
+  if not Result then
+    MsgBox('NeuroWatch could not remove its startup entries. Removing record from boot needs an administrator''s permission. Accept the prompt, or turn Record from boot off in NeuroWatch, Settings, Startup, then uninstall again.', mbError, MB_OK);
 end;
 
 function InitializeSetup(): Boolean;
