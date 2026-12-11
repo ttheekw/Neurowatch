@@ -7,6 +7,9 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- Docs: a new page, [ONVIF in NeuroWatch](docs/onvif.md), lists every ONVIF
+  operation NeuroWatch uses and what for, and starts a tested camera list (empty
+  for now); a new **Camera report** issue form collects test results for it.
 - **Windows: record from boot, before anyone signs in.** After a restart,
   Windows recorded nothing until someone signed in, because NeuroWatch started
   with the user's sign-in. **Settings → Startup → Record from boot** (or the
