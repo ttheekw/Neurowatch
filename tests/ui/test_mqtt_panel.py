@@ -1,7 +1,18 @@
 from __future__ import annotations
 
-from neurowatch.models.mqtt import KEPT_SECRET, MqttSettings, MqttStatus, topics_help
+import pytest
+
+from neurowatch.models.mqtt import (
+    KEPT_SECRET,
+    MqttSettings,
+    MqttStatus,
+    fingerprint_valid,
+    topics_help,
+)
+from neurowatch.widgets import mqtt_panel
 from neurowatch.widgets.mqtt_panel import MqttPanel
+
+_FINGERPRINT = ":".join(["AB"] * 32)
 
 
 class _FakeRecorder:
@@ -96,3 +107,235 @@ def test_settings_and_status_read_what_the_recorder_sends() -> None:
     )
     assert error.text == "Not connected to h:1883: Could not reach." and error.tone == "error"
     assert "site/events" in topics_help("site")
+
+
+def _ready(qtbot, recorder: _FakeRecorder) -> MqttPanel:
+    panel = MqttPanel(rpc=recorder)
+    qtbot.addWidget(panel)
+    qtbot.waitUntil(lambda: panel.save_button.isEnabled())
+    return panel
+
+
+def test_the_broker_certificate_options_follow_tls_and_are_saved(
+    app, qtbot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = _FakeRecorder()
+    panel = _ready(qtbot, recorder)
+    assert not panel.ca_edit.isEnabled() and not panel.fingerprint_edit.isEnabled()
+    assert not panel.ca_button.isEnabled()
+
+    panel.enabled_box.setChecked(True)
+    panel.host_edit.setText("ha.local")
+    panel.tls_box.setChecked(True)
+    assert panel.ca_edit.isEnabled() and panel.fingerprint_edit.isEnabled()
+    picked = "/etc/ssl/certs/ha-ca.crt"
+    monkeypatch.setattr(
+        mqtt_panel.QFileDialog,
+        "getOpenFileName",
+        staticmethod(lambda *args, **kwargs: (picked, "Certificates (*.pem *.crt *.cer)")),
+    )
+    panel.ca_button.click()
+    assert panel.ca_edit.text() == picked
+    panel.save_button.click()
+    qtbot.waitUntil(lambda: recorder.calls[-1][0] == "mqtt.set")
+    sent = recorder.calls[-1][1]
+    assert sent["tls"] is True and sent["ca_file"] == picked and sent["fingerprint"] == ""
+    qtbot.waitUntil(lambda: panel.save_button.isEnabled())
+    assert panel.ca_edit.text() == picked, "the saved file is shown again"
+
+    panel.ca_edit.clear()
+    panel.fingerprint_edit.setText(f" {_FINGERPRINT.lower()} ")
+    panel.save_button.click()
+    qtbot.waitUntil(lambda: recorder.calls[-1][1].get("fingerprint") == _FINGERPRINT.lower())
+    assert recorder.calls[-1][1]["ca_file"] == ""
+
+
+def test_a_ca_file_and_a_fingerprint_together_or_a_bad_fingerprint_are_not_sent(app, qtbot) -> None:
+    recorder = _FakeRecorder()
+    panel = _ready(qtbot, recorder)
+    calls = len(recorder.calls)
+    panel.host_edit.setText("ha.local")
+    panel.tls_box.setChecked(True)
+    panel.ca_edit.setText("/etc/ssl/ha-ca.crt")
+    panel.fingerprint_edit.setText(_FINGERPRINT)
+    panel.save_button.click()
+    assert "not both" in panel.error_label.text()
+    panel.ca_edit.clear()
+    panel.fingerprint_edit.setText("AB:CD")
+    panel.save_button.click()
+    assert "SHA-256" in panel.error_label.text()
+    assert len(recorder.calls) == calls
+
+
+def test_a_login_without_tls_shows_a_warning(app, qtbot) -> None:
+    recorder = _FakeRecorder()
+    panel = _ready(qtbot, recorder)
+    assert panel.warning_label.isHidden()
+    panel.username_edit.setText("nw")
+    assert not panel.warning_label.isHidden()
+    assert "without encryption" in panel.warning_label.text()
+    panel.tls_box.setChecked(True)
+    assert panel.warning_label.isHidden()
+    panel.tls_box.setChecked(False)
+    panel.username_edit.clear()
+    assert panel.warning_label.isHidden()
+    # Port 8883 suggests TLS; nothing is switched by itself.
+    panel.port_box.setValue(8883)
+    assert "8883" in panel.warning_label.text() and not panel.warning_label.isHidden()
+    assert not panel.tls_box.isChecked()
+
+
+def test_a_saved_password_without_tls_is_warned_about_when_the_panel_opens(app, qtbot) -> None:
+    recorder = _FakeRecorder()
+    recorder.config.update(
+        {"enabled": True, "host": "ha.local", "username": "nw", "password": KEPT_SECRET}
+    )
+    panel = _ready(qtbot, recorder)
+    assert "without encryption" in panel.warning_label.text()
+    assert not panel.warning_label.isHidden()
+
+
+def test_the_certificate_options_are_read_and_checked() -> None:
+    settings = MqttSettings.from_json(
+        {"host": "h", "tls": True, "ca_file": "/c.pem", "fingerprint": 5}
+    )
+    assert settings.ca_file == "/c.pem" and settings.fingerprint == ""
+    old = MqttSettings.from_json({"enabled": True, "host": "h", "username": "u"})
+    assert old.ca_file == "" and old.fingerprint == "" and old.tls is False
+    assert old.warning() is not None
+    assert fingerprint_valid(_FINGERPRINT)
+    assert fingerprint_valid(_FINGERPRINT.replace(":", "").lower())
+    assert fingerprint_valid(_FINGERPRINT.replace(":", " "))
+    assert not fingerprint_valid("AB:CD")
+    assert not fingerprint_valid("ZZ" * 32)
+    assert MqttSettings(host="h", tls=True, fingerprint=_FINGERPRINT).problem() is None
+    assert MqttSettings(host="h", tls=True, username="u").warning() is None
+    assert MqttSettings(host="h").warning() is None
+
+
+def _saved_over_tls(recorder: _FakeRecorder, **trust: str) -> None:
+    recorder.config.update(
+        {
+            "enabled": True,
+            "host": "ha.local",
+            "port": 8883,
+            "tls": True,
+            "ca_file": "",
+            "fingerprint": "",
+            "username": "nw",
+            "password": KEPT_SECRET,
+            **trust,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("trust", "edit", "words"),
+    [
+        ({}, lambda p: p.host_edit.setText("other.local"), "new address"),
+        ({}, lambda p: p.tls_box.setChecked(False), "without an encrypted connection"),
+        ({}, lambda p: p.ca_edit.setText("/etc/ssl/ha-ca.crt"), "new certificate settings"),
+        ({}, lambda p: p.fingerprint_edit.setText(_FINGERPRINT), "new certificate settings"),
+        (
+            {"ca_file": "/etc/ssl/ha-ca.crt"},
+            lambda p: p.ca_edit.setText("/etc/ssl/other-ca.crt"),
+            "new certificate settings",
+        ),
+        (
+            {"ca_file": "/etc/ssl/ha-ca.crt"},
+            lambda p: p.ca_edit.clear(),
+            "new certificate settings",
+        ),
+        (
+            {"fingerprint": _FINGERPRINT},
+            lambda p: p.fingerprint_edit.setText("CD" * 32),
+            "new certificate settings",
+        ),
+        (
+            {"fingerprint": _FINGERPRINT},
+            lambda p: p.fingerprint_edit.clear(),
+            "new certificate settings",
+        ),
+    ],
+    ids=[
+        "address",
+        "tls-off",
+        "ca-set",
+        "fingerprint-set",
+        "ca-changed",
+        "ca-cleared",
+        "fingerprint-changed",
+        "fingerprint-cleared",
+    ],
+)
+def test_the_saved_password_is_asked_for_again_when_the_trust_changes(
+    app, qtbot, trust: dict[str, str], edit, words: str
+) -> None:
+    recorder = _FakeRecorder()
+    _saved_over_tls(recorder, **trust)
+    panel = _ready(qtbot, recorder)
+    calls = len(recorder.calls)
+    edit(panel)
+    for button in (panel.save_button, panel.test_button):
+        button.click()
+        assert "password again" in panel.error_label.text()
+        assert words in panel.error_label.text()
+    assert len(recorder.calls) == calls, "nothing is sent with the saved password"
+    assert panel.password_edit.text() == KEPT_SECRET, "the field is not emptied"
+
+    panel.password_edit.setText("typed")
+    panel.save_button.click()
+    qtbot.waitUntil(lambda: recorder.calls[-1][0] == "mqtt.set")
+    assert recorder.calls[-1][1]["password"] == "typed"
+    qtbot.waitUntil(lambda: panel.save_button.isEnabled())
+    assert panel.error_label.text() == ""
+
+
+def test_other_edits_keep_the_saved_password(app, qtbot) -> None:
+    recorder = _FakeRecorder()
+    _saved_over_tls(recorder, fingerprint=_FINGERPRINT)
+    panel = _ready(qtbot, recorder)
+    panel.prefix_edit.setText("site-a")
+    panel.discovery_box.setChecked(False)
+    panel.port_box.setValue(18883)
+    panel.username_edit.setText("other")
+    panel.host_edit.setText(" HA.local ")
+    panel.fingerprint_edit.setText(_FINGERPRINT.replace(":", "").lower())
+    panel.save_button.click()
+    qtbot.waitUntil(lambda: recorder.calls[-1][0] == "mqtt.set")
+    sent = recorder.calls[-1][1]
+    assert sent["password"] == KEPT_SECRET and sent["topic_prefix"] == "site-a"
+    qtbot.waitUntil(lambda: panel.save_button.isEnabled())
+    assert panel.error_label.text() == ""
+
+
+def test_turning_tls_on_keeps_the_saved_password(app, qtbot) -> None:
+    recorder = _FakeRecorder()
+    recorder.config.update(
+        {"enabled": True, "host": "ha.local", "username": "nw", "password": KEPT_SECRET}
+    )
+    panel = _ready(qtbot, recorder)
+    panel.tls_box.setChecked(True)
+    panel.test_button.click()
+    qtbot.waitUntil(lambda: recorder.calls[-1][0] == "mqtt.test")
+    assert recorder.calls[-1][1]["password"] == KEPT_SECRET
+
+
+def test_when_the_password_must_be_entered_again() -> None:
+    saved = MqttSettings.from_json(
+        {"enabled": True, "host": "h", "tls": True, "username": "u", "password": KEPT_SECRET}
+    )
+    assert saved.password_reentry(saved) is None
+    assert MqttSettings(host="h", tls=False, password=KEPT_SECRET).password_reentry(saved)
+    assert MqttSettings(host="h", tls=True, password="typed").password_reentry(saved) is None
+    # A section saved before the certificate options keeps its password unchanged.
+    old = MqttSettings.from_json(
+        {"enabled": True, "host": "h", "port": 1883, "username": "u", "password": KEPT_SECRET}
+    )
+    assert old.password_reentry(old) is None
+    assert (
+        MqttSettings(host="h", topic_prefix="x", password=KEPT_SECRET).password_reentry(old) is None
+    )
+    # Without a saved password there is nothing to type again.
+    anonymous = MqttSettings(host="h", tls=True)
+    assert MqttSettings(host="other", password="").password_reentry(anonymous) is None

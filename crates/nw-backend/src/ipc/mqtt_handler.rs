@@ -133,6 +133,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_trust_change_needs_the_password_again_to_save_or_test() {
+        let (handler, state, _dir) = handler();
+        let pinned = ["AB"; 32].join(":");
+        let settings = json!({
+            "enabled": true, "host": "127.0.0.1", "port": 1, "tls": true,
+            "fingerprint": pinned, "username": "nw", "password": "s3cret"
+        });
+        handler.dispatch("mqtt.set", &settings).await.unwrap();
+        let read = handler.dispatch("mqtt.get", &json!({})).await.unwrap()["config"].clone();
+
+        let mut cleared = read.clone();
+        cleared["fingerprint"] = json!("");
+        for method in ["mqtt.set", "mqtt.test"] {
+            let refused = handler.dispatch(method, &cleared).await.unwrap_err();
+            assert!(
+                refused.message.contains("password again"),
+                "{method}: {refused:?}"
+            );
+        }
+        assert_eq!(
+            state.read().await.config.mqtt.fingerprint,
+            pinned,
+            "nothing saved"
+        );
+
+        let mut plain = read.clone();
+        plain["tls"] = json!(false);
+        let refused = handler.dispatch("mqtt.set", &plain).await.unwrap_err();
+        assert!(
+            refused.message.contains("without an encrypted connection"),
+            "{refused:?}"
+        );
+        assert!(state.read().await.config.mqtt.tls);
+
+        // An unrelated edit keeps the stored password; typed again, a trust change is saved.
+        let mut topics = read.clone();
+        topics["topic_prefix"] = json!("site-a");
+        handler.dispatch("mqtt.set", &topics).await.unwrap();
+        assert_eq!(state.read().await.config.mqtt.password, "s3cret");
+        cleared["password"] = json!("typed");
+        handler.dispatch("mqtt.set", &cleared).await.unwrap();
+        let saved = state.read().await.config.mqtt.clone();
+        assert!(saved.fingerprint.is_empty() && saved.password == "typed");
+    }
+
+    #[tokio::test]
     async fn a_test_reports_an_unreachable_broker() {
         let (handler, _state, _dir) = handler();
         let reply = handler

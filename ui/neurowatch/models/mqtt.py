@@ -5,6 +5,7 @@ No Qt: the Settings tab uses it, and tests read it directly.
 
 from __future__ import annotations
 
+import string
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -14,6 +15,7 @@ DEFAULT_PORT = 1883
 DEFAULT_TLS_PORT = 8883
 DEFAULT_PREFIX = "neurowatch"
 DEFAULT_DISCOVERY_PREFIX = "homeassistant"
+_SEPARATORS = ": -"
 
 
 @dataclass
@@ -22,6 +24,10 @@ class MqttSettings:
     host: str = ""
     port: int = DEFAULT_PORT
     tls: bool = False
+    #: With TLS: a PEM file holding the broker's certificate authority.
+    ca_file: str = ""
+    #: With TLS: the SHA-256 fingerprint of the broker's own certificate.
+    fingerprint: str = ""
     username: str = ""
     password: str = ""
     topic_prefix: str = DEFAULT_PREFIX
@@ -43,6 +49,8 @@ class MqttSettings:
             host=text("host"),
             port=port if isinstance(port, int) and 0 < port < 65536 else DEFAULT_PORT,
             tls=bool(data.get("tls", False)),
+            ca_file=text("ca_file"),
+            fingerprint=text("fingerprint"),
             username=text("username"),
             password=text("password"),
             topic_prefix=text("topic_prefix") or DEFAULT_PREFIX,
@@ -60,6 +68,12 @@ class MqttSettings:
         host = self.host.strip()
         if "://" in host or (":" in host and not host.startswith("[")):
             return "Enter the broker's address without mqtt:// or a port; the port has its own box."
+        if self.ca_file.strip() and self.fingerprint.strip():
+            return "Use either a CA certificate file or a certificate fingerprint, not both."
+        if self.fingerprint.strip() and not fingerprint_valid(self.fingerprint):
+            return (
+                "The certificate fingerprint is a SHA-256: 64 hexadecimal digits, colons optional."
+            )
         for name, prefix in (
             ("Topic prefix", self.topic_prefix),
             ("Discovery prefix", self.discovery_prefix),
@@ -72,6 +86,54 @@ class MqttSettings:
             ):
                 return f"{name}: use letters, digits, _, - and inner /."
         return None
+
+    def password_reentry(self, saved: MqttSettings) -> str | None:
+        """Why the saved password must be typed again before sending these
+        settings, in words; ``None`` when it may be kept.
+
+        The recorder keeps a saved password only for the address it was
+        entered for, and does not reuse it when the connection's trust
+        settings change: TLS turned off, or the CA certificate file or the
+        certificate fingerprint set, changed or cleared.
+        """
+        if self.password != KEPT_SECRET or not saved.password:
+            return None
+        if self.host.strip().lower() != saved.host.strip().lower():
+            return "Enter the broker's password again for the new address."
+        if saved.tls and not self.tls:
+            return "Enter the broker's password again to use it without an encrypted connection."
+        if self.ca_file.strip() != saved.ca_file.strip() or _fingerprint_digits(
+            self.fingerprint
+        ) != _fingerprint_digits(saved.fingerprint):
+            return "Enter the broker's password again for the new certificate settings."
+        return None
+
+    def warning(self) -> str | None:
+        """A note on settings that work but deserve a second look."""
+        if self.tls:
+            return None
+        if self.username or self.password:
+            return (
+                "The user name and password are sent without encryption. Turn on "
+                "Encrypted connection (TLS) if your broker offers it."
+            )
+        if self.port == DEFAULT_TLS_PORT:
+            return (
+                f"Port {DEFAULT_TLS_PORT} is the usual port for an encrypted connection: "
+                "turn on Encrypted connection (TLS) if your broker expects it."
+            )
+        return None
+
+
+def fingerprint_valid(text: str) -> bool:
+    """Whether ``text`` is a SHA-256 written in a usual way (any case, colons optional)."""
+    digits = _fingerprint_digits(text)
+    return len(digits) == 64 and all(c in string.hexdigits for c in digits)
+
+
+def _fingerprint_digits(text: str) -> str:
+    """A fingerprint's digits alone, upper case: one form for comparing."""
+    return "".join(c for c in text.strip() if c not in _SEPARATORS).upper()
 
 
 @dataclass(frozen=True)

@@ -19,6 +19,17 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 - Docs: a new page, [ONVIF in NeuroWatch](docs/onvif.md), lists every ONVIF
   operation NeuroWatch uses and what for, and starts a tested camera list (empty
   for now); a new **Camera report** issue form collects test results for it.
+- **MQTT: trust a broker's own certificate.** **Settings → Home Assistant**
+  can now trust a broker that has its own certificate authority or a
+  self-signed certificate, such as a typical Home Assistant Mosquitto broker:
+  with **Encrypted connection (TLS)** ticked, choose the broker's **CA
+  certificate** (a PEM file), or enter its **Certificate fingerprint**
+  (SHA-256). Before, only certificates from public certificate authorities were
+  accepted. Settings saved before keep working unchanged. The settings now also
+  warn when a user name or password is sent without TLS, and suggest TLS when
+  the port is 8883. As with a new broker address, the saved password must be
+  typed again when TLS is turned off or the CA certificate or fingerprint is
+  set, changed or cleared; other edits keep it.
 - **Windows: record from boot, before anyone signs in.** After a restart,
   Windows recorded nothing until someone signed in, because NeuroWatch started
   with the user's sign-in. **Settings → Startup → Record from boot** (or the
