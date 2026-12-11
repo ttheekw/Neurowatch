@@ -43,19 +43,24 @@ def ipc_token(port: int, data_dirs: list[Path]) -> str:
 NEUROWATCH_CLOUD = "https://neurowatch.app"
 
 
+def check_token_required(port: int) -> None:
+    """Over TCP every request needs this user's token (Windows always uses
+    TCP): without it the backend answers nothing else."""
+    for method in ("system.status", "cloud.status"):
+        try:
+            rpc(port, method)
+        except RuntimeError:
+            pass  # without the token: refused
+        else:
+            raise AssertionError(f"{method} answered over TCP without the token")
+
+
 def check_cloud(port: int, data_dirs: list[Path]) -> None:
     """Every build carries the cloud, on and linking to NeuroWatch Cloud (a
-    fresh install once had it off), reachable over TCP with this user's token
-    (Windows always uses TCP)."""
+    fresh install once had it off), reachable over TCP with this user's token."""
     status = rpc(port, "cloud.status", auth=ipc_token(port, data_dirs))
     assert status.get("cloud_configured") is True, status
     assert status.get("cloud_endpoint") == NEUROWATCH_CLOUD, status
-    try:
-        rpc(port, "cloud.status")
-    except RuntimeError:
-        pass  # without the token: refused, as for any other local process
-    else:
-        raise AssertionError("cloud.status answered over TCP without the token")
     print("Cloud:", json.dumps(status), flush=True)
 
 
@@ -166,10 +171,16 @@ def smoke(bundle: Path) -> None:
                     f"packaged UI {args}: exit {result.returncode}, expected {expected}"
                 )
 
+        # Rust finds Windows' local app data through Known Folders,
+        # not the LOCALAPPDATA override above.
+        data_dirs = [Path(env["XDG_DATA_HOME"]), Path(env["LOCALAPPDATA"])]
+        if os.environ.get("LOCALAPPDATA"):
+            data_dirs.append(Path(os.environ["LOCALAPPDATA"]))
+
         try:
             ui_command("service", "status", "--json", expected=3)
             ui_command("service", "start", "--desktop", "--no-autostart")
-            status = rpc(port, "system.status")
+            status = rpc(port, "system.status", auth=ipc_token(port, data_dirs))
             assert status["cameras"] == 0, status
             assert status["site_name"] == "Release smoke check", status
             assert status["pid"] > 0, status
@@ -181,11 +192,7 @@ def smoke(bundle: Path) -> None:
                 limit = None if expected_edition == "unlimited" else 16
                 assert status.get("camera_limit") == limit, status
             print("Packaged backend:", json.dumps(status), flush=True)
-            # Rust finds Windows' local app data through Known Folders,
-            # not the LOCALAPPDATA override above.
-            data_dirs = [Path(env["XDG_DATA_HOME"]), Path(env["LOCALAPPDATA"])]
-            if os.environ.get("LOCALAPPDATA"):
-                data_dirs.append(Path(os.environ["LOCALAPPDATA"]))
+            check_token_required(port)
             check_cloud(port, data_dirs)
             ui_command("service", "status", "--json")
 
@@ -284,9 +291,9 @@ def smoke(bundle: Path) -> None:
             except Exception:
                 # Still ask the isolated backend to exit if the UI command failed.
                 try:
-                    rpc(port, "system.shutdown")
+                    rpc(port, "system.shutdown", auth=ipc_token(port, data_dirs))
                     time.sleep(1)
-                except OSError:
+                except (OSError, RuntimeError):
                     pass
                 raise
             finally:

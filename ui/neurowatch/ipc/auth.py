@@ -1,44 +1,124 @@
 """This user's token for a TCP endpoint (see ``ipc/token.rs`` in the backend).
 
-Any local process can reach a TCP port (Windows always uses one), so the
-backend writes a random token to a file only this user can read; requests
-carrying it (``"auth"``) are served like those on the owner-only Unix socket,
-including extension methods such as the cloud's. No Qt: the service manager
-and the tray's quiet probes use it too.
+Every TCP request (Windows always uses TCP) carries the user's local
+connection token: the backend writes a random token to a file only this user
+can read and serves a TCP request only when it carries the token (``"auth"``); such requests are
+then served like those on the owner-only Unix socket. The backend writes a new
+token each time it starts, so clients read the file for every request. No Qt:
+the service manager and the tray's quiet probes use it too.
 """
 
 from __future__ import annotations
 
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
+
+
+def _known_local_app_data() -> Path | None:
+    """Windows' Local AppData known folder (``FOLDERID_LocalAppData``): where
+    the backend's ``dirs::data_local_dir()`` writes the token. It ignores the
+    ``LOCALAPPDATA`` variable, which a caller may have changed. None elsewhere
+    or when Windows does not answer."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    import uuid
+    from ctypes import wintypes
+
+    class _Guid(ctypes.Structure):
+        _fields_ = [
+            ("data1", wintypes.DWORD),
+            ("data2", wintypes.WORD),
+            ("data3", wintypes.WORD),
+            ("data4", ctypes.c_ubyte * 8),
+        ]
+
+    folder = uuid.UUID("F1B32785-6FBA-4FCF-9D55-7B8E7F157091")
+    guid = _Guid(folder.time_low, folder.time_mid, folder.time_hi_version)
+    guid.data4[:] = list(folder.bytes[8:])
+    found = ctypes.c_void_p()
+    try:
+        windll = ctypes.windll  # type: ignore[attr-defined]
+        windll.shell32.SHGetKnownFolderPath.argtypes = [
+            ctypes.POINTER(_Guid),
+            wintypes.DWORD,
+            wintypes.HANDLE,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        result = windll.shell32.SHGetKnownFolderPath(
+            ctypes.byref(guid), 0, None, ctypes.byref(found)
+        )
+        try:
+            if result != 0 or not found.value:
+                return None
+            return Path(ctypes.wstring_at(found.value))
+        finally:
+            windll.ole32.CoTaskMemFree(found)
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def is_windows() -> bool:
+    """Whether the token lives in Windows' folders (a seam for tests)."""
+    return os.name == "nt"
+
+
+#: Seam for tests: Windows' known folder lookup.
+known_local_app_data: Callable[[], Path | None] = _known_local_app_data
+
+
+def data_local_dirs() -> list[Path]:
+    """Where the backend's ``dirs::data_local_dir()`` may be, most likely
+    first: on Windows the known folder, then ``%LOCALAPPDATA%``."""
+    if is_windows():
+        candidates: list[Path] = []
+        known = known_local_app_data()
+        if known is not None:
+            candidates.append(known)
+        candidates.append(Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"))
+        return list(dict.fromkeys(candidates))
+    return [Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")]
 
 
 def data_local_dir() -> Path:
     """The backend's ``dirs::data_local_dir()``."""
-    if os.name == "nt":
-        return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    return data_local_dirs()[0]
+
+
+def _token_label(endpoint: str) -> str | None:
+    if not endpoint.startswith("tcp:"):
+        return None
+    return re.sub(r"[^A-Za-z0-9.]", "-", endpoint.removeprefix("tcp:"))
+
+
+def token_paths(endpoint: str) -> list[Path]:
+    """Every place the token of a ``tcp:host:port`` endpoint may be, most
+    likely first; empty for Unix sockets."""
+    label = _token_label(endpoint)
+    if label is None:
+        return []
+    return [base / "neurowatch" / f"ipc-token-{label}" for base in data_local_dirs()]
 
 
 def token_path(endpoint: str) -> Path | None:
     """The token file of a ``tcp:host:port`` endpoint; None for Unix sockets."""
-    if not endpoint.startswith("tcp:"):
-        return None
-    label = re.sub(r"[^A-Za-z0-9.]", "-", endpoint.removeprefix("tcp:"))
-    return data_local_dir() / "neurowatch" / f"ipc-token-{label}"
+    paths = token_paths(endpoint)
+    return paths[0] if paths else None
 
 
 def token_for(endpoint: str) -> str | None:
-    """The token to send to ``endpoint``, if it is TCP and the backend wrote one."""
-    path = token_path(endpoint)
-    if path is None:
-        return None
-    try:
-        token = path.read_text(encoding="ascii").strip()
-    except (OSError, UnicodeDecodeError):
-        return None
-    return token or None
+    """The token to send to ``endpoint``, if it is TCP and the backend wrote
+    one. Read afresh on every call: a restarted backend has a new one."""
+    for path in token_paths(endpoint):
+        try:
+            token = path.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if token:
+            return token
+    return None
 
 
 #: This app's sign-in on a recorder that requires one (``auth.login``): the

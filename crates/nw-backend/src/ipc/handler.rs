@@ -63,13 +63,18 @@ pub struct RpcHandler {
 /// JSON-RPC error codes of the accounts gate.
 pub const SIGN_IN_REQUIRED: i64 = -32001;
 pub const NOT_ALLOWED: i64 = -32003;
+/// A request over TCP without this user's local connection token
+/// (`ipc::token`); the IPC server answers it without calling the handler.
+pub const LOCAL_TOKEN_REQUIRED: i64 = -32002;
 
 /// How long `system.shutdown` waits before stopping, so its answer is sent.
 const SHUTDOWN_REPLY_GRACE: std::time::Duration = std::time::Duration::from_millis(150);
 
-/// Who can reach a request's connection. Cloud methods (`cloud.*`) are
-/// served only to `Protected` callers: the Unix socket (owner-only, peer uid
-/// checked), or TCP with this user's token (`ipc::token`; Windows uses TCP).
+/// Who can reach a request's connection. The IPC server passes only
+/// `Protected` requests: the Unix socket (owner-only, peer uid checked), or
+/// TCP with this user's token (`ipc::token`; Windows uses TCP), which every
+/// TCP request must carry. Cloud methods (`cloud.*`) also check it here, for
+/// callers inside the recorder that pass another transport.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IpcTransport {
     Protected,
@@ -573,8 +578,9 @@ impl RpcHandler {
     }
 
     /// Stop the backend gracefully, as SIGTERM would: the service manager
-    /// (tray, `neurowatch service stop`) uses it on every platform. Local
-    /// callers only (Unix socket or loopback TCP), like every other method.
+    /// (tray, `neurowatch service stop`) uses it on every platform. This
+    /// user's callers only (the Unix socket, or TCP with this user's token),
+    /// like every other method.
     fn system_shutdown(&self) -> Result<Value, RpcError> {
         let shutdown = self
             .shutdown

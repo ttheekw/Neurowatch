@@ -16,6 +16,61 @@ use nw_core::json::ValueExt;
 /// the desktop app gives up on a reply after a few seconds.
 const SLOW_REQUEST: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How a connection's requests are admitted.
+#[derive(Clone, Debug)]
+enum Admission {
+    /// The transport identified the peer as this user: the Unix socket
+    /// (owner-only folder, peer uid checked when accepted).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Peer,
+    /// TCP: every TCP request carries the user's local connection token
+    /// (`ipc::token`). None when the token could not be written: then
+    /// nothing is served over TCP.
+    Token(Option<Arc<str>>),
+}
+
+/// The one answer to a request without this user's token. It is the same
+/// whether the token was missing, wrong or not available on this side, and
+/// says nothing about the method asked for.
+const TOKEN_REFUSAL: &str = "This connection needs this user's local connection token";
+
+/// Refusals are logged at most this often (a local loop must not fill the log).
+const REFUSAL_LOG_INTERVAL_SECS: u64 = 60;
+
+/// Whether a refusal may be logged as a warning now: at most once per
+/// [`REFUSAL_LOG_INTERVAL_SECS`] (debug otherwise).
+fn refusal_warning_due(now_secs: u64, last: &std::sync::atomic::AtomicU64) -> bool {
+    use std::sync::atomic::Ordering;
+    let previous = last.load(Ordering::Relaxed);
+    // A clock that went back counts as due, so warnings are never held back long.
+    if previous != 0 && now_secs >= previous && now_secs - previous < REFUSAL_LOG_INTERVAL_SECS {
+        return false;
+    }
+    last.compare_exchange(
+        previous,
+        now_secs.max(1),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    )
+    .is_ok()
+}
+
+fn log_refusal(peer: Option<std::net::SocketAddr>) {
+    static LAST_WARNING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let peer = peer.map(|peer| peer.to_string()).unwrap_or_default();
+    if refusal_warning_due(now, &LAST_WARNING) {
+        tracing::warn!(
+            peer = %peer,
+            "IPC request without this user's token refused (further refusals in the next minute are logged at debug level)"
+        );
+    } else {
+        tracing::debug!(peer = %peer, "IPC request without this user's token refused");
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -185,7 +240,7 @@ async fn run_unix(
                 let conn_metrics = metrics.handle();
                 tracing::debug!(transport = "unix", "IPC client connected");
                 tokio::spawn(async move {
-                    if let Err(e) = handle_connection(stream, handler, conn_metrics, IpcTransport::Protected, None, None).await {
+                    if let Err(e) = handle_connection(stream, handler, conn_metrics, Admission::Peer, None).await {
                         tracing::warn!("IPC connection closed: {e}");
                     } else {
                         tracing::debug!(transport = "unix", "IPC client disconnected");
@@ -204,25 +259,39 @@ async fn run_unix(
 async fn run_tcp(
     addr: &str,
     handler: Arc<RpcHandler>,
-    mut shutdown: broadcast::Receiver<()>,
+    shutdown: broadcast::Receiver<()>,
     metrics: IpcMetricsRecorder,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("Cannot bind to TCP listener: {addr}"))?;
     tracing::info!(endpoint = %format!("tcp:{addr}"), "IPC server listening");
-    // Any local process can reach a TCP port; this user's token marks its own.
-    let token: Option<Arc<str>> = match token::publish(addr) {
+    // Every TCP request carries the user's local connection token. It is
+    // written only once the port is ours: a recorder that could not bind never
+    // replaces the token of the one already running.
+    let admission = Admission::Token(match token::publish(addr) {
         Ok((path, token)) => {
             tracing::info!(path = %path.display(), "IPC token written for this user's clients");
             Some(token.into())
         }
         Err(error) => {
-            tracing::warn!(%error, "IPC token unavailable; extension methods are not served over TCP");
+            // Recording goes on; only this control connection stays closed.
+            tracing::error!(%error, "IPC token could not be written; no request is served over TCP");
             None
         }
-    };
+    });
+    serve_tcp(listener, admission, handler, shutdown, metrics).await
+}
 
+/// Accepts TCP connections until shutdown; each request is admitted by
+/// `admission` (this user's token).
+async fn serve_tcp(
+    listener: TcpListener,
+    admission: Admission,
+    handler: Arc<RpcHandler>,
+    mut shutdown: broadcast::Receiver<()>,
+    metrics: IpcMetricsRecorder,
+) -> anyhow::Result<()> {
     loop {
         tokio::select! {
             accept = listener.accept() => {
@@ -236,10 +305,10 @@ async fn run_tcp(
                 };
                 let handler = Arc::clone(&handler);
                 let conn_metrics = metrics.handle();
-                let token = token.clone();
+                let admission = admission.clone();
                 tracing::debug!(transport = "tcp", peer = %peer, "IPC client connected");
                 tokio::spawn(async move {
-                    if let Err(e) = handle_connection(stream, handler, conn_metrics, IpcTransport::Tcp, token, Some(peer)).await {
+                    if let Err(e) = handle_connection(stream, handler, conn_metrics, admission, Some(peer)).await {
                         tracing::warn!("IPC connection closed: {e}");
                     } else {
                         tracing::debug!(transport = "tcp", peer = %peer, "IPC client disconnected");
@@ -296,12 +365,25 @@ where
     ))
 }
 
+/// The transport a request is served on, or None when it must be refused.
+fn admit(admission: &Admission, request: &serde_json::Value) -> Option<IpcTransport> {
+    match admission {
+        Admission::Peer => Some(IpcTransport::Protected),
+        Admission::Token(Some(token)) if token::presented(request, token) => {
+            Some(IpcTransport::Protected)
+        }
+        Admission::Token(_) => None,
+    }
+}
+
+/// Serves one connection's requests, one JSON-RPC request per line. On TCP a
+/// request without this user's token is answered with
+/// [`super::handler::LOCAL_TOKEN_REQUIRED`]; it never reaches the handler.
 async fn handle_connection<S>(
     stream: S,
     handler: Arc<RpcHandler>,
     metrics: crate::stats::IpcMetricsHandle,
-    transport: IpcTransport,
-    token: Option<Arc<str>>,
+    admission: Admission,
     peer: Option<std::net::SocketAddr>,
 ) -> anyhow::Result<()>
 where
@@ -323,9 +405,22 @@ where
                 return Err(anyhow::anyhow!("Malformed JSON-RPC request: {e}"));
             }
         };
-        let transport = match &token {
-            Some(token) if token::presented(&request, token) => IpcTransport::Protected,
-            _ => transport,
+        let Some(transport) = admit(&admission, &request) else {
+            log_refusal(peer);
+            let refusal = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": request.get("id").cloned().unwrap_or(serde_json::Value::Null),
+                "error": {"code": super::handler::LOCAL_TOKEN_REQUIRED, "message": TOKEN_REFUSAL},
+            });
+            let mut out =
+                serde_json::to_string(&refusal).context("Failed to serialize response")?;
+            out.push('\n');
+            writer.write_all(out.as_bytes()).await?;
+            span.complete(out.len());
+            // The connection stays open (closing it with lines still unread
+            // would reset it and lose this answer); each request is checked
+            // on its own.
+            continue;
         };
         // Long polls (`timeout_ms`, e.g. `events.wait`) take long on purpose.
         let method = (crate::logging::extended()

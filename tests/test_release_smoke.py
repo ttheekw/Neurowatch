@@ -114,3 +114,52 @@ def test_smoke_checks_xcb_before_starting_the_ui_or_backend(smoke_module, tmp_pa
     monkeypatch.setattr(smoke_module.subprocess, "run", unexpected)
     with pytest.raises(RuntimeError, match="xcb preflight failed"):
         smoke_module.smoke(tmp_path)
+
+
+def _rpc_server(refuse_without_token: bool) -> tuple[int, list[dict]]:
+    """A TCP backend stand-in: answers each connection's one request, refusing
+    those without ``"auth"`` when asked to."""
+    import json
+    import socket
+    import threading
+
+    server = socket.create_server(("127.0.0.1", 0))
+    server.settimeout(5)
+    received: list[dict] = []
+
+    def serve() -> None:
+        try:
+            while True:
+                connection, _address = server.accept()
+                with connection:
+                    request = json.loads(connection.makefile("rb").readline())
+                    received.append(request)
+                    reply: dict = {"jsonrpc": "2.0", "id": request["id"]}
+                    if refuse_without_token and "auth" not in request:
+                        reply["error"] = {"code": -32002, "message": "token"}
+                    else:
+                        reply["result"] = {"status": "running"}
+                    connection.sendall(json.dumps(reply).encode() + b"\n")
+        except OSError:
+            return
+
+    threading.Thread(target=serve, daemon=True).start()
+    return server.getsockname()[1], received
+
+
+def test_smoke_requests_carry_the_token_and_token_less_ones_must_be_refused(
+    smoke_module, tmp_path: Path
+) -> None:
+    port, received = _rpc_server(refuse_without_token=True)
+    token_dir = tmp_path / "data"
+    (token_dir / "neurowatch").mkdir(parents=True)
+    (token_dir / "neurowatch" / f"ipc-token-127.0.0.1-{port}").write_text("abc\n")
+    token = smoke_module.ipc_token(port, [tmp_path / "missing", token_dir])
+    assert token == "abc"
+    assert smoke_module.rpc(port, "system.status", auth=token) == {"status": "running"}
+    assert received[-1]["auth"] == "abc"
+    smoke_module.check_token_required(port)  # refused without it: passes
+
+    open_port, _ = _rpc_server(refuse_without_token=False)
+    with pytest.raises(AssertionError, match="without the token"):
+        smoke_module.check_token_required(open_port)
