@@ -6,6 +6,9 @@ Thanks for helping. Bug reports, ideas and pull requests are welcome.
 
 - **Bugs and ideas:** open an [issue](https://github.com/ttheekw/Neurowatch/issues).
   For a larger change, open an issue first so we can agree on the approach.
+- **Camera reports:** tested a camera with NeuroWatch? Send a
+  [camera report](https://github.com/ttheekw/Neurowatch/issues/new?template=camera-report.yml)
+  for the [tested camera list](docs/onvif.md#tested-cameras).
 - **Security problems:** do not open a public issue. Report them privately
   through GitHub: **Security → Report a vulnerability**.
 

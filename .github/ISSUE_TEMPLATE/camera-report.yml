@@ -1,0 +1,195 @@
+name: Camera report
+description: Tell us how a camera worked with NeuroWatch, so it can be added to the tested camera list
+title: "Camera report: "
+labels: ["documentation"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing a camera. Reports go into the tested camera list in [docs/onvif.md](https://github.com/ttheekw/Neurowatch/blob/main/docs/onvif.md#tested-cameras), copied as you give them. The list shows your GitHub name and a link to this report only if you tick "Show my GitHub name next to this camera in the list" at the end of the form; otherwise it says Anonymous and does not link here. This report is a public issue, so it shows your GitHub name either way.
+
+        Test with a published NeuroWatch release. For each item, choose **Works**, **Does not work** or **Not tried**. "Not tried" is fine: a camera without PTZ or a speaker leaves those items not tried.
+
+        Do not include passwords. Remove any address or camera name you would rather not share.
+  - type: input
+    id: camera
+    attributes:
+      label: Camera (make and model)
+      description: As printed on the camera or its box.
+      placeholder: e.g. Maker ABC-1234
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: Camera firmware
+      description: From the camera's web page.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: NeuroWatch version
+      description: "≡ → About NeuroWatch"
+    validations:
+      required: true
+  - type: input
+    id: computer
+    attributes:
+      label: Computer
+      description: Operating system and version.
+      placeholder: e.g. Windows 11, Ubuntu 24.04, Raspberry Pi OS (64-bit), Docker
+    validations:
+      required: true
+  - type: input
+    id: date
+    attributes:
+      label: Date tested
+      placeholder: e.g. 2026-12-11
+    validations:
+      required: true
+  - type: dropdown
+    id: search-network
+    attributes:
+      label: Search Network
+      description: The camera appears in Add Camera → Search Network.
+      options:
+        - Works
+        - Does not work
+        - Not tried
+    validations:
+      required: true
+  - type: dropdown
+    id: load-streams
+    attributes:
+      label: Load Streams
+      description: Automatic (ONVIF) → Load Streams lists the camera's streams with the camera's username and password.
+      options:
+        - Works
+        - Does not work
+        - Not tried
+    validations:
+      required: true
+  - type: dropdown
+    id: live-main
+    attributes:
+      label: Live main stream
+      description: The camera shown alone (double-click its tile) plays its main stream.
+      options:
+        - Works
+        - Does not work
+        - Not tried
+    validations:
+      required: true
+  - type: dropdown
+    id: live-grid
+    attributes:
+      label: Live grid stream
+      description: The camera's tile in a multi-camera view plays its grid (sub) stream.
+      options:
+        - Works
+        - Does not work
+        - Not tried
+    validations:
+      required: true
+  - type: dropdown
+    id: recording
+    attributes:
+      label: Recording
+      description: With recording on, Playback plays what was recorded.
+      options:
+        - Works
+        - Does not work
+        - Not tried
+    validations:
+      required: true
+  - type: dropdown
+    id: h265
+    attributes:
+      label: H.265
+      description: With the main or grid stream set to H.265 in the camera, the stream records and shows live. Say which stream in the notes.
+      options:
+        - Works
+        - Does not work
+        - Not tried
+    validations:
+      required: true
+  - type: dropdown
+    id: ptz-moves
+    attributes:
+      label: PTZ moves
+      description: PTZ Controls… pans, tilts or zooms while a button is held, and stops on release.
+      options:
+        - Works
+        - Does not work
+        - Not tried
+    validations:
+      required: true
+  - type: dropdown
+    id: ptz-presets
+    attributes:
+      label: PTZ presets and Home
+      description: Saving, going to and deleting a preset, and Home.
+      options:
+        - Works
+        - Does not work
+        - Not tried
+    validations:
+      required: true
+  - type: dropdown
+    id: motion-events
+    attributes:
+      label: Camera motion events
+      description: With Edit Camera → Detection → Use the camera's events ticked, motion in front of the camera makes a motion event.
+      options:
+        - Works
+        - Does not work
+        - Not tried
+    validations:
+      required: true
+  - type: dropdown
+    id: other-events
+    attributes:
+      label: Other camera events
+      description: Tampering, line crossing, intrusion or an alarm input set up in the camera make events. Say which in the notes.
+      options:
+        - Works
+        - Does not work
+        - Not tried
+    validations:
+      required: true
+  - type: dropdown
+    id: event-pictures
+    attributes:
+      label: Event pictures
+      description: A camera event shows a picture.
+      options:
+        - Works
+        - Does not work
+        - Not tried
+    validations:
+      required: true
+  - type: dropdown
+    id: talk
+    attributes:
+      label: Talk
+      description: Talk… plays your voice or the test tone through the camera's speaker.
+      options:
+        - Works
+        - Does not work
+        - Not tried
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Stream codecs and sizes, settings you had to change in the camera (for example turning on ONVIF or creating an ONVIF user), and any error message, word for word.
+  - type: checkboxes
+    id: show-name
+    attributes:
+      label: Your name in the tested camera list
+      description: Left unticked, the list says Anonymous and does not link to this report.
+      options:
+        - label: Show my GitHub name next to this camera in the list
+          required: false

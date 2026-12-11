@@ -16,6 +16,9 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   there. Once the recording folder has worked again for two minutes, recording
   goes back to it. Recordings made in the failover folder stay there, and
   Playback, Export and cleanup include them. Off unless you set a folder.
+- Docs: a new page, [ONVIF in NeuroWatch](docs/onvif.md), lists every ONVIF
+  operation NeuroWatch uses and what for, and starts a tested camera list (empty
+  for now); a new **Camera report** issue form collects test results for it.
 - **Windows: record from boot, before anyone signs in.** After a restart,
   Windows recorded nothing until someone signed in, because NeuroWatch started
   with the user's sign-in. **Settings → Startup → Record from boot** (or the
