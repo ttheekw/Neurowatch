@@ -109,14 +109,23 @@ Without the watermark, an export copies the recorded video as it is. With it,
 the export decodes the video, draws the watermark into every picture, and
 encodes it again as H.264. This needs a **hardware H.264 encoder** that works
 on the recorder: VA-API (Intel and AMD graphics on Linux), NVENC (NVIDIA),
-Quick Sync (Intel), Media Foundation (Windows) or V4L2. NeuroWatch does not
-use a software H.264 encoder.
+Quick Sync (Intel), Media Foundation (Windows) or V4L2. On some Windows PCs,
+the Media Foundation encoder may run on the CPU rather than the graphics
+hardware. NeuroWatch does not use a software H.264 encoder such as x264.
+
+On Windows, when none of these works, a watermarked export also tries
+Windows' other Media Foundation H.264 encoders: those of other graphics
+adapters first, then the encoder included in Windows, which runs on the CPU
+and is slower than a hardware encoder. The file is the
+same H.264 MP4 either way. This fallback has not been tested on Windows yet.
+On Linux there is no such fallback: a computer without a hardware encoder that
+works cannot make watermarked exports.
 
 The watermark never silently goes missing:
 
-- If no hardware encoder works, a watermarked export is **refused** with a
-  message saying so; no file is written. An administrator can turn the
-  watermark off for that camera or for the recorder.
+- If no encoder works, a watermarked export is **refused** with a message
+  saying so; no file is written. An administrator can turn the watermark off
+  for that camera or for the recorder.
 - If a picture cannot be watermarked, it is never written, and the export
   fails rather than finishing with a gap. A failed export leaves no file
   behind.

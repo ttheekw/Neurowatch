@@ -115,7 +115,10 @@ Two-step sign-in for local accounts.
   **Recording** tab (always or never). Recordings and live view are not
   changed. A watermarked export is decoded and encoded again as H.264, which
   needs a hardware H.264 encoder; without one the export is refused rather
-  than written without the watermark. A signed export's manifest covers the
+  than written without the watermark. On Windows, when no hardware encoder
+  works, it also tries Windows' other Media Foundation H.264 encoders, the
+  last of which is the one included in Windows and runs on the CPU (slower;
+  not yet tested on Windows). A signed export's manifest covers the
   watermarked file and names the watermark. From the web portal, only an
   owner or admin of the recorder in NeuroWatch Cloud can change a camera's
   watermark choice: the recorder refuses anyone else, and any request that

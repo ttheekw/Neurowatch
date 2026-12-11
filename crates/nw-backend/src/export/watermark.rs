@@ -22,11 +22,13 @@
 //!   recordings stay as recorded; only the export decodes the video, draws
 //!   the watermark into each picture and encodes it again as H.264
 //!   ([`Burn`], `remux::Writer`). The encoder is one of the hardware encoders
-//!   of [`crate::streams::transcode::ENCODERS`] (never a software H.264
-//!   encoder, for licence reasons). Without one that works the export is
-//!   refused ([`NO_ENCODER`]): never written without the watermark. A
-//!   picture that cannot be watermarked is dropped, and the export then
-//!   fails instead of finishing.
+//!   of [`crate::streams::transcode::ENCODERS`] (never a bundled software
+//!   H.264 encoder, for licence reasons) or, when none of them works, one of
+//!   Windows' further Media Foundation encoders, which include Microsoft's
+//!   own CPU encoder ([`further_media_foundation`]). Without one that works
+//!   the export is refused ([`NO_ENCODER`]): never written without the
+//!   watermark. A picture that cannot be watermarked is dropped, and the
+//!   export then fails instead of finishing.
 //! - **Snapshots** (`snapshot.capture`): the JPEG is decoded, watermarked
 //!   and encoded again ([`stamp_jpeg`]).
 //!
@@ -701,8 +703,8 @@ pub struct Burn {
 }
 
 impl Burn {
-    /// The export of `watermark` with this computer's first working
-    /// hardware H.264 encoder; [`NO_ENCODER`] when none works.
+    /// The export of `watermark` with this computer's first working H.264
+    /// encoder ([`choose_encoder`]); [`NO_ENCODER`] when none works.
     pub fn prepare(watermark: Watermark) -> Result<Self, String> {
         Ok(Self {
             watermark,
@@ -726,33 +728,76 @@ pub(crate) fn encoder_chain(factory: &str) -> String {
     format!("{factory} name={ENCODER} ! h264parse")
 }
 
-/// The first hardware H.264 encoder that encodes a few test pictures, as an
-/// encoder chain. The encoders and their order are the privacy masks'
-/// ([`crate::streams::privacy::next_encoder`]).
+/// The first H.264 encoder that encodes a few test pictures, as an encoder
+/// chain: the privacy masks' hardware encoders in their order
+/// ([`crate::streams::privacy::next_encoder`]), then, when none of them
+/// works, Windows' further Media Foundation encoders
+/// ([`further_media_foundation`]).
 fn choose_encoder() -> Result<String, String> {
     gstreamer::init().map_err(|e| e.to_string())?;
-    pick_encoder(
+    let further = further_media_foundation(
+        gstreamer::Registry::get()
+            .features(gstreamer::ElementFactory::static_type())
+            .into_iter()
+            .map(|feature| feature.name().to_string()),
+    );
+    let factory = pick_encoder(
         |factory| gstreamer::ElementFactory::find(factory).is_some(),
+        &further,
         encodes,
     )
-    .map(encoder_chain)
-    .ok_or_else(|| NO_ENCODER.to_owned())
+    .ok_or_else(|| NO_ENCODER.to_owned())?;
+    if further.contains(&factory) {
+        tracing::info!(
+            encoder = %factory,
+            "Watermarked exports use a further Media Foundation H.264 encoder; it may run on the CPU"
+        );
+    }
+    Ok(encoder_chain(&factory))
 }
 
 /// The first encoder [`crate::streams::privacy::next_encoder`] offers that
-/// `works`, passing over those that do not.
+/// `works`, passing over those that do not; when none does, the first of
+/// `further` that `works`.
 fn pick_encoder(
     installed: impl Fn(&str) -> bool,
+    further: &[String],
     works: impl Fn(&str) -> bool,
-) -> Option<&'static str> {
+) -> Option<String> {
     let mut failed = Vec::new();
     while let Some(factory) = crate::streams::privacy::next_encoder(&installed, &failed) {
         if works(factory) {
-            return Some(factory);
+            return Some(factory.to_owned());
         }
         failed.push(factory);
     }
-    None
+    further.iter().find(|factory| works(factory)).cloned()
+}
+
+/// Windows' further Media Foundation H.264 encoders among the element
+/// factories `registered`, in the order GStreamer found them. GStreamer
+/// names the first Media Foundation H.264 encoder it finds `mfh264enc` (one
+/// of the shared encoders) and each further one `mfh264device<N>enc`: the
+/// hardware encoders of other graphics adapters, then Microsoft's own
+/// encoder, which is part of Windows and runs on the CPU. Only watermarked
+/// exports try them; other systems have none.
+fn further_media_foundation(registered: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut found: Vec<(u32, String)> = registered
+        .into_iter()
+        .filter_map(|name| media_foundation_device(&name).map(|device| (device, name)))
+        .collect();
+    found.sort();
+    found.dedup();
+    found.into_iter().map(|(_, name)| name).collect()
+}
+
+/// `N` of a factory named `mfh264device<N>enc`.
+fn media_foundation_device(factory: &str) -> Option<u32> {
+    let digits = factory.strip_prefix("mfh264device")?.strip_suffix("enc")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// Whether `factory` encodes a few small pictures.
