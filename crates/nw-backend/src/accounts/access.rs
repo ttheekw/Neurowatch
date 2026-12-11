@@ -14,6 +14,9 @@ use super::{Role, Session};
 /// `auth.login_code` is the sign-in's second step: the caller has no session
 /// yet, only the challenge a right password gave, which is single-use,
 /// short-lived, bound to one user and ends after a few wrong codes.
+/// `cloud.key_handover` carries its own proof that the caller runs as this
+/// recorder's OS account (it can read the account's private folder and key
+/// file); the tray, which never signs in, makes it.
 pub fn open(method: &str) -> bool {
     matches!(
         method,
@@ -27,6 +30,7 @@ pub fn open(method: &str) -> bool {
             | "recording.status_all"
             | "stats.get_performance"
             | "cloud.status"
+            | "cloud.key_handover"
     )
 }
 
@@ -320,6 +324,21 @@ mod tests {
         assert_eq!(required_role("plugins.history"), Role::Viewer);
         for admin in ["plugins.get", "plugins.set", "plugins.status"] {
             assert_eq!(required_role(admin), Role::Admin, "{admin}");
+        }
+    }
+
+    #[test]
+    fn the_cloud_key_handover_needs_no_sign_in_but_other_cloud_methods_keep_their_rule() {
+        // It carries its own proof of the caller's OS account.
+        assert!(open("cloud.key_handover"));
+        for method in [
+            "cloud.begin",
+            "cloud.unlink",
+            "cloud.confirm",
+            "cloud.check_in",
+        ] {
+            assert!(!open(method), "{method}");
+            assert_eq!(required_role(method), Role::Admin, "{method}");
         }
     }
 

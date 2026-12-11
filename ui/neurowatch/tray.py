@@ -27,6 +27,7 @@ from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QThread, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
+from neurowatch.cloud.key_handover import KeyHandoverPoll
 from neurowatch.cloud.tray import tray_status as cloud_tray_status
 from neurowatch.ipc.alert_feed import AlertFeedWorker
 from neurowatch.models.backup_status import backup_problems, backup_summary
@@ -413,7 +414,8 @@ class TrayApp(QObject):
         self.exit_action.triggered.connect(self._confirm_exit)
         self.icon.setContextMenu(self.menu)
 
-        self._worker = _StatusWorker(read or read_status, self)
+        self._key_handover = KeyHandoverPoll()
+        self._worker = _StatusWorker(read or self._read_status, self)
         self._worker.status_read.connect(self.show_status)
         self._worker.status_read.connect(self._keep_supervised)
         self._supervision_restored = False
@@ -424,6 +426,15 @@ class TrayApp(QObject):
         self.show_status(self._status, checking=True)
         if ensure_service:
             self.run_action("start")
+
+    def _read_status(self) -> ServiceStatus:
+        """``read_status`` on the status thread. On Windows it also hands the
+        cloud key to a recorder started at boot that waits for it: only this
+        signed-in session can decrypt it (``cloud.key_handover``)."""
+        status = read_status()
+        if status.running:
+            self._key_handover.maybe(service_endpoint())
+        return status
 
     def start(self) -> None:
         self.icon.show()

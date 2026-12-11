@@ -42,6 +42,7 @@ mod dpapi;
 pub mod event_notices;
 mod exports;
 mod inventory;
+pub mod key_handover;
 pub mod sealed;
 pub mod services;
 mod websocket;
@@ -353,6 +354,11 @@ pub enum CloudError {
     NotConfigured,
     #[error("protected cloud store error: {0}")]
     Store(String),
+    /// The key file is there but this logon cannot decrypt it: Windows DPAPI
+    /// needs the user's sign-in, which a recorder started at boot (Task
+    /// Scheduler, S4U) does not have. Never produced on Unix.
+    #[error("the cloud key cannot be read in this logon: {0}")]
+    KeyUnavailable(String),
     #[error("cloud request failed: {0}")]
     Network(String),
     /// The cloud answered but refused this node's credentials (HTTP 401/403),
@@ -491,8 +497,11 @@ fn seal_key(seed: &[u8; 32]) -> Result<Vec<u8>> {
 }
 
 fn unseal_key(stored: &[u8]) -> Result<[u8; 32]> {
+    // A file DPAPI will not open (a logon without the user's sign-in, or a
+    // damaged file) is "unavailable": the cloud may get the key handed over
+    // by the user's own app later (`key_handover`).
     #[cfg(windows)]
-    let seed = dpapi::unprotect(stored).map_err(CloudError::Store)?;
+    let seed = dpapi::unprotect(stored).map_err(CloudError::KeyUnavailable)?;
     #[cfg(not(windows))]
     let seed = stored.to_vec();
     <[u8; 32]>::try_from(seed.as_slice())
@@ -576,6 +585,17 @@ fn prepare_private_dir(path: &Path) -> Result<()> {
         Err(error) => return Err(store_err(error)),
     }
     Ok(())
+}
+
+/// The node id of the link saved in the cloud directory `dir`, read from
+/// disk now, when that link is complete (`linked`); `None` otherwise or when
+/// the state cannot be read. Needs no key.
+pub fn saved_link(dir: &Path) -> Option<String> {
+    let persisted = load_state(&dir.join("cloud-state.json")).ok()?;
+    if persisted.status.phase != LinkPhase::Linked {
+        return None;
+    }
+    persisted.status.node_id
 }
 
 fn load_state(path: &Path) -> Result<Persisted> {
@@ -1381,6 +1401,27 @@ impl CloudNode {
         } = options;
         prepare_private_dir(&dir)?;
         let key = ProtectedKeyStore::open(dir.join("node.key"))?.load_or_generate()?;
+        Self::open_inner(dir, cloud_endpoint, policy, key)
+    }
+
+    /// Opens the node with `key` handed over by this user's own app
+    /// (`key_handover`) instead of loading it: `node.key` is neither read nor
+    /// written, the key stays in memory.
+    pub fn open_with_key(dir: PathBuf, options: CloudOptions, key: SigningKey) -> Result<Self> {
+        let CloudOptions {
+            endpoint: cloud_endpoint,
+            policy,
+        } = options;
+        prepare_private_dir(&dir)?;
+        Self::open_inner(dir, cloud_endpoint, policy, key)
+    }
+
+    fn open_inner(
+        dir: PathBuf,
+        cloud_endpoint: Option<String>,
+        policy: EndpointPolicy,
+        key: SigningKey,
+    ) -> Result<Self> {
         let state_path = dir.join("cloud-state.json");
         let persisted = load_state(&state_path)?;
         // A saved URL the current settings reject (e.g. a development link reopened

@@ -2621,6 +2621,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_portal_cannot_hand_over_a_cloud_key() {
+        let (remote, state, path) = remote("portal-key-handover");
+        let mut refused = Vec::new();
+        for sealed in [false, true] {
+            for step in ["query", "prove", "key"] {
+                refused.push(
+                    remote
+                        .execute_from_portal(
+                            "cloud.key_handover",
+                            &json!({"step": step, "id": "0123456789abcdef0123456789abcdef"}),
+                            sealed,
+                        )
+                        .await,
+                );
+            }
+        }
+        done(&state, &path).await;
+        assert!(refused.iter().all(Result::is_err), "{refused:?}");
+    }
+
+    #[tokio::test]
     async fn ptz_reaches_a_desktop_recorder_sealed_with_only_its_own_fields() {
         let (remote, state, path) = remote("portal-ptz");
         // Unsealed PTZ is refused like any camera request.
