@@ -41,12 +41,19 @@ shortened. On a small picture the parts of a line go on lines of their own.
 - **For one camera:** the camera's settings, **Recording** tab, **Export
   watermark**: **Recorder setting** (the default), **Always** or **Never**.
 
-Only an administrator can change either setting (they are part of the recorder
-and camera settings), on the recorder's desktop app. The web portal cannot
-change a camera's choice, and editing a camera there keeps it. Whoever exports
-cannot leave the watermark out: the recorder decides, not the request. Turning
-the watermark on or off, and each export (with whether it was watermarked), is
-written to the [audit log](../README.md#audit-log).
+On the recorder, only an administrator can change either setting (they are
+part of the recorder and camera settings). The recorder's setting is changed
+on the recorder's desktop app only. A camera's choice can also be changed from
+the web portal, but only when NeuroWatch Cloud tells the recorder that the
+request comes from an owner or admin of the recorder; the recorder refuses any
+other request that would change it (from a viewer or an operator, or one that
+does not say who sent it) and leaves the camera as it was. Editing a camera's
+other settings there keeps its choice. Whoever exports cannot leave the
+watermark out: the recorder decides, not the request. Turning the watermark on
+or off, and each export (with whether it was watermarked), is written to the
+[audit log](../README.md#audit-log). A change made from the web portal is
+recorded with the portal user's id (`portal:` and the id) as who made it and
+`cloud` as where it came from.
 
 The **Export Video** window says when the chosen camera's clips will be
 watermarked.

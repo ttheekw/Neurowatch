@@ -101,8 +101,12 @@ Two-step sign-in for local accounts.
   changed. A watermarked export is decoded and encoded again as H.264, which
   needs a hardware H.264 encoder; without one the export is refused rather
   than written without the watermark. A signed export's manifest covers the
-  watermarked file and names the watermark. The web portal cannot change a
-  camera's watermark choice. See [Export watermark](docs/watermark.md).
+  watermarked file and names the watermark. From the web portal, only an
+  owner or admin of the recorder in NeuroWatch Cloud can change a camera's
+  watermark choice: the recorder refuses anyone else, and any request that
+  does not say who sent it, and editing a camera's other settings there keeps
+  its choice. The audit log names that portal user as who made the change.
+  See [Export watermark](docs/watermark.md).
 - **Privacy masks.** An administrator can black out parts of a camera's
   picture (**Edit Camera → Privacy**: rectangles and polygons). Live view,
   recordings made after the mask was saved, exports, snapshots, the web portal
