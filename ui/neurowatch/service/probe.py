@@ -26,7 +26,6 @@ def request(
     reachable or answers with an error."""
     target = endpoint or service_endpoint()
     request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
-    payload = json.dumps(with_auth(request, target))
     try:
         if target.startswith("unix:"):
             family = getattr(socket, "AF_UNIX", None)
@@ -43,6 +42,9 @@ def request(
             sock.connect(address)
             if isinstance(address, str) and not same_user(sock, address):
                 return None  # another user's listener: not our backend
+            # On TCP, this user's token, read once connected: a restarted
+            # backend writes a new one as it starts listening.
+            payload = json.dumps(with_auth(request, target))
             sock.sendall(payload.encode() + b"\n")
             buffer = b""
             while b"\n" not in buffer:

@@ -7,6 +7,19 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Local connection token on every request (Windows).** The desktop app, the
+  tray and the `neurowatch` commands talk to the recorder over a local
+  connection. On Windows that connection now requires this user's local
+  connection token for every request (before, only for the cloud methods): a
+  request without it is refused before any of the recorder's methods runs, so
+  its cameras and settings are served only to apps running as your
+  Windows account. NeuroWatch's own apps already send it, so nothing changes
+  for them. Scripts of your own that talk to `127.0.0.1:7676` must send the
+  token from `%LOCALAPPDATA%\neurowatch\ipc-token-127.0.0.1-7676` as `"auth"`
+  with each request; it changes each time the recorder starts, and the file
+  is readable only by your Windows account (on Linux `0600`). The same rule
+  applies to a TCP endpoint set with `NW_IPC_ENDPOINT` on Linux; the default
+  Linux socket, which admits only your own user, is unchanged.
 - **Windows: record from boot, before anyone signs in.** After a restart,
   Windows recorded nothing until someone signed in, because NeuroWatch started
   with the user's sign-in. **Settings → Startup → Record from boot** (or the
