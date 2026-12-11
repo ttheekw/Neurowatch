@@ -159,6 +159,15 @@ Two-step sign-in for local accounts.
   Recordings made before this fix lose the gaps as the recorder rescans its
   recording folders. Pictures lost at a boundary, even two at 25 fps, still
   show as a gap.
+- **Thumbnail snapshots follow the camera's password setting.** For a web
+  portal thumbnail, NeuroWatch can ask the camera for its own JPEG snapshot.
+  It now signs in to it the way it signs in to the camera's ONVIF service:
+  with a password digest whenever the camera offers one, and with the
+  password unencrypted over plain HTTP only when **Edit Camera → Allow sending
+  the password unencrypted** is on (HTTPS snapshots are not affected). For a
+  camera that asks for more than its setting allows, the thumbnail is taken
+  from its video stream instead, and the log says why once. The snapshot
+  request also ignores proxy settings now and goes straight to the camera.
 
 ## 0.2.4 (2026-12-05)
 
