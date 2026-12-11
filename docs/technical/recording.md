@@ -34,6 +34,13 @@ The checks run on their own thread with a 3-second limit, one at a time per loca
 
 > **Why.** An unmounted network share or USB drive leaves an empty folder on the computer's own disk. Recording into it would fill the system disk without anyone noticing. A hung NFS mount must not hang the recorder either, hence the time limit.
 
+<a id="failover"></a>
+## The failover folder
+
+An optional second recording folder (`recording.failover_path`, off when empty). With it set, every recording location (the recording folder and any camera's own folder) is judged when a recording starts and every 30 seconds: it cannot be used when the storage guard says it is missing, when a small test file (`.neurowatch-write-test`, removed at once) cannot be written in it, or when its drive has less than 2% free (at least 256 MiB, at most 1 GiB). Its cameras then restart their recording into `<failover>/<camera>/<day>/`, if the failover folder passes the same checks. They go back once the location has passed every check for two minutes in a row (a full drive needs twice the free-space limit), so a location at the edge does not make recording switch back and forth. If the failover folder fails while the location works again, they go back at once.
+
+The failover folder gets its marker when it is set, so a later failover never writes into an unmounted drive's empty folder, and it must lie outside every recording location and the archive. Its segments are indexed with their own paths, so Playback and export read them like any other; the disk-threshold cleanup and event-only trimming run on its drive too. Nothing is moved between the folders. Each switch is a restart of the camera's recording: the new recording starts before the old one has closed its last file, so in a test run on an RTSP camera the files on either side of a switch overlapped by up to 0.2 seconds and left no gap, and the old recording sometimes left a short last file of a fraction of a second. A failed-over location is reported as one storage-missing event whose text says recording continues in the failover folder. `recording.failover_status` (administrators) reports the state. The web portal shows the setting but cannot change it.
+
 <a id="archive"></a>
 ## The archive tier
 

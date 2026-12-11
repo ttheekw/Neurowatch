@@ -2588,6 +2588,38 @@ mod tests {
         assert_eq!(config.debug.gst_log, "warn");
     }
 
+    /// The failover folder (`recording::failover`) is a path on the recorder:
+    /// the portal sees it in the settings and cannot change it.
+    #[tokio::test]
+    async fn the_failover_folder_is_shown_to_the_portal_and_never_set_by_it() {
+        let (remote, state, path) = remote("failover");
+        state.write().await.config.recording.failover_path = Some("/srv/spare".into());
+        let shown = remote.execute("config.get", &json!({})).await;
+        let set = remote
+            .execute(
+                "config.set",
+                &json!({"recording": {"failover_path": "/etc"}}),
+            )
+            .await;
+        let off = remote
+            .execute("config.set", &json!({"recording": {"failover_path": ""}}))
+            .await;
+        let config = state.read().await.config.clone();
+        done(&state, &path).await;
+        assert_eq!(
+            shown.unwrap()["recording"]["failover_path"],
+            json!("/srv/spare")
+        );
+        assert!(set
+            .unwrap_err()
+            .contains("cannot be changed from the web portal"));
+        assert!(off.is_err());
+        assert_eq!(
+            config.recording.failover_path.as_deref(),
+            Some("/srv/spare")
+        );
+    }
+
     #[tokio::test]
     async fn ptz_reaches_a_desktop_recorder_sealed_with_only_its_own_fields() {
         let (remote, state, path) = remote("portal-ptz");

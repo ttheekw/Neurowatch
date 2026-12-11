@@ -226,6 +226,16 @@ fn bounded_with(
     guard: &StorageGuard,
     operation: impl FnOnce(&Path) -> Result<String, String> + Send + 'static,
 ) -> Result<String, String> {
+    bounded_run(root, guard, operation)
+}
+
+/// [`bounded_with`] for an operation with any result
+/// (`recording::failover`'s write test).
+pub(crate) fn bounded_run<T: Send + 'static>(
+    root: &Path,
+    guard: &StorageGuard,
+    operation: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     if !guard.begin(root) {
         return Err(format!("{} is not responding", root.display()));
     }
@@ -386,7 +396,12 @@ pub async fn use_location(
 fn restart_cameras_at(st: &mut crate::app_state::AppState, roots: &[PathBuf]) {
     for cam in st.config.cameras.clone() {
         let own = [st.camera_storage_root(&cam), st.global_storage_root()];
-        if own.iter().any(|root| roots.contains(root)) {
+        // Also those recording there now (the failover folder).
+        let current = st
+            .recording
+            .recording_storage_path(&cam.id)
+            .is_some_and(|path| roots.iter().any(|root| path.starts_with(root)));
+        if current || own.iter().any(|root| roots.contains(root)) {
             st.restart_ingest(&cam);
         }
     }
@@ -408,6 +423,11 @@ pub fn locations(st: &crate::app_state::AppState) -> Vec<(PathBuf, Option<String
     let archive = &st.config.recording.archive;
     if archive.enabled && !archive.path.is_empty() {
         let root = crate::app_state::expand_user_path(&archive.path);
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    if let Some(root) = st.failover_root() {
         if !roots.contains(&root) {
             roots.push(root);
         }
@@ -441,13 +461,18 @@ pub async fn watch(
             _ = tick.tick() => {}
             _ = shutdown.recv() => return,
         }
-        let (roots, guard) = {
+        let (roots, guard, plan) = {
             let st = state.read().await;
-            (locations(&st), std::sync::Arc::clone(&st.storage))
+            (
+                locations(&st),
+                std::sync::Arc::clone(&st.storage),
+                crate::recording::failover::plan(&st),
+            )
         };
+        let failover_on = plan.is_some();
         let checker = std::sync::Arc::clone(&guard);
-        let results = tokio::task::spawn_blocking(move || {
-            roots
+        let Ok((results, judged)) = tokio::task::spawn_blocking(move || {
+            let results = roots
                 .into_iter()
                 .map(|(root, id)| {
                     let readiness = match &id {
@@ -464,11 +489,27 @@ pub async fn watch(
                     };
                     (root, readiness)
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            // With a failover folder: can each location be written to now?
+            let judged = plan.map(|plan| plan.judge(&results, &checker));
+            (results, judged)
         })
         .await
-        .unwrap_or_default();
-        let changed: Vec<PathBuf> = results
+        else {
+            // The check itself failed: keep what is known.
+            continue;
+        };
+        // With a failover folder, the guard's new results and the failover
+        // decision are made under the state lock together: health never
+        // sees a missing location without its failover.
+        let failover_was_on = state.read().await.failover.active().next().is_some();
+        let failover_any = failover_on || failover_was_on;
+        let held = if failover_any {
+            Some(state.write().await)
+        } else {
+            None
+        };
+        let mut changed: Vec<PathBuf> = results
             .into_iter()
             .filter_map(|(root, readiness)| {
                 let reason = readiness.reason().map(str::to_owned);
@@ -481,11 +522,21 @@ pub async fn watch(
                 })
             })
             .collect();
-        if changed.is_empty() {
-            continue;
+        let mut st = match held {
+            Some(st) => st,
+            None if changed.is_empty() => continue,
+            None => state.write().await,
+        };
+        if failover_any {
+            for root in st.apply_failover_check(judged.as_ref()) {
+                if !changed.contains(&root) {
+                    changed.push(root);
+                }
+            }
         }
-        let mut st = state.write().await;
-        restart_cameras_at(&mut st, &changed);
+        if !changed.is_empty() {
+            restart_cameras_at(&mut st, &changed);
+        }
     }
 }
 

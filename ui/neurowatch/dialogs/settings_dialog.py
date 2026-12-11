@@ -52,6 +52,11 @@ from neurowatch.models.preview_fps import (
     MAX_VISIBLE_FPS,
     PreviewFps,
 )
+from neurowatch.models.recording_failover import (
+    FailoverStatus,
+    failover_path,
+    supports_failover,
+)
 from neurowatch.models.video_decoder import (
     DecoderStatus,
     decoder_choices,
@@ -108,6 +113,23 @@ class _ArchiveStatusWorker(Worker):
         try:
             result = SyncIpcClient(endpoint=self._endpoint).call("recording.archive_status", {})
             self.done.emit(ArchiveStatus.from_json(result))
+        except Exception as exc:
+            self.done.emit(exc)
+
+
+class _FailoverStatusWorker(Worker):
+    """Reads ``recording.failover_status`` off the UI thread."""
+
+    done = Signal(object)  # FailoverStatus, or Exception
+
+    def __init__(self, endpoint: str) -> None:
+        super().__init__()
+        self._endpoint = endpoint
+
+    def run(self) -> None:
+        try:
+            result = SyncIpcClient(endpoint=self._endpoint).call("recording.failover_status", {})
+            self.done.emit(FailoverStatus.from_json(result))
         except Exception as exc:
             self.done.emit(exc)
 
@@ -463,6 +485,7 @@ class SettingsDialog(QDialog):
         rec_form.addRow("Drive:", drive_row)
         rec_form.setRowVisible(drive_row, self._endpoint is not None)
         self._rec_storage.textChanged.connect(self._update_drive_label)
+        self._build_failover(rec_form)
 
         # Segment length and pre-buffer are not offered (2026-11-15): the defaults suit everyone,
         # and the values already in the config are kept as they are.
@@ -578,6 +601,7 @@ class SettingsDialog(QDialog):
         resize_window(self, self._opening_size.expandedTo(self.minimumSizeHint()))
         self._scan_drives()
         self._read_archive_status()
+        self._read_failover_status()
         self._read_decoder_status()
 
     def _build_wall_drawings(self) -> QFrame:
@@ -1060,6 +1084,78 @@ class SettingsDialog(QDialog):
         self._missing_actions.setVisible(False)
         return box
 
+    # ------------------------------------------------------------------
+    # Failover folder
+    # ------------------------------------------------------------------
+
+    def _build_failover(self, form: QFormLayout) -> None:
+        """A second folder recording continues in while the recording folder
+        cannot be used. Disabled for a recorder without the setting."""
+        self._has_failover_setting = supports_failover(self._config)
+        self._failover_worker: _FailoverStatusWorker | None = None
+        row = QWidget()
+        hl = QHBoxLayout(row)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(6)
+        self._failover_path = QLineEdit(failover_path(self._config))
+        self._failover_path.setPlaceholderText("Off")
+        self._failover_path.setAccessibleName("Failover recording folder")
+        hl.addWidget(self._failover_path)
+        self._failover_browse = QPushButton("Browse…")
+        self._failover_browse.setAccessibleName("Browse for the failover recording folder")
+        set_button_variant(self._failover_browse, "secondary")
+        self._failover_browse.clicked.connect(self._browse_failover)
+        hl.addWidget(self._failover_browse)
+        form.addRow("Failover Folder:", row)
+        hint = QLabel(
+            "Use a folder on another drive. If the recording folder's drive is missing,"
+            " cannot be written or is full, cameras record here instead and go back when"
+            " it works again. Nothing is moved or deleted between the two. Leave empty"
+            " to turn this off."
+        )
+        hint.setWordWrap(True)
+        set_label_role(hint, "hint")
+        form.addRow("", hint)
+        self._failover_status = QLabel("")
+        self._failover_status.setWordWrap(True)
+        set_label_role(self._failover_status, "hint")
+        form.addRow("", self._failover_status)
+        self._failover_status.setVisible(False)
+        if not self._has_failover_setting:
+            self._failover_path.setEnabled(False)
+            self._failover_browse.setEnabled(False)
+            hint.setText("This recorder does not support a failover folder.")
+
+    def _browse_failover(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, "Select Failover Folder")
+        if path:
+            self._failover_path.setText(path)
+
+    def _read_failover_status(self) -> None:
+        if self._endpoint is None or not self._has_failover_setting:
+            return
+        worker = _FailoverStatusWorker(self._endpoint)
+        worker.done.connect(self._on_failover_status)
+        worker.finished.connect(worker.deleteLater)
+        self._failover_worker = worker
+        worker.start()
+
+    def _on_failover_status(self, result: object) -> None:
+        self._failover_worker = None
+        if not isinstance(result, FailoverStatus):
+            # An older recorder, or none: say nothing.
+            self._failover_status.setVisible(False)
+            return
+        self._failover_status.setText(result.summary())
+        if result.configured and not result.ready:
+            tone = "error"
+        elif result.active:
+            tone = "warning"
+        else:
+            tone = "muted"
+        set_status_tone(self._failover_status, tone)
+        self._failover_status.setVisible(True)
+
     def _build_exports(self) -> QFrame:
         """How long NeuroWatch keeps the clips it exported into its own folder."""
         card, form = self._card("Exported clips")
@@ -1413,6 +1509,8 @@ class SettingsDialog(QDialog):
             int(self._rec_threshold.value()) if self._rec_cleanup.isChecked() else 0
         )
         cfg["recording"]["archive"] = self.archive_settings().to_json()
+        if self._has_failover_setting:
+            cfg["recording"]["failover_path"] = self._failover_path.text().strip()
         cfg.setdefault("debug", {})
         cfg["debug"]["gst_log"] = self._gst_log.currentText()
         cfg["debug"]["extended"] = self._extended_debug.isChecked()

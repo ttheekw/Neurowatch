@@ -3,6 +3,7 @@
 
 pub mod archive;
 pub mod event_retention;
+pub mod failover;
 pub mod manual;
 pub mod mkv_timing;
 pub mod policy;

@@ -731,6 +731,17 @@ impl PlaybackHandler {
                     camera_roots.push(root.clone());
                 }
             }
+            // Recordings made while their location could not be used
+            // (`recording::failover`): read there too, while it is there.
+            if let Some(root) = st
+                .failover_root()
+                .filter(|root| cam.is_some() && st.storage.is_ready(root))
+                .map(|root| root.join(camera_id))
+            {
+                if !camera_roots.contains(&root) {
+                    camera_roots.push(root);
+                }
+            }
             let segment_duration_ms = (st.config.recording.segment_minutes as i64) * 60_000;
             (
                 Arc::clone(&st.db),
@@ -1676,6 +1687,51 @@ mod tests {
             ]
         );
         assert!(segment_rows(&fx.db, "other").is_empty());
+    }
+
+    /// Recordings made in the failover folder (`recording::failover`) are on
+    /// the timeline beside the others, while that folder is there.
+    #[tokio::test]
+    async fn get_timeline_indexes_segments_in_the_failover_folder() {
+        let (mut config, root) = isolated_config("timeline-failover");
+        let global = PathBuf::from(&config.recording.storage_path);
+        let spare = root.join("spare");
+        config.recording.failover_path = Some(spare.to_string_lossy().into_owned());
+        config.cameras.push(camera("cam-fo"));
+        let main_seg = global
+            .join("cam-fo")
+            .join("2026-12-11")
+            .join("cam-fo_1700000000000_1_00000.mkv");
+        let spare_seg = spare
+            .join("cam-fo")
+            .join("2026-12-11")
+            .join("cam-fo_1700000060000_2_00000.mkv");
+        write_file(&main_seg, &MATROSKA_HEADER);
+        write_file(&spare_seg, &MATROSKA_HEADER);
+        let fx = fixture(config, &root);
+        let params = json!({
+            "camera_id": "cam-fo",
+            "start_ms": 1_699_999_000_000_i64,
+            "end_ms": i64::MAX,
+        });
+        let rows = fx
+            .handler
+            .dispatch("playback.get_timeline", &params)
+            .await
+            .expect("timeline");
+        let paths: Vec<&str> = rows
+            .as_array()
+            .expect("array")
+            .iter()
+            .filter_map(|row| row["path"].as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                main_seg.to_string_lossy().as_ref(),
+                spare_seg.to_string_lossy().as_ref()
+            ]
+        );
     }
 
     #[tokio::test]

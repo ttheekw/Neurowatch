@@ -11,7 +11,9 @@ before.) ``status`` prints the same once, from any terminal; ``events``
 lists recent events and, with ``--follow``, prints new ones as they happen.
 ``storage list`` shows the drives recordings can go to (disks, ZFS datasets,
 network shares) and ``storage set PATH`` records to an existing folder on one
-of them (``storage.use_folder``). NeuroWatch Cloud (``neurowatch.cloud.headless``)
+of them (``storage.use_folder``); ``storage failover [PATH|off]`` shows or sets
+the folder recording continues in while the recording folder cannot be used.
+NeuroWatch Cloud (``neurowatch.cloud.headless``)
 adds its status line, ``--link CODE --name NAME`` for ``--headless`` and the
 ``cloud`` commands.
 
@@ -35,6 +37,7 @@ from neurowatch.ipc.sync_client import IpcError, SyncIpcClient
 from neurowatch.models.camera import connection_status
 from neurowatch.models.events import END_LABELS
 from neurowatch.models.events import label as event_label
+from neurowatch.models.recording_failover import FailoverStatus
 from neurowatch.models.storage import StorageScan, describe_space, format_bytes, kind_label
 
 logger = logging.getLogger(__name__)
@@ -434,6 +437,14 @@ def _parser() -> argparse.ArgumentParser:
     choose.add_argument(
         "path", help="the folder; it must exist and NeuroWatch must be able to write to it"
     )
+    failover = storage_actions.add_parser(
+        "failover",
+        help="the failover folder recording continues in while the recording folder"
+        " cannot be used: show it, set it, or 'off'",
+    )
+    failover.add_argument(
+        "path", nargs="?", help="a folder on another drive, or 'off'; without it: the status"
+    )
     from neurowatch.cloud import headless as cloud_cli  # it imports this module
 
     cloud_cli.add_monitor_arguments(watch)
@@ -608,6 +619,30 @@ def set_folder(rpc: Rpc, path: str, say: Callable[[str], None]) -> int:
     return 0
 
 
+def failover_command(rpc: Rpc, path: str | None, say: Callable[[str], None]) -> int:
+    """Show the failover folder's status, or set it (``config.set``
+    ``recording.failover_path``; ``off`` turns it off)."""
+    if path is not None:
+        folder = "" if path.strip().lower() == "off" else os.path.abspath(os.path.expanduser(path))
+        try:
+            rpc("config.set", {"recording": {"failover_path": folder}}, _STORAGE_TIMEOUT_S)
+        except Exception as exc:
+            doing = "Cannot use that failover folder" if folder else "Cannot turn failover off"
+            say(_storage_failure(exc, doing))
+            return 1
+        say(f"Failover folder: {folder}" if folder else "Failover folder turned off")
+    try:
+        status = rpc("recording.failover_status", {}, _STORAGE_TIMEOUT_S)
+    except Exception as exc:
+        say(_storage_failure(exc))
+        return 1
+    parsed = FailoverStatus.from_json(status)
+    if parsed.configured and path is None:
+        say(f"Failover folder: {parsed.path}")
+    say(parsed.summary())
+    return 0
+
+
 def _storage_failure(exc: Exception, doing: str | None = None) -> str:
     """The backend's reason in plain words, or why it could not be asked."""
     if not isinstance(exc, IpcError):
@@ -672,6 +707,8 @@ def main(argv: list[str] | None = None, out: TextIO = sys.stdout) -> int:
         if args.command == "storage":
             if args.storage_command == "list":
                 return print_drives(rpc, say, show_all=args.all)
+            if args.storage_command == "failover":
+                return failover_command(rpc, args.path, say)
             return set_folder(rpc, args.path, say)
         result = cloud_cli.run_command(args, rpc, say)
         if result is not None:

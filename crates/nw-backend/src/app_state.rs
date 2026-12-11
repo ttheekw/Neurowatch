@@ -91,6 +91,9 @@ pub struct AppState {
     manual_recordings: Option<PathBuf>,
     /// The archive tier's mover (`recording::archive`).
     pub archive: Arc<crate::recording::archive::Archive>,
+    /// Recording locations whose cameras record to the failover folder
+    /// (`recording::failover`); empty unless one is configured.
+    pub failover: crate::recording::failover::Failover,
     /// Registry of per-camera renderer/decoder health counters, shared with
     /// active supervisors and read by the stats aggregator.
     pub stream_health: Arc<StreamHealthRegistry>,
@@ -201,6 +204,7 @@ impl AppState {
             storage_blocked: HashMap::new(),
             manual_recordings: None,
             archive: Arc::default(),
+            failover: crate::recording::failover::Failover::default(),
             stream_health: Arc::new(StreamHealthRegistry::new()),
             streams,
             headless: false,
@@ -269,7 +273,7 @@ impl AppState {
     pub fn start_manual_recording(&mut self, cam: &CameraConfig) -> Result<PathBuf, String> {
         let storage_dir = self.local_recording_output_dir(cam);
         let root = self.camera_storage_root(cam);
-        self.prepare_recording_dir(&root, &storage_dir)?;
+        let storage_dir = self.prepare_recording_dir(&root, &storage_dir)?;
         self.recording.start(cam.id.clone(), storage_dir.clone());
         if let Some(path) = &self.manual_recordings {
             crate::recording::manual::remember(path, &cam.id);
@@ -336,7 +340,7 @@ impl AppState {
             let storage_dir = self.global_recording_output_dir(cam);
             let root = self.global_storage_root();
             match self.prepare_recording_dir(&root, &storage_dir) {
-                Ok(()) => self
+                Ok(storage_dir) => self
                     .recording
                     .start_global_all_local(cam.id.clone(), storage_dir),
                 Err(reason) => {
@@ -368,6 +372,9 @@ impl AppState {
             cloud: self.keyframe_sink.clone(),
         }));
         self.recording_unsupported.remove(&cam.id);
+        // A recording that started before its location failed over (or came
+        // back) records in the right folder from now on.
+        self.route_recording(cam);
         // Last check before the ingest is given a folder (manual recordings
         // included): the location's cached readiness, kept current by
         // `run_storage_checks`.
@@ -1219,6 +1226,7 @@ impl AppState {
                 anyhow::bail!("{reason}");
             }
         }
+        let failover = self.failover_change(value, archive.as_ref())?;
         let local_all_before = self.config.recording.local_all_cameras;
         let storage_before = self.config.recording.storage_path.clone();
         if let Some(s) = value.at("site_name").as_str() {
@@ -1335,6 +1343,9 @@ impl AppState {
         let local_all_after = self.config.recording.local_all_cameras;
         let cams = self.config.cameras.clone();
         let mut restart: HashSet<CameraId> = HashSet::new();
+        if let Some(failover) = failover {
+            restart.extend(self.set_failover(failover));
+        }
         if storage_before != self.config.recording.storage_path {
             restart.extend(self.move_recordings(&expand_user_path(&storage_before)));
         }
@@ -1353,6 +1364,102 @@ impl AppState {
         self.save_config()
     }
 
+    /// The failover folder a `config.set` asks for (`recording.failover_path`;
+    /// `""` or `null` turns it off): `None` when it does not change it,
+    /// `Some(None)` to turn it off. A new folder must be a full path outside
+    /// every recording location and the archive, and is created and marked
+    /// now (`storage_guard::claim`) so that recordings never go to an
+    /// unmounted drive's empty mount point later.
+    fn failover_change(
+        &mut self,
+        value: &serde_json::Value,
+        archive: Option<&crate::config::ArchiveConfig>,
+    ) -> anyhow::Result<Option<Option<String>>> {
+        let recording = value.get("recording").filter(|v| v.is_object());
+        let current = self
+            .config
+            .recording
+            .failover_path
+            .clone()
+            .filter(|path| !path.trim().is_empty());
+        let storage_path = recording
+            .and_then(|rec| rec.get("storage_path"))
+            .and_then(serde_json::Value::as_str);
+        let wanted = match recording.and_then(|rec| rec.get("failover_path")) {
+            None => None,
+            Some(serde_json::Value::Null) => Some(None),
+            Some(value) => {
+                let path = value
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("the failover folder is a folder's path"))?
+                    .trim();
+                Some((!path.is_empty()).then(|| path.to_owned()))
+            }
+        };
+        let changed = wanted.as_ref().filter(|wanted| **wanted != current);
+        // The folder that will be in use, checked when it or what it must
+        // stay outside of changes.
+        let next = changed.cloned().unwrap_or_else(|| current.clone());
+        if let Some(path) = &next {
+            let moved = storage_path.is_some_and(|path| path != self.config.recording.storage_path)
+                || archive.is_some_and(|archive| *archive != self.config.recording.archive);
+            if changed.is_some() || moved {
+                let root = expand_user_path(path);
+                if !root.is_absolute() {
+                    anyhow::bail!("the failover folder must be a full path");
+                }
+                if let Some(reason) = self.failover_overlap(&root, storage_path, archive) {
+                    anyhow::bail!("{reason}");
+                }
+                if changed.is_some() {
+                    self.check_storage_now(&root).map_err(|reason| {
+                        anyhow::anyhow!("cannot use the failover folder: {reason}")
+                    })?;
+                }
+            }
+        }
+        Ok(changed.cloned())
+    }
+
+    /// Use `path` as the failover folder from now on (`None`: off). Recordings
+    /// in the old one go back to their locations; cameras that could not
+    /// record may now. Returns the cameras to restart.
+    fn set_failover(&mut self, path: Option<String>) -> Vec<CameraId> {
+        let old = self.failover_root();
+        self.config.recording.failover_path = path;
+        self.failover.clear();
+        let mut restart = Vec::new();
+        for cam in self.config.cameras.clone() {
+            let in_old = old.as_ref().is_some_and(|old| {
+                self.recording
+                    .recording_storage_path(&cam.id)
+                    .is_some_and(|path| path.starts_with(old))
+            });
+            if in_old {
+                let main = self.main_root_of(&cam);
+                let dir = main.join(&cam.id).join(current_local_date_stamp());
+                match self.prepare_recording_dir(&main, &dir) {
+                    Ok(to) => {
+                        if let Some(old) = &old {
+                            self.recording.relocate(&cam.id, old, to);
+                        }
+                    }
+                    Err(reason) => {
+                        tracing::warn!(cam_id = %cam.id, reason = %reason, "Recording stays in the previous failover folder: its location cannot be used");
+                    }
+                }
+            }
+            if in_old || self.storage_blocked.contains_key(&cam.id) {
+                restart.push(cam.id.clone());
+            }
+        }
+        match self.failover_root() {
+            Some(root) => tracing::info!(failover = %root.display(), "Failover folder set"),
+            None => tracing::info!("Failover folder off"),
+        }
+        restart
+    }
+
     /// The recording location moved away from `old_base`: recordings that
     /// were written there continue in the new location. Cameras with their
     /// own folder keep it. Returns the cameras whose recording moved; their
@@ -1369,14 +1476,17 @@ impl AppState {
             }
             let to = self.global_recording_output_dir(&cam);
             let root = self.global_storage_root();
-            if let Err(reason) = self.prepare_recording_dir(&root, &to) {
-                tracing::warn!(
-                    cam_id = %cam.id,
-                    reason = %reason,
-                    "Cannot record in the new location; recording stays in the old location"
-                );
-                continue;
-            }
+            let to = match self.prepare_recording_dir(&root, &to) {
+                Ok(to) => to,
+                Err(reason) => {
+                    tracing::warn!(
+                        cam_id = %cam.id,
+                        reason = %reason,
+                        "Cannot record in the new location; recording stays in the old location"
+                    );
+                    continue;
+                }
+            };
             if self.recording.relocate(&cam.id, old_base, to) {
                 moved.push(cam.id.clone());
             }
@@ -1422,14 +1532,183 @@ impl AppState {
         }
     }
 
-    /// The recording location a recording folder of `cam` lies in.
-    fn storage_root_of(&self, cam: &CameraConfig, path: &Path) -> PathBuf {
+    /// The recording location a recording folder of `cam` lies in (the
+    /// failover folder for one in it).
+    pub(crate) fn storage_root_of(&self, cam: &CameraConfig, path: &Path) -> PathBuf {
         let own = self.camera_storage_root(cam);
         if path.starts_with(&own) {
-            own
-        } else {
-            self.global_storage_root()
+            return own;
         }
+        match self.failover_root() {
+            Some(failover) if path.starts_with(&failover) => failover,
+            _ => self.global_storage_root(),
+        }
+    }
+
+    /// The failover folder (`recording.failover_path`, `crate::recording::failover`),
+    /// when one is set and it overlaps no recording location and not the
+    /// archive. `None`: failover is off and nothing about it runs.
+    pub fn failover_root(&self) -> Option<PathBuf> {
+        let raw = self.config.recording.failover_path.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let root = expand_user_path(raw);
+        let overlapping = self.failover_overlap(&root, None, None);
+        if let Some(reason) = &overlapping {
+            tracing::debug!(failover = %root.display(), reason = %reason, "Failover folder not used");
+        }
+        overlapping.is_none().then_some(root)
+    }
+
+    /// Why `failover` cannot be the failover folder: it overlaps a recording
+    /// location or the archive. `storage_path` / `archive` stand in for the
+    /// configured ones (a settings change being checked).
+    pub fn failover_overlap(
+        &self,
+        failover: &Path,
+        storage_path: Option<&str>,
+        archive: Option<&crate::config::ArchiveConfig>,
+    ) -> Option<String> {
+        let mut roots =
+            vec![storage_path.map_or_else(|| self.global_storage_root(), expand_user_path)];
+        roots.extend(self.config.cameras.iter().filter_map(|cam| {
+            cam.recording
+                .local
+                .storage_path
+                .as_deref()
+                .filter(|path| !path.trim().is_empty())
+                .map(expand_user_path)
+        }));
+        if let Some(root) = roots
+            .iter()
+            .find(|root| crate::recording::failover::overlaps(failover, root))
+        {
+            return Some(format!(
+                "the failover folder must be outside the recording folder {}",
+                root.display()
+            ));
+        }
+        let archive = archive.unwrap_or(&self.config.recording.archive);
+        let archive_root = expand_user_path(&archive.path);
+        (archive.enabled
+            && !archive.path.trim().is_empty()
+            && crate::recording::failover::overlaps(failover, &archive_root))
+        .then(|| {
+            format!(
+                "the failover folder must be outside the archive folder {}",
+                archive_root.display()
+            )
+        })
+    }
+
+    /// Whether cameras recording to `root` can record now: `root` is there,
+    /// or its cameras record to the failover folder and that is there. Cached
+    /// results only (no file-system access).
+    pub fn location_ready(&self, root: &Path) -> bool {
+        self.storage.is_ready(root)
+            || (self.failover.is_active(root)
+                && self
+                    .failover_root()
+                    .is_some_and(|failover| self.storage.is_ready(&failover)))
+    }
+
+    /// The location `cam`'s recording belongs to when nothing fails: the
+    /// global one when it records as one of all cameras, else its own.
+    fn main_root_of(&self, cam: &CameraConfig) -> PathBuf {
+        if self.recording.records_as_one_of_all(&cam.id) {
+            self.global_storage_root()
+        } else {
+            self.camera_storage_root(cam)
+        }
+    }
+
+    /// A recording already under way whose folder is on the wrong side of its
+    /// location's failover (it failed over, or came back since it started)
+    /// is pointed at the right folder. Nothing when failover is off.
+    fn route_recording(&mut self, cam: &CameraConfig) {
+        let Some(failover) = self.failover_root() else {
+            return;
+        };
+        let Some(path) = self.recording.recording_storage_path(&cam.id).cloned() else {
+            return;
+        };
+        let main = self.main_root_of(cam);
+        let on_failover = path.starts_with(&failover);
+        if on_failover == self.failover.is_active(&main) {
+            return;
+        }
+        let from = if on_failover {
+            failover.clone()
+        } else {
+            self.storage_root_of(cam, &path)
+        };
+        let dir = main.join(&cam.id).join(current_local_date_stamp());
+        match self.prepare_recording_dir(&main, &dir) {
+            Ok(target) if !target.starts_with(&from) => {
+                if self.recording.relocate(&cam.id, &from, target.clone()) {
+                    tracing::info!(cam_id = %cam.id, to = %target.display(), "Recording continues in another folder");
+                }
+            }
+            Ok(_) => {}
+            // Left as it is: the readiness check in `restart_ingest` decides.
+            Err(reason) => {
+                tracing::debug!(cam_id = %cam.id, reason = %reason, "Recording not moved");
+            }
+        }
+    }
+
+    /// `root` could not be used and the failover folder could: its cameras
+    /// record there from now on.
+    fn fail_over(&mut self, root: &Path, reason: String) {
+        let now_ms = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+        if self.failover.activate(root, reason.clone(), now_ms) {
+            tracing::warn!(
+                storage = %root.display(),
+                reason = %reason,
+                "Recording location cannot be used; recording continues in the failover folder"
+            );
+        }
+    }
+
+    /// Apply a periodic failover check (`storage_guard::watch`): the
+    /// locations whose cameras must restart to record in their new folder.
+    pub fn apply_failover_check(
+        &mut self,
+        judged: Option<&crate::recording::failover::Judged>,
+    ) -> Vec<PathBuf> {
+        use crate::recording::failover::Switch;
+        // A check that began before failover was turned off counts as off.
+        let (Some(judged), Some(failover)) = (judged, self.failover_root()) else {
+            // Failover is off (or its folder overlaps a location now).
+            let was = self.failover.clear();
+            for root in &was {
+                tracing::info!(storage = %root.display(), "Failover is off; recording goes back to its location");
+            }
+            return was;
+        };
+        let now_ms = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+        let switched = self
+            .failover
+            .observe(judged, std::time::Instant::now(), now_ms);
+        switched
+            .into_iter()
+            .map(|(root, switch)| {
+                match switch {
+                    Switch::Over => tracing::warn!(
+                        storage = %root.display(),
+                        failover = %failover.display(),
+                        reason = %self.failover.active().find(|(path, _)| **path == root).map(|(_, a)| a.reason.as_str()).unwrap_or_default(),
+                        "Recording location cannot be used; recording continues in the failover folder"
+                    ),
+                    Switch::Back => tracing::info!(
+                        storage = %root.display(),
+                        "Recording location can be used again; recording goes back there"
+                    ),
+                }
+                root
+            })
+            .collect()
     }
 
     /// Why `cam` is not recording although asked to: its recording location
@@ -1443,10 +1722,17 @@ impl AppState {
     /// already known to be missing is not checked again here: the periodic
     /// check (`run_storage_checks`) notices when it is back.
     pub fn ensure_storage(&mut self, root: &Path) -> Result<(), String> {
-        use crate::storage_guard::{bounded, Readiness};
+        use crate::storage_guard::Readiness;
         if let Some(Readiness::Missing(reason)) = self.storage.status(root) {
             return Err(reason);
         }
+        self.check_storage_now(root)
+    }
+
+    /// [`Self::ensure_storage`] without trusting an earlier "missing": checks
+    /// `root` now (at most `storage_guard::CHECK_TIMEOUT`).
+    pub fn check_storage_now(&mut self, root: &Path) -> Result<(), String> {
+        use crate::storage_guard::{bounded, Readiness};
         let key = root.to_string_lossy().into_owned();
         let expected = self.config.recording.storage_ids.get(&key).cloned();
         let result = bounded(root, expected.as_deref(), &self.storage);
@@ -1470,8 +1756,53 @@ impl AppState {
     }
 
     /// Create a recording folder `dir` under the location `root`, only while
-    /// `root` is really there (never on an empty mount point).
-    pub fn prepare_recording_dir(&mut self, root: &Path, dir: &Path) -> Result<(), String> {
+    /// `root` is really there (never on an empty mount point); the folder to
+    /// record into. With a failover folder (`crate::recording::failover`),
+    /// the same folder under it while `root` is failed over, or when `root`
+    /// cannot be prepared and the failover folder can. Without one, exactly
+    /// `dir` or why not.
+    pub fn prepare_recording_dir(&mut self, root: &Path, dir: &Path) -> Result<PathBuf, String> {
+        let spare = self
+            .failover_root()
+            .and_then(|failover| Some((dir.strip_prefix(root).ok()?.to_path_buf(), failover)))
+            .map(|(relative, failover)| (failover.join(relative), failover));
+        let Some((spare, failover)) = spare else {
+            self.prepare_dir_in(root, dir)?;
+            return Ok(dir.to_path_buf());
+        };
+        if self.failover.is_active(root) {
+            return match self.prepare_dir_in(&failover, &spare) {
+                Ok(()) => Ok(spare),
+                // The failover folder cannot be used: the location itself, if
+                // it can be (as without a failover folder).
+                Err(spare_reason) => match self.prepare_dir_in(root, dir) {
+                    Ok(()) => {
+                        if self.failover.deactivate(root) {
+                            tracing::info!(storage = %root.display(), reason = %spare_reason, "The failover folder cannot be used; recording goes back to its location");
+                        }
+                        Ok(dir.to_path_buf())
+                    }
+                    Err(reason) => Err(format!(
+                        "{reason}; the failover folder cannot be used either: {spare_reason}"
+                    )),
+                },
+            };
+        }
+        match self.prepare_dir_in(root, dir) {
+            Ok(()) => Ok(dir.to_path_buf()),
+            Err(reason) => match self.prepare_dir_in(&failover, &spare) {
+                Ok(()) => {
+                    self.fail_over(root, reason);
+                    Ok(spare)
+                }
+                Err(spare_reason) => Err(format!(
+                    "{reason}; the failover folder cannot be used either: {spare_reason}"
+                )),
+            },
+        }
+    }
+
+    fn prepare_dir_in(&mut self, root: &Path, dir: &Path) -> Result<(), String> {
         self.ensure_storage(root)?;
         std::fs::create_dir_all(dir)
             .map_err(|error| format!("cannot create {}: {error}", dir.display()))
@@ -1500,7 +1831,7 @@ impl AppState {
             // recorded to: no restart loop while it stays missing.
             let wanted = enabled
                 && mode != nw_core::camera::RecordingMode::Off
-                && self.storage.is_ready(&self.automatic_storage_root(&cam));
+                && self.location_ready(&self.automatic_storage_root(&cam));
             if wanted != self.recording.wants_recording(&cam.id) {
                 if !wanted {
                     self.recording.pause_automatic(&cam.id);
@@ -1576,7 +1907,7 @@ impl AppState {
                 let storage_dir = self.global_recording_output_dir(cam);
                 let root = self.global_storage_root();
                 match self.prepare_recording_dir(&root, &storage_dir) {
-                    Ok(()) => self
+                    Ok(storage_dir) => self
                         .recording
                         .start_global_all_local(cam.id.clone(), storage_dir),
                     Err(reason) => {
@@ -1591,7 +1922,7 @@ impl AppState {
         let storage_dir = self.local_recording_output_dir(cam);
         let root = self.camera_storage_root(cam);
         match self.prepare_recording_dir(&root, &storage_dir) {
-            Ok(()) => self
+            Ok(storage_dir) => self
                 .recording
                 .start_configured_local(cam.id.clone(), storage_dir),
             Err(reason) => {
@@ -2729,3 +3060,7 @@ mod tests {
 #[cfg(test)]
 #[path = "recording/qualification.rs"]
 mod recording_qualification;
+
+#[cfg(test)]
+#[path = "recording/failover_tests.rs"]
+mod failover_tests;
