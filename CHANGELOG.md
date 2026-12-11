@@ -113,6 +113,16 @@ Two-step sign-in for local accounts.
 - **Fixed: a masked camera showed a green picture with hardware decoding.**
   The masks are now applied to a copy of each decoded picture, so the camera
   keeps its colours in live view, snapshots and recordings.
+- **Fixed: the playback timeline showed thin gaps in continuous recordings.**
+  For a camera whose video carries no frame timing, each recording file's end
+  was stored one picture short of where the next file starts (40 ms at 25 fps),
+  so **Playback** drew a small gap at every segment boundary. No video was
+  missing: the files follow each other without a break. Each file now ends
+  where the next file of the same recording starts when the hole is about
+  one frame (up to 1.5 times the spacing of the file's last pictures).
+  Recordings made before this fix lose the gaps as the recorder rescans its
+  recording folders. Pictures lost at a boundary, even two at 25 fps, still
+  show as a gap.
 
 ## 0.2.4 (2026-12-05)
 
