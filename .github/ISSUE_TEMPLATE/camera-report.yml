@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for testing a camera. Reports go into the tested camera list in [docs/onvif.md](https://github.com/ttheekw/Neurowatch/blob/main/docs/onvif.md#tested-cameras), copied as you give them, with your GitHub name and a link to this report.
+        Thanks for testing a camera. Reports go into the tested camera list in [docs/onvif.md](https://github.com/ttheekw/Neurowatch/blob/main/docs/onvif.md#tested-cameras), copied as you give them. The list shows your GitHub name and a link to this report only if you tick "Show my GitHub name next to this camera in the list" at the end of the form; otherwise it says Anonymous and does not link here. This report is a public issue, so it shows your GitHub name either way.
 
         Test with a published NeuroWatch release. For each item, choose **Works**, **Does not work** or **Not tried**. "Not tried" is fine: a camera without PTZ or a speaker leaves those items not tried.
 
@@ -185,3 +185,11 @@ body:
     attributes:
       label: Notes
       description: Stream codecs and sizes, settings you had to change in the camera (for example turning on ONVIF or creating an ONVIF user), and any error message, word for word.
+  - type: checkboxes
+    id: show-name
+    attributes:
+      label: Your name in the tested camera list
+      description: Left unticked, the list says Anonymous and does not link to this report.
+      options:
+        - label: Show my GitHub name next to this camera in the list
+          required: false
