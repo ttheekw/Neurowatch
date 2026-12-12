@@ -108,6 +108,16 @@ def test_the_windows_only_tests_exist() -> None:
     )
 
 
+def test_windows_runs_the_token_files_access_list_test() -> None:
+    """The local connection token file's owner-only access list is Windows code: its test
+    runs only in the Windows job."""
+    assert "ipc::token" in _job("core-windows")
+    token = (ROOT / "crates/nw-backend/src/ipc/token.rs").read_text()
+    assert re.search(
+        r"#\[cfg\(windows\)\]\s*#\[test\]\s*fn on_windows_only_the_current_user_is_allowed", token
+    )
+
+
 def test_the_fake_cloud_is_held_to_the_shared_fixtures() -> None:
     text = (CORE / "test_fakecloud.py").read_text()
     for fixture in ("node-auth-v1.json", "enrollment-v1.json"):
