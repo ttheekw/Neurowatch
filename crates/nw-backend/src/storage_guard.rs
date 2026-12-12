@@ -25,7 +25,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The marker file at the top of a recording location.
@@ -239,25 +239,39 @@ pub(crate) fn bounded_run<T: Send + 'static>(
     if !guard.begin(root) {
         return Err(format!("{} is not responding", root.display()));
     }
+    let running = Running {
+        in_flight: Arc::clone(&guard.in_flight),
+        root: root.to_path_buf(),
+    };
     let (done, wait) = std::sync::mpsc::channel();
-    let path = root.to_path_buf();
     let spawned = std::thread::Builder::new()
         .name("storage-check".into())
         .spawn(move || {
-            let _ = done.send(operation(&path));
+            let result = operation(&running.root);
+            // Ended before the result is sent: the caller may check again at once.
+            drop(running);
+            let _ = done.send(result);
         });
     if spawned.is_err() {
-        guard.end(root);
         return Err("cannot check the recording location".into());
     }
-    match wait.recv_timeout(CHECK_TIMEOUT) {
-        Ok(result) => {
-            guard.end(root);
-            result
-        }
-        // The thread ends the check when (if) the file system answers; until
-        // then this location stays "not responding".
-        Err(_) => Err(format!("{} is not responding", root.display())),
+    // After a timeout the thread still ends the check when (if) the file
+    // system answers; until then this location stays "not responding".
+    wait.recv_timeout(CHECK_TIMEOUT)
+        .unwrap_or_else(|_| Err(format!("{} is not responding", root.display())))
+}
+
+/// A check that is running (`StorageGuard::in_flight`): it ends when this is
+/// dropped, on the check's own thread, however late that is and also when the
+/// check panicked or its thread could not start.
+struct Running {
+    in_flight: Arc<Mutex<HashSet<PathBuf>>>,
+    root: PathBuf,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        StorageGuard::lock(&self.in_flight).remove(&self.root);
     }
 }
 
@@ -265,7 +279,7 @@ pub(crate) fn bounded_run<T: Send + 'static>(
 #[derive(Default)]
 pub struct StorageGuard {
     status: Mutex<HashMap<PathBuf, Readiness>>,
-    in_flight: Mutex<HashSet<PathBuf>>,
+    in_flight: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 impl StorageGuard {
@@ -308,6 +322,7 @@ impl StorageGuard {
         Self::lock(&self.in_flight).insert(root.to_path_buf())
     }
 
+    #[cfg(test)]
     fn end(&self, root: &Path) {
         Self::lock(&self.in_flight).remove(root);
     }
@@ -711,6 +726,45 @@ mod tests {
             "done"
         );
         assert!(guard.begin(root), "a finished check frees the location");
+    }
+
+    /// The next check of `root` that is not turned away, within 5 s.
+    fn answers_again(guard: &StorageGuard, root: &Path) -> Result<String, String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let result = bounded_with(root, guard, |_| Ok("answers".into()));
+            if result.is_ok() || std::time::Instant::now() >= deadline {
+                return result;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A drive busy for a few seconds (2026-12-12: a build on the same disk)
+    /// read "not responding" until the recorder was restarted.
+    #[test]
+    fn a_location_that_answers_late_is_checked_again() {
+        let guard = StorageGuard::default();
+        let root = Path::new("/srv/busy-drive");
+        let (release, hung) = std::sync::mpsc::channel::<()>();
+        let late = bounded_with(root, &guard, move |_| {
+            let _ = hung.recv();
+            Ok("late".into())
+        });
+        assert!(late.unwrap_err().contains("not responding"));
+        // Still hung: no second check is started on top of it.
+        let error = bounded_with(root, &guard, |_| Ok("started".into())).unwrap_err();
+        assert!(error.contains("not responding"), "{error}");
+        release.send(()).unwrap();
+        assert_eq!(answers_again(&guard, root).unwrap(), "answers");
+    }
+
+    #[test]
+    fn a_check_that_panics_frees_the_location() {
+        let guard = StorageGuard::default();
+        let root = Path::new("/srv/panics");
+        assert!(bounded_with(root, &guard, |_| panic!("the check broke")).is_err());
+        assert_eq!(answers_again(&guard, root).unwrap(), "answers");
     }
 
     #[tokio::test]

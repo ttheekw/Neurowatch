@@ -7,6 +7,13 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Fixed: a recording drive that was slow for a moment stopped recording until
+  a restart.** When a recording drive took longer than 3 seconds to answer
+  NeuroWatch's regular check (a very busy disk, or a network share that hung),
+  it was reported as **not responding** and stayed so after it had recovered:
+  its cameras did not record again until the recorder was restarted. With a
+  failover folder, recording stayed there. Now the drive is checked again once
+  it answers, and recording there resumes by itself.
 - **Failover recording folder.** Recording can continue when the recording
   drive fails. **Settings → Recording → Failover Folder** (or
   `neurowatch storage failover PATH` on a headless recorder) names a second
