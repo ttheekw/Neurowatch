@@ -18,6 +18,9 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   with known vulnerabilities, which came with its MQTT library. NeuroWatch did
   not check certificates with it: TLS connections, MQTT included, already used a
   fixed version.
+- Security: `serde_json` 1.0.157, which reads NeuroWatch's settings and
+  messages, fixes three known vulnerabilities (RUSTSEC-2026-0649, -0650 and
+  -0659). The recorder did not use the features behind them.
 - **Failover recording folder.** Recording can continue when the recording
   drive fails. **Settings → Recording → Failover Folder** (or
   `neurowatch storage failover PATH` on a headless recorder) names a second
