@@ -14,6 +14,10 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   its cameras did not record again until the recorder was restarted. With a
   failover folder, recording stayed there. Now the drive is checked again once
   it answers, and recording there resumes by itself.
+- Security: the recorder no longer includes an old `rustls-webpki` (0.102.8)
+  with known vulnerabilities, which came with its MQTT library. NeuroWatch did
+  not check certificates with it: TLS connections, MQTT included, already used a
+  fixed version.
 - **Failover recording folder.** Recording can continue when the recording
   drive fails. **Settings → Recording → Failover Folder** (or
   `neurowatch storage failover PATH` on a headless recorder) names a second

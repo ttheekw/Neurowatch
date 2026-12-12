@@ -11,8 +11,13 @@ members  = [
     "crates/nw-backup-client",
     "crates/nw-api",
 ]
-# Vendored, patched LiveKit crate (see [patch] below): not a member.
-exclude = ["third_party/webrtc-sys", "third_party/libwebrtc", "third_party/webrtc-sys-build"]
+# Vendored, patched crates (see [patch] below): not members.
+exclude = [
+    "third_party/webrtc-sys",
+    "third_party/libwebrtc",
+    "third_party/webrtc-sys-build",
+    "third_party/rumqttc",
+]
 
 [workspace.package]
 version      = "0.2.4"
@@ -92,3 +97,8 @@ libwebrtc = { path = "third_party/libwebrtc" }
 # The build helper that unpacks LiveKit's prebuilt libwebrtc, with a current
 # `zip` (third_party/webrtc-sys-build/README.md).
 webrtc-sys-build = { path = "third_party/webrtc-sys-build" }
+
+# The MQTT client with a rustls-webpki that has its security fixes
+# (third_party/rumqttc/README.md).
+[patch.crates-io]
+rumqttc = { path = "third_party/rumqttc" }
