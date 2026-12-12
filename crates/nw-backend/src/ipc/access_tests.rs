@@ -408,3 +408,72 @@ async fn security_an_operator_verifies_only_in_the_default_folder() {
     assert_eq!(checked["result"]["status"], "unsigned", "{checked}");
     teardown(&state, &path).await;
 }
+
+#[tokio::test]
+async fn security_floor_plans_are_changed_by_admins_and_shown_per_camera() {
+    use base64::Engine as _;
+    let (state, handler, path) = security_handler("floor-plans");
+    // The plans folder sits beside the config: give this test its own.
+    let root = std::env::temp_dir().join(format!("nw-floor-access-{}", uuid::Uuid::new_v4()));
+    state.write().await.config_path = root.join("config.json");
+    let admin = security_login(&handler, "admin").await;
+    let viewer = security_login(&handler, "viewer").await;
+    let operator = security_login(&handler, "operator").await;
+    let image =
+        base64::engine::general_purpose::STANDARD.encode(crate::floor_plans::tests::png(64, 32));
+    let add = json!({"name": "Ground", "image_b64": image});
+    for token in [&viewer, &operator] {
+        let refused = security_call(&handler, token, "floor_plans.add", add.clone()).await;
+        assert_eq!(refused["error"]["code"], NOT_ALLOWED, "{refused}");
+    }
+    let mut ids = Vec::new();
+    for (name, camera) in [("Shared", "cam-1"), ("Other", "cam-2")] {
+        let plan = security_call(
+            &handler,
+            &admin,
+            "floor_plans.add",
+            json!({"name": name, "image_b64": image}),
+        )
+        .await;
+        let id = plan["result"]["id"].as_str().unwrap().to_owned();
+        let markers = json!({"id": id, "markers": [{"camera_id": camera, "x": 0.5, "y": 0.5}]});
+        let placed = security_call(&handler, &admin, "floor_plans.update", markers.clone()).await;
+        assert!(placed.get("result").is_some(), "{placed}");
+        let refused = security_call(&handler, &operator, "floor_plans.update", markers).await;
+        assert_eq!(refused["error"]["code"], NOT_ALLOWED);
+        ids.push(id);
+    }
+    let listed = security_call(&handler, &viewer, "floor_plans.list", json!({})).await;
+    let plans = listed["result"]["plans"].as_array().unwrap();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0]["name"], "Shared");
+    let own = security_call(
+        &handler,
+        &viewer,
+        "floor_plans.image",
+        json!({"id": ids[0]}),
+    )
+    .await;
+    assert!(own["result"]["data_b64"].is_string(), "{own}");
+    let other = security_call(
+        &handler,
+        &viewer,
+        "floor_plans.image",
+        json!({"id": ids[1]}),
+    )
+    .await;
+    assert_eq!(other["error"]["code"], NOT_ALLOWED);
+    assert!(other.get("result").is_none());
+    let removed = security_call(
+        &handler,
+        &viewer,
+        "floor_plans.remove",
+        json!({"id": ids[0]}),
+    )
+    .await;
+    assert_eq!(removed["error"]["code"], NOT_ALLOWED);
+    let everything = security_call(&handler, &admin, "floor_plans.list", json!({})).await;
+    assert_eq!(everything["result"]["plans"].as_array().unwrap().len(), 2);
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_file(path);
+}

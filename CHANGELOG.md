@@ -64,6 +64,16 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   Foundation encoder may run on the CPU. On a computer without a hardware
   encoder that works, the camera is shown live as before and its recording
   says why it fails.
+- **Floor plans.** A new **Floor plans** tab shows pictures of your site with
+  your cameras placed on them. An administrator adds a plan (a PNG or JPEG
+  image of up to 5 MB) with **Add plan…**, then uses **Place cameras** to
+  place each camera with a click, drag it to move it and right-click it to set
+  the direction it faces. Click a camera on a plan to watch it live, on its
+  own. Cameras show whether they are online and recording, and a ring while
+  something is going on. Plans are stored by the recorder, so every desktop
+  app connected to it shows them; viewers and operators see them without
+  changing them, and users limited to some cameras see only those. See
+  [Floor plans](docs/floor-plans.md).
 - **Choose a USB camera from a list.** In **Add Camera → Stream URLs**, the
   **USB camera…** button beside **Main URL** lists the USB cameras plugged into
   this computer; choosing one fills in its address. A camera already added shows

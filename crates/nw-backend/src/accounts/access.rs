@@ -62,6 +62,9 @@ pub fn required_role(method: &str) -> Role {
         "recording.list_segments",
         "recording.policy_status",
         "alerts.desktop",
+        // Floor plans are seen by viewers; adding and changing them is admin.
+        "floor_plans.list",
+        "floor_plans.image",
         "accounts.me",
         "auth.change_password",
         // A user's own two-step sign-in (`accounts.reset_two_step`, for
@@ -150,6 +153,13 @@ pub fn check_cameras(session: &Session, method: &str, params: &mut Value) -> Res
         }
     }
     Ok(())
+}
+
+/// An item that names one camera, kept only for that camera's users.
+fn keep_camera(session: &Session, item: &Value) -> bool {
+    item.get("camera_id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| session.sees(id))
 }
 
 fn keep_event(session: &Session, event: &Value) -> bool {
@@ -269,6 +279,31 @@ pub fn filter_result(session: &Session, method: &str, mut result: Value) -> Resu
         "alerts.desktop" => {
             if let Some(list) = result.get_mut("alerts").and_then(Value::as_array_mut) {
                 list.retain(|alert| keep_event(session, alert));
+            }
+        }
+        // Only plans holding one of the user's cameras, with only those.
+        "floor_plans.list" => {
+            if let Some(plans) = result.get_mut("plans").and_then(Value::as_array_mut) {
+                for plan in plans.iter_mut() {
+                    if let Some(markers) = plan.get_mut("markers").and_then(Value::as_array_mut) {
+                        markers.retain(|marker| keep_camera(session, marker));
+                    }
+                }
+                plans.retain(|plan| {
+                    plan.get("markers")
+                        .and_then(Value::as_array)
+                        .is_some_and(|markers| !markers.is_empty())
+                });
+            }
+        }
+        "floor_plans.image" => {
+            let ids = result.get_mut("camera_ids").and_then(Value::as_array_mut);
+            let Some(ids) = ids else {
+                return Err("you may not see this floor plan".into());
+            };
+            ids.retain(|id| id.as_str().is_some_and(|id| session.sees(id)));
+            if ids.is_empty() {
+                return Err("you may not see this floor plan".into());
             }
         }
         _ => {}
@@ -467,5 +502,52 @@ mod tests {
             filter_result(&everyone, "camera.list", json!([{"id": "cam-2"}])).unwrap(),
             json!([{"id": "cam-2"}])
         );
+    }
+
+    #[test]
+    fn floor_plans_are_seen_by_viewers_changed_by_admins_and_limited_to_the_users_cameras() {
+        for viewer in ["floor_plans.list", "floor_plans.image"] {
+            assert_eq!(required_role(viewer), Role::Viewer, "{viewer}");
+            assert!(!open(viewer), "{viewer}");
+        }
+        for admin in [
+            "floor_plans.add",
+            "floor_plans.update",
+            "floor_plans.remove",
+        ] {
+            assert_eq!(required_role(admin), Role::Admin, "{admin}");
+        }
+        let plans = json!({"plans": [
+            {"id": "p1", "markers": [{"camera_id": "cam-1", "x": 0.1, "y": 0.1},
+                                     {"camera_id": "cam-2", "x": 0.2, "y": 0.2}]},
+            {"id": "p2", "markers": [{"camera_id": "cam-2", "x": 0.3, "y": 0.3}]},
+            {"id": "p3", "markers": []}
+        ]});
+        let session = limited();
+        let shown = filter_result(&session, "floor_plans.list", plans.clone()).unwrap();
+        assert_eq!(
+            shown,
+            json!({"plans": [{"id": "p1", "markers": [{"camera_id": "cam-1", "x": 0.1, "y": 0.1}]}]})
+        );
+        let unlimited = Session {
+            cameras: vec![],
+            ..limited()
+        };
+        assert_eq!(
+            filter_result(&unlimited, "floor_plans.list", plans.clone()).unwrap(),
+            plans
+        );
+        let image = |ids: Value| json!({"id": "p1", "data_b64": "AAAA", "camera_ids": ids});
+        let mine = filter_result(
+            &session,
+            "floor_plans.image",
+            image(json!(["cam-1", "cam-2"])),
+        );
+        assert_eq!(mine.unwrap()["camera_ids"], json!(["cam-1"]));
+        for hidden in [json!(["cam-2"]), json!([])] {
+            assert!(filter_result(&session, "floor_plans.image", image(hidden)).is_err());
+        }
+        let no_ids = json!({"id": "p1", "data_b64": "AAAA"});
+        assert!(filter_result(&session, "floor_plans.image", no_ids).is_err());
     }
 }

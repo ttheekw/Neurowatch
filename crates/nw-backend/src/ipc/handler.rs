@@ -47,6 +47,7 @@ pub struct RpcHandler {
     plugins: super::plugins_handler::PluginsHandler,
     accounts: super::accounts_handler::AccountsHandler,
     audit: super::audit_handler::AuditHandler,
+    floor_plans: super::floor_plans_handler::FloorPlansHandler,
     events: EventsHandler,
     viewer: ViewerHandler,
     viewer_manager: Arc<ViewerManager>,
@@ -150,6 +151,7 @@ impl RpcHandler {
         let plugins = super::plugins_handler::PluginsHandler::new(Arc::clone(&state));
         let accounts = super::accounts_handler::AccountsHandler::new(Arc::clone(&state));
         let audit = super::audit_handler::AuditHandler::new(Arc::clone(&state));
+        let floor_plans = super::floor_plans_handler::FloorPlansHandler::new(Arc::clone(&state));
         let events = EventsHandler::new(Arc::clone(&state));
         let viewer = ViewerHandler::new(Arc::clone(&state), Arc::clone(&viewer_manager));
         Self {
@@ -163,6 +165,7 @@ impl RpcHandler {
             plugins,
             accounts,
             audit,
+            floor_plans,
             events,
             viewer,
             viewer_manager,
@@ -280,6 +283,7 @@ impl RpcHandler {
             }
             m if m.starts_with("viewer.") => self.viewer.dispatch(m, params).await,
             m if m.starts_with("audit.") => self.audit.dispatch(m, params, caller).await,
+            m if m.starts_with("floor_plans.") => self.floor_plans.dispatch(m, params).await,
             m if m.starts_with("motion.") || m.starts_with("events.") => {
                 self.events.dispatch(m, params).await
             }

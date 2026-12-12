@@ -262,6 +262,10 @@ NeuroWatch Cloud is an optional online service for browser access. Its plans are
 - Linking sends camera names and status, recording availability, the recorder's time zone and requested thumbnails to the cloud. If you set up email alerts in NeuroWatch Cloud, the recorder also sends the kind, camera, time and number of the events those rules ask for (no pictures or detail text). Live viewing, playback, diagnostics and clip exports send the data needed for those features; a clip export uploads the requested MP4.
 - Without linking, NeuroWatch does not send recorder data to NeuroWatch Cloud. External alerts, if configured, send data to the destinations you choose independently.
 
+### Floor plans
+- Add pictures of your site as **floor plans** (PNG or JPEG) and place your cameras on them. Click a camera on a plan to watch it live; each camera shows whether it is online, recording, or has something going on now.
+- Administrators add plans and place cameras; viewers and operators see them, limited to their own cameras. See [Floor plans](docs/floor-plans.md).
+
 ### Status and diagnostics
 - A status bar shows disk space, CPU, memory, network speed, whether video is decoded by the graphics card, and the recorder and cloud connections.
 - Open **≡ → Diagnostics** to see how hard the computer is working, per-camera frame rates and dropped frames, and graphics card usage where the driver reports it.

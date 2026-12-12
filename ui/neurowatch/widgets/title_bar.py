@@ -67,17 +67,24 @@ QPushButton {
 QPushButton:hover, QPushButton:focus { background: #2a2a40; color: white; }
 """
 
-TABS = ("live", "playback", "events", "plugins", "settings")
+TABS = ("live", "playback", "events", "floorplans", "plugins", "settings")
 #: Views opened from the ≡ menu rather than a tab of their own.
 MENU_VIEWS = ("diagnostics",)
+#: Tab names that are not just the key capitalized.
+_TAB_LABELS = {"floorplans": "Floor plans"}
+
+
+def tab_label(key: str) -> str:
+    """The name shown on a tab."""
+    return _TAB_LABELS.get(key, key.capitalize())
 
 
 class TitleBar(QWidget):
     """Draggable title bar with tab navigation and window controls."""
 
-    tab_changed = Signal(
-        str
-    )  # "live" | "playback" | "events" | "plugins" | "diagnostics" (≡ menu) | "settings"
+    # "live" | "playback" | "events" | "floorplans" | "plugins" | "diagnostics"
+    # (≡ menu) | "settings"
+    tab_changed = Signal(str)
     export_config_requested = Signal()
     export_video_requested = Signal()
     import_config_requested = Signal()
@@ -138,10 +145,10 @@ class TitleBar(QWidget):
         # Tab buttons
         self._tab_btns: dict[str, QPushButton] = {}
         for key in TABS:
-            btn = QPushButton(key.capitalize())
+            btn = QPushButton(tab_label(key))
             btn.setFixedHeight(_HEIGHT)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setAccessibleName(f"{key.capitalize()} tab")
+            btn.setAccessibleName(f"{tab_label(key)} tab")
             btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
             btn.clicked.connect(lambda _c, k=key: self._activate(k))
             layout.addWidget(btn)
@@ -313,7 +320,7 @@ class TitleBar(QWidget):
         btn = self._tab_btns.get(key)
         if btn is None:
             return
-        name = key.capitalize()
+        name = tab_label(key)
         btn.setText(f"{name} ({count})" if count > 0 else name)
         btn.setAccessibleName(f"{name} tab, {count} new" if count > 0 else f"{name} tab")
 
