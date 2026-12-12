@@ -621,3 +621,98 @@ def test_another_account_signing_in_reads_the_plans_again(qtbot) -> None:
     view.set_cameras([("hall", "Hall")])  # a user limited to one camera
     qtbot.waitUntil(lambda: not view.busy())
     assert sum(1 for m, _ in recorder.calls if m == "floor_plans.list") == lists + 1
+
+
+# -- look ------------------------------------------------------------------
+
+
+def test_the_legend_counts_the_cameras_on_the_plan_by_state(qtbot) -> None:
+    recorder = FakeRecorder()
+    recorder.add(
+        "Ground",
+        [{"camera_id": "gate", "x": 0.2, "y": 0.2}, {"camera_id": "hall", "x": 0.4, "y": 0.4}],
+    )
+    view = make_view(qtbot, recorder)
+    assert view._legend.text() == "0 online, 2 not known yet"
+    view.set_camera_status("gate", "streaming")
+    view.set_camera_status("hall", "error")
+    view.set_camera_status("yard", "streaming")  # not on this plan
+    assert view._legend.text() == "1 online, 1 offline"
+
+
+def test_the_page_says_why_there_is_no_plan_and_offers_what_helps(qtbot) -> None:
+    recorder = FakeRecorder()
+    view = make_view(qtbot, recorder)
+    empty = view._empty
+    assert view._pages.currentWidget() is empty
+    assert empty._title.text() == "No floor plans yet"
+    assert empty._button.isVisible()
+    viewer = make_view(qtbot, FakeRecorder(), admin=False)
+    assert not viewer._empty._button.isVisible()
+
+    broken = {"on": True}
+
+    def rpc(method: str, params: dict[str, Any]) -> Any:
+        if broken["on"]:
+            raise ConnectionError("recorder not reachable")
+        return recorder(method, params)
+
+    recorder.add("Ground")
+    view._rpc = rpc
+    view.reload()
+    qtbot.waitUntil(lambda: not view.busy())
+    assert empty._title.text() == "Floor plans could not be loaded"
+    broken["on"] = False
+    QTest.mouseClick(empty._button, Qt.MouseButton.LeftButton)  # Try again
+    qtbot.waitUntil(lambda: not view.busy() and view.canvas().has_image())
+    assert view._pages.currentIndex() == 0
+
+
+def test_the_page_follows_a_theme_change(qtbot) -> None:
+    from PySide6.QtWidgets import QApplication
+
+    from neurowatch.theme import COLORS, LIGHT_COLORS, apply_app_theme
+
+    app = QApplication.instance()
+    assert isinstance(app, QApplication)
+    recorder = FakeRecorder()
+    recorder.add("Ground")
+    sheet = app.styleSheet()
+    try:
+        apply_app_theme(app, "dark")
+        view = make_view(qtbot, recorder)
+        apply_app_theme(app, "light")
+        assert view.canvas()._colors == LIGHT_COLORS
+        assert LIGHT_COLORS.window in view.styleSheet()
+        apply_app_theme(app, "dark")
+        assert view.canvas()._colors == COLORS
+    finally:
+        apply_app_theme(app, "dark")
+        app.setStyleSheet(sheet)
+
+
+def test_every_symbol_is_drawn(qtbot) -> None:
+    from neurowatch.widgets.plan_icons import NAMES, plan_pixmap
+
+    for name in NAMES:
+        image = plan_pixmap(name, "#ffffff", 24).toImage()
+        assert any(
+            image.pixelColor(x, y).alpha() > 0
+            for x in range(image.width())
+            for y in range(image.height())
+        ), name
+
+
+def test_the_dialog_previews_the_image_and_takes_a_dropped_file(qtbot, tmp_path: Path) -> None:
+    from neurowatch.dialogs.floor_plan_dialog import FloorPlanDialog
+
+    path = tmp_path / "ground.png"
+    path.write_bytes(png_bytes())
+    dialog = FloorPlanDialog(FakeRecorder())
+    qtbot.addWidget(dialog)
+    dialog.show()
+    assert dialog._drop.prompt.isVisible()
+    dialog._drop.chosen.emit(str(path))
+    qtbot.waitUntil(lambda: not dialog._drop.prompt.isVisible())
+    assert dialog._file_label.text() == "ground.png"
+    assert dialog._save.isEnabled()

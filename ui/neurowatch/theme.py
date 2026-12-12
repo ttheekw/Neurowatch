@@ -1323,6 +1323,55 @@ QWidget#eventsPage QSplitter::handle {{ background: transparent; }}
     )
 
 
+def floor_plans_stylesheet(theme_name: str | None = None) -> str:
+    """Floor plans page: heading, plan bar, the plan's card, legend and the
+    cameras to place."""
+    c = active_colors(theme_name)
+    page = "QWidget#floorPlansPage"
+    return (
+        scope_stylesheet(_input_rules(c) + _button_rules(c) + _container_rules(c), page)
+        + f"""
+{page} {{ background: {c.window}; }}
+{page} QStackedWidget, {page} QFrame#floorPlansPlaced {{
+    background: transparent; border: none;
+}}
+{page} QLabel[role="pageTitle"] {{ color: {c.text}; font-size: 23px; font-weight: 700; }}
+{page} QLabel[role="sectionTitle"] {{ color: {c.text}; font-size: 14px; font-weight: 600; }}
+{page} QLabel[role="muted"] {{ color: {c.text_muted}; font-size: 12px; }}
+QFrame#floorPlansCard, QFrame#floorPlansSide, QFrame#floorPlansEmpty {{
+    background: {c.surface}; border: 1px solid {c.border}; border-radius: 12px;
+}}
+QWidget#floorPlansBar {{
+    background: transparent; border: none; border-bottom: 1px solid {c.border};
+}}
+QWidget#floorPlansLegend {{
+    background: transparent; border: none; border-top: 1px solid {c.border};
+}}
+{page} QPushButton#floorPlansIcon {{
+    padding: 0; min-width: 32px; max-width: 32px; min-height: 30px; max-height: 30px;
+}}
+{page} QLabel#floorPlansCount {{
+    color: {c.info}; background: {c.accent_subtle}; border-radius: 5px;
+    padding: 2px 8px; font-size: 11px; font-weight: 600;
+}}
+{page} QLabel#floorPlansEmptyTitle {{ color: {c.text}; font-size: 18px; font-weight: 600; }}
+{page} QLabel#floorPlansEmptyIcon {{ background: {c.accent_subtle}; border-radius: 36px; }}
+{page} QFrame#floorPlansHints {{
+    background: {c.surface_raised}; border: 1px solid {c.border}; border-radius: 8px;
+}}
+{page} QListWidget#floorPlansCameras {{
+    background: {c.surface_sunken}; color: {c.text};
+    border: 1px solid {c.border}; border-radius: 8px; padding: 4px; outline: 0;
+}}
+{page} QListWidget#floorPlansCameras::item {{ padding: 8px 8px; border-radius: 6px; }}
+{page} QListWidget#floorPlansCameras::item:hover:!selected {{ background: {c.hover}; }}
+{page} QListWidget#floorPlansCameras::item:selected {{
+    background: {c.accent_subtle}; color: {c.text};
+}}
+"""
+    )
+
+
 def playback_stylesheet(theme_name: str | None = None) -> str:
     """Playback page chrome; selectors leave video tiles and other pages alone."""
     c = active_colors(theme_name)

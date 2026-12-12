@@ -20,16 +20,20 @@ from typing import Any
 from PySide6.QtCore import (
     QBuffer,
     QByteArray,
+    QEvent,
     QIODevice,
     QPoint,
     QPointF,
     QRectF,
     QSize,
     Qt,
+    QTimer,
     Signal,
 )
 from PySide6.QtGui import (
     QColor,
+    QFont,
+    QFontMetricsF,
     QImage,
     QImageReader,
     QMouseEvent,
@@ -38,16 +42,19 @@ from PySide6.QtGui import (
     QPaintEvent,
     QPen,
     QPixmap,
+    QRadialGradient,
     QResizeEvent,
 )
 from PySide6.QtWidgets import (
     QComboBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
     QPushButton,
     QSizePolicy,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -67,41 +74,63 @@ from neurowatch.models.floor_plans import (
     markers_params,
     plans_from_result,
 )
-from neurowatch.theme import COLORS, set_button_variant, set_label_role, themed_menu
+from neurowatch.theme import (
+    ColorTokens,
+    active_colors,
+    contrast_ratio,
+    floor_plans_stylesheet,
+    set_button_variant,
+    set_label_role,
+    set_status_tone,
+    themed_menu,
+    ui_font,
+)
 from neurowatch.utils.dialogs import run_dialog
+from neurowatch.widgets.plan_icons import paint_plan_icon, plan_icon, plan_pixmap
 
 logger = logging.getLogger(__name__)
 
 #: Marker sizes in pixels.
-MARKER_RADIUS = 9.0
-HIT_RADIUS = 14.0
-EVENT_RING_RADIUS = 15.0
-#: The direction a camera faces: a wedge this long and this wide.
-WEDGE_RADIUS = 42.0
+MARKER_RADIUS = 15.0
+HIT_RADIUS = 18.0
+EVENT_RING_RADIUS = 21.0
+GLYPH_SIZE = 18.0
+RECORDING_DOT_RADIUS = 4.5
+#: Longest camera name shown under a marker.
+LABEL_MAX_WIDTH = 150.0
+#: The direction a camera faces: a cone this long and this wide.
+WEDGE_RADIUS = 78.0
 WEDGE_DEGREES = 60.0
 #: A press that moves less than this is a click, not a drag.
 DRAG_THRESHOLD = 4
-MARGIN = 12
+MARGIN = 16
+#: Space between the dots behind the plan.
+GRID = 22
+#: How long "Saved" stays.
+SAVED_MS = 4000
 #: Largest side, in pixels, a plan's image is kept at for showing.
 DISPLAY_MAX_SIDE = 4096
 
-_STATE_COLOURS = {
-    "online": COLORS.success,
-    "starting": COLORS.warning,
-    "offline": COLORS.error,
-    "unknown": COLORS.text_muted,
-}
 _STATE_TEXT = {
     "online": "Online",
     "starting": "Connecting",
     "offline": "Offline",
     "unknown": "Status not known yet",
 }
+
+
+def state_colour(state: str, c: ColorTokens) -> str:
+    """The colour of a camera that is ``state`` (``marker_state``)."""
+    return {"online": c.success, "starting": c.warning, "offline": c.error}.get(state, c.text_muted)
+
+
 EMPTY_ADMIN = "No floor plans yet. Choose Add plan… to add a plan of your site."
 EMPTY_VIEWER = "No floor plans yet. An administrator can add them."
-PLACE_HINT = (
-    "Choose a camera, then click the plan where it is. "
-    "Drag a camera to move it; right-click it for its direction or to take it off."
+#: What can be done while placing cameras: (symbol, text).
+PLACE_HINTS = (
+    ("pin", "Choose a camera, then click the plan where it is."),
+    ("move", "Drag a camera to move it."),
+    ("direction", "Right-click a camera for its direction or to take it off."),
 )
 
 
@@ -162,6 +191,14 @@ class FloorPlanCanvas(QWidget):
         self._press_pos: QPointF | None = None
         self._dragging = False
         self._hover: str | None = None
+        # Placing mode: the chosen camera follows the pointer until placed.
+        self._ghost: str | None = None
+        self._pointer: QPointF | None = None
+        self._colors = active_colors()
+
+    def set_colors(self, colors: ColorTokens) -> None:
+        self._colors = colors
+        self.update()
 
     # -- state --------------------------------------------------------
 
@@ -213,6 +250,15 @@ class FloorPlanCanvas(QWidget):
         self._pressed = None
         self._dragging = False
         self.update()
+
+    def set_ghost(self, camera_id: str | None) -> None:
+        """Placing mode: the camera a click on the plan would place."""
+        if camera_id != self._ghost:
+            self._ghost = camera_id
+            self.update()
+
+    def state_of(self, camera_id: str) -> str:
+        return marker_state(self._statuses.get(camera_id))
 
     def set_message(self, text: str) -> None:
         """Text shown instead of a plan (none: the plan)."""
@@ -271,12 +317,13 @@ class FloorPlanCanvas(QWidget):
         super().resizeEvent(event)
 
     def paintEvent(self, _event: QPaintEvent) -> None:
+        c = self._colors
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(), QColor(COLORS.surface_sunken))
+        self._paint_backdrop(painter)
         rect = self.image_rect()
         if self._message or rect.isEmpty() or self._pixmap is None:
-            painter.setPen(QColor(COLORS.text_muted))
+            painter.setPen(QColor(c.text_muted))
             painter.drawText(
                 QRectF(self.rect()).adjusted(24, 24, -24, -24),
                 Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
@@ -284,61 +331,158 @@ class FloorPlanCanvas(QWidget):
             )
             painter.end()
             return
-        size = rect.size().toSize()
+        self._paint_plan(painter, rect, self._pixmap)
+        painter.setFont(ui_font(9.0, QFont.Weight.DemiBold))
+        markers = self.visible_markers()
+        # Every cone lies under every camera, and the one pointed at on top.
+        for marker in markers:
+            self._paint_cone(painter, marker)
+        for marker in sorted(markers, key=lambda m: m.camera_id == self._hover):
+            self._paint_marker(painter, marker)
+        self._paint_ghost(painter)
+        painter.end()
+
+    def _paint_backdrop(self, painter: QPainter) -> None:
+        painter.fillRect(self.rect(), QColor(self._colors.surface_sunken))
+        painter.setPen(QPen(QColor(self._colors.border), 1.5))
+        for x in range(GRID // 2, self.width(), GRID):
+            for y in range(GRID // 2, self.height(), GRID):
+                painter.drawPoint(x, y)
+
+    def _paint_plan(self, painter: QPainter, rect: QRectF, pixmap: QPixmap) -> None:
+        c = self._colors
+        ratio = self.devicePixelRatioF()
+        size = (rect.size() * ratio).toSize()
         if self._scaled is None or self._scaled.size() != size:
-            self._scaled = self._pixmap.scaled(
+            self._scaled = pixmap.scaled(
                 size,
                 Qt.AspectRatioMode.IgnoreAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             )
+            self._scaled.setDevicePixelRatio(ratio)
+        painter.setPen(Qt.PenStyle.NoPen)
+        for spread in (6, 4, 2):
+            painter.setBrush(QColor(0, 0, 0, 22))
+            painter.drawRoundedRect(
+                rect.adjusted(-spread, -spread + 2, spread, spread + 2), 8 + spread, 8 + spread
+            )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        corners = QPainterPath()
+        corners.addRoundedRect(rect, 8, 8)
+        painter.save()
+        painter.setClipPath(corners)
         painter.drawPixmap(rect.topLeft(), self._scaled)
-        for marker in self.visible_markers():
-            self._paint_marker(painter, marker)
-        painter.end()
+        painter.restore()
+        edge = QPen(QColor(c.accent if self._editing else c.border_strong), 1)
+        if self._editing:
+            edge.setWidth(2)
+            edge.setStyle(Qt.PenStyle.DashLine)
+        painter.setPen(edge)
+        painter.drawPath(corners)
+
+    def _paint_cone(self, painter: QPainter, marker: PlanMarker) -> None:
+        """The way the camera faces, fading with distance."""
+        if marker.angle is None:
+            return
+        centre = self.point_of(marker)
+        colour = QColor(state_colour(self.state_of(marker.camera_id), self._colors))
+        fade = QRadialGradient(centre, WEDGE_RADIUS)
+        for at, alpha in ((0.0, 190), (0.35, 130), (1.0, 12)):
+            stop = QColor(colour)
+            stop.setAlpha(alpha)
+            fade.setColorAt(at, stop)
+        edge = QColor(colour)
+        edge.setAlpha(150)
+        painter.setPen(QPen(edge, 1))
+        painter.setBrush(fade)
+        reach = QRectF(
+            centre.x() - WEDGE_RADIUS,
+            centre.y() - WEDGE_RADIUS,
+            WEDGE_RADIUS * 2,
+            WEDGE_RADIUS * 2,
+        )
+        # Qt's angles start at 3 o'clock and turn anticlockwise; a marker's
+        # start at 12 and turn clockwise.
+        start = 90 - marker.angle - WEDGE_DEGREES / 2
+        painter.drawPie(reach, round(start * 16), round(WEDGE_DEGREES * 16))
 
     def _paint_marker(self, painter: QPainter, marker: PlanMarker) -> None:
-        centre = self.point_of(marker)
-        colour = QColor(_STATE_COLOURS[marker_state(self._statuses.get(marker.camera_id))])
-        if marker.angle is not None:
-            # A wedge the way the camera faces. Qt's angles start at 3 o'clock
-            # and turn anticlockwise; a marker's start at 12 and turn clockwise.
-            wedge = QColor(colour)
-            wedge.setAlpha(90)
-            painter.setPen(QPen(QColor(colour), 1.5))
-            painter.setBrush(wedge)
-            reach = QRectF(
-                centre.x() - WEDGE_RADIUS,
-                centre.y() - WEDGE_RADIUS,
-                WEDGE_RADIUS * 2,
-                WEDGE_RADIUS * 2,
-            )
-            start = 90 - marker.angle - WEDGE_DEGREES / 2
-            painter.drawPie(reach, round(start * 16), round(WEDGE_DEGREES * 16))
-        if marker.camera_id in self._events:
-            painter.setPen(QPen(QColor(COLORS.warning), 3))
+        self._paint_camera(
+            painter,
+            self.point_of(marker),
+            marker.camera_id,
+            state_colour(self.state_of(marker.camera_id), self._colors),
+            hover=marker.camera_id == self._hover,
+        )
+
+    def _paint_camera(
+        self, painter: QPainter, centre: QPointF, camera_id: str, fill: str, *, hover: bool = False
+    ) -> None:
+        """A camera's badge (its colour and symbol say its state), the marks
+        for recording and for something going on, and its name."""
+        c = self._colors
+        if camera_id in self._events:
+            halo = QColor(c.warning)
+            halo.setAlpha(70)
+            painter.setPen(QPen(halo, 7))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(centre, EVENT_RING_RADIUS, EVENT_RING_RADIUS)
-        outline = QColor("#ffffff") if marker.camera_id == self._hover else QColor("#0b0f17")
-        painter.setPen(QPen(outline, 2))
-        painter.setBrush(colour)
+            painter.setPen(QPen(QColor(c.warning), 2.5))
+            painter.drawEllipse(centre, EVENT_RING_RADIUS, EVENT_RING_RADIUS)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 70))
+        painter.drawEllipse(centre + QPointF(0, 1.5), MARKER_RADIUS + 1.5, MARKER_RADIUS + 1.5)
+        painter.setPen(QPen(QColor(c.accent if hover else "#ffffff"), 3 if hover else 2))
+        painter.setBrush(QColor(fill))
         painter.drawEllipse(centre, MARKER_RADIUS, MARKER_RADIUS)
-        if marker.camera_id in self._recording:
-            dot = QPointF(centre.x() + MARKER_RADIUS * 0.8, centre.y() - MARKER_RADIUS * 0.8)
-            painter.setPen(QPen(QColor("#0b0f17"), 1.5))
-            painter.setBrush(QColor(COLORS.danger))
-            painter.drawEllipse(dot, 4.0, 4.0)
-        name = self._names.get(marker.camera_id, marker.camera_id)
-        metrics = painter.fontMetrics()
-        text_w = metrics.horizontalAdvance(name) + 10
-        text_h = metrics.height() + 4
-        label = QRectF(
-            centre.x() - text_w / 2, centre.y() + MARKER_RADIUS + 4, float(text_w), float(text_h)
+        offline = self.state_of(camera_id) == "offline"
+        glyph = QRectF(0, 0, GLYPH_SIZE, GLYPH_SIZE)
+        glyph.moveCenter(centre)
+        dark, light = "#0b0f17", "#ffffff"
+        ink = dark if contrast_ratio(dark, fill) >= contrast_ratio(light, fill) else light
+        paint_plan_icon(
+            painter, glyph, "camera_off" if offline else "camera", QColor(ink), stroke=2.2
         )
-        path = QPainterPath()
-        path.addRoundedRect(label, 4, 4)
-        painter.fillPath(path, QColor(11, 15, 23, 200))
-        painter.setPen(QColor(COLORS.text))
-        painter.drawText(label, Qt.AlignmentFlag.AlignCenter, name)
+        if camera_id in self._recording:
+            dot = centre + QPointF(MARKER_RADIUS * 0.78, -MARKER_RADIUS * 0.78)
+            painter.setPen(QPen(QColor("#ffffff"), 1.5))
+            painter.setBrush(QColor(c.danger))
+            painter.drawEllipse(dot, RECORDING_DOT_RADIUS, RECORDING_DOT_RADIUS)
+        self._paint_name(painter, centre, self._names.get(camera_id, camera_id), hover)
+
+    def _paint_name(self, painter: QPainter, centre: QPointF, name: str, hover: bool) -> None:
+        c = self._colors
+        metrics = QFontMetricsF(painter.font())
+        text = metrics.elidedText(name, Qt.TextElideMode.ElideRight, LABEL_MAX_WIDTH)
+        width, height = metrics.horizontalAdvance(text) + 16, metrics.height() + 6
+        # Clear of the ring around the camera, and never cut off at the edge.
+        left = max(4.0, min(centre.x() - width / 2, self.width() - width - 4))
+        top = centre.y() + EVENT_RING_RADIUS + 4
+        if top + height > self.height() - 2:
+            top = centre.y() - EVENT_RING_RADIUS - 4 - height
+        label = QRectF(left, top, width, height)
+        back = QColor(c.surface)
+        back.setAlpha(240)
+        painter.setPen(QPen(QColor(c.accent if hover else c.border_strong), 1))
+        painter.setBrush(back)
+        painter.drawRoundedRect(label, height / 2, height / 2)
+        painter.setPen(QColor(c.text))
+        painter.drawText(label, Qt.AlignmentFlag.AlignCenter, text)
+
+    def _paint_ghost(self, painter: QPainter) -> None:
+        """The chosen camera under the pointer, before it is placed."""
+        if (
+            not self._editing
+            or self._ghost not in self._names
+            or self._pointer is None
+            or self._hover is not None
+            or self._dragging
+            or self.fraction_at(self._pointer) is None
+        ):
+            return
+        painter.setOpacity(0.65)
+        self._paint_camera(painter, self._pointer, str(self._ghost), self._colors.info)
+        painter.setOpacity(1.0)
 
     # -- mouse --------------------------------------------------------
 
@@ -355,8 +499,17 @@ class FloorPlanCanvas(QWidget):
         self._press_pos = pos
         self._dragging = False
 
+    def leaveEvent(self, event: QEvent) -> None:
+        self._pointer = None
+        self._hover = None
+        self.update()
+        super().leaveEvent(event)
+
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         pos = event.position()
+        self._pointer = pos
+        if self._editing and self._ghost is not None:
+            self.update()
         if self._pressed is not None and self._editing and self._press_pos is not None:
             moved = pos - self._press_pos
             if self._dragging or abs(moved.x()) + abs(moved.y()) >= DRAG_THRESHOLD:
@@ -410,6 +563,131 @@ class FloorPlanCanvas(QWidget):
         return f"{name}: {state}{action}"
 
 
+class _Legend(QWidget):
+    """What the marks on a plan mean, with how many of its cameras are in
+    each state."""
+
+    _STATES = ("online", "starting", "offline", "unknown")
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("floorPlansLegend")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._colors = active_colors()
+        row = QHBoxLayout(self)
+        row.setContentsMargins(16, 8, 16, 8)
+        row.setSpacing(6)
+        self._icons: dict[str, QLabel] = {}
+        self._texts: dict[str, QLabel] = {}
+        for key in self._STATES:
+            self._entry(row, key, "")
+        row.addStretch(1)
+        self._entry(row, "recording", "Recording")
+        self._entry(row, "event", "Activity now")
+        self._paint_icons()
+
+    def _entry(self, row: QHBoxLayout, key: str, text: str) -> None:
+        icon, label = QLabel(), QLabel(text)
+        set_label_role(label, "muted")
+        row.addWidget(icon)
+        row.addWidget(label)
+        row.addSpacing(12)
+        self._icons[key], self._texts[key] = icon, label
+
+    def set_colors(self, colors: ColorTokens) -> None:
+        self._colors = colors
+        self._paint_icons()
+
+    def _paint_icons(self) -> None:
+        for key, label in self._icons.items():
+            pixmap = QPixmap(28, 28)
+            pixmap.setDevicePixelRatio(2.0)
+            pixmap.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(pixmap)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            if key == "event":
+                painter.setPen(QPen(QColor(self._colors.warning), 2))
+                painter.drawEllipse(QPointF(7, 7), 5.0, 5.0)
+            else:
+                colour = (
+                    self._colors.danger if key == "recording" else state_colour(key, self._colors)
+                )
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(colour))
+                size = 3.5 if key == "recording" else 5.0
+                painter.drawEllipse(QPointF(7, 7), size, size)
+            painter.end()
+            label.setPixmap(pixmap)
+
+    def set_states(self, states: Iterable[str]) -> None:
+        """Count the plan's cameras by state; states no camera is in are
+        left out, except Online."""
+        found = list(states)
+        for key in self._STATES:
+            count = found.count(key)
+            name = "Not known yet" if key == "unknown" else _STATE_TEXT[key]
+            self._texts[key].setText(f"{count} {name.lower()}")
+            for label in (self._icons[key], self._texts[key]):
+                label.setVisible(count > 0 or key == "online")
+
+    def text(self) -> str:
+        """What it says about the cameras (tests)."""
+        return ", ".join(
+            self._texts[key].text() for key in self._STATES if not self._texts[key].isHidden()
+        )
+
+
+class _EmptyPanel(QFrame):
+    """Shown instead of a plan: why there is none, and what to do about it."""
+
+    action = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("floorPlansEmpty")
+        self._symbol = "plan"
+        self._action_symbol = "plus"
+        column = QVBoxLayout(self)
+        column.setContentsMargins(32, 32, 32, 32)
+        column.setSpacing(10)
+        column.addStretch(1)
+        self._icon = QLabel()
+        self._icon.setObjectName("floorPlansEmptyIcon")
+        self._icon.setFixedSize(72, 72)
+        self._icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        column.addWidget(self._icon, 0, Qt.AlignmentFlag.AlignHCenter)
+        column.addSpacing(6)
+        self._title = QLabel()
+        self._title.setObjectName("floorPlansEmptyTitle")
+        self._title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        column.addWidget(self._title)
+        self._text = QLabel()
+        self._text.setWordWrap(True)
+        self._text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        set_label_role(self._text, "muted")
+        column.addWidget(self._text)
+        column.addSpacing(8)
+        self._button = QPushButton()
+        set_button_variant(self._button, "primary")
+        self._button.clicked.connect(self.action)
+        column.addWidget(self._button, 0, Qt.AlignmentFlag.AlignHCenter)
+        column.addStretch(1)
+
+    def show_state(
+        self, symbol: str, title: str, text: str, action: str = "", action_symbol: str = "plus"
+    ) -> None:
+        self._symbol, self._action_symbol = symbol, action_symbol
+        self._title.setText(title)
+        self._text.setText(text)
+        self._button.setText(action)
+        self._button.setVisible(bool(action))
+        self.set_colors(active_colors())
+
+    def set_colors(self, colors: ColorTokens) -> None:
+        self._icon.setPixmap(plan_pixmap(self._symbol, colors.info, 34))
+        self._button.setIcon(plan_icon(self._action_symbol, colors.on_accent))
+
+
 class FloorPlansView(QWidget):
     """The Floor plans tab."""
 
@@ -440,72 +718,251 @@ class FloorPlansView(QWidget):
         self._saving = False
         self._queued_save: dict[str, Any] | None = None
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(12, 10, 12, 10)
-        root.setSpacing(8)
+        self._colors = active_colors()
+        # Why the plans could not be read, when they could not.
+        self._problem: str | None = None
+        self._loaded = False
+        self.setObjectName("floorPlansPage")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
 
-        bar = QHBoxLayout()
+        root = QVBoxLayout(self)
+        root.setContentsMargins(24, 18, 24, 18)
+        root.setSpacing(14)
+        root.addLayout(self._build_heading())
+
+        body = QHBoxLayout()
+        body.setSpacing(14)
+        self._pages = QStackedWidget()
+        self._pages.addWidget(self._build_card())
+        self._empty = _EmptyPanel()
+        self._empty.action.connect(self._on_empty_action)
+        self._pages.addWidget(self._empty)
+        body.addWidget(self._pages, stretch=1)
+        self._side = self._build_side()
+        self._side.hide()
+        body.addWidget(self._side)
+        root.addLayout(body, stretch=1)
+
+        self._saved_timer = QTimer(self)
+        self._saved_timer.setSingleShot(True)
+        self._saved_timer.setInterval(SAVED_MS)
+        self._saved_timer.timeout.connect(self._clear_saved)
+        self._apply_theme()
+        self._update_controls()
+
+    def _build_heading(self) -> QHBoxLayout:
+        row = QHBoxLayout()
+        heading = QVBoxLayout()
+        heading.setSpacing(2)
+        title = QLabel("Floor plans")
+        set_label_role(title, "pageTitle")
+        heading.addWidget(title)
+        subtitle = QLabel("See where your cameras are, and click one to watch it live.")
+        subtitle.setWordWrap(True)
+        set_label_role(subtitle, "muted")
+        heading.addWidget(subtitle)
+        row.addLayout(heading, 1)
+        self._add = QPushButton("Add plan…")
+        self._add.setToolTip("Add a picture of your site")
+        set_button_variant(self._add, "primary")
+        self._add.clicked.connect(self._on_add)
+        row.addWidget(self._add, 0, Qt.AlignmentFlag.AlignBottom)
+        return row
+
+    def _build_card(self) -> QFrame:
+        """The plan's card: which plan and what to do with it, the plan, and
+        what its marks mean."""
+        card = QFrame()
+        card.setObjectName("floorPlansCard")
+        column = QVBoxLayout(card)
+        column.setContentsMargins(1, 1, 1, 1)
+        column.setSpacing(0)
+
+        bar_holder = QWidget()
+        bar_holder.setObjectName("floorPlansBar")
+        bar = QHBoxLayout(bar_holder)
+        bar.setContentsMargins(12, 10, 12, 10)
         bar.setSpacing(8)
         self._picker = QComboBox()
         self._picker.setAccessibleName("Floor plan")
-        self._picker.setMinimumWidth(220)
+        self._picker.setMinimumWidth(240)
         self._picker.currentIndexChanged.connect(self._on_pick)
         bar.addWidget(self._picker)
-        self._add = QPushButton("Add plan…")
-        set_button_variant(self._add, "primary")
-        self._add.clicked.connect(self._on_add)
-        self._rename = QPushButton("Rename…")
-        set_button_variant(self._rename, "secondary")
-        self._rename.clicked.connect(self._on_rename)
-        self._remove = QPushButton("Remove plan")
-        set_button_variant(self._remove, "danger")
-        self._remove.clicked.connect(self._on_remove)
+        self._rename = self._icon_button("Rename this plan…", self._on_rename)
+        self._remove = self._icon_button("Remove this plan…", self._on_remove)
+        bar.addWidget(self._rename)
+        bar.addWidget(self._remove)
+        bar.addStretch(1)
+        self._status = QLabel()
+        bar.addWidget(self._status)
         self._place = QPushButton("Place cameras")
         self._place.setCheckable(True)
         set_button_variant(self._place, "secondary")
         self._place.toggled.connect(self._on_place_toggled)
-        for button in (self._add, self._rename, self._remove, self._place):
-            bar.addWidget(button)
-        bar.addStretch(1)
-        self._status = QLabel()
-        set_label_role(self._status, "hint")
-        bar.addWidget(self._status)
-        root.addLayout(bar)
+        bar.addWidget(self._place)
+        column.addWidget(bar_holder)
 
-        body = QHBoxLayout()
-        body.setSpacing(10)
         self._canvas = FloorPlanCanvas()
         self._canvas.camera_opened.connect(self.camera_opened)
         self._canvas.marker_moved.connect(self._on_marker_moved)
         self._canvas.plan_clicked.connect(self._on_plan_clicked)
         self._canvas.marker_menu_requested.connect(self._on_marker_menu)
-        body.addWidget(self._canvas, stretch=1)
+        column.addWidget(self._canvas, stretch=1)
+        self._legend = _Legend()
+        column.addWidget(self._legend)
+        return card
 
-        self._side = QWidget()
-        self._side.setFixedWidth(240)
-        side = QVBoxLayout(self._side)
-        side.setContentsMargins(0, 0, 0, 0)
-        side.setSpacing(6)
-        heading = QLabel("Cameras not on this plan")
-        set_label_role(heading, "sectionLabel")
-        side.addWidget(heading)
+    def _icon_button(self, name: str, then: Callable[[], None]) -> QPushButton:
+        button = QPushButton()
+        button.setObjectName("floorPlansIcon")
+        button.setAccessibleName(name)
+        button.setToolTip(name)
+        set_button_variant(button, "ghost")
+        button.clicked.connect(then)
+        return button
+
+    def _build_side(self) -> QFrame:
+        """Placing cameras: the cameras not on the plan yet, and how."""
+        side = QFrame()
+        side.setObjectName("floorPlansSide")
+        side.setFixedWidth(280)
+        column = QVBoxLayout(side)
+        column.setContentsMargins(14, 14, 14, 14)
+        column.setSpacing(10)
+        top = QHBoxLayout()
+        heading = QLabel("Cameras to place")
+        set_label_role(heading, "sectionTitle")
+        top.addWidget(heading)
+        top.addStretch(1)
+        self._unplaced_count = QLabel()
+        self._unplaced_count.setObjectName("floorPlansCount")
+        top.addWidget(self._unplaced_count)
+        column.addLayout(top)
         self._unplaced = QListWidget()
+        self._unplaced.setObjectName("floorPlansCameras")
         self._unplaced.setAccessibleName("Cameras not on this plan")
+        self._unplaced.setIconSize(QSize(18, 18))
+        self._unplaced.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._unplaced.itemActivated.connect(self._on_unplaced_activated)
-        side.addWidget(self._unplaced, stretch=1)
-        self._all_placed = QLabel("Every camera is on this plan.")
-        self._all_placed.setWordWrap(True)
-        set_label_role(self._all_placed, "hint")
+        self._unplaced.currentItemChanged.connect(
+            lambda *_: self._canvas.set_ghost(self._chosen_camera())
+        )
+        column.addWidget(self._unplaced, stretch=1)
+        self._all_placed = QFrame()
+        self._all_placed.setObjectName("floorPlansPlaced")
+        placed = QHBoxLayout(self._all_placed)
+        placed.setContentsMargins(4, 4, 4, 4)
+        placed.setSpacing(8)
+        self._all_placed_icon = QLabel()
+        placed.addWidget(self._all_placed_icon)
+        placed.addWidget(QLabel("Every camera is on this plan."), 1)
         self._all_placed.hide()
-        side.addWidget(self._all_placed)
-        hint = QLabel(PLACE_HINT)
-        hint.setWordWrap(True)
-        set_label_role(hint, "hint")
-        side.addWidget(hint)
-        self._side.hide()
-        body.addWidget(self._side)
-        root.addLayout(body, stretch=1)
-        self._update_controls()
+        column.addWidget(self._all_placed)
+        column.addStretch(0)
+
+        hints = QFrame()
+        hints.setObjectName("floorPlansHints")
+        rows = QVBoxLayout(hints)
+        rows.setContentsMargins(12, 10, 12, 10)
+        rows.setSpacing(8)
+        self._hint_icons: list[tuple[QLabel, str]] = []
+        for symbol, text in PLACE_HINTS:
+            row = QHBoxLayout()
+            row.setSpacing(10)
+            icon, label = QLabel(), QLabel(text)
+            label.setWordWrap(True)
+            set_label_role(label, "muted")
+            row.addWidget(icon, 0, Qt.AlignmentFlag.AlignTop)
+            row.addWidget(label, 1)
+            rows.addLayout(row)
+            self._hint_icons.append((icon, symbol))
+        column.addWidget(hints)
+        return side
+
+    # -- look -----------------------------------------------------------
+
+    def _apply_theme(self) -> None:
+        """Style the page and redraw its symbols in the app's current theme."""
+        c = active_colors()
+        self._colors = c
+        self.setStyleSheet(floor_plans_stylesheet())
+        self._canvas.set_colors(c)
+        self._legend.set_colors(c)
+        self._empty.set_colors(c)
+        self._add.setIcon(plan_icon("plus", c.on_accent, disabled=c.text_disabled))
+        self._rename.setIcon(plan_icon("pencil", c.text_muted, disabled=c.text_disabled))
+        self._remove.setIcon(plan_icon("trash", c.error, disabled=c.text_disabled))
+        self._all_placed_icon.setPixmap(plan_pixmap("check", c.success, 18))
+        for label, symbol in self._hint_icons:
+            label.setPixmap(plan_pixmap(symbol, c.info, 18))
+        for index in range(self._picker.count()):
+            self._picker.setItemIcon(index, plan_icon("plan", c.text_muted))
+        self._show_place_button()
+        self._colour_unplaced()
+
+    def changeEvent(self, event: QEvent) -> None:
+        # The app's style changed: follow it when that was a theme change.
+        if event.type() == QEvent.Type.StyleChange and active_colors() != self._colors:
+            self._apply_theme()
+        super().changeEvent(event)
+
+    def _show_place_button(self) -> None:
+        on = self._place.isChecked()
+        self._place.setText("Done placing" if on else "Place cameras")
+        set_button_variant(self._place, "primary" if on else "secondary")
+        self._place.setIcon(
+            plan_icon(
+                "check" if on else "pin",
+                self._colors.text,
+                disabled=self._colors.text_disabled,
+            )
+        )
+
+    def _set_status(self, text: str, tone: str = "muted") -> None:
+        self._saved_timer.stop()
+        self._status.setText(text)
+        set_status_tone(self._status, tone)
+
+    def _clear_saved(self) -> None:
+        if self._status.text() == "Saved":
+            self._set_status("")
+
+    def _update_legend(self) -> None:
+        self._legend.set_states(
+            self._canvas.state_of(m.camera_id) for m in self._canvas.visible_markers()
+        )
+
+    def _show_page(self) -> None:
+        """The plan, or why there is none."""
+        if not self._loaded or self.current_plan() is not None:
+            self._pages.setCurrentIndex(0)
+            return
+        if self._unsupported:
+            self._empty.show_state("warning", "Update the recorder", OLDER_RECORDER)
+        elif self._problem is not None:
+            self._empty.show_state(
+                "warning",
+                "Floor plans could not be loaded",
+                self._problem,
+                "Try again",
+                "refresh",
+            )
+        elif self._is_admin():
+            self._empty.show_state(
+                "plan",
+                "No floor plans yet",
+                "Add a picture of your site, then place your cameras on it.",
+                "Add plan…",
+            )
+        else:
+            self._empty.show_state("plan", "No floor plans yet", "An administrator can add them.")
+        self._pages.setCurrentIndex(1)
+
+    def _on_empty_action(self) -> None:
+        if self._problem is not None:
+            self.reload()
+        else:
+            self._on_add()
 
     # -- from the window ----------------------------------------------
 
@@ -528,6 +985,7 @@ class FloorPlansView(QWidget):
         self._names = names
         self._canvas.set_names(names)
         self._fill_unplaced()
+        self._update_legend()
         if changed and self.isVisible():
             # Cameras added or removed, or another account signed in: what
             # this user may see of the plans may have changed too.
@@ -535,7 +993,11 @@ class FloorPlansView(QWidget):
             self.reload()
 
     def set_camera_status(self, camera_id: str, status: str) -> None:
+        before = self._canvas.state_of(camera_id)
         self._canvas.set_status(camera_id, status)
+        if self._canvas.state_of(camera_id) != before:
+            self._update_legend()
+            self._colour_unplaced()
 
     def set_camera_recording(self, camera_id: str, state: str) -> None:
         self._canvas.set_recording(camera_id, state == "recording")
@@ -581,7 +1043,10 @@ class FloorPlansView(QWidget):
     def _on_list(self, generation: int, result: object) -> None:
         if generation != self._generation:
             return
+        self._loaded = True
+        self._problem = None
         if isinstance(result, BaseException):
+            self._problem = error_text(result)
             logger.info("Floor plans not read: %s", result)
             self._unsupported = isinstance(result, IpcError) and result.code == METHOD_NOT_FOUND
             self._plans = []
@@ -599,7 +1064,7 @@ class FloorPlansView(QWidget):
         self._picker.blockSignals(True)
         self._picker.clear()
         for plan in self._plans:
-            self._picker.addItem(plan.name, plan.id)
+            self._picker.addItem(plan_icon("plan", self._colors.text_muted), plan.name, plan.id)
         if self._current is not None:
             self._picker.setCurrentIndex(ids.index(self._current))
         self._picker.blockSignals(False)
@@ -609,6 +1074,7 @@ class FloorPlansView(QWidget):
         plan = self.current_plan()
         self._update_controls()
         self._fill_unplaced()
+        self._show_page()
         if plan is None:
             self._canvas.set_pixmap(None)
             self._canvas.set_markers([])
@@ -617,6 +1083,7 @@ class FloorPlansView(QWidget):
             return
         self._canvas.set_message("")
         self._canvas.set_markers(plan.markers)
+        self._update_legend()
         pixmap = self._images.get(plan.image_key)
         self._canvas.set_pixmap(pixmap)
         if pixmap is None:
@@ -668,8 +1135,7 @@ class FloorPlansView(QWidget):
             self._show_current()
 
     def _on_place_toggled(self, on: bool) -> None:
-        self._place.setText("Done placing" if on else "Place cameras")
-        set_button_variant(self._place, "primary" if on else "secondary")
+        self._show_place_button()
         self._canvas.set_editing(on)
         self._side.setVisible(on)
         self._fill_unplaced()
@@ -687,7 +1153,22 @@ class FloorPlansView(QWidget):
             self._unplaced.addItem(item)
             if camera_id == chosen:
                 self._unplaced.setCurrentItem(item)
-        self._all_placed.setVisible(self._unplaced.count() == 0)
+        left = self._unplaced.count()
+        self._unplaced_count.setText(str(left))
+        self._unplaced_count.setVisible(left > 0)
+        self._unplaced.setVisible(left > 0)
+        self._all_placed.setVisible(left == 0)
+        self._colour_unplaced()
+        self._canvas.set_ghost(self._chosen_camera())
+
+    def _colour_unplaced(self) -> None:
+        """Each camera to place with its symbol in the colour of its state."""
+        for row in range(self._unplaced.count()):
+            item = self._unplaced.item(row)
+            state = self._canvas.state_of(str(item.data(Qt.ItemDataRole.UserRole)))
+            symbol = "camera_off" if state == "offline" else "camera"
+            item.setIcon(plan_icon(symbol, state_colour(state, self._colors)))
+            item.setToolTip(f"{item.text()}: {_STATE_TEXT[state]}")
 
     def _chosen_camera(self) -> str | None:
         item = self._unplaced.currentItem()
@@ -754,9 +1235,9 @@ class FloorPlansView(QWidget):
 
         def done(result: object) -> None:
             if isinstance(result, BaseException):
-                self._status.setText(f"Not removed: {error_text(result)}")
+                self._set_status(f"Not removed: {error_text(result)}", "error")
             else:
-                self._status.setText("")
+                self._set_status("")
                 self._current = None
             self.reload()
 
@@ -770,14 +1251,14 @@ class FloorPlansView(QWidget):
     def _on_plan_clicked(self, x: float, y: float) -> None:
         camera_id = self._chosen_camera()
         if camera_id is None:
-            self._status.setText("Choose a camera to place first.")
+            self._set_status("Choose a camera to place first.", "warning")
             return
         self._place_camera(camera_id, x, y)
 
     def _place_camera(self, camera_id: str, x: float, y: float) -> None:
         markers = self._canvas.markers()
         if len(markers) >= MAX_MARKERS:
-            self._status.setText(f"A floor plan holds at most {MAX_MARKERS} cameras.")
+            self._set_status(f"A floor plan holds at most {MAX_MARKERS} cameras.", "warning")
             return
         markers = [m for m in markers if m.camera_id != camera_id]
         markers.append(PlanMarker(camera_id, x, y))
@@ -792,21 +1273,26 @@ class FloorPlansView(QWidget):
 
     def _on_marker_menu(self, camera_id: str, at: QPoint) -> None:
         menu = themed_menu(self)
-        facing = menu.addMenu("Facing")
+        c = self._colors
+        facing = menu.addMenu(plan_icon("direction", c.text), "Facing")
         current = next((m.angle for m in self._canvas.markers() if m.camera_id == camera_id), None)
         for label, angle in DIRECTIONS:
-            action = facing.addAction(label)
+            action = facing.addAction(plan_icon("arrow", c.text, angle=float(angle)), label)
             action.setCheckable(True)
             action.setChecked(current == angle)
             action.triggered.connect(
                 lambda _checked=False, a=angle: self.set_marker_angle(camera_id, a)
             )
-        none = facing.addAction("No direction")
+        none = facing.addAction(plan_icon("none", c.text_muted), "No direction")
         none.setCheckable(True)
         none.setChecked(current is None)
         none.triggered.connect(lambda _checked=False: self.set_marker_angle(camera_id, None))
         menu.addSeparator()
-        menu.addAction("Take off this plan", lambda: self.remove_marker(camera_id))
+        menu.addAction(
+            plan_icon("trash", c.error),
+            "Take off this plan",
+            lambda: self.remove_marker(camera_id),
+        )
         menu.exec(at)
         menu.deleteLater()
 
@@ -829,8 +1315,9 @@ class FloorPlansView(QWidget):
         plan.markers = [m for m in markers if m.camera_id in self._names]
         self._canvas.set_markers(plan.markers)
         self._fill_unplaced()
+        self._update_legend()
         params = {"id": plan.id, "markers": markers_params(markers, set(self._names))}
-        self._status.setText("Saving…")
+        self._set_status("Saving…")
         if self._saving:
             self._queued_save = params
             return
@@ -844,14 +1331,15 @@ class FloorPlansView(QWidget):
             queued, self._queued_save = self._queued_save, None
             if isinstance(result, BaseException) or not isinstance(result, dict):
                 message = error_text(result) if isinstance(result, BaseException) else str(result)
-                self._status.setText(f"Not saved: {message}")
+                self._set_status(f"Not saved: {message}", "error")
                 self.reload()
                 return
             if queued is not None:
                 # A newer change is on its way: show the recorder's answer to it.
                 self._send_markers(queued)
                 return
-            self._status.setText("Saved")
+            self._set_status("Saved", "success")
+            self._saved_timer.start()
             saved = FloorPlan.from_dict(result)
             current = self.current_plan()
             if saved is not None and current is not None and current.id == saved.id:

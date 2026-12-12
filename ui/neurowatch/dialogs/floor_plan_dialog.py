@@ -13,16 +13,25 @@ import os
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize, Qt, Signal, Slot
+from PySide6.QtGui import (
+    QDragEnterEvent,
+    QDragLeaveEvent,
+    QDropEvent,
+    QImage,
+    QImageReader,
+    QMouseEvent,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFileDialog,
-    QFormLayout,
-    QHBoxLayout,
+    QFrame,
     QLabel,
     QLineEdit,
     QPushButton,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -34,6 +43,7 @@ from neurowatch.models.floor_plans import (
     check_name,
 )
 from neurowatch.theme import (
+    active_colors,
     apply_dialog_theme,
     set_button_variant,
     set_label_role,
@@ -41,6 +51,7 @@ from neurowatch.theme import (
     style_button_box,
 )
 from neurowatch.utils.threads import Worker
+from neurowatch.widgets.plan_icons import plan_icon, plan_pixmap
 from neurowatch.widgets.window_chrome import install_dialog_chrome
 
 logger = logging.getLogger(__name__)
@@ -48,6 +59,8 @@ logger = logging.getLogger(__name__)
 #: Calls the recorder: ``rpc(method, params)``.
 Rpc = Callable[[str, dict[str, Any]], Any]
 IMAGE_FILTER = "Images (*.png *.jpg *.jpeg)"
+#: The chosen image's preview, in pixels.
+PREVIEW = QSize(380, 170)
 
 
 #: Calls that carry an image (up to about 7 MB of text) may take longer.
@@ -94,6 +107,93 @@ def read_image(path: str) -> tuple[bytes | None, str | None]:
         return None, f"The file could not be read: {exc.strerror or exc}"
 
 
+def preview_image(data: bytes) -> QImage:
+    """The image small enough for the dialog (null when it is not one)."""
+    buffer = QBuffer()
+    buffer.setData(QByteArray(data))
+    buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+    reader = QImageReader(buffer)
+    size = reader.size()
+    if size.isValid():
+        reader.setScaledSize(size.scaled(PREVIEW * 2, Qt.AspectRatioMode.KeepAspectRatio))
+    return reader.read()
+
+
+class ImageDrop(QFrame):
+    """Where the plan's image goes: click it or drop a file on it; then it
+    shows the image."""
+
+    chosen = Signal(str)  # a file dropped here
+    clicked = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("planDrop")
+        self.setAcceptDrops(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMinimumHeight(PREVIEW.height() + 64)
+        column = QVBoxLayout(self)
+        column.setContentsMargins(16, 14, 16, 14)
+        column.setSpacing(8)
+        column.addStretch(1)
+        self._picture = QLabel()
+        self._picture.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        column.addWidget(self._picture)
+        self.label = QLabel("No image chosen")
+        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.label.setAccessibleName("Chosen image")
+        set_label_role(self.label, "hint")
+        self.prompt = QLabel("Drop a picture here, or")
+        self.prompt.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        column.addWidget(self.prompt)
+        self.button = QPushButton("Choose image…")
+        self.button.setAccessibleName("Choose the floor plan image")
+        set_button_variant(self.button, "secondary")
+        self.button.setIcon(plan_icon("image", active_colors().text))
+        self.button.clicked.connect(self.clicked)
+        column.addWidget(self.button, 0, Qt.AlignmentFlag.AlignHCenter)
+        column.addWidget(self.label)
+        column.addStretch(1)
+        self._highlight(False)
+        self.show_preview(None)
+
+    def _highlight(self, on: bool) -> None:
+        c = active_colors()
+        self.setStyleSheet(
+            f"QFrame#planDrop {{ background: {c.accent_subtle if on else c.surface_sunken};"
+            f" border: 2px dashed {c.accent if on else c.border_strong}; border-radius: 10px; }}"
+        )
+
+    def show_preview(self, image: QImage | None) -> None:
+        shown = image is not None and not image.isNull()
+        if shown and image is not None:
+            pixmap = QPixmap.fromImage(image)
+            pixmap.setDevicePixelRatio(2.0)
+            self._picture.setPixmap(pixmap)
+        else:
+            self._picture.setPixmap(plan_pixmap("plan", active_colors().text_muted, 44))
+        self.prompt.setVisible(not shown)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.pos()):
+            self.clicked.emit()
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if any(url.isLocalFile() for url in event.mimeData().urls()):
+            self._highlight(True)
+            event.acceptProposedAction()
+
+    def dragLeaveEvent(self, _event: QDragLeaveEvent) -> None:
+        self._highlight(False)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        self._highlight(False)
+        files = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        if files:
+            event.acceptProposedAction()
+            self.chosen.emit(files[0])
+
+
 class FloorPlanDialog(QDialog):
     """A new plan, or with ``plan`` a new name for it."""
 
@@ -112,36 +212,34 @@ class FloorPlanDialog(QDialog):
         layout = install_dialog_chrome(self, title)
         layout.setSpacing(12)
 
-        form = QFormLayout()
-        form.setHorizontalSpacing(14)
-        form.setVerticalSpacing(10)
+        label = QLabel("Name")
+        set_label_role(label, "sectionLabel")
+        layout.addWidget(label)
         self._name = QLineEdit(plan.name if plan else "")
         self._name.setMaxLength(MAX_NAME_CHARS)
         self._name.setPlaceholderText("For example: Ground floor")
         self._name.setAccessibleName("Floor plan name")
         self._name.textChanged.connect(self._update_save)
-        form.addRow("Name", self._name)
+        label.setBuddy(self._name)
+        layout.addWidget(self._name)
 
-        self._file_label = QLabel("No image chosen")
-        self._file_label.setAccessibleName("Chosen image")
-        set_label_role(self._file_label, "hint")
-        self._choose = QPushButton("Choose image…")
-        self._choose.setAccessibleName("Choose the floor plan image")
-        set_button_variant(self._choose, "secondary")
-        self._choose.clicked.connect(self._pick_file)
+        self._drop = ImageDrop()
+        self._drop.clicked.connect(self._pick_file)
+        self._drop.chosen.connect(self.set_image_file)
+        self._file_label = self._drop.label
+        self._choose = self._drop.button
         if plan is None:
-            row = QHBoxLayout()
-            row.setSpacing(8)
-            row.addWidget(self._choose)
-            row.addWidget(self._file_label, stretch=1)
-            form.addRow("Image", row)
-        layout.addLayout(form)
-
-        if plan is None:
+            label = QLabel("Picture")
+            set_label_role(label, "sectionLabel")
+            layout.addWidget(label)
+            layout.addWidget(self._drop)
             hint = QLabel("A PNG or JPEG file of up to 5 MB, such as a scan or a drawing.")
             hint.setWordWrap(True)
             set_label_role(hint, "hint")
             layout.addWidget(hint)
+        else:
+            self._drop.setParent(self)
+            self._drop.hide()
 
         self._error = QLabel()
         self._error.setWordWrap(True)
@@ -175,9 +273,28 @@ class FloorPlanDialog(QDialog):
         self._image = data
         self._file_label.setText(os.path.basename(path) if data else "No image chosen")
         self._show_error(problem)
+        self._drop.show_preview(None)
+        self._choose.setText("Choose another image…" if data else "Choose image…")
+        if data:
+            self._load_preview(data)
         if data and not self._name.text().strip():
             self._name.setText(os.path.splitext(os.path.basename(path))[0][:MAX_NAME_CHARS])
         self._update_save()
+
+    def _load_preview(self, data: bytes) -> None:
+        """Show the image once it is read (off the UI thread: it can be large)."""
+        worker = Job(self._rpc, lambda _rpc: (data, preview_image(data)))
+        worker.done.connect(self._show_preview)
+        worker.start()
+
+    @Slot(object)
+    def _show_preview(self, result: object) -> None:
+        if not isinstance(result, tuple):
+            logger.info("Floor plan preview not shown: %s", result)
+            return
+        data, image = result
+        if data is self._image:  # no other file was chosen meanwhile
+            self._drop.show_preview(image)
 
     def set_name(self, name: str) -> None:
         self._name.setText(name)

@@ -82,8 +82,10 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   image of up to 5 MB) with **Add plan…**, then uses **Place cameras** to
   place each camera with a click, drag it to move it and right-click it to set
   the direction it faces. Click a camera on a plan to watch it live, on its
-  own. Cameras show whether they are online and recording, and a ring while
-  something is going on. Plans are stored by the recorder, so every desktop
+  own. Each camera's symbol shows whether it is online, connecting or offline,
+  whether it records, the way it faces, and a ring while something is going
+  on; a line under the plan explains the colours and counts the cameras in
+  each state. Plans are stored by the recorder, so every desktop
   app connected to it shows them; viewers and operators see them without
   changing them, and users limited to some cameras see only those. See
   [Floor plans](docs/floor-plans.md).
