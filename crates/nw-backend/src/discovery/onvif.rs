@@ -20,7 +20,7 @@ pub const WS_DISCOVERY_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 
 /// Device-service paths and ports tried when only an address is known.
 const DEVICE_PATHS: &[&str] = &["/onvif/device_service", "/onvif/device"];
-const FALLBACK_PORTS: &[u16] = &[80, 8080, 8899, 8000, 5000];
+pub(crate) const FALLBACK_PORTS: &[u16] = &[80, 8080, 8899, 8000, 5000];
 /// Hikvision's SDK port; an operator who types it means a Hikvision camera.
 pub const HIKVISION_SDK_PORT: u16 = 8000;
 

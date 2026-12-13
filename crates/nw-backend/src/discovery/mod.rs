@@ -399,13 +399,38 @@ impl DiscoveryService {
         cameras: &[CameraConfig],
     ) -> Result<DiscoveryCandidate> {
         let ip = resolve(address, from_portal, self.allow_loopback).await?;
+        let candidate = self.locate(ip, port, None).await;
+        let shown = present(&candidate, cameras);
+        let mut inner = self.lock();
+        prune(&mut inner);
+        inner.candidates.insert(candidate.id.clone(), candidate);
+        Ok(shown)
+    }
+
+    /// A device known only by its address, asked who it is: its ONVIF
+    /// device service on `port` and the usual ports (only those in
+    /// `open_ports`, when given), after a unicast WS-Discovery probe.
+    async fn locate(
+        &self,
+        ip: Ipv4Addr,
+        port: Option<u16>,
+        open_ports: Option<&[u16]>,
+    ) -> Candidate {
         let mut found = probe_one(ip, self.ports.ws_discovery).await;
         let mut device_urls = found
             .as_ref()
             .map(|f| f.device_urls.clone())
             .unwrap_or_default();
+        let on_open_port = |url: &str| {
+            open_ports.is_none_or(|open| {
+                reqwest::Url::parse(url)
+                    .ok()
+                    .and_then(|u| u.port_or_known_default())
+                    .is_some_and(|p| open.contains(&p))
+            })
+        };
         for url in onvif::device_url_candidates(ip, port) {
-            if !device_urls.contains(&url) {
+            if !device_urls.contains(&url) && on_open_port(&url) {
                 device_urls.push(url);
             }
         }
@@ -422,11 +447,7 @@ impl DiscoveryService {
         enrich(&mut candidate).await;
         // ONVIF may be off; known stream paths are offered instead.
         settle(&mut candidate);
-        let shown = present(&candidate, cameras);
-        let mut inner = self.lock();
-        prune(&mut inner);
-        inner.candidates.insert(candidate.id.clone(), candidate);
-        Ok(shown)
+        candidate
     }
 
     /// The streams of one candidate, with the credentials the operator gave
@@ -1023,11 +1044,36 @@ fn promote(candidate: &mut Candidate, url: &str) {
     }
 }
 
-/// Device information and every stream of a candidate.
+/// Device information and every stream of a candidate: over ONVIF, else
+/// (ONVIF off) the maker's usual stream paths when they are known.
 async fn fetch_streams(
     candidate: &Candidate,
     credentials: Option<&Credentials>,
 ) -> std::result::Result<(DeviceInfo, Vec<CachedStream>), OnvifError> {
+    fetch_streams_with(candidate, credentials, true).await
+}
+
+/// Device information and every stream of a candidate, over ONVIF only.
+#[allow(dead_code)] // Used by stream detection (next change).
+async fn fetch_onvif_streams(
+    candidate: &Candidate,
+    credentials: Option<&Credentials>,
+) -> std::result::Result<(DeviceInfo, Vec<CachedStream>), OnvifError> {
+    fetch_streams_with(candidate, credentials, false).await
+}
+
+async fn fetch_streams_with(
+    candidate: &Candidate,
+    credentials: Option<&Credentials>,
+    maker_paths: bool,
+) -> std::result::Result<(DeviceInfo, Vec<CachedStream>), OnvifError> {
+    let maker_streams = |candidate: &Candidate| {
+        if maker_paths {
+            template_streams(candidate)
+        } else {
+            None
+        }
+    };
     let mut client = SoapClient::new()?;
     let mut last = OnvifError::Unreachable("no device service answered".into());
     for device_url in &candidate.device_urls {
@@ -1042,18 +1088,18 @@ async fn fetch_streams(
                 continue;
             }
             // ONVIF off, or (found without ONVIF) a web page that is not ONVIF.
-            Err(OnvifError::Disabled) if template_streams(candidate).is_some() => {
+            Err(OnvifError::Disabled) if maker_streams(candidate).is_some() => {
                 return Ok((
                     candidate.info.clone(),
-                    template_streams(candidate).unwrap_or_default(),
+                    maker_streams(candidate).unwrap_or_default(),
                 ));
             }
             Err(OnvifError::Invalid(_))
-                if candidate.origin != Origin::Onvif && template_streams(candidate).is_some() =>
+                if candidate.origin != Origin::Onvif && maker_streams(candidate).is_some() =>
             {
                 return Ok((
                     candidate.info.clone(),
-                    template_streams(candidate).unwrap_or_default(),
+                    maker_streams(candidate).unwrap_or_default(),
                 ));
             }
             Err(error) => return Err(error),
@@ -1103,7 +1149,7 @@ async fn fetch_streams(
         }
         return Ok((info, streams));
     }
-    if let Some(streams) = template_streams(candidate) {
+    if let Some(streams) = maker_streams(candidate) {
         return Ok((candidate.info.clone(), streams));
     }
     Err(last)
