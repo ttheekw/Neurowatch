@@ -24,9 +24,11 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+#[cfg(test)]
 use md5::{Digest as _, Md5};
 use nw_core::camera::CameraConfig;
 
+use crate::camera_auth::{self, digest_authorization, scheme_at};
 use crate::discovery::onvif::{self, Credentials, SoapClient};
 
 /// Largest JPEG passed on: the portal accepts 120 000 base64 characters.
@@ -301,86 +303,16 @@ fn answer_challenge(
     }
 }
 
-/// Where the challenge for `scheme` (lower case) starts in a
-/// `WWW-Authenticate` value that may hold several challenges.
-fn scheme_at(value: &str, scheme: &str) -> Option<usize> {
-    let lower = value.to_ascii_lowercase();
-    let leading = lower.len() - lower.trim_start().len();
-    lower.match_indices(scheme).map(|(at, _)| at).find(|&at| {
-        let before = lower[..at].trim_end();
-        let starts = at == leading || before.ends_with(',');
-        let after = lower[at + scheme.len()..].chars().next();
-        starts && after.is_none_or(char::is_whitespace)
-    })
-}
-
 /// The ONVIF client's rule for the unencrypted password: only over HTTPS,
 /// or when the camera's own setting (`onvif.allow_password_text`) or the
 /// recorder-wide `NW_ONVIF_PASSWORD_TEXT=1` allows it.
 fn password_text_allowed(url: &str, credentials: &Credentials) -> bool {
-    password_text_allowed_with(
-        url,
-        credentials,
-        std::env::var(PASSWORD_TEXT_ENV).is_ok_and(|value| value == "1"),
-    )
+    password_text_allowed_with(url, credentials, camera_auth::password_text_everywhere())
 }
 
 fn password_text_allowed_with(url: &str, credentials: &Credentials, everywhere: bool) -> bool {
     let https = reqwest::Url::parse(url).is_ok_and(|url| url.scheme() == "https");
     https || credentials.allow_password_text || everywhere
-}
-
-/// The ONVIF client's switch for every camera (`discovery::onvif`).
-const PASSWORD_TEXT_ENV: &str = "NW_ONVIF_PASSWORD_TEXT";
-
-/// RFC 7616 Digest (MD5, `qop=auth` or none) for one request.
-fn digest_authorization(
-    challenge: &str,
-    credentials: &Credentials,
-    method: &str,
-    uri: &str,
-) -> Option<String> {
-    let field = |name: &str| -> Option<String> {
-        let start = challenge.find(&format!("{name}="))? + name.len() + 1;
-        let rest = &challenge[start..];
-        Some(match rest.strip_prefix('"') {
-            Some(quoted) => quoted.split('"').next()?.to_owned(),
-            None => rest.split(',').next()?.trim().to_owned(),
-        })
-    };
-    let algorithm = field("algorithm").unwrap_or_else(|| "MD5".into());
-    if !algorithm.eq_ignore_ascii_case("MD5") {
-        return None;
-    }
-    let md5 = |text: String| format!("{:x}", Md5::digest(text.as_bytes()));
-    let realm = field("realm")?;
-    let nonce = field("nonce")?;
-    let ha1 = md5(format!(
-        "{}:{realm}:{}",
-        credentials.username, credentials.password
-    ));
-    let ha2 = md5(format!("{method}:{uri}"));
-    let qop_auth = field("qop").is_some_and(|qop| qop.split(',').any(|q| q.trim() == "auth"));
-    let mut header = format!(
-        "Digest username=\"{}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri}\"",
-        credentials.username
-    );
-    if qop_auth {
-        let cnonce = uuid::Uuid::new_v4().simple().to_string();
-        let response = md5(format!("{ha1}:{nonce}:00000001:{cnonce}:auth:{ha2}"));
-        header.push_str(&format!(
-            ", qop=auth, nc=00000001, cnonce=\"{cnonce}\", response=\"{response}\""
-        ));
-    } else {
-        header.push_str(&format!(
-            ", response=\"{}\"",
-            md5(format!("{ha1}:{nonce}:{ha2}"))
-        ));
-    }
-    if let Some(opaque) = field("opaque") {
-        header.push_str(&format!(", opaque=\"{opaque}\""));
-    }
-    Some(header)
 }
 
 #[cfg(test)]
