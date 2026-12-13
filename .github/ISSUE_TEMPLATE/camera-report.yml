@@ -63,7 +63,7 @@ body:
     id: load-streams
     attributes:
       label: Load Streams
-      description: Automatic (ONVIF) → Load Streams lists the camera's streams with the camera's username and password.
+      description: Automatic → Load Streams lists the camera's streams with the camera's username and password (say whether it found them over ONVIF or RTSP; the dialog says which).
       options:
         - Works
         - Does not work

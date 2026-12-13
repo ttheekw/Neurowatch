@@ -44,10 +44,10 @@ Camera → Stream URLs**).
 Each result shows whether the camera is ready, needs a password, could not be
 reached, or is (or may be) a camera already added.
 
-### Loading a camera's streams (Automatic (ONVIF))
+### Loading a camera's streams (Automatic)
 
 When you give a camera's address, username and password (**Edit Camera →
-Camera → Automatic (ONVIF) → Load Streams**, or a camera chosen in the search),
+Camera → Automatic → Load Streams**, or a camera chosen in the search),
 NeuroWatch:
 
 1. Finds the camera's ONVIF device service: the service address the camera
@@ -63,9 +63,63 @@ NeuroWatch:
    unicast RTP over RTSP).
 
 You then pick the main stream (recorded) and the grid stream (shown in
-multi-camera views). If a Hikvision or Dahua camera's ONVIF service does not
-answer, NeuroWatch offers that maker's usual stream addresses instead and says
-so.
+multi-camera views); the address of each stream chosen is shown under its
+list. For a camera chosen in the search, if a Hikvision or Dahua camera's
+ONVIF service does not answer, NeuroWatch offers that maker's usual stream
+addresses instead and says so.
+
+#### When ONVIF is off (RTSP stream addresses)
+
+For an address you typed, if the camera's ONVIF service does not answer or
+does not give its streams, NeuroWatch looks for the streams at the usual RTSP
+stream addresses of common camera makers. While it checks, the dialog says
+what it is doing, and **Load Streams** becomes **Stop**.
+
+1. **Which ports answer RTSP.** The port you typed, then 554, 8554, 5544,
+   10554 and 5554: a connection and one RTSP `OPTIONS` request each. A port
+   that does not answer RTSP is not tried further. When none answers, the
+   dialog says so.
+2. **Which stream addresses exist.** At each port that answered, an RTSP
+   `DESCRIBE` request for the usual main and grid stream addresses of
+   Hikvision, Dahua, Axis, Reolink, Uniview, TP-Link, Hanwha, Foscam, Vivotek,
+   Ubiquiti and Bosch cameras, then a few generic ones. A maker named by the
+   camera (in its ONVIF reply or its RTSP `Server` header) is tried first.
+   `DESCRIBE` only asks the camera to describe a stream: no video is played.
+3. **Main and grid stream.** A maker's main and grid pair found together are
+   used as such; otherwise the largest stream found is the main stream and the
+   smallest the grid stream. Each stream is listed with its size and codec when
+   the camera's reply gives them (the `DESCRIBE` reply, including the H.264
+   sequence header).
+
+Nothing is added until you press **Add Camera**. The streams found are saved
+as their addresses on the camera's own IP address and port, without the
+username or password (those are kept in their own fields, as for any camera).
+
+Safety:
+
+- **No account lockout.** Many cameras lock an account after several wrong
+  passwords. NeuroWatch sends the password to one address at a time until the
+  camera has accepted it once, and stops after the camera has refused it
+  twice (a refusal, or a camera that stops answering after the password was
+  sent); the dialog then says the username or password was not accepted.
+  Addresses that do not exist (after the password was accepted) do not count.
+- **Sign-in:** RTSP Digest (MD5), so the password itself is never sent. A
+  camera that offers only Basic sign-in (the password sent unencrypted) gets
+  the password only when you tick **Allow sending the password unencrypted
+  (for older cameras on plain HTTP)**; otherwise the dialog asks you to.
+- **Limits.** At most 4 requests at a time, 60 stream addresses, short
+  timeouts for each request, and 40 seconds for the whole check; it stops at
+  once when you press **Stop** or close the dialog, and by itself 15 seconds
+  after the dialog stops asking about it. Requests go only to the address you
+  typed. Replies are size-limited, and stream addresses carry no credentials.
+  Two checks may run at once.
+- **Desktop only.** The NeuroWatch Cloud portal cannot start this check.
+
+Only `rtsp://` addresses are looked for: a camera that streams only over
+RTSPS, RTMP or HTTP needs its stream address under **Stream URLs**. For a
+camera chosen in **Search Network**, **Load Streams** still asks over ONVIF
+only, as before; a device the search found by its RTSP port alone needs its
+stream address under **Stream URLs**.
 
 NeuroWatch uses the older ONVIF Media service for this. It does not call the
 newer Media2 service.
@@ -157,7 +211,10 @@ camera's address or MAC changes.
   password is sent only over HTTPS, or over plain HTTP when you tick **Allow
   sending the password unencrypted (for older cameras on plain HTTP)** for
   that camera. NeuroWatch does not answer HTTP Digest or Basic challenges on
-  ONVIF requests (only on the snapshot JPEG above).
+  ONVIF requests (only on the snapshot JPEG above). RTSP requests that look
+  for a camera's streams when ONVIF is off answer RTSP Digest, and Basic only
+  with that box ticked (see
+  [When ONVIF is off](#when-onvif-is-off-rtsp-stream-addresses)).
 - **Replies are not trusted as destinations.** Every follow-up request and
   every stream address goes to the camera's own IP address (the one that
   answered, or the one you entered), whatever address the camera advertised;
@@ -287,6 +344,7 @@ as example text: that is not a test of that camera.
 | PTZ: supported axes, moves and stop, leases, presets, Home, no repeat of an unclear failure | A simulated PTZ camera | `ptz/tests.rs`: `ptz_parsing_advertises_only_safe_supported_axes_and_escapes_camera_values`, `ptz_lease_renewal_lost_client_and_foreign_stop_are_bounded`, `ptz_presets_save_update_goto_delete_and_home_use_the_camera`, `ptz_does_not_replay_ambiguous_preset_failures` and others in that file |
 | Talk: G.711 µ-law and A-law backchannels found and used; AAC and video-only cameras refused | A simulated RTSP camera | `talk.rs`: `a_probe_reports_the_speakers_codec_or_why_there_is_none`, `a_talk_session_starts_renews_and_stops_on_the_clients_say_so`, `only_a_send_only_audio_stream_is_a_backchannel_and_g711_is_encoded` |
 | Serial number, model and MAC address from a camera | A simulated camera | `camera_identity.rs`: `asking_a_device_gives_its_identity_and_survives_a_missing_interface_list`, `onvif_replies_give_the_serial_model_and_mac` |
+| Finding a typed-in camera's streams: ONVIF first, else RTSP ports and the usual stream addresses; maker order and main/grid pairing; sizes and codecs from `DESCRIBE` replies; Digest and opted-in Basic sign-in; stopping after two refused passwords; stopping, deadlines and request limits; no password in logs or replies | Simulated ONVIF devices and RTSP servers on loopback, and sample replies | `discovery/detect/tests.rs`: `a_camera_that_answers_onvif_gets_its_onvif_streams_and_no_rtsp_probe`, `only_ports_that_answer_rtsp_get_stream_addresses_tried`, `each_brand_is_found_by_its_own_paths`, `hikvision_paths_give_main_and_grid_with_codec_and_size`, `rejected_credentials_stop_after_two_tries`, `a_basic_only_camera_gets_no_password_without_the_opt_in`, `cancelling_stops_the_probe_promptly`, `describes_never_exceed_the_concurrency_limit`, `no_password_reaches_logs_statuses_or_errors` and others in that file; `discovery/detect/sdp.rs`; `camera_auth.rs` |
 | Snapshot address pinning; fetching the JPEG with Basic or Digest sign-in | A sample reply and a local web server | `cloud/snapshots.rs`: `snapshot_urls_are_pinned_to_the_camera`, `a_basic_challenge_is_answered_with_basic_credentials`, `a_digest_challenge_is_answered_for_the_same_path_and_query` |
 
 Test files are under [crates/nw-backend/src](../crates/nw-backend/src). The
@@ -314,8 +372,9 @@ About the test:
 The items:
 
 1. **Search Network:** the camera appears in **Add Camera → Search Network**.
-2. **Load Streams:** **Automatic (ONVIF) → Load Streams** lists the camera's
-   streams with the camera's username and password.
+2. **Load Streams:** **Automatic → Load Streams** lists the camera's
+   streams with the camera's username and password (say whether it found
+   them over ONVIF or RTSP: the dialog says which).
 3. **Live main stream:** the camera shown alone (double-click its tile) plays
    its main stream.
 4. **Live grid stream:** the camera's tile in a multi-camera view plays its
