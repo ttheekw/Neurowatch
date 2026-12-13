@@ -163,6 +163,124 @@ class StreamChoice:
 
 
 # ---------------------------------------------------------------------------
+# Finding a typed-in camera's streams (``camera.discovery.detect``)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DetectStatus:
+    """A stream check of a typed-in camera: ONVIF first, else the usual RTSP
+    stream addresses. Never carries credentials; stream URLs have none."""
+
+    detect_id: str
+    running: bool
+    stage: str
+    done: int = 0
+    total: int = 0
+    message: str = ""
+    #: ``found``, ``credentials_rejected``, ``credentials_needed``,
+    #: ``password_text_needed``, ``unsupported_sign_in``, ``no_rtsp_port``,
+    #: ``no_stream_found``, ``unreachable``, ``cancelled`` or ``timed_out``.
+    outcome: str | None = None
+    #: ``onvif`` or ``rtsp``, when streams were found.
+    method: str | None = None
+    brand: str | None = None
+    open_ports: tuple[int, ...] = ()
+    #: The ONVIF device service that answered, if any did.
+    onvif_device_url: str | None = None
+    candidate: Candidate | None = None
+    streams: tuple[StreamChoice, ...] = ()
+    main_stream_id: str | None = None
+    sub_stream_id: str | None = None
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, object]) -> DetectStatus:
+        candidate = raw.get("candidate")
+        streams = raw.get("streams")
+        ports = raw.get("open_ports")
+        done, total = raw.get("done"), raw.get("total")
+        return cls(
+            detect_id=str(raw.get("detect_id") or ""),
+            running=raw.get("status") == "running",
+            stage=str(raw.get("stage") or ""),
+            done=done if isinstance(done, int) and not isinstance(done, bool) else 0,
+            total=total if isinstance(total, int) and not isinstance(total, bool) else 0,
+            message=str(raw.get("message") or ""),
+            outcome=_text(raw.get("outcome")),
+            method=_text(raw.get("method")),
+            brand=_text(raw.get("brand")),
+            open_ports=tuple(p for p in ports if _number(p)) if isinstance(ports, list) else (),
+            onvif_device_url=_text(raw.get("onvif_device_url")),
+            candidate=Candidate.from_dict(candidate) if isinstance(candidate, dict) else None,
+            streams=tuple(StreamChoice.from_dict(s) for s in streams if isinstance(s, dict))
+            if isinstance(streams, list)
+            else (),
+            main_stream_id=_text(raw.get("main_stream_id")),
+            sub_stream_id=_text(raw.get("sub_stream_id")),
+        )
+
+    def url_of(self, stream_id: str | None) -> str | None:
+        """The URL of one of the streams found."""
+        return next((s.url for s in self.streams if s.stream_id == stream_id), None)
+
+
+def detect_outcome_text(status: DetectStatus) -> tuple[str, str]:
+    """(tone, text) for the end of a stream check, in plain words."""
+    ports = ", ".join(str(p) for p in status.open_ports)
+    outcome = status.outcome
+    if outcome == "found":
+        if status.method == "onvif":
+            text = "Found over ONVIF. Check the streams, then Add Camera."
+        else:
+            brand = f"{status.brand} addresses" if status.brand else "usual addresses"
+            text = f"Found over RTSP ({brand}). Check the streams, then Add Camera."
+        if status.candidate and status.candidate.state == "already_added":
+            return "warning", f"{text} {status.candidate.status_text}."
+        return "success", text
+    if outcome == "credentials_rejected":
+        return "error", (
+            "The camera refused that username and password. NeuroWatch stopped after 2 tries "
+            "so the camera does not lock the account."
+        )
+    if outcome == "credentials_needed":
+        return "warning", "The camera asks for a username and password."
+    if outcome == "password_text_needed":
+        return "warning", (
+            "This camera only accepts a password sent unencrypted. Tick 'Allow sending the "
+            "password unencrypted' if that is acceptable on this network, then Load Streams again."
+        )
+    if outcome == "unsupported_sign_in":
+        return "error", (
+            "The camera asks for a kind of sign-in NeuroWatch cannot answer. "
+            "Enter its stream URL under Stream URLs."
+        )
+    if outcome == "no_rtsp_port":
+        # The backend names the ports it tried.
+        return "error", status.message or (
+            "No RTSP port answered. Check the address, or enter the stream URL under Stream URLs."
+        )
+    if outcome == "no_stream_found":
+        where = f" on port {ports}" if ports else ""
+        return "warning", (
+            f"RTSP answers{where}, but none of the usual stream addresses worked. "
+            "Enter the stream URL under Stream URLs."
+        )
+    if outcome == "unreachable":
+        return "error", (
+            "The camera did not answer at that address. Check the address and that the "
+            "camera is on."
+        )
+    if outcome == "timed_out":
+        return "warning", (
+            "The camera took too long to answer. Try again, or enter the stream URL under "
+            "Stream URLs."
+        )
+    if outcome == "cancelled":
+        return "muted", "Stopped."
+    return "error", status.message or "The camera's streams could not be found."
+
+
+# ---------------------------------------------------------------------------
 # Typed searches: the same rules as the backend (``net::HostSet::parse``).
 # ---------------------------------------------------------------------------
 
