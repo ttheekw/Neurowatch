@@ -312,6 +312,30 @@ impl DiscoveryService {
         }
     }
 
+    /// A service whose detection tries only `rtsp_ports` on loopback, with
+    /// short time limits (for tests elsewhere in the crate).
+    #[cfg(test)]
+    pub(crate) fn for_detect_test(rtsp_ports: Vec<u16>) -> Self {
+        let free = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .map_or(9, |a| a.port());
+        Self::for_test(free).with_detect_config(DetectConfig {
+            onvif_ports: vec![free],
+            rtsp_ports,
+            port_connect: Duration::from_millis(200),
+            onvif_budget: Duration::from_secs(5),
+            rtsp: Timeouts {
+                connect: Duration::from_millis(300),
+                reply: Duration::from_millis(300),
+            },
+            concurrency: 4,
+            max_auth_failures: 2,
+            max_describes: 60,
+            deadline: Duration::from_secs(8),
+            idle_abandon: Duration::from_secs(5),
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn with_detect_config(mut self, config: DetectConfig) -> Self {
         self.detect = config;
@@ -1141,4 +1165,4 @@ async fn watch(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

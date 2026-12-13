@@ -15,12 +15,12 @@ use tokio_util::sync::CancellationToken;
 use super::rtsp_client::{self, Describe, PortCheck, Timeouts};
 use crate::discovery::onvif::Credentials;
 
-pub(super) const USER: &str = "admin";
-pub(super) const PASS: &str = "S3cr3t-pw!";
+pub(crate) const USER: &str = "admin";
+pub(crate) const PASS: &str = "S3cr3t-pw!";
 
 /// One request the mock received.
 #[derive(Debug, Clone)]
-pub(super) struct Seen {
+pub(crate) struct Seen {
     pub method: String,
     pub path: String,
     pub authorization: Option<String>,
@@ -28,14 +28,14 @@ pub(super) struct Seen {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum MockAuth {
+pub(crate) enum MockAuth {
     None,
     Basic,
     Digest,
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct MockSpec {
+pub(crate) struct MockSpec {
     /// Path (with query) → SDP served for it.
     pub routes: Vec<(&'static str, String)>,
     pub auth: MockAuth,
@@ -81,7 +81,7 @@ impl Default for MockSpec {
     }
 }
 
-pub(super) struct MockRtsp {
+pub(crate) struct MockRtsp {
     pub addr: SocketAddr,
     pub log: Arc<Mutex<Vec<Seen>>>,
     /// Most connections open at the same time.
@@ -121,7 +121,7 @@ impl MockRtsp {
 }
 
 /// An H.264 SDP of the given size (`a=framesize`).
-pub(super) fn sdp(width: u32, height: u32) -> String {
+pub(crate) fn sdp(width: u32, height: u32) -> String {
     format!(
         "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=Mock\r\nt=0 0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=framesize:96 {width}-{height}\r\na=control:track1\r\n"
     )
@@ -349,11 +349,11 @@ fn rand_suffix() -> String {
 }
 
 /// Start a mock camera on 127.0.0.1 (any port).
-pub(super) async fn mock_rtsp(spec: MockSpec) -> MockRtsp {
+pub(crate) async fn mock_rtsp(spec: MockSpec) -> MockRtsp {
     mock_rtsp_at(spec, 0).await
 }
 
-pub(super) async fn mock_rtsp_at(spec: MockSpec, port: u16) -> MockRtsp {
+pub(crate) async fn mock_rtsp_at(spec: MockSpec, port: u16) -> MockRtsp {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .expect("listen");
@@ -398,13 +398,13 @@ pub(super) async fn mock_rtsp_at(spec: MockSpec, port: u16) -> MockRtsp {
 }
 
 /// A port nothing listens on.
-pub(super) fn closed_port() -> u16 {
+pub(crate) fn closed_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     listener.local_addr().expect("addr").port()
 }
 
 /// A plain HTTP server (not RTSP).
-pub(super) async fn http_server() -> (u16, tokio::task::JoinHandle<()>) {
+pub(crate) async fn http_server() -> (u16, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("listen");
@@ -423,7 +423,7 @@ pub(super) async fn http_server() -> (u16, tokio::task::JoinHandle<()>) {
     (port, task)
 }
 
-pub(super) fn credentials(password: &str) -> Credentials {
+pub(crate) fn credentials(password: &str) -> Credentials {
     Credentials {
         username: USER.into(),
         password: password.into(),
@@ -431,7 +431,7 @@ pub(super) fn credentials(password: &str) -> Credentials {
     }
 }
 
-pub(super) const FAST: Timeouts = Timeouts {
+pub(crate) const FAST: Timeouts = Timeouts {
     connect: Duration::from_millis(300),
     reply: Duration::from_millis(300),
 };

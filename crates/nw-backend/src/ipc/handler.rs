@@ -1406,6 +1406,52 @@ impl RpcHandler {
                 self.test_stream(&url, username.as_deref(), password_b64.as_deref(), false)
                     .await
             }
+            // Finding a typed-in camera's streams: desktop only (the job
+            // keeps the credentials; replies never carry them).
+            "camera.discovery.detect"
+            | "camera.discovery.detect_status"
+            | "camera.discovery.detect_cancel"
+                if from_portal =>
+            {
+                Err(RpcError::invalid_params(
+                    "This request is not allowed from the web portal.",
+                ))
+            }
+            "camera.discovery.detect" => {
+                let port = optional_port(params)?;
+                let credentials = text("username").map(|username| discovery::onvif::Credentials {
+                    username: username.to_owned(),
+                    password: decode_password(params.at("password_b64").as_str()),
+                    allow_password_text: params.at("allow_password_text").as_bool() == Some(true),
+                });
+                let cameras = self.state.read().await.config.cameras.clone();
+                let request = discovery::detect::DetectRequest {
+                    address: required("address")?.to_owned(),
+                    port,
+                    credentials,
+                    from_portal,
+                };
+                let status = self
+                    .discovery
+                    .detect_start(request, &cameras)
+                    .await
+                    .map_err(failed)?;
+                to_value(&status)
+            }
+            "camera.discovery.detect_status" => {
+                let cameras = self.state.read().await.config.cameras.clone();
+                let status = self
+                    .discovery
+                    .detect_status(required("detect_id")?, &cameras)
+                    .map_err(failed)?;
+                to_value(&status)
+            }
+            "camera.discovery.detect_cancel" => {
+                self.discovery
+                    .detect_cancel(required("detect_id")?)
+                    .map_err(failed)?;
+                Ok(json!({ "cancelled": true }))
+            }
             "camera.discovery.add" => {
                 let candidate_id = required("candidate_id")?;
                 let mut camera = self
@@ -1424,6 +1470,19 @@ impl RpcHandler {
             }
             _ => Err(RpcError::method_not_found()),
         }
+    }
+}
+
+/// An optional `port` parameter: absent or null, else 1 to 65535.
+fn optional_port(params: &Value) -> Result<Option<u16>, RpcError> {
+    match params.get("port") {
+        None | Some(Value::Null) => Ok(None),
+        Some(port) => port
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|p| *p > 0)
+            .map(Some)
+            .ok_or_else(|| RpcError::invalid_params("port must be 1 to 65535")),
     }
 }
 
@@ -2293,6 +2352,250 @@ mod tests {
             "This camera is already added as “Gate”."
         );
         assert_eq!(count, 1);
+    }
+
+    /// A handler whose discovery detects on `rtsp_ports` of loopback.
+    fn detect_handler(
+        name: &str,
+        cfg: AppConfig,
+        rtsp_ports: Vec<u16>,
+    ) -> (Arc<RwLock<AppState>>, RpcHandler, std::path::PathBuf) {
+        let (state, handler, cfg_path) = handler_with_config(name, cfg);
+        let discovery = Arc::new(crate::discovery::DiscoveryService::for_detect_test(
+            rtsp_ports,
+        ));
+        (state, handler.with_discovery(discovery), cfg_path)
+    }
+
+    async fn detect_until_done(handler: &RpcHandler, detect_id: &str) -> Value {
+        for _ in 0..500 {
+            let status = dispatch(
+                handler,
+                "camera.discovery.detect_status",
+                json!({"detect_id": detect_id}),
+            )
+            .await;
+            if status["result"]["status"] != "running" {
+                return status;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("detection did not finish");
+    }
+
+    #[tokio::test]
+    async fn detect_methods_start_poll_and_cancel_over_ipc() {
+        use crate::discovery::detect::tests::{mock_rtsp, sdp, MockSpec, PASS, USER};
+        use base64::Engine as _;
+        let mock = mock_rtsp(MockSpec {
+            routes: vec![
+                ("/Streaming/Channels/101", sdp(1920, 1080)),
+                ("/Streaming/Channels/102", sdp(640, 360)),
+            ],
+            ..MockSpec::default()
+        })
+        .await;
+        let (state, handler, cfg_path) =
+            detect_handler("detect-ipc", AppConfig::default(), vec![mock.port()]);
+        let password_b64 = base64::engine::general_purpose::STANDARD.encode(PASS);
+        let started = dispatch(
+            &handler,
+            "camera.discovery.detect",
+            json!({"address": "127.0.0.1", "username": USER, "password_b64": password_b64}),
+        )
+        .await;
+        let detect_id = started["result"]["detect_id"].as_str().unwrap().to_owned();
+        assert_eq!(started["result"]["status"], "running", "{started}");
+        let done = detect_until_done(&handler, &detect_id).await;
+        let cancelled = dispatch(
+            &handler,
+            "camera.discovery.detect_cancel",
+            json!({"detect_id": detect_id}),
+        )
+        .await;
+        let bad_port = dispatch(
+            &handler,
+            "camera.discovery.detect",
+            json!({"address": "127.0.0.1", "port": 70000}),
+        )
+        .await;
+        let missing = dispatch(&handler, "camera.discovery.detect_status", json!({})).await;
+        let expired = dispatch(
+            &handler,
+            "camera.discovery.detect_status",
+            json!({"detect_id": "gone"}),
+        )
+        .await;
+        // The found streams can be tested like a search result's.
+        let candidate_id = done["result"]["candidate"]["candidate_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        teardown(&state, &cfg_path).await;
+
+        let result = &done["result"];
+        assert_eq!(result["status"], "done");
+        assert_eq!(result["outcome"], "found", "{done}");
+        assert_eq!(result["method"], "rtsp");
+        assert_eq!(result["stage"], "finished");
+        assert_eq!(result["main_stream_id"], "s1");
+        assert_eq!(result["sub_stream_id"], "s2");
+        assert_eq!(
+            result["streams"][0]["url"],
+            format!("rtsp://127.0.0.1:{}/Streaming/Channels/101", mock.port())
+        );
+        assert_eq!(result["streams"][1]["width"], 640);
+        assert!(!candidate_id.is_empty());
+        assert_eq!(cancelled["result"]["cancelled"], true);
+        assert_eq!(bad_port["error"]["message"], "port must be 1 to 65535");
+        assert_eq!(missing["error"]["message"], "Missing 'detect_id'");
+        assert!(expired["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("expired"));
+    }
+
+    #[tokio::test]
+    async fn detect_methods_are_refused_for_the_portal() {
+        let (state, handler, cfg_path) = handler_with_config("detect-portal", AppConfig::default());
+        let mut answers = Vec::new();
+        for method in [
+            "camera.discovery.detect",
+            "camera.discovery.detect_status",
+            "camera.discovery.detect_cancel",
+        ] {
+            answers.push(
+                dispatch(
+                    &handler,
+                    method,
+                    json!({"address": "127.0.0.1", "detect_id": "x", "_portal": true}),
+                )
+                .await,
+            );
+        }
+        teardown(&state, &cfg_path).await;
+        for answer in answers {
+            assert_eq!(
+                answer["error"]["message"], "This request is not allowed from the web portal.",
+                "{answer}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn detect_methods_are_for_administrators_only() {
+        use super::NOT_ALLOWED;
+        use crate::accounts::{
+            access::required_role, AccountsConfig, LocalUser, PasswordHash, Role,
+        };
+        let user = |name: &str, role: Role| LocalUser {
+            username: name.into(),
+            role,
+            cameras: vec![],
+            password: PasswordHash::new("password-1").unwrap(),
+            two_step: None,
+        };
+        let mut cfg = AppConfig::default();
+        cfg.accounts = AccountsConfig {
+            enabled: true,
+            users: vec![
+                user("root", Role::Admin),
+                user("guard", Role::Viewer),
+                user("op", Role::Operator),
+            ],
+        };
+        let (state, handler, cfg_path) = handler_with_config("detect-roles", cfg);
+        let call = |method: &str, params: Value, session: Option<String>| {
+            let mut request =
+                json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+            if let Some(session) = session {
+                request["session"] = json!(session);
+            }
+            handler.dispatch_gated(request, IpcTransport::Protected)
+        };
+        let mut refused = Vec::new();
+        for name in ["guard", "op"] {
+            let login = call(
+                "auth.login",
+                json!({"username": name, "password": "password-1"}),
+                None,
+            )
+            .await;
+            let token = login["result"]["token"].as_str().unwrap().to_owned();
+            for method in [
+                "camera.discovery.detect",
+                "camera.discovery.detect_status",
+                "camera.discovery.detect_cancel",
+            ] {
+                refused.push(
+                    call(
+                        method,
+                        json!({"address": "127.0.0.1", "detect_id": "x"}),
+                        Some(token.clone()),
+                    )
+                    .await,
+                );
+            }
+        }
+        teardown(&state, &cfg_path).await;
+        for answer in refused {
+            assert_eq!(answer["error"]["code"], NOT_ALLOWED, "{answer}");
+        }
+        for method in [
+            "camera.discovery.detect",
+            "camera.discovery.detect_status",
+            "camera.discovery.detect_cancel",
+        ] {
+            assert_eq!(required_role(method), Role::Admin);
+        }
+    }
+
+    #[tokio::test]
+    async fn detect_replies_and_errors_carry_no_password() {
+        use crate::discovery::detect::tests::{mock_rtsp, sdp, MockSpec, PASS, USER};
+        use base64::Engine as _;
+        let b64 = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+        let mock = mock_rtsp(MockSpec {
+            routes: vec![("/Streaming/Channels/101", sdp(1920, 1080))],
+            ..MockSpec::default()
+        })
+        .await;
+        let (state, handler, cfg_path) =
+            detect_handler("detect-secrets", AppConfig::default(), vec![mock.port()]);
+        let mut replies = Vec::new();
+        for password in [PASS, "Wr0ng-pw!"] {
+            let started = dispatch(
+                &handler,
+                "camera.discovery.detect",
+                json!({"address": "127.0.0.1", "username": USER, "password_b64": b64(password)}),
+            )
+            .await;
+            let id = started["result"]["detect_id"].as_str().unwrap().to_owned();
+            replies.push((password, started));
+            replies.push((password, detect_until_done(&handler, &id).await));
+        }
+        replies.push((
+            PASS,
+            dispatch(
+                &handler,
+                "camera.discovery.detect",
+                json!({"address": format!("{USER}:{PASS}@127.0.0.1"), "username": USER, "password_b64": b64(PASS)}),
+            )
+            .await,
+        ));
+        teardown(&state, &cfg_path).await;
+        assert_eq!(replies[3].1["result"]["outcome"], "credentials_rejected");
+        assert!(replies[4].1.get("error").is_some());
+        for (password, reply) in replies {
+            let text = reply.to_string();
+            for secret in [
+                password.to_owned(),
+                b64(password),
+                b64(&format!("{USER}:{password}")),
+            ] {
+                assert!(!text.contains(&secret), "{text}");
+            }
+        }
     }
 
     #[tokio::test]
