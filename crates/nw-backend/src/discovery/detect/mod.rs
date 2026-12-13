@@ -3,4 +3,8 @@
 
 // Used by the detection job; until it lands, only by tests.
 #[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod pairing;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod sdp;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod templates;
