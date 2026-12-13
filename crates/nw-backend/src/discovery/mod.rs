@@ -12,6 +12,7 @@
 //! persists a camera: `camera.discovery.add` builds the configuration and the
 //! RPC handler adds it through the same validation as `camera.add`.
 
+mod detect;
 pub mod matchers;
 pub mod net;
 pub mod onvif;
