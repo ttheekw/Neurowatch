@@ -14,13 +14,12 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   its cameras did not record again until the recorder was restarted. With a
   failover folder, recording stayed there. Now the drive is checked again once
   it answers, and recording there resumes by itself.
-- Security: the recorder no longer includes an old `rustls-webpki` (0.102.8)
-  with known vulnerabilities, which came with its MQTT library. NeuroWatch did
-  not check certificates with it: TLS connections, MQTT included, already used a
-  fixed version.
-- Security: `serde_json` 1.0.157, which reads NeuroWatch's settings and
-  messages, fixes three known vulnerabilities (RUSTSEC-2026-0649, -0650 and
-  -0659). The recorder did not use the features behind them.
+- Security: the recorder no longer includes an older `rustls-webpki` (0.102.8),
+  which came with its MQTT library; only the newer version remains. NeuroWatch
+  did not check certificates with it: TLS connections, MQTT included, already
+  used the newer version.
+- Security: updates `serde_json`, which reads NeuroWatch's settings and
+  messages, to 1.0.157.
 - **Failover recording folder.** Recording can continue when the recording
   drive fails. **Settings → Recording → Failover Folder** (or
   `neurowatch storage failover PATH` on a headless recorder) names a second
@@ -47,11 +46,11 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 - **Local connection token on every request (Windows).** The desktop app, the
   tray and the `neurowatch` commands talk to the recorder over a local
   connection. On Windows that connection now requires this user's local
-  connection token for every request (before, only for the cloud methods): a
-  request without it is refused before any of the recorder's methods runs, so
-  its cameras and settings are served only to apps running as your
-  Windows account. NeuroWatch's own apps already send it, so nothing changes
-  for them. Scripts of your own that talk to `127.0.0.1:7676` must send the
+  connection token for every request: a request without it is refused before
+  any of the recorder's methods runs, so its cameras and settings are served
+  only to apps running as your Windows account. NeuroWatch's own apps
+  already send it, so nothing changes for them. Scripts of your own that talk
+  to `127.0.0.1:7676` must send the
   token from `%LOCALAPPDATA%\neurowatch\ipc-token-127.0.0.1-7676` as `"auth"`
   with each request; it changes each time the recorder starts, and the file
   is readable only by your Windows account (on Linux `0600`). The same rule
@@ -114,8 +113,6 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   on Windows, so USB cameras are still listed as not supported there. On other
   systems such an address is refused with a clear message instead of being
   tried as a network stream.
-Two-step sign-in for local accounts.
-
 - **Two-step sign-in.** A user of a recorder with local accounts can ask for
   a code from an authenticator app after their password: **≡ → Two-Step
   Sign-In…**, scan the QR code (or type the key), enter the code it shows.
