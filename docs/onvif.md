@@ -75,7 +75,8 @@ does not give its streams, NeuroWatch looks for the streams at the usual RTSP
 stream addresses of common camera makers. While it checks, the dialog says
 what it is doing, and **Load Streams** becomes **Stop**.
 
-1. **Which ports answer RTSP.** The port you typed, then 554, 8554, 5544,
+1. **Which ports answer RTSP.** The port you typed (unless it is the web
+   port 80 or 443, which is used for ONVIF only), then 554, 8554, 5544,
    10554 and 5554: a connection and one RTSP `OPTIONS` request each. A port
    that does not answer RTSP is not tried further. When none answers, the
    dialog says so.
@@ -98,11 +99,30 @@ username or password (those are kept in their own fields, as for any camera).
 Safety:
 
 - **No account lockout.** Many cameras lock an account after several wrong
-  passwords. NeuroWatch sends the password to one address at a time until the
-  camera has accepted it once, and stops after the camera has refused it
-  twice (a refusal, or a camera that stops answering after the password was
-  sent); the dialog then says the username or password was not accepted.
-  Addresses that do not exist (after the password was accepted) do not count.
+  passwords, and some count them per address across ONVIF and RTSP. So one
+  budget covers the whole check: until the camera has accepted the password,
+  NeuroWatch sends it **at most twice in total**, counting every request that
+  carries it (each ONVIF request, and each RTSP `DESCRIBE` answer, including
+  one sent again because the camera closed the connection or said its
+  challenge went stale). ONVIF may use one of the two, leaving RTSP the other
+  (some cameras keep separate ONVIF users). After that nothing more carries
+  the password, and the dialog says where the camera refused it (over ONVIF,
+  over RTSP, or both) and how often it was sent; a camera that stops
+  answering or answers with an error after the password counts the same.
+  The password counts as accepted only when the camera gives a stream
+  description (or says, after sign-in, that an address does not exist);
+  after that, addresses that do not exist do not count. Until then, stream
+  addresses are asked one at a time, the grid and extra streams too.
+- **Pressing Load Streams again does not start over.** What a check sent
+  without being accepted is remembered for that camera address for 10
+  minutes: loading the streams again with the same username and password
+  carries on from that count, and once it has reached two, sends nothing and
+  says so. Another password starts afresh. One address is checked by one
+  check at a time (also just after **Stop**, until the stopped check ends).
+- **A refused ONVIF service is not saved.** When ONVIF refused the password
+  and the streams were found over RTSP, the camera is not set up to use ONVIF
+  (snapshots, events, PTZ) with that password, which would send it again and
+  again.
 - **Sign-in:** RTSP Digest (MD5), so the password itself is never sent. A
   camera that offers only Basic sign-in (the password sent unencrypted) gets
   the password only when you tick **Allow sending the password unencrypted
@@ -112,7 +132,7 @@ Safety:
   once when you press **Stop** or close the dialog, and by itself 15 seconds
   after the dialog stops asking about it. Requests go only to the address you
   typed. Replies are size-limited, and stream addresses carry no credentials.
-  Two checks may run at once.
+  Two checks (of two cameras) may run at once.
 - **Desktop only.** The NeuroWatch Cloud portal cannot start this check.
 
 Only `rtsp://` addresses are looked for: a camera that streams only over
@@ -205,7 +225,10 @@ camera's address or MAC changes.
 ### Signing in and safety
 
 - **SOAP 1.2 first, then SOAP 1.1.** The version and sign-in method a camera
-  accepted are tried first on its next requests.
+  accepted are tried first on its next requests. When **Load Streams** checks
+  a typed address, the password is sent only in a SOAP version the camera
+  understood without it, and the first refusal ends the ONVIF stage (see
+  [When ONVIF is off](#when-onvif-is-off-rtsp-stream-addresses)).
 - **Sign-in:** WS-Security UsernameToken. NeuroWatch tries no sign-in first,
   then a password digest (the password itself is never sent). A plain-text
   password is sent only over HTTPS, or over plain HTTP when you tick **Allow
@@ -344,7 +367,7 @@ as example text: that is not a test of that camera.
 | PTZ: supported axes, moves and stop, leases, presets, Home, no repeat of an unclear failure | A simulated PTZ camera | `ptz/tests.rs`: `ptz_parsing_advertises_only_safe_supported_axes_and_escapes_camera_values`, `ptz_lease_renewal_lost_client_and_foreign_stop_are_bounded`, `ptz_presets_save_update_goto_delete_and_home_use_the_camera`, `ptz_does_not_replay_ambiguous_preset_failures` and others in that file |
 | Talk: G.711 µ-law and A-law backchannels found and used; AAC and video-only cameras refused | A simulated RTSP camera | `talk.rs`: `a_probe_reports_the_speakers_codec_or_why_there_is_none`, `a_talk_session_starts_renews_and_stops_on_the_clients_say_so`, `only_a_send_only_audio_stream_is_a_backchannel_and_g711_is_encoded` |
 | Serial number, model and MAC address from a camera | A simulated camera | `camera_identity.rs`: `asking_a_device_gives_its_identity_and_survives_a_missing_interface_list`, `onvif_replies_give_the_serial_model_and_mac` |
-| Finding a typed-in camera's streams: ONVIF first, else RTSP ports and the usual stream addresses; maker order and main/grid pairing; sizes and codecs from `DESCRIBE` replies; Digest and opted-in Basic sign-in; stopping after two refused passwords; stopping, deadlines and request limits; no password in logs or replies | Simulated ONVIF devices and RTSP servers on loopback, and sample replies | `discovery/detect/tests.rs`: `a_camera_that_answers_onvif_gets_its_onvif_streams_and_no_rtsp_probe`, `only_ports_that_answer_rtsp_get_stream_addresses_tried`, `each_brand_is_found_by_its_own_paths`, `hikvision_paths_give_main_and_grid_with_codec_and_size`, `rejected_credentials_stop_after_two_tries`, `a_basic_only_camera_gets_no_password_without_the_opt_in`, `cancelling_stops_the_probe_promptly`, `describes_never_exceed_the_concurrency_limit`, `no_password_reaches_logs_statuses_or_errors` and others in that file; `discovery/detect/sdp.rs`; `camera_auth.rs` |
+| Finding a typed-in camera's streams: ONVIF first, else RTSP ports and the usual stream addresses; maker order and main/grid pairing; sizes and codecs from `DESCRIBE` replies; Digest and opted-in Basic sign-in; at most two password-bearing requests the camera does not accept, across ONVIF and RTSP, re-sent ones included, remembered per address for 10 minutes; one check per address; stopping, deadlines and request limits; no password in logs or replies | Simulated ONVIF devices and RTSP servers on loopback, and sample replies | `discovery/detect/tests.rs`: `a_camera_that_answers_onvif_gets_its_onvif_streams_and_no_rtsp_probe`, `only_ports_that_answer_rtsp_get_stream_addresses_tried`, `each_brand_is_found_by_its_own_paths`, `hikvision_paths_give_main_and_grid_with_codec_and_size`, `rejected_credentials_stop_after_two_tries`, `a_wrong_password_costs_two_sign_ins_across_onvif_and_rtsp`, `re_sent_describes_count_in_the_whole_check`, `a_refused_password_is_remembered_for_the_address_until_it_changes`, `one_address_is_checked_once_at_a_time_even_after_stop`, `onvif_never_sends_the_password_in_a_soap_version_the_camera_did_not_understand`, `a_basic_only_camera_gets_no_password_without_the_opt_in`, `cancelling_stops_the_probe_promptly`, `describes_never_exceed_the_concurrency_limit`, `no_password_reaches_logs_statuses_or_errors` and others in that file; `discovery/detect/budget.rs`; `discovery/detect/sdp.rs`; `camera_auth.rs` |
 | Snapshot address pinning; fetching the JPEG with Basic or Digest sign-in | A sample reply and a local web server | `cloud/snapshots.rs`: `snapshot_urls_are_pinned_to_the_camera`, `a_basic_challenge_is_answered_with_basic_credentials`, `a_digest_challenge_is_answered_for_the_same_path_and_query` |
 
 Test files are under [crates/nw-backend/src](../crates/nw-backend/src). The
