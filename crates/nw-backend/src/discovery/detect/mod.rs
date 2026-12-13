@@ -5,6 +5,11 @@
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod pairing;
 #[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod rtsp_client;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod sdp;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod templates;
+
+#[cfg(test)]
+mod tests;
