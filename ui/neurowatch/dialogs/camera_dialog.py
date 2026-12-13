@@ -113,6 +113,9 @@ LOCAL_DEVICE_PREFIXES = ("/dev/video", "mfvideo:")
 
 #: JSON-RPC "method not found": an older recorder.
 _METHOD_NOT_FOUND = -32601
+#: The port box's default (the usual ONVIF port): not sent to a stream check,
+#: which tries it for ONVIF anyway and never asks a web port over RTSP.
+_DEFAULT_ONVIF_PORT = 80
 
 
 def _is_local_device(url: str) -> bool:
@@ -333,7 +336,9 @@ class _DetectWorker(Worker):
         self._stopping = True
 
     def _start_params(self) -> dict:
-        params: dict = {"address": self._host, "port": self._port}
+        params: dict = {"address": self._host}
+        if self._port and self._port != _DEFAULT_ONVIF_PORT:
+            params["port"] = self._port
         if self._username:
             params["username"] = self._username
             params["password_b64"] = _password_b64(self._password)
@@ -643,8 +648,9 @@ class AddEditCameraDialog(QDialog):
         self._streams_worker: _StreamsWorker | None = None
         self._detect_worker: _DetectWorker | None = None
         # What the last stream check of a typed address found: (host, the
-        # ONVIF device service that answered, or None when only RTSP did).
-        self._detected: tuple[str, str | None] | None = None
+        # ONVIF device service that accepted the password, or None, and
+        # whether ONVIF refused the password).
+        self._detected: tuple[str, str | None, bool] | None = None
         self._scan_worker: _ScanWorker | None = None
         self._interfaces_worker: _RpcWorker | None = None
         # The USB cameras on this computer, asked for by "USB camera…".
@@ -2624,13 +2630,20 @@ class AddEditCameraDialog(QDialog):
         )
         found = [c for c in status.streams if c.url]
         if status.outcome != "found" or not found:
+            if status.onvif_rejected:
+                # No ONVIF set up with a password ONVIF refused.
+                self._detected = (host, None, True)
             tone, text = detect_outcome_text(status)
             set_status_tone(self._discover_status, tone)
             self._discover_status.setText(text)
             self._restore_saved_choices()
             return
         if status.candidate is not None:
-            self._detected = (status.candidate.address or host, status.onvif_device_url)
+            self._detected = (
+                status.candidate.address or host,
+                status.onvif_device_url,
+                status.onvif_rejected,
+            )
         self._on_discover_done(
             {
                 "candidate": result.get("candidate"),
@@ -3004,7 +3017,7 @@ class AddEditCameraDialog(QDialog):
         request leaves out)."""
         endpoint = self._located_onvif_endpoint(main_url)
         allow = self._allow_password_text.isChecked()
-        if endpoint is None and allow:
+        if endpoint is None and allow and not self._onvif_refused_here():
             host = _url_host_port(main_url)[0]
             if host:
                 endpoint = {"device_url": f"http://{host}/onvif/device_service"}
@@ -3016,6 +3029,17 @@ class AddEditCameraDialog(QDialog):
             endpoint["allow_password_text"] = allow
         return endpoint
 
+    def _onvif_refused_here(self) -> bool:
+        """The last stream check of the typed address says ONVIF refused the
+        password: snapshots, events and PTZ would send it again and again."""
+        detected = self._detected
+        return (
+            self._mode() == "onvif"
+            and detected is not None
+            and detected[0] == self._s_host.text().strip()
+            and detected[2]
+        )
+
     def _located_onvif_endpoint(self, main_url: str) -> dict | None:
         host, port = self._s_host.text().strip(), self._s_port.value()
         saved = self._onvif
@@ -3025,8 +3049,9 @@ class AddEditCameraDialog(QDialog):
         )
         detected = self._detected if self._detected and self._detected[0] == host else None
         if self._mode() == "onvif" and host and detected is not None:
-            # The stream check knows where ONVIF answered, if it did: the
-            # typed port may have been an RTSP port.
+            # The stream check knows where ONVIF accepted the password, if it
+            # did: the typed port may have been an RTSP port. One that
+            # refused it is never set up (a camera saved with it is kept).
             device_url = detected[1]
             if device_url and _url_host_port(device_url)[0] == host:
                 if saved is not None and saved_url == device_url:

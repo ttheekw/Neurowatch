@@ -92,11 +92,12 @@ def test_a_status_is_read_from_the_backend_and_tolerates_odd_fields() -> None:
 @pytest.mark.parametrize(
     ("outcome", "tone", "words"),
     [
-        ("credentials_rejected", "error", "stopped after 2 tries"),
+        ("credentials_rejected", "error", "Backend words"),
+        ("sign_in_unconfirmed", "error", "Backend words"),
         ("credentials_needed", "warning", "username and password"),
         ("password_text_needed", "warning", "Allow sending the password unencrypted"),
         ("unsupported_sign_in", "error", "Stream URLs"),
-        ("no_stream_found", "warning", "port 554"),
+        ("no_stream_found", "warning", "Backend words"),
         ("unreachable", "error", "did not answer"),
         ("timed_out", "warning", "too long"),
         ("cancelled", "muted", "Stopped."),
@@ -111,6 +112,35 @@ def test_each_outcome_has_a_plain_message(outcome: str, tone: str, words: str) -
     assert got_tone == tone
     assert words in text
     assert PASSWORD not in text
+
+
+def test_sign_in_outcomes_use_the_recorders_count_and_fall_back_plainly() -> None:
+    # The recorder knows where the password was refused and how often it
+    # was sent (ONVIF and RTSP together): its words are shown as they are.
+    words = (
+        "The camera refused that username and password over ONVIF and over RTSP. "
+        "NeuroWatch has sent it twice and stops there so the camera does not lock the account."
+    )
+    done = {**RUNNING, "status": "done", "stage": "finished"}
+    rejected = DetectStatus.from_dict({**done, "outcome": "credentials_rejected", "message": words})
+    assert detect_outcome_text(rejected) == ("error", words)
+    bare = DetectStatus.from_dict({**done, "outcome": "credentials_rejected", "message": ""})
+    tone, text = detect_outcome_text(bare)
+    assert tone == "error" and "2 tries" not in text and "did not accept" in text
+    silent = "The camera did not accept that username and password (it gave no clear answer)."
+    unconfirmed = DetectStatus.from_dict(
+        {**done, "outcome": "sign_in_unconfirmed", "message": silent}
+    )
+    assert detect_outcome_text(unconfirmed) == ("error", silent)
+    no_stream = DetectStatus.from_dict({**done, "outcome": "no_stream_found", "message": ""})
+    assert "port 554" in detect_outcome_text(no_stream)[1]
+
+
+def test_the_status_reads_the_onvif_refusal_and_the_sign_in_count() -> None:
+    status = DetectStatus.from_dict({**RUNNING, "onvif_rejected": True, "sign_ins_unaccepted": 2})
+    assert status.onvif_rejected and status.sign_ins_unaccepted == 2
+    odd = DetectStatus.from_dict({**RUNNING, "onvif_rejected": "yes", "sign_ins_unaccepted": True})
+    assert not odd.onvif_rejected and odd.sign_ins_unaccepted == 0
 
 
 def test_found_says_how_and_warns_when_already_added() -> None:
@@ -274,6 +304,19 @@ def test_a_typed_address_is_detected_and_its_streams_fill_the_lists(
     assert not dlg._s_sub_url.isVisibleTo(dlg)
 
 
+def test_the_default_port_is_not_sent(qtbot: object, backend: FakeBackend) -> None:
+    # 80 is the box's default: the recorder tries it for ONVIF anyway, and an
+    # RTSP request to a camera's web server is not wanted.
+    backend.answers = {"camera.discovery.detect": [FOUND]}
+    dlg = _dialog(qtbot)
+    assert dlg._s_port.value() == 80
+    dlg._on_discover()
+    assert "port" not in backend.calls[0][1]
+    dlg._s_port.setValue(8080)
+    dlg._on_discover()
+    assert backend.calls[-1][1]["port"] == 8080
+
+
 def test_progress_messages_are_shown_while_detecting(qtbot: object) -> None:
     dlg = _dialog(qtbot)
     dlg._detect_worker = camera_dialog._DetectWorker(ENDPOINT, HOST, 80, "", "")
@@ -347,11 +390,17 @@ def test_closing_the_dialog_cancels_detection(
 
 
 def test_a_rejected_password_is_said_plainly(qtbot: object, backend: FakeBackend) -> None:
+    words = (
+        "The camera refused that username and password over ONVIF. NeuroWatch sent it once. "
+        "Check the username and password. No RTSP port answered either."
+    )
     rejected = {
         **RUNNING,
         "status": "done",
         "stage": "finished",
         "outcome": "credentials_rejected",
+        "message": words,
+        "onvif_rejected": True,
     }
     backend.answers = {
         "camera.discovery.detect": [RUNNING],
@@ -360,7 +409,7 @@ def test_a_rejected_password_is_said_plainly(qtbot: object, backend: FakeBackend
     dlg = _dialog(qtbot)
     dlg._on_discover()
     assert dlg._discover_status.property("tone") == "error"
-    assert "stopped after 2 tries" in dlg._discover_status.text()
+    assert dlg._discover_status.text() == words
     assert not dlg._s_main_combo.isEnabled()
 
 
@@ -395,6 +444,24 @@ def test_an_rtsp_result_does_not_turn_the_rtsp_port_into_an_onvif_address(
         "device_url": "http://192.168.1.64/onvif/device_service",
         "allow_password_text": True,
     }
+
+
+def test_onvif_is_not_set_up_when_it_refused_the_password(
+    qtbot: object, backend: FakeBackend
+) -> None:
+    # Found over RTSP after ONVIF refused the password: no ONVIF endpoint,
+    # not even the assumed one for the unencrypted password.
+    backend.answers = {"camera.discovery.detect": [_found(onvif_rejected=True)]}
+    dlg = _dialog(qtbot)
+    dlg._on_discover()
+    assert dlg.get_config().onvif is None
+    dlg._allow_password_text.setChecked(True)
+    assert dlg.get_config().onvif is None
+    # A camera saved with ONVIF keeps it (the operator set it up).
+    saved = {"device_url": "http://192.168.1.64/onvif/device_service"}
+    dlg._onvif = saved
+    dlg._allow_password_text.setChecked(False)
+    assert dlg.get_config().onvif == saved
 
 
 def test_an_onvif_result_keeps_the_device_url_that_answered(

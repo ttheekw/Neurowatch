@@ -178,16 +178,24 @@ class DetectStatus:
     done: int = 0
     total: int = 0
     message: str = ""
-    #: ``found``, ``credentials_rejected``, ``credentials_needed``,
-    #: ``password_text_needed``, ``unsupported_sign_in``, ``no_rtsp_port``,
-    #: ``no_stream_found``, ``unreachable``, ``cancelled`` or ``timed_out``.
+    #: ``found``, ``credentials_rejected``, ``sign_in_unconfirmed``,
+    #: ``credentials_needed``, ``password_text_needed``, ``unsupported_sign_in``,
+    #: ``no_rtsp_port``, ``no_stream_found``, ``unreachable``, ``cancelled`` or
+    #: ``timed_out``.
     outcome: str | None = None
     #: ``onvif`` or ``rtsp``, when streams were found.
     method: str | None = None
     brand: str | None = None
     open_ports: tuple[int, ...] = ()
-    #: The ONVIF device service that answered, if any did.
+    #: The ONVIF device service, only when it accepted the password (or
+    #: needed none).
     onvif_device_url: str | None = None
+    #: ONVIF did not accept the password: do not set the camera up to use
+    #: ONVIF with it.
+    onvif_rejected: bool = False
+    #: Requests carrying the password the camera did not accept (this check
+    #: and the recorder's checks of the last ten minutes).
+    sign_ins_unaccepted: int = 0
     candidate: Candidate | None = None
     streams: tuple[StreamChoice, ...] = ()
     main_stream_id: str | None = None
@@ -199,6 +207,7 @@ class DetectStatus:
         streams = raw.get("streams")
         ports = raw.get("open_ports")
         done, total = raw.get("done"), raw.get("total")
+        unaccepted = raw.get("sign_ins_unaccepted")
         return cls(
             detect_id=str(raw.get("detect_id") or ""),
             running=raw.get("status") == "running",
@@ -211,6 +220,10 @@ class DetectStatus:
             brand=_text(raw.get("brand")),
             open_ports=tuple(p for p in ports if _number(p)) if isinstance(ports, list) else (),
             onvif_device_url=_text(raw.get("onvif_device_url")),
+            onvif_rejected=raw.get("onvif_rejected") is True,
+            sign_ins_unaccepted=unaccepted
+            if isinstance(unaccepted, int) and not isinstance(unaccepted, bool)
+            else 0,
             candidate=Candidate.from_dict(candidate) if isinstance(candidate, dict) else None,
             streams=tuple(StreamChoice.from_dict(s) for s in streams if isinstance(s, dict))
             if isinstance(streams, list)
@@ -237,11 +250,9 @@ def detect_outcome_text(status: DetectStatus) -> tuple[str, str]:
         if status.candidate and status.candidate.state == "already_added":
             return "warning", f"{text} {status.candidate.status_text}."
         return "success", text
-    if outcome == "credentials_rejected":
-        return "error", (
-            "The camera refused that username and password. NeuroWatch stopped after 2 tries "
-            "so the camera does not lock the account."
-        )
+    if outcome in ("credentials_rejected", "sign_in_unconfirmed"):
+        # The recorder says where it was refused and how often it was sent.
+        return "error", status.message or "The camera did not accept that username and password."
     if outcome == "credentials_needed":
         return "warning", "The camera asks for a username and password."
     if outcome == "password_text_needed":
@@ -261,7 +272,7 @@ def detect_outcome_text(status: DetectStatus) -> tuple[str, str]:
         )
     if outcome == "no_stream_found":
         where = f" on port {ports}" if ports else ""
-        return "warning", (
+        return "warning", status.message or (
             f"RTSP answers{where}, but none of the usual stream addresses worked. "
             "Enter the stream URL under Stream URLs."
         )
