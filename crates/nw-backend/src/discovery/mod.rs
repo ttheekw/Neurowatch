@@ -12,7 +12,7 @@
 //! persists a camera: `camera.discovery.add` builds the configuration and the
 //! RPC handler adds it through the same validation as `camera.add`.
 
-mod detect;
+pub mod detect;
 pub mod matchers;
 pub mod net;
 pub mod onvif;
@@ -195,6 +195,8 @@ struct Scan {
 struct Inner {
     scans: HashMap<String, Scan>,
     candidates: HashMap<String, Candidate>,
+    /// Stream detections of typed-in cameras (`detect`).
+    detects: HashMap<String, detect::DetectJob>,
 }
 
 /// The discovery service of one node. Cheap to share; every UI uses the same one.
@@ -203,6 +205,8 @@ pub struct DiscoveryService {
     ports: Ports,
     /// Tests search loopback, which real searches refuse.
     allow_loopback: bool,
+    /// Ports, time limits and budgets of stream detection.
+    detect: detect::DetectConfig,
 }
 
 impl Default for DiscoveryService {
@@ -233,6 +237,7 @@ impl DiscoveryService {
             inner: Arc::new(Mutex::new(Inner::default())),
             ports: Ports::REAL,
             allow_loopback: false,
+            detect: detect::DetectConfig::real(),
         }
     }
 
@@ -254,6 +259,7 @@ impl DiscoveryService {
             inner: Arc::new(Mutex::new(Inner::default())),
             ports,
             allow_loopback: true,
+            detect: detect::DetectConfig::real(),
         }
     }
 
@@ -399,55 +405,12 @@ impl DiscoveryService {
         cameras: &[CameraConfig],
     ) -> Result<DiscoveryCandidate> {
         let ip = resolve(address, from_portal, self.allow_loopback).await?;
-        let candidate = self.locate(ip, port, None).await;
+        let candidate = locate(self.ports.ws_discovery, ip, port, None).await;
         let shown = present(&candidate, cameras);
         let mut inner = self.lock();
         prune(&mut inner);
         inner.candidates.insert(candidate.id.clone(), candidate);
         Ok(shown)
-    }
-
-    /// A device known only by its address, asked who it is: its ONVIF
-    /// device service on `port` and the usual ports (only those in
-    /// `open_ports`, when given), after a unicast WS-Discovery probe.
-    async fn locate(
-        &self,
-        ip: Ipv4Addr,
-        port: Option<u16>,
-        open_ports: Option<&[u16]>,
-    ) -> Candidate {
-        let mut found = probe_one(ip, self.ports.ws_discovery).await;
-        let mut device_urls = found
-            .as_ref()
-            .map(|f| f.device_urls.clone())
-            .unwrap_or_default();
-        let on_open_port = |url: &str| {
-            open_ports.is_none_or(|open| {
-                reqwest::Url::parse(url)
-                    .ok()
-                    .and_then(|u| u.port_or_known_default())
-                    .is_some_and(|p| open.contains(&p))
-            })
-        };
-        for url in onvif::device_url_candidates(ip, port) {
-            if !device_urls.contains(&url) && on_open_port(&url) {
-                device_urls.push(url);
-            }
-        }
-        let probe = found.take().unwrap_or(ProbeMatch {
-            endpoint_reference: None,
-            device_urls: Vec::new(),
-            name: None,
-            hardware: None,
-            manufacturer: None,
-            video: true,
-        });
-        let mut candidate = new_candidate(opaque_id(), ip, probe, device_urls);
-        candidate.hikvision_hint = port == Some(onvif::HIKVISION_SDK_PORT);
-        enrich(&mut candidate).await;
-        // ONVIF may be off; known stream paths are offered instead.
-        settle(&mut candidate);
-        candidate
     }
 
     /// The streams of one candidate, with the credentials the operator gave
@@ -650,6 +613,7 @@ fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
 }
 
 fn prune(inner: &mut Inner) {
+    detect::prune(inner);
     let now = Instant::now();
     inner.candidates.retain(|_, c| c.expires > now);
     inner.scans.retain(|_, s| {
@@ -996,6 +960,49 @@ fn note_of(candidate: &Candidate) -> Option<String> {
     None
 }
 
+/// A device known only by its address, asked who it is: its ONVIF
+/// device service on `port` and the usual ports (only those in
+/// `open_ports`, when given), after a unicast WS-Discovery probe.
+async fn locate(
+    ws_discovery: u16,
+    ip: Ipv4Addr,
+    port: Option<u16>,
+    open_ports: Option<&[u16]>,
+) -> Candidate {
+    let mut found = probe_one(ip, ws_discovery).await;
+    let mut device_urls = found
+        .as_ref()
+        .map(|f| f.device_urls.clone())
+        .unwrap_or_default();
+    let on_open_port = |url: &str| {
+        open_ports.is_none_or(|open| {
+            reqwest::Url::parse(url)
+                .ok()
+                .and_then(|u| u.port_or_known_default())
+                .is_some_and(|p| open.contains(&p))
+        })
+    };
+    for url in onvif::device_url_candidates(ip, port) {
+        if !device_urls.contains(&url) && on_open_port(&url) {
+            device_urls.push(url);
+        }
+    }
+    let probe = found.take().unwrap_or(ProbeMatch {
+        endpoint_reference: None,
+        device_urls: Vec::new(),
+        name: None,
+        hardware: None,
+        manufacturer: None,
+        video: true,
+    });
+    let mut candidate = new_candidate(opaque_id(), ip, probe, device_urls);
+    candidate.hikvision_hint = port == Some(onvif::HIKVISION_SDK_PORT);
+    enrich(&mut candidate).await;
+    // ONVIF may be off; known stream paths are offered instead.
+    settle(&mut candidate);
+    candidate
+}
+
 /// Ask a device who it is without credentials, and read its streams when it
 /// lets anyone do so (they prove whether it is already added).
 async fn enrich(candidate: &mut Candidate) {
@@ -1054,7 +1061,6 @@ async fn fetch_streams(
 }
 
 /// Device information and every stream of a candidate, over ONVIF only.
-#[allow(dead_code)] // Used by stream detection (next change).
 async fn fetch_onvif_streams(
     candidate: &Candidate,
     credentials: Option<&Credentials>,

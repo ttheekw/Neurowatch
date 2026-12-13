@@ -6,9 +6,9 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-struct FakeDevice {
-    udp_port: u16,
-    http_port: u16,
+pub(super) struct FakeDevice {
+    pub(super) udp_port: u16,
+    pub(super) http_port: u16,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -84,7 +84,7 @@ async fn fake_device(requires_auth: bool) -> FakeDevice {
 }
 
 /// A fake ONVIF device answering WS-Discovery on `ip:udp_port` (0: any port).
-async fn fake_device_at(requires_auth: bool, ip: &str, udp_port: u16) -> FakeDevice {
+pub(super) async fn fake_device_at(requires_auth: bool, ip: &str, udp_port: u16) -> FakeDevice {
     let udp = tokio::net::UdpSocket::bind((ip, udp_port))
         .await
         .expect("udp");

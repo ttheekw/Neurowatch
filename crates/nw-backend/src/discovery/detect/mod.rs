@@ -1,15 +1,1144 @@
-//! Finding a typed-in camera's streams from its address and credentials:
-//! ONVIF first, else a bounded check of the usual RTSP stream addresses.
+//! Finding a typed-in camera's streams from its address and credentials.
+//!
+//! ONVIF first: when the camera answers ONVIF on one of the usual HTTP ports
+//! (or the typed one), its own profiles are used and no RTSP request is
+//! made. Otherwise the usual RTSP ports are checked (an `OPTIONS` that an
+//! RTSP server answers), and on each one that answers, the usual stream paths
+//! of camera makers are asked with `DESCRIBE`, the maker the camera names
+//! first. The first path that answers with video is the main stream; its
+//! maker's grid stream is asked next.
+//!
+//! Lockout safety: until the camera has accepted the credentials once,
+//! paths are asked one at a time and the check stops after
+//! [`DetectConfig::max_auth_failures`] refusals. Everything is bounded: the
+//! number of `DESCRIBE`s, how many run at once, each step's time and the
+//! whole check's. A check nobody polls for a while stops by itself.
+//!
+//! Credentials stay in the job and the candidate cache, as for `profiles`;
+//! statuses, messages and logs never carry them. Stream URLs carry no
+//! credentials and are pinned to the camera's address and port.
 
-// Used by the detection job; until it lands, only by tests.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod pairing;
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod rtsp_client;
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod sdp;
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod templates;
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use nw_core::camera::CameraConfig;
+use nw_core::camera_discovery::{DiscoveryCandidate, StreamChoice};
+use serde::Serialize;
+use tokio_util::sync::CancellationToken;
+
+use super::onvif::{self, Credentials, MediaProfile, OnvifError};
+use super::rtsp::RtspDevice;
+use super::{
+    fetch_onvif_streams, locate, lock, opaque_id, present, prune as prune_all, resolve,
+    stream_choice, suggested_streams, CachedStream, Candidate, DiscoveryError, DiscoveryService,
+    Inner, Origin, Reach, Result, CACHE_TTL,
+};
+use pairing::{Found, Role};
+use rtsp_client::{Describe, PortCheck, Timeouts};
+use templates::Brand;
+
+/// Checks running at the same time on one recorder.
+const MAX_RUNNING: usize = 2;
+/// Finished checks kept for their status.
+const MAX_FINISHED: usize = 8;
+/// A port whose camera stops answering this many times in a row is left.
+const MAX_SILENT_PER_PORT: u32 = 3;
+
+/// What the operator typed.
+#[derive(Debug, Clone)]
+pub struct DetectRequest {
+    pub address: String,
+    pub port: Option<u16>,
+    pub credentials: Option<Credentials>,
+    pub from_portal: bool,
+}
+
+/// Ports, time limits and budgets. Tests use loopback ports and short times.
+#[derive(Debug, Clone)]
+pub(crate) struct DetectConfig {
+    pub onvif_ports: Vec<u16>,
+    pub rtsp_ports: Vec<u16>,
+    pub port_connect: Duration,
+    /// For the whole ONVIF stage.
+    pub onvif_budget: Duration,
+    pub rtsp: Timeouts,
+    /// `DESCRIBE`s at the same time once the credentials were accepted.
+    pub concurrency: usize,
+    /// Refused sign-ins before the check stops (until one was accepted).
+    pub max_auth_failures: u32,
+    pub max_describes: u32,
+    pub deadline: Duration,
+    /// Without a status poll for this long (the dialog closed), it stops.
+    pub idle_abandon: Duration,
+}
+
+impl DetectConfig {
+    pub(crate) fn real() -> Self {
+        Self {
+            onvif_ports: onvif::FALLBACK_PORTS.to_vec(),
+            rtsp_ports: vec![554, 8554, 5544, 10554, 5554],
+            port_connect: Duration::from_millis(700),
+            onvif_budget: Duration::from_secs(12),
+            rtsp: Timeouts {
+                connect: Duration::from_secs(1),
+                reply: Duration::from_millis(2500),
+            },
+            concurrency: 4,
+            max_auth_failures: 2,
+            max_describes: 60,
+            deadline: Duration::from_secs(40),
+            idle_abandon: Duration::from_secs(15),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DetectStage {
+    Onvif,
+    Ports,
+    Paths,
+    Finished,
+}
+
+#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DetectOutcome {
+    Found,
+    CredentialsRejected,
+    CredentialsNeeded,
+    PasswordTextNeeded,
+    /// The camera asks for a sign-in NeuroWatch cannot answer.
+    UnsupportedSignIn,
+    NoRtspPort,
+    NoStreamFound,
+    Unreachable,
+    Cancelled,
+    TimedOut,
+}
+
+/// A check as a UI sees it. Never carries credentials.
+#[derive(Debug, Serialize, Clone)]
+pub struct DetectStatus {
+    pub detect_id: String,
+    /// `running` or `done`.
+    pub status: &'static str,
+    pub stage: DetectStage,
+    pub done: u32,
+    pub total: u32,
+    pub message: String,
+    pub outcome: Option<DetectOutcome>,
+    /// `onvif` or `rtsp`, when streams were found.
+    pub method: Option<&'static str>,
+    pub brand: Option<String>,
+    pub open_ports: Vec<u16>,
+    /// The ONVIF device service that answered, if any did.
+    pub onvif_device_url: Option<String>,
+    pub candidate: Option<DiscoveryCandidate>,
+    pub streams: Vec<StreamChoice>,
+    pub main_stream_id: Option<String>,
+    pub sub_stream_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopReason {
+    Cancelled,
+    Abandoned,
+    Deadline,
+}
+
+/// One check in the registry.
+pub(super) struct DetectJob {
+    id: String,
+    running: bool,
+    stage: DetectStage,
+    done: u32,
+    total: u32,
+    message: String,
+    outcome: Option<DetectOutcome>,
+    method: Option<&'static str>,
+    brand: Option<String>,
+    open_ports: Vec<u16>,
+    onvif_device_url: Option<String>,
+    candidate_id: Option<String>,
+    main_stream_id: Option<String>,
+    sub_stream_id: Option<String>,
+    /// Refused sign-ins counted against the budget.
+    auth_failures: u32,
+    cancel: CancellationToken,
+    stop: Option<StopReason>,
+    last_poll: Instant,
+    started: Instant,
+}
+
+/// Drop finished checks that are old, or too many.
+pub(super) fn prune(inner: &mut Inner) {
+    let now = Instant::now();
+    inner
+        .detects
+        .retain(|_, job| job.running || now.duration_since(job.started) < CACHE_TTL);
+    let mut finished: Vec<(Instant, String)> = inner
+        .detects
+        .values()
+        .filter(|job| !job.running)
+        .map(|job| (job.started, job.id.clone()))
+        .collect();
+    finished.sort();
+    let excess = finished.len().saturating_sub(MAX_FINISHED);
+    for (_, id) in finished.into_iter().take(excess) {
+        inner.detects.remove(&id);
+    }
+}
+
+impl DiscoveryService {
+    /// Start finding the streams of a typed-in camera. Returns at once; poll
+    /// [`Self::detect_status`].
+    pub async fn detect_start(
+        &self,
+        request: DetectRequest,
+        cameras: &[CameraConfig],
+    ) -> Result<DetectStatus> {
+        if request.from_portal {
+            return Err(DiscoveryError(
+                "Finding a camera's streams is not available from the web portal.".into(),
+            ));
+        }
+        let ip = resolve(&request.address, false, self.allow_loopback).await?;
+        let detect_id = opaque_id();
+        let cancel = CancellationToken::new();
+        {
+            let mut inner = self.lock();
+            prune_all(&mut inner);
+            if inner.detects.values().filter(|job| job.running).count() >= MAX_RUNNING {
+                return Err(DiscoveryError(
+                    "Another camera is being checked; wait for it to finish.".into(),
+                ));
+            }
+            let now = Instant::now();
+            inner.detects.insert(
+                detect_id.clone(),
+                DetectJob {
+                    id: detect_id.clone(),
+                    running: true,
+                    stage: DetectStage::Onvif,
+                    done: 0,
+                    total: 0,
+                    message: "Checking ONVIF…".into(),
+                    outcome: None,
+                    method: None,
+                    brand: None,
+                    open_ports: Vec::new(),
+                    onvif_device_url: None,
+                    candidate_id: None,
+                    main_stream_id: None,
+                    sub_stream_id: None,
+                    auth_failures: 0,
+                    cancel: cancel.clone(),
+                    stop: None,
+                    last_poll: now,
+                    started: now,
+                },
+            );
+        }
+        tracing::info!(detect_id = %detect_id, "Camera stream detection started");
+        let job = Job {
+            inner: Arc::clone(&self.inner),
+            id: detect_id.clone(),
+            ip,
+            port: request.port.filter(|p| *p > 0),
+            credentials: request.credentials.filter(|c| !c.username.is_empty()),
+            ws_discovery: self.ports.ws_discovery,
+            config: self.detect.clone(),
+            cancel,
+        };
+        tokio::spawn(job.run());
+        self.detect_status(&detect_id, cameras)
+    }
+
+    /// A check's progress or result; also tells it someone is still waiting.
+    pub fn detect_status(&self, detect_id: &str, cameras: &[CameraConfig]) -> Result<DetectStatus> {
+        let mut inner = self.lock();
+        prune_all(&mut inner);
+        let inner = &mut *inner;
+        let Some(job) = inner.detects.get_mut(detect_id) else {
+            return Err(DiscoveryError(
+                "That camera check has expired. Load the streams again.".into(),
+            ));
+        };
+        job.last_poll = Instant::now();
+        let candidate = job
+            .candidate_id
+            .as_ref()
+            .and_then(|id| inner.candidates.get(id));
+        Ok(DetectStatus {
+            detect_id: job.id.clone(),
+            status: if job.running { "running" } else { "done" },
+            stage: job.stage,
+            done: job.done,
+            total: job.total,
+            message: job.message.clone(),
+            outcome: job.outcome,
+            method: job.method,
+            brand: job.brand.clone(),
+            open_ports: job.open_ports.clone(),
+            onvif_device_url: job.onvif_device_url.clone(),
+            candidate: candidate.map(|c| present(c, cameras)),
+            streams: candidate
+                .map(|c| c.streams.iter().map(|s| stream_choice(s, true)).collect())
+                .unwrap_or_default(),
+            main_stream_id: candidate.and(job.main_stream_id.clone()),
+            sub_stream_id: candidate.and(job.sub_stream_id.clone()),
+        })
+    }
+
+    /// Stop a check; it ends at its next step.
+    pub fn detect_cancel(&self, detect_id: &str) -> Result<()> {
+        let mut inner = self.lock();
+        match inner.detects.get_mut(detect_id) {
+            Some(job) => {
+                if job.running && job.stop.is_none() {
+                    job.stop = Some(StopReason::Cancelled);
+                }
+                job.cancel.cancel();
+                Ok(())
+            }
+            None => Err(DiscoveryError("That camera check has expired.".into())),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_detect_config(mut self, config: DetectConfig) -> Self {
+        self.detect = config;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn detect_auth_failures(&self, detect_id: &str) -> Option<u32> {
+        self.lock().detects.get(detect_id).map(|j| j.auth_failures)
+    }
+}
+
+/// How a check ended, before its stop reason is applied.
+struct Ending {
+    outcome: DetectOutcome,
+    message: String,
+    method: Option<&'static str>,
+    candidate: Option<Candidate>,
+    main: Option<String>,
+    sub: Option<String>,
+}
+
+impl Ending {
+    fn plain(outcome: DetectOutcome, message: impl Into<String>) -> Self {
+        Self {
+            outcome,
+            message: message.into(),
+            method: None,
+            candidate: None,
+            main: None,
+            sub: None,
+        }
+    }
+}
+
+/// Everything the spawned check needs: no reference to the service, no
+/// lock held across an await.
+struct Job {
+    inner: Arc<Mutex<Inner>>,
+    id: String,
+    ip: Ipv4Addr,
+    port: Option<u16>,
+    credentials: Option<Credentials>,
+    ws_discovery: u16,
+    config: DetectConfig,
+    cancel: CancellationToken,
+}
+
+/// What the ONVIF stage learned when it found no streams.
+#[derive(Default)]
+struct OnvifLeads {
+    any_port_open: bool,
+    rejected: bool,
+    needs_credentials: bool,
+    brand_hint: Option<String>,
+    candidate: Option<Box<Candidate>>,
+}
+
+/// The RTSP paths stage's running totals.
+struct PathsState {
+    describes: u32,
+    total: u32,
+    confirmed: bool,
+    auth_failures: u32,
+    rejections: u32,
+}
+
+/// What stopped the paths stage early.
+enum PathsStop {
+    Rejected,
+    SilentAfterPassword,
+    NeedsCredentials,
+    NeedsPasswordText,
+    Unsupported,
+    Cancelled,
+}
+
+impl Job {
+    fn update(&self, change: impl FnOnce(&mut DetectJob)) {
+        if let Some(job) = lock(&self.inner).detects.get_mut(&self.id) {
+            change(job);
+        }
+    }
+
+    fn progress(&self, stage: DetectStage, done: u32, total: u32, message: String) {
+        self.update(|job| {
+            job.stage = stage;
+            job.done = done;
+            job.total = total;
+            job.message = message;
+        });
+    }
+
+    async fn run(self) {
+        let finished = CancellationToken::new();
+        let watchdog = tokio::spawn(watch(
+            Arc::clone(&self.inner),
+            self.id.clone(),
+            self.cancel.clone(),
+            finished.clone(),
+            self.config.idle_abandon,
+            self.config.deadline,
+        ));
+        let ending = self.detect().await;
+        finished.cancel();
+        let _ = watchdog.await;
+        self.finish(ending);
+    }
+
+    fn finish(&self, mut ending: Ending) {
+        let mut guard = lock(&self.inner);
+        let inner = &mut *guard;
+        let stop = inner.detects.get(&self.id).and_then(|job| job.stop);
+        let found_main = ending.candidate.is_some() && ending.main.is_some();
+        match stop {
+            Some(StopReason::Cancelled | StopReason::Abandoned) => {
+                ending = Ending::plain(DetectOutcome::Cancelled, "Stopped.");
+            }
+            Some(StopReason::Deadline) if !found_main => {
+                ending = Ending::plain(
+                    DetectOutcome::TimedOut,
+                    "The camera took too long to answer. Check the address, or enter the stream URL under Stream URLs.",
+                );
+            }
+            _ => {}
+        }
+        let candidate_id = ending.candidate.map(|candidate| {
+            let id = candidate.id.clone();
+            inner.candidates.insert(id.clone(), candidate);
+            id
+        });
+        if let Some(job) = inner.detects.get_mut(&self.id) {
+            job.running = false;
+            job.stage = DetectStage::Finished;
+            job.outcome = Some(ending.outcome);
+            job.message = ending.message;
+            job.method = ending.method;
+            job.candidate_id = candidate_id;
+            job.main_stream_id = ending.main;
+            job.sub_stream_id = ending.sub;
+            tracing::info!(
+                detect_id = %self.id,
+                outcome = ?ending.outcome,
+                method = ?ending.method,
+                brand = ?job.brand,
+                "Camera stream detection finished"
+            );
+        }
+    }
+
+    async fn detect(&self) -> Ending {
+        let leads = match self.onvif_stage().await {
+            Ok(found) => return found,
+            Err(leads) => leads,
+        };
+        if self.cancel.is_cancelled() {
+            return Ending::plain(DetectOutcome::Cancelled, "Stopped.");
+        }
+        self.rtsp_stages(leads).await
+    }
+
+    /// Ports in the order to try: the typed one first, then the list, each once.
+    fn ports_with_typed(&self, list: &[u16], max: usize) -> Vec<u16> {
+        let mut ports: Vec<u16> = self.port.into_iter().collect();
+        for port in list {
+            if !ports.contains(port) {
+                ports.push(*port);
+            }
+        }
+        ports.truncate(max);
+        ports
+    }
+
+    async fn onvif_stage(&self) -> std::result::Result<Ending, OnvifLeads> {
+        let mut leads = OnvifLeads::default();
+        let ports = self.ports_with_typed(&self.config.onvif_ports, 8);
+        self.progress(DetectStage::Onvif, 0, 0, "Checking ONVIF…".into());
+        let open = open_ports(self.ip, &ports, self.config.port_connect, &self.cancel).await;
+        tracing::info!(detect_id = %self.id, stage = "onvif", open = ?open, "Camera stream detection");
+        if open.is_empty() {
+            return Err(leads);
+        }
+        leads.any_port_open = true;
+        let ask = async {
+            let candidate = locate(self.ws_discovery, self.ip, self.port, Some(&open)).await;
+            if !candidate.onvif_answered {
+                return (candidate, None);
+            }
+            let streams = fetch_onvif_streams(&candidate, self.credentials.as_ref()).await;
+            (candidate, Some(streams))
+        };
+        let asked = tokio::select! {
+            () = self.cancel.cancelled() => None,
+            asked = tokio::time::timeout(self.config.onvif_budget, ask) => asked.ok(),
+        };
+        let Some((mut candidate, streams)) = asked else {
+            return Err(leads);
+        };
+        leads.brand_hint = candidate.info.manufacturer.clone();
+        let device_url = candidate
+            .onvif_answered
+            .then(|| candidate.device_urls.first().cloned())
+            .flatten();
+        self.update(|job| job.onvif_device_url = device_url);
+        match streams {
+            Some(Ok((info, streams))) if !streams.is_empty() => {
+                if info != onvif::DeviceInfo::default() {
+                    candidate.info = info;
+                }
+                candidate.streams = streams;
+                candidate.credentials = self.credentials.clone();
+                candidate.reach = Reach::Ready;
+                candidate.expires = Instant::now() + CACHE_TTL;
+                let (main, sub) = suggested_streams(&candidate.streams);
+                let brand = candidate.info.manufacturer.clone();
+                self.update(|job| job.brand = brand);
+                return Ok(Ending {
+                    outcome: DetectOutcome::Found,
+                    message: "Found over ONVIF. Check the streams, then add the camera.".into(),
+                    method: Some("onvif"),
+                    candidate: Some(candidate),
+                    main,
+                    sub,
+                });
+            }
+            Some(Err(OnvifError::Unauthorized)) => {
+                if self.credentials.is_some() {
+                    leads.rejected = true;
+                } else {
+                    leads.needs_credentials = true;
+                }
+            }
+            _ => {}
+        }
+        leads.candidate = Some(Box::new(candidate));
+        Err(leads)
+    }
+
+    async fn rtsp_stages(&self, leads: OnvifLeads) -> Ending {
+        let ports = self.ports_with_typed(&self.config.rtsp_ports, 7);
+        let total = u32::try_from(ports.len()).unwrap_or(u32::MAX);
+        self.progress(
+            DetectStage::Ports,
+            0,
+            total,
+            format!("Checking RTSP ports ({})…", port_list(&ports)),
+        );
+        let checks = check_ports(self.ip, &ports, &self.config.rtsp, &self.cancel).await;
+        if self.cancel.is_cancelled() {
+            return Ending::plain(DetectOutcome::Cancelled, "Stopped.");
+        }
+        let any_open = leads.any_port_open
+            || checks
+                .iter()
+                .any(|(_, check)| matches!(check, PortCheck::Rtsp { .. } | PortCheck::Open));
+        let rtsp: Vec<(u16, Option<String>)> = checks
+            .into_iter()
+            .filter_map(|(port, check)| match check {
+                PortCheck::Rtsp { server } => Some((port, server)),
+                _ => None,
+            })
+            .collect();
+        let open: Vec<u16> = rtsp.iter().map(|(port, _)| *port).collect();
+        let hint = leads.brand_hint.clone().or_else(|| {
+            rtsp.iter()
+                .filter_map(|(_, server)| server.clone())
+                .find(|server| {
+                    templates::BRANDS
+                        .iter()
+                        .any(|b| templates::names(b, server))
+                })
+        });
+        let open_for_job = open.clone();
+        self.update(|job| {
+            job.open_ports = open_for_job;
+            job.done = total;
+        });
+        tracing::info!(detect_id = %self.id, stage = "ports", open = ?open, "Camera stream detection");
+        if open.is_empty() {
+            if leads.rejected {
+                return Ending::plain(
+                    DetectOutcome::CredentialsRejected,
+                    "The camera refused that username and password.",
+                );
+            }
+            if leads.needs_credentials {
+                return Ending::plain(
+                    DetectOutcome::CredentialsNeeded,
+                    "The camera asks for a username and password.",
+                );
+            }
+            return if any_open {
+                Ending::plain(
+                    DetectOutcome::NoRtspPort,
+                    format!(
+                        "No RTSP port answered (tried {}). Check the address, or enter the stream URL under Stream URLs.",
+                        port_list(&ports)
+                    ),
+                )
+            } else {
+                Ending::plain(
+                    DetectOutcome::Unreachable,
+                    "The camera did not answer at that address. Check the address and that the camera is on.",
+                )
+            };
+        }
+        self.paths_stage(&open, &rtsp, hint.as_deref(), leads).await
+    }
+
+    async fn paths_stage(
+        &self,
+        open: &[u16],
+        servers: &[(u16, Option<String>)],
+        hint: Option<&str>,
+        leads: OnvifLeads,
+    ) -> Ending {
+        let brands = templates::ordered(hint);
+        let probes: Vec<(u16, &'static Brand, usize)> = open
+            .iter()
+            .flat_map(|port| {
+                brands.iter().flat_map(move |brand| {
+                    (0..brand.pairs.len()).map(move |index| (*port, *brand, index))
+                })
+            })
+            .collect();
+        let mut state = PathsState {
+            describes: 0,
+            total: u32::try_from(probes.len())
+                .unwrap_or(u32::MAX)
+                .min(self.config.max_describes),
+            confirmed: false,
+            auth_failures: 0,
+            rejections: 0,
+        };
+        let mut silent: std::collections::HashMap<u16, u32> = std::collections::HashMap::new();
+        let mut next = 0;
+        let mut stopped: Option<PathsStop> = None;
+        let mut found_main: Option<(u16, &'static Brand, usize, Found)> = None;
+        while next < probes.len() && found_main.is_none() && stopped.is_none() {
+            if self.cancel.is_cancelled() {
+                stopped = Some(PathsStop::Cancelled);
+                break;
+            }
+            let left = self.config.max_describes.saturating_sub(state.describes) as usize;
+            let width = if state.confirmed {
+                self.config.concurrency.max(1)
+            } else {
+                1
+            };
+            let wave: Vec<(u16, &'static Brand, usize)> = probes
+                .iter()
+                .skip(next)
+                .filter(|(port, _, _)| silent.get(port).copied().unwrap_or(0) < MAX_SILENT_PER_PORT)
+                .take(width.min(left))
+                .copied()
+                .collect();
+            if wave.is_empty() {
+                break;
+            }
+            // Where this wave ends in the probe list (skipped ports included).
+            let last = wave.last().copied();
+            next = probes
+                .iter()
+                .position(|p| Some(*p) == last.map(|l| (l.0, l.1, l.2)))
+                .map_or(probes.len(), |at| at + 1);
+            if let Some((port, brand, _)) = wave.first() {
+                self.progress(
+                    DetectStage::Paths,
+                    state.describes,
+                    state.total,
+                    trying(brand, *port, state.describes + 1, state.total),
+                );
+            }
+            let mut set = tokio::task::JoinSet::new();
+            for (order, (port, brand, index)) in wave.iter().copied().enumerate() {
+                let path = brand.pairs.get(index).map(|p| p.main).unwrap_or_default();
+                let (ip, credentials, allow, timeouts, cancel) = self.describe_args();
+                set.spawn(async move {
+                    let reply = rtsp_client::describe(
+                        ip,
+                        port,
+                        path,
+                        credentials.as_ref(),
+                        allow,
+                        &timeouts,
+                        &cancel,
+                    )
+                    .await;
+                    (order, port, brand, index, reply)
+                });
+            }
+            let mut replies = Vec::with_capacity(wave.len());
+            while let Some(joined) = set.join_next().await {
+                if let Ok(reply) = joined {
+                    replies.push(reply);
+                }
+            }
+            replies.sort_by_key(|(order, ..)| *order);
+            for (_, port, brand, index, reply) in replies {
+                state.describes += 1;
+                if reply.sent_credentials
+                    && !matches!(
+                        reply.outcome,
+                        Describe::Rejected { .. }
+                            | Describe::Timeout
+                            | Describe::Closed
+                            | Describe::Cancelled
+                    )
+                {
+                    state.confirmed = true;
+                }
+                match reply.outcome {
+                    Describe::Ok { sdp } => {
+                        silent.insert(port, 0);
+                        if found_main.is_none() {
+                            let path = brand.pairs.get(index).map(|p| p.main).unwrap_or_default();
+                            found_main = Some((
+                                port,
+                                brand,
+                                index,
+                                Found {
+                                    brand: brand.id,
+                                    port,
+                                    path,
+                                    pair_main: path,
+                                    role: Role::Main,
+                                    info: sdp,
+                                },
+                            ));
+                        }
+                    }
+                    Describe::NotFound | Describe::NotRtsp => {
+                        silent.insert(port, 0);
+                    }
+                    Describe::Rejected { .. } => {
+                        silent.insert(port, 0);
+                        if !state.confirmed {
+                            state.auth_failures += 1;
+                            state.rejections += 1;
+                        }
+                    }
+                    Describe::Timeout | Describe::Closed => {
+                        *silent.entry(port).or_insert(0) += 1;
+                        if reply.sent_credentials && !state.confirmed {
+                            state.auth_failures += 1;
+                        }
+                    }
+                    Describe::NeedsCredentials => {
+                        stopped.get_or_insert(PathsStop::NeedsCredentials);
+                    }
+                    Describe::NeedsPasswordText => {
+                        stopped.get_or_insert(PathsStop::NeedsPasswordText);
+                    }
+                    Describe::Unsupported => {
+                        stopped.get_or_insert(PathsStop::Unsupported);
+                    }
+                    Describe::Cancelled => {
+                        stopped.get_or_insert(PathsStop::Cancelled);
+                    }
+                }
+                if !state.confirmed && state.auth_failures >= self.config.max_auth_failures {
+                    stopped.get_or_insert(if state.rejections > 0 {
+                        PathsStop::Rejected
+                    } else {
+                        PathsStop::SilentAfterPassword
+                    });
+                }
+            }
+            let (failures, done) = (state.auth_failures, state.describes);
+            self.update(|job| {
+                job.auth_failures = failures;
+                job.done = done.min(job.total);
+            });
+            if state.describes >= self.config.max_describes {
+                break;
+            }
+        }
+        tracing::info!(
+            detect_id = %self.id,
+            stage = "paths",
+            describes = state.describes,
+            auth_failures = state.auth_failures,
+            "Camera stream detection"
+        );
+        if let Some(stop) = stopped.filter(|_| found_main.is_none()) {
+            return stop_ending(stop, self.config.max_auth_failures);
+        }
+        let Some((port, brand, index, main)) = found_main else {
+            if leads.rejected && state.rejections == 0 && !state.confirmed {
+                return Ending::plain(
+                    DetectOutcome::CredentialsRejected,
+                    "The camera refused that username and password.",
+                );
+            }
+            return Ending::plain(
+                DetectOutcome::NoStreamFound,
+                format!(
+                    "RTSP answers on port {}, but none of the usual stream addresses worked. Enter the stream URL under Stream URLs.",
+                    port_list(open)
+                ),
+            );
+        };
+        self.update(|job| job.brand = Some(brand.label.to_owned()));
+        let found = self.companions(port, brand, index, main, &mut state).await;
+        self.found(port, brand, found, servers, leads)
+    }
+
+    fn describe_args(
+        &self,
+    ) -> (
+        Ipv4Addr,
+        Option<Credentials>,
+        bool,
+        Timeouts,
+        CancellationToken,
+    ) {
+        let allow = self
+            .credentials
+            .as_ref()
+            .is_some_and(|c| c.allow_password_text)
+            || crate::camera_auth::password_text_everywhere();
+        (
+            self.ip,
+            self.credentials.clone(),
+            allow,
+            self.config.rtsp,
+            self.cancel.clone(),
+        )
+    }
+
+    /// The grid stream of the main stream's pair, and the brand's other
+    /// streams (more sensors), asked together.
+    async fn companions(
+        &self,
+        port: u16,
+        brand: &'static Brand,
+        index: usize,
+        main: Found,
+        state: &mut PathsState,
+    ) -> Vec<Found> {
+        let pair_main = main.path;
+        let mut asks: Vec<(&'static str, Role)> = Vec::new();
+        if let Some(sub) = brand.pairs.get(index).and_then(|p| p.sub) {
+            asks.push((sub, Role::Sub));
+        }
+        asks.extend(brand.extras.iter().map(|path| (*path, Role::Extra)));
+        let left = self.config.max_describes.saturating_sub(state.describes) as usize;
+        asks.truncate(left);
+        let mut found = vec![main];
+        if asks.is_empty() || self.cancel.is_cancelled() {
+            return found;
+        }
+        self.progress(
+            DetectStage::Paths,
+            state.describes,
+            state.total,
+            format!(
+                "Found the main stream; checking the {} grid stream on port {port}…",
+                label(brand)
+            ),
+        );
+        let permits = Arc::new(tokio::sync::Semaphore::new(self.config.concurrency.max(1)));
+        let mut set = tokio::task::JoinSet::new();
+        for (order, (path, role)) in asks.into_iter().enumerate() {
+            let (ip, credentials, allow, timeouts, cancel) = self.describe_args();
+            let permits = Arc::clone(&permits);
+            set.spawn(async move {
+                let _permit = permits.acquire_owned().await.ok();
+                let reply = rtsp_client::describe(
+                    ip,
+                    port,
+                    path,
+                    credentials.as_ref(),
+                    allow,
+                    &timeouts,
+                    &cancel,
+                )
+                .await;
+                (order, path, role, reply)
+            });
+        }
+        let mut replies = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok(reply) = joined {
+                replies.push(reply);
+            }
+        }
+        replies.sort_by_key(|(order, ..)| *order);
+        for (_, path, role, reply) in replies {
+            state.describes += 1;
+            if let Describe::Ok { sdp } = reply.outcome {
+                found.push(Found {
+                    brand: brand.id,
+                    port,
+                    path,
+                    pair_main: if role == Role::Sub { pair_main } else { path },
+                    role,
+                    info: sdp,
+                });
+            }
+        }
+        found
+    }
+
+    /// The verified streams as a candidate ready to add.
+    fn found(
+        &self,
+        port: u16,
+        brand: &'static Brand,
+        found: Vec<Found>,
+        servers: &[(u16, Option<String>)],
+        leads: OnvifLeads,
+    ) -> Ending {
+        let found = pairing::dedup(found);
+        let (main_at, sub_at) = pairing::pair(&found);
+        let streams: Vec<CachedStream> = found
+            .iter()
+            .enumerate()
+            .map(|(at, stream)| CachedStream {
+                stream_id: format!("s{}", at + 1),
+                profile: MediaProfile {
+                    token: format!("rtsp:{}:{}", stream.brand, stream.path),
+                    name: stream_name(stream.role, brand),
+                    width: stream.info.width,
+                    height: stream.info.height,
+                    encoding: stream.info.codec.clone(),
+                },
+                url: format!("rtsp://{}:{}{}", self.ip, stream.port, stream.path),
+            })
+            .collect();
+        let id_at = |at: Option<usize>| {
+            at.and_then(|at| streams.get(at))
+                .map(|s| s.stream_id.clone())
+        };
+        let (main, sub) = (id_at(main_at), id_at(sub_at));
+        let server = servers
+            .iter()
+            .find(|(p, _)| *p == port)
+            .and_then(|(_, server)| server.clone());
+        let mut candidate = match leads.candidate {
+            Some(onvif) => *onvif,
+            None => super::new_candidate(opaque_id(), self.ip, super::blank_probe(), Vec::new()),
+        };
+        candidate.id = opaque_id();
+        candidate.origin = Origin::Rtsp;
+        candidate.reach = Reach::Ready;
+        candidate.streams = streams;
+        candidate.credentials = self.credentials.clone();
+        candidate.expires = Instant::now() + CACHE_TTL;
+        if candidate.info.manufacturer.is_none() && brand.id != "generic" {
+            candidate.info.manufacturer = Some(brand.label.to_owned());
+        }
+        candidate.rtsp = Some(RtspDevice {
+            address: self.ip,
+            port,
+            server,
+        });
+        Ending {
+            outcome: DetectOutcome::Found,
+            message: format!(
+                "Found over RTSP ({} addresses on port {port}). Check the streams, then add the camera.",
+                label(brand)
+            ),
+            method: Some("rtsp"),
+            candidate: Some(candidate),
+            main,
+            sub,
+        }
+    }
+}
+
+fn label(brand: &Brand) -> &'static str {
+    if brand.id == "generic" {
+        "common"
+    } else {
+        brand.label
+    }
+}
+
+fn stream_name(role: Role, brand: &Brand) -> String {
+    let kind = match role {
+        Role::Main => "Main stream",
+        Role::Sub => "Sub stream",
+        Role::Extra => "Other stream",
+    };
+    format!("{kind} ({} address)", label(brand))
+}
+
+fn trying(brand: &Brand, port: u16, at: u32, total: u32) -> String {
+    format!(
+        "Trying the usual {} stream addresses on port {port} ({} of {total})…",
+        label(brand),
+        at.min(total)
+    )
+}
+
+fn port_list(ports: &[u16]) -> String {
+    ports
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn stop_ending(stop: PathsStop, max_auth_failures: u32) -> Ending {
+    match stop {
+        PathsStop::Rejected => Ending::plain(
+            DetectOutcome::CredentialsRejected,
+            format!(
+                "The camera refused that username and password. NeuroWatch stopped after {max_auth_failures} tries so the camera does not lock the account."
+            ),
+        ),
+        PathsStop::SilentAfterPassword => Ending::plain(
+            DetectOutcome::NoStreamFound,
+            "The camera stopped answering after the password was sent. NeuroWatch stopped so the camera does not lock the account.",
+        ),
+        PathsStop::NeedsCredentials => Ending::plain(
+            DetectOutcome::CredentialsNeeded,
+            "The camera asks for a username and password.",
+        ),
+        PathsStop::NeedsPasswordText => Ending::plain(
+            DetectOutcome::PasswordTextNeeded,
+            "This camera only accepts a password sent unencrypted.",
+        ),
+        PathsStop::Unsupported => Ending::plain(
+            DetectOutcome::UnsupportedSignIn,
+            "The camera asks for a kind of sign-in NeuroWatch cannot answer. Enter the stream URL under Stream URLs.",
+        ),
+        PathsStop::Cancelled => Ending::plain(DetectOutcome::Cancelled, "Stopped."),
+    }
+}
+
+/// The ports of `ports` that accept a TCP connection.
+async fn open_ports(
+    ip: Ipv4Addr,
+    ports: &[u16],
+    limit: Duration,
+    cancel: &CancellationToken,
+) -> Vec<u16> {
+    let mut set = tokio::task::JoinSet::new();
+    for (order, port) in ports.iter().copied().enumerate() {
+        let cancel = cancel.clone();
+        set.spawn(async move {
+            let connect = tokio::net::TcpStream::connect(SocketAddr::from((ip, port)));
+            let open = tokio::select! {
+                () = cancel.cancelled() => false,
+                result = tokio::time::timeout(limit, connect) => matches!(result, Ok(Ok(_))),
+            };
+            (order, port, open)
+        });
+    }
+    let mut open = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok((order, port, true)) = joined {
+            open.push((order, port));
+        }
+    }
+    open.sort_unstable();
+    open.into_iter().map(|(_, port)| port).collect()
+}
+
+/// `OPTIONS` on every port at once, in the ports' order.
+async fn check_ports(
+    ip: Ipv4Addr,
+    ports: &[u16],
+    timeouts: &Timeouts,
+    cancel: &CancellationToken,
+) -> Vec<(u16, PortCheck)> {
+    let mut set = tokio::task::JoinSet::new();
+    for (order, port) in ports.iter().copied().enumerate() {
+        let (timeouts, cancel) = (*timeouts, cancel.clone());
+        set.spawn(async move {
+            (
+                order,
+                port,
+                rtsp_client::options(ip, port, &timeouts, &cancel).await,
+            )
+        });
+    }
+    let mut checks = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(check) = joined {
+            checks.push(check);
+        }
+    }
+    checks.sort_by_key(|(order, ..)| *order);
+    checks
+        .into_iter()
+        .map(|(_, port, check)| (port, check))
+        .collect()
+}
+
+/// Stops the check when nobody polled it for `idle`, or at `deadline`.
+async fn watch(
+    inner: Arc<Mutex<Inner>>,
+    id: String,
+    cancel: CancellationToken,
+    finished: CancellationToken,
+    idle: Duration,
+    deadline: Duration,
+) {
+    let until = tokio::time::Instant::now() + deadline;
+    let tick = (idle / 4).clamp(Duration::from_millis(20), Duration::from_millis(250));
+    loop {
+        let stop = tokio::select! {
+            () = finished.cancelled() => return,
+            () = cancel.cancelled() => return,
+            () = tokio::time::sleep_until(until) => Some(StopReason::Deadline),
+            () = tokio::time::sleep(tick) => {
+                let guard = lock(&inner);
+                let idle_too_long = guard
+                    .detects
+                    .get(&id)
+                    .is_none_or(|job| job.last_poll.elapsed() > idle);
+                idle_too_long.then_some(StopReason::Abandoned)
+            }
+        };
+        if let Some(reason) = stop {
+            if let Some(job) = lock(&inner).detects.get_mut(&id) {
+                job.stop.get_or_insert(reason);
+            }
+            tracing::info!(detect_id = %id, reason = ?reason, "Camera stream detection stopping");
+            cancel.cancel();
+            return;
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests;

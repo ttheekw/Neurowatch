@@ -168,11 +168,6 @@ pub(crate) fn ordered(hint: Option<&str>) -> Vec<&'static Brand> {
     hinted.into_iter().chain(rest).collect()
 }
 
-/// The brand of a label hint, for messages ("Hikvision").
-pub(crate) fn by_id(id: &str) -> Option<&'static Brand> {
-    BRANDS.iter().find(|brand| brand.id == id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,8 +221,6 @@ mod tests {
         );
         assert_eq!(ordered(Some("Amcrest"))[0].id, "dahua");
         assert_eq!(ordered(Some("TP-LINK"))[0].id, "tplink");
-        assert_eq!(by_id("axis").map(|b| b.label), Some("Axis"));
-        assert!(by_id("nope").is_none());
     }
 
     #[test]
