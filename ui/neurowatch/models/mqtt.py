@@ -141,6 +141,9 @@ class MqttStatus:
     state: str = "off"
     detail: str | None = None
     broker: str | None = None
+    #: The saved settings have a user name or password and TLS is off
+    #: (whether MQTT is on or not); false from a recorder that does not say.
+    credentials_without_tls: bool = False
 
     @classmethod
     def from_json(cls, raw: object) -> MqttStatus:
@@ -152,18 +155,30 @@ class MqttStatus:
             state=state if isinstance(state, str) else "off",
             detail=detail if isinstance(detail, str) else None,
             broker=broker if isinstance(broker, str) else None,
+            credentials_without_tls=data.get("credentials_without_tls") is True,
         )
 
     @property
     def text(self) -> str:
         where = f" to {self.broker}" if self.broker else ""
         if self.state == "connected":
-            return f"Connected{where}."
-        if self.state == "connecting":
-            return f"Connecting{where}…"
-        if self.state == "error":
-            return f"Not connected{where}: {self.detail or 'unknown problem'}."
-        return "Off. Turn it on and enter your broker to send events."
+            connection = f"Connected{where}."
+        elif self.state == "connecting":
+            connection = f"Connecting{where}…"
+        elif self.state == "error":
+            connection = f"Not connected{where}: {self.detail or 'unknown problem'}."
+        else:
+            connection = "Off. Turn it on and enter your broker to send events."
+        note = self.login_note
+        return f"{connection} {note}" if note else connection
+
+    @property
+    def login_note(self) -> str:
+        """The saved login goes to the broker unencrypted; empty when it does not."""
+        if not self.credentials_without_tls:
+            return ""
+        verb = "would be" if self.state == "off" else "are"
+        return f"The user name and password {verb} sent to the broker without encryption."
 
     @property
     def tone(self) -> str:
