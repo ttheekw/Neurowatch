@@ -197,6 +197,8 @@ struct Inner {
     candidates: HashMap<String, Candidate>,
     /// Stream detections of typed-in cameras (`detect`).
     detects: HashMap<String, detect::DetectJob>,
+    /// Passwords cameras did not accept lately, per address (`detect`).
+    sign_ins: detect::budget::SignIns,
 }
 
 /// The discovery service of one node. Cheap to share; every UI uses the same one.
@@ -1057,21 +1059,26 @@ async fn fetch_streams(
     candidate: &Candidate,
     credentials: Option<&Credentials>,
 ) -> std::result::Result<(DeviceInfo, Vec<CachedStream>), OnvifError> {
-    fetch_streams_with(candidate, credentials, true).await
+    fetch_streams_with(candidate, credentials, true, None).await
 }
 
 /// Device information and every stream of a candidate, over ONVIF only.
+/// Every request carrying the password counts against `budget` (a camera
+/// check's), of which this may spend up to `stage_limit`.
 async fn fetch_onvif_streams(
     candidate: &Candidate,
     credentials: Option<&Credentials>,
+    budget: Arc<detect::budget::AuthBudget>,
+    stage_limit: u32,
 ) -> std::result::Result<(DeviceInfo, Vec<CachedStream>), OnvifError> {
-    fetch_streams_with(candidate, credentials, false).await
+    fetch_streams_with(candidate, credentials, false, Some((budget, stage_limit))).await
 }
 
 async fn fetch_streams_with(
     candidate: &Candidate,
     credentials: Option<&Credentials>,
     maker_paths: bool,
+    budget: Option<(Arc<detect::budget::AuthBudget>, u32)>,
 ) -> std::result::Result<(DeviceInfo, Vec<CachedStream>), OnvifError> {
     let maker_streams = |candidate: &Candidate| {
         if maker_paths {
@@ -1081,6 +1088,9 @@ async fn fetch_streams_with(
         }
     };
     let mut client = SoapClient::new()?;
+    if let Some((budget, stage_limit)) = budget {
+        client = client.with_budget(budget, stage_limit);
+    }
     let mut last = OnvifError::Unreachable("no device service answered".into());
     for device_url in &candidate.device_urls {
         client.sync_clock(device_url).await;

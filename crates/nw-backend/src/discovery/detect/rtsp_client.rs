@@ -4,7 +4,9 @@
 //! The request goes to the camera's IPv4 address only; redirects and
 //! `Content-Base` are not followed. A Digest challenge is answered whenever
 //! the camera offers one; the password is sent unencrypted (Basic) only when
-//! the caller allows it. Replies are capped (headers 8 KiB, SDP 64 KiB), every
+//! the caller allows it. With a sign-in budget, every request carrying the
+//! password (a re-sent one too) is counted before it is sent, and none is sent
+//! once the budget is spent. Replies are capped (headers 8 KiB, SDP 64 KiB), every
 //! step has a time limit, and the cancel token ends the exchange at once.
 //! Nothing here logs; replies never carry credentials back to the caller.
 
@@ -16,6 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
+use super::budget::{AuthBudget, Service, Spend};
 use super::sdp::{self, SdpInfo};
 use crate::camera_auth::{self, Challenge};
 use crate::discovery::onvif::Credentials;
@@ -54,18 +57,32 @@ pub(crate) enum Describe {
     Unsupported,
     /// Something other than an RTSP server answered.
     NotRtsp,
+    /// The camera asked for the password again and the sign-in budget is
+    /// spent: nothing was sent.
+    HeldBack,
     Timeout,
     /// The connection failed or closed before a whole reply.
     Closed,
     Cancelled,
 }
 
-/// A `DESCRIBE`'s outcome, and whether credentials went to the camera (a
-/// Digest answer or, when allowed, Basic).
+/// A `DESCRIBE`'s outcome, and how many requests carried the credentials (a
+/// Digest answer or, when allowed, Basic; re-sent ones included).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Reply {
     pub outcome: Describe,
     pub sent_credentials: bool,
+    pub password_sends: u32,
+}
+
+/// The credentials of a `DESCRIBE`, and the budget their sending counts
+/// against.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SignIn<'a> {
+    pub credentials: Option<&'a Credentials>,
+    /// Basic sign-in (the password unencrypted) is allowed.
+    pub allow_password_text: bool,
+    pub budget: Option<&'a AuthBudget>,
 }
 
 /// What an `OPTIONS` check of a port found.
@@ -300,31 +317,31 @@ async fn exchange(
 
 /// `DESCRIBE rtsp://ip:port{path}`: first without credentials; on a 401,
 /// once more with the answer to its challenge (and once again only when the
-/// camera says the nonce merely went stale).
+/// camera says the nonce merely went stale, or closed the connection before
+/// answering).
 pub(crate) async fn describe(
     ip: Ipv4Addr,
     port: u16,
     path: &str,
-    credentials: Option<&Credentials>,
-    allow_password_text: bool,
+    sign_in: SignIn<'_>,
     timeouts: &Timeouts,
     cancel: &CancellationToken,
 ) -> Reply {
-    let mut sent_credentials = false;
+    let mut password_sends = 0;
     let outcome = describe_inner(
         ip,
         port,
         path,
-        credentials,
-        allow_password_text,
+        sign_in,
         timeouts,
         cancel,
-        &mut sent_credentials,
+        &mut password_sends,
     )
     .await;
     Reply {
         outcome,
-        sent_credentials,
+        sent_credentials: password_sends > 0,
+        password_sends,
     }
 }
 
@@ -354,16 +371,34 @@ fn closes(response: &Response) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("close"))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What a reply to a request carrying the password says about it, for the
+/// budget: a 2xx or 404 means the camera accepted it, 401 (unless only the
+/// nonce went stale) or 403 that it refused it; anything else stays counted.
+fn judge(budget: Option<&AuthBudget>, spend: Option<Spend>, response: &Response) {
+    let (Some(budget), Some(spend)) = (budget, spend) else {
+        return;
+    };
+    match response.status {
+        200..=299 | 404 => budget.accepted(spend),
+        403 => budget.refused(spend),
+        401 => {
+            let stale = matches!(pick(response), Challenge::Digest(c) if camera_auth::is_stale(&c));
+            if !stale {
+                budget.refused(spend);
+            }
+        }
+        _ => {}
+    }
+}
+
 async fn describe_inner(
     ip: Ipv4Addr,
     port: u16,
     path: &str,
-    credentials: Option<&Credentials>,
-    allow_password_text: bool,
+    sign_in: SignIn<'_>,
     timeouts: &Timeouts,
     cancel: &CancellationToken,
-    sent_credentials: &mut bool,
+    password_sends: &mut u32,
 ) -> Describe {
     let uri = format!("rtsp://{ip}:{port}{path}");
     let mut cseq = 1;
@@ -374,7 +409,7 @@ async fn describe_inner(
     if first.status != 401 {
         return settled(&first, false);
     }
-    let Some(credentials) = credentials.filter(|c| !c.username.is_empty()) else {
+    let Some(credentials) = sign_in.credentials.filter(|c| !c.username.is_empty()) else {
         return Describe::NeedsCredentials;
     };
     let mut challenge = pick(&first);
@@ -382,7 +417,7 @@ async fn describe_inner(
     let mut stale_retried = false;
     // A camera may close the connection after its 401 without saying so:
     // then the answer is sent once more on a new connection, to a new
-    // challenge.
+    // challenge (counted again).
     let mut asked_again = false;
     loop {
         let authorization = match &challenge {
@@ -392,11 +427,19 @@ async fn describe_inner(
                     None => return Describe::Unsupported,
                 }
             }
-            Challenge::Basic if allow_password_text => {
+            Challenge::Basic if sign_in.allow_password_text => {
                 camera_auth::basic_authorization(credentials)
             }
             Challenge::Basic => return Describe::NeedsPasswordText,
             Challenge::Unsupported => return Describe::Unsupported,
+        };
+        // Counted before it is sent; none once the budget is spent.
+        let spend = match sign_in.budget {
+            Some(budget) => match budget.spend(Service::Rtsp, u32::MAX) {
+                Some(spend) => Some(spend),
+                None => return Describe::HeldBack,
+            },
+            None => None,
         };
         if reconnect {
             stream = match connect(ip, port, timeouts, cancel).await {
@@ -410,7 +453,7 @@ async fn describe_inner(
         let result =
             match guarded(cancel, timeouts.reply, stream.write_all(request.as_bytes())).await {
                 Ok(()) => {
-                    *sent_credentials = true;
+                    *password_sends += 1;
                     read_reply(&mut stream, timeouts.reply, cancel).await
                 }
                 Err(stop) => Err(ReadError::Stop(stop)),
@@ -427,7 +470,7 @@ async fn describe_inner(
                     Err(outcome) => return outcome,
                 };
                 if reply.status != 401 {
-                    return settled(&reply, *sent_credentials);
+                    return settled(&reply, *password_sends > 0);
                 }
                 drop(again);
                 challenge = pick(&reply);
@@ -437,6 +480,7 @@ async fn describe_inner(
             }
             Err(error) => return read_failed(error),
         };
+        judge(sign_in.budget, spend, &response);
         if response.status != 401 {
             return settled(&response, true);
         }

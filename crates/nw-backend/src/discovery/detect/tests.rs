@@ -12,7 +12,8 @@ use md5::{Digest as _, Md5};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-use super::rtsp_client::{self, Describe, PortCheck, Timeouts};
+use super::budget::{AuthBudget, Service, REMEMBER_FOR};
+use super::rtsp_client::{self, Describe, PortCheck, SignIn, Timeouts};
 use crate::discovery::onvif::Credentials;
 
 pub(crate) const USER: &str = "admin";
@@ -57,6 +58,11 @@ pub(crate) struct MockSpec {
     pub close_after_401: bool,
     /// The `Server` header of every reply.
     pub server: Option<&'static str>,
+    /// Paths served without a sign-in.
+    pub open_paths: Vec<&'static str>,
+    /// Hang up, without a reply, on a request carrying wrong credentials
+    /// (as some cameras do after a failed login).
+    pub hang_up_on_wrong: bool,
     /// Sent instead of any reply.
     pub raw_reply: Option<&'static str>,
 }
@@ -76,6 +82,8 @@ impl Default for MockSpec {
             stale_once: false,
             close_after_401: false,
             server: None,
+            open_paths: Vec::new(),
+            hang_up_on_wrong: false,
             raw_reply: None,
         }
     }
@@ -290,12 +298,16 @@ async fn serve(
             && stale_sent.fetch_add(1, Ordering::SeqCst) == 0;
         let signed_in = match (&spec.auth, &request.authorization) {
             (MockAuth::None, _) => true,
+            _ if spec.open_paths.contains(&request.path.as_str()) => true,
             (_, None) => false,
             _ if stale => false,
             (_, Some(_)) if spec.reject_all.is_some() => false,
             (MockAuth::Digest, Some(header)) => digest_valid(header, &spec, &current),
             (MockAuth::Basic, Some(header)) => basic_valid(header, &spec),
         };
+        if !signed_in && spec.hang_up_on_wrong && request.authorization.is_some() && !stale {
+            return;
+        }
         if !signed_in {
             let status = match (&request.authorization, spec.reject_all) {
                 (Some(_), Some(status)) if !stale => status,
@@ -354,7 +366,12 @@ pub(crate) async fn mock_rtsp(spec: MockSpec) -> MockRtsp {
 }
 
 pub(crate) async fn mock_rtsp_at(spec: MockSpec, port: u16) -> MockRtsp {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+    mock_rtsp_on(spec, "127.0.0.1", port).await
+}
+
+/// A mock camera on another loopback address (127.0.0.2, …).
+pub(crate) async fn mock_rtsp_on(spec: MockSpec, ip: &str, port: u16) -> MockRtsp {
+    let listener = tokio::net::TcpListener::bind((ip, port))
         .await
         .expect("listen");
     let addr = listener.local_addr().expect("addr");
@@ -442,8 +459,32 @@ async fn describe(mock: &MockRtsp, path: &str, password: Option<&str>) -> rtsp_c
         Ipv4Addr::LOCALHOST,
         mock.port(),
         path,
-        creds.as_ref(),
-        false,
+        SignIn {
+            credentials: creds.as_ref(),
+            ..SignIn::default()
+        },
+        &FAST,
+        &CancellationToken::new(),
+    )
+    .await
+}
+
+async fn describe_counted(
+    mock: &MockRtsp,
+    path: &str,
+    password: &str,
+    budget: &AuthBudget,
+) -> rtsp_client::Reply {
+    let creds = credentials(password);
+    rtsp_client::describe(
+        Ipv4Addr::LOCALHOST,
+        mock.port(),
+        path,
+        SignIn {
+            credentials: Some(&creds),
+            allow_password_text: false,
+            budget: Some(budget),
+        },
         &FAST,
         &CancellationToken::new(),
     )
@@ -564,6 +605,70 @@ async fn a_camera_that_closes_after_its_challenge_is_asked_again_on_a_new_connec
 }
 
 #[tokio::test]
+async fn a_describe_re_sent_after_a_hang_up_counts_each_password_sent() {
+    // The camera hangs up on a wrong password; the answer is sent again on a
+    // new connection, and both sends count.
+    let mock = mock_rtsp(MockSpec {
+        routes: vec![("/s", sdp(640, 360))],
+        hang_up_on_wrong: true,
+        ..MockSpec::default()
+    })
+    .await;
+    let budget = AuthBudget::new(2, None);
+    let reply = describe_counted(&mock, "/s", "wrong", &budget).await;
+    assert_eq!(reply.outcome, Describe::Closed, "{reply:?}");
+    assert_eq!(reply.password_sends, 2);
+    assert_eq!(mock.authenticated(), 2);
+    assert_eq!(budget.tally().rtsp_sent, 2);
+    assert!(budget.is_spent(Service::Rtsp));
+
+    // With one sign-in left, the re-send is held back.
+    let mock = mock_rtsp(MockSpec {
+        routes: vec![("/s", sdp(640, 360))],
+        hang_up_on_wrong: true,
+        ..MockSpec::default()
+    })
+    .await;
+    let budget = AuthBudget::new(1, None);
+    let reply = describe_counted(&mock, "/s", "wrong", &budget).await;
+    assert_eq!(reply.outcome, Describe::HeldBack, "{reply:?}");
+    assert_eq!(reply.password_sends, 1);
+    assert_eq!(mock.authenticated(), 1);
+    // A spent budget sends nothing at all.
+    let reply = describe_counted(&mock, "/s", "wrong", &budget).await;
+    assert_eq!(reply.outcome, Describe::HeldBack);
+    assert_eq!(reply.password_sends, 0);
+    assert_eq!(mock.authenticated(), 1);
+}
+
+#[tokio::test]
+async fn only_a_2xx_or_404_after_the_password_counts_as_accepted() {
+    let mock = mock_rtsp(MockSpec {
+        routes: vec![("/ok", sdp(640, 360))],
+        statuses: vec![("/bad", 400), ("/broken", 500), ("/gone", 454)],
+        ..MockSpec::default()
+    })
+    .await;
+    let budget = AuthBudget::new(5, None);
+    for path in ["/bad", "/broken", "/gone"] {
+        let reply = describe_counted(&mock, path, PASS, &budget).await;
+        assert_eq!(reply.outcome, Describe::NotFound, "{path}");
+    }
+    assert!(!budget.is_accepted(Service::Rtsp));
+    assert_eq!(budget.tally().rtsp_sent, 3);
+    assert_eq!(budget.tally().rtsp_refused, 0);
+    let reply = describe_counted(&mock, "/missing", PASS, &budget).await;
+    assert_eq!(reply.outcome, Describe::NotFound);
+    assert!(budget.is_accepted(Service::Rtsp), "a 404 after sign-in");
+    assert_eq!(budget.tally().sent(), 0);
+
+    let budget = AuthBudget::new(5, None);
+    let reply = describe_counted(&mock, "/ok", PASS, &budget).await;
+    assert!(matches!(reply.outcome, Describe::Ok { .. }));
+    assert!(budget.is_accepted(Service::Rtsp));
+}
+
+#[tokio::test]
 async fn no_credentials_stop_at_the_challenge() {
     let mock = mock_rtsp(MockSpec {
         routes: vec![("/s", sdp(640, 360))],
@@ -593,8 +698,11 @@ async fn basic_is_sent_only_when_allowed() {
         Ipv4Addr::LOCALHOST,
         mock.port(),
         "/s",
-        Some(&creds),
-        true,
+        SignIn {
+            credentials: Some(&creds),
+            allow_password_text: true,
+            budget: None,
+        },
         &FAST,
         &CancellationToken::new(),
     )
@@ -645,8 +753,7 @@ async fn describe_closed(port: u16) -> rtsp_client::Reply {
         Ipv4Addr::LOCALHOST,
         port,
         "/s",
-        None,
-        false,
+        SignIn::default(),
         &FAST,
         &CancellationToken::new(),
     )
@@ -675,8 +782,7 @@ async fn a_cancelled_describe_ends_at_once() {
         Ipv4Addr::LOCALHOST,
         mock.port(),
         "/s",
-        None,
-        false,
+        SignIn::default(),
         &slow,
         &cancel,
     )
@@ -799,7 +905,7 @@ fn hikvision() -> MockSpec {
     }
 }
 
-// AC1 ------------------------------------------------------------------------
+// ONVIF first -----------------------------------------------------------------
 
 #[tokio::test]
 async fn a_camera_that_answers_onvif_gets_its_onvif_streams_and_no_rtsp_probe() {
@@ -825,6 +931,8 @@ async fn a_camera_that_answers_onvif_gets_its_onvif_streams_and_no_rtsp_probe() 
         .as_deref()
         .is_some_and(|url| url.contains(&device.http_port.to_string())));
     assert!(mock.seen().is_empty(), "no RTSP request: {:?}", mock.seen());
+    assert!(!status.onvif_rejected);
+    assert_eq!(status.sign_ins_unaccepted, 0);
     // The candidate is ready to be added with these credentials.
     let candidate = status.candidate.expect("candidate");
     let (_, username, password_b64) = service
@@ -848,7 +956,13 @@ async fn an_onvif_refusal_still_lets_the_rtsp_addresses_be_tried() {
     let status = detect(&service, request(Some(PASS))).await;
     assert_eq!(status.outcome, Some(DetectOutcome::Found), "{status:?}");
     assert_eq!(status.method, Some("rtsp"));
-    assert!(status.onvif_device_url.is_some());
+    // The device service that refused the password is not offered for the
+    // camera (it would be asked with that password again and again).
+    assert_eq!(status.onvif_device_url, None);
+    assert!(status.onvif_rejected);
+    // ONVIF sent the password once (refused), leaving RTSP its try.
+    assert_eq!(device.signed.load(Ordering::SeqCst), 1);
+    assert_eq!(device.refused.load(Ordering::SeqCst), 1);
     assert_eq!(
         main_url(&status),
         Some(format!(
@@ -861,7 +975,7 @@ async fn an_onvif_refusal_still_lets_the_rtsp_addresses_be_tried() {
     assert!(candidate.found_by.contains(&"rtsp".to_owned()));
 }
 
-// AC2 ------------------------------------------------------------------------
+// Which ports answer RTSP -----------------------------------------------------
 
 /// An HTTP server that records the first line of each request.
 async fn logging_http_server() -> (u16, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
@@ -941,7 +1055,7 @@ async fn no_rtsp_port_is_said_plainly() {
     );
 }
 
-// AC3 ------------------------------------------------------------------------
+// Maker stream addresses, main and grid pairing, codec and size ---------------
 
 const SPS_1080: &str = "Z2QAKKzZQHgCJ+XARAAAAwAEAAADAAg8YMZY";
 
@@ -1104,7 +1218,7 @@ async fn found_streams_are_pinned_to_the_camera_ip_and_port_without_credentials(
     assert_eq!(camera.onvif, None);
 }
 
-// AC4 ------------------------------------------------------------------------
+// Sign-in budget: no account lockout --------------------------------------------
 
 #[tokio::test]
 async fn rejected_credentials_stop_after_two_tries() {
@@ -1116,7 +1230,15 @@ async fn rejected_credentials_stop_after_two_tries() {
         Some(DetectOutcome::CredentialsRejected),
         "{status:?}"
     );
-    assert!(status.message.contains("stopped after 2 tries"));
+    assert!(status
+        .message
+        .contains("refused that username and password over RTSP"));
+    assert!(
+        status.message.contains("sent it twice"),
+        "{}",
+        status.message
+    );
+    assert_eq!(status.sign_ins_unaccepted, 2);
     assert_eq!(mock.authenticated(), 2);
     assert_eq!(service.detect_auth_failures(&status.detect_id), Some(2));
     let seen = mock.seen().len();
@@ -1203,7 +1325,288 @@ async fn wrong_paths_after_good_credentials_do_not_count_as_failures() {
     assert!(sub_url(&status).unwrap().ends_with("/2"));
 }
 
-// AC5 ------------------------------------------------------------------------
+#[tokio::test]
+async fn a_wrong_password_costs_two_sign_ins_across_onvif_and_rtsp() {
+    // The ONVIF service and the RTSP server both refuse it.
+    let device = fake_device_at(true, "127.0.0.1", 0).await;
+    let mock = mock_rtsp(hikvision()).await;
+    let mut cfg = config(vec![mock.port()]);
+    cfg.onvif_ports = vec![device.http_port];
+    let service = DiscoveryService::for_test(device.udp_port).with_detect_config(cfg);
+    let status = detect(&service, request(Some("wrong-password"))).await;
+    assert_eq!(
+        status.outcome,
+        Some(DetectOutcome::CredentialsRejected),
+        "{status:?}"
+    );
+    let onvif = device.signed.load(Ordering::SeqCst);
+    let rtsp = mock.authenticated();
+    assert_eq!((onvif, rtsp), (1, 1), "every password-bearing request");
+    assert_eq!(device.refused.load(Ordering::SeqCst), 1);
+    assert_eq!(status.sign_ins_unaccepted, 2);
+    assert_eq!(status.onvif_device_url, None);
+    assert!(
+        status.message.contains("over ONVIF and over RTSP")
+            && status.message.contains("sent it twice"),
+        "{}",
+        status.message
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        device.signed.load(Ordering::SeqCst) + mock.authenticated(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn an_onvif_refusal_with_no_rtsp_port_says_so() {
+    let device = fake_device_at(true, "127.0.0.1", 0).await;
+    let mut cfg = config(vec![closed_port()]);
+    cfg.onvif_ports = vec![device.http_port];
+    let service = DiscoveryService::for_test(device.udp_port).with_detect_config(cfg);
+    let status = detect(&service, request(Some("wrong-password"))).await;
+    assert_eq!(
+        status.outcome,
+        Some(DetectOutcome::CredentialsRejected),
+        "{status:?}"
+    );
+    assert_eq!(device.signed.load(Ordering::SeqCst), 1);
+    assert!(
+        status.message.contains("over ONVIF")
+            && status.message.contains("sent it once")
+            && status.message.contains("No RTSP port answered"),
+        "{}",
+        status.message
+    );
+    assert!(!status.message.contains("twice"));
+}
+
+#[tokio::test]
+async fn re_sent_describes_count_in_the_whole_check() {
+    // A camera that hangs up on a wrong password: each DESCRIBE answer is
+    // sent twice (the second on a new connection). Two in all, then nothing.
+    let mock = mock_rtsp(MockSpec {
+        hang_up_on_wrong: true,
+        ..hikvision()
+    })
+    .await;
+    let service = service(config(vec![mock.port()]));
+    let status = detect(&service, request(Some("wrong-password"))).await;
+    assert_eq!(
+        status.outcome,
+        Some(DetectOutcome::SignInUnconfirmed),
+        "{status:?}"
+    );
+    assert_eq!(mock.authenticated(), 2, "{:?}", mock.describes());
+    assert_eq!(status.sign_ins_unaccepted, 2);
+    assert!(
+        status.message.contains("no clear answer"),
+        "{}",
+        status.message
+    );
+    assert!(
+        status.message.contains("sent it twice"),
+        "{}",
+        status.message
+    );
+}
+
+#[tokio::test]
+async fn an_error_after_the_password_is_not_taken_as_accepted() {
+    // A camera that answers a wrong password with 400: never accepted, so
+    // one at a time and two in all.
+    let mock = mock_rtsp(MockSpec {
+        reject_all: Some(400),
+        reply_delay: Duration::from_millis(20),
+        ..hikvision()
+    })
+    .await;
+    let service = service(config(vec![mock.port()]));
+    let status = detect(&service, request(Some("wrong-password"))).await;
+    assert_eq!(
+        status.outcome,
+        Some(DetectOutcome::SignInUnconfirmed),
+        "{status:?}"
+    );
+    assert_eq!(mock.authenticated(), 2);
+    assert_eq!(mock.max_parallel.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn grid_and_extra_streams_count_while_the_password_is_unconfirmed() {
+    // The main stream needs no password, the others do, and it is wrong:
+    // asked one at a time, and no more than the budget.
+    let mock = mock_rtsp(MockSpec {
+        routes: vec![
+            ("/axis-media/media.amp", sdp(1920, 1080)),
+            ("/axis-media/media.amp?resolution=640x360", sdp(640, 360)),
+            ("/axis-media/media.amp?camera=2", sdp(1920, 1080)),
+        ],
+        open_paths: vec!["/axis-media/media.amp"],
+        server: Some("AXIS"),
+        reply_delay: Duration::from_millis(20),
+        ..MockSpec::default()
+    })
+    .await;
+    let service = service(config(vec![mock.port()]));
+    let status = detect(&service, request(Some("wrong-password"))).await;
+    assert_eq!(status.outcome, Some(DetectOutcome::Found), "{status:?}");
+    assert_eq!(status.streams.len(), 1);
+    assert_eq!(mock.authenticated(), 2, "{:?}", mock.describes());
+    assert_eq!(mock.max_parallel.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_refused_password_is_remembered_for_the_address_until_it_changes() {
+    let mock = mock_rtsp(hikvision()).await;
+    let service = service(config(vec![mock.port()]));
+    let first = detect(&service, request(Some("wrong-password"))).await;
+    assert_eq!(first.outcome, Some(DetectOutcome::CredentialsRejected));
+    assert_eq!(mock.authenticated(), 2);
+    let requests = mock.seen().len();
+
+    // Load Streams again with the same password: nothing is sent.
+    let again = start(&service, request(Some("wrong-password"))).await;
+    assert_eq!(again.status, "done", "{again:?}");
+    assert_eq!(again.outcome, Some(DetectOutcome::CredentialsRejected));
+    assert!(
+        again.message.contains("in the last 10 minutes"),
+        "{}",
+        again.message
+    );
+    assert_eq!(mock.seen().len(), requests, "no request at all");
+
+    // Another password starts a new budget.
+    let other = detect(&service, request(Some("other-wrong"))).await;
+    assert_eq!(other.outcome, Some(DetectOutcome::CredentialsRejected));
+    assert_eq!(mock.authenticated(), 4);
+    assert!(!other.message.contains("10 minutes"), "{}", other.message);
+
+    // Ten minutes later the same password may be tried again.
+    service.age_sign_ins_for_test(Ipv4Addr::LOCALHOST, REMEMBER_FOR);
+    let later = detect(&service, request(Some("other-wrong"))).await;
+    assert_eq!(later.outcome, Some(DetectOutcome::CredentialsRejected));
+    assert_eq!(mock.authenticated(), 6);
+
+    // The right password is found, and forgets what was refused.
+    let right = detect(&service, request(Some(PASS))).await;
+    assert_eq!(right.outcome, Some(DetectOutcome::Found), "{right:?}");
+    let after = detect(&service, request(Some(PASS))).await;
+    assert_eq!(after.outcome, Some(DetectOutcome::Found));
+}
+
+#[tokio::test]
+async fn one_refusal_remembered_leaves_one_try() {
+    // ONVIF refused once (no RTSP port); the next check has one try left.
+    let device = fake_device_at(true, "127.0.0.1", 0).await;
+    let mut cfg = config(vec![closed_port()]);
+    cfg.onvif_ports = vec![device.http_port];
+    let service = DiscoveryService::for_test(device.udp_port).with_detect_config(cfg.clone());
+    let first = detect(&service, request(Some("wrong-password"))).await;
+    assert_eq!(first.sign_ins_unaccepted, 1);
+    // The camera's RTSP server is back.
+    let mock = mock_rtsp(hikvision()).await;
+    cfg.rtsp_ports = vec![mock.port()];
+    let service = service_with_memory_of(service, cfg);
+    let second = detect(&service, request(Some("wrong-password"))).await;
+    assert_eq!(second.outcome, Some(DetectOutcome::CredentialsRejected));
+    assert_eq!(
+        device.signed.load(Ordering::SeqCst) + mock.authenticated(),
+        2,
+        "two in all, across both checks"
+    );
+    assert!(second.message.contains("in the last 10 minutes"));
+}
+
+/// The same service (its memory of sign-ins) with another detection config.
+fn service_with_memory_of(service: DiscoveryService, config: DetectConfig) -> DiscoveryService {
+    service.with_detect_config(config)
+}
+
+#[tokio::test]
+async fn a_typed_web_port_is_not_asked_over_rtsp() {
+    let (web, _lines, _task) = logging_http_server().await;
+    let service = service(config(vec![web]));
+    let mut req = request(Some(PASS));
+    req.port = Some(80);
+    let status = detect(&service, req).await;
+    assert_eq!(
+        status.outcome,
+        Some(DetectOutcome::NoRtspPort),
+        "{status:?}"
+    );
+    assert!(
+        status.message.contains(&format!("(tried {web})")),
+        "{}",
+        status.message
+    );
+}
+
+#[tokio::test]
+async fn onvif_never_sends_the_password_in_a_soap_version_the_camera_did_not_understand() {
+    use crate::discovery::onvif::{OnvifError, SoapClient};
+    // SOAP 1.2 is not understood; SOAP 1.1 asks for a sign-in and refuses it.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listen");
+    let port = listener.local_addr().expect("addr").port();
+    let signed = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let seen = Arc::clone(&signed);
+    let _task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    if String::from_utf8_lossy(&request).contains("</s:Envelope>") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&request);
+                let v12 = text.contains("http://www.w3.org/2003/05/soap-envelope");
+                if text.contains("<Username>") {
+                    seen.lock().unwrap().push(if v12 { "1.2" } else { "1.1" });
+                }
+                let body = if v12 {
+                    "<s:Envelope><s:Body><s:Fault><s:Code><s:Value>s:VersionMismatch</s:Value></s:Code></s:Fault></s:Body></s:Envelope>"
+                } else {
+                    "<s:Envelope><s:Body><s:Fault><faultcode>ter:NotAuthorized</faultcode></s:Fault></s:Body></s:Envelope>"
+                };
+                let reply = format!(
+                    "HTTP/1.1 400 X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    let budget = Arc::new(AuthBudget::new(2, None));
+    let client = SoapClient::new()
+        .expect("client")
+        .with_budget(Arc::clone(&budget), 1);
+    let creds = credentials("wrong");
+    let url = format!("http://127.0.0.1:{port}/onvif/device_service");
+    let result = client
+        .call(&url, "<tds:GetDeviceInformation/>", Some(&creds))
+        .await;
+    assert_eq!(result, Err(OnvifError::Unauthorized));
+    assert_eq!(signed.lock().unwrap().clone(), vec!["1.1"]);
+    let tally = budget.tally();
+    assert_eq!((tally.onvif_sent, tally.onvif_refused), (1, 1));
+    // Spent for ONVIF: a second call sends no password.
+    let _ = client
+        .call(&url, "<tds:GetDeviceInformation/>", Some(&creds))
+        .await;
+    assert_eq!(signed.lock().unwrap().len(), 1);
+}
+
+// Stopping, time limits and how many at once ------------------------------------
 
 #[tokio::test]
 async fn cancelling_stops_the_probe_promptly() {
@@ -1325,12 +1728,26 @@ async fn a_third_probe_at_once_is_refused() {
         ..hikvision()
     })
     .await;
-    let mut cfg = config(vec![mock.port()]);
+    let port = mock.port();
+    let second_camera = mock_rtsp_on(
+        MockSpec {
+            reply_delay: Duration::from_secs(2),
+            ..hikvision()
+        },
+        "127.0.0.2",
+        port,
+    )
+    .await;
+    let mut cfg = config(vec![port]);
     cfg.rtsp.reply = Duration::from_secs(5);
     let service = service(cfg);
-    let first = start(&service, request(Some(PASS))).await;
-    let second = start(&service, request(Some(PASS))).await;
-    let third = service.detect_start(request(Some(PASS)), &[]).await;
+    let at = |address: &str| DetectRequest {
+        address: address.into(),
+        ..request(Some(PASS))
+    };
+    let first = start(&service, at("127.0.0.1")).await;
+    let second = start(&service, at("127.0.0.2")).await;
+    let third = service.detect_start(at("127.0.0.3"), &[]).await;
     assert_eq!(
         third.err().map(|e| e.0).as_deref(),
         Some("Another camera is being checked; wait for it to finish.")
@@ -1339,8 +1756,41 @@ async fn a_third_probe_at_once_is_refused() {
     service.detect_cancel(&second.detect_id).expect("cancel");
     finished(&service, &first.detect_id).await;
     // With one finished, another may start.
-    let fourth = start(&service, request(Some(PASS))).await;
+    let fourth = start(&service, at("127.0.0.3")).await;
     service.detect_cancel(&fourth.detect_id).expect("cancel");
+    drop(second_camera);
+}
+
+#[tokio::test]
+async fn one_address_is_checked_once_at_a_time_even_after_stop() {
+    let mock = mock_rtsp(MockSpec {
+        reply_delay: Duration::from_secs(2),
+        ..hikvision()
+    })
+    .await;
+    let mut cfg = config(vec![mock.port()]);
+    cfg.rtsp.reply = Duration::from_secs(5);
+    let service = service(cfg);
+    let first = start(&service, request(Some(PASS))).await;
+    let again = service.detect_start(request(Some(PASS)), &[]).await;
+    assert_eq!(
+        again.err().map(|e| e.0).as_deref(),
+        Some("This camera is already being checked; wait for that check to finish.")
+    );
+    // Stop, then Load Streams at once: still refused until the first ends.
+    service.detect_cancel(&first.detect_id).expect("cancel");
+    let status = service
+        .detect_status(&first.detect_id, &[])
+        .expect("status");
+    if status.status == "running" {
+        assert!(service
+            .detect_start(request(Some(PASS)), &[])
+            .await
+            .is_err());
+    }
+    finished(&service, &first.detect_id).await;
+    let next = start(&service, request(Some(PASS))).await;
+    service.detect_cancel(&next.detect_id).expect("cancel");
 }
 
 #[tokio::test]
@@ -1357,7 +1807,7 @@ async fn expired_detect_ids_are_refused() {
     assert!(!error.0.contains("pw"));
 }
 
-// AC6 ------------------------------------------------------------------------
+// No password in logs, statuses or errors ---------------------------------------
 
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);

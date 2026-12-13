@@ -6,11 +6,14 @@
 //! from, redirects are never followed, and every reply is size-capped.
 
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use sha1::{Digest, Sha1};
+
+use super::detect::budget::{AuthBudget, Service};
 
 /// Largest WS-Discovery datagram or SOAP reply read.
 pub const MAX_REPLY_BYTES: usize = 256 * 1024;
@@ -506,6 +509,10 @@ pub struct SoapClient {
     /// The SOAP version and authentication the device accepted last, tried
     /// first from then on (a subscription polls every few seconds).
     accepted: std::sync::Mutex<Option<(SoapVersion, Auth)>>,
+    /// A camera check's sign-in budget and how much of it ONVIF may spend:
+    /// each request carrying the password is counted before it is sent, and
+    /// a refused one ends the call. `None` (every other use): unchanged.
+    budget: Option<(Arc<AuthBudget>, u32)>,
 }
 
 /// Extras for one call: WS-Addressing and a longer wait for the answer
@@ -529,7 +536,17 @@ impl SoapClient {
             http,
             clock_offset: time::Duration::ZERO,
             accepted: std::sync::Mutex::new(None),
+            budget: None,
         })
+    }
+
+    /// Count every request carrying the password against `budget`, sending
+    /// none once `stage_limit` of it is spent; stop at the first refusal, and
+    /// never send the password in a SOAP version the camera did not
+    /// understand without it.
+    pub(crate) fn with_budget(mut self, budget: Arc<AuthBudget>, stage_limit: u32) -> Self {
+        self.budget = Some((budget, stage_limit));
+        self
     }
 
     async fn post(
@@ -640,7 +657,23 @@ impl SoapClient {
         // any request, without credentials): the real answer, which an
         // earlier "not authorized" to a bare request must not hide.
         let mut refusal: Option<OnvifError> = None;
+        // SOAP versions the camera did not understand without the password.
+        let mut not_understood: Vec<SoapVersion> = Vec::new();
         for (version, auth) in attempts {
+            let carries_password = matches!((creds, auth), (Some(c), Auth::Digest | Auth::Text) if !c.username.is_empty());
+            let spend = match &self.budget {
+                Some((budget, stage_limit)) if carries_password => {
+                    if not_understood.contains(&version) {
+                        continue;
+                    }
+                    match budget.spend(Service::Onvif, *stage_limit) {
+                        Some(spend) => Some(spend),
+                        // Spent: the password is not sent again.
+                        None => return Err(refusal.unwrap_or(OnvifError::Unauthorized)),
+                    }
+                }
+                _ => None,
+            };
             let mut header = match (creds, auth) {
                 (Some(creds), Auth::Digest | Auth::Text) => {
                     security_header(creds, auth, self.clock_offset)
@@ -651,12 +684,21 @@ impl SoapClient {
                 header.push_str(&addressing_header(addressing, action));
             }
             let xml = envelope(version, &header, body);
-            match self.post(url, version, xml, action, options.timeout).await {
+            let posted = self.post(url, version, xml, action, options.timeout).await;
+            if auth == Auth::None
+                && matches!(&posted, Ok((status, reply)) if *status == 415 || reply.contains("VersionMismatch"))
+            {
+                not_understood.push(version);
+            }
+            match posted {
                 Ok((status, reply))
                     if (200..300).contains(&status) && !reply.contains(":Fault>") =>
                 {
                     if let Ok(mut remembered) = self.accepted.lock() {
                         *remembered = Some((version, auth));
+                    }
+                    if let (Some((budget, _)), Some(spend)) = (&self.budget, spend) {
+                        budget.accepted(spend);
                     }
                     return Ok(reply);
                 }
@@ -666,6 +708,11 @@ impl SoapClient {
                 Ok((status, reply)) if is_auth_failure(status, &reply) => {
                     unauthorized = true;
                     last = OnvifError::Unauthorized;
+                    if let (Some((budget, _)), Some(spend)) = (&self.budget, spend) {
+                        // Refused: not sent again in another form.
+                        budget.refused(spend);
+                        return Err(OnvifError::Unauthorized);
+                    }
                 }
                 Ok((status, ref reply))
                     if !retry_refusals && (status == 415 || reply.contains("VersionMismatch")) =>

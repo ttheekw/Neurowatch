@@ -8,9 +8,15 @@
 //! first. The first path that answers with video is the main stream; its
 //! maker's grid stream is asked next.
 //!
-//! Lockout safety: until the camera has accepted the credentials once,
-//! paths are asked one at a time and the check stops after
-//! [`DetectConfig::max_auth_failures`] refusals. Everything is bounded: the
+//! Lockout safety: one sign-in budget ([`budget::AuthBudget`]) covers both
+//! stages. Every request that carries the password (each SOAP attempt, each
+//! `DESCRIBE` answer, re-sent ones included) is counted before it is sent,
+//! until the camera has accepted the password over that service; at
+//! [`DetectConfig::max_auth_failures`] nothing more is sent. The ONVIF stage
+//! may spend all but one of it, so RTSP keeps a try (ONVIF may have its own
+//! users). Paths are asked one at a time until RTSP accepted the password.
+//! What a check spent is remembered per address for ten minutes, and one
+//! address is checked by one check at a time. Everything is bounded: the
 //! number of `DESCRIBE`s, how many run at once, each step's time and the
 //! whole check's. A check nobody polls for a while stops by itself.
 //!
@@ -18,6 +24,7 @@
 //! statuses, messages and logs never carry them. Stream URLs carry no
 //! credentials and are pinned to the camera's address and port.
 
+pub(crate) mod budget;
 pub(crate) mod pairing;
 pub(crate) mod rtsp_client;
 pub(crate) mod sdp;
@@ -39,8 +46,9 @@ use super::{
     stream_choice, suggested_streams, CachedStream, Candidate, DiscoveryError, DiscoveryService,
     Inner, Origin, Reach, Result, CACHE_TTL,
 };
+use budget::{AuthBudget, Service, Tally};
 use pairing::{Found, Role};
-use rtsp_client::{Describe, PortCheck, Timeouts};
+use rtsp_client::{Describe, PortCheck, SignIn, Timeouts};
 use templates::Brand;
 
 /// Checks running at the same time on one recorder.
@@ -49,6 +57,8 @@ const MAX_RUNNING: usize = 2;
 const MAX_FINISHED: usize = 8;
 /// A port whose camera stops answering this many times in a row is left.
 const MAX_SILENT_PER_PORT: u32 = 3;
+/// Web ports: a typed one is the ONVIF port, never asked over RTSP.
+const HTTP_PORTS: &[u16] = &[80, 443];
 
 /// What the operator typed.
 #[derive(Clone)]
@@ -85,7 +95,9 @@ pub(crate) struct DetectConfig {
     pub rtsp: Timeouts,
     /// `DESCRIBE`s at the same time once the credentials were accepted.
     pub concurrency: usize,
-    /// Refused sign-ins before the check stops (until one was accepted).
+    /// Requests carrying the password the camera may not accept, across
+    /// ONVIF and RTSP (and the checks of the last ten minutes), before
+    /// nothing more is sent.
     pub max_auth_failures: u32,
     pub max_describes: u32,
     pub deadline: Duration,
@@ -127,6 +139,9 @@ pub enum DetectStage {
 pub enum DetectOutcome {
     Found,
     CredentialsRejected,
+    /// The password got no clear answer (the camera stopped answering, or
+    /// answered with an error) until the sign-in budget was spent.
+    SignInUnconfirmed,
     CredentialsNeeded,
     PasswordTextNeeded,
     /// The camera asks for a sign-in NeuroWatch cannot answer.
@@ -153,8 +168,15 @@ pub struct DetectStatus {
     pub method: Option<&'static str>,
     pub brand: Option<String>,
     pub open_ports: Vec<u16>,
-    /// The ONVIF device service that answered, if any did.
+    /// The ONVIF device service, when it gave its streams or accepted the
+    /// password (never one that refused it).
     pub onvif_device_url: Option<String>,
+    /// ONVIF did not accept the password (it refused it, or it was not sent
+    /// again): the camera should not be set up to use ONVIF with it.
+    pub onvif_rejected: bool,
+    /// Requests carrying the password the camera did not accept, this
+    /// check and the checks of the last ten minutes with the same password.
+    pub sign_ins_unaccepted: u32,
     pub candidate: Option<DiscoveryCandidate>,
     pub streams: Vec<StreamChoice>,
     pub main_stream_id: Option<String>,
@@ -171,6 +193,8 @@ enum StopReason {
 /// One check in the registry.
 pub(super) struct DetectJob {
     id: String,
+    /// The camera's address: one check per address at a time.
+    ip: Ipv4Addr,
     running: bool,
     stage: DetectStage,
     done: u32,
@@ -181,11 +205,12 @@ pub(super) struct DetectJob {
     brand: Option<String>,
     open_ports: Vec<u16>,
     onvif_device_url: Option<String>,
+    onvif_rejected: bool,
     candidate_id: Option<String>,
     main_stream_id: Option<String>,
     sub_stream_id: Option<String>,
-    /// Refused sign-ins counted against the budget.
-    auth_failures: u32,
+    /// Shared by the ONVIF and RTSP stages.
+    budget: Arc<AuthBudget>,
     cancel: CancellationToken,
     stop: Option<StopReason>,
     last_poll: Instant,
@@ -225,49 +250,92 @@ impl DiscoveryService {
             ));
         }
         let ip = resolve(&request.address, false, self.allow_loopback).await?;
+        let credentials = request.credentials.filter(|c| !c.username.is_empty());
         let detect_id = opaque_id();
         let cancel = CancellationToken::new();
-        {
+        let max = self.detect.max_auth_failures;
+        let (budget, key, earlier_at) = {
             let mut inner = self.lock();
             prune_all(&mut inner);
+            if inner
+                .detects
+                .values()
+                .any(|job| job.running && job.ip == ip)
+            {
+                return Err(DiscoveryError(
+                    "This camera is already being checked; wait for that check to finish.".into(),
+                ));
+            }
             if inner.detects.values().filter(|job| job.running).count() >= MAX_RUNNING {
                 return Err(DiscoveryError(
                     "Another camera is being checked; wait for it to finish.".into(),
                 ));
             }
+            let key = inner.sign_ins.key(credentials.as_ref());
+            let earlier = inner.sign_ins.recall(ip, key);
+            let budget = Arc::new(AuthBudget::new(max, earlier.map(|r| r.tally)));
             let now = Instant::now();
-            inner.detects.insert(
-                detect_id.clone(),
-                DetectJob {
-                    id: detect_id.clone(),
-                    running: true,
-                    stage: DetectStage::Onvif,
-                    done: 0,
-                    total: 0,
-                    message: "Checking ONVIF…".into(),
-                    outcome: None,
-                    method: None,
-                    brand: None,
-                    open_ports: Vec::new(),
-                    onvif_device_url: None,
-                    candidate_id: None,
-                    main_stream_id: None,
-                    sub_stream_id: None,
-                    auth_failures: 0,
-                    cancel: cancel.clone(),
-                    stop: None,
-                    last_poll: now,
-                    started: now,
-                },
-            );
-        }
+            let spent = budget.tally();
+            // The same password was not accepted lately, as often as the
+            // budget allows: it is not sent again.
+            let refused_lately = credentials.is_some() && spent.sent() >= max;
+            let mut job = DetectJob {
+                id: detect_id.clone(),
+                ip,
+                running: true,
+                stage: DetectStage::Onvif,
+                done: 0,
+                total: 0,
+                message: "Checking ONVIF…".into(),
+                outcome: None,
+                method: None,
+                brand: None,
+                open_ports: Vec::new(),
+                onvif_device_url: None,
+                onvif_rejected: false,
+                candidate_id: None,
+                main_stream_id: None,
+                sub_stream_id: None,
+                budget: Arc::clone(&budget),
+                cancel: cancel.clone(),
+                stop: None,
+                last_poll: now,
+                started: now,
+            };
+            if refused_lately {
+                let held = Tally {
+                    held_back: true,
+                    ..spent
+                };
+                job.running = false;
+                job.stage = DetectStage::Finished;
+                job.outcome = Some(if held.refused() > 0 {
+                    DetectOutcome::CredentialsRejected
+                } else {
+                    DetectOutcome::SignInUnconfirmed
+                });
+                job.message = budget::refused_message(&held, max);
+                inner.detects.insert(detect_id.clone(), job);
+                drop(inner);
+                tracing::info!(
+                    detect_id = %detect_id,
+                    "Camera stream detection not started: the password was not accepted lately"
+                );
+                return self.detect_status(&detect_id, cameras);
+            }
+            inner.detects.insert(detect_id.clone(), job);
+            (budget, key, earlier.map(|r| r.at))
+        };
         tracing::info!(detect_id = %detect_id, "Camera stream detection started");
         let job = Job {
             inner: Arc::clone(&self.inner),
             id: detect_id.clone(),
             ip,
             port: request.port.filter(|p| *p > 0),
-            credentials: request.credentials.filter(|c| !c.username.is_empty()),
+            credentials,
+            budget,
+            sign_in_key: key,
+            earlier_at,
             ws_discovery: self.ports.ws_discovery,
             config: self.detect.clone(),
             cancel,
@@ -303,6 +371,8 @@ impl DiscoveryService {
             brand: job.brand.clone(),
             open_ports: job.open_ports.clone(),
             onvif_device_url: job.onvif_device_url.clone(),
+            onvif_rejected: job.onvif_rejected,
+            sign_ins_unaccepted: job.budget.tally().sent(),
             candidate: candidate.map(|c| present(c, cameras)),
             streams: candidate
                 .map(|c| c.streams.iter().map(|s| stream_choice(s, true)).collect())
@@ -357,9 +427,19 @@ impl DiscoveryService {
         self
     }
 
+    /// Requests carrying the password the camera did not accept.
     #[cfg(test)]
     pub(crate) fn detect_auth_failures(&self, detect_id: &str) -> Option<u32> {
-        self.lock().detects.get(detect_id).map(|j| j.auth_failures)
+        self.lock()
+            .detects
+            .get(detect_id)
+            .map(|j| j.budget.tally().sent())
+    }
+
+    /// Make what checks of `ip` spent older (as if `by` had passed).
+    #[cfg(test)]
+    pub(crate) fn age_sign_ins_for_test(&self, ip: Ipv4Addr, by: Duration) {
+        self.lock().sign_ins.age_for_test(ip, by);
     }
 }
 
@@ -394,6 +474,12 @@ struct Job {
     ip: Ipv4Addr,
     port: Option<u16>,
     credentials: Option<Credentials>,
+    /// Shared by both stages; also in the registry's job.
+    budget: Arc<AuthBudget>,
+    /// The keyed hash of the credentials, to remember what this check spent.
+    sign_in_key: Option<u64>,
+    /// When the checks before this one last sent the password unaccepted.
+    earlier_at: Option<Instant>,
     ws_discovery: u16,
     config: DetectConfig,
     cancel: CancellationToken,
@@ -403,6 +489,7 @@ struct Job {
 #[derive(Default)]
 struct OnvifLeads {
     any_port_open: bool,
+    /// ONVIF did not accept the password (refused, or not sent: budget).
     rejected: bool,
     needs_credentials: bool,
     brand_hint: Option<String>,
@@ -413,15 +500,12 @@ struct OnvifLeads {
 struct PathsState {
     describes: u32,
     total: u32,
-    confirmed: bool,
-    auth_failures: u32,
-    rejections: u32,
 }
 
 /// What stopped the paths stage early.
 enum PathsStop {
-    Rejected,
-    SilentAfterPassword,
+    /// The sign-in budget is spent: nothing more carries the password.
+    SignInSpent,
     NeedsCredentials,
     NeedsPasswordText,
     Unsupported,
@@ -477,6 +561,13 @@ impl Job {
             }
             _ => {}
         }
+        inner.sign_ins.record(
+            self.ip,
+            self.sign_in_key,
+            self.budget.tally(),
+            self.earlier_at,
+            ending.outcome == DetectOutcome::Found,
+        );
         let candidate_id = ending.candidate.map(|candidate| {
             let id = candidate.id.clone();
             inner.candidates.insert(id.clone(), candidate);
@@ -496,6 +587,7 @@ impl Job {
                 outcome = ?ending.outcome,
                 method = ?ending.method,
                 brand = ?job.brand,
+                sign_ins_unaccepted = self.budget.tally().sent(),
                 "Camera stream detection finished"
             );
         }
@@ -524,6 +616,53 @@ impl Job {
         ports
     }
 
+    /// The RTSP ports in the order to try. A typed web port (80, 443) is the
+    /// ONVIF port: it is not asked over RTSP.
+    fn rtsp_ports(&self) -> Vec<u16> {
+        let mut ports: Vec<u16> = self
+            .port
+            .filter(|p| !HTTP_PORTS.contains(p))
+            .into_iter()
+            .collect();
+        for port in &self.config.rtsp_ports {
+            if !ports.contains(port) {
+                ports.push(*port);
+            }
+        }
+        ports.truncate(7);
+        ports
+    }
+
+    fn stop_ending(&self, stop: PathsStop) -> Ending {
+        match stop {
+            PathsStop::SignInSpent => self.sign_in_ending(),
+            PathsStop::NeedsCredentials => Ending::plain(
+                DetectOutcome::CredentialsNeeded,
+                "The camera asks for a username and password.",
+            ),
+            PathsStop::NeedsPasswordText => Ending::plain(
+                DetectOutcome::PasswordTextNeeded,
+                "This camera only accepts a password sent unencrypted.",
+            ),
+            PathsStop::Unsupported => Ending::plain(
+                DetectOutcome::UnsupportedSignIn,
+                "The camera asks for a kind of sign-in NeuroWatch cannot answer. Enter the stream URL under Stream URLs.",
+            ),
+            PathsStop::Cancelled => Ending::plain(DetectOutcome::Cancelled, "Stopped."),
+        }
+    }
+
+    /// Why the check stopped on the password, in plain words.
+    fn sign_in_ending(&self) -> Ending {
+        let tally = self.budget.tally();
+        let outcome = if tally.refused() > 0 {
+            DetectOutcome::CredentialsRejected
+        } else {
+            DetectOutcome::SignInUnconfirmed
+        };
+        Ending::plain(outcome, budget::refused_message(&tally, self.budget.max()))
+    }
+
     async fn onvif_stage(&self) -> std::result::Result<Ending, OnvifLeads> {
         let mut leads = OnvifLeads::default();
         let ports = self.ports_with_typed(&self.config.onvif_ports, 8);
@@ -539,7 +678,16 @@ impl Job {
             if !candidate.onvif_answered {
                 return (candidate, None);
             }
-            let streams = fetch_onvif_streams(&candidate, self.credentials.as_ref()).await;
+            // ONVIF leaves one sign-in for RTSP: a camera may keep other
+            // users for ONVIF.
+            let stage_limit = self.budget.max().saturating_sub(1);
+            let streams = fetch_onvif_streams(
+                &candidate,
+                self.credentials.as_ref(),
+                Arc::clone(&self.budget),
+                stage_limit,
+            )
+            .await;
             (candidate, Some(streams))
         };
         let asked = tokio::select! {
@@ -550,8 +698,10 @@ impl Job {
             return Err(leads);
         };
         leads.brand_hint = candidate.info.manufacturer.clone();
-        let device_url = candidate
-            .onvif_answered
+        // Only a device service that gave the streams (with the password, or
+        // without one) is kept for the camera: one that refused the password
+        // would be asked with it again and again (snapshots, events, PTZ).
+        let device_url = (candidate.onvif_answered && matches!(streams, Some(Ok(_))))
             .then(|| candidate.device_urls.first().cloned())
             .flatten();
         self.update(|job| job.onvif_device_url = device_url);
@@ -579,6 +729,7 @@ impl Job {
             Some(Err(OnvifError::Unauthorized)) => {
                 if self.credentials.is_some() {
                     leads.rejected = true;
+                    self.update(|job| job.onvif_rejected = true);
                 } else {
                     leads.needs_credentials = true;
                 }
@@ -590,7 +741,7 @@ impl Job {
     }
 
     async fn rtsp_stages(&self, leads: OnvifLeads) -> Ending {
-        let ports = self.ports_with_typed(&self.config.rtsp_ports, 7);
+        let ports = self.rtsp_ports();
         let total = u32::try_from(ports.len()).unwrap_or(u32::MAX);
         self.progress(
             DetectStage::Ports,
@@ -631,10 +782,9 @@ impl Job {
         tracing::info!(detect_id = %self.id, stage = "ports", open = ?open, "Camera stream detection");
         if open.is_empty() {
             if leads.rejected {
-                return Ending::plain(
-                    DetectOutcome::CredentialsRejected,
-                    "The camera refused that username and password.",
-                );
+                let mut ending = self.sign_in_ending();
+                ending.message.push_str(" No RTSP port answered either.");
+                return ending;
             }
             if leads.needs_credentials {
                 return Ending::plain(
@@ -681,9 +831,6 @@ impl Job {
             total: u32::try_from(probes.len())
                 .unwrap_or(u32::MAX)
                 .min(self.config.max_describes),
-            confirmed: false,
-            auth_failures: 0,
-            rejections: 0,
         };
         let mut silent: std::collections::HashMap<u16, u32> = std::collections::HashMap::new();
         let mut next = 0;
@@ -695,7 +842,8 @@ impl Job {
                 break;
             }
             let left = self.config.max_describes.saturating_sub(state.describes) as usize;
-            let width = if state.confirmed {
+            // One at a time until RTSP accepted the password.
+            let width = if self.budget.is_accepted(Service::Rtsp) {
                 self.config.concurrency.max(1)
             } else {
                 1
@@ -727,18 +875,9 @@ impl Job {
             let mut set = tokio::task::JoinSet::new();
             for (order, (port, brand, index)) in wave.iter().copied().enumerate() {
                 let path = brand.pairs.get(index).map(|p| p.main).unwrap_or_default();
-                let (ip, credentials, allow, timeouts, cancel) = self.describe_args();
+                let args = self.describe_args();
                 set.spawn(async move {
-                    let reply = rtsp_client::describe(
-                        ip,
-                        port,
-                        path,
-                        credentials.as_ref(),
-                        allow,
-                        &timeouts,
-                        &cancel,
-                    )
-                    .await;
+                    let reply = args.describe(port, path).await;
                     (order, port, brand, index, reply)
                 });
             }
@@ -751,17 +890,6 @@ impl Job {
             replies.sort_by_key(|(order, ..)| *order);
             for (_, port, brand, index, reply) in replies {
                 state.describes += 1;
-                if reply.sent_credentials
-                    && !matches!(
-                        reply.outcome,
-                        Describe::Rejected { .. }
-                            | Describe::Timeout
-                            | Describe::Closed
-                            | Describe::Cancelled
-                    )
-                {
-                    state.confirmed = true;
-                }
                 match reply.outcome {
                     Describe::Ok { sdp } => {
                         silent.insert(port, 0);
@@ -782,21 +910,11 @@ impl Job {
                             ));
                         }
                     }
-                    Describe::NotFound | Describe::NotRtsp => {
+                    Describe::NotFound | Describe::NotRtsp | Describe::Rejected { .. } => {
                         silent.insert(port, 0);
-                    }
-                    Describe::Rejected { .. } => {
-                        silent.insert(port, 0);
-                        if !state.confirmed {
-                            state.auth_failures += 1;
-                            state.rejections += 1;
-                        }
                     }
                     Describe::Timeout | Describe::Closed => {
                         *silent.entry(port).or_insert(0) += 1;
-                        if reply.sent_credentials && !state.confirmed {
-                            state.auth_failures += 1;
-                        }
                     }
                     Describe::NeedsCredentials => {
                         stopped.get_or_insert(PathsStop::NeedsCredentials);
@@ -807,23 +925,19 @@ impl Job {
                     Describe::Unsupported => {
                         stopped.get_or_insert(PathsStop::Unsupported);
                     }
+                    Describe::HeldBack => {
+                        stopped.get_or_insert(PathsStop::SignInSpent);
+                    }
                     Describe::Cancelled => {
                         stopped.get_or_insert(PathsStop::Cancelled);
                     }
                 }
-                if !state.confirmed && state.auth_failures >= self.config.max_auth_failures {
-                    stopped.get_or_insert(if state.rejections > 0 {
-                        PathsStop::Rejected
-                    } else {
-                        PathsStop::SilentAfterPassword
-                    });
+                if reply.sent_credentials && self.budget.is_spent(Service::Rtsp) {
+                    stopped.get_or_insert(PathsStop::SignInSpent);
                 }
             }
-            let (failures, done) = (state.auth_failures, state.describes);
-            self.update(|job| {
-                job.auth_failures = failures;
-                job.done = done.min(job.total);
-            });
+            let done = state.describes;
+            self.update(|job| job.done = done.min(job.total));
             if state.describes >= self.config.max_describes {
                 break;
             }
@@ -832,18 +946,16 @@ impl Job {
             detect_id = %self.id,
             stage = "paths",
             describes = state.describes,
-            auth_failures = state.auth_failures,
+            sign_ins_unaccepted = self.budget.tally().sent(),
             "Camera stream detection"
         );
         if let Some(stop) = stopped.filter(|_| found_main.is_none()) {
-            return stop_ending(stop, self.config.max_auth_failures);
+            return self.stop_ending(stop);
         }
         let Some((port, brand, index, main)) = found_main else {
-            if leads.rejected && state.rejections == 0 && !state.confirmed {
-                return Ending::plain(
-                    DetectOutcome::CredentialsRejected,
-                    "The camera refused that username and password.",
-                );
+            if leads.rejected && !self.budget.is_accepted(Service::Rtsp) {
+                // ONVIF refused the password; RTSP found nothing without it.
+                return self.sign_in_ending();
             }
             return Ending::plain(
                 DetectOutcome::NoStreamFound,
@@ -858,27 +970,20 @@ impl Job {
         self.found(port, brand, found, servers, leads)
     }
 
-    fn describe_args(
-        &self,
-    ) -> (
-        Ipv4Addr,
-        Option<Credentials>,
-        bool,
-        Timeouts,
-        CancellationToken,
-    ) {
-        let allow = self
+    fn describe_args(&self) -> DescribeArgs {
+        let allow_password_text = self
             .credentials
             .as_ref()
             .is_some_and(|c| c.allow_password_text)
             || crate::camera_auth::password_text_everywhere();
-        (
-            self.ip,
-            self.credentials.clone(),
-            allow,
-            self.config.rtsp,
-            self.cancel.clone(),
-        )
+        DescribeArgs {
+            ip: self.ip,
+            credentials: self.credentials.clone(),
+            allow_password_text,
+            budget: Arc::clone(&self.budget),
+            timeouts: self.config.rtsp,
+            cancel: self.cancel.clone(),
+        }
     }
 
     /// The grid stream of the main stream's pair, and the brand's other
@@ -912,33 +1017,42 @@ impl Job {
                 label(brand)
             ),
         );
-        let permits = Arc::new(tokio::sync::Semaphore::new(self.config.concurrency.max(1)));
-        let mut set = tokio::task::JoinSet::new();
-        for (order, (path, role)) in asks.into_iter().enumerate() {
-            let (ip, credentials, allow, timeouts, cancel) = self.describe_args();
-            let permits = Arc::clone(&permits);
-            set.spawn(async move {
-                let _permit = permits.acquire_owned().await.ok();
-                let reply = rtsp_client::describe(
-                    ip,
-                    port,
-                    path,
-                    credentials.as_ref(),
-                    allow,
-                    &timeouts,
-                    &cancel,
-                )
-                .await;
-                (order, path, role, reply)
-            });
-        }
         let mut replies = Vec::new();
-        while let Some(joined) = set.join_next().await {
-            if let Ok(reply) = joined {
-                replies.push(reply);
+        if self.budget.is_accepted(Service::Rtsp) {
+            // The password is known good: a few at once.
+            let permits = Arc::new(tokio::sync::Semaphore::new(self.config.concurrency.max(1)));
+            let mut set = tokio::task::JoinSet::new();
+            for (order, (path, role)) in asks.into_iter().enumerate() {
+                let args = self.describe_args();
+                let permits = Arc::clone(&permits);
+                set.spawn(async move {
+                    let _permit = permits.acquire_owned().await.ok();
+                    let reply = args.describe(port, path).await;
+                    (order, path, role, reply)
+                });
+            }
+            while let Some(joined) = set.join_next().await {
+                if let Ok(reply) = joined {
+                    replies.push(reply);
+                }
+            }
+            replies.sort_by_key(|(order, ..)| *order);
+        } else {
+            // Not yet accepted over RTSP (the main stream needed no
+            // password): one at a time, each counted, until the budget ends.
+            for (order, (path, role)) in asks.into_iter().enumerate() {
+                if self.cancel.is_cancelled() {
+                    break;
+                }
+                let reply = self.describe_args().describe(port, path).await;
+                let spent = reply.outcome == Describe::HeldBack
+                    || (reply.sent_credentials && self.budget.is_spent(Service::Rtsp));
+                replies.push((order, path, role, reply));
+                if spent {
+                    break;
+                }
             }
         }
-        replies.sort_by_key(|(order, ..)| *order);
         for (_, path, role, reply) in replies {
             state.describes += 1;
             if let Describe::Ok { sdp } = reply.outcome {
@@ -1055,31 +1169,24 @@ fn port_list(ports: &[u16]) -> String {
         .join(", ")
 }
 
-fn stop_ending(stop: PathsStop, max_auth_failures: u32) -> Ending {
-    match stop {
-        PathsStop::Rejected => Ending::plain(
-            DetectOutcome::CredentialsRejected,
-            format!(
-                "The camera refused that username and password. NeuroWatch stopped after {max_auth_failures} tries so the camera does not lock the account."
-            ),
-        ),
-        PathsStop::SilentAfterPassword => Ending::plain(
-            DetectOutcome::NoStreamFound,
-            "The camera stopped answering after the password was sent. NeuroWatch stopped so the camera does not lock the account.",
-        ),
-        PathsStop::NeedsCredentials => Ending::plain(
-            DetectOutcome::CredentialsNeeded,
-            "The camera asks for a username and password.",
-        ),
-        PathsStop::NeedsPasswordText => Ending::plain(
-            DetectOutcome::PasswordTextNeeded,
-            "This camera only accepts a password sent unencrypted.",
-        ),
-        PathsStop::Unsupported => Ending::plain(
-            DetectOutcome::UnsupportedSignIn,
-            "The camera asks for a kind of sign-in NeuroWatch cannot answer. Enter the stream URL under Stream URLs.",
-        ),
-        PathsStop::Cancelled => Ending::plain(DetectOutcome::Cancelled, "Stopped."),
+/// What a spawned `DESCRIBE` needs, owned.
+struct DescribeArgs {
+    ip: Ipv4Addr,
+    credentials: Option<Credentials>,
+    allow_password_text: bool,
+    budget: Arc<AuthBudget>,
+    timeouts: Timeouts,
+    cancel: CancellationToken,
+}
+
+impl DescribeArgs {
+    async fn describe(&self, port: u16, path: &str) -> rtsp_client::Reply {
+        let sign_in = SignIn {
+            credentials: self.credentials.as_ref(),
+            allow_password_text: self.allow_password_text,
+            budget: Some(&self.budget),
+        };
+        rtsp_client::describe(self.ip, port, path, sign_in, &self.timeouts, &self.cancel).await
     }
 }
 
