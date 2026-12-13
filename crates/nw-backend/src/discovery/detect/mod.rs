@@ -51,12 +51,27 @@ const MAX_FINISHED: usize = 8;
 const MAX_SILENT_PER_PORT: u32 = 3;
 
 /// What the operator typed.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DetectRequest {
     pub address: String,
     pub port: Option<u16>,
     pub credentials: Option<Credentials>,
     pub from_portal: bool,
+}
+
+/// Never shows the password (nor the username).
+impl std::fmt::Debug for DetectRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DetectRequest")
+            .field("address", &self.address)
+            .field("port", &self.port)
+            .field(
+                "credentials",
+                &self.credentials.as_ref().map(|_| "<redacted>"),
+            )
+            .field("from_portal", &self.from_portal)
+            .finish()
+    }
 }
 
 /// Ports, time limits and budgets. Tests use loopback ports and short times.

@@ -2495,14 +2495,16 @@ mod tests {
             password: PasswordHash::new("password-1").unwrap(),
             two_step: None,
         };
-        let mut cfg = AppConfig::default();
-        cfg.accounts = AccountsConfig {
-            enabled: true,
-            users: vec![
-                user("root", Role::Admin),
-                user("guard", Role::Viewer),
-                user("op", Role::Operator),
-            ],
+        let cfg = AppConfig {
+            accounts: AccountsConfig {
+                enabled: true,
+                users: vec![
+                    user("root", Role::Admin),
+                    user("guard", Role::Viewer),
+                    user("op", Role::Operator),
+                ],
+            },
+            ..AppConfig::default()
         };
         let (state, handler, cfg_path) = handler_with_config("detect-roles", cfg);
         let call = |method: &str, params: Value, session: Option<String>| {

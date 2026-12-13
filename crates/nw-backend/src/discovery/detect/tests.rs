@@ -1353,7 +1353,7 @@ async fn expired_detect_ids_are_refused() {
     assert!(service.detect_start(portal, &[]).await.is_err());
     let mut bad = request(Some(PASS));
     bad.address = "user:pw@127.0.0.1".into();
-    let error = service.detect_start(bad, &[]).await.err().expect("refused");
+    let error = service.detect_start(bad, &[]).await.expect_err("refused");
     assert!(!error.0.contains("pw"));
 }
 
@@ -1424,9 +1424,12 @@ async fn no_password_reaches_logs_statuses_or_errors() {
     for (password, json) in &seen_json {
         assert_clean(json, password, "status");
     }
+    let shown = format!("{:?}", request(Some(PASS)));
+    assert_clean(&shown, PASS, "debug output");
+    assert!(!shown.contains(USER), "{shown}");
     let mut bad = request(Some(PASS));
     bad.address = format!("{USER}:{PASS}@127.0.0.1");
-    let error = service.detect_start(bad, &[]).await.err().expect("refused");
+    let error = service.detect_start(bad, &[]).await.expect_err("refused");
     assert_clean(&error.0, PASS, "error");
     for error in [
         service.detect_status("nope", &[]).err().unwrap().0,
