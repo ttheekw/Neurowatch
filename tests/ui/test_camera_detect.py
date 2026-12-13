@@ -136,3 +136,366 @@ def test_found_says_how_and_warns_when_already_added() -> None:
         {**RUNNING, "status": "done", "outcome": "no_rtsp_port", "message": "tried 554, 8554"}
     )
     assert detect_outcome_text(no_port) == ("error", "tried 554, 8554")
+
+
+# ---------------------------------------------------------------------------
+# The dialog and its worker
+# ---------------------------------------------------------------------------
+
+import base64  # noqa: E402
+import logging  # noqa: E402
+from collections.abc import Callable  # noqa: E402
+
+from PySide6.QtWidgets import QComboBox, QLabel  # noqa: E402
+
+from neurowatch.dialogs import camera_dialog  # noqa: E402
+from neurowatch.ipc.sync_client import IpcError  # noqa: E402
+
+ENDPOINT = "unix:/tmp/neurowatch-test.sock"
+HOST = "192.168.1.64"
+CANDIDATE = {
+    "candidate_id": "c1",
+    "address": HOST,
+    "state": "credentials_needed",
+    "manufacturer": "HIKVISION",
+    "model": "DS-2CD2143G2-I",
+    "endpoint_reference": "urn:uuid:cam",
+}
+PROFILES = {
+    "candidate": {**CANDIDATE, "state": "ready"},
+    "streams": [
+        {
+            "stream_id": "s2",
+            "name": "subStream",
+            "width": 640,
+            "height": 360,
+            "source": "Profile_102",
+            "url": "rtsp://192.168.1.64:554/Streaming/Channels/102",
+        },
+        {
+            "stream_id": "s1",
+            "name": "mainStream",
+            "width": 2560,
+            "height": 1440,
+            "source": "Profile_101",
+            "url": "rtsp://192.168.1.64:554/Streaming/Channels/101",
+        },
+    ],
+    "main_stream_id": "s1",
+    "sub_stream_id": "s2",
+}
+
+
+class FakeBackend:
+    """Answers per method (the last answer repeats); ``hooks`` run before a
+    method answers, to act mid-check (e.g. press Stop)."""
+
+    def __init__(self, answers: dict[str, list[object]]) -> None:
+        self.answers = answers
+        self.calls: list[tuple[str, dict]] = []
+        self.hooks: dict[str, Callable[[], None]] = {}
+
+    def client(self, endpoint: str | None = None) -> FakeBackend.Client:
+        assert endpoint == ENDPOINT
+        return FakeBackend.Client(self)
+
+    class Client:
+        def __init__(self, backend: FakeBackend) -> None:
+            self.backend = backend
+
+        def call(self, method: str, params: dict | None = None, **_kw: object) -> object:
+            self.backend.calls.append((method, dict(params or {})))
+            hook = self.backend.hooks.pop(method, None)
+            if hook is not None:
+                hook()
+            queue = self.backend.answers.get(method, [])
+            answer = queue.pop(0) if len(queue) > 1 else queue[0]
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+
+@pytest.fixture
+def backend(monkeypatch: pytest.MonkeyPatch) -> FakeBackend:
+    fake = FakeBackend({})
+    monkeypatch.setattr(camera_dialog, "SyncIpcClient", fake.client)
+    # Workers run in the test's thread, without waiting between polls.
+    monkeypatch.setattr(camera_dialog._DetectWorker, "start", lambda self: self.run())
+    monkeypatch.setattr(camera_dialog._DetectWorker, "msleep", lambda self, ms: None)
+    monkeypatch.setattr(camera_dialog._StreamsWorker, "start", lambda self: self.run())
+    return fake
+
+
+def _dialog(qtbot: object) -> camera_dialog.AddEditCameraDialog:
+    dlg = camera_dialog.AddEditCameraDialog(ipc_endpoint=ENDPOINT)
+    qtbot.addWidget(dlg)  # type: ignore[attr-defined]
+    dlg._show_camera_tab("onvif")
+    dlg._s_host.setText(HOST)
+    dlg._user.setText("admin")
+    dlg._pass.setText(PASSWORD)
+    return dlg
+
+
+def _found(**changes: object) -> dict:
+    return {**FOUND, **changes}
+
+
+def test_a_typed_address_is_detected_and_its_streams_fill_the_lists(
+    qtbot: object, backend: FakeBackend
+) -> None:
+    backend.answers = {
+        "camera.discovery.detect": [RUNNING],
+        "camera.discovery.detect_status": [RUNNING, FOUND],
+    }
+    dlg = _dialog(qtbot)
+    dlg._s_port.setValue(554)
+    dlg._discover_btn.click()
+    assert [c[0] for c in backend.calls] == [
+        "camera.discovery.detect",
+        "camera.discovery.detect_status",
+        "camera.discovery.detect_status",
+    ]
+    assert backend.calls[0][1] == {
+        "address": HOST,
+        "port": 554,
+        "username": "admin",
+        "password_b64": base64.b64encode(PASSWORD.encode()).decode(),
+    }
+    assert dlg._s_main_combo.currentText() == "Main stream (Hikvision address) · 2560×1440 · H265"
+    assert dlg._s_sub_combo.currentText() == "Sub stream (Hikvision address) · 640×360 · H264"
+    assert dlg._s_main_url.text() == "rtsp://192.168.1.64:554/Streaming/Channels/101"
+    assert dlg._s_sub_url.text() == "rtsp://192.168.1.64:554/Streaming/Channels/102"
+    assert dlg._discover_status.property("tone") == "success"
+    assert "Found over RTSP (Hikvision addresses)" in dlg._discover_status.text()
+    assert dlg._discover_btn.text() == "Load Streams" and dlg._discover_btn.isEnabled()
+    assert dlg._detect_worker is None
+    # Picking another stream shows its address.
+    dlg._s_sub_combo.setCurrentIndex(0)  # same as main
+    assert not dlg._s_sub_url.isVisibleTo(dlg)
+
+
+def test_progress_messages_are_shown_while_detecting(qtbot: object) -> None:
+    dlg = _dialog(qtbot)
+    dlg._detect_worker = camera_dialog._DetectWorker(ENDPOINT, HOST, 80, "", "")
+    dlg._on_detect_progress(RUNNING)
+    assert dlg._discover_status.text() == RUNNING["message"]
+    assert dlg._discover_status.property("tone") == "info"
+    dlg._detect_worker = None
+
+
+def test_stop_sends_cancel_and_says_stopped(qtbot: object, backend: FakeBackend) -> None:
+    cancelled = {**RUNNING, "status": "done", "stage": "finished", "outcome": "cancelled"}
+    backend.answers = {
+        "camera.discovery.detect": [RUNNING],
+        "camera.discovery.detect_status": [RUNNING, cancelled],
+        "camera.discovery.detect_cancel": [{"cancelled": True}],
+    }
+    dlg = _dialog(qtbot)
+
+    def press_stop() -> None:
+        assert dlg._discover_btn.text() == "Stop"
+        dlg._discover_btn.click()
+
+    backend.hooks["camera.discovery.detect_status"] = press_stop
+    dlg._on_discover()
+    methods = [c[0] for c in backend.calls]
+    assert "camera.discovery.detect_cancel" in methods
+    assert backend.calls[methods.index("camera.discovery.detect_cancel")][1] == {"detect_id": "d1"}
+    assert dlg._discover_status.text() == "Stopped."
+    assert dlg._discover_status.property("tone") == "muted"
+    assert dlg._discover_btn.text() == "Load Streams"
+
+
+def test_the_worker_cancels_when_stopped_and_gives_up_waiting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeBackend(
+        {
+            "camera.discovery.detect": [RUNNING],
+            "camera.discovery.detect_status": [RUNNING],
+            "camera.discovery.detect_cancel": [IpcError(-32602, "That camera check has expired.")],
+        }
+    )
+    monkeypatch.setattr(camera_dialog, "SyncIpcClient", fake.client)
+    monkeypatch.setattr(camera_dialog._DetectWorker, "msleep", lambda self, ms: None)
+    worker = camera_dialog._DetectWorker(ENDPOINT, HOST, 80, "admin", PASSWORD)
+    worker.stop()
+    done: list[object] = []
+    worker.done.connect(done.append)
+    worker.run()
+    methods = [c[0] for c in fake.calls]
+    assert methods.count("camera.discovery.detect_cancel") == 1
+    # The backend never said done: the worker stops waiting after a few polls.
+    assert methods.count("camera.discovery.detect_status") == worker.STOP_POLLS
+    assert done and isinstance(done[0], dict)
+
+
+def test_closing_the_dialog_cancels_detection(
+    qtbot: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    retired: list[object] = []
+    monkeypatch.setattr(camera_dialog, "retire", retired.append)
+    monkeypatch.setattr(camera_dialog._DetectWorker, "start", lambda self: None)
+    dlg = _dialog(qtbot)
+    dlg._on_discover()
+    worker = dlg._detect_worker
+    assert worker is not None and dlg._discover_btn.text() == "Stop"
+    dlg.reject()
+    assert worker._stopping
+    assert worker in retired
+    assert dlg._detect_worker is None
+
+
+def test_a_rejected_password_is_said_plainly(qtbot: object, backend: FakeBackend) -> None:
+    rejected = {
+        **RUNNING,
+        "status": "done",
+        "stage": "finished",
+        "outcome": "credentials_rejected",
+    }
+    backend.answers = {
+        "camera.discovery.detect": [RUNNING],
+        "camera.discovery.detect_status": [rejected],
+    }
+    dlg = _dialog(qtbot)
+    dlg._on_discover()
+    assert dlg._discover_status.property("tone") == "error"
+    assert "stopped after 2 tries" in dlg._discover_status.text()
+    assert not dlg._s_main_combo.isEnabled()
+
+
+def test_nothing_is_added_until_add_camera(qtbot: object, backend: FakeBackend) -> None:
+    backend.answers = {"camera.discovery.detect": [FOUND]}
+    dlg = _dialog(qtbot)
+    dlg._name.setText("Gate")
+    dlg._on_discover()
+    assert all(not m.startswith("camera.add") for m, _ in backend.calls)
+    assert all(m != "camera.discovery.add" for m, _ in backend.calls)
+    assert dlg.result() != dlg.DialogCode.Accepted
+    cam = dlg.get_config()
+    assert cam.url == "rtsp://192.168.1.64:554/Streaming/Channels/101"
+    assert cam.sub_url == "rtsp://192.168.1.64:554/Streaming/Channels/102"
+    assert cam.username == "admin"
+    assert base64.b64decode(cam.password_b64).decode() == PASSWORD
+    assert all(PASSWORD not in s.url and "@" not in s.url for s in cam.streams)
+    assert [s.url for s in cam.streams] == [cam.url, cam.sub_url]
+
+
+def test_an_rtsp_result_does_not_turn_the_rtsp_port_into_an_onvif_address(
+    qtbot: object, backend: FakeBackend
+) -> None:
+    backend.answers = {"camera.discovery.detect": [FOUND]}
+    dlg = _dialog(qtbot)
+    dlg._s_port.setValue(554)
+    dlg._on_discover()
+    assert dlg.get_config().onvif is None
+    # With the unencrypted password allowed, its ONVIF service is assumed on port 80.
+    dlg._allow_password_text.setChecked(True)
+    assert dlg.get_config().onvif == {
+        "device_url": "http://192.168.1.64/onvif/device_service",
+        "allow_password_text": True,
+    }
+
+
+def test_an_onvif_result_keeps_the_device_url_that_answered(
+    qtbot: object, backend: FakeBackend
+) -> None:
+    device_url = "http://192.168.1.64:8000/onvif/device_service"
+    backend.answers = {
+        "camera.discovery.detect": [
+            _found(method="onvif", onvif_device_url=device_url, brand="HIKVISION")
+        ]
+    }
+    dlg = _dialog(qtbot)
+    dlg._s_port.setValue(8554)  # typed: an RTSP port
+    dlg._on_discover()
+    assert dlg.get_config().onvif == {"device_url": device_url}
+    assert dlg._discover_status.text().startswith("Found over ONVIF.")
+    # Another address typed afterwards is not this camera.
+    dlg._s_host.setText("192.168.1.65")
+    assert dlg.get_config().onvif == {"device_url": "http://192.168.1.65:8554/onvif/device_service"}
+
+
+def test_a_search_result_still_loads_streams_over_onvif(
+    qtbot: object, backend: FakeBackend
+) -> None:
+    backend.answers = {"camera.discovery.profiles": [PROFILES]}
+    dlg = camera_dialog.AddEditCameraDialog(ipc_endpoint=ENDPOINT)
+    qtbot.addWidget(dlg)  # type: ignore[attr-defined]
+    dlg._on_scan_done(
+        {"scan_id": "s1", "status": "complete", "scope": "x", "candidates": [CANDIDATE]}
+    )
+    dlg._results_table.selectRow(0)
+    dlg._use_selected()
+    dlg._user.setText("admin")
+    dlg._pass.setText(PASSWORD)
+    dlg._on_discover()
+    assert [m for m, _ in backend.calls] == ["camera.discovery.profiles"]
+    assert backend.calls[0][1]["candidate_id"] == "c1"
+    assert dlg._s_main_combo.currentText() == "mainStream · 2560×1440"
+
+
+def test_an_older_recorder_falls_back_to_onvif_only(qtbot: object, backend: FakeBackend) -> None:
+    backend.answers = {
+        "camera.discovery.detect": [IpcError(-32601, "Method not found")],
+        "camera.discovery.lookup": [{"candidate": CANDIDATE}],
+        "camera.discovery.profiles": [PROFILES],
+    }
+    dlg = _dialog(qtbot)
+    dlg._on_discover()
+    assert [m for m, _ in backend.calls] == [
+        "camera.discovery.detect",
+        "camera.discovery.lookup",
+        "camera.discovery.profiles",
+    ]
+    assert dlg._s_main_combo.currentText() == "mainStream · 2560×1440"
+
+
+def test_the_password_never_appears_in_labels_logs_or_status_calls(
+    qtbot: object, backend: FakeBackend, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    secret_b64 = base64.b64encode(PASSWORD.encode()).decode()
+    backend.answers = {
+        "camera.discovery.detect": [RUNNING],
+        "camera.discovery.detect_status": [RUNNING, FOUND],
+    }
+    dlg = _dialog(qtbot)
+    dlg._on_discover()
+    # A failed check too.
+    backend.answers = {
+        "camera.discovery.detect": [RUNNING],
+        "camera.discovery.detect_status": [
+            {**RUNNING, "status": "done", "outcome": "credentials_rejected"}
+        ],
+    }
+    dlg._on_discover()
+    texts: list[str] = []
+    for label in dlg.findChildren(QLabel):
+        texts += [label.text(), label.toolTip()]
+    for combo in dlg.findChildren(QComboBox):
+        texts += [combo.itemText(i) for i in range(combo.count())]
+        texts.append(combo.toolTip())
+    texts += [record.getMessage() for record in caplog.records]
+    for text in texts:
+        assert PASSWORD not in text and secret_b64 not in text, text
+    starts = [params for method, params in backend.calls if method == "camera.discovery.detect"]
+    others = [params for method, params in backend.calls if method != "camera.discovery.detect"]
+    assert all(params["password_b64"] == secret_b64 for params in starts)
+    assert all(PASSWORD not in str(p) and secret_b64 not in str(p) for p in others)
+    assert any("Camera detection started" in r.getMessage() for r in caplog.records)
+
+
+def test_manual_stream_urls_are_unchanged(qtbot: object) -> None:
+    dlg = camera_dialog.AddEditCameraDialog(ipc_endpoint=ENDPOINT)
+    qtbot.addWidget(dlg)  # type: ignore[attr-defined]
+    dlg._show_camera_tab("urls")
+    dlg._name.setText("Door")
+    dlg._a_url.setText(f"rtsp://admin:{PASSWORD}@10.0.0.9:554/stream1")
+    dlg._a_sub_url.setText("rtsp://10.0.0.9:554/stream2")
+    cam = dlg.get_config()
+    assert (cam.url, cam.sub_url) == ("rtsp://10.0.0.9:554/stream1", "rtsp://10.0.0.9:554/stream2")
+    assert cam.username == "admin"
+    assert base64.b64decode(cam.password_b64).decode() == PASSWORD
+    assert cam.onvif is None
+    assert cam.streams == []  # main and sub only: their built-in options cover them
