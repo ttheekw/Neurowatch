@@ -499,3 +499,13 @@ def test_manual_stream_urls_are_unchanged(qtbot: object) -> None:
     assert base64.b64decode(cam.password_b64).decode() == PASSWORD
     assert cam.onvif is None
     assert cam.streams == []  # main and sub only: their built-in options cover them
+
+
+def test_a_refused_check_shows_the_recorders_words(qtbot: object, backend: FakeBackend) -> None:
+    busy = "Another camera is being checked; wait for it to finish."
+    backend.answers = {"camera.discovery.detect": [IpcError(-32602, busy)]}
+    dlg = _dialog(qtbot)
+    dlg._on_discover()
+    assert dlg._discover_status.text() == busy
+    assert dlg._discover_status.property("tone") == "error"
+    assert dlg._discover_btn.text() == "Load Streams" and dlg._discover_btn.isEnabled()

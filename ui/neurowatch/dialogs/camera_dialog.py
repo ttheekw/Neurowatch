@@ -2608,6 +2608,13 @@ class AddEditCameraDialog(QDialog):
             # An older recorder: ONVIF only, as before.
             self._load_onvif_streams(host, port, None)
             return
+        if isinstance(result, IpcError):
+            # The recorder's own words (e.g. another check is running).
+            logger.warning("Camera detection refused: %s", result.message)
+            set_status_tone(self._discover_status, "error")
+            self._discover_status.setText(result.message)
+            self._restore_saved_choices()
+            return
         if not isinstance(result, dict):
             self._on_discover_done(result)
             return
