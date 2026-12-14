@@ -440,7 +440,7 @@ NeuroWatch's recorder keeps running when the window is closed. **Settings → St
 
 #### Recording before sign-in on Windows
 
-By default Windows starts NeuroWatch when you sign in, so after a restart nothing is recorded until someone signs in. To record from the moment Windows starts, tick **Record from boot** in **Settings → Startup**, or **Start recording when Windows starts** in the installer. Windows asks for an administrator's permission to turn it on, and again to turn it off.
+The installer ticks **Start recording when Windows starts** on a new installation, so cameras record after a restart even when nobody signs in. Windows asks for an administrator's permission to turn it on, and again to turn it off. If you refuse, or untick it, NeuroWatch starts when you sign in, and after a restart nothing is recorded until then. Updates and silent installs leave it as it is. Change it any time with **Record from boot** in **Settings → Startup**.
 
 - NeuroWatch then registers a Windows Task Scheduler task, **NeuroWatch Recorder**, that starts the recorder 30 seconds after Windows starts, as your Windows account, without storing your password. It uses your settings, cameras and recordings.
 - When you sign in, the NeuroWatch window and tray icon connect to that recorder instead of starting another one.

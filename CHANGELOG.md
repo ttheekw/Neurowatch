@@ -7,6 +7,15 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Windows: new installations record from boot.** The installer now ticks
+  **Start recording when Windows starts** on a new installation, so cameras
+  record after a restart even when nobody signs in. Windows asks for an
+  administrator's permission; if it is refused, NeuroWatch starts at sign-in as
+  before. Updates and silent installs change nothing. **Settings → Startup →
+  Record from boot** turns it on or off.
+- **Fixed (Windows): the Cloud tab works on a recorder that started before
+  sign-in and was never linked.** It stayed unavailable until the recorder was
+  restarted; now it is ready moments after you sign in.
 - **Windows: NeuroWatch Cloud before sign-in.** With **Record from boot** on,
   cameras record after a restart, but the recorder stayed offline in the portal
   until someone signed in, because Windows keeps the cloud key locked until
