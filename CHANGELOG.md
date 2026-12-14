@@ -7,6 +7,14 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Windows: NeuroWatch Cloud before sign-in.** With **Record from boot** on,
+  cameras record after a restart, but the recorder stayed offline in the portal
+  until someone signed in, because Windows keeps the cloud key locked until
+  then. **Settings → Startup → Also connect to NeuroWatch Cloud before sign-in**
+  (Windows only, off by default) locks the key to the computer instead of to
+  your sign-in, so the recorder comes online by itself. An administrator of that
+  computer, or someone who steals its unencrypted disk, could then copy the key:
+  leave it off on a shared computer.
 - **Fixed (Windows): after a restart with "Record from boot" on, signing in
   restarted the recorder again and again for about a minute,** with short gaps
   in the recordings. The tray icon took the running recorder for one that had

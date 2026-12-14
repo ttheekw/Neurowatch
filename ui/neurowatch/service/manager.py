@@ -50,6 +50,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from neurowatch.cloud.key_lock import CloudKeyLock
 from neurowatch.service import probe
 from neurowatch.service.background_portal import BackgroundPortalError, request_background
 from neurowatch.service.boot_task import TASK_NAME, BootTask, BootTaskError
@@ -793,10 +794,18 @@ class LoginItems:
         return str(value)
 
 
-def shown_startup_prefs(prefs: StartupPrefs, login_items: LoginItems | None = None) -> StartupPrefs:
+def shown_startup_prefs(
+    prefs: StartupPrefs,
+    login_items: LoginItems | None = None,
+    key_lock: CloudKeyLock | None = None,
+) -> StartupPrefs:
     """The startup choices as Settings shows them. Under Flatpak only the
     desktop can start NeuroWatch at sign-in, so it shows as on only once the
-    desktop has agreed to."""
+    desktop has agreed to. Windows: connecting to NeuroWatch Cloud before
+    sign-in shows as the cloud key is locked."""
+    if IS_WINDOWS:
+        on_computer = prefs.at_boot and (key_lock or CloudKeyLock()).on_computer()
+        prefs = replace(prefs, cloud_at_boot=on_computer)
     items = login_items if login_items is not None else LoginItems()
     if items.flatpak:
         return replace(prefs, at_login=items.installed())
@@ -922,6 +931,7 @@ class ServiceController:
         sleep: Sleep = time.sleep,
         alive: Callable[[int], bool] = process_alive,
         boot_task: BootTask | None = None,
+        key_lock: CloudKeyLock | None = None,
         run_child: Callable[[ServiceCommand, Path], Any] = start_foreground,
     ) -> None:
         self.endpoint = endpoint or service_endpoint()
@@ -929,6 +939,8 @@ class ServiceController:
         self.login_items = login_items if login_items is not None else LoginItems()
         #: Windows: the task that starts the recorder when Windows starts.
         self.boot_task = boot_task if boot_task is not None else BootTask()
+        #: Windows: whether the cloud key opens before its user signs in.
+        self.key_lock = key_lock if key_lock is not None else CloudKeyLock()
         self._spawn = spawn
         self._run_child = run_child
         self._status = status or (lambda ep: probe.backend_status(ep, timeout=1.0))
@@ -1092,6 +1104,10 @@ class ServiceController:
                 problem = self.set_start_at_boot(prefs.at_boot)
                 if problem:
                     problems.append(problem)
+                # Only with recording from boot on (the prompt may be refused).
+                problem = self.set_cloud_at_boot(prefs.cloud_at_boot and load_prefs().at_boot)
+                if problem:
+                    problems.append(problem)
             return problems
         if not self.uses_systemd():
             return problems
@@ -1140,7 +1156,26 @@ class ServiceController:
             save_prefs(replace(load_prefs(), at_boot=self.boot_task.installed()))
             return f"Could not turn {'on' if wanted else 'off'} recording from boot: {error}."
         save_prefs(replace(load_prefs(), at_boot=wanted))
+        if not wanted:
+            # Nothing runs before sign-in any more: the cloud key needs no
+            # weaker lock (``apply_startup`` reports a failure).
+            problem = self.set_cloud_at_boot(False)
+            if problem:
+                logger.warning("%s", problem)
         return None
+
+    def set_cloud_at_boot(self, wanted: bool) -> str | None:
+        """Windows: lock the cloud key to this computer, so NeuroWatch Cloud
+        connects before its user signs in, or back to the user. The saved
+        choice follows the key. Returns what went wrong, in plain words."""
+        reason = self.key_lock.set(wanted)
+        save_prefs(replace(load_prefs(), cloud_at_boot=wanted if reason is None else not wanted))
+        if reason is None:
+            return None
+        return (
+            f"Could not turn {'on' if wanted else 'off'} connecting to NeuroWatch Cloud"
+            f" before sign-in: {reason}."
+        )
 
     # -- lifecycle -----------------------------------------------------
 

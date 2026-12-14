@@ -203,6 +203,43 @@ def test_record_from_boot_is_offered_on_windows_too(qtbot, monkeypatch) -> None:
         assert settings_dialog.boot_hint_text(platform) in hints
 
 
+def test_cloud_before_sign_in_is_a_windows_option_of_recording_from_boot(
+    qtbot, monkeypatch
+) -> None:
+    for platform, shown in (("win32", True), ("linux", False)):
+        monkeypatch.setattr(settings_dialog.sys, "platform", platform)
+        dlg = _dialog(qtbot, monkeypatch, startup=StartupPrefs(at_login=True, at_boot=False))
+        page = dlg._stack.widget(4)
+        assert dlg._cloud_at_boot.isVisibleTo(page) is shown, platform
+        # Off by default, and only with recording from boot on.
+        assert not dlg._cloud_at_boot.isChecked() and not dlg._cloud_at_boot.isEnabled()
+
+    monkeypatch.setattr(settings_dialog.sys, "platform", "win32")
+    dlg = _dialog(qtbot, monkeypatch, startup=StartupPrefs(at_login=True, at_boot=False))
+    dlg._at_boot.setChecked(True)
+    assert dlg._cloud_at_boot.isEnabled()
+    assert dlg.startup_prefs() == StartupPrefs(at_login=True, at_boot=True)
+    dlg._cloud_at_boot.setChecked(True)
+    assert dlg.startup_prefs() == StartupPrefs(at_login=True, at_boot=True, cloud_at_boot=True)
+    # Without recording from boot it is off, whatever the box showed.
+    dlg._at_boot.setChecked(False)
+    assert not dlg._cloud_at_boot.isEnabled()
+    assert dlg.startup_prefs() == StartupPrefs(at_login=True)
+
+    dlg = _dialog(
+        qtbot,
+        monkeypatch,
+        startup=StartupPrefs(at_login=True, at_boot=True, cloud_at_boot=True),
+    )
+    assert dlg._cloud_at_boot.isChecked() and dlg._cloud_at_boot.isEnabled()
+
+
+def test_cloud_before_sign_in_says_why_it_is_off_and_what_it_costs() -> None:
+    text = settings_dialog.CLOUD_AT_BOOT_HINT
+    assert "your cameras record" in text and "until you sign in" in text
+    assert "administrator" in text and "steals its disk" in text
+
+
 def test_record_from_boot_on_windows_says_what_it_needs() -> None:
     text = settings_dialog.boot_hint_text("win32")
     assert "before anyone signs in" in text

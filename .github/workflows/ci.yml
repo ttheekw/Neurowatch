@@ -321,4 +321,4 @@ jobs:
       # file's owner-only access list (`ipc::token`).
       - name: Windows-only and clock tests
         shell: pwsh
-        run: cargo test -p nw-backend --lib -- windows_zone local_time clock a_log_from_before_the_limit_is_emptied_not_kept ipc::token
+        run: cargo test -p nw-backend --lib -- windows_zone local_time clock a_log_from_before_the_limit_is_emptied_not_kept ipc::token cloud::link::dpapi

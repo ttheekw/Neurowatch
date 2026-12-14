@@ -39,6 +39,7 @@ NS = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
 @pytest.fixture(autouse=True)
 def _state_dir(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("NW_CONFIG", str(tmp_path / "config" / "config.json"))  # no cloud key
     monkeypatch.delenv("NW_IPC_ENDPOINT", raising=False)
 
 
@@ -544,6 +545,77 @@ def test_a_refused_prompt_keeps_settings_showing_what_is_registered(tmp_path, wi
 
     assert "Could not turn on recording from boot" in problem and "administrator" in problem
     assert load_prefs() == StartupPrefs(at_login=True, at_boot=False)
+
+
+class FakeKeyLock:
+    """The cloud key file's lock (``cloud.key_lock``)."""
+
+    def __init__(self, computer: bool = False, problem: str | None = None) -> None:
+        self.computer = computer
+        self.problem = problem
+
+    def on_computer(self) -> bool:
+        return self.computer
+
+    def set(self, computer: bool) -> str | None:
+        if self.problem is not None and computer != self.computer:
+            return self.problem
+        self.computer = computer
+        return None
+
+
+def test_cloud_before_sign_in_follows_recording_from_boot(tmp_path, windows) -> None:
+    scheduler, key_lock = FakeScheduler(), FakeKeyLock()
+    task = BootTask(scheduler, FakeElevation(scheduler), request_file=tmp_path / "req")
+    controller, _ = _controller(tmp_path, Backend(running=True), task, key_lock=key_lock)
+    both = StartupPrefs(at_login=True, at_boot=True, cloud_at_boot=True)
+
+    assert controller.apply_startup(StartupPrefs(at_login=True, at_boot=True)) == []
+    assert not key_lock.computer, "off unless asked for"
+    assert controller.apply_startup(both) == []
+    assert key_lock.computer and load_prefs() == both
+    assert manager.shown_startup_prefs(load_prefs(), key_lock=key_lock) == both
+    # Each way of turning recording from boot off locks the key to the user again.
+    assert controller.apply_startup(StartupPrefs(at_login=True)) == []
+    assert not key_lock.computer and not load_prefs().cloud_at_boot
+    controller.apply_startup(both)
+    assert controller.apply_startup(StartupPrefs(at_login=False)) == []
+    assert not key_lock.computer
+    controller.apply_startup(both)
+    controller.uninstall()
+    assert not key_lock.computer and scheduler.task is None
+
+
+def test_a_refused_prompt_leaves_the_cloud_key_locked_to_the_user(tmp_path, windows) -> None:
+    scheduler, key_lock = FakeScheduler(), FakeKeyLock()
+    task = BootTask(scheduler, FakeElevation(scheduler, refuse=True), request_file=tmp_path / "r")
+    controller, _ = _controller(tmp_path, Backend(running=True), task, key_lock=key_lock)
+    problems = controller.apply_startup(
+        StartupPrefs(at_login=True, at_boot=True, cloud_at_boot=True)
+    )
+    assert len(problems) == 1 and "recording from boot" in problems[0]
+    assert not key_lock.computer and load_prefs() == StartupPrefs(at_login=True)
+
+
+def test_a_cloud_key_that_cannot_be_locked_says_so_and_recording_stays_on(
+    tmp_path, windows
+) -> None:
+    scheduler, key_lock = FakeScheduler(), FakeKeyLock(problem="it is in use")
+    task = BootTask(scheduler, FakeElevation(scheduler), request_file=tmp_path / "req")
+    controller, _ = _controller(tmp_path, Backend(running=True), task, key_lock=key_lock)
+    [problem] = controller.apply_startup(
+        StartupPrefs(at_login=True, at_boot=True, cloud_at_boot=True)
+    )
+    assert problem == (
+        "Could not turn on connecting to NeuroWatch Cloud before sign-in: it is in use."
+    )
+    assert load_prefs() == StartupPrefs(at_login=True, at_boot=True)
+
+
+def test_settings_show_how_the_cloud_key_is_locked(windows) -> None:
+    saved = StartupPrefs(at_login=True, at_boot=True, cloud_at_boot=True)
+    shown = manager.shown_startup_prefs(saved, key_lock=FakeKeyLock(computer=False))
+    assert not shown.cloud_at_boot, "a new key, locked to the user again"
 
 
 def test_opening_the_app_never_asks_for_permission(tmp_path, windows) -> None:

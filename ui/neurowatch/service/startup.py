@@ -30,6 +30,10 @@ class StartupPrefs:
     open_window: bool = False
     # Linux: start recording at boot, before anyone signs in (systemd lingering).
     at_boot: bool = False
+    # Windows, with at_boot: NeuroWatch Cloud connects before anyone signs in
+    # too, with the cloud key locked to this computer instead of to the user
+    # (``cloud.key_lock``; the key file itself says how it is locked).
+    cloud_at_boot: bool = False
 
 
 def load_prefs() -> StartupPrefs:
