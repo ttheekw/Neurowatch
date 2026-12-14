@@ -6,6 +6,13 @@
 //!            (`nw_core::frame::shm::shm_name_prefix`)
 //!   Windows: named pagefile-backed section `Local\neurowatch_{key}`
 //!
+//! Every slot has room for a 4K picture, 200 MB a ring, and is given memory
+//! only as far as its pictures reach (`Mapping::reserve`): the whole ring
+//! reserved at once ran a 16 GB Windows PC out of memory at about 55 cameras
+//! on screen, and on Linux a write past the end of a full `/dev/shm` kills the
+//! process. With no memory left a camera goes on with the slots it has, or
+//! shows no picture.
+//!
 //! Global header layout (64 bytes):
 //!   [0..4]    write_idx: u32 (atomic, little-endian)
 //!   [4..8]    UI preview limit in milli-FPS (atomic u32 LE; 0 = unlimited)
@@ -47,17 +54,83 @@ pub struct ShmRingBufferWriter {
     mapping: platform::Mapping,
     cam_id: CameraId,
     identity: Option<crate::streams::frames::Identity>,
+    /// Bytes of each slot that have memory.
+    reserved: [usize; SLOT_COUNT],
+    /// Said that memory ran out; not again until it did not.
+    short: bool,
 }
+
+/// Slots are given memory in steps of this, so pictures whose size varies a
+/// little do not ask again.
+const RESERVE_STEP: usize = 64 * 1024;
 
 impl ShmRingBufferWriter {
     pub fn create(cam_id: &CameraId) -> std::io::Result<Self> {
-        let mapping = platform::Mapping::create(cam_id.as_str())?;
+        let mut mapping = platform::Mapping::create(cam_id.as_str())?;
+        // What a reader may look at before any picture: the header, every
+        // slot's own header and the identities after the last slot.
+        mapping.reserve(0, HEADER_BYTES)?;
+        for slot in 0..SLOT_COUNT {
+            mapping.reserve(HEADER_BYTES + slot * SLOT_SIZE, SLOT_HEADER_BYTES)?;
+        }
+        mapping.reserve(
+            FRAME_IDENTITIES_OFFSET,
+            TOTAL_BYTES - FRAME_IDENTITIES_OFFSET,
+        )?;
         tracing::debug!(cam_id = %cam_id, name = %mapping.name(), bytes = TOTAL_BYTES, "SHM created");
         Ok(Self {
             mapping,
             cam_id: cam_id.clone(),
             identity: None,
+            reserved: [SLOT_HEADER_BYTES; SLOT_COUNT],
+            short: false,
         })
+    }
+
+    /// The slot for the next picture of `payload` bytes, with memory for it:
+    /// the one after the newest, or with none left for that, another that has
+    /// enough. `None`: the picture cannot be shown.
+    fn slot_for(&mut self, payload: usize) -> Option<usize> {
+        let bytes = self.mapping.bytes_mut();
+        let newest = unsafe { (*(bytes.as_ptr() as *const AtomicU32)).load(Ordering::Acquire) }
+            as usize
+            % SLOT_COUNT;
+        let next = (newest + 1) % SLOT_COUNT;
+        let needed = SLOT_HEADER_BYTES + payload;
+        let has = |reserved: &[usize; SLOT_COUNT], slot: usize| {
+            reserved.get(slot).is_some_and(|bytes| *bytes >= needed)
+        };
+        if has(&self.reserved, next) {
+            return Some(next);
+        }
+        let wanted = needed.next_multiple_of(RESERVE_STEP).min(SLOT_SIZE);
+        match self
+            .mapping
+            .reserve(HEADER_BYTES + next * SLOT_SIZE, wanted)
+        {
+            Ok(()) => {
+                if let Some(reserved) = self.reserved.get_mut(next) {
+                    *reserved = wanted;
+                }
+                self.short = false;
+                Some(next)
+            }
+            Err(error) => {
+                let other = (2..SLOT_COUNT)
+                    .map(|step| (newest + step) % SLOT_COUNT)
+                    .find(|slot| has(&self.reserved, *slot));
+                if !std::mem::replace(&mut self.short, true) {
+                    tracing::warn!(
+                        cam_id = %self.cam_id,
+                        %error,
+                        shown = other.is_some(),
+                        "No memory left for this camera's live pictures (too many cameras on \
+                         screen, or too little shared memory)"
+                    );
+                }
+                other
+            }
+        }
     }
 
     pub fn set_identity(&mut self, identity: Option<crate::streams::frames::Identity>) {
@@ -140,9 +213,10 @@ impl ShmRingBufferWriter {
         {
             return false;
         }
+        let Some(next) = self.slot_for(length) else {
+            return false;
+        };
         let bytes = self.mapping.bytes_mut();
-        let index = unsafe { (*(bytes.as_ptr() as *const AtomicU32)).load(Ordering::Acquire) };
-        let next = (index as usize + 1) % SLOT_COUNT;
         let slot = HEADER_BYTES + next * SLOT_SIZE;
         bytes[slot..slot + 4].copy_from_slice(&width.to_le_bytes());
         bytes[slot + 4..slot + 8].copy_from_slice(&height.to_le_bytes());
@@ -200,10 +274,10 @@ impl ShmRingBufferWriter {
             return false;
         }
 
+        let Some(next_slot) = self.slot_for(data_len) else {
+            return false;
+        };
         let buf = self.mapping.bytes_mut();
-        let write_idx_ptr = buf.as_ptr() as *const AtomicU32;
-        let current = unsafe { (*write_idx_ptr).load(Ordering::Acquire) } as usize;
-        let next_slot = (current + 1) % SLOT_COUNT;
         let slot_offset = HEADER_BYTES + next_slot * SLOT_SIZE;
 
         buf[slot_offset..slot_offset + 4].copy_from_slice(&width.to_le_bytes());
@@ -257,10 +331,15 @@ mod platform {
 
     pub struct Mapping {
         mmap: MmapMut,
+        #[cfg(target_os = "linux")]
+        file: std::fs::File,
         path: String,
         /// Inode of the SHM file this writer owns.  Used in Drop to avoid
         /// unlinking a file that was already replaced by a newer supervisor.
         inode: u64,
+        /// Tests: no memory is left.
+        #[cfg(test)]
+        pub refuse: bool,
     }
 
     impl Mapping {
@@ -305,7 +384,53 @@ mod platform {
 
             let inode = file.metadata()?.ino();
             let mmap = unsafe { MmapMut::map_mut(&file)? };
-            Ok(Self { mmap, path, inode })
+            Ok(Self {
+                mmap,
+                #[cfg(target_os = "linux")]
+                file,
+                path,
+                inode,
+                #[cfg(test)]
+                refuse: false,
+            })
+        }
+
+        /// Give `length` bytes from `offset` their memory now. Without this a
+        /// write into a full `/dev/shm` ends the process (SIGBUS).
+        #[cfg(target_os = "linux")]
+        pub fn reserve(&mut self, offset: usize, length: usize) -> std::io::Result<()> {
+            use std::os::fd::AsRawFd;
+            #[cfg(test)]
+            if self.refuse {
+                return Err(std::io::ErrorKind::OutOfMemory.into());
+            }
+            loop {
+                // SAFETY: a descriptor this mapping owns; only the file's own
+                // blocks change.
+                let done = unsafe {
+                    libc::fallocate(
+                        self.file.as_raw_fd(),
+                        0,
+                        offset as libc::off_t,
+                        length as libc::off_t,
+                    )
+                };
+                if done == 0 {
+                    return Ok(());
+                }
+                let error = std::io::Error::last_os_error();
+                match error.raw_os_error() {
+                    Some(libc::EINTR) => {}
+                    // Not a file system that can: as before.
+                    Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) => return Ok(()),
+                    _ => return Err(error),
+                }
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        pub fn reserve(&mut self, _offset: usize, _length: usize) -> std::io::Result<()> {
+            Ok(())
         }
 
         pub fn name(&self) -> &str {
@@ -345,8 +470,8 @@ mod platform {
     use nw_core::frame::shm::TOTAL_BYTES;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Memory::{
-        CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
-        MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+        CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, VirtualAlloc, FILE_MAP_ALL_ACCESS,
+        MEMORY_MAPPED_VIEW_ADDRESS, MEM_COMMIT, PAGE_READWRITE, SEC_RESERVE,
     };
 
     /// Named, pagefile-backed section.  The kernel reference-counts it, so a
@@ -357,6 +482,9 @@ mod platform {
         handle: HANDLE,
         view: MEMORY_MAPPED_VIEW_ADDRESS,
         name: String,
+        /// Tests: no memory is left.
+        #[cfg(test)]
+        pub refuse: bool,
     }
 
     // The handle and view are process-wide kernel resources, not thread-bound.
@@ -371,7 +499,7 @@ mod platform {
                 CreateFileMappingW(
                     INVALID_HANDLE_VALUE,
                     std::ptr::null(),
-                    PAGE_READWRITE,
+                    PAGE_READWRITE | SEC_RESERVE,
                     (size >> 32) as u32,
                     size as u32,
                     wide.as_ptr(),
@@ -393,7 +521,42 @@ mod platform {
             if let Err(error) = restrict_object_to_current_user(handle, FILE_MAP_ALL_ACCESS) {
                 tracing::warn!(%name, %error, "SHM: the access list could not be set");
             }
-            Ok(Self { handle, view, name })
+            Ok(Self {
+                handle,
+                view,
+                name,
+                #[cfg(test)]
+                refuse: false,
+            })
+        }
+
+        /// Give `length` bytes from `offset` their memory (they count against
+        /// what Windows has left only from now). Every view of the section
+        /// sees it, and asking again for what has it changes nothing.
+        pub fn reserve(&mut self, offset: usize, length: usize) -> std::io::Result<()> {
+            #[cfg(test)]
+            if self.refuse {
+                return Err(std::io::ErrorKind::OutOfMemory.into());
+            }
+            if offset
+                .checked_add(length)
+                .is_none_or(|end| end > TOTAL_BYTES)
+            {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            // SAFETY: the range lies inside this mapping's view (checked).
+            let given = unsafe {
+                VirtualAlloc(
+                    self.view.Value.cast::<u8>().add(offset).cast(),
+                    length,
+                    MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            if given.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
         }
 
         pub fn name(&self) -> &str {
@@ -464,6 +627,67 @@ mod tests {
             &[0; 8],
             "legacy frames must not inherit an old live clock"
         );
+    }
+
+    /// A ring takes the memory its pictures need, not the 200 MB of eight 4K
+    /// ones (2026-12-15: 256 cameras on screen would have needed 51 GB).
+    #[test]
+    fn a_ring_takes_memory_only_for_the_pictures_it_holds() {
+        let key = format!("test-reserve-{}", uuid::Uuid::new_v4());
+        let mut writer = ShmRingBufferWriter::create(&key).unwrap();
+        let taken = |writer: &ShmRingBufferWriter| writer.reserved.iter().sum::<usize>();
+        assert!(taken(&writer) < 1024);
+        let picture = vec![7u8; 640 * 360 * 3];
+        for _ in 0..SLOT_COUNT * 2 {
+            assert!(writer.write_frame(640, 360, 640 * 3, &picture));
+        }
+        assert!(taken(&writer) < 8 * 1024 * 1024, "{}", taken(&writer));
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let blocks = std::fs::metadata(ring_path(&key)).unwrap().blocks() * 512;
+            assert!(blocks < 8 * 1024 * 1024, "{blocks} bytes of /dev/shm");
+        }
+        // A larger picture in the same ring (a stream switch).
+        let picture = vec![9u8; 1920 * 1080 * 3];
+        for _ in 0..SLOT_COUNT {
+            assert!(writer.write_frame(1920, 1080, 1920 * 3, &picture));
+        }
+        let bytes = writer.mapping.bytes_mut();
+        let newest = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let data = HEADER_BYTES + newest * SLOT_SIZE + SLOT_HEADER_BYTES;
+        assert!(bytes[data..data + picture.len()].iter().all(|b| *b == 9));
+    }
+
+    /// With no memory left the pictures go on in the slots that have some,
+    /// and without any the picture is dropped: the recorder keeps running.
+    #[test]
+    fn a_ring_without_more_memory_goes_on_with_what_it_has() {
+        let key = format!("test-short-{}", uuid::Uuid::new_v4());
+        let mut writer = ShmRingBufferWriter::create(&key).unwrap();
+        writer.mapping.refuse = true;
+        assert!(
+            !writer.write_frame(2, 2, 6, &[1; 12]),
+            "nothing to show it in"
+        );
+        writer.mapping.refuse = false;
+        for _ in 0..3 {
+            assert!(writer.write_frame(2, 2, 6, &[1; 12]));
+        }
+        writer.mapping.refuse = true;
+        let mut used = std::collections::BTreeSet::new();
+        for value in 0..12u8 {
+            assert!(writer.write_frame(2, 2, 6, &[value; 12]));
+            let bytes = writer.mapping.bytes_mut();
+            let newest = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+            assert!(used.insert(newest) || used.len() == 3);
+            assert_eq!(
+                bytes[HEADER_BYTES + newest * SLOT_SIZE + SLOT_HEADER_BYTES],
+                value
+            );
+        }
+        assert_eq!(used.len(), 3, "the three slots with memory");
+        assert!(!writer.write_frame(640, 360, 1920, &vec![0; 640 * 360 * 3]));
     }
 
     #[test]

@@ -26,8 +26,12 @@ pub const TICK: Duration = Duration::from_secs(30);
 const MB: u64 = 1024 * 1024;
 const MEMORY_FLOOR: u64 = 1536 * MB;
 const MEMORY_PER_CAMERA: u64 = 100 * MB;
-/// A recorder runs a few threads for each camera; hundreds at most.
-pub const THREAD_LIMIT: u64 = 4000;
+/// The least the thread limit is.
+const THREAD_FLOOR: u64 = 4000;
+/// A camera that records runs about 10 threads and its picture on a wall
+/// about 10 more (64 cameras, 2026-12-05: 659 recording, 1 092 with a wall):
+/// 256 of them pass 4 000 with nothing wrong. Twice that is a leak.
+const THREADS_PER_CAMERA: u64 = 40;
 /// Windows handles (a recorder holds a thousand or two). Linux counts open
 /// files, which the system's own limit guards.
 pub const HANDLE_LIMIT: u64 = 100_000;
@@ -44,6 +48,11 @@ pub fn memory_limit(machine: Option<u64>, cameras: usize) -> u64 {
     }
 }
 
+/// The threads the process may run for `cameras`.
+pub fn thread_limit(cameras: usize) -> u64 {
+    THREAD_FLOOR.max(THREADS_PER_CAMERA.saturating_mul(cameras as u64))
+}
+
 /// `NW_MEMORY_LIMIT_MB`: `Some(None)` switches the guard off, `Some(Some)`
 /// is another limit, `None` leaves the limit to [`memory_limit`].
 pub fn configured_limit(value: Option<&str>) -> Option<Option<u64>> {
@@ -52,7 +61,11 @@ pub fn configured_limit(value: Option<&str>) -> Option<Option<u64>> {
 }
 
 /// Why `resources` are over a limit, if they are.
-pub fn over_limit(resources: &Resources, memory_limit: Option<u64>) -> Option<String> {
+pub fn over_limit(
+    resources: &Resources,
+    memory_limit: Option<u64>,
+    thread_limit: u64,
+) -> Option<String> {
     if let (Some(private), Some(limit)) = (resources.private, memory_limit) {
         if private >= limit {
             return Some(format!(
@@ -62,8 +75,8 @@ pub fn over_limit(resources: &Resources, memory_limit: Option<u64>) -> Option<St
             ));
         }
     }
-    if let Some(threads) = resources.threads.filter(|n| *n >= THREAD_LIMIT) {
-        return Some(format!("it runs {threads} threads (limit {THREAD_LIMIT})"));
+    if let Some(threads) = resources.threads.filter(|n| *n >= thread_limit) {
+        return Some(format!("it runs {threads} threads (limit {thread_limit})"));
     }
     if cfg!(windows) {
         if let Some(handles) = resources.handles.filter(|n| *n >= HANDLE_LIMIT) {
@@ -107,7 +120,7 @@ pub async fn run(
                 "Memory guard: the recorder restarts itself above this"
             );
         }
-        let Some(reason) = over_limit(&resources, limit) else {
+        let Some(reason) = over_limit(&resources, limit, thread_limit(cameras)) else {
             over = 0;
             continue;
         };
@@ -159,14 +172,14 @@ mod tests {
             handles: Some(980),
             ..Resources::default()
         };
-        assert_eq!(over_limit(&held(76), limit), None);
+        assert_eq!(over_limit(&held(76), limit, 4000), None);
         assert_eq!(
-            over_limit(&held(1353), limit),
+            over_limit(&held(1353), limit, 4000),
             None,
             "large, not yet absurd"
         );
         assert_eq!(
-            over_limit(&held(4100), limit).as_deref(),
+            over_limit(&held(4100), limit, 4000).as_deref(),
             Some("its memory reached 4100 MB (limit 4096 MB)")
         );
     }
@@ -178,15 +191,33 @@ mod tests {
             ..Resources::default()
         };
         assert_eq!(
-            over_limit(&threads, Some(GB)).as_deref(),
+            over_limit(&threads, Some(GB), thread_limit(5)).as_deref(),
             Some("it runs 4000 threads (limit 4000)")
         );
-        assert_eq!(over_limit(&Resources::default(), Some(GB)), None);
+        assert_eq!(over_limit(&Resources::default(), Some(GB), 4000), None);
         let large = Resources {
             private: Some(64 * GB),
             ..Resources::default()
         };
-        assert_eq!(over_limit(&large, None), None, "the guard switched off");
+        assert_eq!(
+            over_limit(&large, None, 4000),
+            None,
+            "the guard switched off"
+        );
+    }
+
+    /// 256 cameras recording and on screen run about 5 300 threads: the fixed
+    /// limit of 4 000 restarted such a recorder every hour (2026-12-15).
+    #[test]
+    fn the_thread_limit_leaves_room_for_every_camera_on_screen() {
+        let running = |threads: u64| Resources {
+            threads: Some(threads),
+            ..Resources::default()
+        };
+        assert_eq!(thread_limit(64), 4000);
+        assert_eq!(thread_limit(256), 10_240);
+        assert_eq!(over_limit(&running(5_300), None, thread_limit(256)), None);
+        assert!(over_limit(&running(10_240), None, thread_limit(256)).is_some());
     }
 
     #[test]

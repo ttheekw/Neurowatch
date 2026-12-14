@@ -278,7 +278,10 @@ pub fn filter_result(session: &Session, method: &str, mut result: Value) -> Resu
         }
         "alerts.desktop" => {
             if let Some(list) = result.get_mut("alerts").and_then(Value::as_array_mut) {
-                list.retain(|alert| keep_event(session, alert));
+                *list = std::mem::take(list)
+                    .into_iter()
+                    .filter_map(|alert| crate::alerts::seen_by(alert, |id| session.sees(id)))
+                    .collect();
             }
         }
         // Only plans holding one of the user's cameras, with only those.

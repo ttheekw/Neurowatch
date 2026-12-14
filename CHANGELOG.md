@@ -20,6 +20,26 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   finished recordings again, and cleanup looks recordings up much faster. Tested
   with the recordings of 256 cameras on a 10 TB drive (two million files).
   Which recordings are kept or deleted does not change.
+- **Large recorders (up to 256 cameras) that run all year:**
+  - **Live pictures use only the memory they need.** Every camera on screen
+    reserved 200 MB on Windows, so a 16 GB computer ran out at about 55 cameras.
+    On Linux, a full shared memory (`/dev/shm`) could stop the recorder; now only
+    the pictures that no longer fit are left out.
+  - **The safety restart for runaway threads fits the number of cameras.** Above
+    about 130 cameras on screen a healthy recorder could restart every hour.
+  - **Windows: more than about 250 cameras can record at the same time.** Windows
+    allowed a program 512 open files; it is now 8,192.
+  - **Empty day folders are removed** from the recording locations, and event
+    pictures are sorted into a folder for each day.
+  - **Event pictures take at most 10 GB.** Past that the oldest pictures are
+    deleted; the events stay in the list, and pictures of kept bookmarks stay.
+  - **One alert when many cameras fail together.** A failed switch sent an alert
+    for every camera, and those past 20 a minute were skipped. These problems now
+    wait up to 20 seconds and arrive as one alert that names the cameras. Webhooks
+    get the list in `cameras`.
+  - **The service log reaches much further back.** Two lines for every message
+    with NeuroWatch Cloud filled most of it; they are now only in the extended
+    debug log.
 - **Fixed (Windows): the video wall and playback stayed empty with "Record from
   boot" on.** Windows refused the app access to the pictures of a recorder that
   started before sign-in. The recorder now gives its own Windows account, and

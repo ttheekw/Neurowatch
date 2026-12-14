@@ -267,7 +267,7 @@ pub(crate) fn segment_path(location: &str, fragment: u32, today: &str) -> String
     folder.join(file).to_string_lossy().into_owned()
 }
 
-fn is_date_stamp(name: &str) -> bool {
+pub(crate) fn is_date_stamp(name: &str) -> bool {
     let bytes = name.as_bytes();
     bytes.len() == 10
         && bytes.get(4) == Some(&b'-')

@@ -209,6 +209,9 @@ async fn run() -> anyhow::Result<()> {
             {
                 indexer.rescan_all();
             }
+            if passes.is_multiple_of(FULL_RESCAN_EVERY) {
+                recording::day_folders::remove_empty(&retention_state).await;
+            }
             was_stuck = now_stuck;
             {
                 let mut st = retention_state.write().await;
@@ -218,6 +221,7 @@ async fn run() -> anyhow::Result<()> {
             // Old events: every 10 minutes is plenty.
             if passes.is_multiple_of(20) {
                 events::prune_old(&retention_state).await;
+                events::limit_pictures(&retention_state).await;
                 // The audit log: past its retention, or over its cap.
                 crate::audit::prune_old(&retention_state).await;
                 // Exported clips older than the user asked to keep.

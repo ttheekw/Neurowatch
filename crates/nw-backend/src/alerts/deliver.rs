@@ -103,6 +103,9 @@ pub async fn deliver(
                     "detail": alert.event.detail,
                 },
             });
+            if !alert.cameras.is_empty() {
+                body.set("cameras", json!(alert.cameras));
+            }
             if let Some(picture) = picture {
                 use base64::Engine as _;
                 body.set(
