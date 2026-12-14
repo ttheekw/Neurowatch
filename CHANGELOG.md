@@ -7,6 +7,11 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Fixed (Windows): after a restart with "Record from boot" on, signing in
+  restarted the recorder again and again for about a minute,** with short gaps
+  in the recordings. The tray icon took the running recorder for one that had
+  lost its supervisor. It now recognises it, and restarts a recorder for that
+  reason only once until it has seen it running properly again.
 - **Fixed: a recording drive that was slow for a moment stopped recording until
   a restart.** When a recording drive took longer than 3 seconds to answer
   NeuroWatch's regular check (a very busy disk, or a network share that hung),

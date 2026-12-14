@@ -513,8 +513,11 @@ class TrayApp(QObject):
         """A recorder whose supervisor died keeps recording, but its next crash
         would be its last: nothing would start it again. Restart the service
         once, which starts both again (a few seconds without recording now,
-        instead of none at all after a crash)."""
-        if not status.running or not status.unsupervised:
+        instead of none at all after a crash). Not again until it was seen
+        running under one: the pause of that restart itself proves nothing."""
+        if not status.running:
+            return
+        if not status.unsupervised:
             self._supervision_restored = False
             return
         if self._supervision_restored or self._busy is not None:

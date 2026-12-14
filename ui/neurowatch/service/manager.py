@@ -187,10 +187,17 @@ def process_alive(pid: int) -> bool:
     if IS_WINDOWS:
         import ctypes
 
-        kernel32: Any = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        kernel32: Any = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+        kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
         handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
         if not handle:
-            return False  # gone, or another user's: not ours
+            # Access denied: it runs, where this session may not look (a
+            # recorder the startup task started, in session 0). Any other
+            # error: there is no such process.
+            return int(ctypes.get_last_error()) == 5  # type: ignore[attr-defined,unused-ignore]
         try:
             code = ctypes.c_ulong()
             if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
