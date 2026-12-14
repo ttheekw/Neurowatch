@@ -32,9 +32,14 @@ pub use config::{AlertChannel, AlertRule, AlertsConfig, ChannelTarget, KEPT_SECR
 /// Deliveries per channel per minute; more are skipped (and listed).
 pub const CHANNEL_RATE: usize = 20;
 const QUEUE: usize = 64;
-/// How long a problem with one camera waits for the same one on others: what
-/// takes many cameras down is noticed on each within some seconds.
-const GROUP_WAIT: Duration = Duration::from_secs(20);
+/// How long a problem with one camera waits for the same one on others, from
+/// the last camera that had it. Longer than the 20 s without video after
+/// which a silent connection counts as lost (`NO_FRAME_TIMEOUT`): where some
+/// connections break at once, the rest follow that much later (256 cameras,
+/// 2026-12-15: one, then 255).
+const GROUP_WAIT: Duration = Duration::from_secs(30);
+/// The longest the first camera's alert waits, however many follow.
+const GROUP_WAIT_MAX: Duration = Duration::from_secs(90);
 /// Cameras named in one alert; the rest are counted.
 const GROUP_NAMES: usize = 20;
 const HISTORY: usize = 100;
@@ -296,18 +301,20 @@ fn is_shared_problem(event: &EventRecord) -> bool {
 #[derive(Default)]
 struct Grouped {
     waiting: Vec<(AlertChannel, Alert)>,
+    first: Option<Instant>,
     due: Option<Instant>,
 }
 
 impl Grouped {
     fn add(&mut self, channel: AlertChannel, alert: Alert, now: Instant) {
-        self.due.get_or_insert(now + GROUP_WAIT);
+        let first = *self.first.get_or_insert(now);
+        self.due = Some((now + GROUP_WAIT).min(first + GROUP_WAIT_MAX));
         self.waiting.push((channel, alert));
     }
 
     /// Everything waiting: one alert for each channel and kind of problem.
     fn take(&mut self) -> Vec<(AlertChannel, Alert)> {
-        self.due = None;
+        (self.first, self.due) = (None, None);
         let mut groups: Vec<(AlertChannel, Vec<Alert>)> = Vec::new();
         for (channel, alert) in std::mem::take(&mut self.waiting) {
             let same = groups.iter_mut().find(|(other, alerts)| {
@@ -999,17 +1006,24 @@ mod tests {
                 now + Duration::from_millis(n as u64),
             );
         }
-        grouped.add(channel("phone"), offline(3, EventKind::CameraOffline), now);
+        let silent = now + crate::pipeline::supervisor::NO_FRAME_TIMEOUT;
+        assert!(grouped.due.unwrap() > silent + Duration::from_secs(5));
+        grouped.add(
+            channel("phone"),
+            offline(3, EventKind::CameraOffline),
+            silent,
+        );
+        assert_eq!(grouped.due, Some(silent + GROUP_WAIT));
         grouped.add(channel("desk"), offline(1, EventKind::CameraOffline), now);
         grouped.add(
             channel("phone"),
             offline(9, EventKind::RecordingFailed),
-            now,
+            now + GROUP_WAIT_MAX - Duration::from_secs(1),
         );
         assert_eq!(
             grouped.due,
-            Some(now + Duration::from_millis(1) + GROUP_WAIT),
-            "later ones never put it off"
+            Some(now + Duration::from_millis(1) + GROUP_WAIT_MAX),
+            "cameras that keep following never put it off for ever"
         );
         let sent = grouped.take();
         assert_eq!(sent.len(), 3);

@@ -35,8 +35,8 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
     deleted; the events stay in the list, and pictures of kept bookmarks stay.
   - **One alert when many cameras fail together.** A failed switch sent an alert
     for every camera, and those past 20 a minute were skipped. These problems now
-    wait up to 20 seconds and arrive as one alert that names the cameras. Webhooks
-    get the list in `cameras`.
+    wait until no further camera has failed for 30 seconds (at most 90) and arrive
+    as one alert that names the cameras. Webhooks get the list in `cameras`.
   - **The service log reaches much further back.** Two lines for every message
     with NeuroWatch Cloud filled most of it; they are now only in the extended
     debug log.
