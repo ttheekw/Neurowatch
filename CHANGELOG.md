@@ -7,6 +7,22 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **New: saved wall layouts.** Save the whole wall under a name: the main wall
+  (its grid, cameras, tile sizes, page and auto-scroll) and every extra window
+  (its grid, cameras, page and place on screen). Switch back from the new
+  **Layouts** menu in the toolbar (also in the strip of **Hide panels**) or with
+  `Ctrl+1` … `Ctrl+9`, which do nothing while you type in a text field.
+  Cameras that move keep their last picture while their video catches up, and
+  nothing extra is decoded. Cameras added since a layout was saved take free
+  places; removed ones are left out. Layouts are kept in `wall-layouts.json` next to
+  `config.json`. With local accounts, operators and admins manage layouts.
+- **New: bring alarms forward.** Optional, off until you turn it on in the
+  **Layouts** menu. When an alarm input, intrusion, tampering or line crossing
+  starts on a camera (choose the kinds, motion and plugin events included), that
+  camera is shown alone in the window that shows it, and the window goes back
+  about 30 seconds after the event ends. Any click or key in that window keeps
+  what it shows. It never switches tabs, enters full screen or brings a window
+  forward.
 - **Fixed: a recording drive that was slow for a moment stopped recording until
   a restart.** When a recording drive took longer than 3 seconds to answer
   NeuroWatch's regular check (a very busy disk, or a network share that hung),

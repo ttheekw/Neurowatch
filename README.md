@@ -84,6 +84,8 @@ NeuroWatch is **free and open source** ([Apache-2.0](LICENSE)), including its Ne
 - **Double-click** any camera to watch it alone, full size. Hold **Ctrl** and scroll to zoom into a picture.
 - **Full screen** with one key (the extra windows follow the main window into full screen and back), and **Hide panels** to leave nothing but the video. The status readings can stay on screen over the video, with an adjustable see-through background.
 - **More windows and monitors:** move a page of cameras into its own window, put it on another monitor, and give it its own grid and layout. Single cameras move between windows too: drag a tile into another window, or right-click it → **Move to**. A window can hold several pages and cycle through them. Your windows come back where you left them the next time you start NeuroWatch.
+- **Saved layouts:** save the whole wall under a name (**Layouts → Save Current Layout…**): the main wall's grid, cameras, tile sizes, page and auto-scroll, and every extra window with its grid, cameras, page and place on screen. Switch back from the **Layouts** menu or with `Ctrl+1` … `Ctrl+9`. Cameras added since a layout was saved take free places on the main wall; removed ones are left out. Layouts are kept in `wall-layouts.json` next to `config.json` (not part of **Export Config…**).
+- **Bring alarms forward** (optional, off until you turn it on in the **Layouts** menu): when an alarm input, intrusion, tampering or line crossing starts on a camera, that camera is shown alone in the window that shows it, and the window goes back about 30 seconds after the event ends. Choose the kinds under **Alarm Kinds** (motion and plugin events too). Any click or key in that window keeps what it shows. It never switches tabs or brings a window forward.
 - Uses your graphics card to decode video where possible (Intel/AMD and NVIDIA), and shows smaller grid streams in multi-camera views.
 
 ### Cameras
@@ -207,6 +209,7 @@ People, cars, animals and other objects are found by a second free plugin, **[Ne
 
 - Open **≡ → Users & Permissions…** to create local accounts and enable sign-in. Accounts are optional and are off by default; they are separate from your NeuroWatch Cloud account.
 - **Viewers** watch live video and recordings and review events. **Operators** can also control PTZ, talk, add bookmarks, export clips and start or stop recording. **Admins** manage cameras, settings, alerts and accounts.
+- **Saved wall layouts** are for operators and admins: they save, switch, rename and delete them, and turn alarm views on or off. An operator's switch saves the camera places for the next start; the grid and the extra windows are kept for the next start only when an admin switches.
 - Limit viewers and operators to selected cameras. Local accounts control access through the app; keep the computer account and configuration files secure too.
 - **Two-step sign-in:** each user can ask for a code from an authenticator app after their password. Signed in, open **≡ → Two-Step Sign-In…**, enter your password, scan the QR code with an authenticator app that supports time-based codes (TOTP), or type the key into it, then enter the 6-digit code it shows. From then on, signing in asks for your password and then a code. It is off for every user until they turn it on, and users without it sign in as before.
 - When you turn it on, NeuroWatch shows **10 recovery codes** once. Store them somewhere other than your phone: each one works once in place of a code. **New Recovery Codes…** in the same window makes a new set (it needs a current code, and the old set stops working). **Turn Off…** needs your password and a code or a recovery code.
@@ -418,6 +421,7 @@ On a new setup, a **Getting started** checklist in the corner of the live wall w
 | `Home` / `End` | First / last page |
 | `Ctrl+Shift+H` | Hide or show the panels around the video |
 | `Ctrl+Shift+N` | Move a page of cameras to a new window |
+| `Ctrl+1` … `Ctrl+9` | Switch to saved layout 1 … 9 (on the Live tab or in an extra window; not while typing in a text field) |
 | Double-click a camera | Watch it alone; double-click again to go back |
 | `Ctrl` + scroll | Zoom into a camera's picture |
 | Drag a camera | Swap it with another, or move it to an empty slot |

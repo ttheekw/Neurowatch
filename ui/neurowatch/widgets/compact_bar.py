@@ -3,13 +3,21 @@
 "Hide panels" (title bar, ``Ctrl+Shift+H``) leaves only the wall under this
 strip, laid out like an extra window's: the window's title, the status
 readings of the bottom bar (``set_status``), page navigation, "New window",
-"Show panels" to bring everything back, and the window buttons.
+"Layouts", "Show panels" to bring everything back, and the window buttons.
 """
 
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QObject, Qt, Signal
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QSizePolicy, QToolButton, QWidget
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QSizePolicy,
+    QToolButton,
+    QWidget,
+)
 
 from neurowatch.theme import apply_dialog_theme
 from neurowatch.widgets.window_chrome import ChromeTitleBar
@@ -66,6 +74,10 @@ class CompactTitleBar(ChromeTitleBar):
 
         self.new_window_button = self._control("⧉ New window", "Move a page to its own window")
         layout.addWidget(self.new_window_button)
+        # Saved wall layouts (``set_layouts_menu``): opens the menu at once.
+        self.layouts_button = self._control("Layouts", "Saved wall layouts (Ctrl+1 to Ctrl+9)")
+        self.layouts_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        layout.addWidget(self.layouts_button)
         self.show_panels_button = self._control(
             "Show panels", "Show the menu bar, toolbar and camera list (Ctrl+Shift+H)"
         )
@@ -124,6 +136,14 @@ class CompactTitleBar(ChromeTitleBar):
             self._status_layout.addWidget(widget)
         self._status.setVisible(widget is not None)
         self._status_sep.setVisible(widget is not None)
+
+    def set_layouts_menu(self, menu: QMenu) -> None:
+        """The Layouts control opens ``menu`` (the toolbar's own)."""
+        self.layouts_button.setMenu(menu)
+
+    def set_layouts_visible(self, visible: bool) -> None:
+        """Operators and admins manage layouts; viewers do not see it."""
+        self.layouts_button.setVisible(visible)
 
     def set_state(
         self, *, title: str, page: int, count: int, solo: bool, can_open_window: bool
