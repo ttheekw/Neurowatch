@@ -318,7 +318,7 @@ jobs:
       # time-zone, local-time and cloud-clock tests, all of which also run here for the first time.
       # And the service log's own file taking over an oversized old one (a handle opened
       # for appending may not shorten a file on Windows). And the local connection token
-      # file's owner-only access list (`ipc::token`).
+      # file's owner-only access list (`ipc::token`), and the frame rings' (`a_windows_ring`).
       - name: Windows-only and clock tests
         shell: pwsh
-        run: cargo test -p nw-backend --lib -- windows_zone local_time clock a_log_from_before_the_limit_is_emptied_not_kept ipc::token cloud::link::dpapi
+        run: cargo test -p nw-backend --lib -- windows_zone local_time clock a_log_from_before_the_limit_is_emptied_not_kept ipc::token cloud::link::dpapi a_windows_ring

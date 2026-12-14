@@ -13,6 +13,10 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   administrator's permission; if it is refused, NeuroWatch starts at sign-in as
   before. Updates and silent installs change nothing. **Settings → Startup →
   Record from boot** turns it on or off.
+- **Fixed (Windows): the video wall and playback stayed empty with "Record from
+  boot" on.** Windows refused the app access to the pictures of a recorder that
+  started before sign-in. The recorder now gives its own Windows account, and
+  no other, access to them.
 - **Fixed (Windows): the Cloud tab works on a recorder that started before
   sign-in and was never linked.** It stayed unavailable until the recorder was
   restarted; now it is ready moments after you sign in.

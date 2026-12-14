@@ -341,6 +341,7 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
+    use crate::ipc::token::windows_acl::restrict_object_to_current_user;
     use nw_core::frame::shm::TOTAL_BYTES;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Memory::{
@@ -385,11 +386,23 @@ mod platform {
                 unsafe { CloseHandle(handle) };
                 return Err(error);
             }
+            // Made by a recorder Windows started at boot, the section would
+            // refuse this user's own app after the sign-in (the default list
+            // names that logon session, not the user): an empty wall. Where
+            // the list cannot be set, Windows' default stays.
+            if let Err(error) = restrict_object_to_current_user(handle, FILE_MAP_ALL_ACCESS) {
+                tracing::warn!(%name, %error, "SHM: the access list could not be set");
+            }
             Ok(Self { handle, view, name })
         }
 
         pub fn name(&self) -> &str {
             &self.name
+        }
+
+        #[cfg(test)]
+        pub fn handle(&self) -> HANDLE {
+            self.handle
         }
 
         pub fn bytes_mut(&mut self) -> &mut [u8] {
@@ -506,6 +519,24 @@ mod tests {
             ),
             3
         );
+    }
+
+    /// A recorder started at boot and the signed-in user's app are the same
+    /// Windows user in different logon sessions: the ring names the user.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_ring_admits_this_user_and_nobody_else() {
+        let key = format!("test-access-{}", uuid::Uuid::new_v4());
+        let first = ShmRingBufferWriter::create(&key).unwrap();
+        // A restarted pipeline opens the same section again.
+        let second = ShmRingBufferWriter::create(&key).unwrap();
+        for writer in [&first, &second] {
+            let (protected, entries) =
+                crate::ipc::token::windows_acl::inspect::object_dacl(writer.mapping.handle())
+                    .unwrap();
+            assert!(protected);
+            assert_eq!(entries, [true], "one entry, for the current user");
+        }
     }
 
     #[test]
