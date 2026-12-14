@@ -88,7 +88,7 @@ NeuroWatch is **free and open source** ([Apache-2.0](LICENSE)), including its Ne
 
 ### Cameras
 - **Search Network** finds ONVIF cameras on your network, shows their model and whether they're ready, need a password, or are already added. Then add them in a few clicks.
-- Or add one by its address on the **Camera** tab, two ways: **Automatic (ONVIF)** asks the camera for its streams (enter its address, username and password, then **Load Streams**, and pick the main and grid stream from the lists), or **Stream URLs** for any camera by its stream address: RTSP/RTSPS, RTMP, MJPEG over HTTP(S), USB cameras (Linux only, V4L2; not supported on Windows), or a video file. A USB camera is recorded only on a computer with a hardware H.264 encoder (see Troubleshooting).
+- Or add one by its address on the **Camera** tab, two ways: **Automatic (ONVIF)** asks the camera for its streams (enter its address, username and password, then **Load Streams**, and pick the main and grid stream from the lists), or **Stream URLs** for any camera by its stream address: RTSP/RTSPS, RTMP, MJPEG over HTTP(S), USB cameras (Linux with V4L2, Windows with Media Foundation), or a video file. A USB camera is recorded only on a computer with a hardware H.264 encoder (see Troubleshooting).
 - **Edit Camera** opens on the same tab with the camera's saved streams to choose from. Its password is kept unless you type a new one.
 - **Several streams per camera:** NeuroWatch records the best-quality stream and shows a lighter one in the grid. You can pick another stream for any tile from its right-click menu.
 - Test a camera before saving it, and see each camera's live status, codec and resolution on its tile.

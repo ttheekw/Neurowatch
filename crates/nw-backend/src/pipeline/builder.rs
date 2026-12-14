@@ -360,8 +360,8 @@ pub fn recording_supported(url: &str) -> bool {
 /// Record `source` exactly as the camera sends it: RTP is depayloaded and
 /// parsed, never decoded or re-encoded. H.264/H.265 over RTSP or RTMP and in
 /// local files are kept as they are; MJPEG over HTTP is kept as JPEG. `None`
-/// for a source with nothing compressed to keep (a V4L2 device), which
-/// cannot be recorded.
+/// for a source with nothing compressed to keep (a USB camera), which is
+/// recorded from the H.264 its shared connection encodes instead.
 ///
 /// `with_audio` (RTSP only): also keep the camera's audio track, as it
 /// arrives, in the same segments. Only ask for it when the camera describes
