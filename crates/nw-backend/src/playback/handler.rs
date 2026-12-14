@@ -74,6 +74,18 @@ pub(crate) fn index_behind_ms(segment_minutes: u32) -> i64 {
     (i64::from(segment_minutes) * 3 * 60_000).max(600_000)
 }
 
+/// A camera's newest indexed start (one step into the index, asked for every
+/// recording camera on every pass).
+fn newest_indexed(conn: &rusqlite::Connection, camera_id: &str) -> Option<i64> {
+    conn.query_row(
+        "SELECT start_ts FROM segments WHERE camera_id = ?1 AND local_deleted = 0 \
+         ORDER BY start_ts DESC LIMIT 1",
+        [camera_id],
+        |row| row.get(0),
+    )
+    .ok()
+}
+
 /// A camera's newest indexed start and how many of its present segments
 /// started before `before_ms`.
 fn indexed_so_far(
@@ -535,13 +547,23 @@ impl PlaybackHandler {
             if !due {
                 continue;
             }
-            let (newest, before) = count(camera_id.clone()).await;
+            let newest = {
+                let (db, camera_id) = (Arc::clone(&db), camera_id.clone());
+                tokio::task::spawn_blocking(move || {
+                    db.lock()
+                        .ok()
+                        .and_then(|conn| newest_indexed(&conn, &camera_id))
+                })
+                .await
+                .unwrap_or(None)
+            };
             if newest.is_some_and(|start| now_ms - start < behind_ms) {
                 continue;
             }
             if let Ok(mut last) = self.caught_up.lock() {
                 last.insert(camera_id.clone(), now_ms);
             }
+            let (_, before) = count(camera_id.clone()).await;
             self.scan_segments(camera_id, None).await;
             let (_, after) = count(camera_id.clone()).await;
             if after > before {
@@ -594,15 +616,15 @@ impl PlaybackHandler {
         let now = time::OffsetDateTime::now_utc();
         let closed_before = (now.unix_timestamp_nanos() / 1_000_000) as i64 - SEGMENT_SETTLE_MS;
         tokio::task::spawn_blocking(move || {
-            let Ok(conn) = db.lock() else {
-                return Vec::new();
-            };
+            // The index is free again between two cameras: a large recorder
+            // has millions of rows here.
             camera_ids
                 .into_iter()
-                .map(|camera_id| {
+                .filter_map(|camera_id| {
+                    let conn = db.lock().ok()?;
                     let ranges =
                         recording_coverage(&conn, &camera_id, since_ms, closed_before, max_ranges);
-                    (camera_id, ranges)
+                    Some((camera_id, ranges))
                 })
                 .filter(|(_, ranges)| !ranges.is_empty())
                 .collect()

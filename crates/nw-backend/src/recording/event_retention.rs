@@ -48,14 +48,58 @@ pub struct Candidate {
     pub path: String,
 }
 
+/// The most files marked in one go: the index is free for everything else
+/// between two of them.
+const MARKS_AT_ONCE: usize = 200;
+/// Left to whoever waits for the index between two of them, and after each
+/// camera (the lock is not fair).
+const BETWEEN_MARKS: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// [`refresh_flags`] without keeping the index from everything else. False
+/// when it could not be done.
+pub fn refresh(
+    db: &std::sync::Arc<std::sync::Mutex<Connection>>,
+    camera: &str,
+    eligible_since: Option<i64>,
+    pre_sec: u32,
+    post_sec: u32,
+    now_ms: i64,
+) -> bool {
+    let to_mark = db.lock().ok().and_then(|conn| {
+        enroll(&conn, camera, eligible_since, now_ms).ok()?;
+        meeting_events(&conn, camera, pre_sec, post_sec).ok()
+    });
+    let Some(to_mark) = to_mark else { return false };
+    std::thread::sleep(BETWEEN_MARKS);
+    for part in to_mark.chunks(MARKS_AT_ONCE) {
+        let marked = db.lock().ok().and_then(|conn| mark(&conn, part).ok());
+        if marked.is_none() {
+            return false;
+        }
+        std::thread::sleep(BETWEEN_MARKS);
+    }
+    true
+}
+
 /// Mark only finished files captured inside the current healthy automatic
 /// event-policy interval. `None` updates event marks without enrolling files.
+#[cfg(test)]
 pub fn refresh_flags(
     conn: &Connection,
     camera: &str,
     eligible_since: Option<i64>,
     pre_sec: u32,
     post_sec: u32,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    enroll(conn, camera, eligible_since, now_ms)?;
+    mark(conn, &meeting_events(conn, camera, pre_sec, post_sec)?)
+}
+
+fn enroll(
+    conn: &Connection,
+    camera: &str,
+    eligible_since: Option<i64>,
     now_ms: i64,
 ) -> rusqlite::Result<()> {
     if let Some(since) = eligible_since {
@@ -66,15 +110,101 @@ pub fn refresh_flags(
             params![camera, since, now_ms],
         )?;
     }
-    conn.execute(
-        "UPDATE segments SET has_event=1 WHERE camera_id=?1 AND has_event=0
-         AND EXISTS (
-           SELECT 1 FROM events e WHERE e.camera_id=?1
-             AND e.event_type IN ('motion','intrusion','line_crossing','person','vehicle','animal','object','tamper','digital_input','camera_event','bookmark')
-             AND e.ts-?2<=segments.end_ts
-             AND (e.end_ts IS NULL OR e.end_ts+?3>=segments.start_ts))",
-        params![camera, i64::from(pre_sec)*1000, i64::from(post_sec)*1000],
-    )?;
+    Ok(())
+}
+
+/// The times events cover, padded, to ask whether footage meets any of them.
+/// Comparing every file with every event took 6.6 s per camera with two
+/// million files indexed, every pass, with the index locked.
+struct Covered {
+    /// What they cover together: apart and in order.
+    spans: Vec<(i64, i64)>,
+    /// Each event as it is, for a row that ends before it starts (a clock set
+    /// back), and the events that do, for every row: compared one by one.
+    events: Vec<(i64, i64)>,
+    backwards: Vec<(i64, i64)>,
+}
+
+impl Covered {
+    fn new(mut events: Vec<(i64, i64)>) -> Self {
+        events.sort_unstable();
+        let mut spans: Vec<(i64, i64)> = Vec::new();
+        for &(from, to) in events.iter().filter(|(from, to)| from <= to) {
+            match spans.last_mut() {
+                Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                _ => spans.push((from, to)),
+            }
+        }
+        let backwards = events
+            .iter()
+            .filter(|(from, to)| from > to)
+            .copied()
+            .collect();
+        Self {
+            spans,
+            events,
+            backwards,
+        }
+    }
+
+    fn meets(&self, start: i64, end: i64) -> bool {
+        let meets = |&(from, to): &(i64, i64)| from <= end && to >= start;
+        if start > end {
+            return self.events.iter().any(meets);
+        }
+        let before = self.spans.partition_point(|span| span.0 <= end);
+        let last = before.checked_sub(1).and_then(|at| self.spans.get(at));
+        last.is_some_and(meets) || self.backwards.iter().any(meets)
+    }
+}
+
+/// The footage of `camera` not marked yet that meets an event, from `pre_sec`
+/// before it starts to `post_sec` after it ends (an open event has not ended).
+fn meeting_events(
+    conn: &Connection,
+    camera: &str,
+    pre_sec: u32,
+    post_sec: u32,
+) -> rusqlite::Result<Vec<i64>> {
+    let (pre_ms, post_ms) = (i64::from(pre_sec) * 1000, i64::from(post_sec) * 1000);
+    let events = conn
+        .prepare_cached(
+            "SELECT ts,end_ts FROM events WHERE camera_id=?1
+             AND event_type IN ('motion','intrusion','line_crossing','person','vehicle','animal','object','tamper','digital_input','camera_event','bookmark')",
+        )?
+        .query_map([camera], |r| {
+            Ok((
+                r.get::<_, i64>(0)?.saturating_sub(pre_ms),
+                r.get::<_, Option<i64>>(1)?
+                    .map_or(i64::MAX, |end| end.saturating_add(post_ms)),
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if events.is_empty() {
+        return Ok(Vec::new());
+    }
+    let covered = Covered::new(events);
+    let found = conn
+        .prepare_cached(
+            "SELECT id,start_ts,end_ts FROM segments
+             WHERE camera_id=?1 AND +has_event=0 AND end_ts IS NOT NULL",
+        )?
+        .query_map([camera], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .filter_map(|row: rusqlite::Result<(i64, i64, i64)>| match row {
+            Ok((id, start, end)) => covered.meets(start, end).then_some(Ok(id)),
+            Err(error) => Some(Err(error)),
+        })
+        .collect();
+    found
+}
+
+fn mark(conn: &Connection, ids: &[i64]) -> rusqlite::Result<()> {
+    if !ids.is_empty() {
+        conn.prepare_cached(
+            "UPDATE segments SET has_event=1 WHERE id IN (SELECT value FROM json_each(?1))",
+        )?
+        .execute([serde_json::Value::from(ids).to_string()])?;
+    }
     Ok(())
 }
 
@@ -122,12 +252,15 @@ pub fn prune_unmarked(
     if camera_root == root || !camera_root.starts_with(&root) {
         return Ok(0);
     }
-    let mut conn = db
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Recording database unavailable"))?;
-    let tx = conn.transaction()?;
-    let candidates = trim_candidates(&tx, camera, cutoff_ms)?;
+    let candidates = {
+        let conn = db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Recording database unavailable"))?;
+        trim_candidates(&conn, camera, cutoff_ms)?
+    };
     let mut deleted = 0;
+    // One file at a time: deleting many on a slow disk kept the index from
+    // everything else.
     for candidate in candidates {
         let path = std::path::Path::new(&candidate.path);
         let Ok(meta) = path.symlink_metadata() else {
@@ -147,12 +280,19 @@ pub fn prune_unmarked(
         if !canonical.starts_with(&camera_root) {
             continue;
         }
-        // The transaction serializes any event-mark changes over this batch.
+        // A mark or a kept bookmark made since the list was read keeps its
+        // footage: asked again, and deleted, under one lock.
+        let conn = db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Recording database unavailable"))?;
+        if !still_unmarked(&conn, candidate.id)? {
+            continue;
+        }
         // Unlink the validated canonical target rather than resolving the
         // indexed path again. No recursive removal or broad filesystem scan.
         match std::fs::remove_file(&canonical) {
             Ok(()) => {
-                tx.execute("DELETE FROM segments WHERE id=?1", [candidate.id])?;
+                conn.execute("DELETE FROM segments WHERE id=?1", [candidate.id])?;
                 deleted += 1;
             }
             Err(error) => {
@@ -160,13 +300,100 @@ pub fn prune_unmarked(
             }
         }
     }
-    tx.commit()?;
     Ok(deleted)
+}
+
+/// Segment `id` may still be trimmed: nothing marked or kept it meanwhile.
+fn still_unmarked(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
+    conn.prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM segments WHERE id=?1 AND local_deleted=0
+         AND event_retention_eligible=1 AND has_event=0 AND {})",
+        super::NOT_KEPT
+    ))?
+    .query_row([id], |r| r.get(0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Marking by the covered times gives what comparing every file with
+    /// every event gave, odd rows included.
+    #[test]
+    fn footage_is_marked_exactly_as_by_comparing_every_file_with_every_event() {
+        const EVERY_PAIR: &str = "SELECT id FROM segments WHERE camera_id=?1 AND (has_event=1
+             OR EXISTS (SELECT 1 FROM events e WHERE e.camera_id=?1
+               AND e.event_type IN ('motion','intrusion','line_crossing','person','vehicle','animal','object','tamper','digital_input','camera_event','bookmark')
+               AND e.ts-?2<=segments.end_ts
+               AND (e.end_ts IS NULL OR e.end_ts+?3>=segments.start_ts))) ORDER BY id";
+        let mut seed = 7u64;
+        let mut random = |below: i64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) as i64) % below
+        };
+        let ids = |conn: &Connection, sql: &str, given: &[&dyn rusqlite::ToSql]| -> Vec<i64> {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map(given, |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let mut marked_some = 0;
+        for _ in 0..200 {
+            let conn = Connection::open_in_memory().unwrap();
+            crate::db::schema::apply_migrations(&conn).unwrap();
+            for n in 0..40 {
+                let start = random(400) * 1000;
+                let end = match random(10) {
+                    0 => None,
+                    1 => Some(start - random(60) * 1000),
+                    _ => Some(start + random(30) * 1000),
+                };
+                conn.execute(
+                    "INSERT INTO segments(camera_id,start_ts,end_ts,path,has_event) VALUES(?1,?2,?3,?4,?5)",
+                    params![if random(5) == 0 { "other" } else { "cam" }, start, end, n.to_string(), i64::from(random(8) == 0)],
+                ).unwrap();
+            }
+            for _ in 0..random(12) {
+                let start = random(400) * 1000;
+                let end = match random(12) {
+                    0 => None,
+                    1 => Some(start - random(60) * 1000),
+                    _ => Some(start + random(25) * 1000),
+                };
+                conn.execute(
+                    "INSERT INTO events(ts,end_ts,camera_id,event_type) VALUES(?1,?2,?3,?4)",
+                    params![
+                        start,
+                        end,
+                        if random(5) == 0 { "other" } else { "cam" },
+                        if random(6) == 0 {
+                            "camera_offline"
+                        } else {
+                            "motion"
+                        }
+                    ],
+                )
+                .unwrap();
+            }
+            let (pre, post) = (random(8), random(8));
+            let expected = ids(&conn, EVERY_PAIR, &[&"cam", &(pre * 1000), &(post * 1000)]);
+            let db = std::sync::Arc::new(std::sync::Mutex::new(conn));
+            assert!(refresh(&db, "cam", None, pre as u32, post as u32, 0));
+            let conn = db.lock().unwrap();
+            let marked = ids(
+                &conn,
+                "SELECT id FROM segments WHERE camera_id='cam' AND has_event=1 ORDER BY id",
+                &[],
+            );
+            assert_eq!(marked, expected);
+            marked_some += marked.len();
+        }
+        assert!(marked_some > 500, "the data covers marked footage");
+    }
     #[test]
     #[ignore = "real x264 splitmux recording and filesystem cleanup"]
     fn recorded_segments_keep_event_padding_and_legacy_footage_while_trimming_unmarked() {

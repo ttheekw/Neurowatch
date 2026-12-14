@@ -13,6 +13,13 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   administrator's permission; if it is refused, NeuroWatch starts at sign-in as
   before. Updates and silent installs change nothing. **Settings → Startup →
   Record from boot** turns it on or off.
+- **Fixed: Events, bookmarks and the Playback timeline could fail or take seconds
+  on a recorder with many recordings.** NeuroWatch kept its list of recordings
+  locked while it read the recording folders, so on a busy hard disk the Events
+  page often said it timed out. It now reads the files first and no longer opens
+  finished recordings again, and cleanup looks recordings up much faster. Tested
+  with the recordings of 256 cameras on a 10 TB drive (two million files).
+  Which recordings are kept or deleted does not change.
 - **Fixed (Windows): the video wall and playback stayed empty with "Record from
   boot" on.** Windows refused the app access to the pictures of a recorder that
   started before sign-in. The recorder now gives its own Windows account, and

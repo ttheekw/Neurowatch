@@ -159,9 +159,9 @@ impl Retention {
                 {
                     silent.insert(camera.clone());
                 }
-                let marked = db.lock().ok().and_then(|conn| {
-                    crate::recording::event_retention::refresh_flags(&conn,&camera,since,settings.event_pre_sec,settings.event_post_sec,now_ms).ok()
-                }).is_some();
+                let marked = crate::recording::event_retention::refresh(
+                    &db,&camera,since,settings.event_pre_sec,settings.event_post_sec,now_ms,
+                );
                 if !marked || since.is_none() { continue; }
                 // Five-minute delivery/index grace plus pre-roll. This mode
                 // saves space, not writes; retained files stay whole segments.

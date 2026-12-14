@@ -100,36 +100,94 @@ fn candidates(
     marks_since: i64,
 ) -> Option<Vec<Candidate>> {
     let conn = db.lock().ok()?;
+    // Footage without an event (or whose mark expired) first, then footage
+    // with one; each oldest first. Asked for separately, every part comes
+    // straight off an index in order: sorted by that rule in one query, each
+    // batch read the whole table (1.4 s of locked index at two million files).
+    let mut found = Vec::new();
+    if cursor.0 < 1 {
+        let after = if cursor.0 < 0 {
+            (i64::MIN, i64::MIN)
+        } else {
+            (cursor.1, cursor.2)
+        };
+        found = oldest(
+            &conn,
+            camera,
+            tier,
+            after,
+            "{event} = 0 AND ?6 = ?6",
+            (0, 0),
+        )?;
+        found.extend(oldest(
+            &conn,
+            camera,
+            tier,
+            after,
+            "{event} = 1 AND start_ts < ?6",
+            (0, marks_since),
+        )?);
+        found.sort_by_key(|segment| (segment.start_ts, segment.id));
+        found.truncate(BATCH as usize);
+    }
+    if found.len() < BATCH as usize {
+        let after = if cursor.0 < 1 {
+            (i64::MIN, i64::MIN)
+        } else {
+            (cursor.1, cursor.2)
+        };
+        found.extend(oldest(
+            &conn,
+            camera,
+            tier,
+            after,
+            "{event} = 1 AND start_ts >= ?6",
+            (1, marks_since),
+        )?);
+        found.truncate(BATCH as usize);
+    }
+    Some(found)
+}
+
+/// Up to [`BATCH`] segments after `after` (`start_ts`, `id`) that match
+/// `which`, oldest first. `class`: the `has_event` they are reported with,
+/// and the time `which` compares with (`?6`).
+fn oldest(
+    conn: &Connection,
+    camera: Option<&str>,
+    tier: Option<&str>,
+    after: (i64, i64),
+    which: &str,
+    class: (i64, i64),
+) -> Option<Vec<Candidate>> {
+    // `+` keeps a column out of the choice of index: one camera is read by
+    // (camera_id, start_ts), every camera by (has_event, start_ts, id).
+    let (from, event) = match camera {
+        Some(_) => ("camera_id = ?4", "+has_event"),
+        None => ("?4 IS NULL", "has_event"),
+    };
     // Footage a kept bookmark covers is never a candidate.
     let mut stmt = conn
-        .prepare(&format!(
-            "SELECT id, start_ts, path, COALESCE(size_bytes, 0), \
-                    (has_event AND start_ts >= ?7) FROM segments \
-             WHERE local_deleted = 0 AND (?4 IS NULL OR camera_id = ?4) \
-               AND (?6 IS NULL OR tier = ?6) \
-               AND ((has_event AND start_ts >= ?7),start_ts,id) > (?1,?2,?3) AND {} \
-             ORDER BY (has_event AND start_ts >= ?7) ASC,start_ts ASC,id ASC LIMIT ?5",
+        .prepare_cached(&format!(
+            "SELECT id, start_ts, path, COALESCE(size_bytes, 0) FROM segments \
+             WHERE local_deleted = 0 AND {from} AND {} \
+               AND (?5 IS NULL OR +tier = ?5) \
+               AND start_ts >= ?1 AND (start_ts > ?1 OR id > ?2) AND {} \
+             ORDER BY start_ts ASC, id ASC LIMIT ?3",
+            which.replace("{event}", event),
             super::NOT_KEPT
         ))
         .ok()?;
     let rows = stmt
         .query_map(
-            rusqlite::params![
-                cursor.0,
-                cursor.1,
-                cursor.2,
-                camera,
-                BATCH,
-                tier,
-                marks_since
-            ],
+            rusqlite::params![after.0, after.1, BATCH, camera, tier, class.1],
             |r| {
                 Ok(Candidate {
                     id: r.get(0)?,
                     start_ts: r.get(1)?,
                     path: r.get(2)?,
                     size_bytes: r.get(3)?,
-                    has_event: r.get(4)?,
+                    has_event: class.0,
                 })
             },
         )
@@ -279,9 +337,16 @@ pub const ARCHIVE_TIER: &str = "archive";
 /// Indexed bytes of one tier, of one camera or of every camera.
 fn indexed_bytes(db: &Arc<Mutex<Connection>>, camera: Option<&str>, tier: &str) -> Option<i64> {
     let conn = db.lock().ok()?;
+    // `+tier`: one camera's rows, not every row of the tier.
+    let which = match camera {
+        Some(_) => "camera_id = ?1 AND +tier = ?2",
+        None => "?1 IS NULL AND tier = ?2",
+    };
     conn.query_row(
-        "SELECT COALESCE(SUM(size_bytes), 0) FROM segments \
-         WHERE local_deleted = 0 AND tier = ?2 AND (?1 IS NULL OR camera_id = ?1)",
+        &format!(
+            "SELECT COALESCE(SUM(size_bytes), 0) FROM segments \
+             WHERE local_deleted = 0 AND {which}"
+        ),
         rusqlite::params![camera, tier],
         |r| r.get(0),
     )
@@ -410,6 +475,87 @@ mod tests {
     use crate::db::schema::apply_migrations;
 
     const CAM: &str = "cam-quota";
+
+    /// The order footage is deleted in, batch by batch, is the one the single
+    /// sorted query gave: without an event (or an expired mark) first, oldest
+    /// first, never what a kept bookmark covers.
+    #[test]
+    fn footage_is_deleted_in_exactly_the_order_of_one_sorted_query() {
+        let mut seed = 11u64;
+        let mut random = |below: i64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) as i64) % below
+        };
+        for round in 0..24 {
+            let fixture = Fixture::new("order");
+            let since = if round % 6 == 0 {
+                i64::MIN
+            } else {
+                random(2_000)
+            };
+            {
+                let conn = fixture.db.lock().unwrap();
+                for n in 0..600 {
+                    let start = random(2_000);
+                    conn.execute(
+                        "INSERT INTO segments(camera_id,start_ts,end_ts,path,size_bytes,has_event,tier,local_deleted) \
+                         VALUES(?1,?2,?3,?4,1,?5,?6,?7)",
+                        params![
+                            if random(2) == 0 { "a" } else { "b" },
+                            start,
+                            start + 5,
+                            n.to_string(),
+                            i64::from(random(3) == 0),
+                            if random(4) == 0 { "archive" } else { "local" },
+                            i64::from(random(20) == 0)
+                        ],
+                    )
+                    .unwrap();
+                }
+                conn.execute(
+                    "INSERT INTO events(ts,end_ts,camera_id,event_type,kept) VALUES(40000,40100,'a','bookmark',1)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE segments SET start_ts=start_ts+39000,end_ts=end_ts+39000 WHERE id%17=0",
+                    [],
+                )
+                .unwrap();
+            }
+            for camera in [None, Some("a"), Some("b")] {
+                for tier in [None, Some("local"), Some("archive")] {
+                    let expected: Vec<i64> = {
+                        let conn = fixture.db.lock().unwrap();
+                        let mut stmt = conn
+                            .prepare(&format!(
+                                "SELECT id FROM segments WHERE local_deleted = 0 \
+                                   AND (?1 IS NULL OR camera_id = ?1) AND (?2 IS NULL OR tier = ?2) AND {} \
+                                 ORDER BY (has_event AND start_ts >= ?3), start_ts, id",
+                                crate::recording::NOT_KEPT
+                            ))
+                            .unwrap();
+                        let ids = stmt
+                            .query_map(params![camera, tier, since], |r| r.get(0))
+                            .unwrap();
+                        ids.collect::<Result<_, _>>().unwrap()
+                    };
+                    let mut cursor = (i64::MIN, i64::MIN, i64::MIN);
+                    let mut order = Vec::new();
+                    loop {
+                        let batch =
+                            super::candidates(&fixture.db, camera, tier, cursor, since).unwrap();
+                        let Some(last) = batch.last() else { break };
+                        cursor = (last.has_event, last.start_ts, last.id);
+                        order.extend(batch.iter().map(|segment| segment.id));
+                    }
+                    assert_eq!(order, expected, "{camera:?} {tier:?} {since}");
+                }
+            }
+        }
+    }
 
     /// An event mark protects footage only during the event retention
     /// period; past it the footage is deleted oldest first like the rest.
