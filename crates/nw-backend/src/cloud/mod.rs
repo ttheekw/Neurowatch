@@ -393,7 +393,7 @@ fn launch(
                 |camera| {
                     runs(camera).then(|| {
                         codecs
-                            .live_streams_described(camera, st.camera_main_codec(&camera.id))
+                            .live_streams_now(&st.streams, camera, st.camera_main_codec(&camera.id))
                             .into_iter()
                             .map(|(representation, codec)| {
                                 (representation.code(), codec.map(|c| c.code()))

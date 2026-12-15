@@ -7,6 +7,10 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Watch a USB camera live in the web portal.** A USB camera that is being
+  recorded can now be watched in the browser, like any other camera: NeuroWatch
+  sends the H.264 video it already makes for the recording. A USB camera that is
+  not recorded is still shown live only in the desktop app.
 - **Windows: new installations record from boot.** The installer now ticks
   **Start recording when Windows starts** on a new installation, so cameras
   record after a restart even when nobody signs in. Windows asks for an
