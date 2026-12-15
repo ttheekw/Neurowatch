@@ -180,6 +180,53 @@ def supervised(command: ServiceCommand) -> ServiceCommand:
     return replace(command, argv=[*command.argv, SUPERVISE_FLAG])
 
 
+def _windows_process_ids() -> set[int] | None:
+    """The processes Windows lists as running, every session's included: one
+    that has ended is not listed, even while something still holds a handle
+    to it. None when the list cannot be read."""
+    import ctypes
+
+    class ProcessEntry(ctypes.Structure):  # PROCESSENTRY32W
+        _fields_ = [
+            ("dwSize", ctypes.c_uint32),
+            ("cntUsage", ctypes.c_uint32),
+            ("th32ProcessID", ctypes.c_uint32),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", ctypes.c_uint32),
+            ("cntThreads", ctypes.c_uint32),
+            ("th32ParentProcessID", ctypes.c_uint32),
+            ("pcPriClassBase", ctypes.c_int32),
+            ("dwFlags", ctypes.c_uint32),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+    try:
+        kernel32: Any = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+        kernel32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        snapshot = kernel32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+        if snapshot in (None, ctypes.c_void_p(-1).value):
+            return None
+        try:
+            entry = ProcessEntry()
+            entry.dwSize = ctypes.sizeof(ProcessEntry)
+            pids: set[int] = set()
+            more = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+            while more:
+                pids.add(int(entry.th32ProcessID))
+                more = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+            # ERROR_NO_MORE_FILES: the whole list was read.
+            complete = int(ctypes.get_last_error()) == 18  # type: ignore[attr-defined,unused-ignore]
+            return pids if pids and complete else None
+        finally:
+            kernel32.CloseHandle(snapshot)
+    except (AttributeError, OSError):
+        return None
+
+
 def process_alive(pid: int) -> bool:
     """Whether process ``pid`` still runs (a zombie waiting to be reaped has
     ended)."""
@@ -195,10 +242,15 @@ def process_alive(pid: int) -> bool:
         kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
         handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
         if not handle:
-            # Access denied: it runs, where this session may not look (a
-            # recorder the startup task started, in session 0). Any other
+            # Access denied: it is where this session may not look (a recorder
+            # the startup task started, in session 0). Windows says so of one
+            # that has ended too, for as long as anything holds a handle to
+            # it: only its list of processes tells them apart. Any other
             # error: there is no such process.
-            return int(ctypes.get_last_error()) == 5  # type: ignore[attr-defined,unused-ignore]
+            if int(ctypes.get_last_error()) != 5:  # type: ignore[attr-defined,unused-ignore]
+                return False
+            listed = _windows_process_ids()
+            return listed is None or pid in listed
         try:
             code = ctypes.c_ulong()
             if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
