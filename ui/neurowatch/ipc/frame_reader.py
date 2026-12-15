@@ -189,6 +189,103 @@ def _open_global_section(name: str) -> Any | None:
     raise OSError(f"{name} could not be mapped")
 
 
+# A Windows ring is a SEC_RESERVE section: the recorder creates the named section,
+# then gives memory (commits) to the header, each slot's header and the identities
+# at the end, in that order (``shm/ring_buffer.rs`` ``ShmRingBufferWriter::create``).
+# Reading a page that has no memory yet is an access violation that ends the whole
+# app, not a Python exception, and a reader waiting for a camera can open the
+# section in that instant. A ring is therefore read only once those pages have
+# memory; until then it counts as not created yet. Memory once given stays for the
+# section's life, and a slot's pictures get theirs before they are published.
+_MEM_COMMIT = 0x1000
+
+
+class _RegionInfo(ctypes.Structure):
+    """``MEMORY_BASIC_INFORMATION`` (64-bit layout)."""
+
+    _fields_ = [
+        ("BaseAddress", ctypes.c_void_p),
+        ("AllocationBase", ctypes.c_void_p),
+        ("AllocationProtect", ctypes.c_uint32),
+        ("PartitionId", ctypes.c_uint16),
+        ("RegionSize", ctypes.c_size_t),
+        ("State", ctypes.c_uint32),
+        ("Protect", ctypes.c_uint32),
+        ("Type", ctypes.c_uint32),
+    ]
+
+
+RegionQuery = Callable[[int], tuple[int, int, int] | None]
+
+
+def _windows_region_query() -> RegionQuery | None:
+    """``VirtualQuery`` as ``address -> (region start, region size, state)``;
+    None where there is none (not Windows)."""
+    if not hasattr(ctypes, "WinDLL"):
+        return None
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+    kernel32.VirtualQuery.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_RegionInfo),
+        ctypes.c_size_t,
+    ]
+    kernel32.VirtualQuery.restype = ctypes.c_size_t
+
+    def query(address: int) -> tuple[int, int, int] | None:
+        info = _RegionInfo()
+        if not kernel32.VirtualQuery(address, ctypes.byref(info), ctypes.sizeof(info)):
+            return None
+        return (info.BaseAddress or 0, info.RegionSize, info.State)
+
+    return query
+
+
+def _ring_address(ring: Any) -> int:
+    """Address of a mapped ring: a section view (ctypes array) or an ``mmap``."""
+    if isinstance(ring, ctypes.Array):
+        return ctypes.addressof(ring)
+    holder = ctypes.c_char.from_buffer(ring)
+    try:
+        return ctypes.addressof(holder)
+    finally:
+        del holder  # release the export, or closing the mmap would fail
+
+
+def _ring_read_ranges(length: int) -> list[tuple[int, int]]:
+    """Byte ranges of a ``length``-byte ring that a reader touches before any
+    picture: the header, each slot's header, and the identities at the end."""
+    ranges = [(0, HEADER_BYTES)]
+    ranges += [
+        (HEADER_BYTES + slot * SLOT_SIZE, HEADER_BYTES + slot * SLOT_SIZE + SLOT_HEADER_BYTES)
+        for slot in range(SLOT_COUNT)
+    ]
+    if length > FRAME_IDENTITIES_OFFSET:
+        ranges.append((FRAME_IDENTITIES_OFFSET, length))
+    return [(start, min(end, length)) for start, end in ranges if start < length]
+
+
+def ring_has_memory(ring: Any, query: RegionQuery | None = None) -> bool:
+    """True when every page a reader touches before any picture has memory.
+
+    ``query`` defaults to ``VirtualQuery``; where there is none (not Windows) a
+    ring always has its memory."""
+    query = query or _windows_region_query()
+    if query is None:
+        return True
+    address = _ring_address(ring)
+    for start, end in _ring_read_ranges(len(ring)):
+        at, stop = address + start, address + end
+        while at < stop:
+            region = query(at)
+            if region is None:
+                return False
+            base, size, state = region
+            if state != _MEM_COMMIT or size <= 0:
+                return False
+            at = base + size
+    return True
+
+
 class FrameReaderThread(Worker):
     """Copy the latest negotiated RGB24/NV12 frame from shared memory.
 
@@ -393,6 +490,9 @@ class FrameReaderThread(Worker):
                 section = _open_global_section(global_mapping_name(path))
                 if section is None:
                     raise FileNotFoundError(path)
+                if not ring_has_memory(section):
+                    section.close()
+                    raise FileNotFoundError(path)  # still being set up: retry
                 yield section, None
                 return
             # ``tagname`` exists only in the Windows stubs.
@@ -403,6 +503,9 @@ class FrameReaderThread(Worker):
                     ring = mmap.mmap(-1, IDENTIFIED_TOTAL_BYTES, tagname=path)  # type: ignore[call-arg,unused-ignore]
                 except OSError:
                     ring = mmap.mmap(-1, LEGACY_TOTAL_BYTES, tagname=path)  # type: ignore[call-arg,unused-ignore]
+            if not ring_has_memory(ring):
+                ring.close()
+                raise FileNotFoundError(path)  # still being set up: retry
             yield ring, None
             return
         with open(path, "r+b") as f:
