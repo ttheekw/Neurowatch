@@ -7,6 +7,12 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Unraid template.** `packaging/unraid/neurowatch.xml` runs the headless
+  recorder on Unraid as `nobody:users`, with no Linux capabilities, host
+  networking and two folders (settings and recordings); its WebUI link opens
+  NeuroWatch Cloud. `packaging/unraid/README.md` explains how to add the
+  template, link the recorder to NeuroWatch Cloud from the Unraid terminal and
+  decode on an Intel or AMD graphics card.
 - **Watch a USB camera live in the web portal.** A USB camera that is being
   recorded can now be watched in the browser, like any other camera: NeuroWatch
   sends the H.264 video it already makes for the recording. A USB camera that is

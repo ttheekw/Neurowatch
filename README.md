@@ -548,6 +548,8 @@ With a graphics card option, the status bar shows **VA-API** or **NVIDIA NVDEC**
 
 From a copy of this repository, `scripts/docker.sh headless` or `scripts/docker.sh gui` does all of the above, including the graphics card and sound, and `scripts/docker.sh status | logs | stop` controls it. The images are the free edition; with NeuroWatch Unlimited, build your own from its `.deb`: `scripts/docker.sh build --deb FILE`. Details: [NeuroWatch in Docker](docs/docker.md).
 
+**Unraid:** a template for the headless recorder, with the setup steps (folders for `nobody:users`, linking to NeuroWatch Cloud from the Unraid terminal, the graphics card), is in [`packaging/unraid/`](packaging/unraid/README.md).
+
 ---
 
 ## Troubleshooting

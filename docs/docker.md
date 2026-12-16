@@ -141,6 +141,23 @@ file). The container runs as you, so your user needs write access to the
 folder. Recordings made so far stay where they are; nothing is moved or
 deleted.
 
+### Unraid
+
+`packaging/unraid/neurowatch.xml` is a template for the headless image;
+`packaging/unraid/README.md` is its setup guide (installing the template by
+hand, the folders, linking, the graphics card, submitting it to Community
+Applications). It runs the container as Unraid's `nobody:users` (99:100)
+with the same `--cap-drop ALL --security-opt no-new-privileges` and 30 s stop
+as above, so `docker exec` needs `--user 99:100`: root in the container (the
+Docker tab's **Console**) has no capabilities and can't reach the recorder.
+Its WebUI link opens NeuroWatch Cloud. The image has no time zone data, so
+the recorder uses UTC whatever `TZ` Unraid passes.
+`scripts/unraid_lint.sh` checks the template folder (`--self-test` also
+checks that broken copies are refused); `scripts/unraid_run.sh command` prints
+the `docker run` line the template makes, and `scripts/unraid_run.sh test`
+runs it on temporary folders with Docker or Podman and checks it (the
+recorder's groups with `--render-node`, the image's health check run once).
+
 ## Decoding on the graphics card (VA-API, NVIDIA)
 
 Without a graphics card, the container decodes video on the processor
@@ -387,4 +404,4 @@ overlays and real cameras have not been tested in a container. `storage list`
 and `storage set` were checked with mount tables that include ZFS, NFS and SMB
 entries and with local folders, not on a real ZFS dataset or NAS share. Docker
 Desktop (macOS, Windows) has no usable host networking or host display for
-these images.
+these images. The Unraid template has not been run on an Unraid server.
