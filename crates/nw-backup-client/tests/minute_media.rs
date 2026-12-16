@@ -9,7 +9,9 @@
 //!
 //! H.264 also crosses a minute boundary, so the second object must start at
 //! a keyframe and play on its own. Each check is skipped, with a message,
-//! where its tool or encoder is missing. Files go to a temporary folder only.
+//! where its tool or encoder is missing. Files go to a temporary folder,
+//! except what `export_sealed_minutes` writes when `NW_SEALED_EXPORT_DIR` is
+//! set.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -28,14 +30,14 @@ use media::{
     packets, path, picture_hashes, probe, relative, tools_for, Packet,
 };
 use nw_backup_client::{
-    fmp4::AudioConfig,
+    fmp4::{AudioConfig, MIN_BOX_BYTES},
     minute::{MinuteSealer, MinuteSettings, ObjectManifest, RandomSource, SealedPart},
 };
 use nw_backup_protocol::{
     frame::{flags, MediaKind, MediaUnit},
     limits::Limits,
     messages::Codec,
-    seal::{open_object, CustomerSealKey, KeySource, SealKeyPolicy, TicketKeys},
+    seal::{open_object, CustomerSealKey, KeySource, SealKeyPolicy, TicketKeys, TAG_BYTES},
     ticket::{hex, CameraGrant, Ticket, TICKET_VERSION},
 };
 
@@ -69,14 +71,8 @@ fn check(codec: Codec, cross_minute: bool) {
     let source = dir.path().join("source.ts");
     encode(encoder, &source);
     let packets = packets(&source);
-    // The source has a keyframe every second; the minute ends half way
-    // between the second and third.
     let first_pts = packets.iter().find(|p| p.video).unwrap().pts;
-    let start_us = if cross_minute {
-        MINUTE0_US - 1_500_000
-    } else {
-        MINUTE0_US + 5_000_000
-    };
+    let start_us = start_us(cross_minute);
     let sealed = seal(codec, &packets, first_pts, start_us);
     assert_eq!(sealed.objects.len(), if cross_minute { 2 } else { 1 });
 
@@ -147,6 +143,235 @@ fn check(codec: Codec, cross_minute: bool) {
     assert_eq!(hashes, picture_hashes(&source));
 }
 
+/// When the source's first picture arrives, µs. The source has a keyframe
+/// every second; crossing a minute, the minute ends half way between the
+/// second and third.
+fn start_us(cross_minute: bool) -> i64 {
+    if cross_minute {
+        MINUTE0_US - 1_500_000
+    } else {
+        MINUTE0_US + 5_000_000
+    }
+}
+
+/// The folder `export_sealed_minutes` writes into; unset, it does nothing.
+const EXPORT_DIR: &str = "NW_SEALED_EXPORT_DIR";
+
+/// Writes sealed objects for checks outside this crate (a browser opener,
+/// for one) into the folder `NW_SEALED_EXPORT_DIR` names, with each object's
+/// opened MP4 and a `manifest.json` (object keys, the test secret, codecs,
+/// pictures, durations):
+///
+/// - `h264-<n>`: H.264 with B-frames and AAC crossing a minute boundary (two
+///   objects), at the default chunk size;
+/// - `h265-<n>`: H.265 with B-frames and AAC (one object), likewise;
+/// - `<codec>-empty-last-<n>`: the same footage (less any packets in
+///   `trimmed_source_packets`) under another epoch, at a chunk size that
+///   makes at least one object's plaintext a whole number of chunks, so its
+///   last chunk is empty (16 sealed bytes, the tag alone).
+///   `last_chunk_empty` in the manifest says which.
+///
+/// The objects are exactly what `MinuteSealer` produced (header, then every
+/// chunk in order). A codec whose encoder is missing is skipped, with a
+/// message. Without the variable the test returns at once.
+#[test]
+fn export_sealed_minutes() {
+    let Some(out) = std::env::var_os(EXPORT_DIR) else {
+        return;
+    };
+    let out = std::path::PathBuf::from(out);
+    std::fs::create_dir_all(&out).unwrap();
+
+    let mut entries = Vec::new();
+    for (codec, label, encoder, cross_minute) in [
+        (Codec::H264, "h264", "libx264", true),
+        (Codec::H265, "h265", "libx265", false),
+    ] {
+        if !tools_for(encoder) {
+            continue;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.ts");
+        encode(encoder, &source);
+        let packets = packets(&source);
+        let first_pts = packets.iter().find(|p| p.video).unwrap().pts;
+        let start_us = start_us(cross_minute);
+
+        let settings = MinuteSettings::new(PREFIX, 0x0123_4567_89ab_cdef, codec);
+        let sealed = seal_with(settings.clone(), &packets, first_pts, start_us);
+        assert_eq!(sealed.objects.len(), if cross_minute { 2 } else { 1 });
+        for (n, object) in sealed.objects.iter().enumerate() {
+            entries.push(export_object(
+                &out,
+                &format!("{label}-{n}"),
+                label,
+                object,
+                settings.chunk_bytes,
+                0,
+            ));
+        }
+
+        // Another epoch, so these objects have their own keys.
+        let mut settings = settings;
+        settings.epoch = 0x0123_4567_89ab_ce00;
+        let Some((chunk_bytes, trimmed, sealed)) =
+            seal_with_empty_last_chunk(&settings, &packets, first_pts, start_us)
+        else {
+            panic!("no chunk size gave a {label} object an empty last chunk");
+        };
+        for (n, object) in sealed.objects.iter().enumerate() {
+            entries.push(export_object(
+                &out,
+                &format!("{label}-empty-last-{n}"),
+                label,
+                object,
+                chunk_bytes,
+                trimmed,
+            ));
+        }
+    }
+
+    let manifest = serde_json::json!({
+        "format": "NWSEAL2",
+        "secret_hex": hex(&SECRET),
+        "seal_public_key_hex": hex(&MontgomeryPoint::mul_base_clamped(SECRET).to_bytes()),
+        "objects": entries,
+    });
+    std::fs::write(
+        out.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    eprintln!("sealed objects written to {}", out.display());
+}
+
+/// Writes `<name>.nwseal` (the sealed object) and `<name>.mp4` (opened)
+/// after checking the chunks against the opener; the object's manifest entry.
+fn export_object(
+    out: &std::path::Path,
+    name: &str,
+    codec: &str,
+    object: &Object,
+    chunk_bytes: u32,
+    trimmed_packets: usize,
+) -> serde_json::Value {
+    let manifest = object.manifest.as_ref().unwrap();
+    assert!(manifest.complete && manifest.sound);
+    assert_eq!(manifest.chunks as usize, object.chunks.len());
+    let sealed_bytes = object.sealed();
+    let opened = open_object(&SECRET, &object.key, &sealed_bytes).unwrap();
+
+    // Every chunk but the last is full; the last holds the rest, possibly
+    // nothing.
+    let chunk = chunk_bytes as usize;
+    let (last, full) = object.chunks.split_last().unwrap();
+    assert!(full.iter().all(|sealed| sealed.len() == chunk + TAG_BYTES));
+    assert!(last.len() >= TAG_BYTES && last.len() < chunk + TAG_BYTES);
+    assert_eq!(opened.len(), full.len() * chunk + last.len() - TAG_BYTES);
+    let last_chunk_empty = last.len() == TAG_BYTES;
+    assert_eq!(last_chunk_empty, opened.len().is_multiple_of(chunk));
+
+    let sealed_file = format!("{name}.nwseal");
+    let opened_file = format!("{name}.mp4");
+    std::fs::write(out.join(&sealed_file), &sealed_bytes).unwrap();
+    let mp4 = out.join(&opened_file);
+    std::fs::write(&mp4, &opened).unwrap();
+
+    // What ffmpeg reads in the opened file; it must decode without errors.
+    let info = probe(&mp4, &["-count_packets", "-show_streams", "-show_format"]);
+    let streams = info["streams"].as_array().unwrap();
+    let packets_of = |kind: &str| {
+        streams
+            .iter()
+            .find(|s| s["codec_type"] == kind)
+            .map_or(0, |s| number(&s["nb_read_packets"]))
+    };
+    let video_packets = packets_of("video");
+    assert_eq!(video_packets, manifest.frames as i64);
+    ffmpeg(&["-xerror", "-i", path(&mp4), "-f", "null", "-"]);
+
+    serde_json::json!({
+        "file": sealed_file,
+        "opened_file": opened_file,
+        "object_key": object.key,
+        "secret_hex": hex(&SECRET),
+        "codec": codec,
+        "sound": "aac",
+        "width": manifest.width,
+        "height": manifest.height,
+        "chunk_bytes": chunk_bytes,
+        "chunks": object.chunks.len(),
+        "sealed_bytes": sealed_bytes.len(),
+        "plain_bytes": opened.len(),
+        "last_chunk_sealed_bytes": last.len(),
+        "last_chunk_empty": last_chunk_empty,
+        "expected_pictures": manifest.frames,
+        "expected_duration_us": manifest.end_us - manifest.start_us,
+        "start_us": manifest.start_us,
+        "end_us": manifest.end_us,
+        "ffprobe": {
+            "video_packets": video_packets,
+            "audio_packets": packets_of("audio"),
+            "duration_s": info["format"]["duration"],
+        },
+        // Source packets left off the end to reach an empty last chunk.
+        "trimmed_source_packets": trimmed_packets,
+        "sealer_manifest": serde_json::to_value(manifest).unwrap(),
+    })
+}
+
+/// The footage sealed at a chunk size that leaves at least one object with
+/// an empty last chunk, with that size and how many packets were left off
+/// the end of the source to get there.
+///
+/// Below the smallest fragment no chunk is ever padded (each fragment fills
+/// the chunk the previous one left open), so the plaintext lengths measured
+/// at the smallest chunk size hold at each of their divisors in that range;
+/// each candidate is still sealed and checked. Where a length has no usable
+/// divisor, the source is shortened by a packet and measured again.
+fn seal_with_empty_last_chunk(
+    settings: &MinuteSettings,
+    packets: &[Packet],
+    first_pts: i64,
+    start_us: i64,
+) -> Option<(u32, usize, Sealed)> {
+    let smallest = u32::try_from(MIN_BOX_BYTES).unwrap();
+    let with_chunk = |chunk_bytes: u32| {
+        let mut settings = settings.clone();
+        settings.chunk_bytes = chunk_bytes;
+        settings
+    };
+    for trimmed in 0..32 {
+        let kept = &packets[..packets.len() - trimmed];
+        let measured = seal_with(with_chunk(smallest), kept, first_pts, start_us);
+        let lengths: Vec<usize> = measured.objects.iter().map(plain_len).collect();
+        // Largest first.
+        let sizes = (smallest..=4096)
+            .rev()
+            .filter(|size| lengths.iter().any(|len| len.is_multiple_of(*size as usize)));
+        for chunk_bytes in sizes {
+            let sealed = seal_with(with_chunk(chunk_bytes), kept, first_pts, start_us);
+            let empty_last = sealed
+                .objects
+                .iter()
+                .any(|object| object.chunks.last().is_some_and(|c| c.len() == TAG_BYTES));
+            if empty_last {
+                return Some((chunk_bytes, trimmed, sealed));
+            }
+        }
+    }
+    None
+}
+
+/// An object's plaintext length, from its sealed chunks.
+fn plain_len(object: &Object) -> usize {
+    object
+        .chunks
+        .iter()
+        .map(|chunk| chunk.len() - TAG_BYTES)
+        .sum()
+}
+
 #[derive(Default)]
 struct Object {
     key: String,
@@ -181,15 +406,23 @@ struct Arrival<'a> {
 }
 
 fn seal(codec: Codec, packets: &[Packet], first_pts: i64, start_us: i64) -> Sealed {
+    seal_with(
+        MinuteSettings::new(PREFIX, 0x0123_4567_89ab_cdef, codec),
+        packets,
+        first_pts,
+        start_us,
+    )
+}
+
+fn seal_with(
+    settings: MinuteSettings,
+    packets: &[Packet],
+    first_pts: i64,
+    start_us: i64,
+) -> Sealed {
     let adts = &packets.iter().find(|p| !p.video).unwrap().data;
     let sound = AudioConfig::from_audio_specific_config(&audio_specific_config(adts)).unwrap();
-    let mut sealer = MinuteSealer::new(
-        MinuteSettings::new(PREFIX, 0x0123_4567_89ab_cdef, codec),
-        customer_key(),
-        Some(sound),
-        random(),
-    )
-    .unwrap();
+    let mut sealer = MinuteSealer::new(settings, customer_key(), Some(sound), random()).unwrap();
 
     // A picture is sent once it is captured and encoded: not before any
     // picture shown before it. Sound is sent as it is captured.
