@@ -78,6 +78,20 @@ docker run -d --name neurowatch-gui --network host \
   time (they share the data folder). `docker stop` gives the backend 30 s to
   finish its recordings.
 
+### Time zone
+
+The containers run on UTC unless you pass `TZ`: add for example
+`-e TZ=Asia/Tokyo` or `-e TZ=America/New_York` to the `docker run` line (or a
+`TZ:` entry under `environment:` in `docker/compose.yml`; `scripts/docker.sh`
+takes it after `--`: `-- -e TZ=Europe/Berlin`). The images carry the time zone
+data (`tzdata`), so `TZ` sets the recorder's time zone: recording schedules,
+the dates of the recording folders, exported videos' names and time stamps,
+alert messages and the times the `neurowatch-docker` commands and the gui
+window show follow it. A name the data does not know
+leaves UTC. The backend's own log (`docker logs`) keeps UTC times, marked with
+a `Z`. The image has no `/etc/localtime`, so the time zone the recorder reports
+to NeuroWatch Cloud stays unset in a container, with or without `TZ`.
+
 ### Update check (gui)
 
 The gui image's window checks neurowatch.app for a newer release when it
@@ -150,8 +164,8 @@ Applications). It runs the container as Unraid's `nobody:users` (99:100)
 with the same `--cap-drop ALL --security-opt no-new-privileges` and 30 s stop
 as above, so `docker exec` needs `--user 99:100`: root in the container (the
 Docker tab's **Console**) has no capabilities and can't reach the recorder.
-Its WebUI link opens NeuroWatch Cloud. The image has no time zone data, so
-the recorder uses UTC whatever `TZ` Unraid passes.
+Its WebUI link opens NeuroWatch Cloud. Unraid passes its own time zone as
+`TZ`, which sets the recorder's time zone (see [Time zone](#time-zone)).
 `scripts/unraid_lint.sh` checks the template folder (`--self-test` also
 checks that broken copies are refused); `scripts/unraid_run.sh command` prints
 the `docker run` line the template makes, and `scripts/unraid_run.sh test`
@@ -339,7 +353,8 @@ scripts/docker.sh headless --image neurowatch:headless
 
 `build` tags `neurowatch:headless` and `neurowatch:gui`. The images install the
 `.deb` into Ubuntu 24.04 (the arm64 packages need glibc 2.39), plus VA-API
-drivers and tini; `gui` adds Mesa, Wayland client libraries and fonts.
+drivers, tini and the time zone data (`tzdata`, its `/etc/localtime`
+removed); `gui` adds Mesa, Wayland client libraries and fonts.
 `docker/entrypoint.sh` (`neurowatch-docker` in the image) runs the backend
 directly with the bundle's GStreamer environment (the image has no systemd;
 `NW_SERVICE=external` keeps the UI and launcher commands from managing a

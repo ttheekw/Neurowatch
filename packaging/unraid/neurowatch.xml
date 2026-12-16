@@ -14,7 +14,7 @@
   <Description>NeuroWatch is an open-source network video recorder for IP cameras (RTSP, ONVIF). This is the headless recorder: it records your cameras to the Recordings folder and runs without a window or web page of its own. Watch live and recorded video, and manage cameras and recording, in NeuroWatch Cloud (the WebUI link) after linking the recorder (see the setup guide under Support). The image is the free edition, which records up to 16 cameras. It runs as nobody:users (99:100) with no Linux capabilities; both folders must be writable by that user. To decode on an Intel or AMD graphics card, add --device /dev/dri and --group-add with the card's group id to Extra Parameters, as the setup guide explains.</Description>
   <Category>HomeAutomation: MediaApp:Video</Category>
   <WebUI>https://neurowatch.app</WebUI>
-  <TemplateURL>https://raw.githubusercontent.com/ttheekw/Neurowatch/main/packaging/unraid/neurowatch.xml</TemplateURL>
+  <TemplateURL>https://raw.githubusercontent.com/ttheekw/unraid-templates/main/neurowatch/neurowatch.xml</TemplateURL>
   <Icon>https://raw.githubusercontent.com/ttheekw/Neurowatch/main/scripts/installer/linux/icons/neurowatch-256.png</Icon>
   <ExtraParams>--user 99:100 --cap-drop ALL --security-opt no-new-privileges --stop-timeout 30 --restart unless-stopped</ExtraParams>
   <PostArgs/>

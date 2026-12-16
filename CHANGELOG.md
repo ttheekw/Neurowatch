@@ -13,6 +13,17 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   NeuroWatch Cloud. `packaging/unraid/README.md` explains how to add the
   template, link the recorder to NeuroWatch Cloud from the Unraid terminal and
   decode on an Intel or AMD graphics card.
+- **Docker: the time zone follows `TZ`.** The container images now carry the
+  time zone data, so `-e TZ=Asia/Tokyo` (or the time zone Unraid passes) sets
+  the recorder's time zone: recording schedules, the dates of the recording
+  folders, the names and time stamps of exported videos, the times in alert
+  messages and the times its commands print. Before, the containers always ran
+  on UTC. Without `TZ` they still do. A container that already passed `TZ`
+  (as Unraid does) names new recording folders by the local date and runs its
+  recording schedules on local time from this update on; recordings made so
+  far stay where they are.
+- **The headless `cloud link` command** now says where to get an enrollment
+  code in NeuroWatch Cloud's words: the **Recorders** page.
 - **Watch a USB camera live in the web portal.** A USB camera that is being
   recorded can now be watched in the browser, like any other camera: NeuroWatch
   sends the H.264 video it already makes for the recording. A USB camera that is

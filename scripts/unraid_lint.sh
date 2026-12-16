@@ -9,8 +9,11 @@
 # NeuroWatch Cloud, its Description matches its Overview, its Category is the
 # one NVR templates use; the README's `docker exec` lines use the template's
 # name and user and its linking step uses the project README's words; links
-# stay on the project's public addresses; the icon and the template URL name
-# files in this repository; ca_profile.xml keeps its <CommunityApplications> root.
+# stay on the project's public addresses; the icon names a file in this
+# repository; the template URL is the published copy in ttheekw/unraid-templates
+# (neurowatch/neurowatch.xml) and the README says where the files are copied;
+# the README's manual install downloads this repository's copy, which must
+# exist; ca_profile.xml keeps its <CommunityApplications> root.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -173,13 +176,20 @@ for invented in ("**Nodes**", "Create enrollment"):
         bad(f"README: {invented!r} is not the portal's wording (project README: the Recorders page)")
 
 # --- links stay on public project addresses -------------------------------
+# The published template's address: the template repository Community
+# Applications reads (README: Submitting to Community Applications).
+TEMPLATES_REPO = "https://github.com/ttheekw/unraid-templates"
+TEMPLATE_URL = "https://raw.githubusercontent.com/ttheekw/unraid-templates/main/neurowatch/neurowatch.xml"
+# The source copy the README's manual install downloads (this repository).
+SOURCE_URL = "https://raw.githubusercontent.com/ttheekw/Neurowatch/main/packaging/unraid/neurowatch.xml"
 allowed = (
     "https://neurowatch.app",
     "https://github.com/ttheekw/Neurowatch/",
     "https://raw.githubusercontent.com/ttheekw/Neurowatch/main/",
+    TEMPLATE_URL,
 )
-# The maintainer's submission page (README.md only).
-allowed_readme = allowed + ("https://ca.unraid.net/submit",)
+# The template repository and the maintainer's submission page (README.md only).
+allowed_readme = allowed + (TEMPLATES_REPO, "https://ca.unraid.net/submit")
 files = {
     "neurowatch.xml": (folder / "neurowatch.xml").read_text(encoding="utf-8"),
     "ca_profile.xml": (folder / "ca_profile.xml").read_text(encoding="utf-8"),
@@ -205,9 +215,22 @@ def repository_file(url: str, field: str) -> None:
 repository_file(text("Icon"), "<Icon>")
 if not text("Icon").endswith(".png"):
     bad("<Icon> must be a PNG")
-repository_file(text("TemplateURL"), "<TemplateURL>")
-if not text("TemplateURL").endswith("/main/packaging/unraid/neurowatch.xml"):
-    bad("<TemplateURL> must name packaging/unraid/neurowatch.xml")
+if text("TemplateURL") != TEMPLATE_URL:
+    bad(f"<TemplateURL> must be the published copy {TEMPLATE_URL} "
+        f"(ttheekw/unraid-templates, neurowatch/neurowatch.xml), not {text('TemplateURL')!r}")
+# The README's manual install: a wget of this repository's copy, which exists.
+# Shell lines continued with a trailing backslash are joined first.
+wgets = re.findall(r"\bwget\b[^\n]*", re.sub(r"\\\n", " ", readme))
+fetched = [url for line in wgets for url in re.findall(r"https://\S+", line)]
+if fetched != [SOURCE_URL]:
+    bad(f"README: the manual install must download {SOURCE_URL} (this repository's copy), "
+        f"not {fetched}")
+repository_file(SOURCE_URL, "README's wget")
+# Where the files are copied for Community Applications.
+flat_readme = " ".join(readme.split())
+for copied in ("ttheekw/unraid-templates", "`neurowatch/neurowatch.xml`", "`ca_profile.xml` to its root"):
+    if copied not in flat_readme:
+        bad(f"README: it must say where the files are copied ({copied!r} is missing)")
 if "/packaging/unraid/README.md" not in text("Requires"):
     bad("<Requires> must link the setup guide packaging/unraid/README.md")
 
@@ -249,8 +272,13 @@ CASES=(
     "neurowatch.xml|Mode=\"rw\"|Mode=\"ro\""
     "neurowatch.xml|/mnt/user/appdata/neurowatch</Config>|/mnt/cache/appdata/neurowatch</Config>"
     "neurowatch.xml|main/scripts/installer/linux/icons/neurowatch-256.png|main/scripts/installer/linux/icons/missing.png"
-    "neurowatch.xml|raw.githubusercontent.com/ttheekw/Neurowatch/main/packaging/unraid|raw.githubusercontent.com/someone/templates/main/packaging/unraid"
-    "neurowatch.xml|main/packaging/unraid/neurowatch.xml<|main/unraid/neurowatch.xml<"
+    "neurowatch.xml|raw.githubusercontent.com/ttheekw/unraid-templates/|raw.githubusercontent.com/someone/unraid-templates/"
+    "neurowatch.xml|unraid-templates/main/neurowatch/neurowatch.xml<|unraid-templates/main/templates/neurowatch.xml<"
+    "neurowatch.xml|ttheekw/unraid-templates/main/neurowatch/neurowatch.xml<|ttheekw/Neurowatch/main/packaging/unraid/neurowatch.xml<"
+    "README.md|Neurowatch/main/packaging/unraid/neurowatch.xml|Neurowatch/main/unraid/neurowatch.xml"
+    "README.md|https://raw.githubusercontent.com/ttheekw/Neurowatch/main/packaging/unraid/neurowatch.xml|https://raw.githubusercontent.com/ttheekw/unraid-templates/main/templates/neurowatch.xml"
+    "README.md|ttheekw/Neurowatch/main/packaging/unraid/neurowatch.xml|ttheekw/unraid-templates/main/neurowatch/neurowatch.xml"
+    "README.md|\`neurowatch/neurowatch.xml\`|\`templates/neurowatch.xml\`"
     "neurowatch.xml|blob/main/packaging/unraid/README.md|blob/main/unraid/README.md"
     "neurowatch.xml|<Support>https://github.com/ttheekw/Neurowatch/issues<|<Support>https://example.com/issues<"
     "neurowatch.xml|<WebUI>https://neurowatch.app</WebUI>|<WebUI>http://[IP]:8080/</WebUI>"
@@ -307,7 +335,7 @@ PY
 
 case "${1:-}" in
     --self-test) self_test ;;
-    -h|--help) sed -n '2,13p' "$0" ;;
+    -h|--help) sed -n '2,16p' "$0" ;;
     "") lint "$ROOT/packaging/unraid" ;;
     *) lint "$1" ;;
 esac

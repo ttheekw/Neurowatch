@@ -11,6 +11,13 @@ recorder. The image is the free edition, which records up to 16 cameras.
 | `neurowatch.xml` | The container template |
 | `ca_profile.xml` | The maintainer profile Community Applications shows for a template repository |
 
+These files are the source. They are copied to the template repository
+[ttheekw/unraid-templates](https://github.com/ttheekw/unraid-templates), which
+Community Applications reads: `ca_profile.xml` to its root and
+`neurowatch.xml` to `neurowatch/neurowatch.xml`. Change them here, then copy
+them there (see [Submitting to Community
+Applications](#submitting-to-community-applications)).
+
 ## Install the template
 
 NeuroWatch is not listed in Community Applications yet. Until it is, add the
@@ -24,6 +31,10 @@ template by hand once:
    wget -O /boot/config/plugins/dockerMan/templates-user/my-NeuroWatch.xml \
      https://raw.githubusercontent.com/ttheekw/Neurowatch/main/packaging/unraid/neurowatch.xml
    ```
+
+   This downloads the source copy from the NeuroWatch repository, which is
+   always the newest: the template repository holds the same file once it has
+   been copied there, and may lag behind.
 
 3. Create the two folders and give them to the user the container runs as,
    `nobody:users` (99:100). `/mnt/user/neurowatch` becomes a new share; choose
@@ -140,21 +151,35 @@ path in the template rather than using `storage set`.
 More about the images: [NeuroWatch in
 Docker](https://github.com/ttheekw/Neurowatch/blob/main/docs/docker.md).
 
-## Known limits
+## Time zone
 
-- **Time zone:** the container image has no time zone data, so the recorder
-  uses UTC whatever `TZ` Unraid passes (schedules and timestamps follow UTC).
+Unraid passes its own time zone (**Settings → Date and Time**) to the
+container as `TZ`, and `TZ` sets the recorder's time zone: recording schedules,
+the dates of the recording folders, exported videos' names and time stamps,
+alert messages and the times the `neurowatch-docker` commands print (`events`,
+`cloud status`) follow it. The image carries the time
+zone data for this. A `TZ` the data does not know (a misspelt name, for
+example) leaves the recorder on UTC. The recorder's own log (`docker logs`)
+keeps UTC times, marked with a `Z`.
 
 ## Submitting to Community Applications
 
 For the maintainer; the submission is done by the project owner.
 
-1. Community Applications scans a GitHub repository. It needs
-   `ca_profile.xml` at the **root** of that repository and one XML file per
-   app (`templates/` is the usual folder): copy `packaging/unraid/ca_profile.xml`
-   to the root and `packaging/unraid/neurowatch.xml` to `templates/`.
-2. Submit the repository at <https://ca.unraid.net/submit> (new submission,
-   then validate and scan).
-3. Point `<TemplateURL>` in the copied template at the submitted file's raw
-   URL. In this repository it points at `packaging/unraid/neurowatch.xml`
-   here and may need updating to the submitted location.
+Community Applications scans a public GitHub repository with
+`ca_profile.xml` at its **root** and one XML file per app in a folder. For
+NeuroWatch that is [ttheekw/unraid-templates](https://github.com/ttheekw/unraid-templates):
+
+```
+ca_profile.xml              ← packaging/unraid/ca_profile.xml
+neurowatch/neurowatch.xml   ← packaging/unraid/neurowatch.xml
+```
+
+1. Check the files here: `scripts/unraid_lint.sh`.
+2. Copy them to the template repository as above, unchanged, and push to its
+   `main` branch. The template's `<TemplateURL>` already names that copy
+   (`https://raw.githubusercontent.com/ttheekw/unraid-templates/main/neurowatch/neurowatch.xml`).
+3. The first time, submit the template repository at
+   <https://ca.unraid.net/submit> (new submission, then validate and scan).
+   Later changes need only steps 1 and 2: Community Applications scans the
+   repository again by itself.

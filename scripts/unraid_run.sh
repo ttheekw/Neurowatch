@@ -11,7 +11,9 @@
 #                            says, and check that the recorder (the nw-backend
 #                            process) has that group and can open it, and that
 #                            uid 99 cannot open it without --group-add
-#   --tz ZONE                Unraid's time zone (default Europe/Berlin)
+#   --tz ZONE                Unraid's time zone (default Europe/Berlin); the
+#                            container's offset and printed times must match
+#                            the host's for that zone
 #   --keep                   leave the container and folders for a look
 # NW_UNRAID_VOLUME_SUFFIX adds a suffix to each -v (e.g. ":Z" on SELinux hosts).
 # The folders are given to 99:100 (nobody:users), as the README's setup does;
@@ -22,7 +24,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEMPLATE="$ROOT/packaging/unraid/neurowatch.xml"
 SUFFIX="${NW_UNRAID_VOLUME_SUFFIX:-}"
 
-usage() { sed -n '2,18p' "$0" >&2; exit 2; }
+usage() { sed -n '2,20p' "$0" >&2; exit 2; }
 
 # The template as `run` arguments, NUL-separated: like Unraid's xmlToCommand
 # (name, network, the variables and labels it adds, folders, Extra Parameters,
@@ -154,6 +156,9 @@ run_test() {
     if [[ -n "$NODE" ]]; then
         [[ -c "$NODE" ]] || { echo "$NODE is not a character device" >&2; exit 2; }
     fi
+    # The TZ check compares with the host's offset for the zone.
+    [[ -f "${TZDIR:-/usr/share/zoneinfo}/$TZ_ZONE" ]] \
+        || { echo "this host has no time zone data for $TZ_ZONE (install tzdata)" >&2; exit 2; }
 
     engine image inspect "$IMAGE" >/dev/null 2>&1 || engine pull "$IMAGE"
     echo "Image: $IMAGE, engine: $ENGINE"
@@ -261,19 +266,44 @@ print("version", status.get("version"), "edition", status.get("edition"))
         fail "restart policy: $policy"
     fi
 
-    # Unraid passes its time zone as TZ. The image has no time zone data, so
-    # glibc keeps UTC (and prints a made-up zone name); the README's "Known
-    # limits" says so. Compare the offset with the host's and with that note.
+    # Unraid passes its time zone as TZ; the image's time zone data makes it
+    # the recorder's (README: Time zone). The container's UTC offset for the
+    # zone must be the host's, from the zone's data in the image (without it
+    # glibc silently keeps UTC).
     local offset expected zoneinfo
     offset="$(as_nobody date +%z 2>&1 || true)"
     expected="$(TZ="$TZ_ZONE" date +%z)"
-    zoneinfo="$(as_nobody sh -c "test -e '/usr/share/zoneinfo/$TZ_ZONE' && echo yes || echo no")"
-    if [[ "$zoneinfo" == no && "$offset" == +0000 ]]; then
-        pass "TZ=$TZ_ZONE: no time zone data in the image, the recorder uses UTC (README: Known limits)"
-    elif [[ "$offset" == "$expected" && "$zoneinfo" == yes ]]; then
-        warn "TZ=$TZ_ZONE gives $offset as on the host: the image has time zone data now; update the README's Known limits"
+    # shellcheck disable=SC2016  # $1 is the container shell's argument
+    zoneinfo="$(as_nobody sh -c 'test -f "/usr/share/zoneinfo/$1" && echo yes || echo no' sh "$TZ_ZONE" 2>&1 || true)"
+    if [[ "$zoneinfo" == yes && "$offset" == "$expected" ]]; then
+        pass "TZ=$TZ_ZONE: the container's UTC offset is $offset, as on the host, from the image's time zone data"
     else
         fail "TZ=$TZ_ZONE gives UTC offset $offset in the container, the host $expected (time zone data in the image: $zoneinfo)"
+    fi
+    if [[ "$expected" == +0000 ]]; then
+        warn "$TZ_ZONE is at UTC now: this run cannot tell the zone from UTC (try --tz Asia/Tokyo)"
+    fi
+    # The times the recorder's commands print (events, cloud status) are local
+    # times: the stamp on `cloud status` must fall between the host's clock in
+    # the zone just before and just after it.
+    local before after stamp
+    before="$(TZ="$TZ_ZONE" date '+%Y-%m-%d %H:%M:%S')"
+    out="$(as_nobody neurowatch-docker cloud status 2>&1 || true)"
+    after="$(TZ="$TZ_ZONE" date '+%Y-%m-%d %H:%M:%S')"
+    stamp="$(grep -m1 -oE '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}' <<<"$out" || true)"
+    if [[ -z "$stamp" ]]; then
+        fail "cloud status printed no time stamp: $out"
+    elif [[ ! "$stamp" < "$before" && ! "$stamp" > "$after" ]]; then
+        pass "cloud status is stamped $stamp, the time in $TZ_ZONE (host: $before to $after)"
+    else
+        fail "cloud status is stamped $stamp, not the time in $TZ_ZONE (host: $before to $after; UTC: $(date -u '+%H:%M:%S'))"
+    fi
+    # The cloud inventory reads /etc/localtime, not TZ: the image has none, so
+    # a recorder in a container reports no zone rather than Etc/UTC beside a TZ.
+    if as_nobody test -e /etc/localtime; then
+        warn "the image has /etc/localtime ($(as_nobody readlink /etc/localtime 2>&1 || true)): the cloud inventory reports that zone whatever TZ says"
+    else
+        pass "no /etc/localtime in the image (the cloud inventory reports no zone)"
     fi
 
     if [[ -n "$NODE" ]]; then

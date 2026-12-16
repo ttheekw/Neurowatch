@@ -532,10 +532,11 @@ docker run -d --name neurowatch-gui --network host \
 
 Closing the window stops the container and recording, so use the headless image to record around the clock.
 
-**Graphics card and sound.** Add these options to either command, before the image name:
+**Graphics card, sound and time zone.** Add these options to either command, before the image name:
 
 | For | Add | Needs on the computer |
 |---|---|---|
+| Your time zone (recording schedules, folder dates and the times commands print; otherwise UTC) | `-e TZ=Europe/Berlin` (your zone's name) | Nothing |
 | Intel or AMD graphics (VA-API) | `--device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)"` | The graphics driver (included with Linux) |
 | NVIDIA graphics (NVDEC) | `--gpus all` | The NVIDIA driver and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) |
 | Camera sound through your speakers (window only) | `-v "$XDG_RUNTIME_DIR/pulse/native:/run/host/pulse" -e PULSE_SERVER=unix:/run/host/pulse` | PulseAudio or PipeWire (most desktops); check that `$XDG_RUNTIME_DIR/pulse/native` exists first |
