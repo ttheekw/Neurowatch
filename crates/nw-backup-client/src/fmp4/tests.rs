@@ -1,6 +1,6 @@
 use super::*;
 
-fn unhex(text: &str) -> Vec<u8> {
+pub(crate) fn unhex(text: &str) -> Vec<u8> {
     (0..text.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
@@ -8,16 +8,16 @@ fn unhex(text: &str) -> Vec<u8> {
 }
 
 // Parameter sets from x264 and x265 (High 1080p; Main 1080p).
-const H264_SPS: &str = "67640028acd940780227e5c044000003000400000300503c60c658";
-const H264_PPS: &str = "68ebe3cb22c0";
+pub(crate) const H264_SPS: &str = "67640028acd940780227e5c044000003000400000300503c60c658";
+pub(crate) const H264_PPS: &str = "68ebe3cb22c0";
 const H265_VPS: &str = "40010c01ffff016000000300900000030000030078959809";
 const H265_SPS: &str =
     "420101016000000300900000030000030078a003c08010e596566924caf0168080000003008000000504";
 const H265_PPS: &str = "4401c172b46240";
 /// AAC-LC, 48 kHz, stereo.
-const AAC_48K_STEREO: [u8; 2] = [0x11, 0x90];
+pub(crate) const AAC_48K_STEREO: [u8; 2] = [0x11, 0x90];
 
-fn annexb(nals: &[&[u8]]) -> Vec<u8> {
+pub(crate) fn annexb(nals: &[&[u8]]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     for (at, nal) in nals.iter().enumerate() {
         // Both start code lengths, as cameras mix them.
@@ -32,7 +32,7 @@ fn annexb(nals: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-fn h264_keyframe(slice: &[u8]) -> Vec<u8> {
+pub(crate) fn h264_keyframe(slice: &[u8]) -> Vec<u8> {
     annexb(&[&[0x09, 0xf0], &unhex(H264_SPS), &unhex(H264_PPS), slice])
 }
 
@@ -42,15 +42,15 @@ fn h264_config() -> VideoConfig {
 
 /// A parsed box: its type and body (after the 8-byte header).
 #[derive(Debug, Clone, Copy)]
-struct Bx<'a> {
-    kind: [u8; 4],
-    body: &'a [u8],
+pub(crate) struct Bx<'a> {
+    pub(crate) kind: [u8; 4],
+    pub(crate) body: &'a [u8],
     /// Its offset in what was parsed.
-    at: usize,
+    pub(crate) at: usize,
 }
 
 /// The boxes `data` is made of; they must cover it exactly.
-fn boxes(data: &[u8]) -> Vec<Bx<'_>> {
+pub(crate) fn boxes(data: &[u8]) -> Vec<Bx<'_>> {
     let mut out = Vec::new();
     let mut at = 0;
     while at < data.len() {
@@ -68,13 +68,13 @@ fn boxes(data: &[u8]) -> Vec<Bx<'_>> {
     out
 }
 
-fn kinds(list: &[Bx<'_>]) -> Vec<String> {
+pub(crate) fn kinds(list: &[Bx<'_>]) -> Vec<String> {
     list.iter()
         .map(|b| String::from_utf8_lossy(&b.kind).into_owned())
         .collect()
 }
 
-fn child<'a>(data: &'a [u8], kind: &[u8; 4]) -> &'a [u8] {
+pub(crate) fn child<'a>(data: &'a [u8], kind: &[u8; 4]) -> &'a [u8] {
     boxes(data)
         .into_iter()
         .find(|b| &b.kind == kind)
@@ -82,7 +82,7 @@ fn child<'a>(data: &'a [u8], kind: &[u8; 4]) -> &'a [u8] {
         .body
 }
 
-fn all<'a>(data: &'a [u8], kind: &[u8; 4]) -> Vec<&'a [u8]> {
+pub(crate) fn all<'a>(data: &'a [u8], kind: &[u8; 4]) -> Vec<&'a [u8]> {
     boxes(data)
         .into_iter()
         .filter(|b| &b.kind == kind)
@@ -95,11 +95,11 @@ fn path<'a>(data: &'a [u8], path: &[&[u8; 4]]) -> &'a [u8] {
     path.iter().fold(data, |data, kind| child(data, kind))
 }
 
-fn be32(data: &[u8], at: usize) -> u32 {
+pub(crate) fn be32(data: &[u8], at: usize) -> u32 {
     u32::from_be_bytes(data[at..at + 4].try_into().unwrap())
 }
 
-fn be64(data: &[u8], at: usize) -> u64 {
+pub(crate) fn be64(data: &[u8], at: usize) -> u64 {
     u64::from_be_bytes(data[at..at + 8].try_into().unwrap())
 }
 
@@ -112,20 +112,20 @@ fn sample_entry(stsd: &[u8]) -> Bx<'_> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct TrunSample {
-    duration: u32,
-    size: u32,
-    flags: Option<u32>,
-    offset: Option<i32>,
+pub(crate) struct TrunSample {
+    pub(crate) duration: u32,
+    pub(crate) size: u32,
+    pub(crate) flags: Option<u32>,
+    pub(crate) offset: Option<i32>,
 }
 
-struct Trun {
-    version: u8,
-    data_offset: i32,
-    samples: Vec<TrunSample>,
+pub(crate) struct Trun {
+    pub(crate) version: u8,
+    pub(crate) data_offset: i32,
+    pub(crate) samples: Vec<TrunSample>,
 }
 
-fn trun(body: &[u8]) -> Trun {
+pub(crate) fn trun(body: &[u8]) -> Trun {
     let flags = be32(body, 0) & 0x00ff_ffff;
     let count = be32(body, 4) as usize;
     assert!(flags & TRUN_DATA_OFFSET != 0);
@@ -158,7 +158,7 @@ fn trun(body: &[u8]) -> Trun {
 }
 
 /// (track id, base decode time, run) of each traf in a moof body.
-fn trafs(moof: &[u8]) -> Vec<(u32, u64, Trun)> {
+pub(crate) fn trafs(moof: &[u8]) -> Vec<(u32, u64, Trun)> {
     all(moof, b"traf")
         .into_iter()
         .map(|traf| {
@@ -177,7 +177,7 @@ fn trafs(moof: &[u8]) -> Vec<(u32, u64, Trun)> {
 /// An access unit around `slice`. A NAL unit never ends in a zero byte
 /// (H.264 and H.265 NAL unit semantics): zeros after one belong to the byte
 /// stream and are not part of the sample.
-fn video_unit(slice: &[u8], keyframe: bool) -> Vec<u8> {
+pub(crate) fn video_unit(slice: &[u8], keyframe: bool) -> Vec<u8> {
     assert_ne!(slice.last(), Some(&0), "NAL units end in a non-zero byte");
     if keyframe {
         h264_keyframe(slice)
@@ -190,10 +190,27 @@ const MS: u64 = 1_000_000;
 /// Where the test streams' clocks start.
 const BASE: u64 = 10_000 * MS;
 
+/// A keyframe decoded at `dts` and shown at `pts`.
+fn keyframe_at(access_unit: &[u8], dts_ns: u64, pts_ns: u64) -> VideoSample<'_> {
+    VideoSample {
+        access_unit,
+        dts_ns,
+        pts_ns,
+        keyframe: true,
+    }
+}
+
+/// A writer that started with an H.264 keyframe decoded and shown at `BASE`.
+fn h264_writer(audio: Option<AudioConfig>) -> (Fmp4Writer, Vec<u8>) {
+    let key = h264_keyframe(&[0x65, 0x88, 0x84]);
+    Fmp4Writer::new(h264_config(), audio, &keyframe_at(&key, BASE, BASE)).unwrap()
+}
+
 #[test]
 fn h264_header_has_the_movie_tracks_and_avcc() {
     let audio = AudioConfig::from_audio_specific_config(&AAC_48K_STEREO).unwrap();
-    let (writer, header) = Fmp4Writer::new(h264_config(), Some(audio));
+    let (writer, header) = h264_writer(Some(audio));
+    // The first picture waits for the next one.
     assert_eq!(writer.position(), header.len() as u64);
     let top = boxes(&header);
     assert_eq!(kinds(&top), ["ftyp", "moov"]);
@@ -202,6 +219,9 @@ fn h264_header_has_the_movie_tracks_and_avcc() {
     assert_eq!(kinds(&boxes(moov)), ["mvhd", "trak", "trak", "mvex"]);
     assert_eq!(be32(child(moov, b"mvhd"), 4 + 92), 3, "next_track_ID");
     let traks = all(moov, b"trak");
+    // No edit list: the keyframe is decoded when it is shown.
+    assert_eq!(kinds(&boxes(traks[0])), ["tkhd", "mdia"]);
+    assert_eq!(kinds(&boxes(traks[1])), ["tkhd", "mdia"]);
     // Video: track 1, 1920x1080 in 16.16, 90 kHz.
     let tkhd = child(traks[0], b"tkhd");
     assert_eq!(be32(tkhd, 12), 1);
@@ -294,7 +314,7 @@ fn h265_header_has_hvcc_with_complete_arrays() {
     ]);
     let config = VideoConfig::from_access_unit(Codec::H265, &keyframe).unwrap();
     assert_eq!((config.width(), config.height()), (1920, 1080));
-    let (_, header) = Fmp4Writer::new(config, None);
+    let (_, header) = Fmp4Writer::new(config, None, &keyframe_at(&keyframe, BASE, BASE)).unwrap();
     let moov = child(&header, b"moov");
     assert_eq!(kinds(&boxes(moov)), ["mvhd", "trak", "mvex"]);
     let stsd = path(moov, &[b"trak", b"mdia", b"minf", b"stbl", b"stsd"]);
@@ -464,20 +484,38 @@ fn b_frame_stream() -> Vec<(u64, u64, bool)> {
 }
 
 #[test]
-fn b_frames_get_signed_composition_offsets_and_the_keyframe_starts_at_zero() {
-    let (mut writer, _) = Fmp4Writer::new(h264_config(), None);
-    for (at, (dts, pts, keyframe)) in b_frame_stream().into_iter().enumerate() {
-        let tag = at as u8 + 1;
-        let unit = video_unit(&[if keyframe { 0x65 } else { 0x41 }, tag], keyframe);
+fn b_frames_get_composition_offsets_and_an_edit_list_shows_the_keyframe_at_zero() {
+    let stream = b_frame_stream();
+    let units: Vec<Vec<u8>> = stream
+        .iter()
+        .enumerate()
+        .map(|(at, &(_, _, keyframe))| {
+            let tag = at as u8 + 1;
+            video_unit(&[if keyframe { 0x65 } else { 0x41 }, tag], keyframe)
+        })
+        .collect();
+    let (dts, pts, _) = stream[0];
+    let (mut writer, header) =
+        Fmp4Writer::new(h264_config(), None, &keyframe_at(&units[0], dts, pts)).unwrap();
+    for (unit, &(dts, pts, keyframe)) in units.iter().zip(&stream).skip(1) {
         writer
             .push_video(&VideoSample {
-                access_unit: &unit,
+                access_unit: unit,
                 dts_ns: dts,
                 pts_ns: pts,
                 keyframe,
             })
             .unwrap();
     }
+    // The keyframe is shown two pictures after it is decoded: the video's
+    // one edit starts its media there and lasts to its end.
+    let elst = path(&header, &[b"moov", b"trak", b"edts", b"elst"]);
+    assert_eq!(elst.len(), 4 + 4 + 12);
+    assert_eq!((elst[0], be32(elst, 4)), (0, 1), "version 0, one entry");
+    assert_eq!(be32(elst, 8), 0, "segment_duration: to the end");
+    assert_eq!(be32(elst, 12), 7200, "media_time");
+    assert_eq!(be32(elst, 16), 0x0001_0000, "media rate 1");
+    let media_time = 7200;
     let first = writer.fragment();
     assert_eq!(writer.fragment(), Vec::<u8>::new(), "nothing new");
     let last = writer.finish();
@@ -489,10 +527,22 @@ fn b_frames_get_signed_composition_offsets_and_the_keyframe_starts_at_zero() {
     assert_eq!(runs.len(), 1);
     let (track, base, run) = &runs[0];
     assert_eq!((*track, *base, run.version), (1, 0, 1));
-    // The newest picture (B5) waits for the next fragment.
+    // The newest picture (B5) waits for the next fragment. Offsets are PTS
+    // less DTS, never negative (ffmpeg would show the video late for those).
     let offsets: Vec<i32> = run.samples.iter().map(|s| s.offset.unwrap()).collect();
-    assert_eq!(offsets, [0, 7200, -3600, -3600, 7200, -3600]);
+    assert_eq!(offsets, [7200, 14_400, 3600, 3600, 14_400, 3600]);
     assert!(run.samples.iter().all(|s| s.duration == 3600));
+    // After the edit, each picture is shown at its PTS less the keyframe's.
+    let shown: Vec<i64> = (0..)
+        .zip(&offsets)
+        .map(|(at, &offset)| at * 3600 + i64::from(offset) - media_time)
+        .collect();
+    let expected: Vec<i64> = stream[..6]
+        .iter()
+        .map(|&(_, pts, _)| (pts - stream[0].1) as i64 / 1000 * 90 / 1000)
+        .collect();
+    assert_eq!(shown, expected);
+    assert_eq!(shown, [0, 10_800, 3600, 7200, 21_600, 14_400]);
     let flags: Vec<u32> = run.samples.iter().map(|s| s.flags.unwrap()).collect();
     assert_eq!(flags[0], SYNC_SAMPLE);
     assert!(flags[1..].iter().all(|&f| f == NON_SYNC_SAMPLE));
@@ -517,7 +567,7 @@ fn b_frames_get_signed_composition_offsets_and_the_keyframe_starts_at_zero() {
             duration: 3600,
             size: 6,
             flags: Some(NON_SYNC_SAMPLE),
-            offset: Some(-3600),
+            offset: Some(3600),
         }]
     );
     assert_eq!(&last_boxes[1].body[4..], &[0x41, 7]);
@@ -534,14 +584,19 @@ fn pictures_are_refused_without_changing_anything() {
             keyframe,
         }
     }
-    let (mut writer, _) = Fmp4Writer::new(h264_config(), None);
     let delta = video_unit(&[0x41, 1], false);
     let key = video_unit(&[0x65, 1], true);
     assert_eq!(
-        writer.push_video(&sample(&delta, BASE, false)),
-        Err(Mp4Error::NotKeyframe)
+        Fmp4Writer::new(h264_config(), None, &sample(&delta, BASE, false)).unwrap_err(),
+        Mp4Error::NotKeyframe
     );
-    writer.push_video(&sample(&key, BASE, true)).unwrap();
+    // A keyframe shown 14 hours after it is decoded: no edit list holds that.
+    let late = keyframe_at(&key, BASE, BASE + 14 * 3600 * 1000 * MS);
+    assert_eq!(
+        Fmp4Writer::new(h264_config(), None, &late).unwrap_err(),
+        Mp4Error::TimeOutOfRange
+    );
+    let (mut writer, _) = Fmp4Writer::new(h264_config(), None, &sample(&key, BASE, true)).unwrap();
     for dts in [BASE, BASE - MS] {
         assert_eq!(
             writer.push_video(&sample(&delta, dts, false)),
@@ -575,18 +630,14 @@ fn pictures_are_refused_without_changing_anything() {
 
 #[test]
 fn a_fragment_has_a_size_limit() {
-    let (mut writer, _) = Fmp4Writer::new(h264_config(), None);
     let mut big = h264_keyframe(&[0x65]);
     big.resize(big.len() + MAX_FRAGMENT_BYTES / 2, 0x11);
+    let (mut writer, _) =
+        Fmp4Writer::new(h264_config(), None, &keyframe_at(&big, BASE, BASE)).unwrap();
     let push = |writer: &mut Fmp4Writer, at: u64| {
-        writer.push_video(&VideoSample {
-            access_unit: &big,
-            dts_ns: BASE + at * 40 * MS,
-            pts_ns: BASE + at * 40 * MS,
-            keyframe: true,
-        })
+        let time = BASE + at * 40 * MS;
+        writer.push_video(&keyframe_at(&big, time, time))
     };
-    push(&mut writer, 0).unwrap();
     assert_eq!(push(&mut writer, 1), Err(Mp4Error::FragmentFull));
     assert_eq!(writer.fragment(), Vec::<u8>::new(), "the one picture waits");
     assert_eq!(push(&mut writer, 1), Err(Mp4Error::FragmentFull));
@@ -598,23 +649,19 @@ fn a_fragment_has_a_size_limit() {
 #[test]
 fn sound_frames_are_back_to_back_from_the_first_picture() {
     let audio = AudioConfig::from_audio_specific_config(&AAC_48K_STEREO).unwrap();
-    let (mut writer, _) = Fmp4Writer::new(h264_config(), Some(audio));
     let frame_ns = 1024 * 1_000_000_000 / 48_000;
-    assert_eq!(writer.push_audio(&[1], BASE), Err(Mp4Error::BeforeStart));
     let key = h264_keyframe(&[0x65, 1]);
-    writer
-        .push_video(&VideoSample {
-            access_unit: &key,
-            dts_ns: BASE,
-            pts_ns: BASE + 80 * MS,
-            keyframe: true,
-        })
-        .unwrap();
-    // Sound is timed against the keyframe's presentation time.
-    assert_eq!(
-        writer.push_audio(&[1], BASE + 79 * MS),
-        Err(Mp4Error::BeforeStart)
-    );
+    let (mut writer, _) = Fmp4Writer::new(
+        h264_config(),
+        Some(audio),
+        &keyframe_at(&key, BASE, BASE + 80 * MS),
+    )
+    .unwrap();
+    // Sound is timed against the keyframe's presentation time (where the
+    // video's edit list puts it), not its decoding time.
+    for early in [BASE, BASE + 79 * MS] {
+        assert_eq!(writer.push_audio(&[1], early), Err(Mp4Error::BeforeStart));
+    }
     assert_eq!(
         writer.push_audio(&[], BASE + 90 * MS),
         Err(Mp4Error::EmptySample)
@@ -675,19 +722,24 @@ fn sound_frames_are_back_to_back_from_the_first_picture() {
 #[test]
 fn a_whole_file_parses_and_its_index_finds_every_keyframe() {
     let audio = AudioConfig::from_audio_specific_config(&AAC_48K_STEREO).unwrap();
-    let (mut writer, header) = Fmp4Writer::new(h264_config(), Some(audio));
+    let unit_of = |picture: u64, keyframe: bool| {
+        video_unit(
+            &[if keyframe { 0x65 } else { 0x41 }, picture as u8 + 1],
+            keyframe,
+        )
+    };
+    let first = unit_of(0, true);
+    let (mut writer, header) =
+        Fmp4Writer::new(h264_config(), Some(audio), &keyframe_at(&first, BASE, BASE)).unwrap();
     let mut file = header;
     let frame_ns = 1024 * 1_000_000_000 / 48_000;
     let mut sound_at = 0;
     // 3 s at 25 pictures a second, a keyframe every second; a fragment
     // after each keyframe and halfway through each second.
-    for picture in 0..75u64 {
+    for picture in 1..75u64 {
         let keyframe = picture.is_multiple_of(25);
         let time = BASE + picture * 40 * MS;
-        let unit = video_unit(
-            &[if keyframe { 0x65 } else { 0x41 }, picture as u8 + 1],
-            keyframe,
-        );
+        let unit = unit_of(picture, keyframe);
         writer
             .push_video(&VideoSample {
                 access_unit: &unit,
@@ -787,7 +839,7 @@ fn free_boxes_pad_to_a_multiple() {
     let free = free_box(8).unwrap();
     assert_eq!(free, [0, 0, 0, 8, b'f', b'r', b'e', b'e']);
     assert_eq!(kinds(&boxes(&free_box(100).unwrap())), ["free"]);
-    let (mut writer, header) = Fmp4Writer::new(h264_config(), None);
+    let (mut writer, header) = h264_writer(None);
     let mut file = header;
     // Too little room for a box: padding runs on to the following multiple.
     let tight = writer.position() + 3;

@@ -5,7 +5,7 @@
 //! before the cut. Layout:
 //!
 //! ```text
-//! ftyp moov (mvhd, trak video [, trak sound], mvex)  ← Fmp4Writer::new
+//! ftyp moov (mvhd, trak video [, trak sound], mvex)  ← Fmp4Writer::new (with the first picture)
 //! moof mdat                                         ← each fragment()
 //! free                                              ← pad_to_multiple(), when asked
 //! moof mdat mfra (tfra per track, mfro)             ← finish()
@@ -16,11 +16,19 @@
 //! is AAC (`mp4a`/`esds`) from raw frames and their AudioSpecificConfig.
 //!
 //! Times: every time given to the writer is in nanoseconds on one timeline
-//! shared by video and sound. The first picture must be a keyframe; it is
-//! presented at 0. Video decoding times count from its DTS (90 kHz), and
-//! B-frames get signed composition offsets (`trun` version 1), so no edit list
-//! is needed. Sound times count from that keyframe's PTS, in samples, kept
-//! back to back unless a frame arrives more than half a frame late (a gap).
+//! shared by video and sound. The first picture must be a keyframe; players
+//! present it at 0. Video decoding times count from its DTS (90 kHz), and each
+//! picture's composition offset is its PTS less its DTS, never negative in a
+//! valid stream, so the keyframe's composition time is its own PTS less DTS.
+//! The video track's edit list starts there (`elst` media time; no edit list
+//! when that is 0), which presents the keyframe at 0. Sound times count from
+//! that keyframe's PTS, in samples, kept back to back unless a frame arrives
+//! more than half a frame late (a gap).
+//!
+//! Not negative offsets with the keyframe at 0 and no edit list: valid too,
+//! but ffmpeg presents such a track later by its most negative offset (one or
+//! two pictures with B-frames) and the sound track not, so the sound plays
+//! ahead of the pictures.
 //!
 //! Pure: no I/O. The caller decides when a fragment ends and seals the bytes.
 use nw_backup_protocol::{messages::Codec, sps};
@@ -316,10 +324,14 @@ pub struct VideoSample<'a> {
     pub keyframe: bool,
 }
 
+/// The file's first picture (a keyframe).
 #[derive(Debug, Clone, Copy)]
 struct Origin {
     dts_ns: u64,
     pts_ns: u64,
+    /// Its composition time (PTS less DTS, in ticks, at least 0): where the
+    /// video's edit list starts.
+    delay: u32,
 }
 
 #[derive(Debug)]
@@ -360,7 +372,8 @@ struct AudioTrack {
 
 /// Writes one fragmented MP4 file, a piece at a time.
 ///
-/// [`new`](Self::new) gives the header; [`fragment`](Self::fragment) writes
+/// [`new`](Self::new) takes the first picture and gives the header;
+/// [`fragment`](Self::fragment) writes
 /// what was pushed since the last call as one `moof`+`mdat` (call it after
 /// pushing a keyframe, or about once a second); [`finish`](Self::finish)
 /// writes the rest and the seek index. The newest picture waits for the next
@@ -369,7 +382,7 @@ struct AudioTrack {
 #[derive(Debug)]
 pub struct Fmp4Writer {
     video: VideoConfig,
-    origin: Option<Origin>,
+    origin: Origin,
     /// Pictures whose duration is known.
     pending: Vec<Sample>,
     /// The newest picture.
@@ -383,12 +396,33 @@ pub struct Fmp4Writer {
 }
 
 impl Fmp4Writer {
-    /// A writer and the file's header (`ftyp` and `moov`).
-    pub fn new(video: VideoConfig, audio: Option<AudioConfig>) -> (Self, Vec<u8>) {
-        let header = init_segment(&video, audio.as_ref());
-        let writer = Self {
+    /// A writer with the file's first picture, which must be a keyframe, and
+    /// the file's header (`ftyp` and `moov`; the video's edit list depends on
+    /// that keyframe's times). Refused like [`push_video`](Self::push_video),
+    /// or with [`Mp4Error::NotKeyframe`].
+    pub fn new(
+        video: VideoConfig,
+        audio: Option<AudioConfig>,
+        first: &VideoSample<'_>,
+    ) -> Result<(Self, Vec<u8>), Mp4Error> {
+        if !first.keyframe {
+            return Err(Mp4Error::NotKeyframe);
+        }
+        // A keyframe shown before it is decoded is no valid stream: no edit
+        // then, and its offset is negative.
+        let delay = ticks(since(first.pts_ns, first.dts_ns), VIDEO_TIMESCALE).max(0);
+        let delay = i32::try_from(delay)
+            .ok()
+            .and_then(|delay| u32::try_from(delay).ok())
+            .ok_or(Mp4Error::TimeOutOfRange)?;
+        let header = init_segment(&video, audio.as_ref(), delay);
+        let mut writer = Self {
             video,
-            origin: None,
+            origin: Origin {
+                dts_ns: first.dts_ns,
+                pts_ns: first.pts_ns,
+                delay,
+            },
             pending: Vec::new(),
             held: None,
             last_duration: DEFAULT_FRAME_TICKS,
@@ -403,7 +437,8 @@ impl Fmp4Writer {
             sequence: 0,
             position: header.len() as u64,
         };
-        (writer, header)
+        writer.push_video(first)?;
+        Ok((writer, header))
     }
 
     /// Bytes handed out so far.
@@ -418,16 +453,12 @@ impl Fmp4Writer {
     /// Add a picture; decoding times must increase. Nothing changes when it
     /// is refused.
     pub fn push_video(&mut self, sample: &VideoSample<'_>) -> Result<(), Mp4Error> {
-        let origin = match self.origin {
-            Some(origin) => origin,
-            None if sample.keyframe => Origin {
-                dts_ns: sample.dts_ns,
-                pts_ns: sample.pts_ns,
-            },
-            None => return Err(Mp4Error::NotKeyframe),
-        };
+        let origin = self.origin;
         let decode = ticks(since(sample.dts_ns, origin.dts_ns), VIDEO_TIMESCALE);
-        let presentation = ticks(since(sample.pts_ns, origin.pts_ns), VIDEO_TIMESCALE);
+        // On the media timeline, where the edit list puts the first keyframe
+        // (its PTS) at the start of the presentation.
+        let presentation =
+            ticks(since(sample.pts_ns, origin.pts_ns), VIDEO_TIMESCALE) + i128::from(origin.delay);
         let decode = u64::try_from(decode).map_err(|_| Mp4Error::TimeWentBack)?;
         let held_duration = match &self.held {
             Some(held) if decode <= held.decode => return Err(Mp4Error::TimeWentBack),
@@ -447,7 +478,6 @@ impl Fmp4Writer {
             self.last_duration = duration;
             self.pending.push(held);
         }
-        self.origin = Some(origin);
         self.pending_bytes += data.len();
         self.held = Some(Sample {
             data,
@@ -462,7 +492,7 @@ impl Fmp4Writer {
     /// Add one raw AAC frame (no ADTS header) that starts at `time_ns`.
     pub fn push_audio(&mut self, frame: &[u8], time_ns: u64) -> Result<(), Mp4Error> {
         let audio = self.audio.as_mut().ok_or(Mp4Error::NoAudioTrack)?;
-        let origin = self.origin.ok_or(Mp4Error::BeforeStart)?;
+        let origin = self.origin;
         if frame.is_empty() {
             return Err(Mp4Error::EmptySample);
         }
@@ -705,7 +735,8 @@ fn set_durations(samples: &mut [Sample], last: u32) {
     }
 }
 
-fn init_segment(video: &VideoConfig, audio: Option<&AudioConfig>) -> Vec<u8> {
+/// The header; `delay`: where the video's edit list starts its media.
+fn init_segment(video: &VideoConfig, audio: Option<&AudioConfig>, delay: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(1024);
     put_box(&mut out, b"ftyp", |out| {
         out.extend_from_slice(b"iso6");
@@ -728,7 +759,7 @@ fn init_segment(video: &VideoConfig, audio: Option<&AudioConfig>) -> Vec<u8> {
             out.put_zeros(24); // pre_defined
             out.put_u32(next_track);
         });
-        put_box(out, b"trak", |out| video_trak(out, video));
+        put_box(out, b"trak", |out| video_trak(out, video, delay));
         if let Some(audio) = audio {
             put_box(out, b"trak", |out| audio_trak(out, audio));
         }
@@ -742,12 +773,15 @@ fn init_segment(video: &VideoConfig, audio: Option<&AudioConfig>) -> Vec<u8> {
     out
 }
 
-fn video_trak(out: &mut Vec<u8>, video: &VideoConfig) {
+fn video_trak(out: &mut Vec<u8>, video: &VideoConfig, delay: u32) {
     let (width, height) = (
         u16::try_from(video.width).unwrap_or(u16::MAX),
         u16::try_from(video.height).unwrap_or(u16::MAX),
     );
     tkhd(out, VIDEO_TRACK, 0, (width, height));
+    if delay > 0 {
+        edts(out, delay);
+    }
     put_box(out, b"mdia", |out| {
         mdhd(out, VIDEO_TIMESCALE);
         hdlr(out, b"vide", b"VideoHandler");
@@ -821,6 +855,21 @@ fn tkhd(out: &mut Vec<u8>, track: u32, volume: u16, (width, height): (u16, u16))
         put_matrix(out);
         out.put_u32(u32::from(width) << 16);
         out.put_u32(u32::from(height) << 16);
+    });
+}
+
+/// One edit: the presentation starts at `media_time` (the track's ticks) of
+/// the media and runs to its end. Its duration is 0 because a fragmented
+/// file's length is not known when its header is written.
+fn edts(out: &mut Vec<u8>, media_time: u32) {
+    put_box(out, b"edts", |out| {
+        put_full_box(out, b"elst", 0, 0, |out| {
+            out.put_u32(1); // entry_count
+            out.put_u32(0); // segment_duration
+            out.put_u32(media_time); // media_time, below 2^31
+            out.put_u16(1); // media_rate 1.0
+            out.put_u16(0);
+        });
     });
 }
 
@@ -1074,5 +1123,6 @@ impl Put for Vec<u8> {
     }
 }
 
+/// Also the MP4 readers and test streams of `minute`'s tests.
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

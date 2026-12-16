@@ -19,12 +19,14 @@
     clippy::unimplemented
 )] // test code
 
-use std::path::Path;
-use std::process::Command;
+mod media;
 
+use media::{
+    adts_header_len, audio_specific_config, encode, ffmpeg, gstreamer_reads, ns, number,
+    packet_times, packets, path, picture_hashes, probe, relative, tools_for, Packet,
+};
 use nw_backup_client::fmp4::{AudioConfig, Fmp4Writer, Mp4Error, VideoConfig, VideoSample};
 use nw_backup_protocol::messages::Codec;
-use serde_json::Value;
 
 /// The sealing chunk size the padding lines fragments up with.
 const CHUNK_BYTES: u64 = 16 * 1024;
@@ -44,13 +46,7 @@ fn check(codec: Codec) {
         Codec::H264 => ("libx264", "h264", "avc1"),
         _ => ("libx265", "hevc", "hvc1"),
     };
-    if !runs("ffmpeg", "-version") || !runs("ffprobe", "-version") {
-        eprintln!("skipped: ffmpeg and ffprobe are needed to make and read the test stream");
-        return;
-    }
-    let encoders = run("ffmpeg", &["-hide_banner", "-encoders"]);
-    if !String::from_utf8_lossy(&encoders).contains(&format!(" {encoder} ")) {
-        eprintln!("skipped: this ffmpeg has no {encoder}");
+    if !tools_for(encoder) {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -83,17 +79,23 @@ fn check(codec: Codec) {
 
     // Every picture keeps its presentation time (relative to the first): the
     // B-frames' composition offsets are right.
-    let read = probe(
-        &output,
-        &["-select_streams", "v:0", "-show_entries", "packet=pts"],
-    );
-    let times: Vec<i64> = read["packets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| number(&p["pts"]))
-        .collect();
+    let times = packet_times(&output, "v:0");
     assert_eq!(relative(&times), relative(&written.source_pts));
+    // The first picture is shown at 0 (the edit list), and each sound frame
+    // where the source has it against that picture, within a sound frame
+    // (1024 samples): sound and pictures in sync.
+    assert_eq!(times[0], 0, "the first picture's presentation time");
+    let sound_times = packet_times(&output, "a:0");
+    assert_eq!(sound_times.len(), written.sound_pts.len());
+    let key_pts = written.source_pts[0];
+    for (out, source_pts) in sound_times.iter().zip(&written.sound_pts) {
+        let placed = *out as f64 / 48_000.0;
+        let captured = (source_pts - key_pts) as f64 / 90_000.0;
+        assert!(
+            (placed - captured).abs() <= 1024.0 / 48_000.0,
+            "sound at {captured:.4} s in the source is at {placed:.4} s"
+        );
+    }
 
     // Decoded, the pictures are the source's, and nothing fails to decode.
     let source_pictures = picture_hashes(&source);
@@ -116,102 +118,23 @@ fn check(codec: Codec) {
     gstreamer_reads(&output);
 }
 
-struct Packet {
-    video: bool,
-    pts: i64,
-    dts: i64,
-    keyframe: bool,
-    data: Vec<u8>,
-}
-
 struct Written {
     file: Vec<u8>,
     pictures: usize,
     sound_frames: usize,
     /// The pictures' source PTS, in decoding order (90 kHz, as in MPEG-TS).
     source_pts: Vec<i64>,
+    /// The written sound frames' source PTS, in order.
+    sound_pts: Vec<i64>,
 }
 
-/// Four seconds of a moving test picture and a tone.
-fn encode(encoder: &str, source: &Path) {
-    let mut args = vec![
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc2=size=320x240:rate=25",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=48000",
-        "-t",
-        "4",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:v",
-        encoder,
-    ];
-    if encoder == "libx264" {
-        // veryfast: ultrafast turns B-frames off.
-        args.extend([
-            "-preset",
-            "veryfast",
-            "-bf",
-            "2",
-            "-g",
-            "25",
-            "-sc_threshold",
-            "0",
-        ]);
-    } else {
-        args.extend([
-            "-preset",
-            "ultrafast",
-            "-x265-params",
-            "bframes=2:keyint=25:min-keyint=25:scenecut=0:log-level=error",
-        ]);
+fn sample(packet: &Packet) -> VideoSample<'_> {
+    VideoSample {
+        access_unit: &packet.data,
+        dts_ns: ns(packet.dts),
+        pts_ns: ns(packet.pts),
+        keyframe: packet.keyframe,
     }
-    args.extend([
-        "-c:a",
-        "aac",
-        "-b:a",
-        "64k",
-        "-ac",
-        "2",
-        "-f",
-        "mpegts",
-        "-y",
-        path(source),
-    ]);
-    ffmpeg(&args);
-}
-
-/// Each packet of the stream (one access unit or ADTS frame) with its bytes.
-fn packets(source: &Path) -> Vec<Packet> {
-    let list = probe(source, &["-show_packets", "-show_data"]);
-    let packets: Vec<Packet> = list["packets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| {
-            let size = number(&p["size"]) as usize;
-            Packet {
-                video: p["codec_type"] == "video",
-                pts: number(&p["pts"]),
-                dts: number(&p["dts"]),
-                keyframe: p["flags"].as_str().unwrap().starts_with('K'),
-                data: hexdump(p["data"].as_str().unwrap(), size),
-            }
-        })
-        .collect();
-    let decode_order: Vec<i64> = packets.iter().filter(|p| p.video).map(|p| p.dts).collect();
-    assert!(decode_order.windows(2).all(|w| w[0] < w[1]));
-    // There are B-frames: some pictures are shown before ones decoded earlier.
-    let shown: Vec<i64> = packets.iter().filter(|p| p.video).map(|p| p.pts).collect();
-    assert!(
-        shown.windows(2).any(|w| w[1] < w[0]),
-        "no B-frames in the source"
-    );
-    packets
 }
 
 /// Feed the packets to the writer: a fragment after each keyframe and every
@@ -224,24 +147,21 @@ fn write(codec: Codec, packets: &[Packet]) -> Written {
     let adts = &packets.iter().find(|p| !p.video).unwrap().data;
     let sound = AudioConfig::from_audio_specific_config(&audio_specific_config(adts)).unwrap();
     assert_eq!((sound.sample_rate(), sound.channels()), (48_000, 2));
-    let (mut writer, mut file) = Fmp4Writer::new(video, Some(sound));
+    let (mut writer, mut file) = Fmp4Writer::new(video, Some(sound), &sample(first)).unwrap();
     let mut written = Written {
         file: Vec::new(),
         pictures: 0,
         sound_frames: 0,
         source_pts: Vec::new(),
+        sound_pts: Vec::new(),
     };
     let (mut since_fragment, mut fragments) = (0, 0);
     for packet in packets {
         if packet.video {
-            writer
-                .push_video(&VideoSample {
-                    access_unit: &packet.data,
-                    dts_ns: ns(packet.dts),
-                    pts_ns: ns(packet.pts),
-                    keyframe: packet.keyframe,
-                })
-                .unwrap();
+            // The first picture started the file.
+            if !std::ptr::eq(packet, first) {
+                writer.push_video(&sample(packet)).unwrap();
+            }
             written.pictures += 1;
             written.source_pts.push(packet.pts);
             since_fragment += 1;
@@ -258,9 +178,12 @@ fn write(codec: Codec, packets: &[Packet]) -> Written {
                 }
             }
         } else {
-            let header = if packet.data[1] & 1 == 1 { 7 } else { 9 };
+            let header = adts_header_len(&packet.data);
             match writer.push_audio(&packet.data[header..], ns(packet.pts)) {
-                Ok(()) => written.sound_frames += 1,
+                Ok(()) => {
+                    written.sound_frames += 1;
+                    written.sound_pts.push(packet.pts);
+                }
                 // Sound from before the first picture is shown.
                 Err(Mp4Error::BeforeStart) => {}
                 Err(error) => panic!("sound at {}: {error}", packet.pts),
@@ -277,184 +200,4 @@ fn write(codec: Codec, packets: &[Packet]) -> Written {
     );
     written.file = file;
     written
-}
-
-/// The AudioSpecificConfig an ADTS header describes.
-fn audio_specific_config(adts: &[u8]) -> [u8; 2] {
-    assert_eq!((adts[0], adts[1] & 0xf0), (0xff, 0xf0), "ADTS sync word");
-    let object_type = ((adts[2] >> 6) & 3) + 1;
-    let rate_index = (adts[2] >> 2) & 0xf;
-    let channels = ((adts[2] & 1) << 2) | (adts[3] >> 6);
-    [
-        (object_type << 3) | (rate_index >> 1),
-        ((rate_index & 1) << 7) | (channels << 3),
-    ]
-}
-
-/// MPEG-TS 90 kHz ticks as nanoseconds.
-fn ns(ticks: i64) -> u64 {
-    u64::try_from(ticks).unwrap() * 100_000 / 9
-}
-
-fn relative(times: &[i64]) -> Vec<i64> {
-    times.iter().map(|t| t - times[0]).collect()
-}
-
-/// The decoded pictures' MD5s, in presentation order.
-fn picture_hashes(file: &Path) -> Vec<String> {
-    let text = ffmpeg(&[
-        "-i",
-        path(file),
-        "-map",
-        "0:v:0",
-        "-fps_mode",
-        "passthrough",
-        "-f",
-        "framemd5",
-        "-",
-    ]);
-    String::from_utf8(text)
-        .unwrap()
-        .lines()
-        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
-        .map(|line| line.rsplit(',').next().unwrap().trim().to_owned())
-        .collect()
-}
-
-/// qtdemux reads the header, every fragment and the index at the end; then,
-/// where this GStreamer has decoders, decodebin decodes both tracks.
-fn gstreamer_reads(file: &Path) {
-    if !runs("gst-launch-1.0", "--version") {
-        eprintln!("skipped: GStreamer (gst-launch-1.0) is not installed");
-        return;
-    }
-    let location = format!("location={}", file.display());
-    let location = location.as_str();
-    let demux = [
-        "filesrc",
-        location,
-        "!",
-        "qtdemux",
-        "name=d",
-        "d.video_0",
-        "!",
-        "queue",
-        "!",
-        "fakesink",
-        "d.audio_0",
-        "!",
-        "queue",
-        "!",
-        "fakesink",
-    ];
-    let output = Command::new("gst-launch-1.0").args(demux).output().unwrap();
-    assert!(
-        output.status.success(),
-        "qtdemux: {}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let decode = [
-        "filesrc",
-        location,
-        "!",
-        "decodebin",
-        "name=d",
-        "d.",
-        "!",
-        "queue",
-        "!",
-        "fakesink",
-        "d.",
-        "!",
-        "queue",
-        "!",
-        "fakesink",
-    ];
-    let output = Command::new("gst-launch-1.0")
-        .args(decode)
-        .output()
-        .unwrap();
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    if !output.status.success() && text.contains("missing a plug-in") {
-        eprintln!("skipped: this GStreamer cannot decode the file's codecs: {text}");
-        return;
-    }
-    assert!(output.status.success(), "decodebin: {text}");
-}
-
-/// The bytes of ffprobe's hex dump (`-show_data`): per line an offset, up to
-/// 16 bytes in hex, then the same as text.
-fn hexdump(dump: &str, size: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(size);
-    for line in dump.lines().filter(|line| !line.trim().is_empty()) {
-        let (_, rest) = line.split_once(": ").unwrap();
-        let count = (size - out.len()).min(16);
-        let digits: Vec<u8> = rest
-            .bytes()
-            .filter(|b| *b != b' ')
-            .take(count * 2)
-            .collect();
-        for pair in digits.chunks(2) {
-            out.push(u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap());
-        }
-    }
-    assert_eq!(out.len(), size, "hex dump length");
-    out
-}
-
-/// ffprobe writes some numbers as JSON strings.
-fn number(value: &Value) -> i64 {
-    value
-        .as_i64()
-        .or_else(|| value.as_str()?.parse().ok())
-        .unwrap_or_else(|| panic!("not a number: {value}"))
-}
-
-fn json(bytes: &[u8]) -> Value {
-    serde_json::from_slice(bytes).unwrap()
-}
-
-fn path(file: &Path) -> &str {
-    file.to_str().unwrap()
-}
-
-/// ffprobe's JSON about `file`, asked with `options`.
-fn probe(file: &Path, options: &[&str]) -> Value {
-    let mut args = vec!["-v", "error", "-of", "json"];
-    args.extend_from_slice(options);
-    args.push(path(file));
-    json(&run("ffprobe", &args))
-}
-
-/// ffmpeg, quiet unless something fails; its standard output.
-fn ffmpeg(args: &[&str]) -> Vec<u8> {
-    let mut all = vec!["-v", "error"];
-    all.extend_from_slice(args);
-    run("ffmpeg", &all)
-}
-
-fn runs(program: &str, arg: &str) -> bool {
-    Command::new(program)
-        .arg(arg)
-        .output()
-        .is_ok_and(|output| output.status.success())
-}
-
-/// Run a tool; its standard output. Fails the test when the tool fails.
-fn run(program: &str, args: &[&str]) -> Vec<u8> {
-    let output = Command::new(program)
-        .args(args)
-        .output()
-        .unwrap_or_else(|error| panic!("{program}: {error}"));
-    assert!(
-        output.status.success(),
-        "{program} {args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output.stdout
 }
