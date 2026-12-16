@@ -19,7 +19,9 @@ serde         = { workspace = true }
 serde_json    = { workspace = true }
 thiserror     = { workspace = true }
 base64        = "0.22"
-# Pinned like nw-analytics-sdk's for the workspace Rust 1.75 MSRV.
+# The exact version every workspace crate pins, so the lock file holds one
+# ed25519-dalek. The supported Rust is the workspace's `rust-version` (root
+# Cargo.toml).
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["alloc"] }
 # Sealed objects (`seal`): the versions nw-backend already uses.
 aes-gcm          = "0.10"

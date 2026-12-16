@@ -71,8 +71,8 @@ pub struct CameraGrant {
     /// 2026-11-08): the main stream while it fits `limits`, else the sub.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<String>,
-    /// The customer's X25519 public key (hex): stored footage is sealed to it,
-    /// and only the customer can open it.
+    /// An X25519 public key (hex), supplied by the portal: stored footage is
+    /// sealed to this public key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seal_key: Option<String>,
     /// The stream as it was when the plan was priced (2026-11-17): a stream
@@ -183,7 +183,8 @@ impl CameraGrant {
             .filter(|stream| GRANT_STREAMS.contains(stream))
     }
 
-    /// The customer's public key, when the grant has a well-formed one.
+    /// The public key stored footage is sealed to, when the grant has a
+    /// well-formed one.
     pub fn seal_key(&self) -> Option<[u8; 32]> {
         unhex(self.seal_key.as_deref()?)
     }

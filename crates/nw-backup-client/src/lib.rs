@@ -7,8 +7,11 @@
 //! the backlog after, renews the portal's ticket and reports [`Status`].
 //! Design: `docs/plans/2026-11-07-cloud-backup.md`.
 //!
-//! [`fmp4`] writes a backed-up minute as a fragmented MP4, a piece at a time.
+//! [`fmp4`] writes a backed-up minute as a fragmented MP4, a piece at a time;
+//! [`minute`] cuts a camera's units into such minutes and seals them as they
+//! grow.
 pub mod fmp4;
+pub mod minute;
 pub mod outbox;
 mod session;
 pub mod transport;
