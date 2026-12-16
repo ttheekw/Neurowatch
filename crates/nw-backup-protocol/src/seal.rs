@@ -126,6 +126,12 @@ impl OpenError {
 // ---------------------------------------------------------------------------
 
 /// Where a customer key came from.
+///
+/// More sources are planned: a key signed by one of the customer's own
+/// devices, taken from a verified entry of their device log. Such a key will
+/// be built only from a value that the log verifier alone can create, so it
+/// cannot be made from unchecked input, and [`SealKeyPolicy`] will say
+/// whether it is accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum KeyProvenance {
@@ -134,22 +140,40 @@ pub enum KeyProvenance {
 }
 
 /// Which key sources are accepted.
+///
+/// Made only by its named constructors. There is deliberately no `Default`:
+/// whoever builds a policy names what it accepts, so a later change to the
+/// accepted sources cannot slip in unnoticed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SealKeyPolicy {
-    /// Accept a key carried by a portal ticket.
-    pub accept_portal_ticket: bool,
+    accept_portal_ticket: bool,
 }
 
-impl Default for SealKeyPolicy {
-    fn default() -> Self {
+impl SealKeyPolicy {
+    /// Accepts a key carried by a camera grant in a verified portal ticket.
+    pub const fn portal_ticket() -> Self {
         Self {
             accept_portal_ticket: true,
         }
+    }
+
+    /// Accepts no key from any source: nothing can be sealed under it.
+    pub const fn refuse_all() -> Self {
+        Self {
+            accept_portal_ticket: false,
+        }
+    }
+
+    /// Whether a key carried by a portal ticket is accepted.
+    pub const fn accepts_portal_ticket(&self) -> bool {
+        self.accept_portal_ticket
     }
 }
 
 /// Why there is no key to seal to.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum SealKeyError {
     #[error("no backup key was given")]
     Missing,
@@ -177,7 +201,7 @@ impl CustomerSealKey {
         grant: &CameraGrant,
         policy: &SealKeyPolicy,
     ) -> Result<Self, SealKeyError> {
-        if !policy.accept_portal_ticket {
+        if !policy.accepts_portal_ticket() {
             return Err(SealKeyError::NotAccepted(
                 "keys from portal tickets are not accepted",
             ));
@@ -199,10 +223,12 @@ impl CustomerSealKey {
         })
     }
 
+    /// The X25519 public key, as the sealed header carries it.
     pub fn public(&self) -> &[u8; 32] {
         &self.public
     }
 
+    /// Where the key came from.
     pub fn provenance(&self) -> &KeyProvenance {
         &self.provenance
     }

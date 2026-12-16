@@ -564,7 +564,7 @@ fn key_from(seal_key: Option<&str>) -> Result<CustomerSealKey, SealKeyError> {
     let ticket = ticket(seal_key);
     TicketKeys {
         ticket: &ticket,
-        policy: SealKeyPolicy::default(),
+        policy: SealKeyPolicy::portal_ticket(),
     }
     .key_for("cam-1")
 }
@@ -593,7 +593,7 @@ fn a_missing_key_is_missing() {
     let ticket = ticket(Some(PUBLIC_HEX));
     let keys = TicketKeys {
         ticket: &ticket,
-        policy: SealKeyPolicy::default(),
+        policy: SealKeyPolicy::portal_ticket(),
     };
     assert_eq!(
         keys.key_for("cam-2"),
@@ -644,14 +644,17 @@ fn a_low_order_key_is_refused() {
 }
 
 #[test]
+fn each_policy_says_what_it_accepts() {
+    assert!(SealKeyPolicy::portal_ticket().accepts_portal_ticket());
+    assert!(!SealKeyPolicy::refuse_all().accepts_portal_ticket());
+}
+
+#[test]
 fn a_policy_can_refuse_portal_keys() {
     let ticket = ticket(Some(PUBLIC_HEX));
-    let refuse = SealKeyPolicy {
-        accept_portal_ticket: false,
-    };
     let keys = TicketKeys {
         ticket: &ticket,
-        policy: refuse,
+        policy: SealKeyPolicy::refuse_all(),
     };
     assert!(matches!(
         keys.key_for("cam-1"),
@@ -664,8 +667,11 @@ fn a_grant_from_another_ticket_is_refused() {
     let ticket_a = ticket(Some(PUBLIC_HEX));
     let mut ticket_b = ticket(Some(PUBLIC_HEX));
     ticket_b.cameras[0].seal_key = Some("09".to_owned() + &"00".repeat(31));
-    let got =
-        CustomerSealKey::from_ticket(&ticket_a, &ticket_b.cameras[0], &SealKeyPolicy::default());
+    let got = CustomerSealKey::from_ticket(
+        &ticket_a,
+        &ticket_b.cameras[0],
+        &SealKeyPolicy::portal_ticket(),
+    );
     assert!(matches!(got, Err(SealKeyError::NotAccepted(_))));
 }
 
