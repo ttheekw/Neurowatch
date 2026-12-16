@@ -680,6 +680,7 @@ mod tests {
         ServerMessage::TrackOpened(TrackOpened {
             track,
             durable: vec![],
+            object_prefix: None,
         })
     }
 
@@ -728,6 +729,7 @@ mod tests {
             sample_rate: None,
             channels: None,
             codec_data: None,
+            sealed: None,
         }
     }
 

@@ -84,6 +84,7 @@ fn h264() -> TrackFormat {
         sample_rate: None,
         channels: None,
         codec_data: None,
+        sealed: None,
     }
 }
 
@@ -197,6 +198,7 @@ async fn ingest(refuse: bool) -> (u16, Vec<u8>, mpsc::UnboundedReceiver<Seen>) {
                             let opened = TrackOpened {
                                 track: open.track,
                                 durable: vec![],
+                                object_prefix: None,
                             };
                             send(&mut output, &ServerMessage::TrackOpened(opened)).await;
                         }

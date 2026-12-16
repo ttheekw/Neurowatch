@@ -114,6 +114,7 @@ fn aac_format(config: &[u8], rate: u32, channels: u8) -> TrackFormat {
         sample_rate: Some(rate),
         channels: Some(channels.max(1)),
         codec_data: Some(base64::engine::general_purpose::STANDARD.encode(config)),
+        sealed: None,
     }
 }
 

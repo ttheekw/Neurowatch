@@ -550,6 +550,7 @@ fn customer_key() -> CustomerSealKey {
             stream: None,
             seal_key: Some(hex(&public)),
             priced: None,
+            require_sealed: false,
         }],
     };
     TicketKeys {

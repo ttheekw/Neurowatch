@@ -50,6 +50,7 @@ fn key_from(secret: &[u8; 32], ticket_id: &str) -> CustomerSealKey {
             stream: None,
             seal_key: Some(hex(&public_of(secret))),
             priced: None,
+            require_sealed: false,
         }],
     };
     TicketKeys {
@@ -279,7 +280,7 @@ fn picture_numbers(file: &[u8]) -> Vec<u64> {
 }
 
 fn object_key(n: u32, start_us: i64) -> String {
-    format!("{PREFIX}0123456789abcdef-{n}-{start_us}.mp4")
+    sealed_object_key(PREFIX, start_us, EPOCH, n)
 }
 
 #[test]
@@ -299,6 +300,24 @@ fn settings_are_checked() {
 }
 
 #[test]
+fn sealed_units_are_not_camera_media() {
+    let mut sealer = video_sealer();
+    let sealed = MediaUnit {
+        media: MediaKind::Sealed,
+        flags: 0,
+        track: 1,
+        seq: 1,
+        time_us: MINUTE0_US,
+        pts_ns: None,
+        dts_ns: None,
+        data: vec![2, 0, 0, 0, 0],
+    };
+    assert_eq!(sealer.push(&sealed), Err(MinuteError::NotCameraMedia));
+    assert!(sealer.take_parts().is_empty());
+    assert_eq!(sealer.dropped(), Dropped::default());
+}
+
+#[test]
 fn a_new_object_starts_at_the_first_keyframe_of_each_minute() {
     let mut sealer = video_sealer();
     // A keyframe every second, at 58, 59, 0 and 1 s past the minute; three
@@ -310,6 +329,16 @@ fn a_new_object_starts_at_the_first_keyframe_of_each_minute() {
 
     let objects = objects(sealer.take_parts());
     assert_eq!(objects.len(), 2, "59 s does not start an object; 0 s does");
+    // Named by the UTC date and second each starts in (MINUTE0_US is
+    // 2026-12-13 00:00:00).
+    assert_eq!(
+        objects[0].key,
+        "backup/org-1/cam-1/2026-12-12/235958Z-0123456789abcdef-o0.mp4"
+    );
+    assert_eq!(
+        objects[1].key,
+        "backup/org-1/cam-1/2026-12-13/000000Z-0123456789abcdef-o1.mp4"
+    );
     let expected = [(MINUTE0_US - 2_000_000, 3..53), (MINUTE0_US, 53..103)];
     for (number, (object, (start_us, pictures))) in objects.iter().zip(expected).enumerate() {
         assert_eq!(object.key, object_key(number as u32, start_us));

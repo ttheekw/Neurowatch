@@ -803,6 +803,7 @@ fn capture(
                     sample_rate: None,
                     channels: None,
                     codec_data: None,
+                    sealed: None,
                 };
                 // A new codec is a new track; a new size is told to the one there.
                 let same_codec = converter
@@ -1113,6 +1114,7 @@ mod run_tests {
                 codec: Some("h265".into()),
                 tolerance_percent: 20,
             }),
+            require_sealed: false,
         }
     }
 

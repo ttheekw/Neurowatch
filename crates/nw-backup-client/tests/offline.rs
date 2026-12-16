@@ -95,6 +95,7 @@ fn h264() -> TrackFormat {
         sample_rate: None,
         channels: None,
         codec_data: None,
+        sealed: None,
     }
 }
 

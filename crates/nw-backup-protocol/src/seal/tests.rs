@@ -556,6 +556,7 @@ fn ticket(seal_key: Option<&str>) -> Ticket {
             stream: None,
             seal_key: seal_key.map(str::to_owned),
             priced: None,
+            require_sealed: false,
         }],
     }
 }

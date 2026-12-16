@@ -81,6 +81,13 @@ pub struct CameraGrant {
     /// tickets): nothing is compared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priced: Option<PricedStream>,
+    /// Only footage sealed on the recorder (a sealed track, protocol 2) may
+    /// be backed up: the ingest refuses other tracks of the camera with
+    /// [`NeedsUpdate`](crate::messages::TrackRefusal::NeedsUpdate). Left out
+    /// when false, so grants without it sign the same bytes as before; an
+    /// ingest before protocol 2 ignores it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_sealed: bool,
 }
 
 /// A stream as a plan priced it.
@@ -169,6 +176,10 @@ impl PricedStream {
 
 fn is_zero(value: &u32) -> bool {
     *value == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The streams a grant may name.
@@ -390,7 +401,7 @@ pub fn verify_file_token(
         && token.file.as_deref().is_none_or(|file| file == key)
         && !key.contains("..")
         && now_ms < token.exp_ms
-        && token.exp_ms - now_ms <= MAX_FILE_TOKEN_MS + CLOCK_SKEW_MS
+        && token.exp_ms.saturating_sub(now_ms) <= MAX_FILE_TOKEN_MS + CLOCK_SKEW_MS
 }
 
 /// What the recorder signs in `Hello`.
@@ -482,6 +493,7 @@ mod tests {
                 limits: Limits::P1080_10,
                 hot_s: 0,
                 move_every_s: 0,
+                require_sealed: false,
             }],
         }
     }
@@ -669,6 +681,12 @@ mod tests {
         assert_eq!(ticket, claims);
         assert_eq!(ticket.cameras[0].limits, Limits::P1080_10);
         assert!(ticket.cameras[0].sound);
+        assert!(!ticket.cameras[0].require_sealed);
+        // The claims the portal signed are exactly what this crate writes
+        // for them: `issue` signs the same bytes.
+        let (signed, _) = text.split_once('.').unwrap();
+        let signed = URL_SAFE_NO_PAD.decode(signed).unwrap();
+        assert_eq!(serde_json::to_vec(&ticket).unwrap(), signed);
         // The portal's link to hot footage verifies on the ingest it names.
         let file_token = fixture["file_token"].as_str().unwrap();
         let file_key = fixture["file_key"].as_str().unwrap();
@@ -755,6 +773,7 @@ mod tests {
             limits: Limits::P1080_10,
             hot_s,
             move_every_s,
+            require_sealed: false,
         };
         assert_eq!(
             grant(3600, 0, 0).hot_seconds(),
@@ -857,6 +876,15 @@ mod tests {
             ),
             "too long-lived"
         );
+        let endless = FileToken {
+            exp_ms: i64::MAX,
+            ..token.clone()
+        };
+        let endless = issue_file_token(&endless, &portal);
+        assert!(
+            !verify_file_token(&endless, &keys, "ingest-1", key, -1),
+            "an extreme lifetime is refused, not wrapped"
+        );
         let bare = FileToken {
             prefix: "backup/".into(),
             ..token
@@ -896,5 +924,91 @@ mod tests {
             .contains(r#""stream":"sub""#));
         grant.stream = Some("other".into());
         assert_eq!(grant.named_stream(), None, "an unknown stream is not taken");
+    }
+
+    fn full_grant() -> CameraGrant {
+        CameraGrant {
+            camera_id: "cam-1".into(),
+            retention_s: 7200,
+            sound: true,
+            limits: Limits::P1080_10,
+            hot_s: 3600,
+            move_every_s: 600,
+            stream: Some("sub".into()),
+            seal_key: Some("11".repeat(32)),
+            priced: Some(PricedStream {
+                width: 1920,
+                height: 1080,
+                fps: 15.0,
+                bitrate_bps: Some(1_000_000),
+                codec: Some("h265".into()),
+                tolerance_percent: 20,
+            }),
+            require_sealed: false,
+        }
+    }
+
+    /// A grant with every field protocol 1 knows signs the same bytes as
+    /// before `require_sealed` (fixed JSON written from protocol 1's types).
+    #[test]
+    fn grants_without_require_sealed_sign_the_same_bytes() {
+        let seal_key = "11".repeat(32);
+        let protocol_1 = [
+            r#"{"camera_id":"cam-1","retention_s":7200,"sound":true,"#,
+            r#""limits":{"max_long_side":1920,"max_short_side":1080,"#,
+            r#""max_fps":10.0,"max_bitrate_bps":2000000},"#,
+            r#""hot_s":3600,"move_every_s":600,"stream":"sub","#,
+            format!(r#""seal_key":"{seal_key}","#).as_str(),
+            r#""priced":{"width":1920,"height":1080,"fps":15.0,"#,
+            r#""bitrate_bps":1000000,"codec":"h265","tolerance_percent":20}}"#,
+        ]
+        .concat();
+        assert_eq!(serde_json::to_string(&full_grant()).unwrap(), protocol_1);
+        let read: CameraGrant = serde_json::from_str(&protocol_1).unwrap();
+        assert_eq!(read, full_grant());
+
+        // So a whole ticket's signed claims are unchanged too.
+        let (portal, node) = keys();
+        let mut ticket = ticket(&node);
+        ticket.cameras = vec![full_grant()];
+        let text = issue(&ticket, &portal);
+        let (claims, _) = text.split_once('.').unwrap();
+        let claims = URL_SAFE_NO_PAD.decode(claims).unwrap();
+        let claims = String::from_utf8(claims).unwrap();
+        let cameras = format!(r#""cameras":[{protocol_1}]}}"#);
+        assert!(claims.ends_with(&cameras), "{claims}");
+        assert!(!claims.contains("require_sealed"));
+    }
+
+    #[test]
+    fn a_grant_can_require_sealed_footage() {
+        let grant = CameraGrant {
+            require_sealed: true,
+            ..full_grant()
+        };
+        let json = serde_json::to_string(&grant).unwrap();
+        let tail = r#""tolerance_percent":20},"require_sealed":true}"#;
+        assert!(json.ends_with(tail), "{json}");
+        assert_eq!(serde_json::from_str::<CameraGrant>(&json).unwrap(), grant);
+
+        // Signed and verified like any other claim.
+        let (portal, node) = keys();
+        let mut ticket = ticket(&node);
+        ticket.cameras = vec![grant];
+        let text = issue(&ticket, &portal);
+        let aud = "ingest-1.neurowatch.app";
+        let got = verify(&text, &[portal.verifying_key()], aud, NOW).unwrap();
+        assert!(got.cameras[0].require_sealed);
+
+        // A ticket from before it requires nothing.
+        let old: Ticket = serde_json::from_value(serde_json::json!({
+            "v": 1, "id": "t", "org_id": "o", "node_id": "n", "node_key": "00",
+            "audience": "a", "issued_at_ms": 0, "expires_at_ms": 1,
+            "cameras": [{"camera_id": "cam-1", "retention_s": 60,
+                "limits": {"max_long_side": 1, "max_short_side": 1,
+                           "max_fps": 1.0, "max_bitrate_bps": 1}}]
+        }))
+        .unwrap();
+        assert!(!old.cameras[0].require_sealed);
     }
 }
