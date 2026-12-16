@@ -6,6 +6,9 @@
 //! TLS over TCP where UDP is blocked), reconnects with live units first and
 //! the backlog after, renews the portal's ticket and reports [`Status`].
 //! Design: `docs/plans/2026-11-07-cloud-backup.md`.
+//!
+//! [`fmp4`] writes a backed-up minute as a fragmented MP4, a piece at a time.
+pub mod fmp4;
 pub mod outbox;
 mod session;
 pub mod transport;
