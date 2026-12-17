@@ -281,7 +281,7 @@ impl RpcHandler {
             m if m.starts_with("export.") => self.export.dispatch(m, params).await,
             m if m.starts_with("alerts.") => self.alerts.dispatch(m, params).await,
             m if m.starts_with("mqtt.") => self.mqtt.dispatch(m, params).await,
-            m if m.starts_with("plugins.") => self.plugins.dispatch(m, params).await,
+            m if m.starts_with("plugins.") => self.plugins.dispatch_as(m, params, caller).await,
             m if m.starts_with("talk.") => self.talk_dispatch(m, params).await,
             m if m.starts_with("auth.") || m.starts_with("accounts.") => {
                 self.accounts.dispatch(m, params).await

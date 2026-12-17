@@ -1520,7 +1520,6 @@ pub(super) fn inspect(address: &Address) -> Result<Manifest, String> {
 /// What [`inspect_local`] learned over one connection: the verified manifest,
 /// and the process at the other end of that same connection (or why it could
 /// not be told).
-#[cfg_attr(not(test), allow(dead_code))] // used by automatic approval, next
 pub(crate) struct LocalInspection {
     pub manifest: Manifest,
     pub peer: Result<super::provenance::PeerProcess, String>,
@@ -1530,7 +1529,6 @@ pub(crate) struct LocalInspection {
 /// connects once, reads which process is at the other end of that connection
 /// before the hello, then does the signed hello over the same connection and
 /// checks the process is still the same one. Nothing else is sent.
-#[cfg_attr(not(test), allow(dead_code))] // used by automatic approval, next
 pub(crate) fn inspect_local(address: &Address) -> Result<LocalInspection, String> {
     if !matches!(address, Address::Unix(_) | Address::Pipe(_)) {
         return Err(
@@ -1550,7 +1548,6 @@ pub(crate) fn inspect_local(address: &Address) -> Result<LocalInspection, String
 
 /// Takes the connection, not an address: the peer check and the hello can
 /// only be about this one connection.
-#[cfg_attr(not(test), allow(dead_code))] // used by automatic approval, next
 fn inspect_local_conn(conn: Conn) -> Result<LocalInspection, String> {
     let read = match &conn {
         #[cfg(unix)]
