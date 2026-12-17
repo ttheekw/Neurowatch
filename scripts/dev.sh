@@ -30,7 +30,9 @@ if [[ $motion == 0 ]]; then
   exec "$ROOT/neurowatch.sh" "${args[@]}"
 fi
 
-# Motion is a separate plugin: NeuroWatch never starts it.
+# Motion is a separate plugin, and this build is not an installed copy:
+# NeuroWatch does not start it, and Enable on its card adds it but leaves the
+# approval to you (approve its key on the Plugins page).
 [[ -f "$MOTION/Cargo.toml" ]] || die "--motion: Motion not found at $MOTION (set NW_MOTION_DIR)"
 log "building Motion in $MOTION"
 (cd "$MOTION" && cargo build --locked) || die "--motion: Motion did not build"
