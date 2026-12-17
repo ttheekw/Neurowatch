@@ -17,16 +17,34 @@
 //!   reason.
 //! - [`start`]: installed copies and how a stopped one is started.
 //! - [`jobs`]: actions run as jobs, one at a time.
+//! - [`manage`]: **Install**, **Update** and **Uninstall** from the plugin's
+//!   signed GitHub release ([`release`], [`download_dir`], [`untar`],
+//!   `install_linux`, `install_windows`, [`receipt`]), and the check for an
+//!   update. Install and Update end with Enable; Uninstall ends by removing
+//!   the plugin's server at its default address, with its approval and
+//!   bindings, from the settings.
 //!
 //! Remote plugins (`quic:`, `tls:`) and other plugins are added and approved
 //! by an administrator as before; nothing here changes that.
 pub(crate) mod adopt;
 pub(crate) mod catalogue;
+pub(crate) mod download_dir;
+#[cfg(unix)]
+pub(crate) mod install_linux;
+#[cfg(windows)]
+pub(crate) mod install_windows;
 pub(crate) mod jobs;
+pub(crate) mod manage;
+pub(crate) mod receipt;
+pub(crate) mod release;
 pub(crate) mod start;
+#[cfg(test)]
+pub(crate) mod test_server;
 #[cfg(all(test, unix))]
 mod tests;
 pub(crate) mod trust;
+#[cfg(unix)]
+pub(crate) mod untar;
 
 use super::provenance::{
     self, Files, InstallPlaces, OfficialPlugin, PeerProcess, Provenance, ReceiptLookup,
@@ -36,6 +54,7 @@ use crate::app_state::AppState;
 use crate::audit::Caller;
 use catalogue::{Os, Platform};
 use jobs::{JobView, Jobs};
+use manage::Installer;
 use nw_analytics_protocol::{address::Address, messages::Manifest};
 use serde::Serialize;
 use start::{Installed, Services};
@@ -51,6 +70,8 @@ pub(crate) const ADDED_ELSEWHERE: &str = "added_elsewhere";
 pub(crate) const ADD_FAILED: &str = "add_failed";
 pub(crate) const APPROVE_FAILED: &str = "approve_failed";
 pub(crate) const SAVE_FAILED: &str = "save_failed";
+/// Uninstall: the settings were saved, but a stored credential is left.
+pub(crate) const CREDENTIAL_NOT_REMOVED: &str = "credential_not_removed";
 pub(crate) const BUSY: &str = "busy";
 pub(crate) const NOT_FOUND: &str = "not_found";
 pub(crate) const NOT_AVAILABLE: &str = "not_available";
@@ -58,10 +79,9 @@ pub(crate) const INVALID_ACTION: &str = "invalid_action";
 pub(crate) const CANCELLED: &str = "cancelled";
 pub(crate) const STOPPED: &str = "stopped";
 
-/// The one action available now.
+/// Add and approve an installed copy. (Install, Update and Uninstall:
+/// [`manage::Action`].)
 pub(crate) const ENABLE: &str = "enable";
-/// Actions that come with downloads, later.
-pub(crate) const LATER: [&str; 3] = ["install", "update", "uninstall"];
 
 /// Why an action could not be done: a stable `code` and a plain message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -173,8 +193,8 @@ impl Host {
             },
             witness: Arc::new(InstalledCopies {
                 places: places.clone(),
-                // Nothing installs copies of its own yet.
-                receipts: Box::new(provenance::NoReceipts),
+                // The copies NeuroWatch installed itself (`manage`).
+                receipts: Box::new(receipt::ReceiptStore::for_this_user(&places)),
                 files: Box::new(provenance::SystemFiles),
             }),
             services: Arc::new(start::SystemServices),
@@ -220,12 +240,51 @@ pub(crate) struct PluginView {
     pub state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job: Option<JobView>,
+    /// The copy NeuroWatch installed itself, when there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed: Option<ManagedView>,
+    /// Two copies are installed (the Linux package's and NeuroWatch's): what
+    /// that means, in plain words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    /// The latest release, when `plugins.official.check_update` (or an
+    /// Install or Update) asked GitHub since the recorder started. The list
+    /// itself never asks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest: Option<String>,
+    /// `latest` is newer than the installed copy (only when both are known).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_available: Option<bool>,
+}
+
+/// The copy NeuroWatch installed.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ManagedView {
+    pub version: String,
+    /// Its program.
+    pub path: String,
+    /// Its program no longer matches what NeuroWatch installed.
+    pub changed: bool,
 }
 
 /// The official plugins and where each stands. Reads only this computer:
 /// at most one signed hello per default address, bounded by `timing.probe`,
 /// and none for a plugin whose recorder connection is up.
+#[cfg(all(test, unix))]
 pub(crate) async fn list(host: &Host, state: &RwLock<AppState>, jobs: &Jobs) -> Vec<PluginView> {
+    list_with(host, None, state, jobs).await
+}
+
+/// The official plugins and where each stands, with the copies `installer`
+/// (when given) installed. Reads only this computer: at most one signed
+/// hello per default address, bounded by `timing.probe`, none for a plugin
+/// whose recorder connection is up, and a program's SHA-256 when it changed.
+pub(crate) async fn list_with(
+    host: &Host,
+    installer: Option<&Arc<Installer>>,
+    state: &RwLock<AppState>,
+    jobs: &Jobs,
+) -> Vec<PluginView> {
     let (servers, statuses) = {
         let st = state.read().await;
         let servers = st.config.plugins.servers.clone();
@@ -259,11 +318,41 @@ pub(crate) async fn list(host: &Host, state: &RwLock<AppState>, jobs: &Jobs) -> 
         };
         let manifest = manifest.filter(|manifest| manifest.id == plugin.manifest_id());
         let running = manifest.is_some();
+        let here = match installer {
+            Some(installer) => manage::here(installer, host, plugin, false).await,
+            None => manage::Here::default(),
+        };
+        let managed = here.managed.as_ref().map(|managed| ManagedView {
+            version: managed.version.clone(),
+            path: managed.program.to_string_lossy().into_owned(),
+            changed: !managed.intact,
+        });
         let installed =
             start::installed(plugin, &host.platform, &host.places).map(|copy| Installed {
                 version: manifest.as_ref().map(|manifest| manifest.version.clone()),
+                // On Windows NeuroWatch's copy is in the installer's folder.
+                source: if managed.is_some() && copy.source == "windows_installer" {
+                    "recorder_managed"
+                } else {
+                    copy.source
+                },
                 ..copy
             });
+        let notice = (here.package && here.managed.is_some()).then(|| {
+            format!(
+                "{} is installed twice: by its Linux package and by NeuroWatch. NeuroWatch's copy is the one its service runs; choose Uninstall to remove it and use the package's",
+                plugin.name()
+            )
+        });
+        let latest = jobs.known_latest(plugin);
+        let current = managed
+            .as_ref()
+            .map(|managed| managed.version.clone())
+            .or_else(|| installed.as_ref().and_then(|copy| copy.version.clone()));
+        let update_available = match (&latest, &current) {
+            (Some(latest), Some(current)) => Some(catalogue::newer(latest, current)),
+            _ => None,
+        };
         let standing = match &found {
             adopt::Found::Elsewhere(server) if !adopt::local(&server.address) => "other_computer",
             adopt::Found::AtDefault(server) | adopt::Found::Elsewhere(server) => {
@@ -290,6 +379,10 @@ pub(crate) async fn list(host: &Host, state: &RwLock<AppState>, jobs: &Jobs) -> 
             server_id: server.map(|server| server.id.clone()),
             state: standing,
             job: jobs.latest(plugin),
+            managed,
+            notice,
+            latest,
+            update_available,
         });
     }
     views

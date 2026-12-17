@@ -39,6 +39,7 @@ nw-analytics-protocol = { path = "crates/nw-analytics-protocol" }
 nw-analytics-sdk = { path = "crates/nw-analytics-sdk" }
 nw-backup-protocol = { path = "crates/nw-backup-protocol" }
 nw-backup-client = { path = "crates/nw-backup-client" }
+nw-release-verify = { path = "crates/nw-release-verify" }
 # Async
 tokio               = { version = "1",    features = ["full"] }
 # Serialization

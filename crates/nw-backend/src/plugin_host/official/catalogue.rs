@@ -69,6 +69,20 @@ impl Entry {
     pub(crate) fn windows_folder(&self) -> &'static str {
         self.plugin.name()
     }
+
+    /// The release file NeuroWatch installs it from on `platform`: the
+    /// portable Linux archive (it runs from any folder, with its own
+    /// GStreamer) or the per-user Windows installer. Each release also
+    /// publishes copies with the version in the name, with the same bytes.
+    pub(crate) fn asset(&self, platform: &Platform) -> Option<String> {
+        let program = self.plugin.binary();
+        match (platform.os, platform.arch.as_str()) {
+            (Os::Linux, "x86_64") => Some(format!("{program}-linux-x86_64.tar.gz")),
+            (Os::Linux, "aarch64") => Some(format!("{program}-linux-arm64.tar.gz")),
+            (Os::Windows, "x86_64") => Some(format!("{program}-windows-x86_64-setup.exe")),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +165,11 @@ pub(crate) fn at_least(version: &str, minimum: &str) -> bool {
     }
 }
 
+/// `version` is later than `than` (both readable; build data ignored).
+pub(crate) fn newer(version: &str, than: &str) -> bool {
+    at_least(version, than) && !at_least(than, version)
+}
+
 /// `(major, minor, patch, is a release)`: a release sorts after its
 /// pre-releases.
 fn version_key(text: &str) -> Option<(u64, u64, u64, bool)> {
@@ -203,6 +222,51 @@ mod tests {
                 expected,
                 "{version} >= {minimum}"
             );
+        }
+    }
+
+    #[test]
+    fn newer_is_strictly_later() {
+        assert!(newer("0.3.2", "0.3.1"));
+        assert!(newer("0.3.2", "0.3.2-rc.1"));
+        assert!(!newer("0.3.2", "0.3.2"));
+        assert!(!newer("0.3.2+build.1", "0.3.2"));
+        assert!(!newer("0.3.1", "0.3.2"));
+        assert!(!newer("0.3.x", "0.3.1"));
+        assert!(!newer("0.3.2", "unknown"));
+    }
+
+    #[test]
+    fn each_release_file_is_named_for_its_platform() {
+        let platform = |os, arch: &str| Platform {
+            os,
+            arch: arch.into(),
+        };
+        let motion = entry(OfficialPlugin::Motion);
+        let detect = entry(OfficialPlugin::Detect);
+        assert_eq!(
+            motion.asset(&platform(Os::Linux, "x86_64")).as_deref(),
+            Some("nw-motion-linux-x86_64.tar.gz")
+        );
+        assert_eq!(
+            motion.asset(&platform(Os::Linux, "aarch64")).as_deref(),
+            Some("nw-motion-linux-arm64.tar.gz")
+        );
+        assert_eq!(
+            detect.asset(&platform(Os::Windows, "x86_64")).as_deref(),
+            Some("nw-detect-windows-x86_64-setup.exe")
+        );
+        assert_eq!(motion.asset(&platform(Os::Windows, "aarch64")), None);
+        assert_eq!(detect.asset(&platform(Os::Other, "x86_64")), None);
+        // Every platform it is published for has a release file.
+        for (os, arch) in [
+            (Os::Linux, "x86_64"),
+            (Os::Linux, "aarch64"),
+            (Os::Windows, "x86_64"),
+        ] {
+            let platform = platform(os, arch);
+            assert!(platform.supported(OfficialPlugin::Motion).is_ok());
+            assert!(motion.asset(&platform).is_some());
         }
     }
 

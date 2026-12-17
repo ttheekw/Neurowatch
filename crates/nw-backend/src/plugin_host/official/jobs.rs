@@ -16,6 +16,17 @@ pub(crate) const KEEP_FINISHED: Duration = Duration::from_secs(10 * 60);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Step {
+    /// Install and Update: finding the latest release and checking the
+    /// signature of its checksums.
+    Resolving,
+    /// Install and Update: downloading the release file (`progress`).
+    Downloading,
+    /// Install and Update: comparing the download with its signed checksum.
+    Verifying,
+    /// Install and Update: installing the verified download.
+    Installing,
+    /// Uninstall: removing the copy NeuroWatch installed.
+    Removing,
     /// Making sure the plugin runs (starting it when it does not).
     Starting,
     /// Adding it to the recorder's plugins.
@@ -47,6 +58,12 @@ pub(crate) struct JobView {
     pub plugin: &'static str,
     pub action: &'static str,
     pub step: Step,
+    /// Install and Update: the version being installed, once known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Install and Update: how much of the release file has arrived.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Progress>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -55,6 +72,14 @@ pub(crate) struct JobView {
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<Failure>,
+}
+
+/// Bytes of a download: `total` when the server said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct Progress {
+    pub done: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
 }
 
 struct Record {
@@ -67,6 +92,18 @@ struct Record {
 #[derive(Default)]
 pub(crate) struct Jobs {
     records: Mutex<Vec<Record>>,
+    /// The latest release of each plugin, as GitHub last said (since the
+    /// recorder started): the list shows it without asking again.
+    latest: Mutex<Vec<(OfficialPlugin, String)>>,
+}
+
+/// The step a job of `action` starts with.
+fn first_step(action: &str) -> Step {
+    match action {
+        "install" | "update" => Step::Resolving,
+        "uninstall" => Step::Removing,
+        _ => Step::Starting,
+    }
 }
 
 impl Jobs {
@@ -74,6 +111,27 @@ impl Jobs {
         self.records
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Remember that `version` is `plugin`'s latest release.
+    pub(crate) fn remember_latest(&self, plugin: OfficialPlugin, version: &str) {
+        let mut latest = self
+            .latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        latest.retain(|(known, _)| *known != plugin);
+        latest.push((plugin, version.to_owned()));
+    }
+
+    /// `plugin`'s latest release, when GitHub was asked since the recorder
+    /// started.
+    pub(crate) fn known_latest(&self, plugin: OfficialPlugin) -> Option<String> {
+        self.latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .find(|(known, _)| *known == plugin)
+            .map(|(_, version)| version.clone())
     }
 
     /// Start a job, unless one is still running (`busy`).
@@ -109,7 +167,9 @@ impl Jobs {
                 job: id.clone(),
                 plugin: plugin.manifest_id(),
                 action,
-                step: Step::Starting,
+                step: first_step(action),
+                version: None,
+                progress: None,
                 server_id: None,
                 approved: None,
                 reason: None,
@@ -211,10 +271,49 @@ impl JobHandle {
         Ok(())
     }
 
+    /// Move on to `step` even when cancelled: for a step that must finish
+    /// what the one before began (starting a copy just installed).
+    pub(crate) fn enter(&self, step: Step) {
+        self.jobs.update(&self.id, |record| record.view.step = step);
+    }
+
     /// The server the job works on, once known.
     pub(crate) fn server(&self, id: &str) {
         self.jobs.update(&self.id, |record| {
             record.view.server_id = Some(id.to_owned());
+        });
+    }
+
+    /// The version the job installs, once known.
+    pub(crate) fn version(&self, version: &str) {
+        self.jobs.update(&self.id, |record| {
+            record.view.version = Some(version.to_owned());
+        });
+    }
+
+    /// `done` bytes of the download have arrived, of `total`.
+    pub(crate) fn progress(&self, done: u64, total: Option<u64>) {
+        self.jobs.update(&self.id, |record| {
+            record.view.progress = Some(Progress { done, total });
+        });
+    }
+
+    /// A job with no plugin server to report (Uninstall) ended: done,
+    /// cancelled, or failed.
+    pub(crate) fn finish_plain(&self, result: Result<(), Failure>) {
+        self.jobs.update(&self.id, |record| {
+            match result {
+                Ok(()) => record.view.step = Step::Done,
+                Err(failure) if failure.code == super::CANCELLED => {
+                    record.view.step = Step::Cancelled;
+                    record.view.error = Some(failure);
+                }
+                Err(failure) => {
+                    record.view.step = Step::Failed;
+                    record.view.error = Some(failure);
+                }
+            }
+            record.finished_at = Some(Instant::now());
         });
     }
 
@@ -355,6 +454,48 @@ mod tests {
                 .map(|failure| failure.code),
             Some("busy")
         );
+    }
+
+    #[test]
+    fn downloads_report_their_version_and_bytes() {
+        let jobs = Arc::new(Jobs::default());
+        let job = jobs.begin(OfficialPlugin::Motion, "install").unwrap();
+        assert_eq!(jobs.get(job.id()).unwrap().step, Step::Resolving);
+        job.version("0.3.2");
+        job.step(Step::Downloading).unwrap();
+        job.progress(1024, Some(4096));
+        let view = serde_json::to_value(jobs.get(job.id()).unwrap()).unwrap();
+        assert_eq!(view["step"], "downloading");
+        assert_eq!(view["version"], "0.3.2");
+        assert_eq!(
+            view["progress"],
+            serde_json::json!({"done": 1024, "total": 4096})
+        );
+        job.progress(2048, None);
+        let view = serde_json::to_value(jobs.get(job.id()).unwrap()).unwrap();
+        assert_eq!(view["progress"], serde_json::json!({"done": 2048}));
+        job.finish(done("nw.motion"));
+
+        // Uninstall: no server to report.
+        let removal = jobs.begin(OfficialPlugin::Motion, "uninstall").unwrap();
+        assert_eq!(jobs.get(removal.id()).unwrap().step, Step::Removing);
+        removal.finish_plain(Ok(()));
+        let view = jobs.get(removal.id()).unwrap();
+        assert_eq!(view.step, Step::Done);
+        assert_eq!((view.server_id, view.approved), (None, None));
+        let failed = jobs.begin(OfficialPlugin::Motion, "uninstall").unwrap();
+        failed.finish_plain(Err(Failure::cancelled()));
+        assert_eq!(jobs.get(failed.id()).unwrap().step, Step::Cancelled);
+
+        // The latest release, as last asked.
+        assert_eq!(jobs.known_latest(OfficialPlugin::Detect), None);
+        jobs.remember_latest(OfficialPlugin::Detect, "0.2.1");
+        jobs.remember_latest(OfficialPlugin::Detect, "0.2.2");
+        assert_eq!(
+            jobs.known_latest(OfficialPlugin::Detect).as_deref(),
+            Some("0.2.2")
+        );
+        assert_eq!(jobs.known_latest(OfficialPlugin::Motion), None);
     }
 
     #[test]
