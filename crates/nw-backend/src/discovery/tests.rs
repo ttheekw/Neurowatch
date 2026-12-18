@@ -6,9 +6,13 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-struct FakeDevice {
-    udp_port: u16,
-    http_port: u16,
+pub(super) struct FakeDevice {
+    pub(super) udp_port: u16,
+    pub(super) http_port: u16,
+    /// SOAP requests that carried the password (a WS-Security header), and
+    /// those of them the device refused.
+    pub(super) signed: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) refused: Arc<std::sync::atomic::AtomicUsize>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -84,7 +88,7 @@ async fn fake_device(requires_auth: bool) -> FakeDevice {
 }
 
 /// A fake ONVIF device answering WS-Discovery on `ip:udp_port` (0: any port).
-async fn fake_device_at(requires_auth: bool, ip: &str, udp_port: u16) -> FakeDevice {
+pub(super) async fn fake_device_at(requires_auth: bool, ip: &str, udp_port: u16) -> FakeDevice {
     let udp = tokio::net::UdpSocket::bind((ip, udp_port))
         .await
         .expect("udp");
@@ -114,8 +118,12 @@ async fn fake_device_at(requires_auth: bool, ip: &str, udp_port: u16) -> FakeDev
             let _ = udp.send_to(reply.as_bytes(), from).await;
         }
     });
+    let signed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (signed_count, refused_count) = (Arc::clone(&signed), Arc::clone(&refused));
     let http_task = tokio::spawn(async move {
         while let Ok((mut stream, _)) = http.accept().await {
+            let (signed, refused) = (Arc::clone(&signed_count), Arc::clone(&refused_count));
             tokio::spawn(async move {
                 let mut request = Vec::new();
                 let mut buf = [0u8; 8192];
@@ -142,8 +150,14 @@ async fn fake_device_at(requires_auth: bool, ip: &str, udp_port: u16) -> FakeDev
                         }
                     }
                 }
-                let (status, body) =
-                    answer(&String::from_utf8_lossy(&request), http_port, requires_auth);
+                let text = String::from_utf8_lossy(&request);
+                if text.contains("<Username>") {
+                    signed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if requires_auth && !authorized(&text) {
+                        refused.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                let (status, body) = answer(&text, http_port, requires_auth);
                 let response = format!(
                     "HTTP/1.1 {status} X\r\nContent-Type: application/soap+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -155,6 +169,8 @@ async fn fake_device_at(requires_auth: bool, ip: &str, udp_port: u16) -> FakeDev
     FakeDevice {
         udp_port,
         http_port,
+        signed,
+        refused,
         tasks: vec![probe_task, http_task],
     }
 }

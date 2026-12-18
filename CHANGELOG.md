@@ -7,6 +7,19 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **New: Load Streams finds a camera's streams when ONVIF is off.** On the
+  **Camera** tab, **Automatic** (formerly **Automatic (ONVIF)**) still asks the
+  camera over ONVIF first; when ONVIF is off or does not answer, NeuroWatch
+  now checks which ports answer RTSP and looks for the usual stream addresses
+  of common camera makers (Hikvision, Dahua, Axis, Reolink, Uniview, TP-Link
+  and others), then fills the main and grid stream lists with each stream's
+  size and codec and shows the address chosen. It says what it is doing and can
+  be stopped. So the camera does not lock the account, it sends the password
+  at most twice in total, over ONVIF and RTSP together, until the camera
+  accepts it, says where it was refused, and does not send the same password
+  to that camera again for 10 minutes. Nothing is added until you press
+  **Add Camera**. See
+  [ONVIF support](docs/onvif.md#when-onvif-is-off-rtsp-stream-addresses).
 - **Set up motion and object detection with one click.** The **Plugins** page
   now shows NeuroWatch Motion and NeuroWatch Detect to administrators. **Install
   and Enable** downloads the plugin's latest release from GitHub, checks it

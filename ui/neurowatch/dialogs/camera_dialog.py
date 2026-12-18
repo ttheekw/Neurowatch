@@ -64,9 +64,11 @@ from neurowatch.models.certificate import (
 )
 from neurowatch.models.discovery import (
     Candidate,
+    DetectStatus,
     RangeSuggestion,
     StreamChoice,
     check_range,
+    detect_outcome_text,
     discovered_streams,
     parse_range,
     range_suggestions,
@@ -107,6 +109,13 @@ logger = logging.getLogger(__name__)
 #: Address prefixes of USB cameras on this computer: Linux (V4L2) and
 #: Windows (Media Foundation). The backend reads the same forms.
 LOCAL_DEVICE_PREFIXES = ("/dev/video", "mfvideo:")
+
+
+#: JSON-RPC "method not found": an older recorder.
+_METHOD_NOT_FOUND = -32601
+#: The port box's default (the usual ONVIF port): not sent to a stream check,
+#: which tries it for ONVIF anyway and never asks a web port over RTSP.
+_DEFAULT_ONVIF_PORT = 80
 
 
 def _is_local_device(url: str) -> bool:
@@ -289,6 +298,88 @@ class _StreamsWorker(Worker):
                 if self._allow_password_text:
                     params["allow_password_text"] = True
             self.done.emit(client.call("camera.discovery.profiles", params))
+        except Exception as e:
+            self.done.emit(e)
+
+
+class _DetectWorker(Worker):
+    """Finds a typed-in camera's streams (``camera.discovery.detect``): ONVIF
+    first, else the usual RTSP stream addresses. Polls until it ends or is
+    stopped; the password goes only into the start request."""
+
+    progress = Signal(object)  # camera.discovery.detect_status dict
+    done = Signal(object)  # final status dict, or Exception
+
+    POLL_MS = 400
+    #: After a stop, how many more polls wait for the backend to end it.
+    STOP_POLLS = 20
+
+    def __init__(
+        self,
+        endpoint: str | None,
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        allow_password_text: bool = False,
+    ) -> None:
+        super().__init__()
+        self._endpoint = endpoint
+        self._host = host
+        self._port = port
+        self._username = username
+        self._password = password
+        self._allow_password_text = allow_password_text
+        self._stopping = False
+
+    def stop(self) -> None:
+        self._stopping = True
+
+    def _start_params(self) -> dict:
+        params: dict = {"address": self._host}
+        if self._port and self._port != _DEFAULT_ONVIF_PORT:
+            params["port"] = self._port
+        if self._username:
+            params["username"] = self._username
+            params["password_b64"] = _password_b64(self._password)
+            if self._allow_password_text:
+                params["allow_password_text"] = True
+        # Not kept once sent.
+        self._password = ""
+        return params
+
+    def run(self) -> None:
+        try:
+            client = SyncIpcClient(endpoint=self._endpoint)
+            status = client.call("camera.discovery.detect", self._start_params())
+            self.progress.emit(status)
+            detect_id = str(status["detect_id"])
+            cancel_sent = False
+            polls_after_stop = 0
+            while status.get("status") == "running":
+                for _ in range(self.POLL_MS // 100):
+                    if self._stopping:
+                        break
+                    self.msleep(100)
+                if self._stopping:
+                    if not cancel_sent:
+                        cancel_sent = True
+                        try:
+                            client.call(
+                                "camera.discovery.detect_cancel",
+                                {"detect_id": detect_id},
+                                timeout=2.0,
+                            )
+                        except Exception as e:  # the backend ends it by itself anyway
+                            logger.debug("Camera detection cancel failed: %s", e)
+                    else:
+                        self.msleep(100)
+                    polls_after_stop += 1
+                    if polls_after_stop > self.STOP_POLLS:
+                        break
+                status = client.call("camera.discovery.detect_status", {"detect_id": detect_id})
+                self.progress.emit(status)
+            self.done.emit(status)
         except Exception as e:
             self.done.emit(e)
 
@@ -555,6 +646,11 @@ class AddEditCameraDialog(QDialog):
 
         self._test_worker: _TestWorker | None = None
         self._streams_worker: _StreamsWorker | None = None
+        self._detect_worker: _DetectWorker | None = None
+        # What the last stream check of a typed address found: (host, the
+        # ONVIF device service that accepted the password, or None, and
+        # whether ONVIF refused the password).
+        self._detected: tuple[str, str | None, bool] | None = None
         self._scan_worker: _ScanWorker | None = None
         self._interfaces_worker: _RpcWorker | None = None
         # The USB cameras on this computer, asked for by "USB camera…".
@@ -572,6 +668,8 @@ class AddEditCameraDialog(QDialog):
         self._batch_adds = False
         # The device the ONVIF tab reads, when it came from a search or lookup.
         self._candidate: Candidate | None = None
+        # The search result chosen with Set Up Manually: read over ONVIF only.
+        self._search_pick: Candidate | None = None
         self._discovered: list[StreamChoice] = []
         # Streams of the camera being edited, so names and resolutions survive
         # an edit in the Advanced tab.
@@ -848,7 +946,7 @@ class AddEditCameraDialog(QDialog):
         self._bulk_record.setChecked(True)
         use_row.addWidget(self._bulk_record)
         note = QLabel(
-            "Not listed? On the Camera tab, choose Automatic (ONVIF) to look it up by address, "
+            "Not listed? On the Camera tab, choose Automatic to look it up by address, "
             "or Stream URLs to enter its address yourself."
         )
         note.setWordWrap(True)
@@ -1399,6 +1497,7 @@ class AddEditCameraDialog(QDialog):
             self._set_up_by_url(candidate)
             return
         self._candidate = candidate
+        self._search_pick = candidate
         self._show_stream_choices([], None, None)
         self._s_host.setText(candidate.address)
         if candidate.title != "ONVIF device":
@@ -1420,6 +1519,7 @@ class AddEditCameraDialog(QDialog):
         """A device that answers RTSP only: its stream URL is typed by hand,
         starting from its address."""
         self._candidate = None
+        self._search_pick = None
         if not self._name.text().strip():
             self._name.setText(f"Camera {candidate.address}")
         self._show_camera_tab("urls")
@@ -1470,9 +1570,9 @@ class AddEditCameraDialog(QDialog):
         mode_row = QWidget()
         mode_layout = QHBoxLayout(mode_row)
         mode_layout.setContentsMargins(0, 0, 0, 0)
-        self._mode_onvif = QRadioButton("Automatic (ONVIF)")
+        self._mode_onvif = QRadioButton("Automatic")
         self._mode_onvif.setToolTip(
-            "Ask the camera for its streams with its address, username and password"
+            "Asks the camera over ONVIF; if ONVIF is off, tries the usual RTSP addresses"
         )
         self._mode_urls = QRadioButton("Stream URLs")
         self._mode_urls.setToolTip("Type the camera's RTSP (or other) addresses yourself")
@@ -1688,8 +1788,10 @@ class AddEditCameraDialog(QDialog):
         """The ONVIF main and grid streams chosen, if any."""
         main_idx = self._s_main_combo.currentData()
         sub_idx = self._s_sub_combo.currentData()
-        main = self._discovered[main_idx] if isinstance(main_idx, int) else None
-        sub = self._discovered[sub_idx] if isinstance(sub_idx, int) else None
+        # While the lists are refilled, an index may outlive its stream.
+        found = self._discovered
+        main = found[main_idx] if isinstance(main_idx, int) and 0 <= main_idx < len(found) else None
+        sub = found[sub_idx] if isinstance(sub_idx, int) and 0 <= sub_idx < len(found) else None
         return main, sub
 
     def _password(self) -> str:
@@ -1732,12 +1834,16 @@ class AddEditCameraDialog(QDialog):
         self._s_port = QSpinBox()
         self._s_port.setRange(1, 65535)
         self._s_port.setValue(80)
-        self._s_port.setToolTip("ONVIF HTTP port — usually 80 or 8080")
+        self._s_port.setToolTip(
+            "Optional: the camera's ONVIF or RTSP port if it is not a usual one"
+        )
         self._s_port.setMaximumWidth(90)
         address_layout.addWidget(self._s_port)
         self._discover_btn = QPushButton("Load Streams")
         set_button_variant(self._discover_btn, "secondary")
-        self._discover_btn.setToolTip("Ask the camera over ONVIF for the streams it offers")
+        self._discover_btn.setToolTip(
+            "Ask the camera for its streams: over ONVIF, else at the usual RTSP addresses"
+        )
         self._discover_btn.clicked.connect(self._on_discover)
         address_layout.addWidget(self._discover_btn)
         form.addRow("Address:", address_row)
@@ -1751,6 +1857,8 @@ class AddEditCameraDialog(QDialog):
             "Recorded, and shown in single view. Usually the highest resolution."
         )
         form.addRow("Main stream:", self._s_main_combo)
+        self._s_main_url = self._stream_url_label()
+        form.addRow("", self._s_main_url)
 
         self._s_sub_combo = QComboBox()
         self._s_sub_combo.setToolTip(
@@ -1758,10 +1866,31 @@ class AddEditCameraDialog(QDialog):
             "Any stream can also be picked per view from a tile's right-click menu."
         )
         form.addRow("Grid stream:", self._s_sub_combo)
+        self._s_sub_url = self._stream_url_label()
+        form.addRow("", self._s_sub_url)
+        self._s_main_combo.currentIndexChanged.connect(self._sync_stream_urls)
+        self._s_sub_combo.currentIndexChanged.connect(self._sync_stream_urls)
 
         vl.addLayout(form)
         self._show_stream_choices([], None, None)
         return w
+
+    @staticmethod
+    def _stream_url_label() -> QLabel:
+        """The chosen stream's address under its list (never with credentials)."""
+        label = QLabel()
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        label.setWordWrap(True)
+        set_label_role(label, "hint")
+        label.setVisible(False)
+        return label
+
+    def _sync_stream_urls(self, _index: int = 0) -> None:
+        main, sub = self._chosen_streams()
+        for label, stream in ((self._s_main_url, main), (self._s_sub_url, sub)):
+            url = _split_credentials(stream.url or "")[0] if stream else ""
+            label.setText(url)
+            label.setVisible(bool(url))
 
     def _show_stream_choices(
         self, choices: list[StreamChoice], main_url: str | None, sub_url: str | None
@@ -1775,6 +1904,7 @@ class AddEditCameraDialog(QDialog):
             self._s_sub_combo.addItem("Load the camera's streams first", None)
             self._s_main_combo.setEnabled(False)
             self._s_sub_combo.setEnabled(False)
+            self._sync_stream_urls()
             return
         self._s_main_combo.setEnabled(True)
         self._s_sub_combo.setEnabled(True)
@@ -1787,6 +1917,7 @@ class AddEditCameraDialog(QDialog):
             self._s_main_combo.setCurrentIndex(urls.index(main_url))
         if sub_url and sub_url in urls:
             self._s_sub_combo.setCurrentIndex(urls.index(sub_url) + 1)  # 0: same as main
+        self._sync_stream_urls()
 
     def _build_advanced_tab(self) -> QWidget:
         w = QWidget()
@@ -2384,15 +2515,19 @@ class AddEditCameraDialog(QDialog):
     # ------------------------------------------------------------------
 
     def _on_discover(self) -> None:
+        if self._detect_worker is not None:
+            # The button reads Stop while a typed address is being checked.
+            self._detect_worker.stop()
+            self._discover_btn.setEnabled(False)
+            set_status_tone(self._discover_status, "muted")
+            self._discover_status.setText("Stopping…")
+            return
         host = self._s_host.text().strip()
         if not host:
             set_status_tone(self._discover_status, "warning")
             self._discover_status.setText("Enter a camera IP address first.")
             return
         self._stop_streams_worker()
-        self._discover_btn.setEnabled(False)
-        set_status_tone(self._discover_status, "info")
-        self._discover_status.setText("Asking the camera for its streams…")
         main_before, sub_before = self._chosen_streams()
         self._keep_choice = (
             main_before.url if main_before else None,
@@ -2401,13 +2536,42 @@ class AddEditCameraDialog(QDialog):
         self._show_stream_choices([], None, None)
 
         port = self._s_port.value()
-        # A device from a search is asked by its result id; a typed address
-        # is looked up first.
-        candidate_id = (
-            self._candidate.candidate_id
-            if self._candidate and self._candidate.address == host
-            else None
+        # A device from a search is asked by its result id over ONVIF; a
+        # typed address is checked over ONVIF, then at the usual RTSP
+        # stream addresses.
+        self._detected = None
+        pick = self._search_pick
+        if pick is not None and pick.address == host:
+            self._load_onvif_streams(host, port, pick.candidate_id)
+            return
+        self._start_detect(host, port)
+
+    def _start_detect(self, host: str, port: int) -> None:
+        set_status_tone(self._discover_status, "info")
+        self._discover_status.setText("Checking ONVIF…")
+        logger.info("Camera detection started: host=%s, port=%d", host, port)
+        worker = _DetectWorker(
+            self._endpoint,
+            host,
+            port,
+            *self._onvif_credentials(),
+            self._allow_password_text.isChecked(),
         )
+        worker.progress.connect(self._on_detect_progress)
+        worker.done.connect(self._on_detect_done)
+        worker.finished.connect(worker.deleteLater)
+        self._detect_worker = worker
+        self._discover_btn.setText("Stop")
+        self._discover_btn.setToolTip("Stop looking for this camera's streams")
+        worker.start()
+
+    def _load_onvif_streams(self, host: str, port: int, candidate_id: str | None) -> None:
+        """Ask a device over ONVIF only: one from a search (by its result id),
+        or a typed address (looked up first) when the recorder cannot check
+        RTSP addresses."""
+        self._discover_btn.setEnabled(False)
+        set_status_tone(self._discover_status, "info")
+        self._discover_status.setText("Asking the camera for its streams…")
         logger.info("ONVIF discovery started: host=%s, port=%d", host, port)
         worker = _StreamsWorker(
             self._endpoint,
@@ -2425,6 +2589,88 @@ class AddEditCameraDialog(QDialog):
     def _onvif_credentials(self) -> tuple[str, str]:
         user = self._user.text().strip()
         return (user, self._password()) if user else ("", "")
+
+    def _end_detect(self) -> None:
+        self._detect_worker = None
+        self._discover_btn.setText("Load Streams")
+        self._discover_btn.setToolTip(
+            "Ask the camera for its streams: over ONVIF, else at the usual RTSP addresses"
+        )
+        self._discover_btn.setEnabled(True)
+
+    def _on_detect_progress(self, result: object) -> None:
+        if not isinstance(result, dict):
+            return
+        status = DetectStatus.from_dict(result)
+        if status.running and status.message and self._detect_worker is not None:
+            if self._discover_status.text() != "Stopping…":
+                set_status_tone(self._discover_status, "info")
+                self._discover_status.setText(status.message)
+
+    def _on_detect_done(self, result: object) -> None:
+        host, port = self._s_host.text().strip(), self._s_port.value()
+        self._end_detect()
+        if isinstance(result, IpcError) and result.code == _METHOD_NOT_FOUND:
+            # An older recorder: ONVIF only, as before.
+            self._load_onvif_streams(host, port, None)
+            return
+        if isinstance(result, IpcError):
+            # The recorder's own words (e.g. another check is running).
+            logger.warning("Camera detection refused: %s", result.message)
+            set_status_tone(self._discover_status, "error")
+            self._discover_status.setText(result.message)
+            self._restore_saved_choices()
+            return
+        if not isinstance(result, dict):
+            self._on_discover_done(result)
+            return
+        status = DetectStatus.from_dict(result)
+        logger.info(
+            "Camera detection finished: outcome=%s, method=%s", status.outcome, status.method
+        )
+        found = [c for c in status.streams if c.url]
+        if status.outcome != "found" or not found:
+            if status.onvif_rejected:
+                # No ONVIF set up with a password ONVIF refused.
+                self._detected = (host, None, True)
+            tone, text = detect_outcome_text(status)
+            set_status_tone(self._discover_status, tone)
+            self._discover_status.setText(text)
+            self._restore_saved_choices()
+            return
+        if status.candidate is not None:
+            self._detected = (
+                status.candidate.address or host,
+                status.onvif_device_url,
+                status.onvif_rejected,
+            )
+        self._on_discover_done(
+            {
+                "candidate": result.get("candidate"),
+                "streams": result.get("streams"),
+                "main_stream_id": status.main_stream_id,
+                "sub_stream_id": status.sub_stream_id,
+            }
+        )
+        tone, text = detect_outcome_text(status)
+        set_status_tone(self._discover_status, tone)
+        self._discover_status.setText(text)
+
+    def _stop_detect_worker(self) -> None:
+        w = self._detect_worker
+        if w is None:
+            return
+        for signal, slot in (
+            (w.progress, self._on_detect_progress),
+            (w.done, self._on_detect_done),
+        ):
+            try:
+                signal.disconnect(slot)
+            except Exception:
+                pass
+        w.stop()  # it cancels the check; the backend also ends it when unpolled
+        retire(w)  # still running: kept until it finishes, never destroyed running
+        self._detect_worker = None
 
     def _on_discover_done(self, result: object) -> None:
         self._discover_btn.setEnabled(True)
@@ -2545,6 +2791,7 @@ class AddEditCameraDialog(QDialog):
             retire(plugins)
             self._plugins_worker = None
         self._stop_streams_worker()
+        self._stop_detect_worker()
         batch = self._batch_worker
         if batch is not None:
             try:
@@ -2770,7 +3017,7 @@ class AddEditCameraDialog(QDialog):
         request leaves out)."""
         endpoint = self._located_onvif_endpoint(main_url)
         allow = self._allow_password_text.isChecked()
-        if endpoint is None and allow:
+        if endpoint is None and allow and not self._onvif_refused_here():
             host = _url_host_port(main_url)[0]
             if host:
                 endpoint = {"device_url": f"http://{host}/onvif/device_service"}
@@ -2782,6 +3029,17 @@ class AddEditCameraDialog(QDialog):
             endpoint["allow_password_text"] = allow
         return endpoint
 
+    def _onvif_refused_here(self) -> bool:
+        """The last stream check of the typed address says ONVIF refused the
+        password: snapshots, events and PTZ would send it again and again."""
+        detected = self._detected
+        return (
+            self._mode() == "onvif"
+            and detected is not None
+            and detected[0] == self._s_host.text().strip()
+            and detected[2]
+        )
+
     def _located_onvif_endpoint(self, main_url: str) -> dict | None:
         host, port = self._s_host.text().strip(), self._s_port.value()
         saved = self._onvif
@@ -2789,6 +3047,19 @@ class AddEditCameraDialog(QDialog):
         saved_host, saved_port = (
             _url_host_port(saved_url) if isinstance(saved_url, str) else ("", None)
         )
+        detected = self._detected if self._detected and self._detected[0] == host else None
+        if self._mode() == "onvif" and host and detected is not None:
+            # The stream check knows where ONVIF accepted the password, if it
+            # did: the typed port may have been an RTSP port. One that
+            # refused it is never set up (a camera saved with it is kept).
+            device_url = detected[1]
+            if device_url and _url_host_port(device_url)[0] == host:
+                if saved is not None and saved_url == device_url:
+                    return saved
+                return {"device_url": device_url}
+            if saved is not None and saved_host == host:
+                return saved
+            return None
         if self._mode() == "onvif" and host:
             if saved is not None and saved_host == host and (saved_port or 80) == port:
                 return saved

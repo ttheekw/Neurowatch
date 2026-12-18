@@ -12,6 +12,7 @@
 //! persists a camera: `camera.discovery.add` builds the configuration and the
 //! RPC handler adds it through the same validation as `camera.add`.
 
+pub mod detect;
 pub mod matchers;
 pub mod net;
 pub mod onvif;
@@ -194,6 +195,10 @@ struct Scan {
 struct Inner {
     scans: HashMap<String, Scan>,
     candidates: HashMap<String, Candidate>,
+    /// Stream detections of typed-in cameras (`detect`).
+    detects: HashMap<String, detect::DetectJob>,
+    /// Passwords cameras did not accept lately, per address (`detect`).
+    sign_ins: detect::budget::SignIns,
 }
 
 /// The discovery service of one node. Cheap to share; every UI uses the same one.
@@ -202,6 +207,8 @@ pub struct DiscoveryService {
     ports: Ports,
     /// Tests search loopback, which real searches refuse.
     allow_loopback: bool,
+    /// Ports, time limits and budgets of stream detection.
+    detect: detect::DetectConfig,
 }
 
 impl Default for DiscoveryService {
@@ -232,6 +239,7 @@ impl DiscoveryService {
             inner: Arc::new(Mutex::new(Inner::default())),
             ports: Ports::REAL,
             allow_loopback: false,
+            detect: detect::DetectConfig::real(),
         }
     }
 
@@ -253,6 +261,7 @@ impl DiscoveryService {
             inner: Arc::new(Mutex::new(Inner::default())),
             ports,
             allow_loopback: true,
+            detect: detect::DetectConfig::real(),
         }
     }
 
@@ -398,29 +407,7 @@ impl DiscoveryService {
         cameras: &[CameraConfig],
     ) -> Result<DiscoveryCandidate> {
         let ip = resolve(address, from_portal, self.allow_loopback).await?;
-        let mut found = probe_one(ip, self.ports.ws_discovery).await;
-        let mut device_urls = found
-            .as_ref()
-            .map(|f| f.device_urls.clone())
-            .unwrap_or_default();
-        for url in onvif::device_url_candidates(ip, port) {
-            if !device_urls.contains(&url) {
-                device_urls.push(url);
-            }
-        }
-        let probe = found.take().unwrap_or(ProbeMatch {
-            endpoint_reference: None,
-            device_urls: Vec::new(),
-            name: None,
-            hardware: None,
-            manufacturer: None,
-            video: true,
-        });
-        let mut candidate = new_candidate(opaque_id(), ip, probe, device_urls);
-        candidate.hikvision_hint = port == Some(onvif::HIKVISION_SDK_PORT);
-        enrich(&mut candidate).await;
-        // ONVIF may be off; known stream paths are offered instead.
-        settle(&mut candidate);
+        let candidate = locate(self.ports.ws_discovery, ip, port, None).await;
         let shown = present(&candidate, cameras);
         let mut inner = self.lock();
         prune(&mut inner);
@@ -628,6 +615,7 @@ fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
 }
 
 fn prune(inner: &mut Inner) {
+    detect::prune(inner);
     let now = Instant::now();
     inner.candidates.retain(|_, c| c.expires > now);
     inner.scans.retain(|_, s| {
@@ -974,6 +962,49 @@ fn note_of(candidate: &Candidate) -> Option<String> {
     None
 }
 
+/// A device known only by its address, asked who it is: its ONVIF
+/// device service on `port` and the usual ports (only those in
+/// `open_ports`, when given), after a unicast WS-Discovery probe.
+async fn locate(
+    ws_discovery: u16,
+    ip: Ipv4Addr,
+    port: Option<u16>,
+    open_ports: Option<&[u16]>,
+) -> Candidate {
+    let mut found = probe_one(ip, ws_discovery).await;
+    let mut device_urls = found
+        .as_ref()
+        .map(|f| f.device_urls.clone())
+        .unwrap_or_default();
+    let on_open_port = |url: &str| {
+        open_ports.is_none_or(|open| {
+            reqwest::Url::parse(url)
+                .ok()
+                .and_then(|u| u.port_or_known_default())
+                .is_some_and(|p| open.contains(&p))
+        })
+    };
+    for url in onvif::device_url_candidates(ip, port) {
+        if !device_urls.contains(&url) && on_open_port(&url) {
+            device_urls.push(url);
+        }
+    }
+    let probe = found.take().unwrap_or(ProbeMatch {
+        endpoint_reference: None,
+        device_urls: Vec::new(),
+        name: None,
+        hardware: None,
+        manufacturer: None,
+        video: true,
+    });
+    let mut candidate = new_candidate(opaque_id(), ip, probe, device_urls);
+    candidate.hikvision_hint = port == Some(onvif::HIKVISION_SDK_PORT);
+    enrich(&mut candidate).await;
+    // ONVIF may be off; known stream paths are offered instead.
+    settle(&mut candidate);
+    candidate
+}
+
 /// Ask a device who it is without credentials, and read its streams when it
 /// lets anyone do so (they prove whether it is already added).
 async fn enrich(candidate: &mut Candidate) {
@@ -1022,12 +1053,44 @@ fn promote(candidate: &mut Candidate, url: &str) {
     }
 }
 
-/// Device information and every stream of a candidate.
+/// Device information and every stream of a candidate: over ONVIF, else
+/// (ONVIF off) the maker's usual stream paths when they are known.
 async fn fetch_streams(
     candidate: &Candidate,
     credentials: Option<&Credentials>,
 ) -> std::result::Result<(DeviceInfo, Vec<CachedStream>), OnvifError> {
+    fetch_streams_with(candidate, credentials, true, None).await
+}
+
+/// Device information and every stream of a candidate, over ONVIF only.
+/// Every request carrying the password counts against `budget` (a camera
+/// check's), of which this may spend up to `stage_limit`.
+async fn fetch_onvif_streams(
+    candidate: &Candidate,
+    credentials: Option<&Credentials>,
+    budget: Arc<detect::budget::AuthBudget>,
+    stage_limit: u32,
+) -> std::result::Result<(DeviceInfo, Vec<CachedStream>), OnvifError> {
+    fetch_streams_with(candidate, credentials, false, Some((budget, stage_limit))).await
+}
+
+async fn fetch_streams_with(
+    candidate: &Candidate,
+    credentials: Option<&Credentials>,
+    maker_paths: bool,
+    budget: Option<(Arc<detect::budget::AuthBudget>, u32)>,
+) -> std::result::Result<(DeviceInfo, Vec<CachedStream>), OnvifError> {
+    let maker_streams = |candidate: &Candidate| {
+        if maker_paths {
+            template_streams(candidate)
+        } else {
+            None
+        }
+    };
     let mut client = SoapClient::new()?;
+    if let Some((budget, stage_limit)) = budget {
+        client = client.with_budget(budget, stage_limit);
+    }
     let mut last = OnvifError::Unreachable("no device service answered".into());
     for device_url in &candidate.device_urls {
         client.sync_clock(device_url).await;
@@ -1041,18 +1104,18 @@ async fn fetch_streams(
                 continue;
             }
             // ONVIF off, or (found without ONVIF) a web page that is not ONVIF.
-            Err(OnvifError::Disabled) if template_streams(candidate).is_some() => {
+            Err(OnvifError::Disabled) if maker_streams(candidate).is_some() => {
                 return Ok((
                     candidate.info.clone(),
-                    template_streams(candidate).unwrap_or_default(),
+                    maker_streams(candidate).unwrap_or_default(),
                 ));
             }
             Err(OnvifError::Invalid(_))
-                if candidate.origin != Origin::Onvif && template_streams(candidate).is_some() =>
+                if candidate.origin != Origin::Onvif && maker_streams(candidate).is_some() =>
             {
                 return Ok((
                     candidate.info.clone(),
-                    template_streams(candidate).unwrap_or_default(),
+                    maker_streams(candidate).unwrap_or_default(),
                 ));
             }
             Err(error) => return Err(error),
@@ -1102,7 +1165,7 @@ async fn fetch_streams(
         }
         return Ok((info, streams));
     }
-    if let Some(streams) = template_streams(candidate) {
+    if let Some(streams) = maker_streams(candidate) {
         return Ok((candidate.info.clone(), streams));
     }
     Err(last)

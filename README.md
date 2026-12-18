@@ -88,7 +88,7 @@ NeuroWatch is **free and open source** ([Apache-2.0](LICENSE)), including its Ne
 
 ### Cameras
 - **Search Network** finds ONVIF cameras on your network, shows their model and whether they're ready, need a password, or are already added. Then add them in a few clicks.
-- Or add one by its address on the **Camera** tab, two ways: **Automatic (ONVIF)** asks the camera for its streams (enter its address, username and password, then **Load Streams**, and pick the main and grid stream from the lists), or **Stream URLs** for any camera by its stream address: RTSP/RTSPS, RTMP, MJPEG over HTTP(S), USB cameras (Linux with V4L2, Windows with Media Foundation), or a video file. A USB camera is recorded only on a computer with a hardware H.264 encoder (see Troubleshooting).
+- Or add one by its address on the **Camera** tab, two ways: **Automatic** asks the camera for its streams (enter its address, username and password, then **Load Streams**, and pick the main and grid stream from the lists): over ONVIF, or, when ONVIF is off, at the usual RTSP stream addresses of common camera makers, without locking the camera's account (it sends the password at most twice in total, over ONVIF and RTSP together, until the camera accepts it), or **Stream URLs** for any camera by its stream address: RTSP/RTSPS, RTMP, MJPEG over HTTP(S), USB cameras (Linux with V4L2, Windows with Media Foundation), or a video file. A USB camera is recorded only on a computer with a hardware H.264 encoder (see Troubleshooting).
 - **Edit Camera** opens on the same tab with the camera's saved streams to choose from. Its password is kept unless you type a new one.
 - **Several streams per camera:** NeuroWatch records the best-quality stream and shows a lighter one in the grid. You can pick another stream for any tile from its right-click menu.
 - Test a camera before saving it, and see each camera's live status, codec and resolution on its tile.
@@ -401,7 +401,7 @@ Replace `<owner>/<repo>` with this repository's name on GitHub. Windows installe
 1. **Open NeuroWatch** from your applications menu, or run `neurowatch`. The first time, it sets up its background service and tray icon, so recording carries on after you close the window and resumes after a restart.
 2. **Add a camera:** click **＋ Add Camera**.
    - **Search Network** lists the cameras NeuroWatch finds. Pick one, enter its password, choose its streams, and add it.
-   - Or open the **Camera** tab and choose **Automatic (ONVIF)** to load streams by address, or **Stream URLs** to enter one yourself, for example `rtsp://192.168.1.100:554/stream1`. Enter the camera's username and password in their fields. **Test Connection** checks the selected streams before you save.
+   - Or open the **Camera** tab and choose **Automatic** to load streams by address (over ONVIF, or at the usual RTSP addresses when ONVIF is off), or **Stream URLs** to enter one yourself, for example `rtsp://192.168.1.100:554/stream1`. Enter the camera's username and password in their fields. **Test Connection** checks the selected streams before you save.
 3. **Recording:** new cameras are set to record by default (**Record this camera** on the camera's **Recording** tab). To record every camera at once, turn on **Enable local recording for all cameras** in **Settings → Recording**. That page is also where you choose the drive to record to.
 4. **Watch recordings** in the **Playback** tab.
 5. **Optional:** link to NeuroWatch Cloud from **Settings → Cloud** to watch from a browser.

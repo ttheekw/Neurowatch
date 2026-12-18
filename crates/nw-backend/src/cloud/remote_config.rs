@@ -2182,6 +2182,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn portal_cannot_detect_a_cameras_streams() {
+        let (remote, state, path) = remote("discovery-detect");
+        let mut refused = Vec::new();
+        for method in [
+            "camera.discovery.detect",
+            "camera.discovery.detect_status",
+            "camera.discovery.detect_cancel",
+        ] {
+            refused.push(
+                remote
+                    .execute_from_portal(
+                        method,
+                        &json!({"address": "192.168.1.64", "username": "admin", "password_b64": "cHc=", "detect_id": "x"}),
+                        true,
+                    )
+                    .await,
+            );
+        }
+        done(&state, &path).await;
+        for answer in refused {
+            assert_eq!(
+                answer.unwrap_err(),
+                "this request is not allowed from the web portal"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn portal_motion_validation_refuses_silently_dropped_zones() {
         let (remote, state, path) = remote("invalid-motion");
         let result = remote
