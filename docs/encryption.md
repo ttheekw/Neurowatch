@@ -1,0 +1,397 @@
+# Encryption in NeuroWatch
+
+This page lists which of NeuroWatch's connections are encrypted, what it keeps
+on your computer, and how each of those files is protected. In short:
+
+- **Connections to NeuroWatch Cloud are encrypted** (TLS). Camera addresses and
+  passwords you enter in the web portal are also encrypted from your browser to
+  your recorder, so the cloud passes them on but cannot read them.
+- **Connections to cameras are encrypted only when the camera offers it**:
+  `rtsps://` streams and HTTPS. Plain `rtsp://` and `http://` cameras send video
+  and sign-in details unencrypted over your network.
+- **NeuroWatch does not encrypt recordings, exports, event pictures or its
+  settings file on disk.** To protect footage on a stolen or discarded drive,
+  use disk encryption: BitLocker on Windows, LUKS on Linux, or encrypted
+  network storage. See [Encrypting recordings](#encrypting-recordings).
+
+## Contents
+
+- [Connections (in transit)](#connections-in-transit)
+  - [Cameras](#cameras)
+  - [The desktop app and the recorder](#the-desktop-app-and-the-recorder)
+  - [NeuroWatch Cloud](#neurowatch-cloud)
+  - [MQTT and Home Assistant](#mqtt-and-home-assistant)
+  - [Alert channels and email](#alert-channels-and-email)
+  - [Analytics plugins](#analytics-plugins)
+  - [Updates and downloads](#updates-and-downloads)
+- [Stored on your computer (at rest)](#stored-on-your-computer-at-rest)
+  - [Every location counts](#every-location-counts)
+- [Encrypting recordings](#encrypting-recordings)
+- [Limits of what NeuroWatch protects](#limits-of-what-neurowatch-protects)
+
+## Connections (in transit)
+
+| Connection | Encrypted | Details |
+|---|---|---|
+| Camera video, `rtsp://` | No | Video, sound and sign-in travel unencrypted on your network. |
+| Camera video, `rtsps://` | Yes (TLS) | A self-signed camera certificate is trusted on first use and pinned. With the camera's transport on TCP (the default), the video travels inside the TLS connection. See [Cameras](#cameras). |
+| Camera video over `http://` or `https://` (MJPEG) | Only with `https://` | |
+| ONVIF (finding cameras, loading streams, events, PTZ) | Only when the camera offers HTTPS | The password is sent as a digest. The password itself is sent only over HTTPS, or when you allow it for that camera. |
+| Camera's own snapshot for portal thumbnails | Only over HTTPS | Digest sign-in. The password itself is sent only over HTTPS or when you allow it; otherwise the thumbnail comes from the video stream. |
+| Events a camera pushes to the recorder | No (HTTP, port 7681) | Carries event details, no password. Accepted only from that camera. |
+| Two-way audio (Talk) | Only with `rtsps://` | Uses the camera's RTSP connection. |
+| Desktop app and tray to the recorder, Linux | No (stays on this computer) | A socket only your user can open. |
+| Desktop app and tray to the recorder, Windows | No (stays on this computer) | `127.0.0.1`; every request needs your local connection token. |
+| Live pictures for the video wall | Not a network connection | Shared memory on the same computer. |
+| Recorder to NeuroWatch Cloud | Yes (TLS) | Outgoing only; release builds connect only to `neurowatch.app`. NeuroWatch Cloud can read what the recorder reports. |
+| Camera addresses and passwords entered in the web portal | Yes, browser to recorder | Encrypted for the recorder inside the TLS connection; the cloud passes them on. See the limit under [NeuroWatch Cloud](#neurowatch-cloud). |
+| Live video, playback and Talk in the web portal | Yes (WebRTC) | Not end to end: it passes through NeuroWatch Cloud's media server, which can read it. |
+| Clips exported from the web portal | Yes (HTTPS) | Uploaded to cloud storage for download. |
+| Cloud Backup | Yes (TLS 1.3) | Stored encrypted to a key only you hold; not end to end. |
+| Email alerts | Not sent by the recorder | NeuroWatch Cloud sends them; the recorder sends it each event's basics over the cloud link. |
+| MQTT broker | Only with **Encrypted connection (TLS)** | Off unless you tick it. |
+| ntfy and webhook alerts | Only with an `https://` address | |
+| Telegram alerts | Yes (HTTPS) | |
+| Analytics plugin on the same computer | No (stays on this computer) | |
+| Analytics plugin on another computer (`tls:` or `quic:`) | Yes (TLS 1.3) | |
+| Desktop update check | Yes (HTTPS) | |
+| Downloads | Yes (HTTPS) | Each release's `SHA256SUMS` file is signed with Sigstore. |
+| Archive or recording folder on a NAS | Depends on the share | NeuroWatch writes the files; the operating system's connection to the share carries them. |
+
+### Cameras
+
+**RTSP and RTSPS.** A camera added with an `rtsp://` address sends its video and
+sound unencrypted, and NeuroWatch signs in to it over the same unencrypted
+connection, in whichever way the camera asks: Basic sign-in sends the password
+itself, Digest sign-in sends a hash of it. Anyone who can see that network
+traffic can watch the video. Use `rtsps://` (RTSP over TLS) where the camera
+offers it, and keep cameras on a network that only they and the recorder use.
+
+For `rtsps://` cameras, NeuroWatch accepts a certificate from an authority the
+computer trusts. Any other certificate (most cameras have a self-signed one) is
+trusted the first time, and its SHA-256 fingerprint is saved with the camera.
+After that, NeuroWatch connects only while the camera presents that same
+certificate (or one from an authority the computer trusts), and refuses any
+other certificate before it sends the user name and password. The first
+connection has nothing to compare with, so add RTSPS cameras over a network you
+trust. **Skip certificate check** turns this off for a camera: the connection
+is still encrypted, but the camera at the other end is not verified. Details:
+[RTSPS cameras and their certificates](../README.md#rtsps-cameras-and-their-certificates).
+
+The video is inside the TLS connection when the camera's transport is **TCP**
+(the default). NeuroWatch does not ask cameras for encrypted RTP (SRTP), so
+with **UDP** the video packets travel outside the TLS connection: keep RTSPS
+cameras on TCP.
+
+**ONVIF.** NeuroWatch talks ONVIF to a camera over HTTP, or over HTTPS when the
+camera advertises an HTTPS address. It signs in with a WS-Security password
+digest (a hash of the password and a one-time value), not the password itself.
+It sends the password itself only over HTTPS, or over plain HTTP for a camera
+where you tick **Allow sending the password unencrypted (for older cameras on
+plain HTTP)**. That setting is off unless you turn it on. Over plain HTTP the
+rest of the ONVIF exchange (stream addresses, events, PTZ commands) is
+unencrypted. See [Signing in and safety](onvif.md#signing-in-and-safety).
+
+**The camera's own snapshot (portal thumbnails).** For a linked recorder, a
+thumbnail can come from the camera's own JPEG snapshot. NeuroWatch signs in
+the same way as its ONVIF client: it answers the camera's HTTP Digest challenge
+whenever the camera offers one, and sends the password with HTTP Basic (which
+reveals it) only over HTTPS or when **Allow sending the password
+unencrypted** is on for that camera. Otherwise it does not send the password:
+it skips the snapshot, notes this once in the log, and takes the thumbnail from
+the camera's video stream instead.
+
+**Camera events.** Cameras that push their events send them to the recorder
+over plain HTTP, to port 7681 (`events.push_port` in `config.json`; 0 turns
+push off). These requests carry event details such as motion starting, not
+passwords or video. The recorder accepts a delivery only from that camera's
+address and only on the address it set up for that camera's subscription. When
+a camera cannot push, the recorder asks it for events over its ONVIF
+connection, which is encrypted only over HTTPS.
+
+**Two-way audio** uses the camera's RTSP connection, so it is encrypted only for
+`rtsps://` cameras.
+
+**Finding cameras** (Search Network) sends no password until you enter one for a
+camera you chose.
+
+### The desktop app and the recorder
+
+The desktop app, the tray icon and the `neurowatch` commands talk to the
+recorder over a local connection. It is not encrypted, and with the default
+settings it never leaves the computer. Only your own user can use it:
+
+- **Linux:** a Unix socket in a folder only your user can open
+  (`$XDG_RUNTIME_DIR/neurowatch/control.sock`, the socket `0600` in a `0700`
+  folder), and the recorder checks that each connecting program runs as the same
+  user.
+- **Windows:** TCP on `127.0.0.1:7676`, which only programs on this computer can
+  reach. Every request must carry your local connection token, or the recorder
+  refuses it without running any of its methods. The token is random, is
+  replaced each time the recorder starts, and is kept in
+  `%LOCALAPPDATA%\neurowatch\ipc-token-127.0.0.1-7676`, a file whose access list
+  names only your Windows account. If Windows does not let NeuroWatch set that
+  access list, the file keeps the access of its folder in your profile, and the
+  recorder's log says so.
+- **`NW_IPC_ENDPOINT`** can move the connection to another address. A TCP
+  address there follows the Windows rule (a token on every request), and the
+  connection is still unencrypted, so keep it on `127.0.0.1`.
+
+Live pictures for the video wall reach the desktop app through shared memory on
+the same computer, not over a network: on Linux, files under `/dev/shm` that
+only your user can read (`0600`); on Windows, a shared-memory section in your
+session.
+
+**The cloud key with Record from boot (Windows).** On Windows, the recorder's
+NeuroWatch Cloud key is encrypted for your Windows account (DPAPI). A recorder
+started at boot by **Record from boot** runs as your account but without your
+sign-in, so it cannot decrypt the key, and the cloud link waits. When you sign
+in, the tray or the window hands the key to the recorder over the local
+connection. First the recorder proves it can read your local data folder: the
+app writes a one-time random value there, and the recorder answers with a keyed
+hash of it. The app then sends the key, with a keyed hash over the request. The
+key stays on `127.0.0.1`, protected by the token described above, and the
+recorder keeps it in memory only. See
+[Record from boot on Windows](../README.md#recording-before-sign-in-on-windows).
+
+### NeuroWatch Cloud
+
+Linking to NeuroWatch Cloud is optional; a recorder that is not linked sends it
+nothing.
+
+- **The link** is one outgoing WebSocket over TLS (`wss://`). Release builds
+  connect only to `https://neurowatch.app`, check its certificate against the
+  public certificate authorities, and refuse unencrypted addresses. The recorder
+  proves who it is by signing each connection and each request with its own
+  Ed25519 key; the private key stays on the recorder.
+- **What NeuroWatch Cloud can read.** Everything below is encrypted on the way
+  and readable by NeuroWatch Cloud once it arrives:
+  - for each camera: its name and status, whether it records, its streams'
+    codecs, picture size, frame rate and bitrate, and the camera's maker,
+    model, serial number and network hardware (MAC) address;
+  - which times have recordings, and the recorder's time zone;
+  - thumbnails the portal asks for;
+  - diagnostics while a portal page shows them: resource use, the video
+    decoder, each camera's stream health, and the drives with their mount
+    points and free space;
+  - event notices for email alerts (see
+    [Alert channels and email](#alert-channels-and-email));
+  - the settings the portal can read and change without the end-to-end
+    encryption below: the site name, the recorder-wide recording settings
+    (including the recording folder's path), event history retention and the
+    event push port, and the choice of recording drive.
+
+  Camera addresses, user names and passwords are not part of any of these.
+  What linking sends is also listed under
+  [Privacy and responsible use](../README.md#privacy-and-responsible-use).
+- **Camera requests from the web portal are encrypted end to end.** Every
+  request about cameras, events, PTZ, Talk, alert channels and plugins, and any
+  request that carries a stream address, user name or password, is encrypted by
+  your browser for your recorder (ephemeral X25519, HKDF-SHA256, AES-256-GCM),
+  and the recorder encrypts its answer for that browser only. NeuroWatch Cloud
+  passes them on but cannot read them. The recorder refuses such a request if
+  it arrives unencrypted, if it has expired (a request is valid for at most 5
+  minutes), or if it has already received the same request. It never sends a stored camera password back to
+  the portal.
+
+  This protects your camera details from a cloud that passes messages on
+  without tampering with them. It has limits: the encryption runs in the portal
+  page your browser loads from NeuroWatch Cloud, the browser gets the
+  recorder's public key from NeuroWatch Cloud, and the recorder accepts any
+  encrypted request that reaches it over its own signed connection. A
+  compromised portal could therefore serve a page that reads what you type,
+  give your browser a different key, or send new requests of the allowed kinds.
+  It would still not receive the camera passwords stored on the recorder:
+  answers never include them, and pointing a camera at a different address
+  from the portal needs its user name and password entered again.
+- **Live video, playback and Talk** in the web portal use WebRTC through
+  NeuroWatch Cloud's media server. Each leg (recorder to media server, media
+  server to browser) is encrypted, as WebRTC always is, but the video is not
+  encrypted end to end: the media server that forwards it can read it.
+- **Clip exports** from the web portal are uploaded over HTTPS straight to cloud
+  storage, then deleted from the recorder.
+- **Cloud Backup** (optional, per camera) connects over QUIC or TLS over TCP,
+  both TLS 1.3. The backup server stores the footage encrypted with a key your
+  browser makes and only you hold: NeuroWatch Cloud keeps only the half that
+  locks footage, so it cannot open stored footage, or recover it if you lose the
+  key. It is not encrypted end to end: the backup server handles each minute of
+  video unencrypted while it prepares it for storage. While the backup server
+  cannot be reached, the recorder keeps the footage waiting to be sent on its
+  own disk, unencrypted like its recordings. See
+  [Privacy and responsible use](../README.md#privacy-and-responsible-use).
+
+### MQTT and Home Assistant
+
+MQTT (**Settings → Home Assistant**) sends events, camera states and each
+camera's latest event picture to your broker. It is encrypted only when
+**Encrypted connection (TLS)** is ticked, which is off unless you tick it (the
+usual TLS port is 8883). With TLS on, the broker's certificate is checked in
+one of three ways:
+
+- **Nothing more set:** against the public certificate authorities, with the
+  usual checks that the certificate names the broker's address and is in date.
+- **CA certificate** (a PEM file): only certificates signed by that authority,
+  with the same name and date checks. The file is read each time the
+  connection is set up.
+- **Certificate fingerprint** (SHA-256): only that exact certificate, for a
+  self-signed broker certificate. Its name and dates are not checked; the TLS
+  handshake still proves the broker holds that certificate's private key.
+
+Use a CA certificate or a fingerprint, not both. If a user name or password is
+set and TLS is off, **Settings → Home Assistant** warns that they are sent
+without encryption, and the recorder notes it once in its log (without the user
+name or password) when it connects. Setup:
+[Home Assistant and MQTT](../README.md#home-assistant-and-mqtt).
+
+### Alert channels and email
+
+ntfy, Telegram and webhook alerts are sent by the recorder over HTTP or HTTPS
+and may include the event's picture. Telegram is always reached over HTTPS. ntfy
+(`https://ntfy.sh` unless you enter another server) and webhooks use the address
+you enter: an `http://` address sends the alert, its picture and its token
+unencrypted. The recorder does not follow redirects, so alert data goes only to
+the address you entered. Desktop notifications stay on the computer.
+
+The recorder sends no email. For a linked recorder, NeuroWatch Cloud sends
+email alerts. For the events an email rule asks for, the recorder sends
+NeuroWatch Cloud only each event's number, kind, source, camera and start time
+(and, for a plugin's event, the plugin's id and its label), over the encrypted
+cloud link: no picture or detail text. With no email rules it sends none.
+
+### Analytics plugins
+
+A plugin on the same computer connects through a local socket (or `127.0.0.1`)
+without encryption, as the data does not leave the computer. A plugin on
+another computer connects with `quic:` or `tls:`, both TLS 1.3. An
+administrator must approve its key and permissions before it receives any
+video. Plain TCP is accepted only on `127.0.0.1` or `::1`. See
+[Identity and approval](technical/plugins.md#identity-and-approval).
+
+### Updates and downloads
+
+The desktop app checks `https://neurowatch.app` over HTTPS for a newer version.
+It downloads and installs nothing itself: the update button opens the downloads
+page in your browser. See [Desktop update notices](desktop-updates.md).
+
+Downloads are served over HTTPS. Each release includes a `SHA256SUMS` file
+signed with Sigstore, which you can use to check a download; see
+[Checking a download](../README.md#checking-a-download).
+
+## Stored on your computer (at rest)
+
+NeuroWatch keeps its files in a few folders. On Linux, `~/.config/neurowatch`
+(settings) and `~/.local/share/neurowatch` (local data); on Windows,
+`%APPDATA%\neurowatch` and `%LOCALAPPDATA%\neurowatch`. In Docker, the `/data` and
+`/recordings` volumes. "Owner-only" below means file mode `0600` (folders
+`0700`) on Linux, set by NeuroWatch.
+
+| What | Where | Encrypted by NeuroWatch | Protection |
+|---|---|---|---|
+| Recordings | The recording folder (by default `~/Videos/neurowatch`), and each camera's own folder if set | No | The operating system's file permissions for the folder. |
+| Recordings in the failover folder | **Settings → Recording → Failover Folder** (`recording.failover_path`) | No | As above. |
+| Archived recordings | **Settings → Archive** folder, for example on a NAS | No | As above, and the share's own settings. |
+| Exported clips (MP4, manifest, signature, drawings file) | Where you save them; portal exports in the local data folder's `exports` until uploaded | No | As above. Signed exports show whether the files changed; they do not hide the video. See [Signed exports](signed-exports.md). |
+| Event pictures (JPEG) | Local data folder, `events` | No | Inside the local data folder, which is owner-only on Linux. |
+| Cloud Backup footage waiting to be sent | Local data folder, `backup-outage` | No | Inside the local data folder, which is owner-only on Linux. |
+| Recording index, events and audit log | Local data folder, `neurowatch.db` | No | Owner-only on Linux. |
+| Plugin drawings history | Local data folder, `overlays.db` | No | Owner-only on Linux. |
+| Settings (`config.json`) with camera addresses, user names and passwords, the MQTT password, alert tokens and webhook addresses, plugin settings | Settings folder | No (camera passwords are base64-encoded, which anyone can decode) | Owner-only on Linux; on Windows, the access of your profile folder. |
+| Local account passwords | In `config.json` | Stored only as salted PBKDF2-HMAC-SHA256 hashes | As `config.json`. |
+| Two-step sign-in secrets | In `config.json` | Yes: AES-256-GCM, key in `accounts/two-step.key` | See the key files below. |
+| Key files: `accounts/two-step.key`, `export-signing.key`, `cloud-node/node.key`, plugin credentials in `plugins/` | Settings folder | Windows: yes, with DPAPI for your Windows account. Linux: no | Owner-only on Linux, where the recorder refuses a key file that others can read. |
+| Cloud link state (`cloud-node/cloud-state.json`) | Settings folder | No (holds no key) | Owner-only on Linux. |
+| Local connection token (Windows, or a TCP `NW_IPC_ENDPOINT`) | Local data folder, `ipc-token-…` | No | Owner-only on Linux; on Windows, an access list naming only your account. |
+| Floor plans (your site pictures, not camera pictures) | Settings folder, `floor-plans` | No | Owner-only on Linux. See [Where plans are kept](floor-plans.md#where-plans-are-kept). |
+| Logs | Linux `~/.local/state/neurowatch/logs`, Windows `%LOCALAPPDATA%\Neurowatch\logs`, and the desktop app's log in the local data folder | No | Owner-only on Linux. Logs can contain camera addresses, so check a log before you share it. |
+| Portal thumbnails and previews | Memory only | | Not written to disk. |
+
+DPAPI ties a key file to your Windows account: copied to another computer or
+account, it cannot be opened. It does not keep the key from programs running
+as you. On Linux the key files are protected only by their permissions, so
+anyone who can read your files (or root) can read them.
+
+### Every location counts
+
+Footage and pictures end up in more than one place. If you protect recordings,
+protect all of these:
+
+- the recording folder, and each camera's own folder if you set one;
+- the **failover folder**, which holds every recording made while the recording
+  folder could not be used (these recordings stay there);
+- the **archive** folder;
+- the folders you save **exported clips** in, and NeuroWatch's own `exports`
+  folder;
+- the **local data folder**: event pictures, the database (events and audit
+  log) and Cloud Backup footage waiting to be sent;
+- the **settings folder**: `config.json` with camera passwords, the key files
+  and floor plans;
+- copies: backups of these folders, and files saved with **Export Config…**
+  (a copy of `config.json`, camera passwords included);
+- on Docker, the host folders behind `/data` and `/recordings`.
+
+## Encrypting recordings
+
+NeuroWatch writes recordings as ordinary files and does not encrypt them. Use
+encryption below NeuroWatch for every location above:
+
+- **Windows:** turn on BitLocker (or Device Encryption) for the system drive and
+  every drive NeuroWatch records, fails over or archives to.
+- **Linux:** use LUKS full-disk encryption (usually chosen when installing the
+  system), or a LUKS-encrypted data drive for recordings.
+- **NAS:** use encrypted volumes on the NAS, and an encrypted connection to the
+  share where the NAS supports one.
+- **Docker:** encrypt the host drives behind the `/data` and `/recordings`
+  volumes.
+
+What disk encryption covers:
+
+- It protects a drive that is switched off, removed or thrown away.
+- While the computer runs and the drive is unlocked, the recorder and anyone who
+  can use your account (or an administrator or root) can read the files as
+  usual, so keep the computer account secure too.
+- A recorder that must start recording on its own, for example after a power
+  cut, cannot wait for someone to type a disk password, so its disk is usually
+  unlocked automatically (BitLocker with the computer's TPM only, or a LUKS key
+  stored on the computer). A stolen computer set up that way still starts and
+  unlocks its disk, and the footage is then protected only by the computer's
+  sign-in. Choose between unattended recording and a start-up password
+  knowingly.
+
+If a recording drive must be unlocked by hand when the computer starts,
+NeuroWatch does not record to it until it is unlocked: until then it treats the
+recording folder as missing (and records to the failover folder, if that is on
+a drive that is already unlocked). With **Record from boot** on Windows, keep
+recordings on a local drive that BitLocker unlocks automatically; a recorder
+started that way can reach only this computer's own drives.
+
+The effect of disk encryption on NeuroWatch's recording has not been measured.
+After turning it on, check that recording keeps up in **≡ → Diagnostics**.
+
+## Limits of what NeuroWatch protects
+
+- **Recordings, exports, event pictures, databases and settings are not
+  encrypted by NeuroWatch.** Anyone who can read the files can read their
+  contents.
+- **Camera passwords are stored readable in `config.json`** (base64 is not
+  encryption). On Linux the file is owner-only; on Windows it has the access of
+  your profile folder. Protect the computer account, and do not share the file
+  or an **Export Config…** copy.
+- **Plain `rtsp://` and `http://` cameras** send video and sign-in details
+  unencrypted. NeuroWatch cannot add encryption the camera does not offer.
+- **NeuroWatch Cloud can read what the recorder reports to it** (camera names,
+  status and hardware, diagnostics, thumbnails, event notices and the settings
+  the portal changes without end-to-end encryption). See
+  [NeuroWatch Cloud](#neurowatch-cloud).
+- **Video in the web portal and in Cloud Backup is not encrypted end to end:**
+  NeuroWatch Cloud's media server can read live video, and the backup server
+  handles each minute unencrypted while it prepares it for storage.
+- **End-to-end encryption of camera requests relies on the portal page and the
+  recorder key that NeuroWatch Cloud gives your browser.** See the limit under
+  [NeuroWatch Cloud](#neurowatch-cloud).
+- **Camera events are encrypted only over a camera's HTTPS ONVIF connection.**
+  Events a camera pushes to port 7681 are always plain HTTP; events the
+  recorder asks for travel over the camera's ONVIF connection.
+- **The local connection is not encrypted.** It stays on the computer unless
+  `NW_IPC_ENDPOINT` points it elsewhere.
+- **MQTT, ntfy and webhooks** are encrypted only when you set them up with TLS
+  or an `https://` address.

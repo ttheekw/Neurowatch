@@ -89,6 +89,12 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 - Docs: a new page, [ONVIF in NeuroWatch](docs/onvif.md), lists every ONVIF
   operation NeuroWatch uses and what for, and starts a tested camera list (empty
   for now); a new **Camera report** issue form collects test results for it.
+- Docs: a new page, [Encryption in NeuroWatch](docs/encryption.md), says which
+  connections are encrypted (cameras, the desktop app, NeuroWatch Cloud, Cloud
+  Backup, MQTT, alerts and plugins), what NeuroWatch Cloud can read, what
+  NeuroWatch stores on your computer and how each file is protected, and how
+  to protect recordings with disk encryption (BitLocker, LUKS or encrypted
+  network storage), as NeuroWatch does not encrypt them itself.
 - **MQTT: trust a broker's own certificate.** **Settings → Home Assistant**
   can now trust a broker that has its own certificate authority or a
   self-signed certificate, such as a typical Home Assistant Mosquitto broker:
