@@ -128,14 +128,32 @@ fn cropped(
     Some((size.0.checked_sub(across)?, size.1.checked_sub(down)?))
 }
 
-/// H.264 SPS (7.3.2.1.1) → cropped picture size.
+/// What an MP4 `avcC` box needs from an H.264 SPS beyond its first bytes
+/// (profile, constraint flags and level are the SPS's bytes 1 to 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvcSps {
+    pub width: u32,
+    pub height: u32,
+    pub profile_idc: u8,
+    /// 1 (4:2:0) unless a High profile SPS says otherwise.
+    pub chroma_format: u32,
+    pub bit_depth_luma_minus8: u32,
+    pub bit_depth_chroma_minus8: u32,
+}
+
 fn h264_size(nal: &[u8]) -> Option<(u32, u32)> {
+    avc_sps(nal).map(|sps| (sps.width, sps.height))
+}
+
+/// H.264 SPS (7.3.2.1.1) → cropped picture size and `avcC` fields.
+pub fn avc_sps(nal: &[u8]) -> Option<AvcSps> {
     let data = rbsp(nal);
     let mut bits = Bits::new(data.get(1..)?);
     let profile = bits.bits(8)?;
     bits.skip(16)?; // constraint flags, level
     bits.ue()?; // seq_parameter_set_id
     let mut chroma_format = 1;
+    let (mut bit_depth_luma_minus8, mut bit_depth_chroma_minus8) = (0, 0);
     if matches!(
         profile,
         100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
@@ -144,8 +162,8 @@ fn h264_size(nal: &[u8]) -> Option<(u32, u32)> {
         if chroma_format == 3 {
             bits.bit()?; // separate_colour_plane_flag
         }
-        bits.ue()?; // bit_depth_luma_minus8
-        bits.ue()?; // bit_depth_chroma_minus8
+        bit_depth_luma_minus8 = bits.ue()?;
+        bit_depth_chroma_minus8 = bits.ue()?;
         bits.bit()?; // qpprime_y_zero_transform_bypass_flag
         if bits.bit()? == 1 {
             let lists = if chroma_format == 3 { 12 } else { 8 };
@@ -197,7 +215,14 @@ fn h264_size(nal: &[u8]) -> Option<(u32, u32)> {
             (left, right, top, bottom),
         )?;
     }
-    (width > 0 && height > 0).then_some((width, height))
+    (width > 0 && height > 0).then_some(AvcSps {
+        width,
+        height,
+        profile_idc: u8::try_from(profile).ok()?,
+        chroma_format,
+        bit_depth_luma_minus8,
+        bit_depth_chroma_minus8,
+    })
 }
 
 fn skip_scaling_list(bits: &mut Bits, size: u32) -> Option<()> {
@@ -417,6 +442,35 @@ mod tests {
         assert_eq!(sps.general_ptl[11], 120);
         assert_eq!(sps_size(Codec::H265, &nal), Some((1920, 1080)));
         assert_eq!(sps_size(Codec::H264, &unhex(H264[0].0)), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn avc_details_for_mp4() {
+        let main = avc_sps(&unhex(H264[0].0)).unwrap();
+        assert_eq!((main.profile_idc, main.chroma_format), (77, 1));
+        let high_444 = avc_sps(&unhex(H264[1].0)).unwrap();
+        assert_eq!(
+            (high_444.profile_idc, high_444.chroma_format),
+            (244, 3),
+            "High 4:4:4"
+        );
+        assert_eq!(
+            (
+                high_444.bit_depth_luma_minus8,
+                high_444.bit_depth_chroma_minus8
+            ),
+            (0, 0)
+        );
+        let high = avc_sps(&unhex(H264[2].0)).unwrap();
+        assert_eq!(
+            (
+                high.width,
+                high.height,
+                high.profile_idc,
+                high.chroma_format
+            ),
+            (1920, 1080, 100, 1)
+        );
     }
 
     #[test]
