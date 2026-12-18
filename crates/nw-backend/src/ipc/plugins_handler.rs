@@ -15,6 +15,14 @@
 //!   plugins.overlays — {after?, timeout_ms? (≤ 10000), camera_ids?} →
 //!                    {seq, overlays: [Shown]}: the drawings shown now; with
 //!                    `after`, waits until something changed after it (viewer)
+//!   plugins.official.list   — {} → {plugins: [PluginView]}: NeuroWatch's own
+//!                    plugins, whether installed, running and added here
+//!   plugins.official.run    — {plugin, action: "enable"} → {job}: add and,
+//!                    when every check passes, approve an installed copy
+//!                    (`plugin_host::official`); errors carry `data.code`;
+//!                    the add and approval are audited as the caller's
+//!   plugins.official.job    — {job} → the job's step and outcome
+//!   plugins.official.cancel — {job} → {ok: true}: stop at the next step
 
 use std::sync::Arc;
 
@@ -23,6 +31,7 @@ use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
 use crate::app_state::AppState;
+use crate::audit::Caller;
 use crate::plugin_host::PluginsConfig;
 use nw_core::json::ValueExt;
 
@@ -31,14 +40,44 @@ const MAX_WAIT_MS: u64 = 10_000;
 
 pub struct PluginsHandler {
     state: Arc<RwLock<AppState>>,
+    /// This computer, for the official plugins' methods.
+    official: Arc<crate::plugin_host::official::Host>,
 }
 
 impl PluginsHandler {
     pub fn new(state: Arc<RwLock<AppState>>) -> Self {
-        Self { state }
+        Self {
+            state,
+            official: Arc::new(crate::plugin_host::official::Host::for_this_computer()),
+        }
     }
 
+    /// With the official plugins looked for in `host` (tests: never this
+    /// computer's own plugins).
+    #[cfg(test)]
+    pub(crate) fn with_official_host(
+        state: Arc<RwLock<AppState>>,
+        host: crate::plugin_host::official::Host,
+    ) -> Self {
+        Self {
+            state,
+            official: Arc::new(host),
+        }
+    }
+
+    /// [`Self::dispatch_as`] made by the recorder itself.
     pub async fn dispatch(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        self.dispatch_as(method, params, &Caller::system()).await
+    }
+
+    /// A request made by `caller`: the official plugins' Enable names them
+    /// in the audit log for what it adds and approves after answering.
+    pub async fn dispatch_as(
+        &self,
+        method: &str,
+        params: &Value,
+        caller: &Caller,
+    ) -> Result<Value, RpcError> {
         match method {
             "plugins.discover" => {
                 let (path, servers, statuses) = {
@@ -74,6 +113,7 @@ impl PluginsHandler {
                 )
             }
             "plugins.add" => self.add(params).await,
+            m if m.starts_with("plugins.official.") => self.official(m, params, caller).await,
             "plugins.pages" | "plugins.web.request" | "plugins.web.read" => {
                 let viewer = match params.get("_nw_web_viewer") {
                     Some(viewer) => serde_json::from_value(viewer.clone())
@@ -137,38 +177,9 @@ impl PluginsHandler {
             .identity
             .ok_or_else(|| RpcError::invalid_params("The plugin did not prove its identity"))?;
         if identity.public_key != key {
-            return Err(RpcError::invalid_params(
-                "The plugin key changed; review it again",
-            ));
+            return Err(RpcError::invalid_params(KEY_CHANGED));
         }
-        let server = state
-            .config
-            .plugins
-            .servers
-            .iter_mut()
-            .find(|server| server.id == id)
-            .ok_or_else(|| RpcError::invalid_params("Plugin not found"))?;
-        let previous = server.approval.clone();
-        server.approval = Some(nw_analytics_protocol::auth::Approval {
-            public_key: key.into(),
-            permissions: shown.permissions,
-        });
-        if let Err(error) = state.save_config() {
-            if let Some(server) = state
-                .config
-                .plugins
-                .servers
-                .iter_mut()
-                .find(|server| server.id == id)
-            {
-                server.approval = previous;
-            }
-            return Err(RpcError::internal(error.to_string()));
-        }
-        if let Some(previous) = previous.filter(|approval| approval.public_key != key) {
-            crate::plugin_host::credentials::forget(&state.config_path, id, &previous.public_key)
-                .map_err(RpcError::internal)?;
-        }
+        store_approval(&mut state, id, key, shown.permissions)?;
         Ok(json!({"ok":true}))
     }
 
@@ -468,60 +479,198 @@ impl PluginsHandler {
             .as_str()
             .filter(|address| address.len() <= 2048)
             .ok_or_else(|| RpcError::invalid_params("Plugin address is required"))?;
-        {
-            let state = self.state.read().await;
-            if let Some(id) = crate::plugin_host::discovery::existing(
-                address,
-                None,
-                &state.config.plugins.servers,
-                &[],
-            ) {
-                return Err(RpcError::invalid_params(format!(
-                    "This plugin has already been added as {id:?}"
-                )));
+        let server = add_server(&self.state, address, params.at("id").as_str()).await?;
+        Ok(json!(server))
+    }
+
+    async fn official(
+        &self,
+        method: &str,
+        params: &Value,
+        caller: &Caller,
+    ) -> Result<Value, RpcError> {
+        use crate::plugin_host::official::{self, Failure};
+        use crate::plugin_host::provenance::OfficialPlugin;
+        let jobs = self.state.read().await.plugins.official_jobs();
+        let job_id = || {
+            params
+                .at("job")
+                .as_str()
+                .ok_or_else(|| RpcError::invalid_params("'job' is required"))
+        };
+        let unknown_job = || {
+            official_error(Failure::new(
+                official::NOT_FOUND,
+                "No such job; it may have ended over 10 minutes ago",
+            ))
+        };
+        match method {
+            "plugins.official.list" => {
+                let plugins = official::list(&self.official, &self.state, &jobs).await;
+                Ok(json!({ "plugins": plugins }))
             }
+            "plugins.official.run" => {
+                let plugin = params
+                    .at("plugin")
+                    .as_str()
+                    .and_then(OfficialPlugin::from_manifest_id)
+                    .ok_or_else(|| {
+                        official_error(Failure::new(
+                            official::NOT_FOUND,
+                            "Not one of NeuroWatch's own plugins (nw.motion, nw.detect)",
+                        ))
+                    })?;
+                match params.at("action").as_str() {
+                    Some(official::ENABLE) => {}
+                    Some(action) if official::LATER.contains(&action) => {
+                        return Err(official_error(Failure::new(
+                            official::NOT_AVAILABLE,
+                            format!("This recorder cannot {action} plugins yet: install or update {} from its own download", plugin.name()),
+                        )))
+                    }
+                    _ => {
+                        return Err(official_error(Failure::new(
+                            official::INVALID_ACTION,
+                            "'action' must be \"enable\"",
+                        )))
+                    }
+                }
+                let job = official::enable(
+                    Arc::clone(&self.official),
+                    Arc::clone(&self.state),
+                    &jobs,
+                    plugin,
+                    caller.clone(),
+                )
+                .map_err(official_error)?;
+                Ok(json!({ "job": job }))
+            }
+            "plugins.official.job" => {
+                let view = jobs.get(job_id()?).ok_or_else(unknown_job)?;
+                serde_json::to_value(view).map_err(|e| RpcError::internal(e.to_string()))
+            }
+            "plugins.official.cancel" => {
+                if !jobs.cancel(job_id()?) {
+                    return Err(unknown_job());
+                }
+                Ok(json!({ "ok": true }))
+            }
+            _ => Err(RpcError::method_not_found()),
         }
-        let manifest = crate::plugin_host::discovery::inspect(address.into())
-            .await
-            .map_err(RpcError::invalid_params)?;
-        let mut state = self.state.write().await;
-        let statuses = state.plugins.status(&state.config.plugins.servers);
+    }
+}
+
+/// What `plugins.approve` answers when the key shown changed meanwhile.
+pub(crate) const KEY_CHANGED: &str = "The plugin key changed; review it again";
+
+/// An official plugin action's failure: its stable code in `data.code`.
+fn official_error(failure: crate::plugin_host::official::Failure) -> RpcError {
+    RpcError {
+        code: -32602,
+        message: failure.message,
+        data: Some(json!({ "code": failure.code })),
+    }
+}
+
+/// Add the plugin at `address` (as `plugins.add` does): refused when it was
+/// added already (by address, manifest id or key), checked by its signed
+/// hello, saved, or nothing changes. `id`: the recorder's name for it, else
+/// its manifest id.
+pub(crate) async fn add_server(
+    state: &RwLock<AppState>,
+    address: &str,
+    id: Option<&str>,
+) -> Result<crate::plugin_host::PluginServer, RpcError> {
+    {
+        let state = state.read().await;
         if let Some(id) = crate::plugin_host::discovery::existing(
             address,
-            Some(&manifest),
+            None,
             &state.config.plugins.servers,
-            &statuses,
+            &[],
         ) {
             return Err(RpcError::invalid_params(format!(
                 "This plugin has already been added as {id:?}"
             )));
         }
-        let server = crate::plugin_host::PluginServer {
-            id: params
-                .at("id")
-                .as_str()
-                .unwrap_or(&manifest.id)
-                .trim()
-                .into(),
-            address: crate::plugin_host::discovery::address_key(address)
-                .map_err(RpcError::invalid_params)?,
-            enabled: true,
-            approval: None,
-            credential_revision: 0,
-            plugin_id: Some(manifest.id),
-            managed: None,
-        };
-        let mut next = state.config.plugins.clone();
-        next.servers.push(server.clone());
-        next.validate(state.config.all_camera_ids())
-            .map_err(RpcError::invalid_params)?;
-        let previous = std::mem::replace(&mut state.config.plugins, next);
-        if let Err(error) = state.save_config() {
-            state.config.plugins = previous;
-            return Err(RpcError::internal(error.to_string()));
-        }
-        Ok(json!(server))
     }
+    let manifest = crate::plugin_host::discovery::inspect(address.into())
+        .await
+        .map_err(RpcError::invalid_params)?;
+    let mut state = state.write().await;
+    let statuses = state.plugins.status(&state.config.plugins.servers);
+    if let Some(id) = crate::plugin_host::discovery::existing(
+        address,
+        Some(&manifest),
+        &state.config.plugins.servers,
+        &statuses,
+    ) {
+        return Err(RpcError::invalid_params(format!(
+            "This plugin has already been added as {id:?}"
+        )));
+    }
+    let server = crate::plugin_host::PluginServer {
+        id: id.unwrap_or(&manifest.id).trim().into(),
+        address: crate::plugin_host::discovery::address_key(address)
+            .map_err(RpcError::invalid_params)?,
+        enabled: true,
+        approval: None,
+        credential_revision: 0,
+        plugin_id: Some(manifest.id),
+        managed: None,
+    };
+    let mut next = state.config.plugins.clone();
+    next.servers.push(server.clone());
+    next.validate(state.config.all_camera_ids())
+        .map_err(RpcError::invalid_params)?;
+    let previous = std::mem::replace(&mut state.config.plugins, next);
+    if let Err(error) = state.save_config() {
+        state.config.plugins = previous;
+        return Err(RpcError::internal(error.to_string()));
+    }
+    Ok(server)
+}
+
+/// Approve `key` with `permissions` for server `id` (the one write of an
+/// approval, for `plugins.approve` and the official plugins' Enable): not
+/// for a hosted plugin; saved, or taken back when saving fails; the previous
+/// key's credential is forgotten when the key changes.
+pub(crate) fn store_approval(
+    state: &mut AppState,
+    id: &str,
+    key: &str,
+    permissions: Vec<String>,
+) -> Result<(), RpcError> {
+    refuse_managed(state, id)?;
+    let server = state
+        .config
+        .plugins
+        .servers
+        .iter_mut()
+        .find(|server| server.id == id)
+        .ok_or_else(|| RpcError::invalid_params("Plugin not found"))?;
+    let previous = server.approval.clone();
+    server.approval = Some(nw_analytics_protocol::auth::Approval {
+        public_key: key.into(),
+        permissions,
+    });
+    if let Err(error) = state.save_config() {
+        if let Some(server) = state
+            .config
+            .plugins
+            .servers
+            .iter_mut()
+            .find(|server| server.id == id)
+        {
+            server.approval = previous;
+        }
+        return Err(RpcError::internal(error.to_string()));
+    }
+    if let Some(previous) = previous.filter(|approval| approval.public_key != key) {
+        crate::plugin_host::credentials::forget(&state.config_path, id, &previous.public_key)
+            .map_err(RpcError::internal)?;
+    }
+    Ok(())
 }
 
 /// Why a hosted plugin's camera cannot be unbound here.
