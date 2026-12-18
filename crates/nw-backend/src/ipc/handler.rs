@@ -196,6 +196,14 @@ impl RpcHandler {
         self
     }
 
+    /// With `plugins` serving `plugins.*` (tests: NeuroWatch's own plugins
+    /// looked for on a stand-in computer, never this one's).
+    #[cfg(test)]
+    pub(crate) fn with_plugins(mut self, plugins: super::plugins_handler::PluginsHandler) -> Self {
+        self.plugins = plugins;
+        self
+    }
+
     /// Serve the `cloud.*` methods (local socket only).
     pub fn with_cloud(mut self, cloud: impl Into<CloudMethods>) -> Self {
         self.cloud = Some(cloud.into());
