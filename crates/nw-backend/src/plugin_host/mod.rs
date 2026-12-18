@@ -20,8 +20,8 @@ pub mod lag;
 pub(crate) mod legacy_motion;
 pub(crate) mod official;
 pub mod overlays;
-// Read by `official` (Enable); some of it is for copies NeuroWatch installs
-// itself (receipts), which nothing creates yet.
+// Read by `official` (Enable, Install); a few helpers are used only on one
+// platform or by tests.
 #[allow(dead_code)]
 pub(crate) mod provenance;
 mod pump;

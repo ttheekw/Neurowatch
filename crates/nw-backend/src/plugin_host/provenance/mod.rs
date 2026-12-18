@@ -31,7 +31,8 @@
 //! - **Recorder-managed copy.** Linux:
 //!   `<data dir>/neurowatch/plugins/<program>/<version>/<program>/bin/<program>`
 //!   (`$XDG_DATA_HOME`, else `~/.local/share`), whose SHA-256 equals the one
-//!   NeuroWatch recorded when it installed that version (a [`Receipt`]).
+//!   NeuroWatch recorded when it installed that version (a [`Receipt`],
+//!   read from `install.json` by `official::receipt`).
 //!   Windows: the plugin's per-user install folder (below) with a receipt
 //!   whose hash matches.
 //! - **Linux package.** `/opt/nw-motion/bin/nw-motion` or
@@ -498,7 +499,7 @@ fn managed_version<'a>(image: &'a Path, root: &Path, plugin: OfficialPlugin) -> 
 }
 
 /// A version folder name: `0.2.3`, `1.0.0-rc.1`, `0.3.0+build.5`.
-fn valid_version(version: &str) -> bool {
+pub(crate) fn valid_version(version: &str) -> bool {
     !version.is_empty()
         && version.len() <= 64
         && version.starts_with(|c: char| c.is_ascii_alphanumeric())

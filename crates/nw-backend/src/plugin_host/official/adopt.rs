@@ -44,7 +44,7 @@ pub(crate) const BY_ENABLE: &str = "official_plugin_enable";
 pub(crate) const BY_CHECK: &str = "official_plugin_automatic_check";
 
 /// The configuration as the audit log compares it.
-fn config_json(state: &AppState) -> Value {
+pub(super) fn config_json(state: &AppState) -> Value {
     serde_json::to_value(&state.config).unwrap_or(Value::Null)
 }
 
@@ -99,7 +99,7 @@ pub(crate) fn find(
         .map_or(Found::None, |server| Found::Elsewhere(server.clone()))
 }
 
-fn added_elsewhere(plugin: OfficialPlugin, server: &PluginServer) -> Failure {
+pub(crate) fn added_elsewhere(plugin: OfficialPlugin, server: &PluginServer) -> Failure {
     let name = plugin.name();
     let message = if local(&server.address) {
         format!(

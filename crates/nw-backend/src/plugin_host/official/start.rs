@@ -31,6 +31,9 @@ pub(crate) enum UnitKind {
 }
 
 /// The system's service manager and program starter (faked in tests).
+///
+/// The methods with a default are used by Install, Update and Uninstall
+/// only; by default they do nothing and say so.
 pub(crate) trait Services: Send + Sync {
     /// A systemd user session runs for the recorder's user (Linux).
     fn user_services(&self) -> bool;
@@ -40,12 +43,40 @@ pub(crate) trait Services: Send + Sync {
     fn start_user_unit(&self, unit: &str) -> Result<(), String>;
     /// Start `program` detached from the recorder (Windows).
     fn launch(&self, program: &Path) -> Result<(), String>;
+    /// `systemctl --user daemon-reload`, bounded (Linux).
+    fn reload_user_units(&self) -> Result<(), String> {
+        Err(NOT_HERE.into())
+    }
+    /// `systemctl --user enable <unit>`, bounded (Linux).
+    fn enable_user_unit(&self, _unit: &str) -> Result<(), String> {
+        Err(NOT_HERE.into())
+    }
+    /// `systemctl --user restart <unit>`, bounded (Linux).
+    fn restart_user_unit(&self, _unit: &str) -> Result<(), String> {
+        Err(NOT_HERE.into())
+    }
+    /// `systemctl --user disable --now <unit>`, bounded (Linux).
+    fn remove_user_unit(&self, _unit: &str) -> Result<(), String> {
+        Err(NOT_HERE.into())
+    }
+    /// `<program> --check`, bounded: the program can run here (its own
+    /// libraries load). Its output when it fails.
+    fn check_program(&self, _program: &Path) -> Result<(), String> {
+        Err(NOT_HERE.into())
+    }
 }
+
+const NOT_HERE: &str = "not available on this computer";
+
+/// How long `<program> --check` may take.
+const CHECK_LIMIT: Duration = Duration::from_secs(60);
+/// The most of its output kept for the message.
+const CHECK_OUTPUT: usize = 2000;
 
 /// An installed copy of an official plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Installed {
-    /// `linux_package` or `windows_installer`.
+    /// `linux_package`, `windows_installer` or `recorder_managed`.
     pub source: &'static str,
     /// The installed program.
     pub path: String,
@@ -71,18 +102,39 @@ fn installer_bin(programs: &str, plugin: OfficialPlugin) -> PathBuf {
         .join("bin")
 }
 
+/// The program of the copy NeuroWatch installed on Linux, through its
+/// `current` link: `<managed root>/<program>/current/<program>/bin/<program>`.
+pub(crate) fn managed_program(managed_root: &Path, plugin: OfficialPlugin) -> PathBuf {
+    managed_root
+        .join(plugin.binary())
+        .join("current")
+        .join(plugin.binary())
+        .join("bin")
+        .join(plugin.binary())
+}
+
 /// The installed copy of `plugin`, found where its package or installer puts
-/// it. (Copies NeuroWatch installs itself are not created yet.)
+/// it, else (Linux) where NeuroWatch installs it. On Windows NeuroWatch
+/// installs with the plugin's own installer, into its folder: which copy is
+/// NeuroWatch's is told by its receipt (`official::manage`).
 pub(crate) fn installed(
     plugin: OfficialPlugin,
     platform: &Platform,
     places: &InstallPlaces,
 ) -> Option<Installed> {
     let (source, path) = match (platform.os, places) {
-        (Os::Linux, InstallPlaces::Linux(places)) => (
-            "linux_package",
-            package_program(&places.package_root, plugin),
-        ),
+        (Os::Linux, InstallPlaces::Linux(places)) => {
+            let package = package_program(&places.package_root, plugin);
+            let managed = places
+                .managed_root
+                .as_deref()
+                .map(|root| managed_program(root, plugin))
+                .filter(|program| !package.is_file() && program.is_file());
+            match managed {
+                Some(program) => ("recorder_managed", program),
+                None => ("linux_package", package),
+            }
+        }
         (Os::Windows, InstallPlaces::Windows(places)) => (
             "windows_installer",
             installer_bin(places.programs.as_deref()?, plugin)
@@ -252,6 +304,26 @@ impl Services for SystemServices {
         }
     }
 
+    fn reload_user_units(&self) -> Result<(), String> {
+        systemctl(&["daemon-reload"])
+    }
+
+    fn enable_user_unit(&self, unit: &str) -> Result<(), String> {
+        systemctl(&["enable", unit])
+    }
+
+    fn restart_user_unit(&self, unit: &str) -> Result<(), String> {
+        systemctl(&["restart", unit])
+    }
+
+    fn remove_user_unit(&self, unit: &str) -> Result<(), String> {
+        systemctl(&["disable", "--now", unit])
+    }
+
+    fn check_program(&self, program: &Path) -> Result<(), String> {
+        run_check(program)
+    }
+
     fn launch(&self, program: &Path) -> Result<(), String> {
         let mut command = std::process::Command::new(program);
         command
@@ -274,6 +346,97 @@ impl Services for SystemServices {
             .spawn()
             .map(drop)
             .map_err(|error| format!("Could not start {}: {error}", program.display()))
+    }
+}
+
+/// `systemctl --user <args>`, bounded.
+fn systemctl(args: &[&str]) -> Result<(), String> {
+    let mut command = std::process::Command::new("systemctl");
+    command.arg("--user").args(args);
+    let shown = args.join(" ");
+    match run_bounded(command, START_COMMAND_LIMIT)? {
+        status if status.success() => Ok(()),
+        status => Err(format!("systemctl --user {shown} did not work ({status})")),
+    }
+}
+
+/// `<program> --check` in its own folder, within [`CHECK_LIMIT`]; its
+/// output (shortened) when it fails.
+pub(crate) fn run_check(program: &Path) -> Result<(), String> {
+    use std::io::Read;
+    let mut command = std::process::Command::new(program);
+    command
+        .arg("--check")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(folder) = program.parent() {
+        command.current_dir(folder);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("It could not be run: {error}"))?;
+    // Read both outputs as they come (a full pipe would stall the program),
+    // keeping the first part of each. Not waited for long: a process the
+    // program left behind may hold them open.
+    let keep = |stream: Option<Box<dyn Read + Send>>| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            if let Some(mut stream) = stream {
+                let mut buffer = [0u8; 4096];
+                while let Ok(read) = stream.read(&mut buffer) {
+                    if read == 0 {
+                        break;
+                    }
+                    let room = CHECK_OUTPUT.saturating_sub(kept.len());
+                    kept.extend_from_slice(buffer.get(..read.min(room)).unwrap_or_default());
+                }
+            }
+            let _ = sender.send(kept);
+        });
+        receiver
+    };
+    let stdout = keep(
+        child
+            .stdout
+            .take()
+            .map(|out| Box::new(out) as Box<dyn Read + Send>),
+    );
+    let stderr = keep(
+        child
+            .stderr
+            .take()
+            .map(|err| Box::new(err) as Box<dyn Read + Send>),
+    );
+    let deadline = Instant::now() + CHECK_LIMIT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err("It did not finish its check in time".to_owned());
+            }
+            Err(error) => break Err(error.to_string()),
+        }
+    };
+    let collected = |receiver: std::sync::mpsc::Receiver<Vec<u8>>| {
+        receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_default()
+    };
+    let mut output = collected(stderr);
+    output.extend(collected(stdout));
+    let output = String::from_utf8_lossy(&output);
+    let output: String = output.trim().chars().take(CHECK_OUTPUT).collect();
+    match status? {
+        status if status.success() => Ok(()),
+        status if output.is_empty() => Err(format!("Its check failed ({status})")),
+        status => Err(format!("Its check failed ({status}): {output}")),
     }
 }
 
