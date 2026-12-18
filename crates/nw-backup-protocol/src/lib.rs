@@ -21,11 +21,15 @@
 //! 5. recorder → `Renew` before the ticket expires; ingest → `Move` when it is
 //!    being drained, and the recorder reconnects elsewhere.
 //!
+//! [`seal`] holds the sealed-object format (NWSEAL2) that stored footage is
+//! encrypted in, and the customer key type it is sealed to.
+//!
 //! This crate does no I/O: both sides bring their own transport.
 pub mod frame;
 pub mod limits;
 pub mod messages;
 pub mod ranges;
+pub mod seal;
 pub mod sps;
 pub mod ticket;
 

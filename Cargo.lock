@@ -2369,11 +2369,16 @@ dependencies = [
 name = "nw-backup-protocol"
 version = "0.2.4"
 dependencies = [
+ "aes-gcm",
  "base64 0.22.1",
+ "curve25519-dalek",
  "ed25519-dalek",
+ "hmac",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.18",
+ "zeroize",
 ]
 
 [[package]]
