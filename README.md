@@ -532,10 +532,11 @@ docker run -d --name neurowatch-gui --network host \
 
 Closing the window stops the container and recording, so use the headless image to record around the clock.
 
-**Graphics card and sound.** Add these options to either command, before the image name:
+**Graphics card, sound and time zone.** Add these options to either command, before the image name:
 
 | For | Add | Needs on the computer |
 |---|---|---|
+| Your time zone (recording schedules, folder dates and the times commands print; otherwise UTC) | `-e TZ=Europe/Berlin` (your zone's name) | Nothing |
 | Intel or AMD graphics (VA-API) | `--device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)"` | The graphics driver (included with Linux) |
 | NVIDIA graphics (NVDEC) | `--gpus all` | The NVIDIA driver and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) |
 | Camera sound through your speakers (window only) | `-v "$XDG_RUNTIME_DIR/pulse/native:/run/host/pulse" -e PULSE_SERVER=unix:/run/host/pulse` | PulseAudio or PipeWire (most desktops); check that `$XDG_RUNTIME_DIR/pulse/native` exists first |
@@ -547,6 +548,8 @@ With a graphics card option, the status bar shows **VA-API** or **NVIDIA NVDEC**
 **Updating:** `docker pull ghcr.io/ttheekw/neurowatch:latest` (or `:gui`), then `docker stop neurowatch && docker rm neurowatch` (or `neurowatch-gui`) and run the same command again. Your cameras and recordings stay in the folders.
 
 From a copy of this repository, `scripts/docker.sh headless` or `scripts/docker.sh gui` does all of the above, including the graphics card and sound, and `scripts/docker.sh status | logs | stop` controls it. The images are the free edition; with NeuroWatch Unlimited, build your own from its `.deb`: `scripts/docker.sh build --deb FILE`. Details: [NeuroWatch in Docker](docs/docker.md).
+
+**Unraid:** a template for the headless recorder, with the setup steps (folders for `nobody:users`, linking to NeuroWatch Cloud from the Unraid terminal, the graphics card), is in [`packaging/unraid/`](packaging/unraid/README.md).
 
 ---
 
