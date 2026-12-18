@@ -555,6 +555,47 @@ class DetachedWallWindow(QWidget):
         self._apply(show_page=saved.page)
         self._cycling_changed()
 
+    def apply_saved(
+        self,
+        saved: SavedWindow,
+        handover: CameraHandover | None = None,
+        cameras: list[CameraConfig] | None = None,
+    ) -> None:
+        """Take a whole saved arrangement (a layout applied): its grid, tiles,
+        page and cycling. Cameras that leave were handed over already;
+        ``handover`` brings the ones that arrive. ``cameras``: all cameras, as
+        for update_cameras.
+
+        The wall adopts ``handover`` before this window's layout names any
+        arriving camera, so if adopting fails the window still lists only its
+        old cameras and nothing later starts a second reader for one shown
+        elsewhere. The wall lists the final cameras before its grid changes,
+        so no step in between names a camera whose reader went to another
+        wall."""
+        self._exit_solo()
+        if cameras is not None:
+            self._by_id = {cam.id: cam for cam in cameras}
+        if handover is not None:
+            # Nothing from here to _apply's set_cameras assigns cameras on
+            # the wall, which would stop the readers of cameras it does not
+            # list yet.
+            self.wall.adopt(handover)
+        tiles = sorted(
+            (t for t in saved.tiles if t.camera_id in self._by_id),
+            key=lambda t: (t.page, t.row, t.col),
+        )
+        self._rows, self._cols = square_grid(saved.rows, saved.cols)
+        self._order = [t.camera_id for t in tiles]
+        self._positions = {t.camera_id: (t.page, t.row, t.col) for t in tiles}
+        self._spans = {t.camera_id: (t.row_span, t.col_span) for t in tiles}
+        self._cycling = saved.cycling
+        self._apply(show_page=0)
+        self.wall.set_grid(self._rows, self._cols)
+        self.wall.set_page(min(max(0, saved.page), max(0, self.page_count - 1)))
+        self._refresh_chrome()
+        self._cycling_changed()
+        self.layout_changed.emit()
+
     def place_saved(self, geometry: SavedGeometry | None, main_window: QWidget) -> str:
         """Put the window where it was. Returns the state to show it in
         ("normal", "maximized" or "fullscreen"). A screen that is gone puts
@@ -744,6 +785,26 @@ class DetachedWallWindow(QWidget):
         self.wall.set_solo_camera(cam_id)
         self.wall.set_grid(1, 1)
         self._cycling_changed()  # cycling pauses while one camera is shown
+
+    @property
+    def single_camera(self) -> str | None:
+        """The camera shown alone in this window, or None."""
+        return self.wall.solo_camera_id if self._pre_solo is not None else None
+
+    def show_single(self, cam_id: str) -> bool:
+        """Show ``cam_id`` (one of this window's cameras) alone; with another
+        camera alone already, switch to it, keeping the grid and page to
+        return to. False when this window does not show ``cam_id``."""
+        if cam_id not in self.camera_ids:
+            return False
+        if self._pre_solo is None:
+            self._pre_solo = (self._rows, self._cols, self.wall.page)
+            self.wall.set_solo_camera(cam_id)
+            self.wall.set_grid(1, 1)
+        else:
+            self.wall.set_solo_camera(cam_id)
+        self._cycling_changed()  # cycling pauses while one camera is shown
+        return True
 
     def exit_single_view(self) -> None:
         """Back to this window's grid if one camera is shown alone."""

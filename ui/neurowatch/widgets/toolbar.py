@@ -8,9 +8,11 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QSizePolicy,
     QSpinBox,
+    QToolButton,
     QWidget,
 )
 
@@ -46,6 +48,15 @@ QPushButton:hover {{ background: {_BTN_HOVER}; }}
 QPushButton:checked {{ background: {_BTN_PRIMARY}; color: #ffffff; border-color: #3a5a9a; }}
 QPushButton:checked:hover {{ background: #24467f; }}
 QPushButton:disabled {{ color: #44445a; border-color: #1e1e30; }}
+"""
+_MENU_BTN_STYLE = f"""
+QToolButton {{
+    background: {_BTN}; color: {_TEXT}; border: 1px solid #252540;
+    border-radius: 3px; padding: 3px 10px; font-size: 12px;
+}}
+QToolButton:hover {{ background: {_BTN_HOVER}; }}
+QToolButton:pressed {{ background: {_BTN_PRIMARY}; color: #ffffff; border-color: #3a5a9a; }}
+QToolButton::menu-indicator {{ image: none; width: 0px; }}
 """
 _PAGE_BTN = f"""
 QPushButton {{
@@ -137,6 +148,17 @@ class ToolBar(QWidget):
         self._new_window_btn.clicked.connect(self.new_window_requested)
         layout.addWidget(self._new_window_btn)
         self.set_new_window_enabled(False)
+
+        # Saved layouts of the whole wall (``set_layouts_menu``): a menu
+        # button, so a press opens the menu at once.
+        self._layouts_btn = QToolButton()
+        self._layouts_btn.setText("Layouts ▾")
+        self._layouts_btn.setStyleSheet(_MENU_BTN_STYLE)
+        self._layouts_btn.setToolTip("Saved wall layouts (Ctrl+1 to Ctrl+9)")
+        self._layouts_btn.setAccessibleName("Layouts")
+        self._layouts_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._layouts_btn.setFixedHeight(_CONTROL_HEIGHT)
+        layout.addWidget(self._layouts_btn)
 
         layout.addWidget(_sep())
 
@@ -244,6 +266,11 @@ class ToolBar(QWidget):
         for button in (self._add_btn, self._edit_btn, self._remove_btn):
             button.setVisible(may("admin"))
         self._ptz_btn.setVisible(may("operator"))
+        self._layouts_btn.setVisible(may("operator"))
+
+    def set_layouts_menu(self, menu: QMenu) -> None:
+        """The Layouts button opens ``menu``."""
+        self._layouts_btn.setMenu(menu)
 
     def set_grid(self, rows: int, cols: int) -> None:
         """Update combo to reflect the active grid without emitting signal."""

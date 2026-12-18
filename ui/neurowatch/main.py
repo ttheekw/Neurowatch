@@ -55,6 +55,7 @@ from neurowatch.dialogs.new_window_dialog import NewWindowDialog, PageSummary, W
 from neurowatch.dialogs.settings_dialog import SettingsDialog
 from neurowatch.ipc.alert_feed import AlertFeedWorker
 from neurowatch.ipc.analytics_feed import AnalyticsFeedWorker
+from neurowatch.ipc.auth import may
 from neurowatch.ipc.event_feed import EventFeedWorker
 from neurowatch.ipc.quality_dispatcher import CameraQualityDispatcher
 from neurowatch.ipc.sync_client import BackendOfflineError, IpcError, SyncIpcClient
@@ -80,8 +81,20 @@ from neurowatch.models.plugins import offline_plugin_names
 from neurowatch.models.preview_fps import PreviewFps
 from neurowatch.models.video_decoder import DRIVER_MISSING_TITLE, restart_reply
 from neurowatch.models.wall_layout import Placement, square_grid
+from neurowatch.models.wall_layouts import (
+    MAX_PAGE_INTERVAL,
+    MainWallSnapshot,
+    WallLayout,
+    layouts_path,
+    plan_apply,
+)
 from neurowatch.models.watermark import WatermarkSettings
-from neurowatch.models.window_session import saved_windows
+from neurowatch.models.window_session import (
+    SavedGeometry,
+    SavedTile,
+    SavedWindow,
+    saved_windows,
+)
 from neurowatch.service.leftovers import clean_portable_copy, leftovers_message
 from neurowatch.service.manager import ServiceController, shown_startup_prefs
 from neurowatch.service.paths import service_endpoint
@@ -100,7 +113,9 @@ from neurowatch.utils.private_files import (
     open_private,
     private_dir,
 )
+from neurowatch.utils.screens import screen_of
 from neurowatch.utils.threads import Worker, retire, wait_for_retired
+from neurowatch.widgets.alarm_view import AlarmViewController
 from neurowatch.widgets.alert_toasts import AlertToasts
 from neurowatch.widgets.backup_notice import BackupIndicator
 from neurowatch.widgets.camera_panel import CameraPanel
@@ -110,6 +125,8 @@ from neurowatch.widgets.detached_wall import DEFAULT_CYCLE_INTERVAL, DetachedWal
 from neurowatch.widgets.edition_notice import EditionNotice, open_unlimited
 from neurowatch.widgets.events_view import EventsView
 from neurowatch.widgets.floor_plans_view import FloorPlansView
+from neurowatch.widgets.handover_pool import HandoverPool, stop_readers
+from neurowatch.widgets.layouts_menu import LayoutsMenu
 from neurowatch.widgets.page_strip import PageStripWidget
 from neurowatch.widgets.performance_page import PerformancePage
 from neurowatch.widgets.playback_view import PlaybackView
@@ -120,7 +137,7 @@ from neurowatch.widgets.status_overlay import DEFAULT_OPACITY, StatusOverlay
 from neurowatch.widgets.title_bar import TitleBar
 from neurowatch.widgets.toolbar import ToolBar
 from neurowatch.widgets.transcode_notice import TranscodeNotice
-from neurowatch.widgets.video_wall import VideoWallWidget
+from neurowatch.widgets.video_wall import CameraHandover, VideoWallWidget
 from neurowatch.widgets.welcome_screen import StartupStage, WelcomeScreen
 from neurowatch.widgets.window_chrome import guard_window_size, guard_windows_on_focus
 
@@ -151,6 +168,13 @@ def _active_config_path() -> str:
     else:
         config_dir = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
     return os.path.join(config_dir, "neurowatch", "config.json")
+
+
+def _window_state(window: QWidget) -> str:
+    """``"fullscreen"``, ``"maximized"`` or ``"normal"``, as a saved window says it."""
+    if window.isFullScreen():
+        return "fullscreen"
+    return "maximized" if window.isMaximized() else "normal"
 
 
 class BackendUnavailableError(RuntimeError):
@@ -376,6 +400,9 @@ class MainWindow(QMainWindow):
         self._windows_save_pending = False
         self._ignore_config_changes_until = 0.0
         self._pre_solo_grid: tuple[int, int, int] | None = None
+        # A saved layout is being applied: the view lease and closed windows
+        # wait for it to finish (see _apply_wall_layout).
+        self._applying_layout = False
         self._rec_states: dict[str, str] = {}
         self._shutting_down = False
         # Extensions' callbacks, run when the window shuts down.
@@ -467,6 +494,14 @@ class MainWindow(QMainWindow):
         layout.setSpacing(0)
         self._root_layout = layout
 
+        # Saved layouts of the whole wall (wall-layouts.json beside the
+        # config), from the toolbar, the compact strip and Ctrl+1..Ctrl+9.
+        self._layouts_menu = LayoutsMenu(self, layouts_path())
+        self._layouts_menu.apply_requested.connect(self._apply_wall_layout_named)
+        self._layouts_menu.capture_requested.connect(self._save_wall_layout)
+        self._layouts_menu.shortcut_activated.connect(self._on_layout_shortcut)
+        self._layouts_menu.install_shortcuts(self)
+
         # Compact view ("Hide panels"): only the wall, under a slim strip
         # laid out like an extra window's.
         self._compact = False
@@ -475,6 +510,8 @@ class MainWindow(QMainWindow):
         self._compact_bar.next_page.connect(self._on_next_page)
         self._compact_bar.new_window.connect(self._on_new_window)
         self._compact_bar.show_panels.connect(lambda: self._set_compact(False))
+        self._compact_bar.set_layouts_menu(self._layouts_menu.menu())
+        self._compact_bar.set_layouts_visible(may("operator"))
         self._compact_bar.hide()
         layout.addWidget(self._compact_bar)
 
@@ -510,6 +547,7 @@ class MainWindow(QMainWindow):
         self._toolbar.auto_fit_toggled.connect(self._on_auto_fit_toggled)
         self._toolbar.auto_scroll_changed.connect(self._on_auto_scroll_changed)
         self._toolbar.new_window_requested.connect(self._on_new_window)
+        self._toolbar.set_layouts_menu(self._layouts_menu.menu())
         self._toolbar.set_grid(_DEFAULT_ROWS, _DEFAULT_COLS)
         self._toolbar.set_auto_fit(True)
         layout.addWidget(self._toolbar)
@@ -666,6 +704,9 @@ class MainWindow(QMainWindow):
         self._motion_ack_workers: dict[str, _IpcCallWorker] = {}
         self._wall.motion_acknowledge_requested.connect(self._acknowledge_motion)
         self._unseen_events = 0
+        # Bring alarms forward (off until switched on in the Layouts menu).
+        self._alarm_view = AlarmViewController(self, self, settings=self._layouts_menu.alarm)
+        self._layouts_menu.alarm_settings_changed.connect(self._alarm_view.set_settings)
         self._event_feed = EventFeedWorker(endpoint or None)
         self._event_feed.started_over.connect(self._on_events_started_over)
         self._event_feed.pending_over.connect(self._on_pending_events)
@@ -815,6 +856,7 @@ class MainWindow(QMainWindow):
         self._plugins_view.set_cameras(self._cameras)
         self._floor_plans_view.set_cameras(self._cameras)
         self._performance_page.set_camera_names({c.id: c.name or c.id for c in self._cameras})
+        self._alarm_view.cameras_changed(c.id for c in self._cameras)
 
     def _refresh_walls(self, page: int | None = None) -> None:
         """Re-lay this window's wall only: the camera list itself is unchanged
@@ -909,6 +951,7 @@ class MainWindow(QMainWindow):
         if self._shutting_down:
             return
         self._shutting_down = True
+        self._alarm_view.shutdown()
         unsaved_windows = self._windows_save_timer.isActive() or self._windows_save_pending
         for timer in self.findChildren(QTimer):
             timer.stop()
@@ -1060,6 +1103,8 @@ class MainWindow(QMainWindow):
         _remind_recovery_codes(self)
         self._title_bar.apply_role()
         self._toolbar.apply_role()
+        self._layouts_menu.apply_role()
+        self._compact_bar.set_layouts_visible(may("operator"))
         self._load_from_backend()
 
     def _on_desktop_alert(self, alert: dict) -> None:
@@ -1752,6 +1797,7 @@ class MainWindow(QMainWindow):
             )
         )
         window.wall.cell_move_requested.connect(self._on_cell_move_requested)
+        self._layouts_menu.install_shortcuts(window)
         self._detached.append(window)
         self._sync_move_targets()
         if hasattr(self, "_analytics_feed"):
@@ -1772,7 +1818,6 @@ class MainWindow(QMainWindow):
             return
         known = {cam.id for cam in self._cameras}
         taken: set[str] = set()
-        auto_fit = bool(self._config.get("wall", {}).get("auto_fit", True))
         self._restoring_windows = True
         try:
             for entry in saved:
@@ -1783,28 +1828,7 @@ class MainWindow(QMainWindow):
                 taken.update(ids)
                 # Their running readers go along, as when a page moves out.
                 handover = self._wall.hand_over(ids)
-                placements = [
-                    Placement(t.camera_id, 0, t.row, t.col, t.row_span, t.col_span) for t in tiles
-                ]
-                window = DetachedWallWindow(
-                    entry.number,
-                    self._cameras,
-                    placements,
-                    entry.rows,
-                    entry.cols,
-                    auto_fit=auto_fit,
-                    viewer_client=self._viewer_client,
-                    handover=handover,
-                    cycle_interval=self._page_interval,
-                )
-                self._connect_window(window)
-                window.restore_session(replace(entry, tiles=tiles))
-                state = window.place_saved(entry.geometry, self)
-                window.present()
-                if state == "maximized":
-                    window.showMaximized()
-                elif state == "fullscreen":
-                    window.showFullScreen()
+                self._open_saved_window(replace(entry, tiles=tiles), handover)
                 logger.info("Window %d reopened with %d cameras", entry.number, len(ids))
             self._refresh_walls(page=0)
             self._sync_page_clock()
@@ -1812,6 +1836,97 @@ class MainWindow(QMainWindow):
         finally:
             self._restoring_windows = False
         self._schedule_windows_save()  # without the cameras that are gone
+
+    def _open_saved_window(
+        self, entry: SavedWindow, handover: CameraHandover, *, follow: bool = False
+    ) -> DetachedWallWindow:
+        """Open window ``entry.number`` laid out as ``entry`` (its tiles only
+        cameras that exist and no other window shows), taking ``handover``'s
+        running readers, and show it as saved (see ``_show_as_saved``).
+
+        If that fails part-way, the half-open window is discarded and every
+        reader handed to it stops (the cameras get fresh readers in whichever
+        wall lists them next); the error is raised again."""
+        placements = [
+            Placement(t.camera_id, 0, t.row, t.col, t.row_span, t.col_span) for t in entry.tiles
+        ]
+        window: DetachedWallWindow | None = None
+        try:
+            window = DetachedWallWindow(
+                entry.number,
+                self._cameras,
+                placements,
+                entry.rows,
+                entry.cols,
+                auto_fit=bool(self._config.get("wall", {}).get("auto_fit", True)),
+                viewer_client=self._viewer_client,
+                handover=handover,
+                cycle_interval=self._page_interval,
+            )
+            self._connect_window(window)
+            window.restore_session(entry)
+            self._show_as_saved(window, entry.geometry, follow=follow)
+        except Exception:
+            if window is not None:
+                self._discard_window(window)
+            stop_readers(handover)  # also those a half-built window took
+            raise
+        return window
+
+    def _discard_window(self, window: DetachedWallWindow) -> None:
+        """Close ``window``, which failed to open, as if it never had: none of
+        its signals reaches this window (its cameras are not handed back
+        here), and its wall stops every reader it holds."""
+        if window in self._detached:
+            self._detached.remove(window)
+        self._fullscreen_followers.pop(window, None)
+        window.blockSignals(True)
+        window.animate_close = False
+        window.close()  # its wall shuts down; it deletes itself
+        self._sync_move_targets()
+
+    def _show_as_saved(
+        self,
+        window: DetachedWallWindow,
+        geometry: SavedGeometry | None,
+        *,
+        opened: bool = True,
+        follow: bool = False,
+    ) -> None:
+        """Show ``window`` where and as ``geometry`` saved it (normal,
+        maximized or fullscreen). ``opened``: it was just opened (else it was
+        open already, and a window already as saved is only moved, and only
+        while normal: no flicker). ``follow``: this window is fullscreen, so
+        ``window`` goes fullscreen with it and returns to its saved state when
+        this one leaves fullscreen."""
+        saved_state = geometry.state if geometry is not None else "normal"
+        target = "fullscreen" if follow else saved_state
+        screen = screen_of(window)
+        same_screen = geometry is None or (screen is not None and screen.name() == geometry.screen)
+        if (
+            not opened
+            and window.isVisible()
+            and not window.isMinimized()
+            and _window_state(window) == target
+            and same_screen
+        ):
+            if target == "normal":
+                window.place_saved(geometry, self)
+        else:
+            if not opened and _window_state(window) != "normal":
+                window.showNormal()
+            state = window.place_saved(geometry, self)
+            if opened or not window.isVisible() or window.isMinimized():
+                window.present()
+            target = "fullscreen" if follow else state
+            if target == "maximized":
+                window.showMaximized()
+            elif target == "fullscreen":
+                window.showFullScreen()
+        if follow and saved_state != "fullscreen":
+            self._fullscreen_followers[window] = saved_state == "maximized"
+        else:
+            self._fullscreen_followers.pop(window, None)
 
     def _windows_session(self) -> dict:
         windows = sorted(self._detached, key=lambda w: w.number)
@@ -1853,14 +1968,322 @@ class MainWindow(QMainWindow):
         if window in self._detached:
             self._detached.remove(window)
         self._fullscreen_followers.pop(window, None)
-        if self._shutting_down:
-            return
+        if self._shutting_down or self._applying_layout:
+            return  # an applied layout placed its cameras already
         self._sync_move_targets()
         self._sync_page_clock()
         self._wall.adopt(window.wall.hand_over(window.camera_ids))
         self._refresh_walls(page=self._wall.page)
         self._sync_view_demand()
         self._schedule_windows_save()  # closed by hand: it does not reopen
+
+    # ------------------------------------------------------------------
+    # Saved layouts of the whole wall (Layouts menu, Ctrl+1..Ctrl+9)
+    # ------------------------------------------------------------------
+
+    def _any_layout_drag(self) -> bool:
+        """A tile is being dragged on some wall."""
+        return any(wall.layout_drag_active for wall in self._walls())
+
+    def _capture_wall_layout(self, name: str) -> WallLayout:
+        """The whole desktop wall as it is now, as ``name``: the main wall's
+        grid, tiles, page and auto-scroll (with a camera shown alone, the grid
+        and page it returns to) and every extra window."""
+        if self._pre_solo_grid is not None:
+            rows, cols, page = self._pre_solo_grid
+            placements = self._wall.placements_for_grid(rows, cols)
+        else:
+            rows, cols, page = self._wall._rows, self._wall._cols, self._wall.page
+            placements = self._wall.placements()
+        try:
+            interval = int(self._config.get("wall", {}).get("page_interval_sec", 0))
+        except (TypeError, ValueError):
+            interval = 0
+        main = MainWallSnapshot(
+            rows=rows,
+            cols=cols,
+            page=page,
+            page_interval_sec=max(0, min(MAX_PAGE_INTERVAL, interval)),
+            tiles=tuple(
+                SavedTile(p.cam_id, p.page, p.row, p.col, p.row_span, p.col_span)
+                for p in placements
+            ),
+        )
+        windows = tuple(
+            self._layout_session(w) for w in sorted(self._detached, key=lambda w: w.number)
+        )
+        saved_at_ms = int(time.time() * 1000)
+        return WallLayout(name=name, saved_at_ms=saved_at_ms, main=main, windows=windows)
+
+    def _layout_session(self, window: DetachedWallWindow) -> SavedWindow:
+        """``window`` as a layout keeps it. A window that is fullscreen only
+        because it follows this one is kept in the state it returns to
+        (maximized or normal): applied later, it follows this window's
+        fullscreen again rather than staying fullscreen on its own."""
+        session = window.session()
+        if window not in self._fullscreen_followers or session.geometry is None:
+            return session
+        state = "maximized" if self._fullscreen_followers[window] else "normal"
+        return replace(session, geometry=replace(session.geometry, state=state))
+
+    def _save_wall_layout(self, name: str, replace_existing: bool) -> None:
+        """Save Current Layout… / Save Changes: keep the wall as it is now."""
+        if not may("operator"):
+            return
+        layout = self._capture_wall_layout(name)
+        self._layouts_menu.store(layout, replace_existing=replace_existing)
+
+    def _on_layout_shortcut(self, index: int, window: object) -> None:
+        """Ctrl+``index + 1`` in this window (only while the Live tab shows:
+        Playback and the other tabs keep their keys) or in an extra window."""
+        if not may("operator"):
+            return
+        if window is self and self._content_stack.currentIndex() != 0:
+            return
+        layout = self._layouts_menu.layout_at(index)
+        if layout is not None:
+            self._apply_wall_layout_named(layout.name)
+
+    def _apply_wall_layout_named(self, name: str) -> None:
+        layout = self._layouts_menu.layout(name)
+        if layout is None:
+            return
+        try:
+            applied = self._apply_wall_layout(layout)
+        except Exception:
+            logger.exception("Applying the wall layout %r failed", name)
+            return
+        if applied:
+            self._layouts_menu.mark_current(layout.name)
+
+    def _apply_wall_layout(self, layout: WallLayout) -> bool:
+        """Arrange the whole desktop wall as ``layout`` saved it: the main
+        wall's grid, tiles, page and auto-scroll, and the extra windows (opened,
+        laid out, placed, or closed). Cameras removed since are left out;
+        cameras added since go to the main wall's free cells.
+
+        Cameras that move keep their running reader and last picture
+        (``hand_over``/``adopt`` through one ``HandoverPool``): every wall lists
+        its final cameras before its grid changes, so no tile opens blank and
+        no camera gets a second reader. No RPC runs here (on X11 with native
+        overlays, tile assignment still attaches and detaches them as it
+        always does); the view lease is sent once, at the end, with the final
+        visible cameras, and the wall is saved through the usual calls: one
+        ``camera.set_positions``, one ``config.set`` of ``wall`` and, shortly
+        after, one of ``desktop``. While this window is fullscreen the
+        layout's windows go fullscreen with it. False when not applied
+        (below operator, shutting down, or a tile being dragged)."""
+        if not may("operator") or self._shutting_down or self._any_layout_drag():
+            return False
+        self._alarm_view.cancel()  # the layout is the view now
+        plan = plan_apply(
+            layout,
+            [cam.id for cam in self._cameras],
+            [window.number for window in self._detached],
+            {cam.id: cam.tile_span for cam in self._cameras},
+        )
+        if plan.skipped:
+            logger.info(
+                "Layout %r: %d camera(s) it names are gone and left out",
+                layout.name,
+                len(plan.skipped),
+            )
+        follow = self.isFullScreen()
+        pool = HandoverPool()
+        completed = False
+        self._applying_layout = True
+        try:
+            # Every wall back to its grid, warm-ups for manual browsing off.
+            self._exit_solo()
+            for window in self._detached:
+                window.exit_single_view()
+            self._hover_warm_timer.stop()
+            self._browse_warm_timer.stop()
+            self._hover_warm = frozenset()
+            self._browse_warm = frozenset()
+
+            # Readers of the cameras that move go to the pool; the others stay.
+            holders: list[DetachedWallWindow | None] = [None, *self._detached]
+            for holder in holders:
+                key = None if holder is None else holder.number
+                if holder is None:
+                    wall, ids = self._wall, [cam.id for cam in self._main_wall_cameras()]
+                else:
+                    wall, ids = holder.wall, holder.camera_ids
+                leaving = [cam_id for cam_id in ids if plan.holders.get(cam_id, key) != key]
+                if leaving:
+                    pool.add(wall.hand_over(leaving))
+
+            # Windows the layout does not have close (their cameras are
+            # placed already: _on_detached_closed leaves them).
+            for window in [w for w in self._detached if w.number in plan.close]:
+                window.animate_close = False
+                window.close()
+
+            open_now = {window.number: window for window in self._detached}
+            for entry in plan.windows:
+                handover = pool.take(t.camera_id for t in entry.tiles)
+                existing = open_now.get(entry.number)
+                if existing is not None:
+                    try:
+                        existing.apply_saved(entry, handover, self._cameras)
+                    except Exception:
+                        # apply_saved adopts before the window lists any
+                        # arriving camera: the readers of cameras it lists
+                        # stay with its wall (the main wall leaves those
+                        # cameras out). The others: its wall drops those it
+                        # took (the main wall lists them again below), and
+                        # with the rest, in no wall and no pool, they stop.
+                        for cam_id in existing.camera_ids:
+                            handover.readers.pop(cam_id, None)
+                        for cam_id in existing.wall.drop_readers(handover.readers.values()):
+                            handover.readers.pop(cam_id, None)
+                        stop_readers(handover)
+                        raise
+                    self._show_as_saved(existing, entry.geometry, opened=False, follow=follow)
+                else:
+                    self._open_saved_window(entry, handover, follow=follow)
+
+            # The main wall: its cameras listed first, then its grid.
+            self._wall.adopt(pool.take(p.cam_id for p in plan.main))
+            self._place_main_cameras(list(plan.main))
+            wall_config = self._config.setdefault("wall", {})
+            wall_config["rows"], wall_config["cols"] = plan.rows, plan.cols
+            wall_config["page_interval_sec"] = plan.page_interval_sec
+            self._refresh_walls(page=0)
+            # Not _refresh_all: the cameras are the same, only their order and
+            # places changed, and Playback keeps the cameras ticked there.
+            self._camera_panel.set_cameras(self._cameras)
+            self._toolbar.set_grid(plan.rows, plan.cols)
+            self._wall.set_grid(plan.rows, plan.cols)
+            self._toolbar.set_auto_scroll(plan.page_interval_sec)
+            if plan.page_interval_sec <= 0:
+                self._toolbar.set_auto_scroll_interval(self._page_interval)
+            self._apply_autoscroll()
+            self._change_page(plan.page)
+            self._save_wall_config()
+            self._save_wall_positions()
+            completed = True
+        finally:
+            if not completed:
+                # Stopped part-way: the main wall lists exactly the cameras no
+                # window holds (taking the readers of those still in the pool),
+                # so no camera shows in two walls or in none.
+                try:
+                    self._wall.adopt(pool.take(c.id for c in self._main_wall_cameras()))
+                    self._refresh_walls()
+                except Exception:
+                    logger.exception("Restoring the main wall after a failed apply failed")
+            pool.stop_rest()  # none should be left: a safety net
+            try:
+                self._sync_move_targets()
+                self._sync_page_clock(restart=True)
+                self._update_page_display()
+            finally:
+                self._applying_layout = False
+                self._sync_view_demand()
+                self._schedule_windows_save()
+        logger.info("Wall layout applied: %s", layout.name)
+        return True
+
+    def _place_main_cameras(self, placements: list[Placement]) -> None:
+        """Store each main-wall camera's tile in its ``wall_position`` and put
+        the cameras in wall order, those of other windows parked after the
+        last page (as ``_on_wall_layout_edit`` does, without its refresh)."""
+        by_id = {cam.id: cam for cam in self._cameras}
+        reordered: list[CameraConfig] = []
+        for placement in placements:
+            cam = by_id.pop(placement.cam_id, None)
+            if cam is None:
+                continue
+            cam.wall_position = WallPosition(
+                page=placement.page,
+                row=placement.row,
+                col=placement.col,
+                row_span=placement.row_span,
+                col_span=placement.col_span,
+            )
+            reordered.append(cam)
+        next_page = max((p.page for p in placements), default=-1) + 1
+        reordered += self._park_detached_cameras(by_id, next_page)
+        reordered += by_id.values()
+        self._cameras = reordered
+
+    # ------------------------------------------------------------------
+    # Bring alarms forward (the AlarmHost of widgets/alarm_view.py)
+    # ------------------------------------------------------------------
+
+    def _window_for(self, holder: str) -> DetachedWallWindow | None:
+        return next((w for w in self._detached if self._holder_key(w) == holder), None)
+
+    def alarm_holder(self, camera_id: str) -> str | None:
+        """The window that can show ``camera_id`` alone now: an extra window
+        on screen, or this one while its Live tab shows; none while a tile is
+        being dragged. Nothing is raised and no tab changes for an alarm."""
+        if self._applying_layout or self._any_layout_drag():
+            return None
+        window = self._holder_of(camera_id)
+        if window is not None:
+            if not window.isVisible() or window.isMinimized():
+                return None
+            return self._holder_key(window)
+        if not any(cam.id == camera_id for cam in self._cameras):
+            return None
+        if self._content_stack.currentIndex() != 0 or self.isMinimized():
+            return None
+        return "main"
+
+    def alarm_show(self, holder: str, camera_id: str) -> str | None:
+        """Show ``camera_id`` alone in ``holder`` (never fullscreen); returns
+        the camera shown alone there before, if any."""
+        if holder == "main":
+            if self._pre_solo_grid is None:
+                self._pre_solo_grid = (self._wall._rows, self._wall._cols, self._wall.page)
+                self._wall.set_solo_camera(camera_id)
+                self._wall.set_grid(1, 1)
+                previous = None
+            else:
+                previous = self._wall.solo_camera_id
+                self._wall.set_solo_camera(camera_id)
+            self._update_page_display()
+            return previous
+        window = self._window_for(holder)
+        if window is None:
+            return None
+        previous = window.single_camera
+        window.show_single(camera_id)
+        return previous
+
+    def alarm_showing(self, holder: str, camera_id: str) -> bool:
+        if holder == "main":
+            return self._pre_solo_grid is not None and self._wall.solo_camera_id == camera_id
+        window = self._window_for(holder)
+        return window is not None and window.single_camera == camera_id
+
+    def alarm_restore(
+        self, holder: str, camera_id: str, previous: str | None, *, force: bool = False
+    ) -> None:
+        """Give ``holder`` back its view: ``previous`` alone again, or its grid
+        and page."""
+        if not force and not self.alarm_showing(holder, camera_id):
+            return  # the user changed the view meanwhile: it stays
+        if holder == "main":
+            if self._pre_solo_grid is None:
+                return
+            if previous is not None and any(c.id == previous for c in self._main_wall_cameras()):
+                self._wall.set_solo_camera(previous)
+                self._update_page_display()
+            else:
+                self._exit_solo()
+            return
+        window = self._window_for(holder)
+        if window is None:
+            return
+        if previous is None or not window.show_single(previous):
+            window.exit_single_view()
+
+    def alarm_window(self, holder: str) -> QWidget | None:
+        return self if holder == "main" else self._window_for(holder)
 
     # ------------------------------------------------------------------
     # Fullscreen / expand
@@ -2122,6 +2545,7 @@ class MainWindow(QMainWindow):
         events = [Event.from_dict(e) for e in open_events if isinstance(e, dict)]
         self._activity.reset(e for e in events if e is not None)
         self._apply_activity()
+        self._alarm_view.on_started_over(open_events)
 
     def _on_event_notices(self, notices: list) -> None:
         events_shown = self._content_stack.currentIndex() == 3
@@ -2144,6 +2568,7 @@ class MainWindow(QMainWindow):
             self._unseen_events += new
             self._title_bar.set_tab_badge("events", self._unseen_events)
         self._apply_activity()
+        self._alarm_view.on_notices(notices)
 
     def _on_pending_events(self, raw_events: list) -> None:
         events = [Event.from_dict(raw) for raw in raw_events if isinstance(raw, dict)]
@@ -2203,6 +2628,8 @@ class MainWindow(QMainWindow):
     def _sync_view_demand(self, *_args: object) -> None:
         """Ask the backend to decode the wall's visible cameras, or none while
         the wall is not on screen (another page, or the window minimized)."""
+        if self._applying_layout:
+            return  # once, with the layout's final cameras (_apply_wall_layout)
         shown = self._content_stack.currentIndex() == 0 and not self.isMinimized()
         demand = set(self._wall.desktop_demand() if shown else [])
         if shown:
@@ -2627,8 +3054,6 @@ class MainWindow(QMainWindow):
     def _on_system_status(self, status: object) -> None:
         """Each poll's ``system.status``: the plugins offline (none while the
         backend is unreachable: the backend dot says that)."""
-        from neurowatch.ipc.auth import may
-
         self._plugin_notice.set_offline(offline_plugin_names(status), can_open=may("admin"))
         if isinstance(status, dict):
             self._decoder_notice.set_acceleration(status.get("video_acceleration"))

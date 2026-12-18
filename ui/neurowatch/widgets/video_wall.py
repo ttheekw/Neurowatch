@@ -555,6 +555,22 @@ class VideoWallWidget(QWidget):
                 self._last_frame_by_id[cam_id] = frame
         self._status_by_id.update(handover.statuses)
 
+    def drop_readers(self, readers: Iterable[object]) -> list[str]:
+        """Stop those of ``readers`` this wall holds and forget them: after an
+        ``adopt`` that failed half-way, the wall may not list the cameras it
+        took. Any later assignment that lists one starts a fresh reader.
+        Returns their cameras."""
+        wanted = {id(reader) for reader in readers}
+        dropped = sorted(c for c, held in self._readers.items() if id(held) in wanted)
+        for cam_id in dropped:
+            reader = self._readers.pop(cam_id)
+            self._disconnect_reader(reader)
+            reader.stop()
+            self._pending_frames.pop(cam_id, None)
+            self._fps_state.pop(cam_id, None)
+            self._streaming_ids.discard(cam_id)
+        return dropped
+
     def set_solo_camera(self, cam_id: str | None) -> None:
         """Show one camera without discarding the wall's hidden-page streams."""
         if cam_id is not None and not any(cam.id == cam_id for cam in self._cameras):
@@ -608,6 +624,11 @@ class VideoWallWidget(QWidget):
     @property
     def page(self) -> int:
         return self._page
+
+    @property
+    def solo_camera_id(self) -> str | None:
+        """The camera shown alone, or None while the grid shows."""
+        return self._solo_camera_id
 
     @property
     def page_count(self) -> int:
@@ -666,14 +687,20 @@ class VideoWallWidget(QWidget):
         return [self._cam_by_id[p.cam_id] for p in self._placement_list if p.page == self._page]
 
     def _update_placements(self) -> None:
+        self._placement_list = self.placements_for_grid(self._rows, self._cols)
+        self._placements = {p.cam_id: p for p in self._placement_list}
+
+    def placements_for_grid(self, rows: int, cols: int) -> list[Placement]:
+        """Every camera's tile as this wall lays it out in ``rows`` x ``cols``,
+        changing nothing (``placements`` is this for the current grid). While
+        one camera is shown alone the wall is 1x1; this gives its grid's."""
         order, spans = self._layout_order_spans()
         saved = {
             c.id: (c.wall_position.page, c.wall_position.row, c.wall_position.col)
             for c in self._cameras
             if c.wall_position is not None
         }
-        self._placement_list = restore(order, saved, spans, self._rows, self._cols)
-        self._placements = {p.cam_id: p for p in self._placement_list}
+        return restore(order, saved, spans, rows, cols)
 
     def _layout_order_spans(self) -> tuple[list[str], dict[str, Span]]:
         return [c.id for c in self._cameras], {c.id: c.tile_span for c in self._cameras}

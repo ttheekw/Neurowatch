@@ -20,6 +20,22 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   to that camera again for 10 minutes. Nothing is added until you press
   **Add Camera**. See
   [ONVIF support](docs/onvif.md#when-onvif-is-off-rtsp-stream-addresses).
+- **New: saved wall layouts.** Save the whole wall under a name: the main wall
+  (its grid, cameras, tile sizes, page and auto-scroll) and every extra window
+  (its grid, cameras, page and place on screen). Switch back from the new
+  **Layouts** menu in the toolbar (also in the strip of **Hide panels**) or with
+  `Ctrl+1` … `Ctrl+9`, which do nothing while you type in a text field.
+  Cameras that move keep their last picture while their video catches up, and
+  nothing extra is decoded. Cameras added since a layout was saved take free
+  places; removed ones are left out. Layouts are kept in `wall-layouts.json` next to
+  `config.json`. With local accounts, operators and admins manage layouts.
+- **New: bring alarms forward.** Optional, off until you turn it on in the
+  **Layouts** menu. When an alarm input, intrusion, tampering or line crossing
+  starts on a camera (choose the kinds, motion and plugin events included), that
+  camera is shown alone in the window that shows it, and the window goes back
+  about 30 seconds after the event ends. Any click or key in that window keeps
+  what it shows. It never switches tabs, enters full screen or brings a window
+  forward.
 - **Set up motion and object detection with one click.** The **Plugins** page
   now shows NeuroWatch Motion and NeuroWatch Detect to administrators. **Install
   and Enable** downloads the plugin's latest release from GitHub, checks it
