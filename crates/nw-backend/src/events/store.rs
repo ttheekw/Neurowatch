@@ -372,6 +372,45 @@ pub fn prune(conn: &Connection, before_ms: i64) -> rusqlite::Result<Vec<String>>
     Ok(thumbnails)
 }
 
+/// Finished events with a picture, not kept, among the `span` ids after
+/// `after`: (id, picture), oldest first.
+pub fn pictures(conn: &Connection, after: i64, span: i64) -> rusqlite::Result<Vec<(i64, String)>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT id, thumbnail FROM events WHERE id > ?1 AND id <= ?2 \
+         AND thumbnail IS NOT NULL AND end_ts IS NOT NULL AND kept = 0 ORDER BY id",
+    )?;
+    let rows = statement.query_map([after, after.saturating_add(span)], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })?;
+    rows.collect()
+}
+
+/// The lowest and highest event id (1 and 0 without events).
+pub fn id_range(conn: &Connection) -> rusqlite::Result<(i64, i64)> {
+    Ok((
+        conn.query_row("SELECT COALESCE(MIN(id), 1) FROM events", [], |r| r.get(0))?,
+        conn.query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))?,
+    ))
+}
+
+/// Forget the pictures of `ids`; the events stay. Events kept since they were
+/// listed are left alone. Returns those forgotten.
+pub fn forget_pictures(conn: &mut Connection, ids: &[i64]) -> rusqlite::Result<Vec<i64>> {
+    let change = conn.transaction()?;
+    let mut forgotten = Vec::new();
+    {
+        let mut statement = change
+            .prepare_cached("UPDATE events SET thumbnail = NULL WHERE id = ?1 AND kept = 0")?;
+        for id in ids {
+            if statement.execute([id])? > 0 {
+                forgotten.push(*id);
+            }
+        }
+    }
+    change.commit()?;
+    Ok(forgotten)
+}
+
 fn zones_json(record: &EventRecord) -> Option<String> {
     (!record.zones.is_empty())
         .then(|| serde_json::to_string(&record.zones).ok())

@@ -89,6 +89,16 @@ fn measured(value: f32) -> f32 {
     }
 }
 
+/// [`measured`] to two decimals, for what is sent for every camera: the
+/// report of 256 has room for about 250 bytes each.
+fn short(value: f32) -> f64 {
+    (f64::from(measured(value)) * 100.0).round() / 100.0
+}
+
+fn short_opt(value: Option<f32>) -> Option<f64> {
+    measured_opt(value).map(short)
+}
+
 fn measured_opt(value: Option<f32>) -> Option<f32> {
     value.filter(|v| v.is_finite() && *v >= 0.0)
 }
@@ -147,11 +157,11 @@ pub fn diagnostics_snapshot(
             let id = reported_ids.get(&camera.camera_id)?;
             Some(json!({
                 "camera_id": id,
-                "renderer_fps": measured_opt(camera.renderer_fps),
-                "decoder_fps": measured(camera.decoder_fps),
+                "renderer_fps": short_opt(camera.renderer_fps),
+                "decoder_fps": short(camera.decoder_fps),
                 "renderer_drops": camera.renderer_drops,
                 "decoder_drops": camera.decoder_drops,
-                "end_to_end_latency_ms": measured_opt(camera.end_to_end_latency_ms),
+                "end_to_end_latency_ms": short_opt(camera.end_to_end_latency_ms),
                 "state": clip(&camera.state, 32),
             }))
         })
@@ -278,6 +288,39 @@ mod tests {
         assert_eq!(cameras.len(), 1);
         assert_eq!(cameras[0]["camera_id"], "camera-1");
         assert_eq!(cameras[0]["decoder_drops"], 2);
+    }
+
+    /// 256 cameras with long readings: the report is sent, with every camera.
+    #[test]
+    fn a_full_recorder_still_fits_the_report() {
+        let mut full = perf();
+        full.cameras = (0..256)
+            .map(|n| PerCameraHealth {
+                camera_id: format!("local-{n}"),
+                ingest_fps: Some(24.985_013),
+                renderer_fps: Some(14.985_013),
+                decoder_fps: 14.985_013,
+                renderer_drops: 123_456,
+                decoder_drops: 123_456,
+                end_to_end_latency_ms: Some(123.456_78),
+                state: "reconnecting".into(),
+            })
+            .collect();
+        let ids = (0..256)
+            .map(|n| (format!("local-{n}"), uuid::Uuid::new_v4().to_string()))
+            .collect();
+        let snapshot = diagnostics_snapshot(
+            full,
+            json!({"kind": "vaapi"}),
+            &ids,
+            SystemInfo::default(),
+            &[drive("/srv/nvr", true)],
+        );
+        assert_eq!(snapshot["cameras"].as_array().map(Vec::len), Some(256));
+        assert_eq!(snapshot["cameras"][0]["decoder_fps"], json!(14.99));
+        let bytes = serde_json::to_vec(&snapshot).unwrap().len();
+        eprintln!("256 cameras: {bytes} bytes of {MAX_DIAGNOSTICS_BYTES}");
+        assert!(bytes + 1024 < MAX_DIAGNOSTICS_BYTES, "{bytes}");
     }
 
     #[test]

@@ -3,12 +3,15 @@
 //! On Windows the node key (`node.key`) is encrypted for the user with DPAPI.
 //! A recorder started at boot by Task Scheduler runs as that user but without
 //! their sign-in (S4U), and DPAPI then cannot decrypt the key: the recorder
-//! records, but cannot open NeuroWatch Cloud. When a link is saved, the cloud
-//! waits instead of staying off, and the user's own app (tray or window,
-//! running in their session, where DPAPI works) hands the key over through
+//! records, but cannot open NeuroWatch Cloud. The cloud then waits instead of
+//! staying off, and the user's own app (tray or window, running in their
+//! session, where DPAPI works) hands the key over through
 //! `cloud.key_handover` on the protected IPC:
 //!
-//! 1. `{"step": "query"}`: whether this recorder waits for a key.
+//! 1. `{"step": "query"}`: whether this recorder waits for a key. When there
+//!    is no key file yet (the recorder first ran before anyone signed in),
+//!    there is nothing to hand over: the recorder makes its key itself now,
+//!    which Windows allows once the user is signed in.
 //! 2. `{"step": "prove", "id"}`: the app wrote a fresh random nonce to
 //!    `<data_local_dir>/neurowatch/key-handover-<id>`, the folder of the IPC
 //!    token that only this user (and administrators) can read. The recorder
@@ -16,13 +19,14 @@
 //!    talks to a process of its own account before it decrypts anything.
 //! 3. `{"step": "key", "id", "node_id", "key_file_sha256", "seed", "proof"}`:
 //!    the client's HMAC over every field shows the same; the recorder then
-//!    checks that its link is still saved under that node id and that the
-//!    key file on disk is the one the app decrypted, and opens the node with
-//!    the key, in memory only.
+//!    checks that its link is still saved under that node id (empty when no
+//!    link is saved, on both sides) and that the key file on disk is the one
+//!    the app decrypted, and opens the node with the key, in memory only.
 //!
-//! Nothing here writes the key anywhere or logs a secret. A recorder that has
-//! its key (or got it) ignores the handover; one without a saved link never
-//! waits, so a handover can never link or relink a recorder.
+//! The handover writes the key nowhere and logs no secret. A recorder that
+//! has its key (or got it) ignores it. It only opens the recorder's own key:
+//! a recorder that is not linked stays so until someone enters a code from
+//! the portal, so a handover can never link or relink a recorder.
 
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
@@ -51,9 +55,10 @@ pub const FILE_PREFIX: &str = "key-handover-";
 /// Domain of the proofs, shared with the app (`neurowatch.cloud.key_handover`).
 const LABEL: &[u8] = b"neurowatch key handover v1";
 
-/// Opens and starts the cloud with a handed-over key; the error explains
-/// (without any secret) why it could not.
-pub type Launch = Box<dyn Fn(SigningKey) -> Result<(), String> + Send + Sync>;
+/// Opens and starts the cloud with a handed-over key, or (`None`) with the
+/// recorder's own key file; the error explains (without any secret) why it
+/// could not.
+pub type Launch = Box<dyn Fn(Option<SigningKey>) -> Result<(), String> + Send + Sync>;
 
 struct Challenge {
     id: String,
@@ -116,7 +121,8 @@ impl KeyHandover {
         match params.get("step").and_then(Value::as_str) {
             Some("query") => {
                 only(params, &["step"])?;
-                let state = self.lock()?;
+                let mut state = self.lock()?;
+                self.make_first_key(&mut state);
                 Ok(json!({"needed": self.needed(&state)}))
             }
             Some("prove") => {
@@ -131,6 +137,27 @@ impl KeyHandover {
                 self.key(params)
             }
             _ => Err(RpcError::invalid_params("step must be query, prove or key")),
+        }
+    }
+
+    /// No key file yet: the app has nothing to hand over, but it runs, so the
+    /// user is signed in and the recorder can make its key itself.
+    fn make_first_key(&self, state: &mut State) {
+        let missing = matches!(
+            fs::symlink_metadata(self.cloud_dir.join("node.key")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        );
+        if !missing || !self.needed(state) {
+            return;
+        }
+        match (self.launch)(None) {
+            Ok(()) => {
+                state.done = true;
+                state.pending.clear();
+                tracing::info!("Cloud key made after the sign-in; NeuroWatch Cloud started");
+            }
+            // Asked again with the app's next query.
+            Err(error) => tracing::debug!(%error, "The cloud key could not be made yet"),
         }
     }
 
@@ -175,7 +202,7 @@ impl KeyHandover {
         let proof = field("proof")?;
         let mut state = self.lock()?;
         if !self.needed(&state) {
-            // Has its key already, stopping, or no longer linked: ignored.
+            // Has its key already, or stopping: ignored.
             state.pending.clear();
             return Ok(json!({"needed": false, "accepted": false}));
         }
@@ -209,7 +236,7 @@ impl KeyHandover {
             .ok_or_else(|| refused("the key must be 32 bytes in hexadecimal"))?;
         let key = SigningKey::from_bytes(&seed);
         drop(seed);
-        (self.launch)(key).map_err(|error| {
+        (self.launch)(Some(key)).map_err(|error| {
             tracing::warn!(%error, "Cloud key handover: NeuroWatch Cloud did not start");
             RpcError::internal(format!(
                 "NeuroWatch Cloud could not start with the key: {error}"
@@ -390,7 +417,8 @@ mod tests {
         root: PathBuf,
         cloud_dir: PathBuf,
         proof_dir: PathBuf,
-        launched: Arc<Mutex<Vec<[u8; 32]>>>,
+        /// The keys the cloud was started with; None: its own key file.
+        launched: Arc<Mutex<Vec<Option<[u8; 32]>>>>,
         handover: KeyHandover,
     }
 
@@ -454,8 +482,8 @@ mod tests {
         let handover = KeyHandover::new(
             cloud_dir.clone(),
             Some(proof_dir.clone()),
-            Box::new(move |key: SigningKey| {
-                seen.lock().unwrap().push(key.to_bytes());
+            Box::new(move |key: Option<SigningKey>| {
+                seen.lock().unwrap().push(key.map(|key| key.to_bytes()));
                 launch_result.clone()
             }),
         );
@@ -528,7 +556,7 @@ mod tests {
             .dispatch(&key_request(ID, NONCE, NODE, &sha256_hex(&key_file), &SEED))
             .unwrap();
         assert_eq!(accepted, json!({"accepted": true}));
-        assert_eq!(*f.launched.lock().unwrap(), vec![SEED]);
+        assert_eq!(*f.launched.lock().unwrap(), vec![Some(SEED)]);
         // Nothing on disk changed: the key stays in memory.
         assert_eq!(fs::read(f.cloud_dir.join("node.key")).unwrap(), key_file);
         assert_eq!(
@@ -554,25 +582,90 @@ mod tests {
     }
 
     #[test]
-    fn without_a_saved_link_nothing_waits_and_nothing_is_read() {
-        for phase in ["unlinked", "awaiting_claim", "awaiting_local_confirmation"] {
+    fn a_recorder_that_is_not_linked_gets_its_key_and_stays_unlinked() {
+        let digest = sha256_hex(&SEED);
+        for phase in [
+            None,
+            Some("unlinked"),
+            Some("awaiting_claim"),
+            Some("awaiting_local_confirmation"),
+        ] {
             let f = fixture();
-            write_state(&f.cloud_dir, phase, NODE);
+            let state_file = f.cloud_dir.join("cloud-state.json");
+            match phase {
+                Some(phase) => write_state(&f.cloud_dir, phase, NODE),
+                None => fs::remove_file(&state_file).unwrap(),
+            }
+            let state = fs::read(&state_file).ok();
             assert_eq!(
                 f.handover.dispatch(&json!({"step": "query"})).unwrap(),
-                json!({"needed": false}),
-                "{phase}"
+                json!({"needed": true}),
+                "{phase:?}"
             );
-            assert_eq!(prove(&f, ID, NONCE).unwrap(), json!({"needed": false}));
-            // Not needed: the recorder did not touch the app's file.
-            assert!(f.proof_dir.join(format!("{FILE_PREFIX}{ID}")).exists());
+            // A key named for a link this recorder does not have: refused.
+            prove(&f, ID, NONCE).unwrap();
+            let other = f
+                .handover
+                .dispatch(&key_request(ID, NONCE, NODE, &digest, &SEED))
+                .unwrap_err();
+            assert!(message(other).contains("current cloud link"), "{phase:?}");
+            assert!(f.launched.lock().unwrap().is_empty());
+
+            prove(&f, ID, NONCE).unwrap();
+            let accepted = f
+                .handover
+                .dispatch(&key_request(ID, NONCE, "", &digest, &SEED))
+                .unwrap();
+            assert_eq!(accepted, json!({"accepted": true}), "{phase:?}");
+            assert_eq!(*f.launched.lock().unwrap(), vec![Some(SEED)]);
+            assert_eq!(fs::read(&state_file).ok(), state, "nothing was linked");
         }
+    }
+
+    #[test]
+    fn with_an_unreadable_state_nothing_waits_and_nothing_is_read() {
         let f = fixture();
-        fs::remove_file(f.cloud_dir.join("cloud-state.json")).unwrap();
+        private_write(&f.cloud_dir.join("cloud-state.json"), b"not json");
         assert_eq!(
             f.handover.dispatch(&json!({"step": "query"})).unwrap(),
             json!({"needed": false})
         );
+        assert_eq!(prove(&f, ID, NONCE).unwrap(), json!({"needed": false}));
+        // Not needed: the recorder did not touch the app's file.
+        assert!(f.proof_dir.join(format!("{FILE_PREFIX}{ID}")).exists());
+        assert!(f.launched.lock().unwrap().is_empty());
+    }
+
+    /// Installed, never opened, restarted: no key was ever made. Nothing can
+    /// be handed over; the recorder makes its key at the app's first query.
+    #[test]
+    fn without_a_key_file_the_recorder_makes_its_key_when_the_app_asks() {
+        let query = json!({"step": "query"});
+        let f = fixture();
+        fs::remove_file(f.cloud_dir.join("node.key")).unwrap();
+        fs::remove_file(f.cloud_dir.join("cloud-state.json")).unwrap();
+        assert_eq!(
+            f.handover.dispatch(&query).unwrap(),
+            json!({"needed": false})
+        );
+        assert_eq!(*f.launched.lock().unwrap(), vec![None]);
+        f.handover.dispatch(&query).unwrap();
+        assert_eq!(f.launched.lock().unwrap().len(), 1, "started once");
+
+        // Windows still refuses: it waits and tries again when asked again.
+        let f = fixture_with(Err("not yet".into()));
+        fs::remove_file(f.cloud_dir.join("node.key")).unwrap();
+        for tries in 1..=2 {
+            assert_eq!(
+                f.handover.dispatch(&query).unwrap(),
+                json!({"needed": true})
+            );
+            assert_eq!(f.launched.lock().unwrap().len(), tries);
+        }
+        // Stopping: nothing more is made.
+        f.handover.close();
+        f.handover.dispatch(&query).unwrap();
+        assert_eq!(f.launched.lock().unwrap().len(), 2);
     }
 
     #[test]
@@ -588,15 +681,16 @@ mod tests {
             .unwrap_err();
         assert!(message(refused).contains("current cloud link"));
 
-        // Unlinked after the challenge was proven: ignored, nothing starts.
+        // Unlinked after the challenge was proven: the key of the old link is
+        // refused, nothing starts.
         write_state(&f.cloud_dir, "linked", NODE);
         prove(&f, ID, NONCE).unwrap();
         write_state(&f.cloud_dir, "unlinked", NODE);
-        let ignored = f
+        let refused = f
             .handover
             .dispatch(&key_request(ID, NONCE, NODE, &digest, &SEED))
-            .unwrap();
-        assert_eq!(ignored["accepted"], false);
+            .unwrap_err();
+        assert!(message(refused).contains("current cloud link"));
         assert!(f.launched.lock().unwrap().is_empty());
     }
 

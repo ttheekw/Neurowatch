@@ -261,9 +261,10 @@ fn start_with(
     };
     tracing::error!(error = %error, "Cloud node disabled: protected local state unavailable");
     let parts = Arc::new(Mutex::new(Parts::default()));
-    // Only a key this logon cannot decrypt (Windows, started at boot), and
-    // only for a saved link: the user's own app may hand the key over once
-    // they sign in. Anything else stays off, as before.
+    // Only a key this logon cannot use (Windows, started at boot), linked or
+    // not: the user's own app may hand the key over once they sign in, so the
+    // Cloud tab can link a recorder that started before that. Anything else,
+    // an unreadable state included, stays off.
     if !matches!(error, CloudError::KeyUnavailable(_)) || link::saved_link(&cloud_dir).is_none() {
         return RunningCloud {
             parts,
@@ -288,8 +289,11 @@ fn start_with(
             if parts.stopping {
                 return Err("the recorder is stopping".to_owned());
             }
-            let node = CloudNode::open_with_key(dir.clone(), cloud_options.clone(), key)
-                .map_err(|error| error.to_string())?;
+            let node = match key {
+                Some(key) => CloudNode::open_with_key(dir.clone(), cloud_options.clone(), key),
+                None => open(dir.clone(), cloud_options.clone()),
+            }
+            .map_err(|error| error.to_string())?;
             let (cloud, services) = deferred
                 .lock()
                 .ok()
@@ -389,7 +393,7 @@ fn launch(
                 |camera| {
                     runs(camera).then(|| {
                         codecs
-                            .live_streams_described(camera, st.camera_main_codec(&camera.id))
+                            .live_streams_now(&st.streams, camera, st.camera_main_codec(&camera.id))
                             .into_iter()
                             .map(|(representation, codec)| {
                                 (representation.code(), codec.map(|c| c.code()))
@@ -985,6 +989,8 @@ mod tests {
         cloud_dir: &std::path::Path,
         id: &str,
     ) -> Result<serde_json::Value, nw_core::ipc::RpcError> {
+        // The link's node id as the app reads it: empty without a link.
+        let node_id = link::saved_link(cloud_dir).unwrap();
         let nonce = [3u8; 32];
         private(
             &proof_dir.join(format!("{}{id}", key_handover::FILE_PREFIX)),
@@ -1009,13 +1015,13 @@ mod tests {
             std::fs::read(cloud_dir.join("node.key")).unwrap(),
         ));
         let seed = hex(&SEED);
-        let proof = key_handover::client_proof(&nonce, id, LINKED_NODE, &digest, &seed).unwrap();
+        let proof = key_handover::client_proof(&nonce, id, &node_id, &digest, &seed).unwrap();
         rpc.dispatch(
             key_handover::METHOD,
             &serde_json::json!({
                 "step": "key",
                 "id": id,
-                "node_id": LINKED_NODE,
+                "node_id": node_id,
                 "key_file_sha256": digest,
                 "seed": seed,
                 "proof": proof,
@@ -1087,19 +1093,97 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Nothing linked (or not finished linking), or any other reason the
-    /// node could not open: the cloud stays off exactly as before.
+    /// Windows, started at boot, never linked: the app's handover gives the
+    /// Cloud tab a cloud to link from, without restarting the recorder.
     #[tokio::test(flavor = "multi_thread")]
-    async fn without_a_saved_link_or_for_other_errors_the_cloud_stays_off() {
-        for (phase, open) in [
-            ("unlinked", key_unavailable as OpenNode),
-            ("awaiting_local_confirmation", key_unavailable as OpenNode),
-            ("linked", store_error as OpenNode),
+    async fn a_cloud_that_was_never_linked_waits_for_its_key_too() {
+        let (dir, proof_dir) = linked_folder("unlinked");
+        let cloud_dir = dir.join("cloud-node");
+        let (cloud, services) = cloud_services(&dir);
+        let running = start_with(cloud, services, key_unavailable, Some(proof_dir.clone()));
+        let rpc = running.rpc().expect("it waits for its key");
+        let accepted = hand_over(
+            &rpc,
+            &proof_dir,
+            &cloud_dir,
+            "00000000000000000000000000000005",
+        )
+        .await
+        .unwrap();
+        assert_eq!(accepted, serde_json::json!({"accepted": true}));
+        let status = rpc
+            .dispatch("cloud.status", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(status["phase"], "unlinked", "{status}");
+        tokio::time::timeout(std::time::Duration::from_secs(20), running.shutdown())
+            .await
+            .expect("shutdown stops the late-started cloud");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Installed and restarted before NeuroWatch was ever opened: the boot
+    /// recorder could not even make a key. It makes one when the app asks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_key_that_could_not_be_made_at_boot_is_made_after_the_sign_in() {
+        static SIGNED_IN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn open(dir: PathBuf, options: CloudOptions) -> Result<CloudNode, CloudError> {
+            if SIGNED_IN.load(std::sync::atomic::Ordering::SeqCst) {
+                CloudNode::open_with_options(dir, options)
+            } else {
+                key_unavailable(dir, options)
+            }
+        }
+        let (dir, proof_dir) = linked_folder("unlinked");
+        let cloud_dir = dir.join("cloud-node");
+        for file in ["node.key", "cloud-state.json"] {
+            std::fs::remove_file(cloud_dir.join(file)).unwrap();
+        }
+        let (cloud, services) = cloud_services(&dir);
+        let running = start_with(cloud, services, open, Some(proof_dir));
+        let rpc = running.rpc().expect("it waits for the sign-in");
+        let query = serde_json::json!({"step": "query"});
+        assert_eq!(
+            rpc.dispatch(key_handover::METHOD, &query).await.unwrap(),
+            serde_json::json!({"needed": true})
+        );
+        assert!(!cloud_dir.join("node.key").exists());
+        SIGNED_IN.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            rpc.dispatch(key_handover::METHOD, &query).await.unwrap(),
+            serde_json::json!({"needed": false})
+        );
+        assert!(cloud_dir.join("node.key").is_file());
+        let status = rpc
+            .dispatch("cloud.status", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(status["phase"], "unlinked", "{status}");
+        tokio::time::timeout(std::time::Duration::from_secs(20), running.shutdown())
+            .await
+            .expect("shutdown stops the late-started cloud");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Any other reason the node could not open, or a state that cannot be
+    /// read: the cloud stays off exactly as before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn for_other_errors_or_an_unreadable_state_the_cloud_stays_off() {
+        for (state, open) in [
+            (None, store_error as OpenNode),
+            (Some("not json"), key_unavailable as OpenNode),
         ] {
-            let (dir, proof_dir) = linked_folder(phase);
+            let (dir, proof_dir) = linked_folder("linked");
+            if let Some(state) = state {
+                private(
+                    &dir.join("cloud-node").join("cloud-state.json"),
+                    state.as_bytes(),
+                    0o600,
+                );
+            }
             let (cloud, services) = cloud_services(&dir);
             let running = start_with(cloud, services, open, Some(proof_dir));
-            assert!(running.rpc().is_none(), "{phase}");
+            assert!(running.rpc().is_none(), "{state:?}");
             running.shutdown().await;
             let _ = std::fs::remove_dir_all(dir);
         }

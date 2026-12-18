@@ -354,10 +354,10 @@ pub enum CloudError {
     NotConfigured,
     #[error("protected cloud store error: {0}")]
     Store(String),
-    /// The key file is there but this logon cannot decrypt it: Windows DPAPI
-    /// needs the user's sign-in, which a recorder started at boot (Task
+    /// This logon cannot decrypt the key file, or encrypt a first key: Windows
+    /// DPAPI needs the user's sign-in, which a recorder started at boot (Task
     /// Scheduler, S4U) does not have. Never produced on Unix.
-    #[error("the cloud key cannot be read in this logon: {0}")]
+    #[error("the cloud key cannot be used in this logon: {0}")]
     KeyUnavailable(String),
     #[error("cloud request failed: {0}")]
     Network(String),
@@ -490,8 +490,10 @@ impl ProtectedKeyStore {
 /// on Unix; on Windows the seed encrypted for the current user (DPAPI), since
 /// file modes do not protect it there.
 fn seal_key(seed: &[u8; 32]) -> Result<Vec<u8>> {
+    // Without the user's sign-in DPAPI may not encrypt either: "unavailable"
+    // like a key it will not open, so the cloud waits for the sign-in.
     #[cfg(windows)]
-    return dpapi::protect(seed).map_err(CloudError::Store);
+    return dpapi::protect(seed).map_err(CloudError::KeyUnavailable);
     #[cfg(not(windows))]
     Ok(seed.to_vec())
 }
@@ -588,14 +590,15 @@ fn prepare_private_dir(path: &Path) -> Result<()> {
 }
 
 /// The node id of the link saved in the cloud directory `dir`, read from
-/// disk now, when that link is complete (`linked`); `None` otherwise or when
-/// the state cannot be read. Needs no key.
+/// disk now; empty when no complete link is saved (a recorder never linked,
+/// unlinked, or not finished linking), `None` when the state cannot be read.
+/// Needs no key.
 pub fn saved_link(dir: &Path) -> Option<String> {
     let persisted = load_state(&dir.join("cloud-state.json")).ok()?;
     if persisted.status.phase != LinkPhase::Linked {
-        return None;
+        return Some(String::new());
     }
-    persisted.status.node_id
+    Some(persisted.status.node_id.unwrap_or_default())
 }
 
 fn load_state(path: &Path) -> Result<Persisted> {
@@ -3690,10 +3693,13 @@ async fn run_remote_request(
             Ok(opened) => {
                 let mut params = opened.params.clone();
                 // Who asked, as the relay vouches (never what the browser
-                // sealed): plugin pages, the activity marks, and camera
-                // changes (a camera's export watermark is for managers).
+                // sealed): plugin pages, the activity marks, camera changes
+                // (a camera's export watermark is for managers) and
+                // NeuroWatch's own plugins (managers only; the whole
+                // namespace, so no future name there takes the browser's).
                 if method == "plugins.pages"
                     || method.starts_with("plugins.web.")
+                    || method.starts_with("plugins.official.")
                     || method == "events.activity"
                     || method == "camera.add"
                     || method == "camera.update"

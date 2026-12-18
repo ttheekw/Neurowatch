@@ -1907,14 +1907,26 @@ def test_the_ci_gate_asks_github_for_this_commits_ci_runs(tmp_path: Path) -> Non
     ]
 
 
-def test_windows_installer_offers_recording_from_boot_unticked() -> None:
+def test_windows_installer_ticks_recording_from_boot_on_a_new_install_only() -> None:
     script = (ROOT / "scripts/installer/windows.iss").read_text()
     tasks = script[script.index("[Tasks]") : script.index("[Files]")]
     line = next(line for line in tasks.splitlines() if line.startswith("Name: bootrecord;"))
     assert "Flags: unchecked" in line and "before anyone signs in" in line
     assert "administrator" in line
-    # Never ticked again by an update after it was turned off in Settings.
+    # Never ticked again by an update after it was turned off in Settings, nor
+    # by a silent install: only the wizard of a new install ticks it, once.
     assert "UsePreviousTasks=no" in script
+    assert script.count("WizardSelectTasks(") == 1
+    page = script[script.index("procedure CurPageChanged") :]
+    ticked = page[: page.index("WizardSelectTasks('bootrecord');")]
+    for condition in (
+        "CurPageID = wpSelectTasks",
+        "PreviousVersion = ''",
+        "not WizardSilent",
+        "not BootStartOffered",
+        "BootStartOffered := True;",
+    ):
+        assert condition in ticked
     assert "PrivilegesRequired=lowest" in script, "per-user install; only the task asks"
 
 

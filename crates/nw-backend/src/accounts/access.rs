@@ -278,7 +278,10 @@ pub fn filter_result(session: &Session, method: &str, mut result: Value) -> Resu
         }
         "alerts.desktop" => {
             if let Some(list) = result.get_mut("alerts").and_then(Value::as_array_mut) {
-                list.retain(|alert| keep_event(session, alert));
+                *list = std::mem::take(list)
+                    .into_iter()
+                    .filter_map(|alert| crate::alerts::seen_by(alert, |id| session.sees(id)))
+                    .collect();
             }
         }
         // Only plans holding one of the user's cameras, with only those.
@@ -359,6 +362,20 @@ mod tests {
         assert_eq!(required_role("plugins.history"), Role::Viewer);
         for admin in ["plugins.get", "plugins.set", "plugins.status"] {
             assert_eq!(required_role(admin), Role::Admin, "{admin}");
+        }
+    }
+
+    #[test]
+    fn enabling_neurowatchs_own_plugins_needs_an_admin() {
+        // It adds and approves plugins: admin, by the unlisted-method rule.
+        for method in [
+            "plugins.official.list",
+            "plugins.official.run",
+            "plugins.official.job",
+            "plugins.official.cancel",
+        ] {
+            assert_eq!(required_role(method), Role::Admin, "{method}");
+            assert!(!open(method), "{method}");
         }
     }
 

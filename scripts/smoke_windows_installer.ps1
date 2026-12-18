@@ -11,6 +11,8 @@ $Process = Start-Process $Setup[0].FullName -Wait -PassThru -ArgumentList @(
 )
 if ($Process.ExitCode -ne 0) { Get-Content $InstallLog; throw "Installer failed: $($Process.ExitCode)" }
 if (-not (Test-Path (Join-Path $Destination 'THIRD_PARTY_NOTICES.md'))) { throw 'Installer omitted third-party notices' }
+# The wizard of a new install ticks "record from boot"; a silent one does not.
+if ((Get-Content $InstallLog -Raw) -match 'records from boot') { throw 'A silent install turned on recording from boot' }
 
 # An update says so and removes what the old version left behind (here the
 # same installer again over the installation it made).

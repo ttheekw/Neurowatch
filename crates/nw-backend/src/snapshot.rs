@@ -370,15 +370,32 @@ fn take_picture(pipeline: &gstreamer::Pipeline) -> Result<Picture, String> {
 }
 
 pub fn thumbnail_path(relative: &str) -> Result<PathBuf, String> {
-    let id = relative
+    picture_in(&crate::events::events_dir(), relative)
+}
+
+/// The event picture `relative` names in `root`: `<day>/<id>.jpg`, or
+/// `<id>.jpg` as saved until 2026-12-15. Anything else is refused.
+pub fn picture_in(root: &std::path::Path, relative: &str) -> Result<PathBuf, String> {
+    let (day, file) = match relative.split_once('/') {
+        Some((day, file)) => (Some(day), file),
+        None => (None, relative),
+    };
+    if day.is_some_and(|day| !crate::pipeline::builder::is_date_stamp(day)) {
+        return Err("Invalid event picture path".into());
+    }
+    let id = file
         .strip_suffix(".jpg")
         .and_then(|v| v.parse::<i64>().ok())
         .filter(|id| *id > 0)
         .ok_or_else(|| "Invalid event picture path".to_owned())?;
-    if relative != format!("{id}.jpg") {
+    let name = format!("{id}.jpg");
+    if file != name {
         return Err("Invalid event picture path".into());
     }
-    Ok(crate::events::events_dir().join(relative))
+    Ok(match day {
+        Some(day) => root.join(day).join(name),
+        None => root.join(name),
+    })
 }
 
 /// Only two image requests can be active; event producers never wait for them.
@@ -412,7 +429,7 @@ pub async fn run(
                         pictures.capture(camera).await.map(|jpeg| (jpeg, None))
                     };
                     let Ok((jpeg, picture_us)) = captured else { return; };
-                    let relative = format!("{}.jpg", notice.event.id);
+                    let relative = crate::events::picture_name(notice.event.id, notice.event.start_ms);
                     let Ok(path) = thumbnail_path(&relative) else { return; };
                     let saved = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
                         if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
@@ -814,6 +831,18 @@ mod tests {
         assert!(thumbnail_path("../outside.jpg").is_err());
         assert!(thumbnail_path("/outside.jpg").is_err());
         assert!(thumbnail_path("1.jpg").is_ok());
+        assert!(thumbnail_path("2026-12-15/1.jpg")
+            .unwrap()
+            .ends_with("events/2026-12-15/1.jpg"));
+        for bad in [
+            "../1.jpg",
+            "2026-12-15/../1.jpg",
+            "/1.jpg",
+            "2026-12-15/",
+            "a/1.jpg",
+        ] {
+            assert!(thumbnail_path(bad).is_err(), "{bad}");
+        }
     }
     #[test]
     fn encoded_snapshot_cache_has_a_global_memory_budget() {
@@ -1099,7 +1128,10 @@ mod tests {
             );
         };
         let relative = attached.thumbnail.unwrap();
-        assert_eq!(relative, format!("{}.jpg", attached.id));
+        assert_eq!(
+            relative,
+            crate::events::picture_name(attached.id, attached.start_ms)
+        );
         let saved = std::fs::read(data.join("neurowatch/events").join(&relative)).unwrap();
         assert!(saved.starts_with(&[255, 216]));
         shutdown.send(()).unwrap();
@@ -1208,7 +1240,10 @@ mod tests {
         for id in ids {
             let event = hub.open_event(id).unwrap();
             assert_eq!(event.bbox, Some(rect));
-            assert_eq!(event.thumbnail, Some(format!("{id}.jpg")));
+            assert_eq!(
+                event.thumbnail,
+                Some(crate::events::picture_name(id, event.start_ms))
+            );
         }
         shutdown.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), task)

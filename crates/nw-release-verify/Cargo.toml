@@ -1,0 +1,31 @@
+[package]
+name        = "nw-release-verify"
+description = "Offline verification of a release's Sigstore-signed SHA256SUMS"
+version.workspace      = true
+edition.workspace      = true
+authors.workspace      = true
+license.workspace      = true
+repository.workspace   = true
+publish.workspace      = true
+rust-version.workspace = true
+
+# Pure verification: no network, no I/O in the library, no C or assembly
+# crypto (RustCrypto only), so it builds the same on every target.
+[lints]
+workspace = true
+
+[[bin]]
+name = "nw-release-verify"
+path = "src/main.rs"
+
+[dependencies]
+serde      = { workspace = true }
+serde_json = { workspace = true }
+thiserror  = { workspace = true }
+base64     = "0.22"
+# The same SHA-2 the elliptic curves below use.
+sha2       = "0.10"
+p256       = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+p384       = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+# Pinned like the other workspace crates'.
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["alloc"] }

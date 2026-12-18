@@ -73,7 +73,7 @@ sequenceDiagram
 <a id="alerts"></a>
 ## Alerts
 
-Rules choose events by source: on the camera (only the kinds its ONVIF events support, or all of them while it doesn't say), from plugins (any plugin that raises events, or one by name), recorder problems and NeuroWatch Cloud; then cameras, weekly hours and a cooldown. A choice a camera no longer has stays in the rule, shown as not available. Channels are the desktop, ntfy, Telegram and webhooks; external ones work without the cloud and can include the event picture, waiting up to 8 seconds for it. Each channel sends at most 20 alerts a minute, through one bounded delivery queue, and the last 100 deliveries are kept for checking.
+Rules choose events by source: on the camera (only the kinds its ONVIF events support, or all of them while it doesn't say), from plugins (any plugin that raises events, or one by name), recorder problems and NeuroWatch Cloud; then cameras, weekly hours and a cooldown. A choice a camera no longer has stays in the rule, shown as not available. Channels are the desktop, ntfy, Telegram and webhooks; external ones work without the cloud and can include the event picture, waiting up to 8 seconds for it. A problem that reaches several cameras (a failed switch) is sent as one alert naming them, once no further camera has had it for 30 seconds (at most 90 after the first), and a user who may see only some of the cameras gets it about those. Each channel sends at most 20 alerts a minute, through one bounded delivery queue, and the last 100 deliveries are kept for checking.
 
 > **Not done or not measured.** Desktop notifications need the desktop app running; the other channels are sent by the recorder, headless included.
 

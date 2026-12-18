@@ -29,7 +29,9 @@ pub struct EncodedOutputs {
 }
 
 /// Whether `url` names a source with compressed video to forward: RTSP, RTMP
-/// or a local file. MJPEG over HTTP and V4L2 devices have none.
+/// or a local file. MJPEG over HTTP and USB cameras have none of their own
+/// (a recorded USB camera's shared connection encodes it:
+/// [`crate::streams::local`]).
 pub fn forwardable(url: &str) -> bool {
     url.starts_with("rtsp://")
         || url.starts_with("rtsps://")

@@ -1,7 +1,8 @@
 ; Per-user install: the backend, frame mappings and tray belong to this user.
-; Optionally ("bootrecord") a Task Scheduler task starts the backend when Windows
-; starts, as this user, before anyone signs in; registering and removing it asks
-; for an administrator's permission (neurowatch-ui.exe service install --at-boot).
+; "bootrecord" (ticked on a new install): a Task Scheduler task starts the backend
+; when Windows starts, as this user, before anyone signs in; registering and
+; removing it asks for an administrator's permission (neurowatch-ui.exe service
+; install --at-boot).
 #ifndef AppVersion
   #error AppVersion must be supplied by package_windows.ps1
 #endif
@@ -38,8 +39,10 @@ WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
 SetupLogging=yes
-; "Record from boot" is offered unticked on every run: ticking it turns it on,
-; and an update never turns it back on after it was turned off in Settings.
+; "Record from boot" is ticked only on a new install with the wizard showing
+; (CurPageChanged). An update offers it unticked: leaving it so changes nothing,
+; and an update never turns it back on after it was turned off in Settings. A
+; silent install turns it on only with /TASKS="bootrecord".
 UsePreviousTasks=no
 
 [Tasks]
@@ -78,6 +81,8 @@ var
   // "Record from boot" was ticked, and whether it was turned on.
   BootStartWanted: Boolean;
   BootStartRegistered: Boolean;
+  // It was ticked once on a new install: going back keeps the user's choice.
+  BootStartOffered: Boolean;
 
 function RunServiceCommand(const Command: String): Boolean;
 var
@@ -194,6 +199,15 @@ begin
     'When a new version is out, NeuroWatch shows a notice. It never downloads or ' +
     'installs a new version by itself.' + #13#10#13#10 +
     'This is the only connection NeuroWatch makes to the internet by itself.' + #13#10#13#10 +
+    'Installing plugins when you ask' + #13#10 +
+    'NeuroWatch Motion and NeuroWatch Detect can be installed from the Plugins page. ' +
+    'NeuroWatch downloads them only when an administrator clicks Install and Enable, ' +
+    'Update or Reinstall, and looks for a newer version only when one clicks Check for ' +
+    'Update. It then connects only to GitHub: github.com, objects.githubusercontent.com ' +
+    'and release-assets.githubusercontent.com. The requests carry the name ' +
+    'NeuroWatch-PluginInstall and nothing about you, this computer, your cameras or your ' +
+    'NeuroWatch version. Like any website, GitHub sees your IP address. A download is ' +
+    'installed only if it matches the checksums signed by the plugin''s own release.' + #13#10#13#10 +
     'Your video stays on this computer' + #13#10 +
     'Video, recordings and camera events leave this computer only if you set that up ' +
     'yourself, for example NeuroWatch Cloud, Cloud Backup, alerts, MQTT or analytics ' +
@@ -335,6 +349,13 @@ var
   Note: String;
   Grown: Integer;
 begin
+  // A new install records from boot unless the user unticks it.
+  if (CurPageID = wpSelectTasks) and (PreviousVersion = '') and not WizardSilent
+    and not BootStartOffered then
+  begin
+    BootStartOffered := True;
+    WizardSelectTasks('bootrecord');
+  end;
   if (CurPageID = wpFinished) and ((PreviousVersion <> '') or BootStartWanted) then
   begin
     Note := '';
@@ -349,7 +370,7 @@ begin
         Note := Note + ' NeuroWatch could not start again by itself: open NeuroWatch to start recording.';
     end;
     if BootStartRegistered then
-      Note := Trim(Note + ' NeuroWatch records from boot: it starts when Windows starts, before anyone signs in.')
+      Note := Trim(Note + ' NeuroWatch records from boot: it starts when Windows starts, before anyone signs in. It then reaches this computer''s own drives only, not network folders.')
     else if BootStartWanted then
       Note := Trim(Note + ' NeuroWatch could not be set to record from boot (it needs an administrator''s permission): turn it on in NeuroWatch, Settings, Startup.');
     WizardForm.FinishedLabel.Caption := Note + #13#10#13#10 + WizardForm.FinishedLabel.Caption;

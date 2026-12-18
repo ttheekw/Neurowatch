@@ -4,6 +4,10 @@
 //! Administrators or SYSTEM are listed. The recorder that starts at boot runs
 //! as that same user (the startup task's S4U logon), so it writes and the
 //! signed-in app reads the same user's file.
+//!
+//! The frame rings (`shm::ring_buffer`) get the same list: a section made at
+//! boot otherwise admits only SYSTEM, Administrators and the task's own logon
+//! session, not the signed-in user's app.
 
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -12,9 +16,9 @@ use std::path::Path;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::Security::{
     AddAccessAllowedAceEx, GetLengthSid, GetTokenInformation, InitializeAcl,
-    InitializeSecurityDescriptor, SetFileSecurityW, SetSecurityDescriptorControl,
-    SetSecurityDescriptorDacl, TokenUser, ACCESS_ALLOWED_ACE, ACL, ACL_REVISION,
-    DACL_SECURITY_INFORMATION, NO_INHERITANCE, PROTECTED_DACL_SECURITY_INFORMATION,
+    InitializeSecurityDescriptor, SetFileSecurityW, SetKernelObjectSecurity,
+    SetSecurityDescriptorControl, SetSecurityDescriptorDacl, TokenUser, ACCESS_ALLOWED_ACE, ACL,
+    ACL_REVISION, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PROTECTED_DACL_SECURITY_INFORMATION,
     PSECURITY_DESCRIPTOR, PSID, SECURITY_DESCRIPTOR, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
@@ -80,6 +84,45 @@ impl CurrentUser {
 /// Gives `path` a protected DACL that allows only the current user (full
 /// control): no inherited entries, no other account.
 pub(super) fn restrict_to_current_user(path: &Path) -> io::Result<()> {
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    with_current_user_only(FILE_ALL_ACCESS, |descriptor| {
+        // SAFETY: the descriptor and the path live until this returns
+        // (Windows copies what it keeps).
+        unsafe {
+            SetFileSecurityW(
+                wide.as_ptr(),
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                descriptor,
+            )
+        }
+    })
+}
+
+/// The same for an open kernel object (`handle` needs `WRITE_DAC`), with
+/// `access` the object's own "full control" mask.
+pub(crate) fn restrict_object_to_current_user(handle: HANDLE, access: u32) -> io::Result<()> {
+    with_current_user_only(access, |descriptor| {
+        // SAFETY: the descriptor lives until this returns; a bad handle fails.
+        unsafe {
+            SetKernelObjectSecurity(
+                handle,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                descriptor,
+            )
+        }
+    })
+}
+
+/// Calls `apply` (a Windows call: 0 is a failure) with a descriptor whose
+/// protected DACL allows only the current user, with `access`.
+fn with_current_user_only(
+    access: u32,
+    apply: impl FnOnce(PSECURITY_DESCRIPTOR) -> i32,
+) -> io::Result<()> {
     let user = CurrentUser::get()?;
     let sid = user.sid();
     // SAFETY: `sid` is a valid SID owned by `user`.
@@ -94,7 +137,7 @@ pub(super) fn restrict_to_current_user(path: &Path) -> io::Result<()> {
     // SAFETY: `acl` points at `acl_len` writable, aligned bytes; `sid` is valid.
     unsafe {
         if InitializeAcl(acl, acl_size, ACL_REVISION) == 0
-            || AddAccessAllowedAceEx(acl, ACL_REVISION, NO_INHERITANCE, FILE_ALL_ACCESS, sid) == 0
+            || AddAccessAllowedAceEx(acl, ACL_REVISION, NO_INHERITANCE, access, sid) == 0
         {
             return Err(io::Error::last_os_error());
         }
@@ -102,23 +145,14 @@ pub(super) fn restrict_to_current_user(path: &Path) -> io::Result<()> {
     // SAFETY: SECURITY_DESCRIPTOR is plain data; it is initialised below.
     let mut descriptor: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
     let descriptor_ptr: PSECURITY_DESCRIPTOR = (&mut descriptor as *mut SECURITY_DESCRIPTOR).cast();
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: the descriptor, the ACL it points to and the path all live
-    // until SetFileSecurityW returns (it copies what it keeps).
+    // SAFETY: the descriptor and the ACL it points to live until `apply`
+    // returns (Windows copies what it keeps).
     unsafe {
         if InitializeSecurityDescriptor(descriptor_ptr, SECURITY_DESCRIPTOR_REVISION) == 0
             || SetSecurityDescriptorDacl(descriptor_ptr, 1, acl, 0) == 0
             || SetSecurityDescriptorControl(descriptor_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
                 == 0
-            || SetFileSecurityW(
-                wide.as_ptr(),
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                descriptor_ptr,
-            ) == 0
+            || apply(descriptor_ptr) == 0
         {
             return Err(io::Error::last_os_error());
         }
@@ -127,13 +161,45 @@ pub(super) fn restrict_to_current_user(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-pub(super) mod inspect {
+pub(crate) mod inspect {
     //! Reads a file's DACL back, for the Windows tests.
 
     use super::*;
     use windows_sys::Win32::Security::{
-        EqualSid, GetAce, GetFileSecurityW, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+        EqualSid, GetAce, GetFileSecurityW, GetKernelObjectSecurity, GetSecurityDescriptorControl,
+        GetSecurityDescriptorDacl,
     };
+
+    /// What [`dacl`] reads, for an open kernel object.
+    pub(crate) fn object_dacl(handle: HANDLE) -> io::Result<(bool, Vec<bool>)> {
+        let mut needed = 0u32;
+        // SAFETY: a size query.
+        unsafe {
+            GetKernelObjectSecurity(
+                handle,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            )
+        };
+        let mut buffer = vec![0u64; (needed as usize).div_ceil(8).max(1)];
+        let descriptor: PSECURITY_DESCRIPTOR = buffer.as_mut_ptr().cast();
+        // SAFETY: `buffer` holds `needed` bytes.
+        if unsafe {
+            GetKernelObjectSecurity(
+                handle,
+                DACL_SECURITY_INFORMATION,
+                descriptor,
+                needed,
+                &mut needed,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        entries(descriptor)
+    }
 
     /// (DACL protected from inheritance, for each entry: whether it is an
     /// "allow" entry for the current user).
@@ -169,10 +235,15 @@ pub(super) mod inspect {
         {
             return Err(io::Error::last_os_error());
         }
+        entries(descriptor)
+    }
+
+    /// `descriptor` points into a buffer the caller keeps until this returns.
+    fn entries(descriptor: PSECURITY_DESCRIPTOR) -> io::Result<(bool, Vec<bool>)> {
         let (mut control, mut revision) = (0u16, 0u32);
         let (mut present, mut defaulted) = (0, 0);
         let mut acl: *mut ACL = std::ptr::null_mut();
-        // SAFETY: `descriptor` was filled above and outlives these reads.
+        // SAFETY: the caller filled `descriptor` and keeps it for these reads.
         unsafe {
             if GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) == 0
                 || GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted)
@@ -186,12 +257,12 @@ pub(super) mod inspect {
             return Ok((protected, Vec::new()));
         }
         let user = CurrentUser::get()?;
-        // SAFETY: `acl` points into `buffer`.
+        // SAFETY: `acl` points into the caller's buffer.
         let count = unsafe { (*acl).AceCount };
         let mut entries = Vec::new();
         for index in 0..u32::from(count) {
             let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
-            // SAFETY: `index` < AceCount; the entry points into `buffer`.
+            // SAFETY: `index` < AceCount; the entry points into the same buffer.
             unsafe {
                 if GetAce(acl, index, &mut ace) == 0 {
                     return Err(io::Error::last_os_error());

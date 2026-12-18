@@ -134,6 +134,29 @@ def test_a_recorder_whose_supervisor_died_is_put_back_under_supervision(tray, qt
     assert tray.controller.calls == ["restart", "restart"]
 
 
+def test_a_restart_that_does_not_help_is_not_repeated(tray, qtbot) -> None:
+    """The recorder is not running for a moment during the tray's own restart.
+    That moment counted as "recovered", so a recorder that still looked
+    unsupervised afterwards was restarted again and again."""
+    system = {"status": "running", "cameras": 1, "supervisor_pid": 4242}
+    orphaned = read_status(_backend(**{"system.status": system}), alive=lambda _pid: False)
+    watched = read_status(_backend(**{"system.status": system}), alive=lambda _pid: True)
+    assert orphaned.unsupervised and not watched.unsupervised
+    stopped = ServiceStatus(running=False)
+
+    for _ in range(3):
+        tray._keep_supervised(orphaned)
+        qtbot.waitUntil(lambda: tray._busy is None, timeout=3000)
+        tray._keep_supervised(stopped)
+    assert tray.controller.calls == ["restart"]
+
+    # Seen running and supervised, then orphaned again: restarted once more.
+    tray._keep_supervised(watched)
+    tray._keep_supervised(orphaned)
+    qtbot.waitUntil(lambda: tray._busy is None, timeout=3000)
+    assert tray.controller.calls == ["restart", "restart"]
+
+
 def test_a_recorder_that_keeps_restarting_is_a_problem() -> None:
     """A recorder that kept stopping was started again for ever and nobody was told."""
     quiet = {"cameras": 1, "online": 1, "recording": {}, "performance": None}

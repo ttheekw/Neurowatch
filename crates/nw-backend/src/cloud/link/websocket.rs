@@ -461,7 +461,7 @@ async fn exchange(
 ) -> Result<Value> {
     let id = uuid::Uuid::new_v4().simple().to_string();
     let text = json!({"id":id,"method":method,"body":body}).to_string();
-    tracing::info!(target: "cloud_ws::message", method, bytes = text.len(), "[ws.message] sent");
+    tracing::debug!(target: "cloud_ws::message", method, bytes = text.len(), "[ws.message] sent");
     let sent = clock.system_now();
     socket
         .send(Message::Text(text.into()))
@@ -479,7 +479,7 @@ async fn exchange(
                 if raw.at("id").as_str() != Some(&id) {
                     return Err(CloudError::Network("unexpected WebSocket response".into()));
                 }
-                tracing::info!(target: "cloud_ws::message", method, bytes = text.len(), "[ws.message] received");
+                tracing::debug!(target: "cloud_ws::message", method, bytes = text.len(), "[ws.message] received");
                 observe_server_time(clock, &raw, sent);
                 return response_body(&raw);
             }
@@ -575,7 +575,7 @@ async fn run(
                     let _ = command.reply.send(Err(CloudError::Network("WebSocket channel is busy".into())));
                     continue;
                 }
-                tracing::info!(target: "cloud_ws::message", node_id = %binding.node,
+                tracing::debug!(target: "cloud_ws::message", node_id = %binding.node,
                     method = %command.method, bytes = command.text.len(), "[ws.message] sent");
                 let sent = clock.system_now();
                 if !matches!(tokio::time::timeout(Duration::from_secs(5), writer.send(Message::Text(command.text.into()))).await, Ok(Ok(()))) { reason = "send failed".into(); break; }
@@ -597,7 +597,7 @@ async fn run(
                         let Some(id) = raw.at("id").as_str() else { reason = "invalid message".into(); break; };
                         let Some(request) = pending.remove(id) else { continue; };
                         observe_server_time(&clock, &raw, request.sent);
-                        tracing::info!(target: "cloud_ws::message", node_id = %binding.node,
+                        tracing::debug!(target: "cloud_ws::message", node_id = %binding.node,
                             method = %request.method, status = raw.at("status").as_u64().unwrap_or(0),
                             bytes = text.len(), "[ws.message] received");
                         // A refusal of one request on this authenticated
@@ -645,7 +645,7 @@ async fn run(
                 if now >= next_heartbeat {
                     let id = uuid::Uuid::new_v4().simple().to_string();
                     let text = json!({"id":id,"method":"heartbeat","body":{}}).to_string();
-                    tracing::info!(target: "cloud_ws::message", node_id = %binding.node, method = "heartbeat", "[ws.message] sent");
+                    tracing::debug!(target: "cloud_ws::message", node_id = %binding.node, method = "heartbeat", "[ws.message] sent");
                     let sent = clock.system_now();
                     if !matches!(tokio::time::timeout(Duration::from_secs(5), writer.send(Message::Text(text.into()))).await, Ok(Ok(()))) { reason = "send failed".into(); break; }
                     pending.insert(id, Inflight { method: "heartbeat".into(), deadline: now + HEARTBEAT_TIMEOUT, reply: None, sent });

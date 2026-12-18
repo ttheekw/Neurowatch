@@ -25,6 +25,12 @@ use tokio::sync::{broadcast, watch};
 
 /// Notices kept for `events.wait`; a client further behind starts over.
 const RECENT_NOTICES: usize = 1024;
+/// The most space event pictures take; past it the oldest go first, whatever
+/// the retention says (2026-12-15: 256 busy cameras over 30 days came to about
+/// 20 GB on the system drive).
+const MAX_PICTURE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+/// Events looked at for each time the database is held.
+const PICTURE_SPAN: i64 = 2000;
 /// Longest `events.wait` holds a request open.
 pub const MAX_WAIT: Duration = Duration::from_secs(25);
 
@@ -79,6 +85,114 @@ pub async fn prune_old(state: &Arc<tokio::sync::RwLock<crate::app_state::AppStat
     if let Some(thumbnails) = pruned {
         remove_thumbnails(thumbnails).await;
     }
+}
+
+/// The picture of event `id`, relative to [`events_dir`]: a folder for each
+/// day, so none grows without end.
+pub fn picture_name(id: i64, start_ms: i64) -> String {
+    let day = time::OffsetDateTime::from_unix_timestamp(start_ms.div_euclid(1000))
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH)
+        .date();
+    format!("{day}/{id}.jpg")
+}
+
+/// Keep event pictures within their space, and remove day folders with none.
+pub async fn limit_pictures(state: &Arc<tokio::sync::RwLock<crate::app_state::AppState>>) {
+    let db = Arc::clone(&state.read().await.db);
+    let removed = tokio::task::spawn_blocking(move || {
+        limit_pictures_in(&db, &events_dir(), MAX_PICTURE_BYTES)
+    })
+    .await;
+    match removed {
+        Ok(Ok(0)) | Err(_) => {}
+        Ok(Ok(removed)) => tracing::info!(removed, "Oldest event pictures deleted (space limit)"),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "Event pictures could not be kept within their space")
+        }
+    }
+}
+
+/// [`limit_pictures`] for pictures in `root`; returns how many were deleted.
+/// Files are only touched while the database is free.
+fn limit_pictures_in(
+    db: &Mutex<rusqlite::Connection>,
+    root: &std::path::Path,
+    limit: u64,
+) -> rusqlite::Result<usize> {
+    let lock = || db.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut held = picture_space(root);
+    if held <= limit {
+        return Ok(0);
+    }
+    // Well under it, so this is not done again for every new picture.
+    let target = limit / 10 * 9;
+    let (oldest, newest) = store::id_range(&lock())?;
+    let (mut after, mut removed) = (oldest - 1, 0);
+    while held > target && after < newest {
+        let found = store::pictures(&lock(), after, PICTURE_SPAN)?;
+        let mut chosen = Vec::new();
+        let mut freed = 0;
+        for (id, name) in found {
+            if held.saturating_sub(freed) <= target {
+                break;
+            }
+            // Only a picture's own name is ever deleted.
+            if let Ok(path) = crate::snapshot::picture_in(root, &name) {
+                let bytes = std::fs::metadata(&path).map_or(0, |file| file.len());
+                freed += bytes;
+                chosen.push((id, path, bytes));
+            }
+        }
+        let ids: Vec<i64> = chosen.iter().map(|(id, ..)| *id).collect();
+        let forgotten: std::collections::HashSet<i64> = store::forget_pictures(&mut lock(), &ids)?
+            .into_iter()
+            .collect();
+        for (id, path, bytes) in chosen {
+            if forgotten.contains(&id) && std::fs::remove_file(path).is_ok() {
+                held = held.saturating_sub(bytes);
+                removed += 1;
+            }
+        }
+        after += PICTURE_SPAN;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Ok(removed)
+}
+
+/// Bytes of pictures in `root` and its day folders. Day folders of the past
+/// without any are removed.
+fn picture_space(root: &std::path::Path) -> u64 {
+    let files = |dir: &std::path::Path| {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.metadata().ok().map(|data| (entry, data)))
+    };
+    let today = now_ms() - 2 * 24 * 60 * 60 * 1000;
+    let recent = picture_name(1, today);
+    let recent = recent.split('/').next().unwrap_or_default().to_owned();
+    let mut held = 0;
+    for (entry, data) in files(root) {
+        if !data.is_dir() {
+            held += data.len();
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(day) = name
+            .to_str()
+            .filter(|name| crate::pipeline::builder::is_date_stamp(name))
+        else {
+            continue;
+        };
+        let bytes: u64 = files(&entry.path()).map(|(_, data)| data.len()).sum();
+        held += bytes;
+        if bytes == 0 && day < recent.as_str() {
+            // Refused by the system when it holds anything.
+            let _ = std::fs::remove_dir(entry.path());
+        }
+    }
+    held
 }
 
 pub fn now_ms() -> i64 {
@@ -500,6 +614,60 @@ fn write_loop(db: &Arc<Mutex<rusqlite::Connection>>, writes: &mpsc::Receiver<Wri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Over their space the oldest pictures go, their events stay, and a kept
+    /// event's picture stays too.
+    #[test]
+    fn event_pictures_stay_within_their_space_oldest_first() {
+        let root = std::env::temp_dir().join(format!("nw-pictures-{}", uuid::Uuid::new_v4()));
+        let conn = crate::db::connection::open_in_memory().unwrap();
+        let day = 24 * 60 * 60 * 1000;
+        for id in 1..=20i64 {
+            // The first ones as they were saved until now: no folder.
+            let name = if id <= 5 {
+                format!("{id}.jpg")
+            } else {
+                picture_name(id, id * day)
+            };
+            let path = crate::snapshot::picture_in(&root, &name).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, [0; 1000]).unwrap();
+            conn.execute(
+                "INSERT INTO events (id, ts, end_ts, last_ts, camera_id, event_type, source, thumbnail, kept) \
+                 VALUES (?1, ?2, ?2, ?2, 'cam', 'motion', 'plugin', ?3, ?4)",
+                rusqlite::params![id, id * day, name, id == 2],
+            )
+            .unwrap();
+        }
+        // A name that is not a picture's is never followed.
+        std::fs::write(root.join("notes.txt"), b"mine").unwrap();
+        conn.execute("UPDATE events SET thumbnail = '../nw.txt' WHERE id = 1", [])
+            .unwrap();
+        let db = Mutex::new(conn);
+        assert_eq!(limit_pictures_in(&db, &root, 30_000).unwrap(), 0);
+        assert_eq!(limit_pictures_in(&db, &root, 10_000).unwrap(), 12);
+        let left: Vec<i64> = store::pictures(&db.lock().unwrap(), 0, 100)
+            .unwrap()
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(left, [1, 15, 16, 17, 18, 19, 20]);
+        assert!(root.join("2.jpg").exists(), "a kept event's picture");
+        assert!(root.join("notes.txt").exists());
+        assert!(!root.join("3.jpg").exists() && !root.join(picture_name(6, 6 * day)).exists());
+        let events: i64 = db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(events, 20, "the events stay");
+        assert_eq!(limit_pictures_in(&db, &root, 10_000).unwrap(), 0);
+        assert!(
+            !root.join("1970-01-07").exists(),
+            "its empty day folder is gone"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     fn hub() -> (EventHub, Arc<Mutex<rusqlite::Connection>>) {
         let db = Arc::new(Mutex::new(

@@ -187,12 +187,24 @@ def boot_hint_text(platform: str) -> str:
             " Windows asks for an administrator's"
             " permission to turn this on or off. Started this way, NeuroWatch runs"
             " without your Windows password: it records to this computer's own drives"
-            " only, and NeuroWatch Cloud may not connect."
+            " only."
         )
     return (
         "Cameras record as soon as the computer starts, even before you sign in."
         " It may ask for an administrator's permission once."
     )
+
+
+#: What "Also connect to NeuroWatch Cloud before sign-in" does, and its price.
+CLOUD_AT_BOOT_HINT = (
+    "Off: after a restart your cameras record, but the portal shows this recorder as"
+    " offline and sends no alerts until you sign in, because Windows keeps the cloud key"
+    " locked until then.\n"
+    "On: the recorder comes online by itself. The cloud key is then locked to this"
+    " computer instead of to your sign-in, so an administrator of this computer, or"
+    " someone who steals its disk if the disk is not encrypted, could copy it and pose"
+    " as this recorder. Leave it off on a shared computer."
+)
 
 
 TABS = {
@@ -808,6 +820,22 @@ class SettingsDialog(QDialog):
         boot_hint.setWordWrap(True)
         set_label_role(boot_hint, "hint")
         boot_layout.addWidget(boot_hint)
+        # Windows only: elsewhere the cloud connects at boot anyway.
+        self._cloud_at_boot = QCheckBox("Also connect to NeuroWatch Cloud before sign-in")
+        self._cloud_at_boot.setChecked(prefs.cloud_at_boot and self._at_boot.isChecked())
+        cloud_hint = QLabel(CLOUD_AT_BOOT_HINT)
+        cloud_hint.setWordWrap(True)
+        set_label_role(cloud_hint, "hint")
+
+        def allow_cloud_at_boot() -> None:
+            self._cloud_at_boot.setEnabled(self._at_boot.isEnabled() and self._at_boot.isChecked())
+
+        self._at_boot.toggled.connect(allow_cloud_at_boot)
+        self._at_login.toggled.connect(allow_cloud_at_boot)
+        allow_cloud_at_boot()
+        for widget in (self._cloud_at_boot, cloud_hint):
+            boot_layout.addWidget(widget)
+            widget.setVisible(sys.platform == "win32")
         boot.setVisible(sys.platform.startswith("linux") or sys.platform == "win32")
         page.addWidget(boot)
 
@@ -832,10 +860,12 @@ class SettingsDialog(QDialog):
         if not self._startup_managed:
             return None
         at_login = self._at_login.isChecked()
+        at_boot = at_login and self._at_boot.isChecked()
         return StartupPrefs(
             at_login=at_login,
             open_window=self._open_window.isChecked(),
-            at_boot=at_login and self._at_boot.isChecked(),
+            at_boot=at_boot,
+            cloud_at_boot=at_boot and self._cloud_at_boot.isChecked(),
         )
 
     # ------------------------------------------------------------------

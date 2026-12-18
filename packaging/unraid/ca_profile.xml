@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Community Applications profile for the NeuroWatch template repository. -->
+<CommunityApplications>
+  <Profile>NeuroWatch is an open-source network video recorder for IP cameras, licensed under Apache-2.0. Its container image records cameras on a server and is watched and managed through NeuroWatch Cloud.</Profile>
+  <Icon>https://raw.githubusercontent.com/ttheekw/Neurowatch/main/scripts/installer/linux/icons/neurowatch-256.png</Icon>
+  <WebPage>https://neurowatch.app</WebPage>
+</CommunityApplications>

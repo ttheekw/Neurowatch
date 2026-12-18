@@ -88,7 +88,7 @@ NeuroWatch is **free and open source** ([Apache-2.0](LICENSE)), including its Ne
 
 ### Cameras
 - **Search Network** finds ONVIF cameras on your network, shows their model and whether they're ready, need a password, or are already added. Then add them in a few clicks.
-- Or add one by its address on the **Camera** tab, two ways: **Automatic** asks the camera for its streams (enter its address, username and password, then **Load Streams**, and pick the main and grid stream from the lists): over ONVIF, or, when ONVIF is off, at the usual RTSP stream addresses of common camera makers, without locking the camera's account (it sends the password at most twice in total, over ONVIF and RTSP together, until the camera accepts it), or **Stream URLs** for any camera by its stream address: RTSP/RTSPS, RTMP, MJPEG over HTTP(S), USB cameras (Linux only, V4L2; not supported on Windows), or a video file. A USB camera is recorded only on a computer with a hardware H.264 encoder (see Troubleshooting).
+- Or add one by its address on the **Camera** tab, two ways: **Automatic** asks the camera for its streams (enter its address, username and password, then **Load Streams**, and pick the main and grid stream from the lists): over ONVIF, or, when ONVIF is off, at the usual RTSP stream addresses of common camera makers, without locking the camera's account (it sends the password at most twice in total, over ONVIF and RTSP together, until the camera accepts it), or **Stream URLs** for any camera by its stream address: RTSP/RTSPS, RTMP, MJPEG over HTTP(S), USB cameras (Linux with V4L2, Windows with Media Foundation), or a video file. A USB camera is recorded only on a computer with a hardware H.264 encoder (see Troubleshooting).
 - **Edit Camera** opens on the same tab with the camera's saved streams to choose from. Its password is kept unless you type a new one.
 - **Several streams per camera:** NeuroWatch records the best-quality stream and shows a lighter one in the grid. You can pick another stream for any tile from its right-click menu.
 - Test a camera before saving it, and see each camera's live status, codec and resolution on its tile.
@@ -112,7 +112,13 @@ Most cameras that offer RTSPS (`rtsps://`, RTSP over TLS) use a self-signed cert
 
 Motion detection is a free plugin, **[NeuroWatch Motion](https://github.com/ttheekw/Neurowatch-Motion)**, installed separately. It finds movement in your cameras' video and reports **Motion** events, with a box over what moved on the live wall. It runs as its own program, so recording carries on even if it stops (the status bar and tray then show **Plugin offline**), and it keeps working whether or not the NeuroWatch window is open.
 
-**1. Install it.** [Download NeuroWatch Motion](https://github.com/ttheekw/Neurowatch-Motion#download) for the computer NeuroWatch runs on:
+**1. Install it with one click.** Open **Plugins** (administrators only). NeuroWatch Motion has its own card there (once you have plugins, a line at the top of the list): click **Install and Enable**. NeuroWatch downloads Motion's latest release from GitHub, checks it against the checksums signed by Motion's own release workflow, installs it for your account, starts it, adds it and approves it. The card shows each step, and **Cancel** stops it until the installing begins. This works on Windows 10/11 and on Linux on 64-bit PCs and ARM; on Linux it needs a systemd user session (a normal desktop or login session has one), because Motion runs as a user service of your account, starting with your session.
+
+- **Already installed it yourself?** The card shows **Enable** instead: it starts the copy if it is not running, adds it and approves it.
+- **Approved only when it checks out.** NeuroWatch approves Motion without asking only after you click, and only when every check passes: it answers at its usual address on this computer, its signed greeting names NeuroWatch Motion at a version with signed releases or later, the program behind that connection is a copy installed on this computer (by NeuroWatch, the Linux package or its Windows installer) and run by your account, and it asks for nothing more than Motion needs. If a check fails, Motion is added but waits for you to approve it, as any plugin does, and the card says why.
+- **Updates and removal.** For a copy NeuroWatch installed, **Check for Update** asks GitHub for the latest release, and **Update to …** installs it the same way (never an older version). **Reinstall** appears if its program was changed since. **Uninstall…** removes it from the computer and from NeuroWatch, with its settings for each camera; events already recorded stay. A copy installed by its Linux package or its own Windows installer is updated and removed the way it was installed. Uninstalling NeuroWatch leaves Motion installed and running: uninstall it on the Plugins page first if you no longer want it.
+
+**Or install it yourself.** [Download NeuroWatch Motion](https://github.com/ttheekw/Neurowatch-Motion#download) for the computer NeuroWatch runs on:
 
 | System | Install |
 |---|---|
@@ -121,11 +127,9 @@ Motion detection is a free plugin, **[NeuroWatch Motion](https://github.com/tthe
 | Fedora and other RPM systems | `sudo dnf install ./nw-motion.x86_64.rpm` (ARM: `nw-motion.aarch64.rpm`) |
 | Arch Linux | `sudo pacman -U nw-motion-x86_64.pkg.tar.zst` |
 
-The Linux packages start it as your account, now and at every sign-in. Nothing else needs setting up: it waits for NeuroWatch on a private local connection and opens no network port. Portable ZIP and tarball downloads are also available; you start those by hand.
+The Linux packages start it as your account, now and at every sign-in. Nothing else needs setting up: it waits for NeuroWatch on a private local connection and opens no network port. Portable ZIP and tarball downloads are also available; you start those by hand. Then click **Enable** on Motion's card, or add it by hand: **Plugins** → **Add Plugin…** → **Local** lists it, found on the same computer. Choose it and click **Add**, check the **Key fingerprint**, then click **Approve Key and Permissions**. This is needed once.
 
-**2. Add it to NeuroWatch.** Open **Plugins** (administrators only) → **Add Plugin…** → **Local**: it is listed there, found on the same computer. Choose it and click **Add**, check the **Key fingerprint**, then click **Approve Key and Permissions**. This is needed once.
-
-**3. Choose cameras and settings.** Choose NeuroWatch Motion, click **Bind Camera…**, pick a camera, and set its **Settings**, on the desktop or in the portal (recorder managers: **Plugins** → NeuroWatch Motion → the camera → **Settings**). Every setting explains itself:
+**2. Choose cameras and settings.** Choose NeuroWatch Motion, click **Bind Camera…**, pick a camera, and set its **Settings**, on the desktop or in the portal (recorder managers: **Plugins** → NeuroWatch Motion → the camera → **Settings**). Every setting explains itself:
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -136,7 +140,7 @@ The Linux packages start it as your account, now and at every sign-in. Nothing e
 | Video decoder | Automatic | What decodes the video: a hardware decoder where one works, else the processor |
 | Watched areas | whole picture | Draw areas on the camera's picture: **+ Watch** where movement counts, **+ Ignore** where it never does |
 
-**4. Use it.** Motion events are kept like any other: the **Events** tab, [alerts](#alert-notifications), recording only when something happens, and the Motion sensor in [Home Assistant](#home-assistant-and-mqtt). On the Plugins page, **Live** shows its drawings and **Output** lists its events. In NeuroWatch Cloud, a recorder's **Plugin dashboards** and a camera's **Plugin** tab open the motion dashboard: each camera's motion today, how many motion events in the last hour, day and week, an hourly chart and recent motion to play.
+**3. Use it.** Motion events are kept like any other: the **Events** tab, [alerts](#alert-notifications), recording only when something happens, and the Motion sensor in [Home Assistant](#home-assistant-and-mqtt). On the Plugins page, **Live** shows its drawings and **Output** lists its events. In NeuroWatch Cloud, a recorder's **Plugin dashboards** and a camera's **Plugin** tab open the motion dashboard: each camera's motion today, how many motion events in the last hour, day and week, an hourly chart and recent motion to play.
 
   <img src="docs/images/portal-motion-dashboard.webp" width="640" alt="The NeuroWatch Motion dashboard in the web portal: two cameras with today's motion, one camera's counts for the last hour, today and 7 days, an hourly chart and recent motion events with Play buttons. The camera pictures are drawn mock scenes.">
 
@@ -147,17 +151,17 @@ The Linux packages start it as your account, now and at every sign-in. Nothing e
 
 ### Object detection
 
-People, cars, animals and other objects are found by a second free plugin, **[NeuroWatch Detect](https://github.com/ttheekw/Neurowatch-Detector)**, also installed separately. It runs beside NeuroWatch Motion.
+People, cars, animals and other objects are found by a second free plugin, **[NeuroWatch Detect](https://github.com/ttheekw/Neurowatch-Detector)**, also a separate program, set up from the Plugins page like Motion. It runs beside NeuroWatch Motion.
 
 - **What it finds:** its built-in model knows 80 everyday kinds of object, from people, cars, bicycles, buses and trucks to dogs, cats, birds, bags and suitcases. You tick the ones to report, and each is its own event, named after it ("Person", "Car", "Dog"), with a labelled box such as **Car 87%** around each one on the live wall. It reports what it sees; it does not count, and it does not recognise faces.
 - **How it works:** the model is small and built in, and runs on the processor: there is no graphics card to buy and no AI software to install. By default it looks at two pictures a second per camera.
 - **Why a separate program:** recording must never fail, so detection runs beside it, not inside it. If the detector crashes, falls behind or is being updated, recording carries on (the status bar and tray then show **Plugin offline**), and it can run on another computer.
 
-**1. Install it.** [Download NeuroWatch Detect](https://github.com/ttheekw/Neurowatch-Detector#download) for the computer NeuroWatch runs on and install it as for Motion: `nw-detect-windows-x86_64-setup.exe` on Windows, `sudo apt install ./nw-detect_amd64.deb` on Ubuntu and Debian, `sudo dnf install ./nw-detect.x86_64.rpm` on Fedora, `sudo pacman -U nw-detect-x86_64.pkg.tar.zst` on Arch Linux (ARM builds too). It starts by itself, now and at every sign-in.
+**1. Install it with one click.** On the **Plugins** page, click **Install and Enable** on NeuroWatch Detect's card. It is downloaded, checked, installed, started and approved as for [Motion](#motion-detection), with the same checks, and its card offers the same **Enable**, **Check for Update**, **Update**, **Reinstall** and **Uninstall…**. One camera can use both plugins.
 
-**2. Add it to NeuroWatch.** **Plugins** → **Add Plugin…** → **Local**, choose it and click **Add**, check the **Key fingerprint** and click **Approve Key and Permissions**. One camera can use both plugins.
+**Or install it yourself.** [Download NeuroWatch Detect](https://github.com/ttheekw/Neurowatch-Detector#download) for the computer NeuroWatch runs on and install it as for Motion: `nw-detect-windows-x86_64-setup.exe` on Windows, `sudo apt install ./nw-detect_amd64.deb` on Ubuntu and Debian, `sudo dnf install ./nw-detect.x86_64.rpm` on Fedora, `sudo pacman -U nw-detect-x86_64.pkg.tar.zst` on Arch Linux (ARM builds too). It starts by itself, now and at every sign-in. Then click **Enable** on its card, or add it by hand: **Plugins** → **Add Plugin…** → **Local**, choose it and click **Add**, check the **Key fingerprint** and click **Approve Key and Permissions**.
 
-**3. Choose cameras and settings.** Choose NeuroWatch Detect, **Bind Camera…**, and set the camera's **Settings** (on the desktop or in the portal):
+**2. Choose cameras and settings.** Choose NeuroWatch Detect, **Bind Camera…**, and set the camera's **Settings** (on the desktop or in the portal):
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -170,7 +174,7 @@ People, cars, animals and other objects are found by a second free plugin, **[Ne
 | Video decoder | Automatic | A hardware decoder where one works, else the processor |
 | Watched areas | whole picture | Areas to watch or ignore; an object counts where it stands, at the bottom of its box |
 
-**4. Use it.** Each ticked kind is its own event: the **Events** tab shows "Car", "Dog" and so on, and recording can keep only the moments something was found. Alerts come only from the kinds under **Alerts for** (Person and Car to start with): for those, [alerts](#alert-notifications) can send "Car detected · Driveway", and the NeuroWatch Detect sensor that [Home Assistant](#home-assistant-and-mqtt) gets for each camera turns on, its `label` saying what was found. The other ticked kinds are detections: recorded and listed, with a **Detection** tag, and never alerting. Tick a kind under **Alerts for** as well to be alerted about it.
+**3. Use it.** Each ticked kind is its own event: the **Events** tab shows "Car", "Dog" and so on, and recording can keep only the moments something was found. Alerts come only from the kinds under **Alerts for** (Person and Car to start with): for those, [alerts](#alert-notifications) can send "Car detected · Driveway", and the NeuroWatch Detect sensor that [Home Assistant](#home-assistant-and-mqtt) gets for each camera turns on, its `label` saying what was found. The other ticked kinds are detections: recorded and listed, with a **Detection** tag, and never alerting. Tick a kind under **Alerts for** as well to be alerted about it.
 
 - **What to expect:** the built-in model is small. It is good on people and vehicles at normal camera distances in daylight, and weaker on small, distant or night-time objects. Raise that kind's confidence or use watched areas where it reports things that are not there. A larger model with its own list of kinds can be used instead; see its [models guide](https://github.com/ttheekw/Neurowatch-Detector/blob/main/models/README.md).
 - **On another computer:** [download NeuroWatch Detect](https://github.com/ttheekw/Neurowatch-Detector#download) there and start it as its [remote mode instructions](https://github.com/ttheekw/Neurowatch-Detector#remote-mode-optional) show, then add it in **Plugins → Add Plugin… → URL**, as for NeuroWatch Motion above.
@@ -360,7 +364,7 @@ On Ubuntu, Debian, Linux Mint and Fedora you can **double-click** the downloaded
 | Arch Linux (64-bit PC) | [.pkg.tar.zst](https://neurowatch.app/downloads?version=latest&platform=linux&arch=x86_64&kind=arch) | `sudo pacman -U ./neurowatch*-x86_64.pkg.tar.zst` |
 | Other Linux (portable) | [x86_64](https://neurowatch.app/downloads?version=latest&platform=linux&arch=x86_64&kind=portable) or [ARM](https://neurowatch.app/downloads?version=latest&platform=linux&arch=arm64&kind=portable) .tar.gz | `tar xzf neurowatch*-linux-*.tar.gz && ./neurowatch/neurowatch` (needs the system's desktop and audio libraries) |
 
-Double-clicking opens the package in your software centre (App Center on Ubuntu 24.04 and later, Software on Fedora), which asks for your password and installs the system libraries NeuroWatch needs as well; then open **NeuroWatch** from your applications. If double-clicking opens another program (for example on Ubuntu 22.04), use the terminal command instead, with the `./` so the required libraries are installed too. Downloads include the video components NeuroWatch needs; you don't have to install any yourself. Motion detection is a separate plugin: download [NeuroWatch Motion](https://github.com/ttheekw/Neurowatch-Motion#download) and add it in **Plugins** (see [Motion detection](#motion-detection)).
+Double-clicking opens the package in your software centre (App Center on Ubuntu 24.04 and later, Software on Fedora), which asks for your password and installs the system libraries NeuroWatch needs as well; then open **NeuroWatch** from your applications. If double-clicking opens another program (for example on Ubuntu 22.04), use the terminal command instead, with the `./` so the required libraries are installed too. Downloads include the video components NeuroWatch needs; you don't have to install any yourself. Motion detection and object detection are separate plugins: install them with one click on the **Plugins** page (see [Motion detection](#motion-detection) and [Object detection](#object-detection)).
 
 On Linux the packages also add the account that runs the installation (through `sudo` or `pkexec`) to the `render` and `video` groups where those groups exist, so recording can access the graphics card, hardware video decoder and USB cameras before sign-in. Sign out and in again, or restart, for group changes to take effect. Other accounts, and the portable download, add themselves to the device groups their distribution uses; if both exist, run `sudo usermod -aG render,video "$USER"`. Windows starts NeuroWatch when you sign in, or when Windows starts if you choose [recording before sign-in](#recording-before-sign-in-on-windows).
 
@@ -440,11 +444,12 @@ NeuroWatch's recorder keeps running when the window is closed. **Settings → St
 
 #### Recording before sign-in on Windows
 
-By default Windows starts NeuroWatch when you sign in, so after a restart nothing is recorded until someone signs in. To record from the moment Windows starts, tick **Record from boot** in **Settings → Startup**, or **Start recording when Windows starts** in the installer. Windows asks for an administrator's permission to turn it on, and again to turn it off.
+The installer ticks **Start recording when Windows starts** on a new installation, so cameras record after a restart even when nobody signs in. Windows asks for an administrator's permission to turn it on, and again to turn it off. If you refuse, or untick it, NeuroWatch starts when you sign in, and after a restart nothing is recorded until then. Updates and silent installs leave it as it is. Change it any time with **Record from boot** in **Settings → Startup**.
 
 - NeuroWatch then registers a Windows Task Scheduler task, **NeuroWatch Recorder**, that starts the recorder 30 seconds after Windows starts, as your Windows account, without storing your password. It uses your settings, cameras and recordings.
 - When you sign in, the NeuroWatch window and tray icon connect to that recorder instead of starting another one.
-- Started this way, the recorder runs without your Windows password, so it can reach only this computer's own drives: keep recordings and exports on a local drive, not a network share or mapped drive. NeuroWatch Cloud may not connect.
+- Started this way, the recorder runs without your Windows password, so it can reach only this computer's own drives: keep recordings and exports on a local drive, not a network share or mapped drive.
+- Until someone signs in, cameras record but NeuroWatch Cloud stays disconnected: the portal shows the recorder as offline and sends no alerts. Windows keeps the cloud key locked until then. To connect before sign-in too, tick **Also connect to NeuroWatch Cloud before sign-in** under **Record from boot**. The cloud key is then locked to the computer instead of to your sign-in, so an administrator of that computer, or someone who steals its disk if the disk is not encrypted, could copy it and pose as your recorder. Leave it off on a shared computer. Turn it off before moving back to an older NeuroWatch version.
 - To turn it off, untick **Record from boot**. Uninstalling NeuroWatch removes the task too (it asks for an administrator's permission). If you refuse that prompt, the uninstall stops: accept the prompt, or turn **Record from boot** off in **Settings → Startup**, then uninstall again.
 - Before going back to an older NeuroWatch version, turn **Record from boot** off in **Settings → Startup**: versions released before it do not know the startup task and cannot remove it, not even when uninstalling.
 
@@ -531,10 +536,11 @@ docker run -d --name neurowatch-gui --network host \
 
 Closing the window stops the container and recording, so use the headless image to record around the clock.
 
-**Graphics card and sound.** Add these options to either command, before the image name:
+**Graphics card, sound and time zone.** Add these options to either command, before the image name:
 
 | For | Add | Needs on the computer |
 |---|---|---|
+| Your time zone (recording schedules, folder dates and the times commands print; otherwise UTC) | `-e TZ=Europe/Berlin` (your zone's name) | Nothing |
 | Intel or AMD graphics (VA-API) | `--device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)"` | The graphics driver (included with Linux) |
 | NVIDIA graphics (NVDEC) | `--gpus all` | The NVIDIA driver and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) |
 | Camera sound through your speakers (window only) | `-v "$XDG_RUNTIME_DIR/pulse/native:/run/host/pulse" -e PULSE_SERVER=unix:/run/host/pulse` | PulseAudio or PipeWire (most desktops); check that `$XDG_RUNTIME_DIR/pulse/native` exists first |
@@ -546,6 +552,8 @@ With a graphics card option, the status bar shows **VA-API** or **NVIDIA NVDEC**
 **Updating:** `docker pull ghcr.io/ttheekw/neurowatch:latest` (or `:gui`), then `docker stop neurowatch && docker rm neurowatch` (or `neurowatch-gui`) and run the same command again. Your cameras and recordings stay in the folders.
 
 From a copy of this repository, `scripts/docker.sh headless` or `scripts/docker.sh gui` does all of the above, including the graphics card and sound, and `scripts/docker.sh status | logs | stop` controls it. The images are the free edition; with NeuroWatch Unlimited, build your own from its `.deb`: `scripts/docker.sh build --deb FILE`. Details: [NeuroWatch in Docker](docs/docker.md).
+
+**Unraid:** a template for the headless recorder, with the setup steps (folders for `nobody:users`, linking to NeuroWatch Cloud from the Unraid terminal, the graphics card), is in [`packaging/unraid/`](packaging/unraid/README.md).
 
 ---
 
@@ -560,6 +568,8 @@ From a copy of this repository, `scripts/docker.sh headless` or `scripts/docker.
 **A camera shows a picture but "Recording failed".** NeuroWatch checks that video is actually being saved, not only that the camera is connected. If nothing reaches the recording drive, it restarts that camera's recording and then reconnects the camera. If that doesn't help, within a few minutes a **Recording failed** entry in Events says why: for example the drive is full, read-only or not writable, or the camera sends video nothing can be made of. It keeps trying, and recording resumes by itself once the cause is gone.
 
 **A USB camera shows a picture but is not recorded.** A USB camera sends pictures that must be compressed before they can be recorded. NeuroWatch does that once, as H.264, on the computer's graphics hardware: VA-API (Intel or AMD graphics on Linux), NVENC (NVIDIA), Quick Sync (Intel), Media Foundation (Windows) or V4L2 (some single-board computers). It does this only while the camera's recording is on; a USB camera that is not recorded is shown directly, as before. It never uses a software H.264 encoder such as x264. On some Windows PCs, the Media Foundation encoder may run on the CPU rather than the graphics hardware. On a computer without one that works, the camera is still shown live and its recording reads **Recording failed**, saying a hardware H.264 encoder is needed. If an encoder stops working for a camera, NeuroWatch goes back to showing that camera directly, without recording it, until it is restarted. While a USB camera is recorded, NeuroWatch is the only program reading it, so a **Test Connection** on it can say the device is busy.
+
+**A USB camera can't be watched live in the web portal.** The portal shows a USB camera live only while it is being recorded, because the browser is sent the H.264 video made for the recording. Turn on the camera's recording. The computer needs a hardware H.264 encoder (see above).
 
 **Events shows "Recording problem", "Archive failing" or "Recording index not written".** The entry's text says what is wrong. *Recording problem*: the camera is recorded, but it keeps only footage with events and nothing has reported an event for a day (check its detection), or the camera's video has faulty timestamps or a format that keeps changing (restarting the camera usually helps). *Archive failing*: check the archive drive is connected, writable and not full. *Recording index not written*: the drive holding NeuroWatch's own data is probably full.
 
@@ -579,7 +589,10 @@ From a copy of this repository, `scripts/docker.sh headless` or `scripts/docker.
 - **Cloud Backup** (coming soon: new backups can't be started yet; optional, per camera, paid in the portal) is the one feature that stores your video in the cloud. It sends only cameras with a plan, as they record. Footage stays on the backup server for the package's instant-playback time, then in archive storage for its archive days. Clips you keep, and footage held after a recorder goes offline without warning, are kept 7 days. Video travels over an encrypted connection and is stored encrypted with a key your browser makes and only you hold: the cloud keeps only the half that locks footage, so NeuroWatch cannot open stored footage, or recover it if you lose the key. It is not end-to-end encrypted: the backup server handles each minute of video unencrypted while it prepares it for storage.
 - **Email alerts** (optional, set up in NeuroWatch Cloud, which sends the email): for events an email rule asks for, the recorder sends the cloud each event's kind, camera, start time and number, and nothing else (no picture, detail text or camera-supplied text). With no email rules it sends none.
 - External alerts do not require a cloud link. ntfy, Telegram and webhook channels send event details and, if enabled, pictures to their configured destinations.
+- **Checking for new versions:** while it is open, the desktop window checks `neurowatch.app` for a new NeuroWatch version, sending nothing about you or your recorder; see [desktop update notices](docs/desktop-updates.md), which also says how to switch it off.
+- **Installing plugins:** NeuroWatch downloads NeuroWatch Motion or NeuroWatch Detect only when an administrator clicks **Install and Enable**, **Update** or **Reinstall** on the Plugins page, and asks for the latest version only when one clicks **Check for Update**; opening the Plugins page never goes online. It then connects only to GitHub: `github.com`, and `objects.githubusercontent.com` or `release-assets.githubusercontent.com`, where GitHub serves release files. The requests carry the name `NeuroWatch-PluginInstall` and nothing that identifies you, this computer, your cameras or your NeuroWatch version; like any website, GitHub sees your IP address.
 - Camera addresses can contain passwords. NeuroWatch stores them in its settings file (`~/.config/neurowatch/config.json` on Linux), so keep your computer account secure and don't share that file.
+- **Encryption:** connections to NeuroWatch Cloud are encrypted; connections to cameras are encrypted only when the camera offers it (`rtsps://` or HTTPS). NeuroWatch does not encrypt recordings, exports or its settings file on disk: use disk encryption (BitLocker on Windows, LUKS on Linux) or encrypted network storage for every drive NeuroWatch uses. Which connections are encrypted and what is stored where: [Encryption in NeuroWatch](docs/encryption.md).
 - **Use NeuroWatch lawfully.** Video surveillance is regulated in many places. You are responsible for following the rules that apply to you, for example privacy and data-protection law, notices and signage, consent, and how long you keep footage. Don't record people where they expect privacy, and don't use NeuroWatch for anything unlawful. The NeuroWatch authors don't operate your local installation; optional cloud access and external alerts transmit data as described above.
 
 ---

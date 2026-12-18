@@ -23,7 +23,7 @@ from neurowatch.cloud.key_handover import (
     HANDED_OVER,
     METHOD,
     NO_KEY,
-    NOT_LINKED,
+    NO_STATE,
     NOT_NEEDED,
     REFUSED,
     UNAVAILABLE,
@@ -78,6 +78,7 @@ class Recorder:
     def __init__(self, files: CloudFiles, *, needed: bool = True, genuine: bool = True) -> None:
         self.files = files
         self.needed = needed
+        self.node_id = NODE
         self.genuine = genuine
         self.calls: list[dict[str, Any]] = []
         self.nonces: dict[str, bytes] = {}
@@ -112,7 +113,7 @@ class Recorder:
             stored = (self.files.cloud_dir / "node.key").read_bytes()
             if (
                 hmac.compare_digest(params["proof"], expected)
-                and params["node_id"] == NODE
+                and params["node_id"] == self.node_id
                 and params["key_file_sha256"] == hashlib.sha256(stored).hexdigest()
             ):
                 self.key = bytes.fromhex(params["seed"])
@@ -162,21 +163,30 @@ def test_nothing_happens_unless_the_recorder_waits_for_a_key(files, answer) -> N
     assert not files.proof_dir.exists()
 
 
-@pytest.mark.parametrize("phase", ["unlinked", "awaiting_claim", "awaiting_local_confirmation"])
-def test_without_a_saved_link_nothing_is_handed_over(files, phase) -> None:
-    (files.cloud_dir / "cloud-state.json").write_text(_state(phase), encoding="utf-8")
+@pytest.mark.parametrize(
+    "phase", [None, "unlinked", "awaiting_claim", "awaiting_local_confirmation"]
+)
+def test_a_recorder_that_is_not_linked_gets_its_key_too(files, phase) -> None:
+    # Settings > Cloud can then link it without a restart. An empty node id
+    # says that no link goes with the key.
+    state_file = files.cloud_dir / "cloud-state.json"
+    if phase is None:
+        state_file.unlink()
+    else:
+        state_file.write_text(_state(phase), encoding="utf-8")
     recorder = Recorder(files)
-    assert hand_over(recorder, ENDPOINT, files, unprotect) == NOT_LINKED
-    assert recorder.steps() == ["query"]
-    assert not files.proof_dir.exists()
+    recorder.node_id = ""
+    assert hand_over(recorder, ENDPOINT, files, unprotect) == HANDED_OVER
+    assert recorder.calls[-1]["node_id"] == ""
+    assert recorder.key == SEED
 
 
-def test_a_missing_state_or_key_file_hands_nothing_over(files) -> None:
+def test_an_unreadable_state_or_a_missing_key_file_hands_nothing_over(files) -> None:
     (files.cloud_dir / "node.key").unlink()
     recorder = Recorder(files)
     assert hand_over(recorder, ENDPOINT, files, unprotect) == NO_KEY
     (files.cloud_dir / "cloud-state.json").write_text("not json", encoding="utf-8")
-    assert hand_over(recorder, ENDPOINT, files, unprotect) == NOT_LINKED
+    assert hand_over(recorder, ENDPOINT, files, unprotect) == NO_STATE
     assert recorder.steps() == ["query", "query"]
 
 
