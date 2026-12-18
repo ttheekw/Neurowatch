@@ -9,8 +9,9 @@ independent.
 ## Install and approve
 
 NeuroWatch does not ship or start `nw-motion` (since 0.1.8; until then its packages bundled a copy
-the recorder ran as a child). Install it from its own release and add it on the Plugins page: on
-the same computer it listens on its default address (`unix:$XDG_RUNTIME_DIR/neurowatch/plugins/nw-motion.sock`,
+the recorder ran as a child). Install it with one click on the Plugins page
+([below](#one-click-setup-of-neurowatch-motion-and-neurowatch-detect)), or from its own release
+and add it on the Plugins page: on the same computer it listens on its default address (`unix:$XDG_RUNTIME_DIR/neurowatch/plugins/nw-motion.sock`,
 Windows `pipe:\\.\pipe\neurowatch-motion`), which **Add Plugin…** → **Local** finds. Configurations from
 the bundled era keep their Motion server (`nw-motion-bundled`) and bindings, pointed at that
 default address without the old automatic approval (`plugin_host/legacy_motion.rs`), so an
@@ -28,6 +29,102 @@ GStreamer build (`scripts/build_release_gstreamer.sh`, pinned by that repository
 its own registry. `nw-motion --check` lists any GStreamer element its pipelines need that is
 missing (`appsrc`, `appsink`, `h264parse`, `h265parse`, `decodebin`, `videorate`, `videoscale`,
 `videoconvert`, `avdec_h264`, `avdec_h265`); its release checks run it on each package.
+
+### One-click setup of NeuroWatch Motion and NeuroWatch Detect
+
+The desktop Plugins page (administrators only) shows NeuroWatch Motion (`nw.motion`, from
+[Neurowatch-Motion](https://github.com/ttheekw/Neurowatch-Motion)) and NeuroWatch Detect
+(`nw.detect`, from [Neurowatch-Detector](https://github.com/ttheekw/Neurowatch-Detector)): as full
+cards above **Add Plugin…** while the recorder has no plugins, else as a compact row, one line per
+plugin, at the top of the list. The buttons are **Install and Enable** (nothing installed),
+**Enable** (a copy installed but not added or not approved), and for a copy NeuroWatch installed
+**Check for Update** / **Update to X**, **Reinstall** (its program no longer matches what NeuroWatch
+installed) and **Uninstall…**. Admin RPC: `plugins.official.list`, `plugins.official.run {plugin,
+action: enable|install|update|uninstall}` → `{job}`, `plugins.official.job`, `plugins.official.cancel`
+and `plugins.official.check_update`. The recorder runs one such job at a time; each install, update
+and uninstall is written to the audit log as the user who started it. The portal cannot start them.
+Published for Windows x86_64 and Linux x86_64/arm64; other systems show why not.
+
+**Enable** starts an installed copy that is not running (Linux: the package's systemd user unit,
+`systemctl --user start nw-motion.service` / `nw-detect.service`; Windows: the plugin's launcher in
+its install folder), adds it at its default address (or reuses the server already there, whatever its
+id, keeping its bindings) and approves its key **only when every check passes**, on one connection:
+
+1. the server's address is the plugin's default local address (`unix:` socket under
+   `$XDG_RUNTIME_DIR/neurowatch/plugins/`, Windows `pipe:\\.\pipe\neurowatch-motion` /
+   `neurowatch-detect`), never `tcp:`, `tls:` or `quic:`;
+2. its signed hello verifies and names that plugin at version 0.2.3 (Motion) / 0.1.1 (Detect) or
+   later, the first releases whose checksums are signed;
+3. the program behind that connection is an installed copy of that plugin run by the recorder's own
+   user: the Linux package's `/opt/nw-motion|nw-detect/bin/…` (root-owned, not writable by others),
+   NeuroWatch's own copy while its program still matches the SHA-256 NeuroWatch recorded when it
+   installed it, or the plugin's own Windows installer's copy under
+   `%LOCALAPPDATA%\Programs\NeuroWatch Motion|NeuroWatch Detect`;
+4. it asks for no permission beyond the ones that plugin needs (`video`, `events`, `overlays`,
+   `decoded_frames`, and for Motion `web_ui`).
+
+The approval is the same one an administrator gives with **Approve Key and Permissions**, written
+only after the recorder's own connection shows the key that was checked. When a check fails the
+plugin stays added and waits for an administrator, with the reason; nothing is approved. Nothing is
+approved without an administrator's click: Enable, or Install and Update, which end with Enable. A
+plugin already added at another address, or from another computer, is left alone.
+
+**Install and Update** download from GitHub only, and only when an administrator clicks:
+
+- The latest release: `HEAD https://github.com/<repository>/releases/latest`, whose redirect must
+  name a `vX.Y.Z` release tag of that repository (pre-releases are never used). Its `SHA256SUMS` and
+  `SHA256SUMS.sigstore.json` (at most 64 KiB each) are checked offline against a Sigstore trust root
+  built into NeuroWatch, for the identity of that repository's
+  `.github/workflows/release.yml` at that tag; then the release file for this computer
+  (`nw-<plugin>-linux-x86_64.tar.gz`, `nw-<plugin>-linux-arm64.tar.gz` or
+  `nw-<plugin>-windows-x86_64-setup.exe`, at most 128 MiB) is downloaded and its SHA-256 compared
+  with the signed one before anything is installed.
+- Hosts: `https` to `github.com`, and through at most five redirects to `objects.githubusercontent.com`
+  or `release-assets.githubusercontent.com`; nothing else. User agent `NeuroWatch-PluginInstall`, with no
+  version and nothing about the computer, the user or the cameras. Connecting may take 15 s; a
+  download that receives nothing for 60 s, or takes over 10 minutes, fails. `HTTPS_PROXY`,
+  `ALL_PROXY` and `NO_PROXY` (and on Windows the system proxy) are used. Certificates: the built-in
+  web roots plus the computer's own, so an inspecting proxy whose certificate is installed works; the
+  signed checksums still decide what is installed.
+- The download goes into a private folder for the job (`$XDG_CACHE_HOME/neurowatch/plugin-downloads`,
+  Windows `%LOCALAPPDATA%\NeuroWatch\plugin-downloads`), removed when the job ends. **Cancel**
+  works until installing begins.
+- **Check for Update** sends the one `HEAD` request above. Listing the plugins never goes online.
+
+Where NeuroWatch installs them:
+
+- **Linux:** per user, without administrator rights, from the portable archive: into
+  `~/.local/share/neurowatch/plugins/<program>/<version>/` (`$XDG_DATA_HOME`), with a receipt
+  (`install.json`) and a `current` link to the version in use. The archive is unpacked with strict
+  limits (no absolute paths, `..`, device files or links leaving it) and the program's `--check` must
+  pass before it is switched in. NeuroWatch writes a systemd user unit,
+  `~/.config/systemd/user/<program>.service` (`$XDG_CONFIG_HOME`), marked as NeuroWatch's on its first
+  line, enables it (`WantedBy=default.target`, so it starts with the user's session) and restarts it.
+  A unit file without that mark is never written over or removed. A systemd user session is required.
+  On Update, the old version comes back if the new one does not answer, and older version folders
+  are removed once it does. Install is refused while the plugin's Linux package is installed (use
+  Enable; the package manager updates it).
+- **Windows:** the plugin's own per-user installer, run silently (`/VERYSILENT /SUPPRESSMSGBOXES
+  /NORESTART /SP- /CLOSEAPPLICATIONS`): it installs into `%LOCALAPPDATA%\Programs\NeuroWatch Motion`
+  (or `NeuroWatch Detect`), adds its own sign-in start-up and its own entry in Windows' installed
+  apps. The file is hashed again through a handle that stops it being changed until it runs; Windows
+  refusing to run it (antivirus, Smart App Control, policy) is reported as such. NeuroWatch keeps a
+  receipt with the installed program's SHA-256 in `%LOCALAPPDATA%\NeuroWatch\plugins\<program>\`; a
+  copy installed outside NeuroWatch (no matching receipt) is updated and removed with its own
+  installer.
+
+**Uninstall** removes only NeuroWatch's own copy (Linux: stops and disables its unit, removes the
+unit and the plugin's folder; Windows: runs the installer's own uninstaller silently), then removes
+the recorder's server at the plugin's default address with its approval and camera bindings; events
+already recorded stay. While the Linux package's copy is still installed, the settings stay, since
+that copy listens at the same address.
+
+**Uninstalling NeuroWatch** leaves its plugins as they are: they keep running and starting at
+sign-in. Uninstall them on the Plugins page first. Otherwise, on Windows remove them from Windows'
+installed apps; on Linux run `systemctl --user disable --now nw-motion.service`, delete
+`~/.config/systemd/user/nw-motion.service` and `~/.local/share/neurowatch/plugins/nw-motion`, then
+`systemctl --user daemon-reload` (likewise `nw-detect`). A plugin installed by its Linux package is
+removed with the package manager.
 
 Add another server through Plugins, inspect its identity fingerprint and requested permissions,
 and approve that key. The recorder sends no media, bindings or licence credential before this.
