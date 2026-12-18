@@ -1552,7 +1552,7 @@ async fn the_ipc_methods_install_check_and_uninstall() {
 
     let error = call(
         "plugins.official.check_update",
-        json!({"plugin": "nw.vcount"}),
+        json!({"plugin": "nw.counter"}),
     )
     .await
     .unwrap_err();

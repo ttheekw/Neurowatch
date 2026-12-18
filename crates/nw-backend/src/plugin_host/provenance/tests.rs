@@ -554,7 +554,7 @@ fn official_plugins_by_manifest_id() {
         OfficialPlugin::from_manifest_id("nw.detect"),
         Some(OfficialPlugin::Detect)
     );
-    for other in ["nw.vcount", "nw.motion.extra", "NW.MOTION", ""] {
+    for other in ["nw.counter", "nw.motion.extra", "NW.MOTION", ""] {
         assert_eq!(OfficialPlugin::from_manifest_id(other), None, "{other}");
     }
     for plugin in OfficialPlugin::ALL {

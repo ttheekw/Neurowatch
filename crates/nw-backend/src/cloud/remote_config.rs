@@ -1925,7 +1925,7 @@ mod tests {
         let not_ours = remote
             .execute_from_portal(
                 "plugins.official.run",
-                &from_portal_user("admin", json!({"plugin": "nw.vcount", "action": "enable"})),
+                &from_portal_user("admin", json!({"plugin": "nw.counter", "action": "enable"})),
                 true,
             )
             .await;

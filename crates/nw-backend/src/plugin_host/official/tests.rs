@@ -1117,7 +1117,7 @@ async fn the_ipc_methods_run_one_job_at_a_time_and_report_it() {
 
     for (params, expected) in [
         (
-            json!({"plugin": "nw.vcount", "action": "enable"}),
+            json!({"plugin": "nw.counter", "action": "enable"}),
             "not_found",
         ),
         (
