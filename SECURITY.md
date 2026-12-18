@@ -24,3 +24,8 @@ notes unless you would rather not be named. Please give us a reasonable time to 
 Fixes go into the next release. Please check the problem on the latest release before reporting it.
 
 Problems with the NeuroWatch Cloud website (neurowatch.app) can be reported by email to hello@neurowatch.app.
+
+## Encryption
+
+Which of NeuroWatch's connections are encrypted, what it stores on your computer and how each file is protected, and
+how to protect recordings with disk encryption: [Encryption in NeuroWatch](docs/encryption.md).

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- NeuroWatch for Unraid (packaging/unraid/README.md). Check with scripts/unraid_lint.sh. -->
+<Container version="2">
+  <Name>NeuroWatch</Name>
+  <Repository>ghcr.io/ttheekw/neurowatch:latest</Repository>
+  <Registry>https://github.com/ttheekw/Neurowatch/pkgs/container/neurowatch</Registry>
+  <Network>host</Network>
+  <MyIP/>
+  <Shell>bash</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/ttheekw/Neurowatch/issues</Support>
+  <Project>https://neurowatch.app</Project>
+  <Overview>NeuroWatch is an open-source network video recorder for IP cameras (RTSP, ONVIF). This is the headless recorder: it records your cameras to the Recordings folder and runs without a window or web page of its own. Watch live and recorded video, and manage cameras and recording, in NeuroWatch Cloud (the WebUI link) after linking the recorder (see the setup guide under Support). The image is the free edition, which records up to 16 cameras. It runs as nobody:users (99:100) with no Linux capabilities; both folders must be writable by that user. To decode on an Intel or AMD graphics card, add --device /dev/dri and --group-add with the card's group id to Extra Parameters, as the setup guide explains.</Overview>
+  <Description>NeuroWatch is an open-source network video recorder for IP cameras (RTSP, ONVIF). This is the headless recorder: it records your cameras to the Recordings folder and runs without a window or web page of its own. Watch live and recorded video, and manage cameras and recording, in NeuroWatch Cloud (the WebUI link) after linking the recorder (see the setup guide under Support). The image is the free edition, which records up to 16 cameras. It runs as nobody:users (99:100) with no Linux capabilities; both folders must be writable by that user. To decode on an Intel or AMD graphics card, add --device /dev/dri and --group-add with the card's group id to Extra Parameters, as the setup guide explains.</Description>
+  <Category>HomeAutomation: MediaApp:Video</Category>
+  <WebUI>https://neurowatch.app</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/ttheekw/unraid-templates/main/neurowatch/neurowatch.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/ttheekw/Neurowatch/main/scripts/installer/linux/icons/neurowatch-256.png</Icon>
+  <ExtraParams>--user 99:100 --cap-drop ALL --security-opt no-new-privileges --stop-timeout 30 --restart unless-stopped</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires>A NeuroWatch Cloud account (https://neurowatch.app): cameras are added, watched and managed there after linking the recorder; the container has no web page of its own. Setup guide: https://github.com/ttheekw/Neurowatch/blob/main/packaging/unraid/README.md</Requires>
+  <Config Name="Data" Target="/data" Default="/mnt/user/appdata/neurowatch" Mode="rw" Description="Settings, recording index, cloud link key and logs. Must be writable by nobody:users (99:100)." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/neurowatch</Config>
+  <Config Name="Recordings" Target="/recordings" Default="/mnt/user/neurowatch" Mode="rw" Description="Where the cameras record. Use a share with enough space. Must be writable by nobody:users (99:100)." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/neurowatch</Config>
+</Container>

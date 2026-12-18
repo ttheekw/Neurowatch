@@ -199,6 +199,15 @@ begin
     'When a new version is out, NeuroWatch shows a notice. It never downloads or ' +
     'installs a new version by itself.' + #13#10#13#10 +
     'This is the only connection NeuroWatch makes to the internet by itself.' + #13#10#13#10 +
+    'Installing plugins when you ask' + #13#10 +
+    'NeuroWatch Motion and NeuroWatch Detect can be installed from the Plugins page. ' +
+    'NeuroWatch downloads them only when an administrator clicks Install and Enable, ' +
+    'Update or Reinstall, and looks for a newer version only when one clicks Check for ' +
+    'Update. It then connects only to GitHub: github.com, objects.githubusercontent.com ' +
+    'and release-assets.githubusercontent.com. The requests carry the name ' +
+    'NeuroWatch-PluginInstall and nothing about you, this computer, your cameras or your ' +
+    'NeuroWatch version. Like any website, GitHub sees your IP address. A download is ' +
+    'installed only if it matches the checksums signed by the plugin''s own release.' + #13#10#13#10 +
     'Your video stays on this computer' + #13#10 +
     'Video, recordings and camera events leave this computer only if you set that up ' +
     'yourself, for example NeuroWatch Cloud, Cloud Backup, alerts, MQTT or analytics ' +

@@ -43,8 +43,13 @@ class _FakeRecorder:
         if method == "mqtt.test":
             return dict(self.test_result)
         if method == "mqtt.status":
-            return dict(self.status)
-        return {"config": dict(self.config), "status": dict(self.status)}
+            return self._status()
+        return {"config": dict(self.config), "status": self._status()}
+
+    def _status(self) -> dict:
+        # Like the recorder: from the saved settings, whether MQTT is on or not.
+        login = bool(self.config.get("username") or self.config.get("password"))
+        return {**self.status, "credentials_without_tls": login and not self.config.get("tls")}
 
 
 def test_the_panel_saves_a_broker_and_shows_the_connection(app, qtbot) -> None:
@@ -339,3 +344,86 @@ def test_when_the_password_must_be_entered_again() -> None:
     # Without a saved password there is nothing to type again.
     anonymous = MqttSettings(host="h", tls=True)
     assert MqttSettings(host="other", password="").password_reentry(anonymous) is None
+
+
+_LOGIN_NOTE = "The user name and password are sent to the broker without encryption."
+_LOGIN_NOTE_OFF = "The user name and password would be sent to the broker without encryption."
+
+
+def test_the_status_reads_whether_a_login_goes_without_tls() -> None:
+    sent = MqttStatus.from_json({"state": "connected", "credentials_without_tls": True})
+    assert sent.credentials_without_tls is True
+    assert MqttStatus.from_json({"state": "connected", "credentials_without_tls": False}) == (
+        MqttStatus(state="connected")
+    )
+    # An older recorder does not send it; anything but true is false.
+    assert MqttStatus.from_json({"state": "connected"}).credentials_without_tls is False
+    assert MqttStatus.from_json({"credentials_without_tls": "yes"}).credentials_without_tls is False
+    assert MqttStatus.from_json(None).credentials_without_tls is False
+
+
+@pytest.mark.parametrize(
+    ("raw", "text"),
+    [
+        (
+            {"state": "connected", "broker": "h:1883", "credentials_without_tls": True},
+            f"Connected to h:1883. {_LOGIN_NOTE}",
+        ),
+        ({"state": "connected", "broker": "h:1883"}, "Connected to h:1883."),
+        (
+            {"state": "error", "detail": "Could not reach", "credentials_without_tls": True},
+            f"Not connected: Could not reach. {_LOGIN_NOTE}",
+        ),
+        (
+            {"state": "off", "credentials_without_tls": True},
+            f"Off. Turn it on and enter your broker to send events. {_LOGIN_NOTE_OFF}",
+        ),
+        (
+            {"state": "off", "credentials_without_tls": False},
+            "Off. Turn it on and enter your broker to send events.",
+        ),
+    ],
+    ids=["connected-note", "connected", "error-note", "off-note", "off"],
+)
+def test_the_status_text_adds_the_login_note(raw: dict, text: str) -> None:
+    assert MqttStatus.from_json(raw).text == text
+    assert "\u2014" not in text
+
+
+def test_the_panel_status_says_when_the_saved_login_goes_without_tls(app, qtbot) -> None:
+    recorder = _FakeRecorder()
+    recorder.config.update(
+        {"enabled": True, "host": "ha.local", "username": "nw", "password": KEPT_SECRET}
+    )
+    recorder.status = {"state": "connected", "broker": "ha.local:1883"}
+    panel = _ready(qtbot, recorder)
+    assert panel.status_label.text() == f"Connected to ha.local:1883. {_LOGIN_NOTE}"
+    assert "without encryption" in panel.warning_label.text(), "the form's warning stays"
+
+    # A test is about the form's settings: its result stands alone, and the
+    # next status read brings the note back.
+    panel.test_button.click()
+    qtbot.waitUntil(lambda: panel.status_label.text().startswith("The broker accepted"))
+    assert "without encryption" not in panel.status_label.text()
+    panel.show()
+    panel._refresh_status()
+    qtbot.waitUntil(lambda: panel.status_label.text().endswith(_LOGIN_NOTE))
+
+    # Saved with TLS, the note goes at once.
+    panel.tls_box.setChecked(True)
+    panel.save_button.click()
+    qtbot.waitUntil(lambda: recorder.calls[-1][0] == "mqtt.set")
+    qtbot.waitUntil(lambda: panel.save_button.isEnabled())
+    assert panel.status_label.text() == "Connected to ha.local:8883."
+
+
+def test_the_panel_status_notes_a_saved_login_while_mqtt_is_off(app, qtbot) -> None:
+    recorder = _FakeRecorder()
+    recorder.config.update({"host": "ha.local", "username": "nw"})
+    panel = _ready(qtbot, recorder)
+    assert panel.status_label.text().startswith("Off.")
+    assert panel.status_label.text().endswith(_LOGIN_NOTE_OFF)
+
+    anonymous = _FakeRecorder()
+    panel = _ready(qtbot, anonymous)
+    assert panel.status_label.text() == "Off. Turn it on and enter your broker to send events."
