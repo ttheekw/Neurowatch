@@ -28,6 +28,10 @@
 //! * event lists say whether a picture was saved (`has_image`), never its file;
 //! * analytics plugins (`plugins.*`, sealed: their addresses are local) are
 //!   managed as on the desktop's Plugins tab;
+//! * NeuroWatch's own plugins (`plugins.official.list|check_update|run|job|
+//!   cancel`, sealed) are set up only for a portal owner or admin, as the
+//!   relay vouches (`_portal_viewer`, as below), with each method's own
+//!   fields; what they change is audited as that portal user;
 //! * a camera's export watermark choice is changed only by a portal owner or
 //!   admin, as the relay vouches (`_portal_viewer`, from the request's
 //!   `requester`, never from the browser's sealed input); the audit log
@@ -454,6 +458,11 @@ impl RemoteConfig {
                     Value::Object(pick(params, &["server", "credential"])),
                 )
                 .await
+            }
+            // NeuroWatch's own plugins (one-click setup): managers only.
+            m if m.starts_with("plugins.official.") => {
+                let (request, caller) = official_request(m, params)?;
+                self.call_as(m, Value::Object(request), &caller).await
             }
             "config.get" => self.config_get().await,
             "config.set" => self.config_set(params).await,
@@ -1019,6 +1028,33 @@ fn ptz_params(method: &str, params: &Map<String, Value>) -> Result<Map<String, V
     Ok(request)
 }
 
+/// Why a portal user who is not an owner or admin cannot set up NeuroWatch's
+/// own plugins.
+const OFFICIAL_FOR_MANAGERS: &str =
+    "Only an owner or admin of this recorder in NeuroWatch Cloud can set up NeuroWatch's own plugins";
+
+/// A `plugins.official.*` request from the portal as the recorder runs it:
+/// only the method's own fields, and who asked (for the audit log). Refused
+/// for any other `plugins.official.*` name, and unless the relay vouches the
+/// requester is an owner or admin (`_portal_viewer` is the relay's word for
+/// these methods, never the browser's: `cloud::link` `run_remote_request`).
+fn official_request(
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<(Map<String, Value>, crate::audit::Caller), String> {
+    let fields: &[&str] = match method {
+        "plugins.official.list" => &[],
+        "plugins.official.check_update" => &["plugin"],
+        "plugins.official.run" => &["plugin", "action"],
+        "plugins.official.job" | "plugins.official.cancel" => &["job"],
+        _ => return Err("this request is not allowed from the web portal".to_owned()),
+    };
+    if !portal_manager(params) {
+        return Err(OFFICIAL_FOR_MANAGERS.to_owned());
+    }
+    Ok((pick(params, fields), portal_caller(params)))
+}
+
 /// Only these fields of a portal request (the recorder checks their values).
 fn pick(params: &Map<String, Value>, fields: &[&str]) -> Map<String, Value> {
     fields
@@ -1233,6 +1269,14 @@ mod tests {
     use nw_core::stats::{GpuStatus, IpcMetrics, ProcessMetrics};
 
     fn remote(name: &str) -> (RemoteConfig, Arc<RwLock<AppState>>, std::path::PathBuf) {
+        remote_with(name, |rpc, _| rpc)
+    }
+
+    /// [`remote`], its JSON-RPC handler changed by `adjust`.
+    fn remote_with(
+        name: &str,
+        adjust: impl FnOnce(RpcHandler, &Arc<RwLock<AppState>>) -> RpcHandler,
+    ) -> (RemoteConfig, Arc<RwLock<AppState>>, std::path::PathBuf) {
         let _ = gstreamer::init();
         let path =
             std::env::temp_dir().join(format!("nw-remote-{name}-{}.json", uuid::Uuid::new_v4()));
@@ -1261,7 +1305,7 @@ mod tests {
             Arc::new(StaticIpc(IpcMetrics::default())),
             Arc::new(StaticCameras(std::sync::Mutex::new(vec![]))),
         ));
-        let rpc = RpcHandler::new(Arc::clone(&state), viewer, stats);
+        let rpc = adjust(RpcHandler::new(Arc::clone(&state), viewer, stats), &state);
         (RemoteConfig::new(rpc, Arc::clone(&state)), state, path)
     }
 
@@ -1737,6 +1781,348 @@ mod tests {
             .unwrap();
         assert_eq!(cameras["cameras"]["cam-1"][0]["plugin"], "motion");
         done(&state, &path).await;
+    }
+
+    /// The five methods of NeuroWatch's own plugins the portal may call.
+    const OFFICIAL_METHODS: [&str; 5] = [
+        "plugins.official.list",
+        "plugins.official.check_update",
+        "plugins.official.run",
+        "plugins.official.job",
+        "plugins.official.cancel",
+    ];
+
+    /// A computer where neither of NeuroWatch's own plugins is installed or
+    /// running, its sockets in `dir`, with no service manager to start one:
+    /// the official methods answer from it, never from this computer's own
+    /// plugins, and nothing can be installed (no installer).
+    fn nothing_installed(dir: &std::path::Path) -> crate::plugin_host::official::Host {
+        use crate::plugin_host::official::catalogue::{Os, Platform};
+        use crate::plugin_host::official::start::{Services, UnitKind};
+        use crate::plugin_host::official::{Addresses, Host, Timing, Witness};
+        use crate::plugin_host::provenance::{InstallPlaces, LinuxPlaces, PeerProcess, Provenance};
+        struct Nothing;
+        impl Witness for Nothing {
+            fn provenance(&self, _: &Result<PeerProcess, String>, _: &str) -> Provenance {
+                Provenance::Manual {
+                    reason: "a test computer".into(),
+                }
+            }
+        }
+        impl Services for Nothing {
+            fn user_services(&self) -> bool {
+                true
+            }
+            fn unit(&self, _: &str) -> UnitKind {
+                UnitKind::Missing
+            }
+            fn start_user_unit(&self, _: &str) -> Result<(), String> {
+                Err("nothing is started in a test".into())
+            }
+            fn launch(&self, _: &std::path::Path) -> Result<(), String> {
+                Err("nothing is started in a test".into())
+            }
+        }
+        let short = std::time::Duration::from_millis(200);
+        Host {
+            platform: Platform {
+                os: Os::Linux,
+                arch: "x86_64".into(),
+            },
+            places: InstallPlaces::Linux(LinuxPlaces {
+                managed_root: None,
+                package_root: dir.join("root"),
+                trusted_owner: 0,
+            }),
+            addresses: Addresses {
+                motion: format!("unix:{}", dir.join("m.sock").display()),
+                detect: format!("unix:{}", dir.join("d.sock").display()),
+            },
+            witness: Arc::new(Nothing),
+            services: Arc::new(Nothing),
+            timing: Timing {
+                probe: short,
+                inspect: short,
+                start: short,
+                live_key: short,
+                poll: std::time::Duration::from_millis(20),
+            },
+        }
+    }
+
+    /// [`remote`] whose official plugin methods see [`nothing_installed`];
+    /// the stand-in computer's folder is removed by [`done`]'s caller.
+    fn remote_for_official(
+        name: &str,
+    ) -> (
+        RemoteConfig,
+        Arc<RwLock<AppState>>,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let dir = std::env::temp_dir().join(format!("nw-remote-off-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = nothing_installed(&dir);
+        let (remote, state, path) = remote_with(name, |rpc, state| {
+            rpc.with_plugins(
+                crate::ipc::plugins_handler::PluginsHandler::with_official_host(
+                    Arc::clone(state),
+                    host,
+                ),
+            )
+        });
+        (remote, state, path, dir)
+    }
+
+    /// Nothing ran: no official plugin job, no plugin added, nothing more
+    /// audited than the `logged_before` entries.
+    async fn nothing_ran(state: &Arc<RwLock<AppState>>, logged_before: usize) {
+        use crate::plugin_host::provenance::OfficialPlugin;
+        let jobs = state.read().await.plugins.official_jobs();
+        for plugin in [OfficialPlugin::Motion, OfficialPlugin::Detect] {
+            assert!(jobs.latest(plugin).is_none(), "{plugin:?} has a job");
+        }
+        assert!(state.read().await.config.plugins.servers.is_empty());
+        assert_eq!(audit_entries(state).await.len(), logged_before);
+    }
+
+    /// A portal owner or admin, as the relay names them, lists, checks,
+    /// runs, follows and cancels NeuroWatch's own plugins' jobs; each request
+    /// reaches the recorder's method with its own fields.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_portal_manager_sets_up_neurowatchs_own_plugins_sealed() {
+        let (remote, state, path, dir) = remote_for_official("official-manager");
+
+        let mut listed = Vec::new();
+        for role in ["owner", "admin"] {
+            listed.push(
+                remote
+                    .execute_from_portal(
+                        "plugins.official.list",
+                        &from_portal_user(role, json!({})),
+                        true,
+                    )
+                    .await,
+            );
+        }
+        // No installer on this recorder: refused by the recorder's own
+        // method, so the plugin and action reached it.
+        let install = remote
+            .execute_from_portal(
+                "plugins.official.run",
+                &from_portal_user("admin", json!({"plugin": "nw.motion", "action": "install"})),
+                true,
+            )
+            .await;
+        let check = remote
+            .execute_from_portal(
+                "plugins.official.check_update",
+                &from_portal_user("owner", json!({"plugin": "nw.detect"})),
+                true,
+            )
+            .await;
+        let not_ours = remote
+            .execute_from_portal(
+                "plugins.official.run",
+                &from_portal_user("admin", json!({"plugin": "nw.counter", "action": "enable"})),
+                true,
+            )
+            .await;
+        // Enable runs as a job (nothing is installed, so it fails by itself).
+        let started = remote
+            .execute_from_portal(
+                "plugins.official.run",
+                &from_portal_user("admin", json!({"plugin": "nw.motion", "action": "enable"})),
+                true,
+            )
+            .await;
+        let job = started.as_ref().ok().map(|answer| answer["job"].clone());
+        let followed = remote
+            .execute_from_portal(
+                "plugins.official.job",
+                &from_portal_user("admin", json!({"job": job})),
+                true,
+            )
+            .await;
+        let cancelled = remote
+            .execute_from_portal(
+                "plugins.official.cancel",
+                &from_portal_user("owner", json!({"job": job})),
+                true,
+            )
+            .await;
+        let unknown = remote
+            .execute_from_portal(
+                "plugins.official.job",
+                &from_portal_user("admin", json!({"job": "no-such-job"})),
+                true,
+            )
+            .await;
+        done(&state, &path).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for answer in listed {
+            let answer = answer.unwrap();
+            assert_eq!(answer["plugins"][0]["id"], "nw.motion");
+            assert_eq!(answer["plugins"][0]["state"], "not_installed");
+            assert_eq!(answer["plugins"][1]["id"], "nw.detect");
+        }
+        assert!(
+            install.as_ref().unwrap_err().contains("cannot install"),
+            "{install:?}"
+        );
+        assert!(
+            check.as_ref().unwrap_err().contains("cannot update"),
+            "{check:?}"
+        );
+        assert!(
+            not_ours
+                .as_ref()
+                .unwrap_err()
+                .contains("Not one of NeuroWatch's own plugins"),
+            "{not_ours:?}"
+        );
+        let job = job.unwrap();
+        assert!(job.as_str().is_some_and(|id| !id.is_empty()), "{started:?}");
+        assert_eq!(followed.unwrap()["job"], job);
+        assert_eq!(cancelled.unwrap(), json!({"ok": true}));
+        assert!(
+            unknown.as_ref().unwrap_err().contains("No such job"),
+            "{unknown:?}"
+        );
+    }
+
+    /// Unsealed, the five are refused like other plugin requests; sealed,
+    /// anyone the relay does not vouch for as an owner or admin (no
+    /// requester, a viewer, an operator, an empty or malformed role) is
+    /// refused, and nothing runs.
+    #[tokio::test]
+    async fn neurowatchs_own_plugins_are_set_up_sealed_and_by_portal_managers_only() {
+        let (remote, state, path, dir) = remote_for_official("official-refused");
+        let logged_before = audit_entries(&state).await.len();
+        let all_fields = || json!({"plugin": "nw.motion", "action": "install", "job": "some-job"});
+        let requesters: [&dyn Fn(Value) -> Value; 7] = [
+            &|params| params,
+            &from_nobody,
+            &|params| from_portal_user("viewer", params),
+            &|params| from_portal_user("operator", params),
+            &|params| from_portal_user("", params),
+            &|params| from_portal_user("Owner", params),
+            &|mut params| {
+                params.set("_portal_viewer", json!("admin"));
+                params
+            },
+        ];
+        let mut unsealed = Vec::new();
+        let mut refused = Vec::new();
+        for method in OFFICIAL_METHODS {
+            let owner = from_portal_user("owner", all_fields());
+            unsealed.push((
+                method,
+                remote.execute_from_portal(method, &owner, false).await,
+            ));
+            for (n, with) in requesters.iter().enumerate() {
+                let outcome = remote
+                    .execute_from_portal(method, &with(all_fields()), true)
+                    .await;
+                refused.push((method, n, outcome));
+            }
+        }
+        nothing_ran(&state, logged_before).await;
+        done(&state, &path).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for (method, outcome) in unsealed {
+            assert!(
+                outcome.as_ref().unwrap_err().contains("encrypted"),
+                "{method} unsealed: {outcome:?}"
+            );
+        }
+        for (method, n, outcome) in refused {
+            assert_eq!(
+                outcome.as_ref().err().map(String::as_str),
+                Some(OFFICIAL_FOR_MANAGERS),
+                "{method}, requester {n}: {outcome:?}"
+            );
+        }
+    }
+
+    /// Only the five are relayed: any other `plugins.official.*` name is
+    /// refused, even for a portal owner, and nothing runs.
+    #[tokio::test]
+    async fn other_official_plugin_methods_are_not_relayed() {
+        let (remote, state, path, dir) = remote_for_official("official-others");
+        let logged_before = audit_entries(&state).await.len();
+        let mut answers = Vec::new();
+        for method in [
+            "plugins.official.",
+            "plugins.official.install",
+            "plugins.official.enable",
+            "plugins.official.approve",
+            "plugins.official.list.all",
+            "plugins.official.LIST",
+        ] {
+            for sealed in [false, true] {
+                let params =
+                    from_portal_user("owner", json!({"plugin": "nw.motion", "action": "install"}));
+                let outcome = remote.execute_from_portal(method, &params, sealed).await;
+                answers.push((method, sealed, outcome));
+            }
+        }
+        nothing_ran(&state, logged_before).await;
+        done(&state, &path).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        for (method, sealed, outcome) in answers {
+            let error = outcome.err().unwrap_or_default();
+            assert!(
+                if sealed {
+                    error.contains("not allowed from the web portal")
+                } else {
+                    error.contains("encrypted")
+                },
+                "{method} (sealed: {sealed}): {error:?}"
+            );
+        }
+    }
+
+    /// Each method passes on only its own fields, never the requester or
+    /// anything else the browser sealed, and is audited as the portal user
+    /// the relay names (the portal itself when the id is not one).
+    #[test]
+    fn official_plugin_requests_keep_only_their_own_fields_and_name_the_portal_user() {
+        let sealed = || {
+            from_portal_user(
+                "admin",
+                json!({
+                    "plugin": "nw.motion", "action": "update", "job": "j1",
+                    "server": "motion", "address": "unix:/tmp/evil.sock",
+                    "public_key": "k", "_nw_web_viewer": {"role": "admin"}, "extra": true
+                }),
+            )
+        };
+        let fields = |method: &str| {
+            let params = sealed();
+            let (request, caller) = official_request(method, params.as_object().unwrap()).unwrap();
+            assert_eq!(caller.actor, format!("portal:{PORTAL_USER_ID}"), "{method}");
+            assert_eq!(caller.source, "cloud", "{method}");
+            let mut names: Vec<String> = request.keys().cloned().collect();
+            names.sort();
+            names
+        };
+        assert!(fields("plugins.official.list").is_empty());
+        assert_eq!(fields("plugins.official.check_update"), ["plugin"]);
+        assert_eq!(fields("plugins.official.run"), ["action", "plugin"]);
+        assert_eq!(fields("plugins.official.job"), ["job"]);
+        assert_eq!(fields("plugins.official.cancel"), ["job"]);
+
+        // A role the relay vouches for without a portal user id it names.
+        let mut unnamed = sealed();
+        unnamed.set("_portal_viewer", json!({"role": "owner"}));
+        let (_, caller) =
+            official_request("plugins.official.run", unnamed.as_object().unwrap()).unwrap();
+        assert_eq!(caller.actor, "portal");
+        assert_eq!(caller.source, "cloud");
     }
 
     #[test]

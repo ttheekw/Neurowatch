@@ -171,9 +171,10 @@ def link(rpc: Rpc, code_text: str, name: str, say: Callable[[str], None]) -> int
     except ValueError:
         say(
             "Cloud link: that is not an enrollment code "
-            f"({_code_problem(code_text)}). In the web portal, open Nodes and choose "
-            "Create enrollment, copy the whole code it shows (valid 5 minutes), and pass "
-            "it in quotes: neurowatch --headless --link '<code>' --name 'My node'"
+            f"({_code_problem(code_text)}). Create a one-time enrollment code on the "
+            "Recorders page of NeuroWatch Cloud, copy the whole code it shows (valid "
+            "5 minutes), and pass it in quotes: "
+            "neurowatch --headless --link '<code>' --name 'My node'"
         )
         return 2
     try:
@@ -272,9 +273,9 @@ def add_commands(subparsers: Any) -> None:
         "code",
         nargs="?",
         help=(
-            "enrollment code from the web portal (Nodes, Create enrollment); leave it out "
-            f"(or give -) to read it from {CODE_ENV}, a prompt or standard input, which "
-            "keeps it out of the process list"
+            "a one-time enrollment code from the Recorders page of NeuroWatch Cloud; "
+            f"leave it out (or give -) to read it from {CODE_ENV}, a prompt or standard "
+            "input, which keeps it out of the process list"
         ),
     )
     join.add_argument("--name", help="node name shown in the web portal (default: host name)")

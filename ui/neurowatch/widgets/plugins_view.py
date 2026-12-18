@@ -95,10 +95,23 @@ from neurowatch.theme import (
 from neurowatch.utils.dialogs import run_dialog
 from neurowatch.widgets.analytics_paint import marker_pixmap
 from neurowatch.widgets.form_parts import settings_card
+from neurowatch.widgets.official_plugin_cards import OfficialPluginCards
 
 logger = logging.getLogger(__name__)
 
 _POLL_MS = 3000
+#: The empty page's card; wider while it holds NeuroWatch's own plugins.
+_EMPTY_WIDTH = 520
+_EMPTY_WIDTH_OFFICIAL = 760
+#: How soon a reload waits for one that is still running.
+_RELOAD_RETRY_MS = 300
+_EMPTY_TEXT = (
+    "No plugins yet. Start a plugin program on this computer (for motion "
+    "detection: nw-motion), then add it here."
+)
+_EMPTY_TEXT_OFFICIAL = (
+    "No plugins yet. Set up one of NeuroWatch's own with one click, or add another plugin."
+)
 #: How long a "connected" banner stays.
 _NOTICE_MS = 6000
 _NOTICE_MAX = 144
@@ -248,6 +261,17 @@ class PluginsView(QWidget):
         # ── The selection ───────────────────────────────────────────────
         content = QVBoxLayout()
         content.setSpacing(10)
+        # NeuroWatch's own plugins: here as the compact row while the recorder
+        # has plugins, else as cards in the empty page's card
+        # (``_place_official``).
+        self.official = OfficialPluginCards(self._rpc, compact=True)
+        self.official.job_finished.connect(self._reload)
+        self.official.attention_changed.connect(self._place_official)
+        self.official.hide()
+        self._official_top = QVBoxLayout()
+        self._official_top.setContentsMargins(0, 0, 0, 0)
+        self._official_top.addWidget(self.official)
+        content.addLayout(self._official_top)
         self.connection_problem = QLabel("")
         self.connection_problem.setObjectName("pluginNotice")
         self.connection_problem.setTextFormat(Qt.TextFormat.PlainText)
@@ -279,6 +303,7 @@ class PluginsView(QWidget):
         self.camera_page = self._build_camera_page()
         self.pages.addWidget(self.camera_page)
         self.side.hide()  # until the recorder says there are plugins
+        self._place_official()
 
         self._timer = QTimer(self)
         self._timer.setInterval(_POLL_MS)
@@ -304,7 +329,8 @@ class PluginsView(QWidget):
         layout.addStretch(1)
         card = QFrame()
         card.setObjectName("pluginsEmpty")
-        card.setFixedWidth(520)  # wrapped labels need a known width for their height
+        card.setFixedWidth(_EMPTY_WIDTH)  # wrapped labels need a known width for their height
+        self._empty_card = card
         body = QVBoxLayout(card)
         body.setContentsMargins(32, 32, 32, 32)
         body.setSpacing(10)
@@ -329,6 +355,10 @@ class PluginsView(QWidget):
         self.empty_label.setWordWrap(True)
         self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         body.addWidget(self.empty_label)
+        # NeuroWatch's own plugins, above Add Plugin… (``_place_official``).
+        self._official_empty = QVBoxLayout()
+        self._official_empty.setContentsMargins(0, 6, 0, 0)
+        body.addLayout(self._official_empty)
         self.empty_add = QPushButton("Add Plugin…")
         set_button_variant(self.empty_add, "primary")
         self.empty_add.clicked.connect(self._on_add)
@@ -539,6 +569,9 @@ class PluginsView(QWidget):
     def stop(self) -> None:
         """The tab is left or the window closes."""
         self._timer.stop()
+        # A running official plugin job goes on in the recorder; the page
+        # shows it again when it opens.
+        self.official.shutdown()
 
     def hideEvent(self, event: Any) -> None:
         super().hideEvent(event)
@@ -590,6 +623,39 @@ class PluginsView(QWidget):
             self._snapshot = result
             self._update_connection_messages()
             self._rebuild_tree()
+            self.official.refresh()
+
+    def _reload(self) -> None:
+        """Read everything again (an official plugin's job ended); after the
+        read that is still running, if one is."""
+        if self._job is not None:
+            QTimer.singleShot(_RELOAD_RETRY_MS, self, self._reload)
+            return
+        self._run(load, self._on_loaded)
+
+    def _place_official(self) -> None:
+        """NeuroWatch's own plugins: as full cards in the empty page's card
+        while the recorder has no plugins; as the compact row above the
+        selection otherwise, whatever their state (approved or not, a job
+        running, an error), so the top of the list page keeps one shape;
+        nowhere for a user who is not an administrator or a recorder without
+        them."""
+        cards = self.official
+        has_plugins = self._snapshot is not None and bool(self._snapshot.config.shown_servers())
+        empty = self._snapshot is not None and not has_plugins
+        shown = cards.available and (empty or has_plugins)
+        cards.set_compact(not empty)
+        slot = self._official_empty if empty else self._official_top
+        if slot.indexOf(cards) < 0:
+            other = self._official_top if empty else self._official_empty
+            other.removeWidget(cards)
+            slot.addWidget(cards)
+        cards.setVisible(shown)
+        self._empty_card.setFixedWidth(_EMPTY_WIDTH_OFFICIAL if empty and shown else _EMPTY_WIDTH)
+        if empty:
+            text = _EMPTY_TEXT_OFFICIAL if shown else _EMPTY_TEXT
+            if self.empty_label.text() != text:
+                self.empty_label.setText(text)
 
     def _on_status(self, result: object) -> None:
         self._poll_job = None
@@ -738,12 +804,10 @@ class PluginsView(QWidget):
             self._select(chosen.data(0, Qt.ItemDataRole.UserRole))
         else:
             self._selection = None
-            self.empty_label.setText(
-                "No plugins yet. Start a plugin program on this computer (for motion "
-                "detection: nw-motion), then add it here."
-            )
+            self.empty_label.setText(_EMPTY_TEXT)
             self.pages.setCurrentWidget(self.empty_page)
             self._show_live_camera()
+        self._place_official()
         self._refresh_status()
 
     def _on_tree_selection(self, current: QTreeWidgetItem | None, _previous: object) -> None:

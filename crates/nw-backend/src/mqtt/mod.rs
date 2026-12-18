@@ -93,6 +93,16 @@ impl MqttService {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_status_for_test(
+        &self,
+        state: &'static str,
+        detail: Option<String>,
+        broker: Option<String>,
+    ) {
+        self.set_status(state, detail, broker);
+    }
+
     /// The settings changed: reconnect with the new ones.
     pub fn reconfigured(&self) {
         self.changed.notify_one();

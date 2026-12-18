@@ -3693,10 +3693,13 @@ async fn run_remote_request(
             Ok(opened) => {
                 let mut params = opened.params.clone();
                 // Who asked, as the relay vouches (never what the browser
-                // sealed): plugin pages, the activity marks, and camera
-                // changes (a camera's export watermark is for managers).
+                // sealed): plugin pages, the activity marks, camera changes
+                // (a camera's export watermark is for managers) and
+                // NeuroWatch's own plugins (managers only; the whole
+                // namespace, so no future name there takes the browser's).
                 if method == "plugins.pages"
                     || method.starts_with("plugins.web.")
+                    || method.starts_with("plugins.official.")
                     || method == "events.activity"
                     || method == "camera.add"
                     || method == "camera.update"

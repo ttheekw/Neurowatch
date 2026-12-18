@@ -406,6 +406,48 @@ pub async fn after(
     }
 }
 
+/// A configuration change NeuroWatch made for `caller` after their request
+/// was answered (the official plugins' Enable adds and approves in a job):
+/// the entries [`after`] writes for a `method` request (`plugins.add`,
+/// `plugins.approve`) that ended with `result`, the configuration `before`
+/// it and, when it worked, `after` it. Each entry's details also say `by`
+/// (what did it), first.
+pub(crate) fn record_config_change(
+    audit: &AuditLog,
+    caller: &Caller,
+    method: &str,
+    before: &Value,
+    result: Result<&Value, &RpcError>,
+    by: &str,
+) {
+    let marked = |details: Value| match details {
+        Value::Object(fields) => {
+            let mut out = serde_json::Map::new();
+            out.insert("by".into(), json!(by));
+            out.extend(fields);
+            Value::Object(out)
+        }
+        Value::Null => json!({ "by": by }),
+        other => other,
+    };
+    match result {
+        Ok(after) => {
+            for mut entry in super::diff::entries(caller, before, after) {
+                entry.details = marked(entry.details);
+                audit.record(entry);
+            }
+        }
+        // As `failure` names a failed `plugins.*` request.
+        Err(error) => audit.record(NewEntry::new(
+            caller,
+            Action::SettingChanged,
+            method,
+            marked(error_details(error)),
+            false,
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -10,6 +10,7 @@ members  = [
     "crates/nw-backup-protocol",
     "crates/nw-backup-client",
     "crates/nw-api",
+    "crates/nw-release-verify",
 ]
 # Vendored, patched crates (see [patch] below): not members.
 exclude = [
@@ -38,6 +39,7 @@ nw-analytics-protocol = { path = "crates/nw-analytics-protocol" }
 nw-analytics-sdk = { path = "crates/nw-analytics-sdk" }
 nw-backup-protocol = { path = "crates/nw-backup-protocol" }
 nw-backup-client = { path = "crates/nw-backup-client" }
+nw-release-verify = { path = "crates/nw-release-verify" }
 # Async
 tokio               = { version = "1",    features = ["full"] }
 # Serialization

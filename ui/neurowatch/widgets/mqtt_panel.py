@@ -381,6 +381,8 @@ class MqttPanel(QWidget):
         elif method == "mqtt.status":
             self._show_status(MqttStatus.from_json(result))
         elif method == "mqtt.test" and isinstance(result, dict):
+            # About the form's settings, so without the saved login's note;
+            # the next status read brings it back.
             if result.get("ok"):
                 self.status_label.setText(
                     "The broker accepted the connection. Save to start sending."
