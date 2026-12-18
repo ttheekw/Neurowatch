@@ -86,14 +86,25 @@ pub struct OpenTrack {
 pub enum TrackKind {
     Video,
     Audio,
+    /// A camera's footage sealed on the recorder (protocol 2): units of
+    /// [`MediaKind::Sealed`](crate::frame::MediaKind::Sealed), the format in
+    /// [`TrackFormat::sealed`]. A peer without it reads `Unknown` (an ingest
+    /// refuses the track as an unsupported codec).
+    Sealed,
     #[serde(other)]
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A track's format. Without [`sealed`](Self::sealed) it is the JSON
+/// recorders before protocol 2 send, byte for byte.
+///
+/// Not `Eq`: a sealed format's `fps` is a float.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrackFormat {
+    /// The video's codec (for a sealed track, the codec inside the objects).
     pub codec: Codec,
-    /// Video size as the recorder knows it; the ingest reads the SPS itself.
+    /// Video size as the recorder knows it; the ingest reads the SPS itself
+    /// (except in a sealed track, where it has only this).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -106,6 +117,67 @@ pub struct TrackFormat {
     /// AudioSpecificConfig), base64.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codec_data: Option<String>,
+    /// How a [sealed track](TrackKind::Sealed) is sealed; absent for every
+    /// other kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<SealedFormat>,
+}
+
+/// What a sealed track's objects are, declared when it opens: the ingest
+/// cannot read them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SealedFormat {
+    pub scheme: SealedScheme,
+    /// Plaintext bytes per sealed chunk (the objects' headers say it too).
+    /// At most [`MAX_SEALED_CHUNK_BYTES`](crate::frame::MAX_SEALED_CHUNK_BYTES),
+    /// so a chunk fits in one unit.
+    pub chunk_bytes: u32,
+    /// Pictures a second, as the recorder measures them: the ingest cannot
+    /// count pictures in ciphertext (plan limits, status).
+    pub fps: f64,
+    /// Whether the objects hold the camera's sound too (a sealed track has no
+    /// separate sound track); the grant must allow sound.
+    pub sound: bool,
+}
+
+/// How a sealed track's objects are made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SealedScheme {
+    /// Fragmented MP4 (video, and AAC sound when declared) sealed as it is
+    /// written in the NWSEAL2 format ([`crate::seal`]), one object per
+    /// minute or less.
+    #[serde(rename = "nwseal2-fmp4")]
+    Nwseal2Fmp4,
+    /// A scheme this side does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What an ended sealed object holds, sent in the clear in its
+/// [manifest piece](crate::frame::SealedPiece::Manifest): what the ingest
+/// reports and plays back from (no footage, nothing the portal does not
+/// already know from the camera's inventory).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedManifest {
+    /// Its first keyframe's arrival, µs since the Unix epoch (the
+    /// recorder's clock).
+    pub start_us: i64,
+    /// `start_us` plus how long its pictures last.
+    pub end_us: i64,
+    /// Pictures in it.
+    pub frames: u64,
+    pub codec: Codec,
+    pub width: u32,
+    pub height: u32,
+    /// Whether it holds sound.
+    pub sound: bool,
+    /// Sealed chunks the object has, its last one included when `complete`:
+    /// the ingest knows when it holds them all.
+    pub chunks: u64,
+    /// Ended with its seek index and a chunk sealed as last; false: cut
+    /// short (it opens up to its last chunk, and says so).
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -222,6 +294,13 @@ pub struct TrackOpened {
     /// reconnect to the same ingest); the recorder skips those units.
     #[serde(default)]
     pub durable: Vec<SeqRange>,
+    /// For a [sealed track](TrackKind::Sealed): where this ingest keeps the
+    /// camera's objects, `"<prefix><org>/<camera>/"`. The recorder names
+    /// each object under it ([`crate::object_key::sealed_object_key`]); the
+    /// name is bound into the object's sealing. Absent for other tracks and
+    /// from ingests before protocol 2 (recorders before it ignore it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +327,10 @@ pub enum TrackRefusal {
     UnsupportedCodec,
     /// The track number is in use, or too many tracks.
     BadTrack,
+    /// The camera's grant requires footage sealed on the recorder, and this
+    /// track is not sealed: the recorder must be updated. Recorders before
+    /// protocol 2 read `Unknown` and show the message.
+    NeedsUpdate,
     #[serde(other)]
     Unknown,
 }
@@ -315,6 +398,7 @@ mod tests {
                 sample_rate: None,
                 channels: None,
                 codec_data: None,
+                sealed: None,
             },
         });
         let wire: serde_json::Value = serde_json::from_slice(&encode(&open)).unwrap();
@@ -367,5 +451,309 @@ mod tests {
         assert!(decode::<ClientMessage>(b"{}").is_err(), "no type");
         assert!(decode::<ClientMessage>(br#"{"type":"open_track","track":1}"#).is_err());
         assert!(decode::<ServerMessage>(b"[1]").is_err());
+    }
+
+    fn video_format() -> TrackFormat {
+        TrackFormat {
+            codec: Codec::H264,
+            width: Some(1920),
+            height: Some(1080),
+            sample_rate: None,
+            channels: None,
+            codec_data: None,
+            sealed: None,
+        }
+    }
+
+    fn sealed_open() -> ClientMessage {
+        ClientMessage::OpenTrack(OpenTrack {
+            track: 3,
+            camera_id: "cam-1".into(),
+            kind: TrackKind::Sealed,
+            epoch: 0x0123_4567_89ab_cdef,
+            format: TrackFormat {
+                sealed: Some(SealedFormat {
+                    scheme: SealedScheme::Nwseal2Fmp4,
+                    chunk_bytes: 16_384,
+                    fps: 12.5,
+                    sound: true,
+                }),
+                ..video_format()
+            },
+        })
+    }
+
+    const SEALED_OPEN: &str = concat!(
+        r#"{"type":"open_track","track":3,"camera_id":"cam-1","kind":"sealed","#,
+        r#""epoch":81985529216486895,"format":{"codec":"h264","width":1920,"height":1080,"#,
+        r#""sealed":{"scheme":"nwseal2-fmp4","chunk_bytes":16384,"fps":12.5,"sound":true}}}"#
+    );
+
+    /// Every message a recorder or ingest before protocol 2 sends or reads
+    /// encodes to the same bytes as before it (fixed JSON written from
+    /// protocol 1's types), and decodes back.
+    #[test]
+    fn protocol_1_messages_keep_their_bytes() {
+        let hello = ClientMessage::Hello(Hello {
+            protocol: crate::PROTOCOL_VERSION,
+            ticket: "e30.c2ln".into(),
+            signature: "ab01".into(),
+            recorder: "0.9.0".into(),
+            clock_offset_ms: -42,
+        });
+        round_trips_as(&hello, HELLO);
+
+        let video = ClientMessage::OpenTrack(OpenTrack {
+            track: 1,
+            camera_id: "cam-1".into(),
+            kind: TrackKind::Video,
+            epoch: 0x0123_4567_89ab_cdef,
+            format: video_format(),
+        });
+        round_trips_as(&video, OPEN_VIDEO);
+
+        let sound = ClientMessage::OpenTrack(OpenTrack {
+            track: 2,
+            camera_id: "cam-1".into(),
+            kind: TrackKind::Audio,
+            epoch: 7,
+            format: TrackFormat {
+                codec: Codec::Aac,
+                width: None,
+                height: None,
+                sample_rate: Some(48_000),
+                channels: Some(1),
+                codec_data: Some("EZA=".into()),
+                sealed: None,
+            },
+        });
+        round_trips_as(&sound, OPEN_SOUND);
+
+        let opened = ServerMessage::TrackOpened(TrackOpened {
+            track: 1,
+            durable: vec![SeqRange(1, 90), SeqRange(95, 100)],
+            object_prefix: None,
+        });
+        round_trips_as(&opened, OPENED);
+
+        let refused = ServerMessage::TrackRefused(TrackRefused {
+            track: 2,
+            code: TrackRefusal::OverBitrate,
+            message: "Over the plan".into(),
+            retry_after_ms: Some(60_000),
+        });
+        round_trips_as(&refused, REFUSED);
+
+        let refused = ServerMessage::TrackRefused(TrackRefused {
+            track: 2,
+            code: TrackRefusal::NotInPlan,
+            message: "No plan".into(),
+            retry_after_ms: None,
+        });
+        round_trips_as(&refused, REFUSED_FOR_NOW);
+    }
+
+    /// `message` encodes to exactly `json`, and `json` decodes to it.
+    fn round_trips_as<T>(message: &T, json: &str)
+    where
+        T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        assert_eq!(String::from_utf8(encode(message)).unwrap(), json);
+        assert_eq!(&decode::<T>(json.as_bytes()).unwrap(), message);
+    }
+
+    const HELLO: &str = concat!(
+        r#"{"type":"hello","protocol":1,"ticket":"e30.c2ln","signature":"ab01","#,
+        r#""recorder":"0.9.0","clock_offset_ms":-42}"#
+    );
+    const OPEN_VIDEO: &str = concat!(
+        r#"{"type":"open_track","track":1,"camera_id":"cam-1","kind":"video","#,
+        r#""epoch":81985529216486895,"#,
+        r#""format":{"codec":"h264","width":1920,"height":1080}}"#
+    );
+    const OPEN_SOUND: &str = concat!(
+        r#"{"type":"open_track","track":2,"camera_id":"cam-1","kind":"audio","epoch":7,"#,
+        r#""format":{"codec":"aac","sample_rate":48000,"channels":1,"codec_data":"EZA="}}"#
+    );
+    const OPENED: &str = r#"{"type":"track_opened","track":1,"durable":[[1,90],[95,100]]}"#;
+    const REFUSED: &str = concat!(
+        r#"{"type":"track_refused","track":2,"code":"over_bitrate","#,
+        r#""message":"Over the plan","retry_after_ms":60000}"#
+    );
+    const REFUSED_FOR_NOW: &str = concat!(
+        r#"{"type":"track_refused","track":2,"code":"not_in_plan","#,
+        r#""message":"No plan"}"#
+    );
+
+    #[test]
+    fn sealed_tracks_round_trip() {
+        round_trips_as(&sealed_open(), SEALED_OPEN);
+
+        let opened = ServerMessage::TrackOpened(TrackOpened {
+            track: 3,
+            durable: vec![],
+            object_prefix: Some("backup/org-1/cam-1/".into()),
+        });
+        round_trips_as(&opened, SEALED_OPENED);
+
+        let refused = ServerMessage::TrackRefused(TrackRefused {
+            track: 1,
+            code: TrackRefusal::NeedsUpdate,
+            message: "Update NeuroWatch to keep backing up".into(),
+            retry_after_ms: None,
+        });
+        round_trips_as(&refused, NEEDS_UPDATE);
+
+        // A scheme from a later version is unknown, not an error.
+        let later = br#"{"scheme":"nwseal3-cmaf","chunk_bytes":1,"fps":1,"sound":false}"#;
+        let later = decode::<SealedFormat>(later).unwrap();
+        assert_eq!(later.scheme, SealedScheme::Unknown);
+        // Everything a sealed format declares is required.
+        let partial = br#"{"scheme":"nwseal2-fmp4","chunk_bytes":1}"#;
+        assert!(decode::<SealedFormat>(partial).is_err());
+
+        let manifest = SealedManifest {
+            start_us: 1_797_120_000_000_000,
+            end_us: 1_797_120_059_960_000,
+            frames: 1500,
+            codec: Codec::H265,
+            width: 2560,
+            height: 1440,
+            sound: true,
+            chunks: 48,
+            complete: false,
+        };
+        round_trips_as(&manifest, MANIFEST);
+    }
+
+    const SEALED_OPENED: &str = concat!(
+        r#"{"type":"track_opened","track":3,"durable":[],"#,
+        r#""object_prefix":"backup/org-1/cam-1/"}"#
+    );
+    const NEEDS_UPDATE: &str = concat!(
+        r#"{"type":"track_refused","track":1,"code":"needs_update","#,
+        r#""message":"Update NeuroWatch to keep backing up"}"#
+    );
+    const MANIFEST: &str = concat!(
+        r#"{"start_us":1797120000000000,"end_us":1797120059960000,"frames":1500,"#,
+        r#""codec":"h265","width":2560,"height":1440,"sound":true,"#,
+        r#""chunks":48,"complete":false}"#
+    );
+
+    /// The types as protocol 1 declared them: what recorders and ingests in
+    /// use decode protocol 2's messages with.
+    mod v1 {
+        // Only decoded into and compared.
+        #![allow(dead_code)]
+        use crate::{messages::Codec, ranges::SeqRange};
+        use serde::Deserialize;
+
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        pub enum ClientMessage {
+            OpenTrack(OpenTrack),
+            #[serde(other)]
+            Unknown,
+        }
+
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        pub enum ServerMessage {
+            TrackOpened(TrackOpened),
+            TrackRefused(TrackRefused),
+            #[serde(other)]
+            Unknown,
+        }
+
+        #[derive(Debug, PartialEq, Deserialize)]
+        pub struct OpenTrack {
+            pub track: u32,
+            pub camera_id: String,
+            pub kind: TrackKind,
+            pub epoch: u64,
+            pub format: TrackFormat,
+        }
+
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum TrackKind {
+            Video,
+            Audio,
+            #[serde(other)]
+            Unknown,
+        }
+
+        #[derive(Debug, PartialEq, Deserialize)]
+        pub struct TrackFormat {
+            pub codec: Codec,
+            #[serde(default)]
+            pub width: Option<u32>,
+            #[serde(default)]
+            pub height: Option<u32>,
+        }
+
+        #[derive(Debug, PartialEq, Deserialize)]
+        pub struct TrackOpened {
+            pub track: u32,
+            #[serde(default)]
+            pub durable: Vec<SeqRange>,
+        }
+
+        #[derive(Debug, PartialEq, Deserialize)]
+        pub struct TrackRefused {
+            pub track: u32,
+            pub code: TrackRefusal,
+            pub message: String,
+        }
+
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum TrackRefusal {
+            NotInPlan,
+            UnsupportedCodec,
+            #[serde(other)]
+            Unknown,
+        }
+    }
+
+    #[test]
+    fn peers_before_protocol_2_read_its_messages_as_unknown() {
+        // An ingest before protocol 2: a sealed track is of an unknown kind
+        // (it refuses it), and its format reads as plain video.
+        let wire = SEALED_OPEN.as_bytes();
+        let v1::ClientMessage::OpenTrack(open) = decode(wire).unwrap() else {
+            panic!("not open_track");
+        };
+        assert_eq!(open.kind, v1::TrackKind::Unknown);
+        let format = v1::TrackFormat {
+            codec: Codec::H264,
+            width: Some(1920),
+            height: Some(1080),
+        };
+        assert_eq!(open.format, format);
+
+        // A recorder before protocol 2: the prefix is ignored, and the new
+        // refusal is unknown with its message.
+        let opened = encode(&ServerMessage::TrackOpened(TrackOpened {
+            track: 3,
+            durable: vec![SeqRange(1, 2)],
+            object_prefix: Some("backup/o/c/".into()),
+        }));
+        let v1::ServerMessage::TrackOpened(opened) = decode(&opened).unwrap() else {
+            panic!("not track_opened");
+        };
+        assert_eq!(opened.durable, vec![SeqRange(1, 2)]);
+
+        let refused = encode(&ServerMessage::TrackRefused(TrackRefused {
+            track: 1,
+            code: TrackRefusal::NeedsUpdate,
+            message: "Update NeuroWatch".into(),
+            retry_after_ms: None,
+        }));
+        let v1::ServerMessage::TrackRefused(refused) = decode(&refused).unwrap() else {
+            panic!("not track_refused");
+        };
+        assert_eq!(refused.code, v1::TrackRefusal::Unknown);
+        assert_eq!(refused.message, "Update NeuroWatch");
     }
 }

@@ -22,10 +22,12 @@
 //! Pictures that arrive while no object is open (before the first keyframe,
 //! after a discontinuity) cannot be decoded and are dropped.
 //!
-//! An object is named `<prefix><epoch>-<n>-<start_us>.mp4`: the caller's
-//! prefix, the track's epoch (16 hex digits), the object's number in the
-//! epoch (from 0) and its first keyframe's `time_us`. The name is bound into
-//! every sealed chunk.
+//! An object is named
+//! `<object_prefix><YYYY-MM-DD>/<HHMMSS>Z-<epoch>-o<n>.mp4`
+//! ([`sealed_object_key`]): the prefix the ingest gave the track, the UTC
+//! date and second of its first keyframe's `time_us`, the track's epoch (16
+//! hex digits) and the object's number in the epoch (from 0). The name is
+//! bound into every sealed chunk.
 //!
 //! # Fragments and chunks
 //!
@@ -90,6 +92,7 @@
 use nw_backup_protocol::{
     frame::{MediaKind, MediaUnit},
     messages::Codec,
+    object_key::sealed_object_key,
     seal::{
         CustomerSealKey, ObjectSealer, SealError, DEFAULT_CHUNK_BYTES, HEADER_BYTES,
         MAX_CHUNK_BYTES,
@@ -128,8 +131,8 @@ pub fn os_random() -> RandomSource {
 /// What a [`MinuteSealer`] makes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MinuteSettings {
-    /// Put before every object's name (where the ingest keeps the camera's
-    /// footage).
+    /// Put before every object's name: where the ingest keeps the camera's
+    /// footage (`TrackOpened::object_prefix`).
     pub object_prefix: String,
     /// The track's epoch, in every object's name.
     pub epoch: u64,
@@ -209,6 +212,10 @@ pub struct Dropped {
 pub enum MinuteError {
     #[error("{0:?} video cannot be backed up as MP4")]
     UnsupportedCodec(Codec),
+    /// A sealed unit was pushed: sealed units are what a sealer makes, not
+    /// camera media.
+    #[error("a sealed unit is not camera media")]
+    NotCameraMedia,
     /// Nothing more is sealed into the object that was open; the next
     /// keyframe tries a new one.
     #[error("sealing failed: {0}")]
@@ -300,6 +307,7 @@ impl MinuteSealer {
                 self.push_sound(unit);
                 Ok(())
             }
+            MediaKind::Sealed => Err(MinuteError::NotCameraMedia),
         }
     }
 
@@ -388,9 +396,11 @@ impl MinuteSealer {
             return Ok(());
         };
         let number = self.next_object;
-        let object_key = format!(
-            "{}{:016x}-{}-{}.mp4",
-            self.settings.object_prefix, self.settings.epoch, number, unit.time_us
+        let object_key = sealed_object_key(
+            &self.settings.object_prefix,
+            unit.time_us,
+            self.settings.epoch,
+            number,
         );
         let sealer = ObjectSealer::new(
             &self.key,
