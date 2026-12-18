@@ -10,6 +10,7 @@ members  = [
     "crates/nw-backup-protocol",
     "crates/nw-backup-client",
     "crates/nw-api",
+    "crates/nw-release-verify",
 ]
 # Vendored, patched crates (see [patch] below): not members.
 exclude = [
