@@ -2486,6 +2486,96 @@ async fn a_sealed_camera_change_carries_the_relays_requester_never_the_browsers(
     }
 }
 
+/// NeuroWatch's own plugins are set up from the portal by managers only, as
+/// the relay vouches: an owner role the browser sealed itself is replaced by
+/// the request's `requester` (a viewer stays a viewer), or by nothing when
+/// the relay names nobody. The method's own fields pass as sealed.
+#[tokio::test]
+async fn a_sealed_official_plugin_request_carries_the_relays_requester_never_the_browsers() {
+    let node_id = "6ba7b812-9dad-11d1-80b4-00c04fd430c8";
+    let user = "2b9e4c1a-6f0d-4a52-9d3e-7c1b0a8f5e21";
+    let viewer = json!({"id": user, "tenant_id": TENANT, "role": "viewer"});
+    let admin = json!({"id": user, "tenant_id": TENANT, "role": "admin"});
+    for method in [
+        "plugins.official.list",
+        "plugins.official.check_update",
+        "plugins.official.run",
+        "plugins.official.job",
+        "plugins.official.cancel",
+    ] {
+        for (requester, expected) in [
+            (Some(viewer.clone()), viewer.clone()),
+            (None, Value::Null),
+            (Some(admin.clone()), admin.clone()),
+        ] {
+            let (endpoint, _captured, server) = serve_scripted(vec![
+                (
+                    201,
+                    Some(json!({
+                        "protocol_version": 1, "audience": NODE_AUDIENCE, "operation": CONFIG_RESULT_OPERATION,
+                        "expires_at": "2099-01-01T00:01:00+00:00", "challenge": "server-one-time-challenge"
+                    })),
+                ),
+                (204, None),
+            ]);
+            let dir = temp_dir("sealed-official");
+            let mut node = CloudNode::open(dir.clone()).unwrap();
+            node.install_linked_for_test(&endpoint, TENANT, node_id, 3)
+                .unwrap();
+            let node_public = sealed::node_public_key(&node.lock().unwrap().key);
+            let reply_key =
+                curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped([21u8; 32])
+                    .to_bytes();
+            let request_id = "feedfacefeedfacefeedfacefeedface";
+            let envelope = sealed::seal_request_with(
+                [22u8; 32],
+                [23u8; 12],
+                node_public,
+                node_id,
+                method,
+                &json!({
+                    "id": request_id,
+                    "exp": OffsetDateTime::now_utc().unix_timestamp() + 60,
+                    "reply_key": URL_SAFE_NO_PAD.encode(reply_key),
+                    "params": {
+                        "plugin": "nw.motion", "action": "install", "job": "j1",
+                        "_portal_viewer": {"id": user, "tenant_id": TENANT, "role": "owner"}
+                    }
+                }),
+            );
+            let seen = StdArc::new(StdMutex::new(Vec::new()));
+            let record = StdArc::clone(&seen);
+            let handler: RemoteConfigHandler = Arc::new(move |method, params, was_sealed| {
+                record.lock().unwrap().push((method, params, was_sealed));
+                Box::pin(async { Ok(json!({})) })
+            });
+
+            run_remote_request(
+                node.shared(),
+                handler,
+                RemoteConfigRequest {
+                    request_id: "a".repeat(32),
+                    requester,
+                    method: method.into(),
+                    params: json!({"sealed": envelope}),
+                },
+            )
+            .await;
+            server.join().unwrap();
+
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "{method}");
+            assert_eq!(seen[0].0, method);
+            assert!(seen[0].2, "{method} arrived sealed");
+            assert_eq!(seen[0].1["_portal_viewer"], expected, "{method}");
+            assert_eq!(seen[0].1["plugin"], "nw.motion");
+            assert_eq!(seen[0].1["action"], "install");
+            assert_eq!(seen[0].1["job"], "j1");
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
 #[test]
 fn a_pinned_build_accepts_only_its_own_cloud() {
     let options = CloudOptions::pinned_to(Some("https://cloud.example.com/"));

@@ -5,6 +5,11 @@
 //!   mqtt.set    — MqttConfig → the same as `mqtt.get`; a password sent as
 //!                 `KEPT_SECRET` keeps the stored one; reconnects at once
 //!   mqtt.status — {} → MqttStatus {state off|connecting|connected|error, detail?, broker?}
+//!                 plus `credentials_without_tls`, also in the `status` of
+//!                 `mqtt.get`/`mqtt.set`: whether the saved settings have a
+//!                 user name or password with TLS off
+//!                 ([`MqttConfig::credentials_without_tls`]), read from the
+//!                 saved settings on every call, whether MQTT is on or not
 //!   mqtt.test   — MqttConfig (unsaved) → {ok, error?} after trying to connect
 
 use std::sync::Arc;
@@ -14,7 +19,7 @@ use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
 use crate::app_state::AppState;
-use crate::mqtt::{MqttConfig, MqttService};
+use crate::mqtt::{MqttConfig, MqttService, MqttStatus};
 
 pub struct MqttHandler {
     state: Arc<RwLock<AppState>>,
@@ -29,8 +34,8 @@ impl MqttHandler {
         match method {
             "mqtt.get" => Ok(self.current().await),
             "mqtt.status" => {
-                let mqtt = Arc::clone(&self.state.read().await.mqtt);
-                serde_json::to_value(mqtt.status()).map_err(|e| RpcError::internal(e.to_string()))
+                let reply = status(&*self.state.read().await);
+                serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()))
             }
             "mqtt.set" => self.set(params).await,
             "mqtt.test" => {
@@ -55,7 +60,7 @@ impl MqttHandler {
 
     async fn current(&self) -> Value {
         let st = self.state.read().await;
-        json!({ "config": st.config.mqtt.masked(), "status": st.mqtt.status() })
+        json!({ "config": st.config.mqtt.masked(), "status": status(&st) })
     }
 
     async fn set(&self, params: &Value) -> Result<Value, RpcError> {
@@ -81,6 +86,23 @@ impl MqttHandler {
         };
         mqtt.reconfigured();
         Ok(self.current().await)
+    }
+}
+
+/// The connection state, and whether the saved login goes to the broker without TLS.
+#[derive(serde::Serialize)]
+struct StatusReply {
+    #[serde(flatten)]
+    status: MqttStatus,
+    credentials_without_tls: bool,
+}
+
+/// Read from the saved settings on every call, so it follows `mqtt.set` at
+/// once, while MQTT is off too (like the settings form's warning).
+fn status(st: &AppState) -> StatusReply {
+    StatusReply {
+        status: st.mqtt.status(),
+        credentials_without_tls: st.config.mqtt.credentials_without_tls(),
     }
 }
 
@@ -176,6 +198,125 @@ mod tests {
         handler.dispatch("mqtt.set", &cleared).await.unwrap();
         let saved = state.read().await.config.mqtt.clone();
         assert!(saved.fingerprint.is_empty() && saved.password == "typed");
+    }
+
+    /// `mqtt.status`, and the `status` of `mqtt.get` and of the `mqtt.set`
+    /// reply, which must agree.
+    async fn statuses(handler: &MqttHandler, set: &Value) -> [Value; 3] {
+        let saved = handler.dispatch("mqtt.set", set).await.unwrap();
+        let status = handler.dispatch("mqtt.status", &json!({})).await.unwrap();
+        let read = handler.dispatch("mqtt.get", &json!({})).await.unwrap();
+        [status, read["status"].clone(), saved["status"].clone()]
+    }
+
+    async fn login_without_tls(handler: &MqttHandler, set: Value) -> bool {
+        let [status, read, saved] = statuses(handler, &set).await;
+        assert_eq!(status, read, "{set}");
+        assert_eq!(status, saved, "{set}");
+        let text = status.to_string();
+        assert!(
+            !text.contains("s3cret") && !text.contains("\"nw\""),
+            "{text}"
+        );
+        status["credentials_without_tls"]
+            .as_bool()
+            .unwrap_or_else(|| panic!("always a boolean: {status}"))
+    }
+
+    #[tokio::test]
+    async fn the_status_says_when_a_login_is_saved_without_tls() {
+        let (handler, _state, _dir) = handler();
+        let on = |extra: Value| {
+            let mut settings = json!({"enabled": true, "host": "broker.local"});
+            for (key, value) in extra.as_object().unwrap() {
+                settings[key] = value.clone();
+            }
+            settings
+        };
+        let cases = [
+            (json!({"username": "nw", "password": "s3cret"}), true),
+            (json!({"password": "s3cret"}), true),
+            (json!({"username": "nw"}), true),
+            (json!({}), false),
+            (
+                json!({"tls": true, "username": "nw", "password": "s3cret"}),
+                false,
+            ),
+        ];
+        for (extra, expected) in cases {
+            let settings = on(extra);
+            assert_eq!(
+                login_without_tls(&handler, settings.clone()).await,
+                expected,
+                "{settings}"
+            );
+        }
+        // Like the settings form's warning, the saved settings count while
+        // MQTT is off too: turning it on would send them so.
+        let off = json!({"enabled": false, "host": "broker.local", "username": "nw", "password": "s3cret"});
+        assert!(login_without_tls(&handler, off).await);
+        assert!(!login_without_tls(&handler, json!({"enabled": false})).await);
+    }
+
+    #[tokio::test]
+    async fn an_unconfigured_recorder_reports_false_with_the_usual_fields() {
+        let (handler, _state, _dir) = handler();
+        let status = handler.dispatch("mqtt.status", &json!({})).await.unwrap();
+        assert_eq!(
+            status,
+            json!({"state": "off", "credentials_without_tls": false})
+        );
+        let read = handler.dispatch("mqtt.get", &json!({})).await.unwrap();
+        assert_eq!(read["status"], status);
+    }
+
+    #[tokio::test]
+    async fn the_status_follows_each_save_and_keeps_its_fields() {
+        let (handler, state, _dir) = handler();
+        let plain = json!({"enabled": true, "host": "broker.local", "username": "nw", "password": "s3cret"});
+        handler.dispatch("mqtt.set", &plain).await.unwrap();
+        // The connection loop is not running here; its state is reported as set.
+        let mqtt = Arc::clone(&state.read().await.mqtt);
+        mqtt.set_status_for_test("connected", None, Some("broker.local:1883".into()));
+        let status = handler.dispatch("mqtt.status", &json!({})).await.unwrap();
+        assert_eq!(
+            status,
+            json!({"state": "connected", "broker": "broker.local:1883", "credentials_without_tls": true})
+        );
+
+        // Turning TLS on keeps the saved password and clears the flag at once,
+        // before the connection loop has seen the change.
+        let mut read = handler.dispatch("mqtt.get", &json!({})).await.unwrap()["config"].clone();
+        read["tls"] = json!(true);
+        let saved = handler.dispatch("mqtt.set", &read).await.unwrap();
+        assert_eq!(saved["status"]["credentials_without_tls"], false);
+        assert_eq!(saved["status"]["state"], "connected");
+        let status = handler.dispatch("mqtt.status", &json!({})).await.unwrap();
+        assert_eq!(status["credentials_without_tls"], false);
+
+        // Off again (the password typed again), then without a login.
+        read["tls"] = json!(false);
+        read["password"] = json!("typed");
+        handler.dispatch("mqtt.set", &read).await.unwrap();
+        mqtt.set_status_for_test(
+            "error",
+            Some("Could not reach".into()),
+            Some("broker.local:1883".into()),
+        );
+        let status = handler.dispatch("mqtt.status", &json!({})).await.unwrap();
+        assert_eq!(
+            status,
+            json!({
+                "state": "error", "detail": "Could not reach", "broker": "broker.local:1883",
+                "credentials_without_tls": true
+            })
+        );
+        read["username"] = json!("");
+        read["password"] = json!("");
+        let saved = handler.dispatch("mqtt.set", &read).await.unwrap();
+        assert_eq!(saved["status"]["credentials_without_tls"], false);
+        let status = handler.dispatch("mqtt.status", &json!({})).await.unwrap();
+        assert_eq!(status["credentials_without_tls"], false);
     }
 
     #[tokio::test]

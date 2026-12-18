@@ -597,10 +597,8 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedWsLogs {
     }
 }
 
-fn capture_ws_logs() -> (CapturedWsLogs, tracing::subscriber::DefaultGuard) {
+fn capture_ws_logs(filter: String) -> (CapturedWsLogs, tracing::subscriber::DefaultGuard) {
     let output = CapturedWsLogs(Arc::new(Mutex::new(Vec::new())));
-    // What the backend uses when `RUST_LOG` is unset.
-    let filter = crate::logging::default_log_filter();
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
         .without_time()
@@ -612,8 +610,20 @@ fn capture_ws_logs() -> (CapturedWsLogs, tracing::subscriber::DefaultGuard) {
 }
 
 #[tokio::test]
-async fn default_logging_shows_real_websocket_connection_and_message_events() {
-    let (output, _guard) = capture_ws_logs();
+async fn the_extended_log_shows_every_message_and_the_default_one_only_connections() {
+    let messages = |logs: &str| logs.contains("[ws.message]");
+    // Two lines a message filled 83 % of a recorder's log (2026-12-15).
+    let logs = logged_exchange(crate::logging::default_log_filter()).await;
+    assert!(!messages(&logs), "{logs}");
+    let logs = logged_exchange(crate::logging::extended_filter("warn")).await;
+    assert!(logs.contains("[ws.message] sent"), "{logs}");
+    assert!(logs.contains("[ws.message] received"), "{logs}");
+    assert!(logs.contains("recording_coverage"), "{logs}");
+}
+
+/// What `filter` logs of a connection with one message on it.
+async fn logged_exchange(filter: String) -> String {
+    let (output, _guard) = capture_ws_logs(filter);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (node, dir) = ws_node(&format!("http://{}/", listener.local_addr().unwrap()));
     let public = URL_SAFE_NO_PAD.encode(node.lock().unwrap().key.verifying_key().to_bytes());
@@ -652,18 +662,17 @@ async fn default_logging_shows_real_websocket_connection_and_message_events() {
         "{logs}"
     );
     assert!(logs.contains("[ws.connection] disconnected"), "{logs}");
-    assert!(logs.contains("[ws.message] sent"), "{logs}");
-    assert!(logs.contains("[ws.message] received"), "{logs}");
-    assert!(logs.contains("recording_coverage"), "{logs}");
     assert!(!logs.contains("secret-test-operation-proof"), "{logs}");
     assert!(!logs.contains("new-connection-proof"), "{logs}");
     assert!(!logs.contains("signature"), "{logs}");
     fs::remove_dir_all(dir).unwrap();
+    logs
 }
 
 #[tokio::test]
 async fn default_logging_explains_unreachable_websocket_and_scheduled_retry() {
-    let (output, _guard) = capture_ws_logs();
+    // What the backend uses when `RUST_LOG` is unset.
+    let (output, _guard) = capture_ws_logs(crate::logging::default_log_filter());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (node, dir) = ws_node(&format!("http://{}/", listener.local_addr().unwrap()));
     drop(listener);

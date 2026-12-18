@@ -6,7 +6,9 @@
 //! rule's local-time windows), then each rule stays quiet for its cooldown
 //! per camera. Deliveries go through one bounded queue on their own task,
 //! at most [`CHANNEL_RATE`] per channel a minute, with a short timeout; a
-//! slow or failing channel never holds up events or recording. The last
+//! slow or failing channel never holds up events or recording. Problems that
+//! reach many cameras at once (a failed switch) wait [`GROUP_WAIT`] and go
+//! out as one alert naming the cameras ([`Grouped`]). The last
 //! deliveries are kept for `alerts.history`. Desktop alerts wait in a short
 //! numbered list the desktop app reads (`alerts.desktop`); a headless
 //! recorder has no desktop and keeps none.
@@ -19,7 +21,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nw_core::event::{EventKind, EventPhase, EventRecord};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::{broadcast, mpsc, RwLock};
 
 use crate::app_state::AppState;
@@ -29,6 +32,16 @@ pub use config::{AlertChannel, AlertRule, AlertsConfig, ChannelTarget, KEPT_SECR
 /// Deliveries per channel per minute; more are skipped (and listed).
 pub const CHANNEL_RATE: usize = 20;
 const QUEUE: usize = 64;
+/// How long a problem with one camera waits for the same one on others, from
+/// the last camera that had it. Longer than the 20 s without video after
+/// which a silent connection counts as lost (`NO_FRAME_TIMEOUT`): where some
+/// connections break at once, the rest follow that much later (256 cameras,
+/// 2026-12-15: one, then 255).
+const GROUP_WAIT: Duration = Duration::from_secs(30);
+/// The longest the first camera's alert waits, however many follow.
+const GROUP_WAIT_MAX: Duration = Duration::from_secs(90);
+/// Cameras named in one alert; the rest are counted.
+const GROUP_NAMES: usize = 20;
 const HISTORY: usize = 100;
 const DESKTOP: usize = 50;
 /// How long a delivery waits for the event's picture to be saved.
@@ -44,6 +57,15 @@ pub struct Alert {
     pub camera_name: Option<String>,
     pub rule_name: Option<String>,
     pub test: bool,
+    /// The cameras of an alert about several; empty for one.
+    pub cameras: Vec<NamedCamera>,
+}
+
+/// A camera an alert about several is about.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NamedCamera {
+    pub id: String,
+    pub name: String,
 }
 
 /// One delivery, as `alerts.history` lists it (newest first).
@@ -71,6 +93,67 @@ pub struct DesktopAlert {
     pub camera_id: Option<String>,
     pub event_id: i64,
     pub kind: &'static str,
+    /// The cameras of an alert about several: a user who may see only some
+    /// gets it about those (`accounts::access`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cameras: Vec<NamedCamera>,
+    /// When the event started.
+    pub start_ms: i64,
+}
+
+/// A desktop alert (as JSON) for a user who may see only the cameras `sees`
+/// allows; `None` when it is about none of them.
+pub fn seen_by(mut alert: Value, sees: impl Fn(&str) -> bool) -> Option<Value> {
+    let Some(cameras) = alert.get("cameras") else {
+        // Recorder-wide alerts (drive full) are for all.
+        let camera = alert.get("camera_id").and_then(Value::as_str);
+        return camera.is_none_or(sees).then_some(alert);
+    };
+    let mut cameras: Vec<NamedCamera> = serde_json::from_value(cameras.clone()).ok()?;
+    let all = cameras.len();
+    cameras.retain(|camera| sees(&camera.id));
+    if cameras.is_empty() {
+        return None;
+    }
+    if cameras.len() < all {
+        let what = alert
+            .get("kind")
+            .and_then(Value::as_str)
+            .and_then(EventKind::parse)
+            .map_or("Problem", label);
+        let start_ms = alert.get("start_ms").and_then(Value::as_i64).unwrap_or(0);
+        let (title, message) = about(what, start_ms, &cameras);
+        let fields = alert.as_object_mut()?;
+        fields.insert("title".into(), title.into());
+        fields.insert("message".into(), message.into());
+        fields.insert("cameras".into(), serde_json::to_value(&cameras).ok()?);
+    }
+    Some(alert)
+}
+
+/// Title and message of "`what`" on `cameras` since `start_ms`.
+fn about(what: &str, start_ms: i64, cameras: &[NamedCamera]) -> (String, String) {
+    let since = local_time(start_ms);
+    if let [camera] = cameras {
+        return (
+            format!("{what} · {}", camera.name),
+            format!("{what} on {} at {since}", camera.name),
+        );
+    }
+    let count = cameras.len();
+    let mut names = cameras
+        .iter()
+        .take(GROUP_NAMES)
+        .map(|camera| camera.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if count > GROUP_NAMES {
+        names.push_str(&format!(" and {} more", count - GROUP_NAMES));
+    }
+    (
+        format!("{what} · {count} cameras"),
+        format!("{what} on {count} cameras since {since}: {names}"),
+    )
 }
 
 struct Job {
@@ -197,7 +280,97 @@ pub fn alert_for(event: &EventRecord, camera_name: Option<&str>, rule: Option<&s
         camera_name: camera_name.map(str::to_owned),
         rule_name: rule.map(str::to_owned),
         test: false,
+        cameras: Vec::new(),
     }
+}
+
+/// Problems one cause gives many cameras at once.
+fn is_shared_problem(event: &EventRecord) -> bool {
+    event.camera_id.is_some()
+        && matches!(
+            event.kind,
+            EventKind::CameraOffline
+                | EventKind::RecordingFailed
+                | EventKind::RecordingWarning
+                | EventKind::BackupFailed
+                | EventKind::PluginLagging
+        )
+}
+
+/// Alerts about single cameras, waiting for the same problem on others.
+#[derive(Default)]
+struct Grouped {
+    waiting: Vec<(AlertChannel, Alert)>,
+    first: Option<Instant>,
+    due: Option<Instant>,
+}
+
+impl Grouped {
+    fn add(&mut self, channel: AlertChannel, alert: Alert, now: Instant) {
+        let first = *self.first.get_or_insert(now);
+        self.due = Some((now + GROUP_WAIT).min(first + GROUP_WAIT_MAX));
+        self.waiting.push((channel, alert));
+    }
+
+    /// Everything waiting: one alert for each channel and kind of problem.
+    fn take(&mut self) -> Vec<(AlertChannel, Alert)> {
+        (self.first, self.due) = (None, None);
+        let mut groups: Vec<(AlertChannel, Vec<Alert>)> = Vec::new();
+        for (channel, alert) in std::mem::take(&mut self.waiting) {
+            let same = groups.iter_mut().find(|(other, alerts)| {
+                other.id == channel.id
+                    && alerts
+                        .first()
+                        .is_some_and(|first| first.event.kind == alert.event.kind)
+            });
+            match same {
+                Some((_, alerts)) => {
+                    // A camera that came back and left again counts once.
+                    if !alerts
+                        .iter()
+                        .any(|a| a.event.camera_id == alert.event.camera_id)
+                    {
+                        alerts.push(alert);
+                    }
+                }
+                None => groups.push((channel, vec![alert])),
+            }
+        }
+        groups
+            .into_iter()
+            .filter_map(|(channel, alerts)| Some((channel, combined(alerts)?)))
+            .collect()
+    }
+}
+
+/// One alert for several cameras with the same problem; a single one stays
+/// as it is.
+fn combined(mut alerts: Vec<Alert>) -> Option<Alert> {
+    if alerts.len() < 2 {
+        return alerts.pop();
+    }
+    let cameras: Vec<NamedCamera> = alerts
+        .iter()
+        .filter_map(|alert| {
+            let id = alert.event.camera_id.clone()?;
+            let name = alert.camera_name.clone().unwrap_or_else(|| id.clone());
+            Some(NamedCamera { id, name })
+        })
+        .collect();
+    let first = alerts.into_iter().next()?;
+    let (title, message) = about(label(first.event.kind), first.event.start_ms, &cameras);
+    let mut event = first.event;
+    event.camera_id = None;
+    event.detail = None;
+    Some(Alert {
+        title,
+        message,
+        event,
+        camera_name: None,
+        rule_name: first.rule_name,
+        test: false,
+        cameras,
+    })
 }
 
 fn now_ms() -> i64 {
@@ -258,6 +431,8 @@ impl AlertService {
             camera_id: alert.event.camera_id.clone(),
             event_id: alert.event.id,
             kind: alert.event.kind.as_str(),
+            cameras: alert.cameras.clone(),
+            start_ms: alert.event.start_ms,
         };
         inner.desktop.push_back(entry);
         while inner.desktop.len() > DESKTOP {
@@ -423,6 +598,7 @@ impl AlertService {
             camera_name: None,
             rule_name: None,
             test: true,
+            cameras: Vec::new(),
         };
         let result = match &channel.target {
             ChannelTarget::Desktop if headless => {
@@ -459,9 +635,22 @@ impl AlertService {
         };
         let mut notices = hub.subscribe();
         let mut detections = DetectionWatch::default();
+        let mut grouped = Grouped::default();
         loop {
+            let due = grouped.due;
             tokio::select! {
                 _ = shutdown.recv() => break,
+                () = async {
+                    match due {
+                        Some(at) => tokio::time::sleep_until(at.into()).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let headless = state.read().await.headless();
+                    for (channel, alert) in grouped.take() {
+                        self.dispatch(channel, alert, headless);
+                    }
+                }
                 notice = notices.recv() => match notice {
                     Ok(notice) if detections.should_route(&notice) => {
                         let (config, names, headless) = {
@@ -474,7 +663,11 @@ impl AlertService {
                         }
                         let local = crate::recording::policy::local_calendar();
                         for (channel, alert) in self.route(&config, &names, &notice.event, local, Instant::now()) {
-                            self.dispatch(channel, alert, headless);
+                            if is_shared_problem(&notice.event) {
+                                grouped.add(channel, alert, Instant::now());
+                            } else {
+                                self.dispatch(channel, alert, headless);
+                            }
                         }
                     }
                     Ok(_) => {}
@@ -790,6 +983,85 @@ mod tests {
         assert_eq!(alerts[0].title, "Motion · Gate");
         let _ = stop.send(());
         running.await.unwrap();
+    }
+
+    /// A switch that fails takes its cameras down together: one alert a
+    /// channel, not one a camera (2026-12-15: past 20 a minute the rest were
+    /// skipped).
+    #[test]
+    fn cameras_that_go_offline_together_send_one_alert() {
+        let channel = |id: &str| config().channels.into_iter().find(|c| c.id == id).unwrap();
+        let offline = |n: usize, kind: EventKind| {
+            let id = format!("cam-{n}");
+            alert_for(&event(kind, Some(&id)), Some(&format!("Camera {n}")), None)
+        };
+        let now = Instant::now();
+        let mut grouped = Grouped::default();
+        for n in 1..=48 {
+            let alert = offline(n, EventKind::CameraOffline);
+            assert!(is_shared_problem(&alert.event));
+            grouped.add(
+                channel("phone"),
+                alert,
+                now + Duration::from_millis(n as u64),
+            );
+        }
+        let silent = now + crate::pipeline::supervisor::NO_FRAME_TIMEOUT;
+        assert!(grouped.due.unwrap() > silent + Duration::from_secs(5));
+        grouped.add(
+            channel("phone"),
+            offline(3, EventKind::CameraOffline),
+            silent,
+        );
+        assert_eq!(grouped.due, Some(silent + GROUP_WAIT));
+        grouped.add(channel("desk"), offline(1, EventKind::CameraOffline), now);
+        grouped.add(
+            channel("phone"),
+            offline(9, EventKind::RecordingFailed),
+            now + GROUP_WAIT_MAX - Duration::from_secs(1),
+        );
+        assert_eq!(
+            grouped.due,
+            Some(now + Duration::from_millis(1) + GROUP_WAIT_MAX),
+            "cameras that keep following never put it off for ever"
+        );
+        let sent = grouped.take();
+        assert_eq!(sent.len(), 3);
+        let all = &sent[0].1;
+        assert_eq!(all.title, "Camera offline · 48 cameras");
+        assert!(
+            all.message.contains(": Camera 1, Camera 2, "),
+            "{}",
+            all.message
+        );
+        assert!(
+            all.message.ends_with("Camera 20 and 28 more"),
+            "{}",
+            all.message
+        );
+        assert_eq!((all.cameras.len(), &all.event.camera_id), (48, &None));
+        // One camera alone reads as it always did.
+        assert_eq!(sent[1].1.title, "Camera offline · Camera 1");
+        assert_eq!(sent[1].1.event.camera_id.as_deref(), Some("cam-1"));
+        assert_eq!(sent[2].1.title, "Recording failed · Camera 9");
+        // Someone who may see only some of the cameras hears of those only.
+        let service = AlertService::default();
+        service.push_desktop(all);
+        let shown = json!(service.desktop_since(Some(0)).1.remove(0));
+        assert_eq!(seen_by(shown.clone(), |_| true), Some(shown.clone()));
+        assert_eq!(seen_by(shown.clone(), |id| id == "other"), None);
+        let two = seen_by(shown.clone(), |id| ["cam-2", "cam-30"].contains(&id)).unwrap();
+        assert_eq!(two["title"], "Camera offline · 2 cameras");
+        let text = two.to_string();
+        assert!(text.contains(": Camera 2, Camera 30\""), "{text}");
+        assert!(!text.contains("Camera 1,"), "{text}");
+        assert_eq!(two["cameras"].as_array().map(Vec::len), Some(2));
+        let one = seen_by(shown, |id| id == "cam-30").unwrap();
+        assert_eq!(one["title"], "Camera offline · Camera 30");
+        let drive = json!({"title": "Recording drive almost full", "camera_id": null});
+        assert_eq!(seen_by(drive.clone(), |_| false), Some(drive));
+        assert!(grouped.due.is_none() && grouped.take().is_empty());
+        assert!(!is_shared_problem(&event(EventKind::Motion, Some("cam-1"))));
     }
 
     #[test]

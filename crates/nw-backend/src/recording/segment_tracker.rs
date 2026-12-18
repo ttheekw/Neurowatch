@@ -1,5 +1,11 @@
 //! Segment tracker — scans a camera's recording directory and inserts/updates
 //! rows in the `segments` SQLite table.
+//!
+//! The index shares one database connection with everything else (events,
+//! bookmarks, playback), and a recorder may hold millions of files on a slow
+//! disk. So a scan never touches a file while it holds the connection, holds
+//! it only for one folder's rows or [`WRITES_AT_ONCE`] changes, and does not
+//! open or inspect a finished file again once the index has its timing.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -228,6 +234,46 @@ struct Indexed {
     exact: i64,
 }
 
+impl Indexed {
+    fn from_row(path: String, row: &Known) -> Self {
+        Self {
+            path,
+            start_ts: row.start_ts,
+            end_ts: row.end_ts,
+            exact: row.exact,
+        }
+    }
+}
+
+/// A change to one file's row.
+enum Change {
+    Insert {
+        path: String,
+        size_bytes: i64,
+        start_ts: i64,
+        end_ts: i64,
+        timing_exact: i64,
+    },
+    Update {
+        path: String,
+        size_bytes: i64,
+        start_ts: i64,
+        end_ts: i64,
+        timing_exact: i64,
+    },
+    /// The file holds no recording: its row goes (said only if it had one).
+    Forget { path: String, invalid: bool },
+    /// A finished fragment ends where the next one of its run starts.
+    Join { path: String, end_ts: i64 },
+}
+
+/// The most changes written in one go: the index is free for everything else
+/// between two of them.
+const WRITES_AT_ONCE: usize = 200;
+/// Left to whoever waits for the index between two of them (the lock is not
+/// fair: without a pause the scan would take it straight back).
+const BETWEEN_WRITES: std::time::Duration = std::time::Duration::from_millis(2);
+
 /// End each finished fragment where the next fragment of its run starts,
 /// when its indexed end falls short of that by about one frame at most
 /// ([`run_join_ms`] of the frame interval of its last pictures).
@@ -244,11 +290,18 @@ struct Indexed {
 /// fragment is looked for in this folder, then in the index (a run that
 /// crosses midnight writes the next day's files into the next folder).
 fn join_run_fragments(
-    conn: &Connection,
+    db: &Arc<Mutex<Connection>>,
     cam_id: &str,
     fragments: &HashMap<(i64, u64, i64), Indexed>,
-) {
-    let mut reads_left = FRAME_INTERVAL_READS_PER_SCAN;
+) -> Vec<Change> {
+    let mut holes: Vec<(&Indexed, i64)> = Vec::new();
+    let mut elsewhere: Vec<(&Indexed, (i64, u64, i64), i64)> = Vec::new();
+    let mut judge = |indexed, end_ts: i64, next_start: i64| {
+        let hole = next_start - end_ts;
+        if hole > 0 && hole <= MAX_RUN_JOIN_MS {
+            holes.push((indexed, next_start));
+        }
+    };
     for (&(run, sequence, fragment), indexed) in fragments {
         let Some(end_ts) = indexed.end_ts else {
             continue;
@@ -259,28 +312,40 @@ fn join_run_fragments(
         let Some(next) = fragment.checked_add(1).map(|next| (run, sequence, next)) else {
             continue;
         };
-        let next_start = match fragments.get(&next) {
-            Some(next) => Some(next.start_ts),
-            None => indexed_start_of(conn, cam_id, next, end_ts),
-        };
-        let Some(next_start) = next_start else {
-            continue;
-        };
-        let hole = next_start - end_ts;
-        if hole <= 0 || hole > MAX_RUN_JOIN_MS {
-            continue;
+        match fragments.get(&next) {
+            Some(next) => judge(indexed, end_ts, next.start_ts),
+            None => elsewhere.push((indexed, next, end_ts)),
         }
+    }
+    // The last fragment of each run in this folder: few.
+    for part in elsewhere.chunks(WRITES_AT_ONCE) {
+        let Ok(conn) = db.lock() else {
+            return Vec::new();
+        };
+        for &(indexed, next, end_ts) in part {
+            if let Some(next_start) = indexed_start_of(&conn, cam_id, next, end_ts) {
+                judge(indexed, end_ts, next_start);
+            }
+        }
+    }
+    let mut reads_left = FRAME_INTERVAL_READS_PER_SCAN;
+    let mut joins = Vec::new();
+    for (indexed, next_start) in holes {
         // Over the budget: left for a later scan.
         let Some(interval) = frame_interval_of(&indexed.path, &mut reads_left) else {
             continue;
         };
+        let hole = indexed
+            .end_ts
+            .map_or(i64::MAX, |end_ts| next_start - end_ts);
         if hole <= run_join_ms(interval) {
-            let _ = conn.execute(
-                "UPDATE segments SET end_ts = ?1 WHERE path = ?2 AND end_ts < ?1",
-                rusqlite::params![next_start, &indexed.path],
-            );
+            joins.push(Change::Join {
+                path: indexed.path.clone(),
+                end_ts: next_start,
+            });
         }
     }
+    joins
 }
 
 /// Where the indexed fragment `wanted` of `cam_id` starts, if it starts
@@ -310,17 +375,130 @@ fn indexed_start_of(
     start
 }
 
+/// What the index holds about a file.
+struct Known {
+    size_bytes: i64,
+    exact: i64,
+    start_ts: i64,
+    end_ts: Option<i64>,
+}
+
+impl Known {
+    /// Nothing about the file can change any more: its own timing was read,
+    /// which the muxer writes last, or it was left alone for a day. Such a
+    /// file is not looked at again.
+    fn is_final(&self, now_ms: i64) -> bool {
+        match self.exact {
+            TIMING_FROM_FILE => true,
+            TIMING_SETTLED => self
+                .end_ts
+                .is_some_and(|end_ts| now_ms.saturating_sub(end_ts) >= LEFT_ALONE_MS),
+            _ => false,
+        }
+    }
+}
+
+/// A file without a readable timing, untouched this long, is never written
+/// again.
+const LEFT_ALONE_MS: i64 = 24 * 3600 * 1000;
+
+/// The rows of `cam_id`'s files directly in `folder`, by path. One range of
+/// the path index: about 5 ms for a day of one-minute files among two
+/// million rows.
+fn known_files(conn: &Connection, folder: &Path, cam_id: &str) -> HashMap<String, Known> {
+    let first = folder
+        .join(format!("{cam_id}_"))
+        .to_string_lossy()
+        .to_string();
+    // The character after `_`: every path that starts with `first` is below.
+    let last = folder
+        .join(format!("{cam_id}`"))
+        .to_string_lossy()
+        .to_string();
+    let Ok(mut stmt) = conn.prepare_cached(
+        "SELECT path, COALESCE(size_bytes, -1), timing_exact, start_ts, end_ts \
+         FROM segments WHERE path >= ?1 AND path < ?2",
+    ) else {
+        return HashMap::new();
+    };
+    let Ok(rows) = stmt.query_map([&first, &last], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            Known {
+                size_bytes: r.get(1)?,
+                exact: r.get(2)?,
+                start_ts: r.get(3)?,
+                end_ts: r.get(4)?,
+            },
+        ))
+    }) else {
+        return HashMap::new();
+    };
+    rows.flatten().collect()
+}
+
+/// Files a crash or power cut left without their end (size, modification
+/// time), by path: reading one again says nothing new until it changes.
+static UNFINISHED: Mutex<Option<HashMap<String, (i64, i64)>>> = Mutex::new(None);
+/// Past this many remembered files the memory starts over.
+const UNFINISHED_KEPT: usize = 16_384;
+
+fn read_unfinished(path: &str, size_bytes: i64, modified_ms: i64) -> bool {
+    UNFINISHED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .and_then(|files| files.get(path))
+        == Some(&(size_bytes, modified_ms))
+}
+
+fn note_unfinished(path: &str, size_bytes: i64, modified_ms: i64) {
+    let mut files = UNFINISHED.lock().unwrap_or_else(|p| p.into_inner());
+    let files = files.get_or_insert_with(HashMap::new);
+    if files.len() >= UNFINISHED_KEPT {
+        files.clear();
+    }
+    files.insert(path.to_owned(), (size_bytes, modified_ms));
+}
+
+fn modified_ms(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .map(|t| {
+            t.duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64
+        })
+        .unwrap_or(0)
+}
+
+/// One scan of a folder at a time (a periodic pass and an opened timeline may
+/// meet there), without stopping scans of other folders.
+static FOLDER_SCANS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+
+fn folder_scan(folder: &Path) -> Option<std::sync::MutexGuard<'static, ()>> {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    folder.hash(&mut hasher);
+    let at = (hasher.finish() % FOLDER_SCANS.len() as u64) as usize;
+    // Always there: `at` is below the length.
+    FOLDER_SCANS
+        .get(at)
+        .map(|scan| scan.lock().unwrap_or_else(|p| p.into_inner()))
+}
+
 /// Scan `storage_dir` for `.mkv` files belonging to `cam_id` (named
 /// `{cam_id}_*.mkv`) and ensure each has a row in the `segments` table.
 ///
 /// Idempotent — re-running after files have already been inserted only updates
-/// the `size_bytes` / `end_ts` of existing rows.
+/// the `size_bytes` / `end_ts` of existing rows. Files are read without the
+/// index locked (see the module docs).
 pub fn scan_and_record(
     db: &Arc<Mutex<Connection>>,
     cam_id: &CameraId,
     storage_dir: &Path,
     segment_duration_ms: i64,
 ) {
+    let _one_at_a_time = folder_scan(storage_dir);
     let entries = match std::fs::read_dir(storage_dir) {
         Ok(e) => e,
         Err(e) => {
@@ -335,70 +513,60 @@ pub fn scan_and_record(
     };
 
     let prefix = format!("{}_", cam_id);
-    let files: Vec<std::path::PathBuf> = entries
+    let names: Vec<String> = entries
         .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".mkv"))
-        })
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with(&prefix) && name.ends_with(".mkv"))
         .collect();
     // Which fragments of which runs exist, to join each to the next.
-    let present: HashSet<(i64, u64, i64)> = files
+    let present: HashSet<(i64, u64, i64)> = names
         .iter()
-        .filter_map(|path| path.file_name().and_then(|n| n.to_str()))
         .filter_map(|name| splitmux_parts(name, cam_id))
         .collect();
-    let mut guard = match db.lock() {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-    // One transaction per folder: a commit per file made a periodic rescan of
-    // thousands of unchanged segments cost thousands of fsyncs.
-    let conn = match guard.transaction() {
-        Ok(tx) => tx,
-        Err(e) => {
-            tracing::warn!(cam_id = %cam_id, error = %e, "Cannot start segment index transaction");
-            return;
+    let known = if names.is_empty() {
+        HashMap::new()
+    } else {
+        match db.lock() {
+            Ok(conn) => known_files(&conn, storage_dir, cam_id),
+            Err(_) => return,
         }
     };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |now| now.as_millis() as i64);
 
-    let mut not_registered = 0usize;
-    let mut last_error: Option<String> = None;
+    let mut written = Written::default();
+    let mut changes: Vec<Change> = Vec::new();
     // This folder's run fragments as indexed, to join each to the next.
     let mut fragments: HashMap<(i64, u64, i64), Indexed> = HashMap::new();
-    for path in files {
-        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    for fname in &names {
+        let path = storage_dir.join(fname);
         let path_str = path.to_string_lossy().to_string();
+        let parts = splitmux_parts(fname, cam_id);
+        let known = known.get(&path_str);
+        // A finished file whose timing was read is not read again: a
+        // recorder's folders hold days of them, on a slow disk.
+        if let Some(row) = known.filter(|row| row.is_final(now_ms)) {
+            if let Some(parts) = parts {
+                fragments.insert(parts, Indexed::from_row(path_str, row));
+            }
+            continue;
+        }
         let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
         let size_bytes = meta.len() as i64;
-
-        // A finished segment whose timing was read from the file is not
-        // read again while it is unchanged: a pass covers days of files.
-        let known: Option<(i64, i64, i64, Option<i64>)> = conn
-            .query_row(
-                "SELECT COALESCE(size_bytes, -1), timing_exact, start_ts, end_ts \
-                 FROM segments WHERE path = ?1",
-                [&path_str],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .ok();
-        if let Some((size, exact, start_ts, end_ts)) = known {
-            if size == size_bytes && exact != TIMING_PENDING {
-                if let Some(parts) = splitmux_parts(fname, cam_id) {
-                    fragments.insert(
-                        parts,
-                        Indexed {
-                            path: path_str,
-                            start_ts,
-                            end_ts,
-                            exact,
-                        },
-                    );
+        if let Some(row) = known {
+            if row.size_bytes == size_bytes && row.exact != TIMING_PENDING {
+                if let Some(parts) = parts {
+                    fragments.insert(parts, Indexed::from_row(path_str, row));
                 }
+                continue;
+            }
+            if row.exact == TIMING_PENDING
+                && row.size_bytes == size_bytes
+                && read_unfinished(&path_str, size_bytes, modified_ms(&meta))
+            {
                 continue;
             }
         }
@@ -413,22 +581,23 @@ pub fn scan_and_record(
                 .and_then(|modified| modified.elapsed().ok())
                 .is_some_and(|age| age >= EMPTY_SEGMENT_AGE)
         {
-            let _ = conn.execute("DELETE FROM segments WHERE path = ?1", [&path_str]);
             if std::fs::remove_file(&path).is_ok() {
                 tracing::debug!(cam_id = %cam_id, path = %path_str, "Removed an empty recording segment");
+            }
+            if known.is_some() {
+                changes.push(Change::Forget {
+                    path: path_str,
+                    invalid: false,
+                });
             }
             continue;
         }
         if !is_matroska_segment(&path) {
-            let removed = conn
-                .execute("DELETE FROM segments WHERE path = ?1", [&path_str])
-                .unwrap_or(0);
-            if removed > 0 {
-                tracing::warn!(
-                    cam_id = %cam_id,
-                    path = %path_str,
-                    "Removed invalid recording segment from the playback index"
-                );
+            if known.is_some() {
+                changes.push(Change::Forget {
+                    path: path_str,
+                    invalid: true,
+                });
             } else {
                 tracing::debug!(
                     cam_id = %cam_id,
@@ -438,15 +607,8 @@ pub fn scan_and_record(
             }
             continue;
         }
-        let modified_ms: i64 = meta
-            .modified()
-            .map(|t| {
-                t.duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as i64
-            })
-            .unwrap_or(0);
-        let (start_ts, end_ts, timing_exact) = segment_times(
+        let modified_ms = modified_ms(&meta);
+        let (start_ts, end_ts, mut timing_exact) = segment_times(
             &path,
             fname,
             cam_id,
@@ -454,8 +616,19 @@ pub fn scan_and_record(
             segment_duration_ms,
             &present,
         );
+        // Finished while it was being read: its size is from before. Looked
+        // at again on the next scan, as an unfinished one is.
+        if timing_exact == TIMING_FROM_FILE
+            && std::fs::metadata(&path).map_or(true, |after| after.len() as i64 != size_bytes)
+        {
+            timing_exact = TIMING_PENDING;
+        }
 
-        if let Some(parts) = splitmux_parts(fname, cam_id) {
+        if timing_exact == TIMING_PENDING && now_ms.saturating_sub(modified_ms) >= SETTLE_MS {
+            note_unfinished(&path_str, size_bytes, modified_ms);
+        }
+
+        if let Some(parts) = parts {
             fragments.insert(
                 parts,
                 Indexed {
@@ -466,57 +639,151 @@ pub fn scan_and_record(
                 },
             );
         }
-        if known.is_some() {
-            let _ = conn.execute(
-                "UPDATE segments SET size_bytes = ?1, start_ts = ?2, end_ts = ?3, \
-                 timing_exact = ?4 WHERE path = ?5",
-                rusqlite::params![size_bytes, start_ts, end_ts, timing_exact, &path_str],
-            );
-        } else {
-            // "Registered" was logged whatever the insert answered: with the
-            // index on a full drive every file read as registered, each pass
-            // again, while cleanup and playback saw none of them.
-            match conn.execute(
-                "INSERT INTO segments \
-                 (camera_id, start_ts, end_ts, path, size_bytes, timing_exact) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                rusqlite::params![
-                    cam_id.as_str(),
-                    start_ts,
-                    end_ts,
-                    &path_str,
-                    size_bytes,
-                    timing_exact
-                ],
-            ) {
-                Ok(_) => {
-                    tracing::info!(cam_id = %cam_id, path = %path_str, size_bytes, "Segment registered");
-                }
-                Err(error) => {
-                    not_registered += 1;
-                    last_error = Some(error.to_string());
-                }
+        changes.push(if known.is_some() {
+            Change::Update {
+                path: path_str,
+                size_bytes,
+                start_ts,
+                end_ts,
+                timing_exact,
             }
+        } else {
+            Change::Insert {
+                path: path_str,
+                size_bytes,
+                start_ts,
+                end_ts,
+                timing_exact,
+            }
+        });
+        // Thousands of new files (a lost index): they show as they are read.
+        if changes.len() >= WRITES_AT_ONCE {
+            write_changes(db, cam_id, &mut changes, &mut written);
         }
     }
-    join_run_fragments(&conn, cam_id, &fragments);
-    let committed = conn.commit();
-    if let Err(e) = &committed {
-        last_error = Some(e.to_string());
-    }
-    note_index_write(
-        not_registered == 0 && committed.is_ok(),
-        last_error.as_deref(),
-    );
-    if not_registered > 0 || committed.is_err() {
+    write_changes(db, cam_id, &mut changes, &mut written);
+    changes = join_run_fragments(db, cam_id, &fragments);
+    write_changes(db, cam_id, &mut changes, &mut written);
+
+    note_index_write(written.error.is_none(), written.error.as_deref());
+    if let Some(error) = written.error {
         tracing::error!(
             cam_id = %cam_id,
-            not_registered,
-            error = %last_error.unwrap_or_default(),
+            not_registered = written.not_registered,
+            error = %error,
             "Cannot write the recording index: these recordings do not show in playback \
              and cleanup does not see them (is the drive holding NeuroWatch's data full?)"
         );
     }
+}
+
+/// What a scan could not write.
+#[derive(Default)]
+struct Written {
+    not_registered: usize,
+    error: Option<String>,
+}
+
+/// Write `changes` (and empty it), [`WRITES_AT_ONCE`] to a transaction: a
+/// commit per file made a periodic rescan cost thousands of fsyncs, one per
+/// folder kept the index from everything else meanwhile.
+fn write_changes(
+    db: &Arc<Mutex<Connection>>,
+    cam_id: &str,
+    changes: &mut Vec<Change>,
+    written: &mut Written,
+) {
+    for part in changes.chunks(WRITES_AT_ONCE) {
+        let inserts = part
+            .iter()
+            .filter(|change| matches!(change, Change::Insert { .. }))
+            .count();
+        let Ok(mut guard) = db.lock() else { return };
+        if let Err(error) = write_part(&mut guard, cam_id, part, written) {
+            written.not_registered += inserts;
+            written.error = Some(error.to_string());
+        }
+        drop(guard);
+        std::thread::sleep(BETWEEN_WRITES);
+    }
+    changes.clear();
+}
+
+fn write_part(
+    conn: &mut Connection,
+    cam_id: &str,
+    part: &[Change],
+    written: &mut Written,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    for change in part {
+        match change {
+            Change::Insert {
+                path,
+                size_bytes,
+                start_ts,
+                end_ts,
+                timing_exact,
+            } => {
+                // Cleanup or the archive may have taken the file since it was
+                // read: a row for it would show footage that is not there.
+                if !Path::new(path).exists() {
+                    continue;
+                }
+                // "Registered" was logged whatever the insert answered: with the
+                // index on a full drive every file read as registered, each pass
+                // again, while cleanup and playback saw none of them.
+                match tx.execute(
+                    "INSERT INTO segments \
+                     (camera_id, start_ts, end_ts, path, size_bytes, timing_exact) \
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6 \
+                     WHERE NOT EXISTS (SELECT 1 FROM segments WHERE path = ?4)",
+                    rusqlite::params![cam_id, start_ts, end_ts, path, size_bytes, timing_exact],
+                ) {
+                    Ok(0) => {}
+                    Ok(_) => {
+                        tracing::info!(cam_id = %cam_id, path = %path, size_bytes, "Segment registered");
+                    }
+                    Err(error) => {
+                        written.not_registered += 1;
+                        written.error = Some(error.to_string());
+                    }
+                }
+            }
+            Change::Update {
+                path,
+                size_bytes,
+                start_ts,
+                end_ts,
+                timing_exact,
+            } => {
+                let _ = tx.execute(
+                    "UPDATE segments SET size_bytes = ?1, start_ts = ?2, end_ts = ?3, \
+                     timing_exact = ?4 WHERE path = ?5",
+                    rusqlite::params![size_bytes, start_ts, end_ts, timing_exact, path],
+                );
+            }
+            Change::Forget { path, invalid } => {
+                let removed = tx
+                    .execute("DELETE FROM segments WHERE path = ?1", [path])
+                    .unwrap_or(0);
+                if *invalid && removed > 0 {
+                    tracing::warn!(
+                        cam_id = %cam_id,
+                        path = %path,
+                        "Removed invalid recording segment from the playback index"
+                    );
+                }
+            }
+            Change::Join { path, end_ts } => {
+                let _ = tx.execute(
+                    "UPDATE segments SET end_ts = ?1 WHERE path = ?2 AND end_ts < ?1",
+                    rusqlite::params![end_ts, path],
+                );
+            }
+        }
+    }
+    tx.commit()
 }
 
 /// Scan all known local recording folders for a camera.
@@ -1076,6 +1343,245 @@ pub(crate) mod tests {
             .expect("query")
             .collect::<Result<_, _>>()
             .expect("rows")
+    }
+
+    /// A slow disk must not keep the index from events, bookmarks and playback
+    /// (2026-12-14: a recorder with 32 000 files on a busy hard disk answered
+    /// one events list in four). The file here is one whose first read does
+    /// not return until the test lets it.
+    #[cfg(unix)]
+    #[test]
+    fn the_index_is_free_while_a_slow_file_is_read() {
+        let dir = scratch_dir("nw-slow-file");
+        let db = segment_db();
+        let slow = dir.join("cam-slow_1789659000000_1_00000.mkv");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&slow)
+            .status()
+            .expect("mkfifo")
+            .success());
+        let scan = {
+            let (db, dir) = (Arc::clone(&db), dir.clone());
+            std::thread::spawn(move || scan_and_record(&db, &"cam-slow".to_owned(), &dir, 60_000))
+        };
+        // Returns once the scan has opened the file and waits for its bytes.
+        let release = fs::OpenOptions::new()
+            .write(true)
+            .open(&slow)
+            .expect("open the slow file");
+        let free = db.try_lock().is_ok();
+        let scanning = !scan.is_finished();
+        drop(release);
+        // The scan may open it again: never left waiting.
+        while !scan.is_finished() {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let _ = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&slow);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        scan.join().expect("scan");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(scanning, "the scan was still reading");
+        assert!(free, "the index was locked while a file was read");
+    }
+
+    #[test]
+    fn a_finished_file_is_not_looked_at_again() {
+        let dir = scratch_dir("nw-finished-once");
+        let db = segment_db();
+        let path = dir.join("cam-once_1789659000000_1_00000.mkv");
+        finished_segment(&path, 0, 60_000.0);
+        scan_and_record(&db, &"cam-once".to_owned(), &dir, 60_000);
+        let first = indexed_times(&db);
+        assert_eq!(first, [(1_789_659_000_000, 1_789_659_060_000)]);
+        // Were it opened again, this would drop its row.
+        fs::write(&path, b"no longer a recording").expect("overwrite");
+        scan_and_record(&db, &"cam-once".to_owned(), &dir, 60_000);
+        assert_eq!(indexed_times(&db), first);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A recorder the size of 256 cameras on a 10 TB drive: two million
+    /// one-minute files (links to a few, so they take no space) and their
+    /// index. How long a pass takes, and how long anything else waits for the
+    /// index meanwhile.
+    /// `NW_SCALE_DIR=<dir on a disk> cargo test -p nw-backend --lib -- --ignored --nocapture two_million`
+    #[test]
+    #[ignore = "makes two million files (NW_SCALE_DIR, optionally NW_SCALE_CAMERAS, NW_SCALE_MINUTES)"]
+    fn two_million_files_leave_the_index_free() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let number = |name: &str, default: i64| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(default)
+        };
+        let (cameras, minutes) = (
+            number("NW_SCALE_CAMERAS", 256),
+            number("NW_SCALE_MINUTES", 7_812),
+        );
+        let base = std::path::PathBuf::from(std::env::var("NW_SCALE_DIR").expect("NW_SCALE_DIR"));
+        let dir = base.join(format!("nw-scale-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_millis() as i64;
+        let run = now - minutes * 60_000;
+        let conn = Connection::open(dir.join("index.db")).expect("open");
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
+            .expect("pragmas");
+        crate::db::schema::apply_migrations(&conn).expect("migrations");
+        let camera = |n: i64| format!("{n:08x}-0000-4000-8000-000000000000");
+        let day = |minute: i64| format!("day-{:03}", minute / 1_440);
+        let path = |cam: &str, minute: i64| {
+            dir.join(cam)
+                .join(day(minute))
+                .join(format!("{cam}_{run}_1_{minute:05}.mkv"))
+        };
+        conn.execute_batch("BEGIN").expect("begin");
+        for n in 0..cameras {
+            let cam = camera(n);
+            let mut source = dir.join("none");
+            for minute in 0..minutes {
+                let file = path(&cam, minute);
+                if minute % 1_440 == 0 {
+                    fs::create_dir_all(file.parent().expect("parent")).expect("day folder");
+                }
+                if minute % 10_000 == 0 {
+                    source = dir.join(format!("{cam}-{minute}.source"));
+                    finished_segment(&source, 0, 60_000.0);
+                }
+                fs::hard_link(&source, &file).expect("link");
+                conn.prepare_cached(
+                    "INSERT INTO segments(camera_id,start_ts,end_ts,path,size_bytes,timing_exact) \
+                     VALUES(?1,?2,?3,?4,5000000,1)",
+                )
+                .expect("prepare")
+                .execute(rusqlite::params![
+                    cam,
+                    run + minute * 60_000,
+                    run + (minute + 1) * 60_000,
+                    file.to_string_lossy()
+                ])
+                .expect("row");
+                if minute % 10 == 0 {
+                    conn.prepare_cached(
+                        "INSERT INTO events(ts,end_ts,camera_id,event_type) VALUES(?1,?1+9000,?2,'motion')",
+                    )
+                    .expect("prepare")
+                    .execute(rusqlite::params![run + minute * 60_000, cam])
+                    .expect("event");
+                }
+            }
+        }
+        conn.execute_batch("COMMIT").expect("commit");
+        println!("{} files indexed", cameras * minutes);
+        let db = Arc::new(Mutex::new(conn));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let longest = Arc::new(Mutex::new(Duration::ZERO));
+        let probe = {
+            let (db, stop, longest) = (Arc::clone(&db), Arc::clone(&stop), Arc::clone(&longest));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let asked = std::time::Instant::now();
+                    drop(db.lock());
+                    let waited = asked.elapsed();
+                    let mut longest = longest.lock().expect("longest");
+                    *longest = waited.max(*longest);
+                    drop(longest);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        };
+        let mut worst = Duration::ZERO;
+        let mut step = |name: &str, work: &mut dyn FnMut()| {
+            *longest.lock().expect("longest") = Duration::ZERO;
+            let started = std::time::Instant::now();
+            work();
+            std::thread::sleep(Duration::from_millis(20));
+            let waited = *longest.lock().expect("longest");
+            println!(
+                "{name}: {:.1} s, longest wait for the index {} ms",
+                started.elapsed().as_secs_f64(),
+                waited.as_millis()
+            );
+            worst = worst.max(waited);
+        };
+        let recent = format!("day-{:03}", (minutes - 1) / 1_440 - 1);
+        step("every folder, all known", &mut || {
+            for n in 0..cameras {
+                scan_camera_tree(&db, &camera(n), &dir.join(camera(n)), 60_000);
+            }
+        });
+        step("the last days, two new files a camera", &mut || {
+            for n in 0..cameras {
+                let cam = camera(n);
+                for minute in [minutes, minutes + 1] {
+                    let file = path(&cam, minute);
+                    fs::create_dir_all(file.parent().expect("parent")).expect("day folder");
+                    finished_segment(&file, (minute * 60_000) as u64, 60_000.0);
+                }
+                // By name only: the folders were all made just now.
+                for entry in fs::read_dir(dir.join(&cam)).expect("days").flatten() {
+                    if entry.file_name().to_string_lossy().as_ref() >= recent.as_str() {
+                        scan_and_record(&db, &cam, &entry.path(), 60_000);
+                    }
+                }
+            }
+        });
+        for name in ["events marked, first time", "events marked, again"] {
+            step(name, &mut || {
+                for n in 0..cameras {
+                    assert!(crate::recording::event_retention::refresh(
+                        &db,
+                        &camera(n),
+                        None,
+                        5,
+                        10,
+                        now,
+                    ));
+                }
+            });
+        }
+        step(
+            "drive over its threshold, 1 000 files to delete",
+            &mut || {
+                let size = fs::metadata(path(&camera(0), 0)).expect("file").len();
+                let (total, used) = (1_000_000_000_000u64, 900_000_000_000u64 + size * 1_000);
+                let cleanup = crate::recording::quota::enforce_disk_threshold(
+                    &db,
+                    &dir,
+                    90,
+                    SystemTime::now() + Duration::from_secs(60),
+                    &[],
+                    now - 30 * 86_400_000,
+                    |_| Some((total, total - used)),
+                );
+                println!("  {:?}", cleanup.map(|pass| pass.cleanup.deleted));
+            },
+        );
+        // One camera's index lost.
+        db.lock()
+            .expect("db")
+            .execute("DELETE FROM segments WHERE camera_id = ?1", [camera(1)])
+            .expect("lose");
+        // Whoever waited for that is not this step's.
+        std::thread::sleep(Duration::from_millis(100));
+        step("one camera indexed anew", &mut || {
+            scan_camera_tree(&db, &camera(1), &dir.join(camera(1)), 60_000);
+        });
+        stop.store(true, Ordering::Relaxed);
+        probe.join().expect("probe");
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            worst < Duration::from_secs(1),
+            "everything else waited {worst:?} for the index"
+        );
     }
 
     fn scratch_dir(name: &str) -> std::path::PathBuf {

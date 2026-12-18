@@ -45,6 +45,8 @@ const SUPERVISOR_PID_ENV: &str = "NW_SUPERVISOR_PID";
 /// that showed life before: frozen so completely that it cannot end itself.
 const ALIVE_CHECK: Duration = Duration::from_secs(10);
 const ALIVE_STALE: Duration = Duration::from_secs(180);
+/// A sign of life this old belongs to no running backend.
+const ALIVE_LEFT_OVER: Duration = Duration::from_secs(24 * 60 * 60);
 /// Exit status asking to be started again (`runtime::restart_in_place`).
 pub const RESTART_EXIT_CODE: i32 = 75;
 /// A first run that fails sooner than this is a failed start, not a crash.
@@ -274,6 +276,7 @@ impl Policy {
 pub async fn supervise(child: &Child, mut policy: Policy, mut stop: watch::Receiver<bool>) -> i32 {
     let mut restarts: u32 = 0;
     let mut previous: Option<String> = None;
+    remove_old_alive_files(&crate::logging::state_dir(), ALIVE_LEFT_OVER);
     loop {
         let started = Instant::now();
         let alive_file = alive_file();
@@ -375,6 +378,25 @@ pub async fn supervise(child: &Child, mut policy: Policy, mut stop: watch::Recei
 async fn stop_requested(stop: &mut watch::Receiver<bool>) {
     if stop.wait_for(|stop| *stop).await.is_err() {
         std::future::pending::<()>().await;
+    }
+}
+
+/// Signs of life left by supervisors that were ended (a power cut, Windows
+/// ending the task): a running backend writes its own every few seconds.
+fn remove_old_alive_files(dir: &std::path::Path, older_than: Duration) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let ours = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix("backend-alive-"))
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
+        let old = || {
+            let written = entry.metadata().ok()?.modified().ok()?;
+            Some(written.elapsed().ok()? >= older_than)
+        };
+        if ours && old() == Some(true) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -523,6 +545,22 @@ mod tests {
             Duration::from_secs(10),
             Duration::from_secs(600),
         )
+    }
+
+    #[test]
+    fn only_old_signs_of_life_are_removed() {
+        let dir = std::env::temp_dir().join(format!("nw-alive-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = ["backend-alive-12", "backend-alive-x", "startup.json"];
+        for name in names {
+            std::fs::write(dir.join(name), b"1").unwrap();
+        }
+        let left = || names.map(|name| dir.join(name).exists());
+        remove_old_alive_files(&dir, ALIVE_LEFT_OVER);
+        assert_eq!(left(), [true; 3], "written just now");
+        remove_old_alive_files(&dir, Duration::ZERO);
+        assert_eq!(left(), [false, true, true]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

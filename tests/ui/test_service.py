@@ -384,6 +384,65 @@ def test_service_pids_and_process_liveness() -> None:
     assert not process_alive(0)
 
 
+class _Kernel32:
+    """``OpenProcess`` for three processes: one this session may look at, one
+    it may not (a recorder the startup task started runs in session 0 under
+    another sign-in), and one that has exited."""
+
+    MINE, PROTECTED, EXITED = 10, 20, 30
+
+    def __init__(self) -> None:
+        self.error = 0
+        self.closed: list[int] = []
+        self.OpenProcess = self._open
+        self.GetExitCodeProcess = self._exit_code
+        self.CloseHandle = self.closed.append
+
+    def _open(self, _access: int, _inherit: bool, pid: int) -> int | None:
+        if pid == self.PROTECTED:
+            self.error = 5  # ERROR_ACCESS_DENIED
+            return None
+        if pid not in (self.MINE, self.EXITED):
+            self.error = 87  # ERROR_INVALID_PARAMETER: no such process
+            return None
+        return pid
+
+    def _exit_code(self, handle: int, code) -> int:
+        code._obj.value = 259 if handle == self.MINE else 0
+        return 1
+
+
+def test_a_windows_process_this_session_may_not_open_still_runs(monkeypatch) -> None:
+    """The tray took the boot task's supervisor for dead because Windows would
+    not let it open the process, and restarted the recorder 12 times in a
+    minute after a sign-in (2026-12-14)."""
+    import ctypes
+
+    from neurowatch.service import manager
+
+    class Function:
+        """A DLL function: callable, and takes ``argtypes`` / ``restype``."""
+
+        def __init__(self, call) -> None:
+            self._call = call
+
+        def __call__(self, *args):
+            return self._call(*args)
+
+    kernel32 = _Kernel32()
+    for name in ("OpenProcess", "GetExitCodeProcess", "CloseHandle"):
+        setattr(kernel32, name, Function(getattr(kernel32, name)))
+    monkeypatch.setattr(manager, "IS_WINDOWS", True)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_k: kernel32, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: kernel32.error, raising=False)
+
+    assert manager.process_alive(kernel32.MINE)
+    assert manager.process_alive(kernel32.PROTECTED), "access denied: it exists"
+    assert not manager.process_alive(kernel32.EXITED)
+    assert not manager.process_alive(999), "no such process"
+    assert kernel32.closed == [kernel32.MINE, kernel32.EXITED]
+
+
 def test_tray_login_entry_runs_the_tray() -> None:
     entry = tray_desktop_entry(["/venv/bin/python", "-m", "neurowatch.tray"])
     assert "Exec=/venv/bin/python -m neurowatch.tray" in entry

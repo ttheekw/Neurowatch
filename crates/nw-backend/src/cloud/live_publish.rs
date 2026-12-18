@@ -21,6 +21,11 @@
 //! relabelled. [`StreamCodecs`] remembers each stream's codec once seen, for
 //! the cloud inventory, so the portal offers only streams a browser can get.
 //!
+//! A USB camera gives no compressed video of its own. While it is recorded,
+//! its shared connection encodes it as H.264 ([`crate::streams::local`]) and
+//! live view forwards that; while it is not, it has no live view, and nothing
+//! here opens its device ([`forwards`]).
+//!
 //! The camera's sound, decoded to samples for the publication's audio track
 //! (only the sound is decoded, never the video), comes from the same shared
 //! connection; watching the sub stream of a camera whose sub stream has no
@@ -54,7 +59,9 @@ use crate::pipeline::sanitize_credentials;
 use crate::streams::annexb::AnnexB;
 use crate::streams::sound::SoundDecoder;
 use crate::streams::transcode::{TranscodeSink, TranscodeViewer};
-use crate::streams::{Delivery, Media, Phase, SharedUnit, SubscriberPolicy, Subscription};
+use crate::streams::{
+    Delivery, Media, Phase, SharedUnit, StreamHubs, SubscriberPolicy, Subscription,
+};
 use nw_core::encoded::EncodedAccessUnit;
 
 /// A running pipeline that delivers no access unit for this long is rebuilt.
@@ -70,6 +77,14 @@ pub fn stream_url(camera: &CameraConfig, representation: Representation) -> Opti
         Representation::Sub => camera.sub_url.clone(),
     }
     .filter(|url| !url.trim().is_empty())
+}
+
+/// Whether the stream of `camera` at `url` has compressed video to forward:
+/// the camera sends it, or it is a USB camera that is being recorded, whose
+/// shared connection encodes it. One that is not recorded has none, and a
+/// subscription would take its device from the desktop view.
+fn forwards(streams: &StreamHubs, camera: &CameraConfig, url: &str) -> bool {
+    encoded::forwardable(url) || (url == camera.url && streams.encodes_capture(camera))
 }
 
 /// The codec each forwarded stream was last seen in, keyed by camera and
@@ -117,12 +132,32 @@ impl StreamCodecs {
         camera: &CameraConfig,
         described_main: Option<VideoCodec>,
     ) -> Vec<(Representation, Option<VideoCodec>)> {
+        self.streams_where(camera, described_main, encoded::forwardable)
+    }
+
+    /// [`Self::live_streams_described`] on a running recorder: also the main
+    /// stream of a USB camera `streams` encodes ([`forwards`]).
+    pub fn live_streams_now(
+        &self,
+        streams: &StreamHubs,
+        camera: &CameraConfig,
+        described_main: Option<VideoCodec>,
+    ) -> Vec<(Representation, Option<VideoCodec>)> {
+        self.streams_where(camera, described_main, |url| forwards(streams, camera, url))
+    }
+
+    fn streams_where(
+        &self,
+        camera: &CameraConfig,
+        described_main: Option<VideoCodec>,
+        forwardable: impl Fn(&str) -> bool,
+    ) -> Vec<(Representation, Option<VideoCodec>)> {
         let seen = self.seen.lock().ok();
         [Representation::Main, Representation::Sub]
             .into_iter()
             .filter_map(|representation| {
                 let url = stream_url(camera, representation)?;
-                if !encoded::forwardable(&url) {
+                if !forwardable(&url) {
                     return None;
                 }
                 let known = seen
@@ -161,7 +196,7 @@ impl LiveSourceOpener for CameraLiveSourceOpener {
         representation: Representation,
         units: Arc<EncodedSubmitter>,
     ) -> Result<Box<dyn LiveSourceRun>, PublishError> {
-        if crate::streams::enabled() || self.masked(camera_id) {
+        if crate::streams::enabled() || self.shared_only(camera_id) {
             return self.open_shared(camera_id, representation, units, None);
         }
         // Called from the runtime, so the config is only peeked at; the
@@ -224,7 +259,7 @@ impl LiveSourceOpener for CameraLiveSourceOpener {
         units: Arc<EncodedSubmitter>,
         max_bitrate_kbps: u32,
     ) -> Result<Box<dyn LiveSourceRun>, PublishError> {
-        if crate::streams::enabled() || self.masked(camera_id) {
+        if crate::streams::enabled() || self.shared_only(camera_id) {
             return self.open_shared(camera_id, representation, units, Some(max_bitrate_kbps));
         }
         self.open(camera_id, representation, units)
@@ -232,16 +267,17 @@ impl LiveSourceOpener for CameraLiveSourceOpener {
 }
 
 impl CameraLiveSourceOpener {
-    /// Whether the camera has privacy masks (so only its shared connection,
-    /// which masks it, may be read), or might: when the configuration cannot
-    /// be read now, `false`, and the dedicated source checks again.
-    fn masked(&self, camera_id: &str) -> bool {
+    /// Whether only the camera's shared connection may be read: it has
+    /// privacy masks, which that connection applies, or is a USB camera,
+    /// which it encodes. When the configuration cannot be read now, `false`,
+    /// and the dedicated source checks again.
+    fn shared_only(&self, camera_id: &str) -> bool {
         self.state.try_read().is_ok_and(|state| {
             state
                 .config
                 .cameras
                 .iter()
-                .any(|camera| camera.id == camera_id && camera.is_masked())
+                .any(|camera| camera.id == camera_id && crate::streams::enabled_for(camera))
         })
     }
 
@@ -262,7 +298,7 @@ impl CameraLiveSourceOpener {
                 .find(|camera| camera.id == camera_id)
                 .ok_or(PublishError::StreamUnavailable)?;
             let url = stream_url(camera, representation).ok_or(PublishError::StreamUnavailable)?;
-            if !encoded::forwardable(&url) {
+            if !forwards(&state.streams, camera, &url) {
                 return Err(PublishError::UnsupportedSource);
             }
         }
@@ -426,13 +462,20 @@ impl SharedSource {
     }
 
     fn subscribe(&self) -> Result<(Subscription, String), PublishError> {
-        let url = self.current_url()?;
-        if !encoded::forwardable(&url) {
+        // One lock for both: a USB camera whose recording stops in between
+        // would have its device opened again, away from the desktop view.
+        let state = self.state.blocking_read();
+        let camera = state
+            .config
+            .cameras
+            .iter()
+            .find(|camera| camera.id == self.camera_id)
+            .ok_or(PublishError::StreamUnavailable)?;
+        let url = stream_url(camera, self.representation).ok_or(PublishError::StreamUnavailable)?;
+        if !forwards(&state.streams, camera, &url) {
             return Err(PublishError::UnsupportedSource);
         }
-        let subscription = self
-            .state
-            .blocking_read()
+        let subscription = state
             .subscribe_stream(
                 &self.camera_id,
                 self.representation.code(),
@@ -1252,6 +1295,144 @@ mod tests {
             vec![(Representation::Main, Some(VideoCodec::H264))]
         );
         run.stop();
+    }
+
+    /// A recorder with one USB camera, its device played by `source` and
+    /// its encoder by `encoder`.
+    fn usb_recorder(
+        source: &str,
+        encoder: &str,
+    ) -> (Arc<RwLock<AppState>>, Arc<StreamHubs>, CameraConfig) {
+        gstreamer::init().unwrap();
+        let mut camera = crate::streams::local::testing::camera();
+        camera.id = "cam-1".into();
+        let hubs = Arc::new(
+            StreamHubs::default()
+                .with_mask_encoder(encoder)
+                .with_capture_source(source),
+        );
+        let state = state_with(vec![camera.clone()]);
+        state.blocking_write().streams = Arc::clone(&hubs);
+        (state, hubs, camera)
+    }
+
+    /// The portal is offered a USB camera's main stream while it is recorded
+    /// (its shared connection then makes H.264), and only then.
+    #[test]
+    fn a_usb_camera_is_offered_live_only_while_it_is_recorded() {
+        let (_state, hubs, mut camera) = usb_recorder("videotestsrc", "identity name=hub_mask_enc");
+        let codecs = StreamCodecs::default();
+        let offered =
+            |camera: &CameraConfig| codecs.live_streams_now(&hubs, camera, Some(VideoCodec::H264));
+        assert!(offered(&camera).is_empty(), "not recorded");
+        hubs.set_capture_recorded("cam-1", true);
+        let main = vec![(Representation::Main, Some(VideoCodec::H264))];
+        assert_eq!(offered(&camera), main);
+        camera.sub_url = Some("/dev/video-nw-test-other".into());
+        assert_eq!(offered(&camera), main, "only the recorded device");
+        camera.sub_url = None;
+        hubs.set_capture_recorded("cam-1", false);
+        assert!(offered(&camera).is_empty(), "no longer recorded");
+        // Other sources without compressed video stay out.
+        let mut mjpeg = self::camera("http://127.0.0.1:9/mjpeg", None);
+        mjpeg.id = "cam-1".into();
+        hubs.set_capture_recorded("cam-1", true);
+        assert!(offered(&mjpeg).is_empty());
+    }
+
+    /// Live view never opens the device of a USB camera that is not
+    /// recorded: it takes one reader, and that is the desktop view.
+    #[test]
+    fn live_view_leaves_an_unrecorded_usb_camera_to_the_desktop_view() {
+        let (state, hubs, _) = usb_recorder("videotestsrc", "identity name=hub_mask_enc");
+        let opener =
+            CameraLiveSourceOpener::new(Arc::clone(&state), Arc::new(StreamCodecs::default()));
+        let (units, feed) = channel();
+        assert_eq!(
+            opener
+                .open("cam-1", Representation::Main, Arc::clone(&units))
+                .err(),
+            Some(PublishError::UnsupportedSource)
+        );
+        // The opener may not have been able to look; the source looks again.
+        let source = SharedSource {
+            state,
+            codecs: Arc::new(StreamCodecs::default()),
+            camera_id: "cam-1".into(),
+            representation: Representation::Main,
+            units,
+            transcode_kbps: None,
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        source.run();
+        assert_eq!(feed.failure(), Some(PublishError::UnsupportedSource));
+        assert_eq!(hubs.open_count(), 0, "the device was not opened");
+    }
+
+    /// A browser watches a recorded USB camera on the connection that
+    /// records it: H.264 from a keyframe, the device read once, the
+    /// recording's video uninterrupted. When the recording stops, live view
+    /// ends and does not open the device again.
+    #[test]
+    fn a_recorded_usb_camera_is_watched_on_the_connection_that_records_it() {
+        use crate::streams::local::testing;
+        gstreamer::init().unwrap();
+        let Some(encoder) = testing::encoder_chain().filter(|chain| chain.starts_with("x264enc"))
+        else {
+            eprintln!("skipping: x264enc is not installed");
+            return;
+        };
+        let rt = runtime();
+        for (form, source) in testing::stand_ins() {
+            let (state, hubs, camera) = usb_recorder(&source, encoder);
+            hubs.set_capture_recorded("cam-1", true);
+            let recorder = hubs
+                .subscribe(&camera, SubscriberPolicy::recorder(), None)
+                .unwrap();
+            let opener =
+                CameraLiveSourceOpener::new(Arc::clone(&state), Arc::new(StreamCodecs::default()));
+            let (units, feed) = channel();
+            let run = opener
+                .open("cam-1", Representation::Main, units)
+                .unwrap_or_else(|error| panic!("{form}: live view opens: {error}"));
+            let next = || {
+                rt.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(20), feed.next()).await
+                })
+                .expect("a picture arrives")
+                .expect("the feed is open")
+            };
+            let first = next();
+            assert!(first.keyframe, "{form}: a viewer starts at a keyframe");
+            assert_eq!(first.codec, VideoCodec::H264, "{form}");
+            assert_eq!((first.width, first.height), (320, 240), "{form}");
+            assert!(first.payload.starts_with(&[0, 0, 0, 1]), "{form}");
+            for _ in 0..50 {
+                next();
+            }
+            assert_eq!(hubs.open_count(), 1, "{form}: one reader of the device");
+            let mut recorded = 0;
+            while let Some(delivery) = recorder.recv(Duration::ZERO) {
+                match delivery {
+                    Delivery::Unit { .. } => recorded += 1,
+                    Delivery::Discontinuity { .. } => {
+                        panic!("{form}: the viewer interrupted the recording")
+                    }
+                }
+            }
+            assert!(recorded >= 50, "{form}: recorded {recorded} pictures");
+
+            hubs.set_capture_recorded("cam-1", false);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while feed.failure().is_none() {
+                assert!(Instant::now() < deadline, "{form}: live view ends");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(feed.failure(), Some(PublishError::UnsupportedSource));
+            assert_eq!(hubs.open_count(), 0, "{form}: the device is free");
+            run.stop();
+            hubs.shutdown();
+        }
     }
 
     #[test]

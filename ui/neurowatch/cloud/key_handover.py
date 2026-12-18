@@ -15,11 +15,12 @@ session, where DPAPI works) hands the key over through the recorder's
    read that file, so nothing is decrypted or sent to anything else that
    listens on the recorder's port.
 3. ``key``: the key decrypted from ``node.key``, the file's SHA-256 (so the
-   recorder knows it is the key it would have read), the link's node id, and
-   an HMAC of all of them with the nonce.
+   recorder knows it is the key it would have read), the link's node id
+   (empty when the recorder is not linked: it needs its key to be linked from
+   Settings), and an HMAC of all of them with the nonce.
 
-The key is never written anywhere or logged. Nothing happens off Windows,
-when the recorder does not ask, or when no link is saved. No Qt: this runs
+The key is never written anywhere or logged. Nothing happens off Windows or
+when the recorder does not ask. No Qt: this runs
 on the tray's and the cloud light's worker threads.
 """
 
@@ -55,7 +56,7 @@ RETRY_S = 30.0
 
 #: Outcomes of :func:`hand_over`.
 NOT_NEEDED = "not_needed"
-NOT_LINKED = "not_linked"
+NO_STATE = "no_state"
 NO_KEY = "no_key"
 UNTRUSTED = "untrusted"
 UNAVAILABLE = "unavailable"
@@ -112,16 +113,19 @@ def client_proof(nonce: bytes, challenge: str, node_id: str, digest: str, seed_h
 
 
 def linked_node(cloud_dir: Path) -> str | None:
-    """The node id of the saved link, when it is complete (``linked``)."""
+    """The node id of the saved link; empty without a complete (``linked``)
+    one, None when the state cannot be read (``mod.rs saved_link``)."""
     try:
         state = json.loads((cloud_dir / "cloud-state.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return ""  # never linked
     except (OSError, ValueError):
         return None
     status = state.get("status") if isinstance(state, dict) else None
-    if not isinstance(status, dict) or status.get("phase") != "linked":
+    if not isinstance(status, dict):
         return None
-    node_id = status.get("node_id")
-    return node_id if isinstance(node_id, str) and node_id else None
+    node_id = status.get("node_id") if status.get("phase") == "linked" else None
+    return node_id if isinstance(node_id, str) else ""
 
 
 def dpapi_unprotect(blob: bytes) -> bytes | None:
@@ -202,11 +206,11 @@ def hand_over(
     one; returns one of the outcomes above."""
     answer = request(METHOD, {"step": "query"}, endpoint=endpoint, timeout=2.0)
     if not isinstance(answer, dict) or answer.get("needed") is not True:
-        return NOT_NEEDED  # has its key, no link, or an older recorder
+        return NOT_NEEDED  # has its key, or an older recorder
     files = files or CloudFiles.default()
     node_id = linked_node(files.cloud_dir)
     if node_id is None:
-        return NOT_LINKED
+        return NO_STATE
     try:
         stored = (files.cloud_dir / "node.key").read_bytes()
     except OSError:

@@ -18,7 +18,12 @@ pub mod history;
 mod hosted_health;
 pub mod lag;
 pub(crate) mod legacy_motion;
+pub(crate) mod official;
 pub mod overlays;
+// Read by `official` (Enable, Install); a few helpers are used only on one
+// platform or by tests.
+#[allow(dead_code)]
+pub(crate) mod provenance;
 mod pump;
 mod session;
 #[cfg(all(test, unix))]
@@ -271,6 +276,8 @@ pub struct PluginHost {
     health: Arc<Mutex<hosted_health::HostedHealth>>,
     /// Bindings to plugins over the network losing video (`lagging`).
     lag: Arc<Mutex<lag::LagWatch>>,
+    /// Official plugin actions (Enable), one at a time for this recorder.
+    official: Arc<official::jobs::Jobs>,
 }
 
 pub(super) struct Query {
@@ -280,6 +287,11 @@ pub(super) struct Query {
 }
 
 impl PluginHost {
+    /// The official plugin actions' jobs (`plugins.official.*`).
+    pub(crate) fn official_jobs(&self) -> Arc<official::jobs::Jobs> {
+        Arc::clone(&self.official)
+    }
+
     /// The ids (in `plugins.servers`) of the connected servers whose plugin
     /// declares manifest id `manifest_id`. Drawings are stored by server id,
     /// an event's `topic` holds the manifest id.

@@ -23,6 +23,95 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   about 30 seconds after the event ends. Any click or key in that window keeps
   what it shows. It never switches tabs, enters full screen or brings a window
   forward.
+- **Set up motion and object detection with one click.** The **Plugins** page
+  now shows NeuroWatch Motion and NeuroWatch Detect to administrators. **Install
+  and Enable** downloads the plugin's latest release from GitHub, checks it
+  against the checksums its release workflow signed, installs it for your
+  account, starts it, adds it and approves it. A copy you installed yourself
+  gets **Enable**, which adds and approves it. NeuroWatch approves a plugin
+  automatically only when every check passes: the plugin answers at its usual
+  address on this computer, is a copy installed here and run by your account, is
+  at least the first version with signed releases, and asks for nothing more
+  than it needs. Otherwise it is added and waits for you to approve it, with the
+  reason. For a copy NeuroWatch installed, **Check for Update**, **Update**,
+  **Reinstall** and **Uninstall…** are on its card too. Once you have plugins,
+  the two show as a compact row at the top of the list. NeuroWatch goes online
+  for this only when you click. Linux needs a systemd user session. Installing a
+  plugin yourself and adding it with **Add Plugin…** works as before.
+- **Unraid template.** `packaging/unraid/neurowatch.xml` runs the headless
+  recorder on Unraid as `nobody:users`, with no Linux capabilities, host
+  networking and two folders (settings and recordings); its WebUI link opens
+  NeuroWatch Cloud. `packaging/unraid/README.md` explains how to add the
+  template, link the recorder to NeuroWatch Cloud from the Unraid terminal and
+  decode on an Intel or AMD graphics card.
+- **Docker: the time zone follows `TZ`.** The container images now carry the
+  time zone data, so `-e TZ=Asia/Tokyo` (or the time zone Unraid passes) sets
+  the recorder's time zone: recording schedules, the dates of the recording
+  folders, the names and time stamps of exported videos, the times in alert
+  messages and the times its commands print. Before, the containers always ran
+  on UTC. Without `TZ` they still do. A container that already passed `TZ`
+  (as Unraid does) names new recording folders by the local date and runs its
+  recording schedules on local time from this update on; recordings made so
+  far stay where they are.
+- **The headless `cloud link` command** now says where to get an enrollment
+  code in NeuroWatch Cloud's words: the **Recorders** page.
+- **Watch a USB camera live in the web portal.** A USB camera that is being
+  recorded can now be watched in the browser, like any other camera: NeuroWatch
+  sends the H.264 video it already makes for the recording. A USB camera that is
+  not recorded is still shown live only in the desktop app.
+- **Windows: new installations record from boot.** The installer now ticks
+  **Start recording when Windows starts** on a new installation, so cameras
+  record after a restart even when nobody signs in. Windows asks for an
+  administrator's permission; if it is refused, NeuroWatch starts at sign-in as
+  before. Updates and silent installs change nothing. **Settings → Startup →
+  Record from boot** turns it on or off.
+- **Fixed: Events, bookmarks and the Playback timeline could fail or take seconds
+  on a recorder with many recordings.** NeuroWatch kept its list of recordings
+  locked while it read the recording folders, so on a busy hard disk the Events
+  page often said it timed out. It now reads the files first and no longer opens
+  finished recordings again, and cleanup looks recordings up much faster. Tested
+  with the recordings of 256 cameras on a 10 TB drive (two million files).
+  Which recordings are kept or deleted does not change.
+- **Large recorders (up to 256 cameras) that run all year:**
+  - **Live pictures use only the memory they need.** Every camera on screen
+    reserved 200 MB on Windows, so a 16 GB computer ran out at about 55 cameras.
+    On Linux, a full shared memory (`/dev/shm`) could stop the recorder; now only
+    the pictures that no longer fit are left out.
+  - **The safety restart for runaway threads fits the number of cameras.** Above
+    about 130 cameras on screen a healthy recorder could restart every hour.
+  - **Windows: more than about 250 cameras can record at the same time.** Windows
+    allowed a program 512 open files; it is now 8,192.
+  - **Empty day folders are removed** from the recording locations, and event
+    pictures are sorted into a folder for each day.
+  - **Event pictures take at most 10 GB.** Past that the oldest pictures are
+    deleted; the events stay in the list, and pictures of kept bookmarks stay.
+  - **One alert when many cameras fail together.** A failed switch sent an alert
+    for every camera, and those past 20 a minute were skipped. These problems now
+    wait until no further camera has failed for 30 seconds (at most 90) and arrive
+    as one alert that names the cameras. Webhooks get the list in `cameras`.
+  - **The service log reaches much further back.** Two lines for every message
+    with NeuroWatch Cloud filled most of it; they are now only in the extended
+    debug log.
+- **Fixed (Windows): the video wall and playback stayed empty with "Record from
+  boot" on.** Windows refused the app access to the pictures of a recorder that
+  started before sign-in. The recorder now gives its own Windows account, and
+  no other, access to them.
+- **Fixed (Windows): the Cloud tab works on a recorder that started before
+  sign-in and was never linked.** It stayed unavailable until the recorder was
+  restarted; now it is ready moments after you sign in.
+- **Windows: NeuroWatch Cloud before sign-in.** With **Record from boot** on,
+  cameras record after a restart, but the recorder stayed offline in the portal
+  until someone signed in, because Windows keeps the cloud key locked until
+  then. **Settings → Startup → Also connect to NeuroWatch Cloud before sign-in**
+  (Windows only, off by default) locks the key to the computer instead of to
+  your sign-in, so the recorder comes online by itself. An administrator of that
+  computer, or someone who steals its unencrypted disk, could then copy the key:
+  leave it off on a shared computer.
+- **Fixed (Windows): after a restart with "Record from boot" on, signing in
+  restarted the recorder again and again for about a minute,** with short gaps
+  in the recordings. The tray icon took the running recorder for one that had
+  lost its supervisor. It now recognises it, and restarts a recorder for that
+  reason only once until it has seen it running properly again.
 - **Fixed: a recording drive that was slow for a moment stopped recording until
   a restart.** When a recording drive took longer than 3 seconds to answer
   NeuroWatch's regular check (a very busy disk, or a network share that hung),
@@ -30,13 +119,12 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   its cameras did not record again until the recorder was restarted. With a
   failover folder, recording stayed there. Now the drive is checked again once
   it answers, and recording there resumes by itself.
-- Security: the recorder no longer includes an old `rustls-webpki` (0.102.8)
-  with known vulnerabilities, which came with its MQTT library. NeuroWatch did
-  not check certificates with it: TLS connections, MQTT included, already used a
-  fixed version.
-- Security: `serde_json` 1.0.157, which reads NeuroWatch's settings and
-  messages, fixes three known vulnerabilities (RUSTSEC-2026-0649, -0650 and
-  -0659). The recorder did not use the features behind them.
+- Security: the recorder no longer includes an older `rustls-webpki` (0.102.8),
+  which came with its MQTT library; only the newer version remains. NeuroWatch
+  did not check certificates with it: TLS connections, MQTT included, already
+  used the newer version.
+- Security: updates `serde_json`, which reads NeuroWatch's settings and
+  messages, to 1.0.157.
 - **Failover recording folder.** Recording can continue when the recording
   drive fails. **Settings → Recording → Failover Folder** (or
   `neurowatch storage failover PATH` on a headless recorder) names a second
@@ -49,6 +137,12 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 - Docs: a new page, [ONVIF in NeuroWatch](docs/onvif.md), lists every ONVIF
   operation NeuroWatch uses and what for, and starts a tested camera list (empty
   for now); a new **Camera report** issue form collects test results for it.
+- Docs: a new page, [Encryption in NeuroWatch](docs/encryption.md), says which
+  connections are encrypted (cameras, the desktop app, NeuroWatch Cloud, Cloud
+  Backup, MQTT, alerts and plugins), what NeuroWatch Cloud can read, what
+  NeuroWatch stores on your computer and how each file is protected, and how
+  to protect recordings with disk encryption (BitLocker, LUKS or encrypted
+  network storage), as NeuroWatch does not encrypt them itself.
 - **MQTT: trust a broker's own certificate.** **Settings → Home Assistant**
   can now trust a broker that has its own certificate authority or a
   self-signed certificate, such as a typical Home Assistant Mosquitto broker:
@@ -63,11 +157,11 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 - **Local connection token on every request (Windows).** The desktop app, the
   tray and the `neurowatch` commands talk to the recorder over a local
   connection. On Windows that connection now requires this user's local
-  connection token for every request (before, only for the cloud methods): a
-  request without it is refused before any of the recorder's methods runs, so
-  its cameras and settings are served only to apps running as your
-  Windows account. NeuroWatch's own apps already send it, so nothing changes
-  for them. Scripts of your own that talk to `127.0.0.1:7676` must send the
+  connection token for every request: a request without it is refused before
+  any of the recorder's methods runs, so its cameras and settings are served
+  only to apps running as your Windows account. NeuroWatch's own apps
+  already send it, so nothing changes for them. Scripts of your own that talk
+  to `127.0.0.1:7676` must send the
   token from `%LOCALAPPDATA%\neurowatch\ipc-token-127.0.0.1-7676` as `"auth"`
   with each request; it changes each time the recorder starts, and the file
   is readable only by your Windows account (on Linux `0600`). The same rule
@@ -124,14 +218,12 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   this computer; choosing one fills in its address. A camera already added shows
   as "(already added)" and cannot be chosen twice. As before, a USB camera takes
   no username or password. The web portal cannot list or add them.
-- **Windows: groundwork for USB cameras.** A USB camera on Windows is read
+- **Windows: USB cameras.** A USB camera on Windows is read
   through Media Foundation, with an address of the form
-  `mfvideo:<device path>`, which the list above fills in. This is not yet tested
-  on Windows, so USB cameras are still listed as not supported there. On other
+  `mfvideo:<device path>`, which the list above fills in. It is shown live
+  and recorded like a USB camera on Linux. On other
   systems such an address is refused with a clear message instead of being
   tried as a network stream.
-Two-step sign-in for local accounts.
-
 - **Two-step sign-in.** A user of a recorder with local accounts can ask for
   a code from an authenticator app after their password: **≡ → Two-Step
   Sign-In…**, scan the QR code (or type the key), enter the code it shows.

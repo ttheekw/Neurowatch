@@ -357,11 +357,22 @@ pub fn list(
 pub fn recording_starts(
     conn: &Connection,
 ) -> rusqlite::Result<std::collections::HashMap<String, i64>> {
-    let mut query = conn.prepare(
-        "SELECT camera_id,MIN(start_ts) FROM segments WHERE local_deleted=0 GROUP BY camera_id",
+    // From camera to camera through the index: grouping read every row.
+    let mut cameras = conn.prepare(
+        "WITH RECURSIVE cameras(id) AS (
+             SELECT MIN(camera_id) FROM segments
+             UNION ALL
+             SELECT (SELECT MIN(camera_id) FROM segments WHERE camera_id>cameras.id)
+             FROM cameras WHERE cameras.id IS NOT NULL)
+         SELECT id,(SELECT start_ts FROM segments WHERE camera_id=cameras.id AND local_deleted=0
+                    ORDER BY start_ts LIMIT 1) FROM cameras WHERE id IS NOT NULL",
     )?;
-    let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    rows.collect()
+    let rows = cameras.query_map([], |row| Ok((row.get(0)?, row.get::<_, Option<i64>>(1)?)))?;
+    rows.filter_map(|row| match row {
+        Ok((camera, start)) => start.map(|start| Ok((camera, start))),
+        Err(error) => Some(Err(error)),
+    })
+    .collect()
 }
 
 #[cfg(test)]

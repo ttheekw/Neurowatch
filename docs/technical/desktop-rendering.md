@@ -24,6 +24,8 @@ flowchart LR
 
 Each camera shown on the desktop has a ring at `/dev/shm/neurowatch_<camera>`, and each playback session one at `/dev/shm/neurowatch_pb_<session>`. On Windows they are named, pagefile-backed sections (`Local\neurowatch_<camera>`); the kernel reference-counts them, so a restarted pipeline reuses the same section.
 
+A ring has room for eight 4K pictures (about 200 MB), but a slot is given memory only as far as its pictures reach: `fallocate` on Linux, so a full `/dev/shm` is an error rather than a killed process, and committing part of a reserved section on Windows. With no memory left, a camera goes on with the slots it has, or shows no picture; recording is not affected.
+
 A ring is a 64-byte header, an atomic write index and eight fixed-size slots. A slot holds width, height, byte length and the picture. The writer maps the GStreamer video frame and packs its rows and planes, with their real strides, straight into the slot, without an intermediate buffer.
 
 > **Trade-off: Copies that remain.** This is not free. The decoded picture is copied into the ring, the reader copies the bytes out before handing them to Qt, and a hardware decoder's output is copied out of GPU memory first. What the ring avoids is serialising pictures over JSON-RPC and converting colour in Python.

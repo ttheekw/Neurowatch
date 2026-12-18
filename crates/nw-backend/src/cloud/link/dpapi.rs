@@ -102,6 +102,35 @@ mod tests {
         assert_eq!(unprotect(&sealed).unwrap(), secret);
     }
 
+    /// Settings → Startup → "Also connect to NeuroWatch Cloud before sign-in"
+    /// locks the key file to the computer (`neurowatch.cloud.key_lock`, with a
+    /// description): the recorder opens it the same way.
+    #[test]
+    fn a_secret_locked_to_the_computer_by_the_app_is_opened_too() {
+        use windows_sys::Win32::Security::Cryptography::CRYPTPROTECT_LOCAL_MACHINE;
+
+        let secret = [9u8; 32];
+        let description: Vec<u16> = "NeuroWatch cloud node key (this computer)\0"
+            .encode_utf16()
+            .collect();
+        let (input, entropy) = (blob(&secret), blob(ENTROPY));
+        let mut output = empty();
+        // SAFETY: as in `protect`; the description is NUL-terminated and live.
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                description.as_ptr(),
+                &entropy,
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE,
+                &mut output,
+            )
+        };
+        assert_ne!(ok, 0);
+        assert_eq!(unprotect(&take(output)).unwrap(), secret);
+    }
+
     #[test]
     fn tampered_or_foreign_data_is_refused() {
         let mut sealed = protect(&[1u8; 32]).unwrap();

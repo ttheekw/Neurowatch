@@ -20,7 +20,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
-mod windows_acl;
+pub(crate) mod windows_acl;
 
 /// Where the token for TCP address `addr` (`host:port`) is kept.
 pub fn path_for(addr: &str) -> Option<PathBuf> {
