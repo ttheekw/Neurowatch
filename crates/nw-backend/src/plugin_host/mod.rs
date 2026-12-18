@@ -19,6 +19,10 @@ mod hosted_health;
 pub mod lag;
 pub(crate) mod legacy_motion;
 pub mod overlays;
+// Building blocks for approving NeuroWatch's own plugins automatically; no
+// existing path calls them yet.
+#[allow(dead_code)]
+pub(crate) mod provenance;
 mod pump;
 mod session;
 #[cfg(all(test, unix))]

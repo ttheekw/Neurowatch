@@ -1514,6 +1514,59 @@ fn stream_fingerprint(camera: &CameraConfig) -> String {
 /// licence credential, camera attachment or media is sent by discovery.
 pub(super) fn inspect(address: &Address) -> Result<Manifest, String> {
     let conn = Conn::connect(address).map_err(|error| error.to_string())?;
+    inspect_conn(conn)
+}
+
+/// What [`inspect_local`] learned over one connection: the verified manifest,
+/// and the process at the other end of that same connection (or why it could
+/// not be told).
+#[cfg_attr(not(test), allow(dead_code))] // used by automatic approval, next
+pub(crate) struct LocalInspection {
+    pub manifest: Manifest,
+    pub peer: Result<super::provenance::PeerProcess, String>,
+}
+
+/// As [`inspect`], for a plugin on this computer only (`unix:` or `pipe:`):
+/// connects once, reads which process is at the other end of that connection
+/// before the hello, then does the signed hello over the same connection and
+/// checks the process is still the same one. Nothing else is sent.
+#[cfg_attr(not(test), allow(dead_code))] // used by automatic approval, next
+pub(crate) fn inspect_local(address: &Address) -> Result<LocalInspection, String> {
+    if !matches!(address, Address::Unix(_) | Address::Pipe(_)) {
+        return Err(
+            "Only a plugin on this computer (unix: or pipe:) can be checked this way".into(),
+        );
+    }
+    let conn = Conn::connect(address).map_err(|error| match address {
+        // Another user's pipe, or a pipe server whose process this user may
+        // not open: Windows refuses either.
+        Address::Pipe(_) if error.kind() == io::ErrorKind::PermissionDenied => {
+            format!("{} ({error})", super::provenance::OTHER_USER)
+        }
+        _ => error.to_string(),
+    })?;
+    inspect_local_conn(conn)
+}
+
+/// Takes the connection, not an address: the peer check and the hello can
+/// only be about this one connection.
+#[cfg_attr(not(test), allow(dead_code))] // used by automatic approval, next
+fn inspect_local_conn(conn: Conn) -> Result<LocalInspection, String> {
+    let read = match &conn {
+        #[cfg(unix)]
+        Conn::Unix(stream) => super::provenance::read_unix_peer(stream),
+        #[cfg(windows)]
+        Conn::Pipe(pipe) => super::provenance::read_pipe_peer(pipe),
+        _ => return Err("Not a connection to a plugin on this computer".into()),
+    };
+    let manifest = inspect_conn(conn)?;
+    // The process that answered the hello is still the one read before it.
+    let peer = read.and_then(|(peer, pin)| pin.still_same().map(|()| peer));
+    Ok(LocalInspection { manifest, peer })
+}
+
+/// The signed hello over an open connection; see [`inspect`].
+fn inspect_conn(conn: Conn) -> Result<Manifest, String> {
     let shutdown = conn.try_clone().map_err(|error| error.to_string())?;
     let (done, wait) = mpsc::channel();
     let guard = std::thread::spawn(move || {
