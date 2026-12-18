@@ -28,6 +28,14 @@ nw-analytics-sdk = { workspace = true }
 nw-backup-protocol = { workspace = true }
 nw-service-protocol = { workspace = true }
 nw-backup-client = { workspace = true }
+# NeuroWatch's own plugins installed from their signed GitHub releases
+# (plugin_host/official): the signature check, the Linux archive's gzip (the
+# archive itself is read by official/untar.rs), and the computer's own trusted
+# certificates beside the built-in ones (proxies that inspect HTTPS). Both
+# crates are already in the recorder's dependency tree.
+nw-release-verify  = { workspace = true }
+flate2             = "1"
+rustls-native-certs = "0.8"
 
 tokio              = { workspace = true }
 serde              = { workspace = true }

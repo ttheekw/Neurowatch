@@ -200,7 +200,9 @@ def _plugin_step(inputs: Inputs) -> Step:
         key="plugin",
         title="Add a plugin",
         detail=(
-            f"Analysing {_cameras(count)}" if count else "Motion or object detection on cameras."
+            f"Analysing {_cameras(count)}"
+            if count
+            else "Install Motion or object detection with one click."
         ),
         done=count > 0,
         required=False,

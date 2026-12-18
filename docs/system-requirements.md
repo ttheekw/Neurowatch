@@ -6,7 +6,7 @@ Building from source has different requirements (see "For developers" in the REA
 
 How many cameras a machine can take depends on the cameras and on what is shown on screen; [Sizing a recorder](sizing.md) explains how to plan one from measured runs.
 
-USB cameras: Linux only (V4L2). Not supported on Windows.
+USB cameras: supported on Linux (V4L2) and Windows (Media Foundation).
 
 The Linux minimums come from the build machine (see [How the minimums are
 set](#how-the-minimums-are-set)). "Tested in CI" means the release workflow

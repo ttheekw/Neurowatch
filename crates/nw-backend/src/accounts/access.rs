@@ -366,6 +366,20 @@ mod tests {
     }
 
     #[test]
+    fn enabling_neurowatchs_own_plugins_needs_an_admin() {
+        // It adds and approves plugins: admin, by the unlisted-method rule.
+        for method in [
+            "plugins.official.list",
+            "plugins.official.run",
+            "plugins.official.job",
+            "plugins.official.cancel",
+        ] {
+            assert_eq!(required_role(method), Role::Admin, "{method}");
+            assert!(!open(method), "{method}");
+        }
+    }
+
+    #[test]
     fn the_cloud_key_handover_needs_no_sign_in_but_other_cloud_methods_keep_their_rule() {
         // It carries its own proof of the caller's OS account.
         assert!(open("cloud.key_handover"));

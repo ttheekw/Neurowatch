@@ -7,13 +7,13 @@ Recording keeps exactly what the camera sent. A local SQLite index finds it agai
 <a id="segments"></a>
 ## Segmented Matroska, as the camera sent it
 
-The recording subscriber starts each run at a keyframe and pushes units into `splitmuxsink` with `matroskamux`, which cuts the run into segment files and finishes each one in the background. Timestamps are rebased to the run, with presentation and decoding times kept apart for B-frames. Nothing is transcoded: H.264 and H.265 stay as they are, MJPEG over HTTP is stored as JPEG, and a V4L2 device, which gives no compressed video, cannot be recorded.
+The recording subscriber starts each run at a keyframe and pushes units into `splitmuxsink` with `matroskamux`, which cuts the run into segment files and finishes each one in the background. Timestamps are rebased to the run, with presentation and decoding times kept apart for B-frames. Video from a network camera or a file is not transcoded: H.264 and H.265 stay as they are and MJPEG over HTTP is stored as JPEG. While a USB camera's recording is on, its pictures are encoded once, as H.264, with a hardware encoder (VA-API, NVENC, Quick Sync, Media Foundation or V4L2, never a software one; on some Windows PCs Media Foundation's `mfh264enc` may run on the CPU), and that is what is recorded. Without an encoder that works, the camera is still shown live and its recording reports that a hardware H.264 encoder is needed.
 
 Files are named `{camera}_{run start ms}_{sequence}_{fragment}.mkv`. The run's start is the arrival time of its first keyframe less that picture's presentation lead, so the index can turn every picture's timestamp into wall-clock time exactly.
 
 Sound is recorded when the camera describes a track Matroska can keep (AAC, G.711, Opus or PCM) and its first sound arrives within 1.5 seconds of the picture. A lost connection or a change of format ends the run, its last segment is finished, and the next run starts with the new stream.
 
-> **Why.** Keeping the camera's own bitstream means recordings keep the camera's quality, the recorder needs no encoder, and recording a camera costs a parse and a disk write rather than a decode. Short segments bound what one damaged file can lose and let retention delete whole files.
+> **Why.** Keeping the camera's own bitstream means recordings keep the camera's quality, a camera that sends compressed video needs no encoder, and recording it costs a parse and a disk write rather than a decode. Short segments bound what one damaged file can lose and let retention delete whole files.
 
 <a id="index"></a>
 ## The SQLite index

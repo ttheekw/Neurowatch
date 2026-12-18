@@ -17,3 +17,7 @@ tests/fixtures/signed-export/** -filter -diff -merge -text
 *.md     text eol=lf
 *.sh     text eol=lf
 *.yml    text eol=lf
+# Signed release files and the pinned Sigstore trust root: signatures cover
+# their exact bytes, so no checkout may change their line endings.
+crates/nw-release-verify/tests/fixtures/** -text
+crates/nw-release-verify/trust/** -text
