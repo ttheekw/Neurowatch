@@ -38,7 +38,9 @@ sha2               = "0.10"
 hmac               = "0.12"
 subtle             = "2"
 getrandom          = "0.2"
-# Verify-only node signatures. Pinned to 2.1.x for the workspace Rust 1.75 MSRV.
+# Verify-only node signatures. The exact version every workspace crate pins,
+# so the lock file holds one ed25519-dalek. The supported Rust is the
+# workspace's `rust-version` (root Cargo.toml).
 ed25519-dalek      = { version = "=3.0.0", default-features = false, features = ["alloc"] }
 livekit-api        = { version = "0.8.0", default-features = false, features = ["access-token"] }
 

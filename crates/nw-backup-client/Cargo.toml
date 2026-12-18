@@ -31,5 +31,7 @@ getrandom     = { version = "0.2", features = ["std"] }
 
 [dev-dependencies]
 tempfile = "3"
+# The customer's public key from a test secret (the version the protocol uses).
+curve25519-dalek = "5.1"
 # A throwaway certificate for the tests' stand-in ingest (tests/session.rs).
 rcgen    = "0.13"
