@@ -170,10 +170,10 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   this computer; choosing one fills in its address. A camera already added shows
   as "(already added)" and cannot be chosen twice. As before, a USB camera takes
   no username or password. The web portal cannot list or add them.
-- **Windows: groundwork for USB cameras.** A USB camera on Windows is read
+- **Windows: USB cameras.** A USB camera on Windows is read
   through Media Foundation, with an address of the form
-  `mfvideo:<device path>`, which the list above fills in. This is not yet tested
-  on Windows, so USB cameras are still listed as not supported there. On other
+  `mfvideo:<device path>`, which the list above fills in. It is shown live
+  and recorded like a USB camera on Linux. On other
   systems such an address is refused with a clear message instead of being
   tried as a network stream.
 - **Two-step sign-in.** A user of a recorder with local accounts can ask for

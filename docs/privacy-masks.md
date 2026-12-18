@@ -102,7 +102,7 @@ to the unmasked picture.
 
 Masks need a camera stream that NeuroWatch receives once and shares: RTSP,
 RTMP, MJPEG over HTTP, or a video file. A local video device (a USB camera,
-`/dev/video*`) cannot have masks. Saving masks on one is refused.
+`/dev/video*` on Linux or `mfvideo:` on Windows) cannot have masks. Saving masks on one is refused.
 
 `NW_STREAM_HUB=0` turns off shared connections for testing. It does not apply
 to masked cameras, which always use their shared, masked connection.
