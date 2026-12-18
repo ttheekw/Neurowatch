@@ -42,7 +42,10 @@ plugin, at the top of the list. The buttons are **Install and Enable** (nothing 
 installed) and **Uninstall…**. Admin RPC: `plugins.official.list`, `plugins.official.run {plugin,
 action: enable|install|update|uninstall}` → `{job}`, `plugins.official.job`, `plugins.official.cancel`
 and `plugins.official.check_update`. The recorder runs one such job at a time; each install, update
-and uninstall is written to the audit log as the user who started it. The portal cannot start them.
+and uninstall is written to the audit log as the user who started it. Through NeuroWatch Cloud the
+recorder accepts these five methods only end-to-end encrypted and only from an owner or admin of the
+recorder, as the cloud names them (never as the browser claims); each passes on only its own fields,
+and the audit log names that portal user.
 Published for Windows x86_64 and Linux x86_64/arm64; other systems show why not.
 
 **Enable** starts an installed copy that is not running (Linux: the package's systemd user unit,
