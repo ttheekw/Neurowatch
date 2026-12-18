@@ -121,7 +121,10 @@ def test_link_rejects_bad_input_before_any_rpc():
     assert backend.calls == []
     assert "not an enrollment code" in said[0]
     assert "starting 'CODE'" in said[0]
-    assert "Create enrollment" in said[0]
+    # Where to get a code, in the project README's words for the portal.
+    assert "one-time enrollment code on the Recorders page of NeuroWatch Cloud" in said[0]
+    assert "Nodes" not in said[0]
+    assert "Create enrollment" not in said[0]
 
     # A real-looking code with a bad ID never has its secret token echoed.
     said.clear()
@@ -239,6 +242,16 @@ def test_cloud_link_command(monkeypatch):
 
     assert headless.main(["cloud", "link", CODE, "--name", "Lab"], out=io.StringIO()) == 0
     assert backend.calls == ["cloud.status", "cloud.begin"]
+
+
+def test_cloud_link_help_names_the_recorders_page(capsys):
+    with pytest.raises(SystemExit):
+        headless._parser().parse_args(["cloud", "link", "--help"])
+    text = " ".join(capsys.readouterr().out.split())  # argparse wraps the help
+
+    assert "one-time enrollment code from the Recorders page of NeuroWatch Cloud" in text
+    assert "Nodes" not in text
+    assert "Create enrollment" not in text
 
 
 def test_unlink_needs_confirmation(monkeypatch):

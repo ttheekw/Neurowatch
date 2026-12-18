@@ -113,6 +113,25 @@ impl Pipe {
         self.0.closed.store(true, Ordering::Release);
         self.0.wake.notify_waiters();
     }
+    /// The process id of the pipe's server, on a client end. The pipe holds a
+    /// handle to that process for its whole life, so the id cannot be given to
+    /// another process while this pipe exists.
+    pub fn server_process_id(&self) -> io::Result<u32> {
+        if !matches!(self.0.pipe, Io::Client(_)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "only the client end of a pipe has a server process",
+            ));
+        }
+        let mut pid = 0;
+        // SAFETY: the pipe handle is open for the life of `self`, and `pid`
+        // is a valid place for the id.
+        let ok = unsafe { GetNamedPipeServerProcessId(self.0.pipe.handle(), &mut pid) };
+        if ok == 0 || pid == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(pid)
+    }
     /// The number is a handle in the peer process, never an untrusted handle
     /// in this process. Request only read rights when duplicating it.
     pub fn descriptor(&self, number: u64) -> io::Result<File> {

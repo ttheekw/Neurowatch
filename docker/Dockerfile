@@ -22,14 +22,23 @@ COPY neurowatch.deb /tmp/neurowatch.deb
 # The package declares its runtime libraries; GStreamer comes from its bundle.
 # VA-API drivers (Intel's media driver exists for x86_64 only) let GPU
 # decoding work with --device /dev/dri; tini forwards signals to the entrypoint.
+# tzdata lets TZ (e.g. -e TZ=Asia/Tokyo; Unraid passes its own) set the
+# recorder's time zone: recording folder dates, recording schedules, the times
+# the commands print (the backend's log stays UTC, "Z"). Its /etc/localtime
+# (Etc/UTC) is removed: without TZ glibc uses UTC all the same, and the cloud
+# inventory (inventory.rs system_timezone), which reads /etc/localtime and not
+# TZ, keeps reporting no zone rather than a wrong Etc/UTC beside a TZ.
 RUN set -eux; \
     extra=""; \
     if [ "$(dpkg --print-architecture)" = amd64 ]; then extra="intel-media-va-driver"; fi; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-        /tmp/neurowatch.deb ca-certificates tini mesa-va-drivers $extra; \
+        /tmp/neurowatch.deb ca-certificates tini tzdata mesa-va-drivers $extra; \
     rm -rf /var/lib/apt/lists/* /tmp/neurowatch.deb; \
-    test -x /opt/neurowatch/bin/nw-backend
+    rm -f /etc/localtime /etc/timezone; \
+    test -x /opt/neurowatch/bin/nw-backend; \
+    test -e /usr/share/zoneinfo/Europe/Berlin; \
+    [ "$(TZ=Asia/Tokyo date +%z)" = +0900 ]
 
 # uid 1000 is the usual first desktop account; `scripts/docker.sh` runs the
 # container as the calling user (--user) so files in the volumes stay theirs.

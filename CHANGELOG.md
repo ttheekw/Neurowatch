@@ -7,6 +7,38 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Set up motion and object detection with one click.** The **Plugins** page
+  now shows NeuroWatch Motion and NeuroWatch Detect to administrators. **Install
+  and Enable** downloads the plugin's latest release from GitHub, checks it
+  against the checksums its release workflow signed, installs it for your
+  account, starts it, adds it and approves it. A copy you installed yourself
+  gets **Enable**, which adds and approves it. NeuroWatch approves a plugin
+  automatically only when every check passes: the plugin answers at its usual
+  address on this computer, is a copy installed here and run by your account, is
+  at least the first version with signed releases, and asks for nothing more
+  than it needs. Otherwise it is added and waits for you to approve it, with the
+  reason. For a copy NeuroWatch installed, **Check for Update**, **Update**,
+  **Reinstall** and **Uninstall…** are on its card too. Once you have plugins,
+  the two show as a compact row at the top of the list. NeuroWatch goes online
+  for this only when you click. Linux needs a systemd user session. Installing a
+  plugin yourself and adding it with **Add Plugin…** works as before.
+- **Unraid template.** `packaging/unraid/neurowatch.xml` runs the headless
+  recorder on Unraid as `nobody:users`, with no Linux capabilities, host
+  networking and two folders (settings and recordings); its WebUI link opens
+  NeuroWatch Cloud. `packaging/unraid/README.md` explains how to add the
+  template, link the recorder to NeuroWatch Cloud from the Unraid terminal and
+  decode on an Intel or AMD graphics card.
+- **Docker: the time zone follows `TZ`.** The container images now carry the
+  time zone data, so `-e TZ=Asia/Tokyo` (or the time zone Unraid passes) sets
+  the recorder's time zone: recording schedules, the dates of the recording
+  folders, the names and time stamps of exported videos, the times in alert
+  messages and the times its commands print. Before, the containers always ran
+  on UTC. Without `TZ` they still do. A container that already passed `TZ`
+  (as Unraid does) names new recording folders by the local date and runs its
+  recording schedules on local time from this update on; recordings made so
+  far stay where they are.
+- **The headless `cloud link` command** now says where to get an enrollment
+  code in NeuroWatch Cloud's words: the **Recorders** page.
 - **Watch a USB camera live in the web portal.** A USB camera that is being
   recorded can now be watched in the browser, like any other camera: NeuroWatch
   sends the H.264 video it already makes for the recording. A USB camera that is
@@ -71,13 +103,12 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   its cameras did not record again until the recorder was restarted. With a
   failover folder, recording stayed there. Now the drive is checked again once
   it answers, and recording there resumes by itself.
-- Security: the recorder no longer includes an old `rustls-webpki` (0.102.8)
-  with known vulnerabilities, which came with its MQTT library. NeuroWatch did
-  not check certificates with it: TLS connections, MQTT included, already used a
-  fixed version.
-- Security: `serde_json` 1.0.157, which reads NeuroWatch's settings and
-  messages, fixes three known vulnerabilities (RUSTSEC-2026-0649, -0650 and
-  -0659). The recorder did not use the features behind them.
+- Security: the recorder no longer includes an older `rustls-webpki` (0.102.8),
+  which came with its MQTT library; only the newer version remains. NeuroWatch
+  did not check certificates with it: TLS connections, MQTT included, already
+  used the newer version.
+- Security: updates `serde_json`, which reads NeuroWatch's settings and
+  messages, to 1.0.157.
 - **Failover recording folder.** Recording can continue when the recording
   drive fails. **Settings → Recording → Failover Folder** (or
   `neurowatch storage failover PATH` on a headless recorder) names a second
@@ -90,6 +121,12 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 - Docs: a new page, [ONVIF in NeuroWatch](docs/onvif.md), lists every ONVIF
   operation NeuroWatch uses and what for, and starts a tested camera list (empty
   for now); a new **Camera report** issue form collects test results for it.
+- Docs: a new page, [Encryption in NeuroWatch](docs/encryption.md), says which
+  connections are encrypted (cameras, the desktop app, NeuroWatch Cloud, Cloud
+  Backup, MQTT, alerts and plugins), what NeuroWatch Cloud can read, what
+  NeuroWatch stores on your computer and how each file is protected, and how
+  to protect recordings with disk encryption (BitLocker, LUKS or encrypted
+  network storage), as NeuroWatch does not encrypt them itself.
 - **MQTT: trust a broker's own certificate.** **Settings → Home Assistant**
   can now trust a broker that has its own certificate authority or a
   self-signed certificate, such as a typical Home Assistant Mosquitto broker:
@@ -104,11 +141,11 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 - **Local connection token on every request (Windows).** The desktop app, the
   tray and the `neurowatch` commands talk to the recorder over a local
   connection. On Windows that connection now requires this user's local
-  connection token for every request (before, only for the cloud methods): a
-  request without it is refused before any of the recorder's methods runs, so
-  its cameras and settings are served only to apps running as your
-  Windows account. NeuroWatch's own apps already send it, so nothing changes
-  for them. Scripts of your own that talk to `127.0.0.1:7676` must send the
+  connection token for every request: a request without it is refused before
+  any of the recorder's methods runs, so its cameras and settings are served
+  only to apps running as your Windows account. NeuroWatch's own apps
+  already send it, so nothing changes for them. Scripts of your own that talk
+  to `127.0.0.1:7676` must send the
   token from `%LOCALAPPDATA%\neurowatch\ipc-token-127.0.0.1-7676` as `"auth"`
   with each request; it changes each time the recorder starts, and the file
   is readable only by your Windows account (on Linux `0600`). The same rule
@@ -165,14 +202,12 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   this computer; choosing one fills in its address. A camera already added shows
   as "(already added)" and cannot be chosen twice. As before, a USB camera takes
   no username or password. The web portal cannot list or add them.
-- **Windows: groundwork for USB cameras.** A USB camera on Windows is read
+- **Windows: USB cameras.** A USB camera on Windows is read
   through Media Foundation, with an address of the form
-  `mfvideo:<device path>`, which the list above fills in. This is not yet tested
-  on Windows, so USB cameras are still listed as not supported there. On other
+  `mfvideo:<device path>`, which the list above fills in. It is shown live
+  and recorded like a USB camera on Linux. On other
   systems such an address is refused with a clear message instead of being
   tried as a network stream.
-Two-step sign-in for local accounts.
-
 - **Two-step sign-in.** A user of a recorder with local accounts can ask for
   a code from an authenticator app after their password: **≡ → Two-Step
   Sign-In…**, scan the QR code (or type the key), enter the code it shows.
