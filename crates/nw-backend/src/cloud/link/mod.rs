@@ -36,6 +36,7 @@ pub const DIAGNOSTICS_REPORT_OPERATION: &str = "diagnostics_report";
 
 pub mod backup;
 mod clock;
+pub mod device_trust;
 mod diagnostics;
 #[cfg(windows)]
 mod dpapi;

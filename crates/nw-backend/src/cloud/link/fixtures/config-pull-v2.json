@@ -1,0 +1,140 @@
+{
+  "description": "Signed configuration pull proof with device_trust {rn, sealing, head}. signature = Ed25519(IK, the proof without signature, as compact JSON with keys in byte order). The relay keeps device_trust and hands it to browsers; browsers check both statements against the identity key they paired with. head.list is the list id operations must name. protocol_version stays 1: it is the link protocol's number, and the signature covers device_trust.",
+  "ik_public": "_RckOFqgx1tk-3jNYC-h2ZH96_drE8WO1wLqyDXp9hg",
+  "list_id": "HBwcHBwcHBwcHBwcHBwcHA",
+  "min_gen": 3,
+  "negatives": [
+    {
+      "name": "rn_changed",
+      "proof": {
+        "audience": "neurowatch-cloud-node",
+        "auth_epoch": 1,
+        "challenge": "Y29uZmlnLXB1bGwtY2hhbGxlbmdl",
+        "device_trust": {
+          "head": {
+            "head": "r7liQSjWFBt6ww2MPG0K35oHqfTMTuhmYg19iCQRUSg",
+            "list": "HBwcHBwcHBwcHBwcHBwcHA",
+            "seq": 1,
+            "sig": "bZSe7zi0KXiwoOAiZttMKcGSC-1NBzOH57-CHtSqr9BDVoexbu4kViK0bQBBVCT2RcxMD7_jsdNJzD_D8DenCQ",
+            "signed_at": 1790000000
+          },
+          "rn": "CQkJCQkJCQkJCQkJCQkJCQ",
+          "sealing": {
+            "gen": 3,
+            "node": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+            "not_after": 1797776000,
+            "not_before": 1790000000,
+            "seal_pub": "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM",
+            "sig": "iTwwUOghHE5wa3rgzf8zrmFgnhS579oZVSdExfWvFi-pd-9BNAWfyGDmHfxQUZQcsxeuS5iZKRzMJhbQ2jS5DA",
+            "v": 1
+          }
+        },
+        "expires_at": "2026-09-21T14:14:20Z",
+        "issued_at": "2026-09-21T14:13:20Z",
+        "node_id": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+        "protocol_version": 1,
+        "signature": "MTlx86PAi4rOKylTpM69WlIhFBlzlH_gVBZqNIJWgI46sOKMm0EVxqQefPVd1MzIDJjtikLGxx_gfP7tm_T5Ag",
+        "tenant_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+      }
+    },
+    {
+      "name": "head_replaced",
+      "proof": {
+        "audience": "neurowatch-cloud-node",
+        "auth_epoch": 1,
+        "challenge": "Y29uZmlnLXB1bGwtY2hhbGxlbmdl",
+        "device_trust": {
+          "head": {
+            "head": "Zyb3EHSAb2O3Focc9m5dTAKKdKgx3FOe4Dd9RVn3vhI",
+            "list": "HBwcHBwcHBwcHBwcHBwcHA",
+            "seq": 0,
+            "sig": "GmlJj_TtGUXn3FFHM7UUNLwa5nCYjt7PKNSaGjgsBW-VPJ9wNSoU3AiSkAwfKVAgvwHDePpi0f9QhqcTNXZeDQ",
+            "signed_at": 1790000000
+          },
+          "rn": "BwcHBwcHBwcHBwcHBwcHBw",
+          "sealing": {
+            "gen": 3,
+            "node": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+            "not_after": 1797776000,
+            "not_before": 1790000000,
+            "seal_pub": "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM",
+            "sig": "iTwwUOghHE5wa3rgzf8zrmFgnhS579oZVSdExfWvFi-pd-9BNAWfyGDmHfxQUZQcsxeuS5iZKRzMJhbQ2jS5DA",
+            "v": 1
+          }
+        },
+        "expires_at": "2026-09-21T14:14:20Z",
+        "issued_at": "2026-09-21T14:13:20Z",
+        "node_id": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+        "protocol_version": 1,
+        "signature": "MTlx86PAi4rOKylTpM69WlIhFBlzlH_gVBZqNIJWgI46sOKMm0EVxqQefPVd1MzIDJjtikLGxx_gfP7tm_T5Ag",
+        "tenant_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+      }
+    },
+    {
+      "name": "head_of_an_earlier_list",
+      "proof": {
+        "audience": "neurowatch-cloud-node",
+        "auth_epoch": 1,
+        "challenge": "Y29uZmlnLXB1bGwtY2hhbGxlbmdl",
+        "device_trust": {
+          "head": {
+            "head": "S85TjFkhPoOtCTrE0htZA0zfFS4RYRaIE_G204OjGvk",
+            "list": "GxsbGxsbGxsbGxsbGxsbGw",
+            "seq": 0,
+            "sig": "E0jA6OMRnoY0KJIGtA9mi-gGhBmvkmful3hfmtpN6TX0iJDfSgCpk9Qx0WioXoVCHU0aAap1FSN9mbKMtjwUBA",
+            "signed_at": 1790000000
+          },
+          "rn": "BwcHBwcHBwcHBwcHBwcHBw",
+          "sealing": {
+            "gen": 3,
+            "node": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+            "not_after": 1797776000,
+            "not_before": 1790000000,
+            "seal_pub": "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM",
+            "sig": "iTwwUOghHE5wa3rgzf8zrmFgnhS579oZVSdExfWvFi-pd-9BNAWfyGDmHfxQUZQcsxeuS5iZKRzMJhbQ2jS5DA",
+            "v": 1
+          }
+        },
+        "expires_at": "2026-09-21T14:14:20Z",
+        "issued_at": "2026-09-21T14:13:20Z",
+        "node_id": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+        "protocol_version": 1,
+        "signature": "MTlx86PAi4rOKylTpM69WlIhFBlzlH_gVBZqNIJWgI46sOKMm0EVxqQefPVd1MzIDJjtikLGxx_gfP7tm_T5Ag",
+        "tenant_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+      }
+    }
+  ],
+  "node_id": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+  "now": 1790000000,
+  "proof": {
+    "audience": "neurowatch-cloud-node",
+    "auth_epoch": 1,
+    "challenge": "Y29uZmlnLXB1bGwtY2hhbGxlbmdl",
+    "device_trust": {
+      "head": {
+        "head": "r7liQSjWFBt6ww2MPG0K35oHqfTMTuhmYg19iCQRUSg",
+        "list": "HBwcHBwcHBwcHBwcHBwcHA",
+        "seq": 1,
+        "sig": "bZSe7zi0KXiwoOAiZttMKcGSC-1NBzOH57-CHtSqr9BDVoexbu4kViK0bQBBVCT2RcxMD7_jsdNJzD_D8DenCQ",
+        "signed_at": 1790000000
+      },
+      "rn": "BwcHBwcHBwcHBwcHBwcHBw",
+      "sealing": {
+        "gen": 3,
+        "node": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+        "not_after": 1797776000,
+        "not_before": 1790000000,
+        "seal_pub": "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM",
+        "sig": "iTwwUOghHE5wa3rgzf8zrmFgnhS579oZVSdExfWvFi-pd-9BNAWfyGDmHfxQUZQcsxeuS5iZKRzMJhbQ2jS5DA",
+        "v": 1
+      }
+    },
+    "expires_at": "2026-09-21T14:14:20Z",
+    "issued_at": "2026-09-21T14:13:20Z",
+    "node_id": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+    "protocol_version": 1,
+    "signature": "MTlx86PAi4rOKylTpM69WlIhFBlzlH_gVBZqNIJWgI46sOKMm0EVxqQefPVd1MzIDJjtikLGxx_gfP7tm_T5Ag",
+    "tenant_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+  },
+  "signed_text": "{\"audience\":\"neurowatch-cloud-node\",\"auth_epoch\":1,\"challenge\":\"Y29uZmlnLXB1bGwtY2hhbGxlbmdl\",\"device_trust\":{\"head\":{\"head\":\"r7liQSjWFBt6ww2MPG0K35oHqfTMTuhmYg19iCQRUSg\",\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"seq\":1,\"sig\":\"bZSe7zi0KXiwoOAiZttMKcGSC-1NBzOH57-CHtSqr9BDVoexbu4kViK0bQBBVCT2RcxMD7_jsdNJzD_D8DenCQ\",\"signed_at\":1790000000},\"rn\":\"BwcHBwcHBwcHBwcHBwcHBw\",\"sealing\":{\"gen\":3,\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"not_after\":1797776000,\"not_before\":1790000000,\"seal_pub\":\"e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM\",\"sig\":\"iTwwUOghHE5wa3rgzf8zrmFgnhS579oZVSdExfWvFi-pd-9BNAWfyGDmHfxQUZQcsxeuS5iZKRzMJhbQ2jS5DA\",\"v\":1}},\"expires_at\":\"2026-09-21T14:14:20Z\",\"issued_at\":\"2026-09-21T14:13:20Z\",\"node_id\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"protocol_version\":1,\"tenant_id\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\"}"
+}

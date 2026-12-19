@@ -1,0 +1,145 @@
+{
+  "accepted_forms": [
+    "hwx521y2ksj1vd90",
+    "HWX5 21Y2 KSJ1 VD90",
+    "hwx5-21y2-ksj1-vd90"
+  ],
+  "code": "HWX5-21Y2-KSJ1-VD90",
+  "compact": "HWX521Y2KSJ1VD90",
+  "confirm": "Y_sUciuCfjDUyN8NbKVNsYm0tyHLhZbMR300UpLn_IU",
+  "confirm_input_hex": "6e772d706169722d636f6e6669726d2d763100002436626137623831302d396461642d313164312d383062342d303063303466643433306338fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618e8da63a40ca687c87cfce05cb24a786c7e75cc49c70db5573f026f1c6a86ceaa000000000000000159d36824d3a374c1ee6688fe247981a9f117bbfc4c6a13f8c0ae68db4368786e",
+  "description": "Pairing at the recorder. s: 80 bits, 16 Crockford characters. DR = LP(pub) || LP(label) || LP(user_id) || LP(tenant); mac = HMAC-SHA256(s, label || LP(node_id) || IK || pub || SHA-256(DR)); confirm = HMAC-SHA256(s, confirm label || LP(node_id) || IK || pub || u64be(seq) || head) over the head that includes the new device. p is sent as a devices.pair request (sealed request v2) signed by the key it asks to add; each negative is signed by signer_seed. node_id, user_id and tenant are 1 to 64 ASCII letters, digits, '-' or '_'; a QR code is refused for any other node_id.",
+  "device_seed": "HR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0",
+  "dr_hex": "0020e8da63a40ca687c87cfce05cb24a786c7e75cc49c70db5573f026f1c6a86ceaa000d4b69746368656e2070686f6e65000a757365722d6f776e6572002437633965363637392d373432352d343064652d393434622d653037666331663930616537",
+  "entry": {
+    "applied_at": 1790000000,
+    "entry_hash": "WdNoJNOjdMHuZoj-JHmBqfEXu_xMahP4wK5o20NoeG4",
+    "o": "{\"exp\":1790003600,\"iat\":1790000000,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"add\",\"op_id\":\"a315goxXALgqsctL5vOIPw\",\"signer\":\"local\",\"target\":{\"expires_at\":null,\"kind\":\"phone\",\"label\":\"Kitchen phone\",\"policy\":null,\"pub\":\"6NpjpAymh8h8_OBcskp4bH51zEnHDbVXPwJvHGqGzqo\",\"role\":\"owner\",\"user_id\":\"user-owner\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
+    "origin": 3,
+    "seq": 1,
+    "sig": ""
+  },
+  "head": "WdNoJNOjdMHuZoj-JHmBqfEXu_xMahP4wK5o20NoeG4",
+  "head_statement": {
+    "head": "WdNoJNOjdMHuZoj-JHmBqfEXu_xMahP4wK5o20NoeG4",
+    "list": "HBwcHBwcHBwcHBwcHBwcHA",
+    "seq": 1,
+    "sig": "tLubTy4G0YkA5NZc1mZTzagsKW9CDgJaraRRVqPb-s5FVM-YAg308kmvgDy-g4Qpz4EdKFzdZ-o9oSTdMIW1Cw",
+    "signed_at": 1790000000
+  },
+  "ik_public": "_RckOFqgx1tk-3jNYC-h2ZH96_drE8WO1wLqyDXp9hg",
+  "kind": "phone",
+  "list_id": "HBwcHBwcHBwcHBwcHBwcHA",
+  "mac": "zI_YJTgAQsAXGKFmopzX41iHS4ZrlDQFZn0-317QQWM",
+  "mac_input_hex": "6e772d706169722d763100002436626137623831302d396461642d313164312d383062342d303063303466643433306338fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618e8da63a40ca687c87cfce05cb24a786c7e75cc49c70db5573f026f1c6a86ceaabb02f601f28fab55441e114bed5da7562a2c7ae4b890aa7823a23a4a5c421166",
+  "negatives": [
+    {
+      "error": "wrong_mac",
+      "name": "mac_from_another_code",
+      "params": {
+        "device": {
+          "label": "Kitchen phone",
+          "pub": "6NpjpAymh8h8_OBcskp4bH51zEnHDbVXPwJvHGqGzqo",
+          "tenant": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+          "user_id": "user-owner"
+        },
+        "mac": "VanzDSOeUxV81uuqTb4Co36P2l18O7xzT6XlvWmvxXA"
+      },
+      "signer_seed": "HR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0"
+    },
+    {
+      "error": "wrong_tenant",
+      "name": "device_of_another_organisation",
+      "params": {
+        "device": {
+          "label": "Kitchen phone",
+          "pub": "6NpjpAymh8h8_OBcskp4bH51zEnHDbVXPwJvHGqGzqo",
+          "tenant": "another-tenant",
+          "user_id": "user-owner"
+        },
+        "mac": "Nh6R38x6MeOtagf2EzCbcuQtcKMD3v8fk3V14HJyRkk"
+      },
+      "signer_seed": "HR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0"
+    },
+    {
+      "error": "malformed",
+      "name": "request_claims_a_role",
+      "params": {
+        "device": {
+          "label": "Kitchen phone",
+          "pub": "6NpjpAymh8h8_OBcskp4bH51zEnHDbVXPwJvHGqGzqo",
+          "tenant": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+          "user_id": "user-owner"
+        },
+        "mac": "zI_YJTgAQsAXGKFmopzX41iHS4ZrlDQFZn0-317QQWM",
+        "role": "owner"
+      },
+      "signer_seed": "HR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0"
+    },
+    {
+      "error": "wrong_signer",
+      "name": "request_signed_by_another_key",
+      "params": {
+        "device": {
+          "label": "Kitchen phone",
+          "pub": "6NpjpAymh8h8_OBcskp4bH51zEnHDbVXPwJvHGqGzqo",
+          "tenant": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+          "user_id": "user-owner"
+        },
+        "mac": "zI_YJTgAQsAXGKFmopzX41iHS4ZrlDQFZn0-317QQWM"
+      },
+      "signer_seed": "HBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw"
+    },
+    {
+      "error": "bad_device",
+      "name": "user_id_with_a_colon",
+      "params": {
+        "device": {
+          "label": "Kitchen phone",
+          "pub": "6NpjpAymh8h8_OBcskp4bH51zEnHDbVXPwJvHGqGzqo",
+          "tenant": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+          "user_id": "user:owner"
+        },
+        "mac": "3NvyRrRKvIxhSTmdyfaeMhFE1yhSL9WqOAtzUC-Dq5M"
+      },
+      "signer_seed": "HR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0"
+    }
+  ],
+  "node_id": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+  "p": "{\"device\":{\"label\":\"Kitchen phone\",\"pub\":\"6NpjpAymh8h8_OBcskp4bH51zEnHDbVXPwJvHGqGzqo\",\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"user_id\":\"user-owner\"},\"mac\":\"zI_YJTgAQsAXGKFmopzX41iHS4ZrlDQFZn0-317QQWM\"}",
+  "params": {
+    "device": {
+      "label": "Kitchen phone",
+      "pub": "6NpjpAymh8h8_OBcskp4bH51zEnHDbVXPwJvHGqGzqo",
+      "tenant": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+      "user_id": "user-owner"
+    },
+    "mac": "zI_YJTgAQsAXGKFmopzX41iHS4ZrlDQFZn0-317QQWM"
+  },
+  "qr_refused_node_ids": [
+    "",
+    "node&k=AAAA",
+    "node#s=0000",
+    "node id",
+    "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn"
+  ],
+  "qr_url": "https://neurowatch.app/pair#v=2&n=6ba7b810-9dad-11d1-80b4-00c04fd430c8&k=_RckOFqgx1tk-3jNYC-h2ZH96_drE8WO1wLqyDXp9hg&s=HWX521Y2KSJ1VD90",
+  "refused_forms": [
+    "UWX521Y2KSJ1VD90",
+    "HWX521Y2KSJ1VD9",
+    "HWX521Y2KSJ1VD900"
+  ],
+  "role": "owner",
+  "sealing": {
+    "gen": 3,
+    "node": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+    "not_after": 1797776000,
+    "not_before": 1790000000,
+    "seal_pub": "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM",
+    "sig": "iTwwUOghHE5wa3rgzf8zrmFgnhS579oZVSdExfWvFi-pd-9BNAWfyGDmHfxQUZQcsxeuS5iZKRzMJhbQ2jS5DA",
+    "v": 1
+  },
+  "secret_hex": "8f3a5107c29e641db520",
+  "seq": 1,
+  "tenant": "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+}

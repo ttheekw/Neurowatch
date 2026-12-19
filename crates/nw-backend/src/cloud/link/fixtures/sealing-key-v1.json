@@ -1,0 +1,149 @@
+{
+  "description": "Sealing-key statement. SK = label || LP(node_id) || seal_pub || u32be(gen) || u64be(not_before) || u64be(not_after); sig = Ed25519(IK, SK). The key file holds u32be(gen) || secret.",
+  "gen": 3,
+  "ik_public": "_RckOFqgx1tk-3jNYC-h2ZH96_drE8WO1wLqyDXp9hg",
+  "ik_seed": "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk",
+  "key_file_hex": "000000031111111111111111111111111111111111111111111111111111111111111111",
+  "negatives": [
+    {
+      "error": "expired",
+      "min_gen": 3,
+      "name": "expired",
+      "now": 1797776000,
+      "statement": {
+        "gen": 3,
+        "node": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+        "not_after": 1797776000,
+        "not_before": 1790000000,
+        "seal_pub": "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM",
+        "sig": "iTwwUOghHE5wa3rgzf8zrmFgnhS579oZVSdExfWvFi-pd-9BNAWfyGDmHfxQUZQcsxeuS5iZKRzMJhbQ2jS5DA",
+        "v": 1
+      }
+    },
+    {
+      "error": "gen_too_low",
+      "min_gen": 3,
+      "name": "lower_gen",
+      "now": 1790000060,
+      "statement": {
+        "gen": 2,
+        "node": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+        "not_after": 1794320000,
+        "not_before": 1786544000,
+        "seal_pub": "eB-quQhDAVDazN1vnWxQhuNPc6k-u6onF2XlA27fxRk",
+        "sig": "6bxq_RFjznu8GKyUsrHqTvzpdBozp1yCJViq9DYmz1jFTIUxMR9qivWFlHM8JBhriI98virsRTVVy0QcL5tFDA",
+        "v": 1
+      }
+    },
+    {
+      "error": "wrong_node",
+      "min_gen": 3,
+      "name": "other_node",
+      "now": 1790000060,
+      "statement": {
+        "gen": 3,
+        "node": "other-node",
+        "not_after": 1797776000,
+        "not_before": 1790000000,
+        "seal_pub": "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM",
+        "sig": "EwPyE6WVdyQNnzrxwF-L_l00cFVzoop6IU8L_-7aRLTYN1VLP1r-HSyVXFmrhYONPDFHm8qO8DTBP_b7X-9XDA",
+        "v": 1
+      }
+    },
+    {
+      "error": "lifetime",
+      "min_gen": 3,
+      "name": "lifetime_over_90_days",
+      "now": 1790000060,
+      "statement": {
+        "gen": 3,
+        "node": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+        "not_after": 1797776001,
+        "not_before": 1790000000,
+        "seal_pub": "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM",
+        "sig": "MVAb1ceAQvgvOYPJwrDAChnU8v5bBLUO4oLrXRzQHrdNWm-6sWyT840bxJgqGBRzHqatAIkpY6htqQMzWbFWDA",
+        "v": 1
+      }
+    },
+    {
+      "error": "bad_signature",
+      "min_gen": 3,
+      "name": "signed_by_another_identity_key",
+      "now": 1790000060,
+      "statement": {
+        "gen": 3,
+        "node": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+        "not_after": 1797776000,
+        "not_before": 1790000000,
+        "seal_pub": "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM",
+        "sig": "dxkw-ud6h7t79l2vLiPTIgyrbIG3kA4Lt8l0nVvZqOeFy88j_oFL1WaXmt4UIdYNEefI02d4YoSfMOFePFPWAw",
+        "v": 1
+      }
+    },
+    {
+      "error": "bad_signature",
+      "min_gen": 3,
+      "name": "gen_changed_after_signing",
+      "now": 1790000060,
+      "statement": {
+        "gen": 4,
+        "node": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+        "not_after": 1797776000,
+        "not_before": 1790000000,
+        "seal_pub": "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM",
+        "sig": "iTwwUOghHE5wa3rgzf8zrmFgnhS579oZVSdExfWvFi-pd-9BNAWfyGDmHfxQUZQcsxeuS5iZKRzMJhbQ2jS5DA",
+        "v": 1
+      }
+    },
+    {
+      "error": "malformed",
+      "min_gen": 3,
+      "name": "unknown_key",
+      "now": 1790000060,
+      "statement": {
+        "gen": 3,
+        "node": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+        "not_after": 1797776000,
+        "not_before": 1790000000,
+        "note": "x",
+        "seal_pub": "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM",
+        "sig": "iTwwUOghHE5wa3rgzf8zrmFgnhS579oZVSdExfWvFi-pd-9BNAWfyGDmHfxQUZQcsxeuS5iZKRzMJhbQ2jS5DA",
+        "v": 1
+      }
+    },
+    {
+      "error": "version",
+      "min_gen": 3,
+      "name": "version_2",
+      "now": 1790000060,
+      "statement": {
+        "gen": 3,
+        "node": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+        "not_after": 1797776000,
+        "not_before": 1790000000,
+        "seal_pub": "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM",
+        "sig": "iTwwUOghHE5wa3rgzf8zrmFgnhS579oZVSdExfWvFi-pd-9BNAWfyGDmHfxQUZQcsxeuS5iZKRzMJhbQ2jS5DA",
+        "v": 2
+      }
+    }
+  ],
+  "node_id": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+  "not_after": 1797776000,
+  "not_before": 1790000000,
+  "seal_pub": "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM",
+  "seal_secret": "ERERERERERERERERERERERERERERERERERERERERERE",
+  "statement": {
+    "gen": 3,
+    "node": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+    "not_after": 1797776000,
+    "not_before": 1790000000,
+    "seal_pub": "e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM",
+    "sig": "iTwwUOghHE5wa3rgzf8zrmFgnhS579oZVSdExfWvFi-pd-9BNAWfyGDmHfxQUZQcsxeuS5iZKRzMJhbQ2jS5DA",
+    "v": 1
+  },
+  "statement_bytes_hex": "6e772d7365616c696e672d6b65792d763100002436626137623831302d396461642d313164312d383062342d3030633034666434333063387b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f1300000003000000006ab13b80000000006b27e280",
+  "verify": {
+    "min_gen": 3,
+    "now": 1790000060
+  }
+}
