@@ -54,7 +54,7 @@ pub(super) async fn start() -> u16 {
 }
 
 /// A broker behind TLS ([`start_tls`]).
-pub(super) struct TlsBroker {
+pub(crate) struct TlsBroker {
     pub port: u16,
     shared: Arc<Mutex<Shared>>,
 }
@@ -69,7 +69,7 @@ impl TlsBroker {
 
 /// Starts the broker behind TLS with `server` on a free local port; it runs
 /// until the test ends.
-pub(super) async fn start_tls(server: rustls::ServerConfig) -> TlsBroker {
+pub(crate) async fn start_tls(server: rustls::ServerConfig) -> TlsBroker {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("address").port();
     let shared = Arc::new(Mutex::new(Shared::default()));

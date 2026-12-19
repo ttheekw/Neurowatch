@@ -125,6 +125,28 @@ class MqttSettings:
         return None
 
 
+@dataclass(frozen=True)
+class MqttTestResult:
+    """What ``mqtt.test`` answered."""
+
+    ok: bool = False
+    error: str = ""
+    #: The SHA-256 of a broker certificate that was refused; ``None`` for any
+    #: other failure, and from a recorder that does not say.
+    certificate: str | None = None
+
+    @classmethod
+    def from_json(cls, raw: object) -> MqttTestResult:
+        data = raw if isinstance(raw, dict) else {}
+        error, certificate = data.get("error"), data.get("certificate_fingerprint")
+        known = isinstance(certificate, str) and fingerprint_valid(certificate)
+        return cls(
+            ok=data.get("ok") is True,
+            error=error if isinstance(error, str) and error else "unknown problem",
+            certificate=certificate if known else None,
+        )
+
+
 def fingerprint_valid(text: str) -> bool:
     """Whether ``text`` is a SHA-256 written in a usual way (any case, colons optional)."""
     digits = _fingerprint_digits(text)

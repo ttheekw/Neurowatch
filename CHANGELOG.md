@@ -246,8 +246,10 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   self-signed certificate, such as a typical Home Assistant Mosquitto broker:
   with **Encrypted connection (TLS)** ticked, choose the broker's **CA
   certificate** (a PEM file), or enter its **Certificate fingerprint**
-  (SHA-256). Before, only certificates from public certificate authorities were
-  accepted. Settings saved before keep working unchanged. The settings now also
+  (SHA-256). **Test Connection** shows the fingerprint of a certificate that is
+  not trusted yet and offers to trust it, without sending your user name or
+  password first. Before, only certificates from public certificate authorities
+  were accepted. Settings saved before keep working unchanged. The settings now also
   warn when a user name or password is sent without TLS, and suggest TLS when
   the port is 8883. As with a new broker address, the saved password must be
   typed again when TLS is turned off or the CA certificate or fingerprint is

@@ -10,7 +10,11 @@
 //!                 user name or password with TLS off
 //!                 ([`MqttConfig::credentials_without_tls`]), read from the
 //!                 saved settings on every call, whether MQTT is on or not
-//!   mqtt.test   — MqttConfig (unsaved) → {ok, error?} after trying to connect
+//!   mqtt.test   — MqttConfig (unsaved) → {ok, error?, certificate_fingerprint?}
+//!                 after trying to connect; the fingerprint (SHA-256) is of a
+//!                 broker certificate that was refused. No login was sent to
+//!                 it, and nothing trusts it until `mqtt.set` has it in
+//!                 `fingerprint`
 
 use std::sync::Arc;
 
@@ -51,7 +55,14 @@ impl MqttHandler {
                 }
                 Ok(match MqttService::test(&config).await {
                     Ok(()) => json!({ "ok": true }),
-                    Err(error) => json!({ "ok": false, "error": error }),
+                    Err(failure) => match failure.certificate {
+                        Some(fingerprint) => json!({
+                            "ok": false,
+                            "error": failure.error,
+                            "certificate_fingerprint": fingerprint,
+                        }),
+                        None => json!({ "ok": false, "error": failure.error }),
+                    },
                 })
             }
             _ => Err(RpcError::method_not_found()),
@@ -331,5 +342,39 @@ mod tests {
             .unwrap();
         assert_eq!(reply["ok"], false);
         assert!(reply["error"].as_str().unwrap().contains("Could not reach"));
+    }
+
+    /// The certificate of a broker that is not trusted comes back with the
+    /// failed test, and testing stores nothing.
+    #[tokio::test]
+    async fn a_failed_test_names_the_refused_certificate_and_saves_nothing() {
+        let (handler, state, _cleanup) = handler();
+        let made = rcgen::generate_simple_self_signed(vec!["broker".into()]).unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![made.cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(made.key_pair.serialize_der().into()),
+        )
+        .unwrap();
+        let broker = crate::mqtt::test_broker::start_tls(server).await;
+        let mut settings = json!({"host": "127.0.0.1", "port": broker.port, "tls": true,
+            "username": "nw", "password": "s3cret"});
+        let failed = handler.dispatch("mqtt.test", &settings).await.unwrap();
+        assert_eq!(failed["ok"], false);
+        let presented = crate::camera_tls::fingerprint(made.cert.der());
+        assert_eq!(failed["certificate_fingerprint"], presented.as_str());
+        assert!(!failed.to_string().contains("s3cret"));
+        assert_eq!(broker.connects(), 0);
+        assert!(state.read().await.config.mqtt.is_default());
+
+        settings["fingerprint"] = failed["certificate_fingerprint"].clone();
+        let passed = handler.dispatch("mqtt.test", &settings).await.unwrap();
+        assert_eq!(passed, json!({"ok": true}));
+        assert!(state.read().await.config.mqtt.is_default());
     }
 }

@@ -13,12 +13,17 @@
 //!
 //! The CA file is read when a connection is set up (each start, each settings
 //! change and each Test Connection), on a blocking thread.
+//!
+//! Test Connection also notes which certificate it refused ([`Refused`]), so
+//! the settings can show its fingerprint and offer to trust it. It is refused
+//! all the same: no login is sent until its fingerprint is in the settings.
 
 use std::io::Read;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -36,18 +41,48 @@ pub(super) const MAX_CA_FILE: u64 = 1024 * 1024;
 pub(super) const FINGERPRINT_MISMATCH: &str =
     "the broker's certificate does not match the fingerprint entered";
 
-/// The rustls settings for `config` (TLS on).
-pub(super) fn client_config(config: &MqttConfig) -> Result<rustls::ClientConfig, String> {
+/// The fingerprint of the broker certificate a connection refused, as
+/// `camera_tls::fingerprint` writes it; unset while none was.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Refused(Arc<OnceLock<String>>);
+
+impl Refused {
+    pub(super) fn fingerprint(&self) -> Option<String> {
+        self.0.get().cloned()
+    }
+}
+
+/// The rustls settings for `config` (TLS on). With `refused`, a broker
+/// certificate that is not trusted is noted there; what is trusted is the
+/// same.
+pub(super) fn client_config(
+    config: &MqttConfig,
+    refused: Option<Refused>,
+) -> Result<rustls::ClientConfig, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+    let mut verifier = verifier(config, &provider)?;
+    if let Some(refused) = refused {
+        verifier = Arc::new(Noting {
+            inner: verifier,
+            refused,
+        });
+    }
+    Ok(rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|_| "TLS could not be set up".to_owned())?;
+        .map_err(|_| "TLS could not be set up".to_owned())?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth())
+}
+
+/// Which broker certificates `config` trusts (see the module).
+fn verifier(
+    config: &MqttConfig,
+    provider: &Arc<CryptoProvider>,
+) -> Result<Arc<dyn ServerCertVerifier>, String> {
     if !config.fingerprint.is_empty() {
-        let pinned = PinnedCertificate::new(&config.fingerprint, provider)?;
-        return Ok(builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(pinned))
-            .with_no_client_auth());
+        let pinned = PinnedCertificate::new(&config.fingerprint, Arc::clone(provider))?;
+        return Ok(Arc::new(pinned));
     }
     let roots = if config.ca_file.is_empty() {
         let mut roots = RootCertStore::empty();
@@ -56,7 +91,68 @@ pub(super) fn client_config(config: &MqttConfig) -> Result<rustls::ClientConfig,
     } else {
         ca_file_roots(Path::new(&config.ca_file))?
     };
-    Ok(builder.with_root_certificates(roots).with_no_client_auth())
+    let verifier =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(provider))
+            .build()
+            .map_err(|_| "TLS could not be set up".to_owned())?;
+    Ok(verifier)
+}
+
+/// Decides as `inner` does and notes the certificate it refuses.
+#[derive(Debug)]
+struct Noting {
+    inner: Arc<dyn ServerCertVerifier>,
+    refused: Refused,
+}
+
+impl ServerCertVerifier for Noting {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let decision = self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        );
+        if decision.is_err() {
+            let _ = self
+                .refused
+                .0
+                .set(crate::camera_tls::fingerprint(end_entity));
+        }
+        decision
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner
+            .verify_tls12_signature(message, certificate, signature)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner
+            .verify_tls13_signature(message, certificate, signature)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
 }
 
 /// A refused broker certificate in words a person can act on; `None` for

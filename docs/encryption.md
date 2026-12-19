@@ -331,6 +331,10 @@ one of three ways:
 - **Certificate fingerprint** (SHA-256): only that exact certificate, for a
   self-signed broker certificate. Its name and dates are not checked; the TLS
   handshake still proves the broker holds that certificate's private key.
+  **Test Connection** shows the fingerprint of a certificate it does not trust
+  and offers to enter it for you. It sends no user name or password to that
+  broker first. Compare the fingerprint with the broker's own: on a network
+  someone else controls, the certificate shown could be theirs.
 
 Use a CA certificate or a fingerprint, not both. If a user name or password is
 set and TLS is off, **Settings → Home Assistant** warns that they are sent
