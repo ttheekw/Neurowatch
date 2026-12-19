@@ -41,7 +41,8 @@ STREAMS = {
 
 
 def _searched_camera() -> CameraConfig:
-    """As a network search adds it: credentials in fields, URLs without them."""
+    """As a network search adds it and the recorder lists it: the username,
+    and only whether a password is saved (never the password)."""
     return CameraConfig.from_dict(
         {
             "id": "c1",
@@ -49,7 +50,7 @@ def _searched_camera() -> CameraConfig:
             "url": "rtsp://10.0.0.5/main",
             "sub_url": "rtsp://10.0.0.5/sub",
             "username": "admin",
-            "password_b64": SECRET_B64,
+            "has_password": True,
             "streams": [
                 {
                     "id": "1",
@@ -83,13 +84,17 @@ def test_saving_an_edit_unchanged_keeps_the_camera_working(qtbot):
     assert dlg._s_sub_combo.currentText().startswith("Sub")
     assert dlg._s_port.value() == 8080
     assert dlg._pass.text() == ""  # never shown
+    assert "Saved" in dlg._pass.placeholderText()
 
     dlg._on_accept()
     assert dlg.result() == dlg.DialogCode.Accepted
     out = dlg.get_config()
     assert out.url == cam.url
     assert out.sub_url == cam.sub_url
-    assert out.password_b64 == SECRET_B64
+    # Left out of the update: the recorder keeps the saved password.
+    assert out.password_b64 == ""
+    assert "password_b64" not in out.to_dict()
+    assert "has_password" not in out.to_dict()
     assert out.username == "admin"
     assert out.discovery == cam.discovery
     assert [s.url for s in out.streams] == [s.url for s in cam.streams]
@@ -197,11 +202,70 @@ def test_switching_to_urls_starts_from_the_streams_found(qtbot):
     assert dlg._s_host.text() == "10.0.0.5"
 
 
-def test_the_connection_test_uses_the_saved_password_and_a_clean_url(qtbot):
+def test_the_connection_test_names_the_saved_camera_instead_of_sending_its_password(qtbot):
     dlg = AddEditCameraDialog(camera=_searched_camera())
     qtbot.addWidget(dlg)
     url, user, password_b64 = dlg._effective_url_and_creds()
-    assert (url, user, password_b64) == ("rtsp://10.0.0.5/main", "admin", SECRET_B64)
+    assert (url, user, password_b64) == ("rtsp://10.0.0.5/main", "admin", "")
+    assert dlg._saved_camera_id() == "c1"
+    # A new password typed is sent instead, without the camera's id.
+    dlg._pass.setText("changed")
+    assert dlg._effective_url_and_creds()[2] == base64.b64encode(b"changed").decode()
+    assert dlg._saved_camera_id() is None
+    # A new camera has no saved login.
+    added = AddEditCameraDialog()
+    qtbot.addWidget(added)
+    assert added._saved_camera_id() is None
+
+
+def test_test_connection_on_a_saved_camera_sends_its_id_not_a_password(qtbot, monkeypatch):
+    seen: list[tuple[str, dict]] = []
+
+    class _FakeClient:
+        def __init__(self, endpoint=None):
+            pass
+
+        def call(self, method, params=None, **_kw):
+            seen.append((method, dict(params or {})))
+            return {"ok": False, "error": "Camera did not answer"}
+
+    monkeypatch.setattr("neurowatch.dialogs.camera_dialog.SyncIpcClient", _FakeClient)
+    dlg = AddEditCameraDialog(camera=_searched_camera())
+    qtbot.addWidget(dlg)
+    dlg._on_test()
+    qtbot.waitUntil(lambda: dlg._test_btn.isEnabled(), timeout=2000)
+    dlg._pass.setText("changed")
+    dlg._on_test()
+    qtbot.waitUntil(lambda: dlg._test_btn.isEnabled(), timeout=2000)
+    assert seen == [
+        (
+            "camera.test",
+            {
+                "url": "rtsp://10.0.0.5/main",
+                "preview": True,
+                "username": "admin",
+                "camera_id": "c1",
+            },
+        ),
+        (
+            "camera.test",
+            {
+                "url": "rtsp://10.0.0.5/main",
+                "preview": True,
+                "username": "admin",
+                "password_b64": base64.b64encode(b"changed").decode(),
+            },
+        ),
+    ]
+
+
+def test_clearing_the_username_of_a_saved_camera_clears_its_password(qtbot):
+    dlg = AddEditCameraDialog(camera=_searched_camera())
+    qtbot.addWidget(dlg)
+    dlg._user.clear()
+    out = dlg.get_config().to_dict()
+    assert out["username"] == ""
+    assert "password_b64" not in out
 
 
 def test_the_onvif_address_and_port_typed_are_saved_for_camera_events(qtbot):

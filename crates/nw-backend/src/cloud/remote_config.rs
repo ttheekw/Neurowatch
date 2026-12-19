@@ -1243,10 +1243,7 @@ fn local_storage_path(camera: &Map<String, Value>) -> Option<&Value> {
 
 /// Never send a stored camera password to the portal.
 fn redact(mut camera: Value) -> Value {
-    let has_password = crate::camera_credentials::redact_passwords(&mut camera);
-    if let Some(fields) = camera.as_object_mut() {
-        fields.insert("has_password".into(), has_password.into());
-    }
+    crate::camera_credentials::redact_camera(&mut camera);
     camera
 }
 
