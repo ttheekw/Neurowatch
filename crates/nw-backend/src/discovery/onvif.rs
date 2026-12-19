@@ -259,13 +259,24 @@ pub fn device_url_candidates(device: Ipv4Addr, port: Option<u16>) -> Vec<String>
 // SOAP
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Credentials {
     pub username: String,
     pub password: String,
     /// The camera's own setting (`OnvifEndpoint::allow_password_text`): send
     /// the password unencrypted over plain HTTP when the digest fails.
     pub allow_password_text: bool,
+}
+
+/// Never shows the password (nor the username), like `DetectRequest`.
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("username", &"<redacted>")
+            .field("password", &"<redacted>")
+            .field("allow_password_text", &self.allow_password_text)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1099,5 +1110,22 @@ mod tests {
         assert!(urls.contains(&"http://10.0.10.23/onvif/device_service".to_owned()));
         // 8899 first, then the four other usual ports; two paths each.
         assert_eq!(urls.len(), 10);
+    }
+
+    #[test]
+    fn debug_output_never_shows_the_password() {
+        let creds = Credentials {
+            username: "debug-user-7Qx".into(),
+            password: "Zt9-pw-never-printed-4kR".into(),
+            allow_password_text: true,
+        };
+        for text in [format!("{creds:?}"), format!("{creds:#?}")] {
+            assert!(text.contains("Credentials"), "{text}");
+            assert!(text.contains("<redacted>"), "{text}");
+            assert!(text.contains("allow_password_text"), "{text}");
+            assert!(!text.contains("Zt9-pw-never-printed-4kR"), "{text}");
+            assert!(!text.contains("never-printed"), "{text}");
+            assert!(!text.contains("debug-user-7Qx"), "{text}");
+        }
     }
 }
