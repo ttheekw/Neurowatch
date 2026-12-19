@@ -1586,7 +1586,11 @@ class AddEditCameraDialog(QDialog):
         )
         self._allow_password_text.setToolTip(
             "Only for cameras that reject every other way of signing in. Anyone on the "
-            "network between this computer and the camera could read the password."
+            "network between this computer and the camera could read the password.\n\n"
+            "Thumbnail snapshots follow this setting too: for a web portal (NeuroWatch "
+            "Cloud) thumbnail, NeuroWatch can ask the camera for its own JPEG snapshot, "
+            "and sends the password unencrypted over plain HTTP for it only when this is "
+            "on. Otherwise the thumbnail comes from the camera's video stream."
         )
         form.addRow("", self._allow_password_text)
 

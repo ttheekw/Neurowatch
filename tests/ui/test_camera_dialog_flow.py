@@ -300,6 +300,16 @@ def test_the_password_text_choice_is_off_by_default_and_saved_with_the_onvif_ser
     }
 
 
+def test_the_password_text_tooltip_says_thumbnail_snapshots_follow_it(qtbot):
+    dlg = AddEditCameraDialog(camera=_searched_camera())
+    qtbot.addWidget(dlg)
+    tip = dlg._allow_password_text.toolTip()
+    # The warning stays, and the setting also covers the camera's own snapshot.
+    assert "could read the password" in tip
+    assert "Thumbnail snapshots follow this setting" in tip
+    assert "JPEG snapshot" in tip and "plain HTTP" in tip
+
+
 def test_a_saved_password_text_choice_shows_and_can_be_switched_off(qtbot):
     camera = _searched_camera()
     camera.onvif = {
