@@ -523,3 +523,52 @@ def test_the_storage_commands_do_not_load_qt():
         "sys.exit(any(m.startswith('PySide6') for m in sys.modules))"
     )
     assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0
+
+
+# ── Cloud commands ─────────────────────────────────────────────────────────
+
+
+def test_every_command_still_parses_next_to_the_cloud_device_commands():
+    parse = headless._parser().parse_args
+    assert parse(["status"]).command == "status"
+    assert parse(["events", "--limit", "5"]).limit == 5
+    assert parse(["storage", "set", "/srv/rec"]).path == "/srv/rec"
+    assert parse(["monitor", "--link", "-", "--name", "Lab"]).link == "-"
+    assert parse(["cloud", "status"]).cloud_command == "status"
+    assert parse(["cloud", "link", "CODE", "--name", "Lab"]).code == "CODE"
+    assert parse(["cloud", "unlink", "--yes"]).yes is True
+
+    pair = parse(["cloud", "pair", "--role", "admin", "--kind", "phone"])
+    assert (pair.cloud_command, pair.role, pair.kind, pair.cancel) == (
+        "pair",
+        "admin",
+        "phone",
+        False,
+    )
+    default = parse(["cloud", "pair"])
+    assert (default.role, default.kind) == (None, "browser"), "the recorder picks the role"
+    assert parse(["cloud", "pair", "--cancel"]).cancel is True
+    devices = parse(["cloud", "devices", "--reset", "--yes"])
+    assert (devices.cloud_command, devices.reset, devices.yes) == ("devices", True, True)
+    assert parse(["cloud", "revoke", "dev-1"]).device_id == "dev-1"
+    role = parse(["cloud", "set-role", "dev-1", "viewer"])
+    assert (role.cloud_command, role.device_id, role.role) == ("set-role", "dev-1", "viewer")
+
+
+def test_cloud_devices_runs_through_main(monkeypatch):
+    backend = FakeBackend(
+        {
+            "cloud.devices.list": {
+                "fingerprint": "ABCDE-FGHJK-MNPQR-STVWX",
+                "problem": None,
+                "devices": [],
+                "pairing": None,
+            }
+        }
+    )
+    monkeypatch.setattr(headless, "client_rpc", lambda _endpoint: backend)
+    out = io.StringIO()
+
+    assert headless.main(["cloud", "devices"], out=out) == 0
+    assert "Recorder fingerprint: ABCDE-FGHJK-MNPQR-STVWX" in out.getvalue()
+    assert "neurowatch cloud pair" in out.getvalue()

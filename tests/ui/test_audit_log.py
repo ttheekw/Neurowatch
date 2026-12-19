@@ -211,3 +211,42 @@ def test_settings_send_audit_retention_only_to_recorders_that_have_it(qtbot, mon
     qtbot.addWidget(older)
     assert older._audit_retention_days is None
     assert "audit" not in older.get_config()
+
+
+DEVICE_ACTIONS = {
+    "device_added": "Device approved",
+    "device_revoked": "Device removed",
+    "device_role_changed": "Device role changed",
+    "device_list_reset": "Device list reset",
+    "device_list_rolled_back": "Device list rolled back",
+}
+
+
+def test_every_device_action_has_a_readable_name() -> None:
+    from neurowatch.dialogs.audit_dialog import ACTION_LABELS, action_label
+
+    for code, label in DEVICE_ACTIONS.items():
+        assert ACTION_LABELS[code] == label
+        assert action_label(code) == label
+
+
+def test_device_list_changes_are_shown_and_filtered_by_name(qtbot, recorder, monkeypatch):
+    from neurowatch.dialogs import audit_dialog
+    from neurowatch.dialogs.audit_dialog import AuditLogDialog
+
+    monkeypatch.setitem(globals(), "ACTIONS", list(DEVICE_ACTIONS))  # what the recorder lists
+    recorder.pages = [
+        [
+            entry(n, action=code, target=f"dev-{n}", details="", source="local")
+            for n, code in enumerate(DEVICE_ACTIONS, start=1)
+        ]
+    ]
+    dialog = AuditLogDialog(None)
+    qtbot.addWidget(dialog)
+    qtbot.waitUntil(lambda: dialog.table.rowCount() == len(DEVICE_ACTIONS))
+
+    shown = [dialog.table.item(row, 3).text() for row in range(dialog.table.rowCount())]
+    assert shown == list(DEVICE_ACTIONS.values())
+    filters = [dialog.action.itemText(i) for i in range(1, dialog.action.count())]
+    assert filters == list(DEVICE_ACTIONS.values())
+    assert all("_" not in audit_dialog.action_label(code) for code in DEVICE_ACTIONS)

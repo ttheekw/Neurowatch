@@ -493,6 +493,7 @@ To record to another folder, for example on a ZFS dataset or an NFS or SMB share
 With NeuroWatch Cloud:
 - Once linked, manage its cameras, recording and drive from the web portal (open the recorder, then **Settings**).
 - From another terminal: `neurowatch cloud status`, `neurowatch cloud link CODE --name NAME`, `neurowatch cloud unlink --yes`.
+- Approve the browsers and phones that may change settings from the web portal: `neurowatch cloud pair` prints a one-time pairing code with its QR code, and `neurowatch cloud devices` lists the approved ones (`neurowatch cloud revoke DEVICE_ID` and `neurowatch cloud set-role DEVICE_ID ROLE` change them). In the desktop app: **Settings → Cloud**. See [Encryption in NeuroWatch](docs/encryption.md#neurowatch-cloud).
 - Opening the desktop app on the same computer switches NeuroWatch back to desktop mode.
 
 ---

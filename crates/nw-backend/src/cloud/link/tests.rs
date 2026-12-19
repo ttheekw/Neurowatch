@@ -3678,6 +3678,41 @@ impl Write for CapturedLog {
     }
 }
 
+/// A pairing code comes with its QR code twice: as SVG for the desktop app
+/// and as Unicode text for a terminal, both of the same pairing address.
+#[test]
+fn a_pairing_code_carries_its_qr_code_for_the_app_and_a_terminal() {
+    let (node, dir, _db) = linked_with_db("devices-pair-code-qr", None);
+    let shown = node
+        .with_devices(|devices, link, now, at| {
+            devices.pair_code(
+                link,
+                Some(device_trust::DeviceRole::Admin),
+                device_trust::DeviceKind::Phone,
+                now,
+                at,
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let url = shown["qr_url"].as_str().unwrap();
+    assert!(url.starts_with(device_trust::pairing::PAIR_URL));
+    assert!(shown["qr_svg"].as_str().unwrap().contains("<svg"));
+    let terminal = shown["qr_terminal"].as_str().unwrap();
+    assert_eq!(
+        terminal,
+        device_trust::pairing::qr_unicode(url).unwrap(),
+        "the terminal QR code encodes the pairing address"
+    );
+    assert!(terminal.lines().count() > 10);
+    assert_eq!(shown["code"].as_str().unwrap().replace('-', "").len(), 16);
+    assert_eq!(shown["role"], "admin");
+    assert_eq!(shown["kind"], "phone");
+    assert_eq!(shown["expires_in_secs"], 600);
+    assert_eq!(shown["fingerprint"], node.report().unwrap().fingerprint);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// Every `devices.pair` refused before its MAC matched gets the same sealed
 /// answer, so a key not on the list cannot learn whether an admin is
 /// pairing; tries are counted as before; the reason is in the recorder's
