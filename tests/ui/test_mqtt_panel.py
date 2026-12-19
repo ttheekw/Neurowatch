@@ -6,6 +6,7 @@ from neurowatch.models.mqtt import (
     KEPT_SECRET,
     MqttSettings,
     MqttStatus,
+    MqttTestResult,
     fingerprint_valid,
     topics_help,
 )
@@ -427,3 +428,173 @@ def test_the_panel_status_notes_a_saved_login_while_mqtt_is_off(app, qtbot) -> N
     anonymous = _FakeRecorder()
     panel = _ready(qtbot, anonymous)
     assert panel.status_label.text() == "Off. Turn it on and enter your broker to send events."
+
+
+# -- trusting the certificate a broker presented ------------------------------
+
+_REFUSED = {
+    "ok": False,
+    "error": "Secure connection failed: not signed by a trusted certificate authority",
+    "certificate_fingerprint": _FINGERPRINT,
+}
+
+
+class _Broker(_FakeRecorder):
+    """Accepts a test only with the fingerprint of the certificate it has."""
+
+    def __call__(self, method: str, params: dict, timeout: float) -> dict:
+        if method == "mqtt.test":
+            trusted = params["fingerprint"] == _FINGERPRINT
+            self.test_result = {"ok": True} if trusted else dict(_REFUSED)
+        return super().__call__(method, params, timeout)
+
+    def tests(self) -> list[dict]:
+        return [params for method, params in self.calls if method == "mqtt.test"]
+
+
+class _Ask:
+    """Stands for the dialog: what it was asked, and the answer it gives."""
+
+    def __init__(self) -> None:
+        self.answer = True
+        self.questions: list[dict] = []
+
+    def __call__(self, _parent, title: str, text: str, **options) -> bool:
+        self.questions.append({"title": title, "text": text, **options})
+        return self.answer
+
+
+@pytest.fixture
+def asked(monkeypatch: pytest.MonkeyPatch) -> _Ask:
+    stand_in = _Ask()
+    monkeypatch.setattr(mqtt_panel, "ask", stand_in)
+    return stand_in
+
+
+def _tls_panel(qtbot, recorder: _FakeRecorder) -> MqttPanel:
+    panel = _ready(qtbot, recorder)
+    panel.show()
+    panel.host_edit.setText("ha.local")
+    panel.tls_box.setChecked(True)
+    return panel
+
+
+def test_a_refused_certificate_can_be_trusted_after_a_look_at_its_fingerprint(
+    app, qtbot, asked: _Ask
+) -> None:
+    broker = _Broker()
+    panel = _tls_panel(qtbot, broker)
+    panel.username_edit.setText("nw")
+    panel.password_edit.setText("typed")
+    panel.test_button.click()
+    qtbot.waitUntil(lambda: panel.status_label.text().startswith("The broker accepted"))
+    (question,) = asked.questions
+    assert (
+        _FINGERPRINT in question["text"].replace("\n", "") and "ha.local:8883" in question["text"]
+    )
+    assert question["default_yes"] is False and question["destructive"] is False
+    assert panel.fingerprint_edit.text() == _FINGERPRINT
+    assert [t["fingerprint"] for t in broker.tests()] == ["", _FINGERPRINT]
+    assert broker.config.get("fingerprint", "") == "", "kept only once saved"
+
+    panel.save_button.click()
+    qtbot.waitUntil(lambda: broker.config.get("fingerprint") == _FINGERPRINT)
+
+
+def test_a_certificate_that_is_not_trusted_changes_nothing(app, qtbot, asked: _Ask) -> None:
+    broker = _Broker()
+    asked.answer = False
+    panel = _tls_panel(qtbot, broker)
+    panel.test_button.click()
+    qtbot.waitUntil(lambda: len(asked.questions) == 1 and panel.test_button.isEnabled())
+    assert panel.fingerprint_edit.text() == "" and len(broker.tests()) == 1
+    assert panel.status_label.text().startswith("Test failed: Secure connection failed")
+
+
+def test_another_certificate_than_the_one_entered_is_asked_about_as_a_risk(
+    app, qtbot, asked: _Ask
+) -> None:
+    broker = _Broker()
+    asked.answer = False
+    panel = _tls_panel(qtbot, broker)
+    other = ":".join(["CD"] * 32)
+    panel.fingerprint_edit.setText(other)
+    panel.test_button.click()
+    qtbot.waitUntil(lambda: len(asked.questions) == 1)
+    question = asked.questions[0]
+    assert question["destructive"] is True
+    assert "another certificate than the one entered" in question["text"]
+    assert panel.fingerprint_edit.text() == other
+
+
+def test_trusting_a_certificate_asks_for_the_saved_password_again(app, qtbot, asked: _Ask) -> None:
+    broker = _Broker()
+    _saved_over_tls(broker)
+    panel = _ready(qtbot, broker)
+    panel.show()
+    panel.test_button.click()
+    qtbot.waitUntil(lambda: len(asked.questions) == 1)
+    assert panel.fingerprint_edit.text() == _FINGERPRINT
+    assert "password again" in panel.error_label.text()
+    assert "Test the connection again" in panel.status_label.text()
+    assert len(broker.tests()) == 1, "the saved password is not sent on new trust"
+
+    panel.password_edit.setText("typed")
+    panel.test_button.click()
+    qtbot.waitUntil(lambda: panel.status_label.text().startswith("The broker accepted"))
+
+
+@pytest.mark.parametrize("case", ["ca-file", "other-failure", "closed-window"])
+def test_nothing_is_asked_when_there_is_no_certificate_to_decide_on(
+    app, qtbot, asked: _Ask, case: str
+) -> None:
+    recorder = _FakeRecorder()
+    recorder.test_result = dict(_REFUSED)
+    panel = _tls_panel(qtbot, recorder)
+    if case == "ca-file":
+        panel.ca_edit.setText("/etc/mosquitto/ca.pem")
+    elif case == "other-failure":
+        del recorder.test_result["certificate_fingerprint"]  # also an older recorder
+    else:
+        panel.hide()
+    panel.test_button.click()
+    qtbot.waitUntil(lambda: panel.status_label.text().startswith("Test failed"))
+    assert asked.questions == [] and panel.fingerprint_edit.text() == ""
+
+
+def test_a_test_result_reads_only_a_real_fingerprint() -> None:
+    assert MqttTestResult.from_json({"ok": True}).ok
+    assert MqttTestResult.from_json(_REFUSED).certificate == _FINGERPRINT
+    for raw in (None, {}, {"ok": False, "certificate_fingerprint": "<b>AB</b>"}):
+        result = MqttTestResult.from_json(raw)
+        assert not result.ok and result.certificate is None and result.error == "unknown problem"
+
+
+def test_the_question_shows_the_whole_fingerprint(app, qtbot, monkeypatch) -> None:
+    """It has no place to wrap: on one line its end was cut off at the window's
+    edge, so it could not be compared."""
+    from PySide6.QtGui import QFontMetrics
+    from PySide6.QtWidgets import QLabel
+
+    from neurowatch.dialogs import message
+
+    cut: list[str] = []
+    seen: list[str] = []
+
+    def show(dialog) -> int:
+        dialog.show()
+        for _ in range(5):
+            app.processEvents()
+        for label in dialog.findChildren(QLabel):
+            for line in label.text().split("\n"):
+                if ":" in line and " " not in line:
+                    seen.append(line)
+                    if QFontMetrics(label.font()).horizontalAdvance(line) > label.width():
+                        cut.append(line)
+        return 0
+
+    monkeypatch.setattr(message, "run_dialog", show)
+    panel = _tls_panel(qtbot, _FakeRecorder())
+    wide = ":".join(["DD"] * 32)
+    assert panel._ask_to_trust(panel.settings(), wide) is False
+    assert "".join(seen) == wide and cut == []

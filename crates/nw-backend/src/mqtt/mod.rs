@@ -148,7 +148,7 @@ impl MqttService {
                  encrypted connection if the broker offers it"
             );
         }
-        let options = match options(config, &topics, "").await {
+        let options = match options(config, &topics, "", None).await {
             Ok(options) => options,
             Err(error) => {
                 self.set_status("error", Some(error), broker);
@@ -236,9 +236,19 @@ impl MqttService {
 
     /// Try to connect with these settings (`mqtt.test`), without disturbing
     /// the running connection.
-    pub async fn test(config: &MqttConfig) -> Result<(), String> {
+    pub async fn test(config: &MqttConfig) -> Result<(), TestFailure> {
+        let refused = tls::Refused::default();
+        Self::connect_once(config, refused.clone())
+            .await
+            .map_err(|error| TestFailure {
+                error,
+                certificate: refused.fingerprint(),
+            })
+    }
+
+    async fn connect_once(config: &MqttConfig, refused: tls::Refused) -> Result<(), String> {
         let topics = Topics::new(&config.topic_prefix, &config.discovery_prefix);
-        let options = options(config, &topics, "-test").await?;
+        let options = options(config, &topics, "-test", Some(refused)).await?;
         let (client, mut eventloop) = AsyncClient::new(options, 4);
         let result = tokio::time::timeout(Duration::from_secs(8), async {
             loop {
@@ -257,6 +267,16 @@ impl MqttService {
         }
         result
     }
+}
+
+/// Why [`MqttService::test`] could not connect.
+#[derive(Debug)]
+pub struct TestFailure {
+    /// In words a person can act on.
+    pub error: String,
+    /// The SHA-256 fingerprint of the broker's certificate when that is what
+    /// was refused, for the user to look at and perhaps trust.
+    pub certificate: Option<String>,
 }
 
 /// What the recorder wants announced: its cameras (id → name), the plugins
@@ -642,6 +662,7 @@ async fn options(
     config: &MqttConfig,
     topics: &Topics,
     suffix: &str,
+    refused: Option<tls::Refused>,
 ) -> Result<MqttOptions, String> {
     let host = config
         .host
@@ -672,7 +693,7 @@ async fn options(
     if config.tls {
         // A CA file is read from disk: off the runtime's threads.
         let settings = config.clone();
-        let tls = tokio::task::spawn_blocking(move || tls::client_config(&settings))
+        let tls = tokio::task::spawn_blocking(move || tls::client_config(&settings, refused))
             .await
             .map_err(|_| "TLS could not be set up".to_owned())??;
         options.set_transport(Transport::tls_with_config(TlsConfiguration::Rustls(
@@ -702,7 +723,7 @@ fn describe(error: &ConnectionError) -> String {
 }
 
 #[cfg(test)]
-mod test_broker;
+pub(crate) mod test_broker;
 
 #[cfg(test)]
 mod tests {
@@ -716,7 +737,7 @@ mod tests {
             port: 1, // nothing listens there
             ..MqttConfig::default()
         };
-        let error = MqttService::test(&config).await.unwrap_err();
+        let error = MqttService::test(&config).await.unwrap_err().error;
         assert!(error.starts_with("Could not reach the broker"), "{error}");
     }
 
@@ -746,7 +767,7 @@ mod tests {
             config.username = user.into();
             config.password = password.into();
         }
-        let public = MqttService::test(&config).await.unwrap_err();
+        let public = MqttService::test(&config).await.unwrap_err().error;
         eprintln!("public authorities only: {public}");
         if let Ok(ca_file) = std::env::var("NW_MQTT_TEST_TLS_CA") {
             let trusted = MqttConfig {
@@ -761,7 +782,7 @@ mod tests {
                 ca_file,
                 ..config.clone()
             };
-            let refused = MqttService::test(&wrong).await.unwrap_err();
+            let refused = MqttService::test(&wrong).await.unwrap_err().error;
             eprintln!("another CA file: {refused}");
             assert!(refused.starts_with("Secure connection failed"), "{refused}");
         }
@@ -776,7 +797,7 @@ mod tests {
                 fingerprint: "00".repeat(32),
                 ..config.clone()
             };
-            let refused = MqttService::test(&other).await.unwrap_err();
+            let refused = MqttService::test(&other).await.unwrap_err().error;
             eprintln!("another fingerprint: {refused}");
             assert!(refused.contains(tls::FINGERPRINT_MISMATCH), "{refused}");
         }
@@ -943,7 +964,7 @@ mod tests {
             ca_file: wrong.path(),
             ..tls_settings(broker.port)
         };
-        let error = MqttService::test(&config).await.unwrap_err();
+        let error = MqttService::test(&config).await.unwrap_err().error;
         assert!(
             error.starts_with("Secure connection failed")
                 && error.contains("not signed by a trusted certificate authority"),
@@ -952,7 +973,8 @@ mod tests {
         // Without a CA file only the public authorities are trusted, as before.
         let error = MqttService::test(&tls_settings(broker.port))
             .await
-            .unwrap_err();
+            .unwrap_err()
+            .error;
         assert!(
             error.starts_with("Secure connection failed")
                 && error.contains("not signed by a trusted certificate authority"),
@@ -970,7 +992,7 @@ mod tests {
             ca_file: ca.path(),
             ..tls_settings(broker.port)
         };
-        let error = MqttService::test(&config).await.unwrap_err();
+        let error = MqttService::test(&config).await.unwrap_err().error;
         assert!(
             error.starts_with("Secure connection failed")
                 && error.contains("does not name the address"),
@@ -988,7 +1010,7 @@ mod tests {
                 .into_owned(),
             ..tls_settings(1)
         };
-        let error = MqttService::test(&config).await.unwrap_err();
+        let error = MqttService::test(&config).await.unwrap_err().error;
         assert!(
             error.starts_with("Could not read the CA certificate file"),
             "{error}"
@@ -1019,10 +1041,72 @@ mod tests {
                 fingerprint: crate::camera_tls::fingerprint(&other.certificate),
                 ..tls_settings(broker.port)
             };
-            let error = MqttService::test(&mismatch).await.unwrap_err();
+            let error = MqttService::test(&mismatch).await.unwrap_err().error;
             assert!(error.contains(tls::FINGERPRINT_MISMATCH), "{error}");
             assert_eq!(broker.connects(), 1, "no login after the mismatch");
         }
+    }
+
+    /// Test Connection reports the certificate it refused, and sends no login
+    /// to it; with that fingerprint entered, it connects.
+    #[tokio::test]
+    async fn a_refused_broker_certificate_is_reported_and_connects_once_trusted() {
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let made = rcgen::CertificateParams::new(vec!["core-mosquitto".to_owned()])
+                .unwrap()
+                .self_signed(&key)
+                .unwrap();
+            let der = made.der().clone();
+            let presented = crate::camera_tls::fingerprint(&der);
+            let broker = super::test_broker::start_tls(server_config(der, &key, &[version])).await;
+            let unknown = tls_settings(broker.port);
+            let another = MqttConfig {
+                fingerprint: "00".repeat(32),
+                ..unknown.clone()
+            };
+            for config in [&unknown, &another] {
+                let refused = MqttService::test(config).await.unwrap_err();
+                assert_eq!(refused.certificate.as_deref(), Some(presented.as_str()));
+                assert!(
+                    refused.error.starts_with("Secure connection failed"),
+                    "{}",
+                    refused.error
+                );
+            }
+            assert_eq!(broker.connects(), 0, "no user name or password was sent");
+
+            let trusted = MqttConfig {
+                fingerprint: presented,
+                ..unknown
+            };
+            MqttService::test(&trusted).await.unwrap();
+            assert_eq!(broker.connects(), 1);
+        }
+    }
+
+    /// Only a refused certificate is reported, not one of a broker that could
+    /// not be reached or does not speak TLS.
+    #[tokio::test]
+    async fn other_failures_report_no_certificate() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = free.local_addr().unwrap().port();
+        drop(free);
+        assert!(MqttService::test(&tls_settings(closed))
+            .await
+            .unwrap_err()
+            .certificate
+            .is_none());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, b"not TLS at all").await;
+            }
+        });
+        let failed = MqttService::test(&tls_settings(port)).await.unwrap_err();
+        assert!(failed.certificate.is_none(), "{failed:?}");
     }
 
     /// A pinned certificate presented by a server without its private key
@@ -1059,8 +1143,13 @@ mod tests {
                 fingerprint: crate::camera_tls::fingerprint(real.cert.der()),
                 ..tls_settings(broker.port)
             };
-            let error = MqttService::test(&config).await.unwrap_err();
-            assert!(error.starts_with("Secure connection failed"), "{error}");
+            let failed = MqttService::test(&config).await.unwrap_err();
+            assert!(
+                failed.error.starts_with("Secure connection failed"),
+                "{}",
+                failed.error
+            );
+            assert!(failed.certificate.is_none(), "it is already trusted");
             assert_eq!(broker.connects(), 0);
         }
     }
