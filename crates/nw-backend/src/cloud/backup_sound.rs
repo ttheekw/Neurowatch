@@ -1,7 +1,8 @@
 //! Cloud Backup's sound: AAC as the camera sends it; any other sound the
 //! recorder can decode (G.711, PCM, Opus…) converted to AAC here, on the
-//! recorder, so the backup servers never run audio encoders. The ingest
-//! stores AAC in each minute's MP4 beside the video.
+//! recorder, so the backup servers never run audio encoders. The AAC goes
+//! into each backed-up minute's MP4 beside the video, sealed on the recorder
+//! with it.
 use base64::Engine;
 use gstreamer::prelude::*;
 use nw_backup_protocol::messages::{Codec, TrackFormat};

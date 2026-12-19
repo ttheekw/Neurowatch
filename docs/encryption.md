@@ -9,6 +9,10 @@ on your computer, and how each of those files is protected. In short:
 - **Connections to cameras are encrypted only when the camera offers it**:
   `rtsps://` streams and HTTPS. Plain `rtsp://` and `http://` cameras send video
   and sign-in details unencrypted over your network.
+- **Cloud Backup footage is encrypted on the recorder** before it is sent (or
+  kept waiting for the backup server), to the public backup key NeuroWatch
+  Cloud gives the recorder; the backup server stores only encrypted footage.
+  It is not end-to-end encryption. See [NeuroWatch Cloud](#neurowatch-cloud).
 - **NeuroWatch does not encrypt recordings, exports, event pictures or its
   settings file on disk.** To protect footage on a stolen or discarded drive,
   use disk encryption: BitLocker on Windows, LUKS on Linux, or encrypted
@@ -47,7 +51,7 @@ on your computer, and how each of those files is protected. In short:
 | Camera addresses and passwords entered in the web portal | Yes, browser to recorder | Encrypted for the recorder inside the TLS connection; the cloud passes them on. See the limit under [NeuroWatch Cloud](#neurowatch-cloud). |
 | Live video, playback and Talk in the web portal | Yes (WebRTC) | Not end to end: it passes through NeuroWatch Cloud's media server, which can read it. |
 | Clips exported from the web portal | Yes (HTTPS) | Uploaded to cloud storage for download. |
-| Cloud Backup | Yes (TLS 1.3) | Stored encrypted to a key only you hold; not end to end. |
+| Cloud Backup | Yes (TLS 1.3) | Footage is encrypted on the recorder before it is sent, to the public key NeuroWatch Cloud gives the recorder; the backup server stores only encrypted footage. Not end to end: see [NeuroWatch Cloud](#neurowatch-cloud). |
 | Email alerts | Not sent by the recorder | NeuroWatch Cloud sends them; the recorder sends it each event's basics over the cloud link. |
 | MQTT broker | Only with **Encrypted connection (TLS)** | Off unless you tick it. |
 | ntfy and webhook alerts | Only with an `https://` address | |
@@ -211,14 +215,40 @@ nothing.
 - **Clip exports** from the web portal are uploaded over HTTPS straight to cloud
   storage, then deleted from the recorder.
 - **Cloud Backup** (optional, per camera) connects over QUIC or TLS over TCP,
-  both TLS 1.3. The backup server stores the footage encrypted with a key your
-  browser makes and only you hold: NeuroWatch Cloud keeps only the half that
-  locks footage, so it cannot open stored footage, or recover it if you lose the
-  key. It is not encrypted end to end: the backup server handles each minute of
-  video unencrypted while it prepares it for storage. While the backup server
-  cannot be reached, the recorder keeps the footage waiting to be sent on its
-  own disk, unencrypted like its recordings. See
-  [Privacy and responsible use](../README.md#privacy-and-responsible-use).
+  both TLS 1.3. The recorder writes each minute of a camera's video (and its
+  sound, if the plan includes it) as an MP4 file and encrypts it as it is
+  written, before anything leaves the recorder (AES-256-GCM with a new key for
+  every file, that key encrypted to the camera's backup key with X25519). The
+  backup key is one your browser makes; NeuroWatch Cloud keeps only its public
+  half and puts it in the ticket the recorder gets for the backup. The backup
+  server stores only encrypted footage, and without the secret half the
+  footage cannot be opened or recovered.
+  - **Nothing is sent unencrypted.** A camera whose ticket has no valid backup
+    key is not backed up, and its status says **No valid Cloud Backup key for
+    this camera: set it up in the portal** (after a while this raises a Cloud
+    Backup failed event). A backup server that does not take encrypted footage
+    gets nothing, and the status says **The backup server needs an update.**
+  - **A new key** in a later ticket is used from the next keyframe: the file
+    being written ends under the old key, the next one starts under the new
+    key, and the camera's backup status shows the change with both keys'
+    fingerprints.
+  - **What the backup server sees:** each file's name (camera, date and
+    time), when it starts and ends, how many pictures it holds, its size, the
+    codec and picture size, the frame rate the recorder measured and whether
+    it holds sound. It cannot see the pictures or hear the sound.
+  - **On the recorder**, the newest few seconds of a backed-up camera's video
+    are held unencrypted in memory while they are encrypted, never on disk.
+  - **While the backup server cannot be reached**, the recorder keeps the
+    footage waiting to be sent on its own disk, already encrypted. Footage an
+    earlier version kept there unencrypted is deleted when the recorder starts,
+    not sent, and reported to the backup server as missing.
+  - **Not end-to-end encryption.** The recorder encrypts to the public key
+    NeuroWatch Cloud gives it, and has no way yet to check that the key is
+    yours: a cloud that handed out a different key could have new footage
+    encrypted to that key instead. Checking the key against a device you
+    approve is planned.
+
+  See [Privacy and responsible use](../README.md#privacy-and-responsible-use).
 
 ### MQTT and Home Assistant
 
@@ -292,7 +322,7 @@ NeuroWatch keeps its files in a few folders. On Linux, `~/.config/neurowatch`
 | Archived recordings | **Settings → Archive** folder, for example on a NAS | No | As above, and the share's own settings. |
 | Exported clips (MP4, manifest, signature, drawings file) | Where you save them; portal exports in the local data folder's `exports` until uploaded | No | As above. Signed exports show whether the files changed; they do not hide the video. See [Signed exports](signed-exports.md). |
 | Event pictures (JPEG) | Local data folder, `events` | No | Inside the local data folder, which is owner-only on Linux. |
-| Cloud Backup footage waiting to be sent | Local data folder, `backup-outage` | No | Inside the local data folder, which is owner-only on Linux. |
+| Cloud Backup footage waiting to be sent | Local data folder, `backup-outage` | Yes: encrypted to the camera's backup key before it is kept (file names, times and sizes are not) | Inside the local data folder, which is owner-only on Linux. Footage an earlier version kept there unencrypted is deleted when the recorder starts. |
 | Recording index, events and audit log | Local data folder, `neurowatch.db` | No | Owner-only on Linux. |
 | Plugin drawings history | Local data folder, `overlays.db` | No | Owner-only on Linux. |
 | Settings (`config.json`) with camera addresses, user names and passwords, the MQTT password, alert tokens and webhook addresses, plugin settings | Settings folder | No (camera passwords are base64-encoded, which anyone can decode) | Owner-only on Linux; on Windows, the access of your profile folder. |
@@ -382,9 +412,14 @@ After turning it on, check that recording keeps up in **≡ → Diagnostics**.
   status and hardware, diagnostics, thumbnails, event notices and the settings
   the portal changes without end-to-end encryption). See
   [NeuroWatch Cloud](#neurowatch-cloud).
-- **Video in the web portal and in Cloud Backup is not encrypted end to end:**
-  NeuroWatch Cloud's media server can read live video, and the backup server
-  handles each minute unencrypted while it prepares it for storage.
+- **Video in the web portal is not encrypted end to end:** NeuroWatch Cloud's
+  media server can read live video.
+- **Cloud Backup relies on the backup key NeuroWatch Cloud gives the
+  recorder.** Footage is encrypted on the recorder and the backup server stores
+  only encrypted footage, but the recorder cannot yet check that the public key
+  it encrypts to is yours, so this is not end-to-end encryption. The backup
+  server also sees when each backed-up minute starts and ends, its size, and
+  its codec and picture size. See [NeuroWatch Cloud](#neurowatch-cloud).
 - **End-to-end encryption of camera requests relies on the portal page and the
   recorder key that NeuroWatch Cloud gives your browser.** See the limit under
   [NeuroWatch Cloud](#neurowatch-cloud).

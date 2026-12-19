@@ -226,11 +226,14 @@ pub enum RunOut {
 
 impl RunOut {
     /// Send one unit; `gop_us` is when its picture group's keyframe arrived
-    /// (named in a header when the run does not start at that keyframe).
+    /// (named in a header when a video run does not start at that keyframe).
     pub async fn send(&mut self, unit: &MediaUnit, gop_us: i64) -> io::Result<()> {
         let mut bytes = Vec::with_capacity(unit.data.len() + 96);
         let header = |track: u32, live: bool, bytes: &mut Vec<u8>| {
-            let gop_start_us = (!unit.keyframe()).then_some(gop_us);
+            // Sealed pieces have no picture groups (the objects carry them).
+            let gop_start_us = (!unit.keyframe()
+                && unit.media != nw_backup_protocol::frame::MediaKind::Sealed)
+                .then_some(gop_us);
             let chunk = ClientMessage::Chunk(Chunk {
                 track,
                 live,

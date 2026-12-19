@@ -1,14 +1,23 @@
 //! Cloud Backup on the recorder: the cameras the portal says have a plan are
-//! copied in real time to a backup ingest (`docs/plans/2026-11-07-cloud-backup.md`).
+//! copied in real time to a backup ingest, encrypted here first.
 //!
 //! Every [`CHECK_INTERVAL`] the portal is asked which cameras have a plan
 //! (`link::backup`). For each, a capture thread subscribes to the camera's
 //! shared connection ([`SubscriberPolicy::cloud_backup`]: no new camera
 //! connection, nothing decoded) and pushes its video, Annex-B, into a
-//! `nw_backup_client` track; the client sends it, keeps what is unconfirmed
-//! (the outage folder), reconnects and renews. Main is used when it fits the
-//! plan, else the sub stream. With sound in the plan, the camera's sound
-//! goes too: AAC as it is, other sound converted to AAC (`backup_sound`).
+//! `nw_backup_client` sealed track. The client seals it on this recorder
+//! (fragmented MP4 in NWSEAL2 objects) to the public key the portal's ticket
+//! names for the camera, and only then sends it, keeps what is unconfirmed
+//! (the outage folder, sealed too), reconnects and renews. Without a valid
+//! key nothing of the camera is backed up and its problem says so
+//! ([`nw_backup_client::NO_KEY`]); a backup server that does not take sealed
+//! footage gets nothing ([`nw_backup_client::NEEDS_UPDATE`]).
+//!
+//! Main is used when it fits the plan, else the sub stream. The plan's frame
+//! rate is checked here, before sealing (the backup server cannot see inside
+//! the objects): a faster stream is not backed up and says why. With sound
+//! in the plan, the camera's sound goes into the same objects: AAC as it is,
+//! other sound converted to AAC (`backup_sound`).
 //!
 //! A ticket names how each stream was when its plan was priced
 //! (`CameraGrant::priced`); a stream that sends clearly more for
@@ -21,10 +30,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nw_backup_client::{AssignFuture, Assigner, Assignment, Backup, Config as ClientConfig, Track};
+use nw_backup_client::{
+    fmp4::AudioConfig, AssignFuture, Assigner, Assignment, Backup, Config as ClientConfig,
+    SealedTrack, SealedTrackSpec,
+};
 use nw_backup_protocol::{
     frame::{flags, MediaKind, MediaUnit},
-    limits::Limits,
+    limits::{Limits, Meter},
     messages::{Codec, TrackFormat, TrackKind},
     ticket::{self, PricedStream, SeenStream},
 };
@@ -32,7 +44,7 @@ use nw_core::encoded::VideoCodec;
 use serde::Serialize;
 use tokio::sync::{watch, RwLock};
 
-use super::backup_sound::SoundPath;
+use super::backup_sound::{SoundFrame, SoundPath};
 use super::link::backup::{parse_backup_reply, BackupAssignment};
 use super::link::services::BACKUP_SERVICE;
 use super::link::{CloudError, CloudNode, LinkPhase};
@@ -119,6 +131,11 @@ pub struct CameraReport {
     /// The stream sends more than its plan was priced for (still backed up), and how.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_changed: Option<String>,
+    /// Something to know that is not a problem: the camera's backup key
+    /// changed (old and new fingerprints), or unencrypted outage footage of
+    /// an earlier version was deleted unsent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 /// Which backed-up streams have sent more than they were priced for, and
@@ -305,6 +322,31 @@ struct Running {
     /// Each camera's stream as its plan priced it (tickets that say).
     priced: HashMap<String, PricedStream>,
     changes: ChangeWatch,
+    /// Cameras whose unencrypted outage footage (an earlier version's) was
+    /// deleted at start, with what to say.
+    discarded: HashMap<String, String>,
+}
+
+/// What to say about unencrypted outage footage an earlier version left,
+/// deleted at start (`Backup::discarded`), by camera; logged as well.
+fn discarded_notices(backup: &Backup) -> HashMap<String, String> {
+    let mut notices = HashMap::new();
+    for gone in backup.discarded() {
+        tracing::warn!(
+            camera = gone.camera_id.as_deref().unwrap_or("unknown"),
+            units = gone.deleted.units,
+            "Cloud Backup: outage footage an earlier version kept unencrypted was deleted, not sent"
+        );
+        if let Some(camera) = &gone.camera_id {
+            notices.insert(
+                camera.clone(),
+                "Footage waiting from before this update was deleted, not sent: it was not \
+                 encrypted. Backup goes on encrypted."
+                    .to_owned(),
+            );
+        }
+    }
+    notices
 }
 
 pub(crate) async fn run_loop(
@@ -404,12 +446,14 @@ fn apply(
             assigner.clone() as Arc<dyn Assigner>,
         ));
         tracing::info!(cameras = claims.cameras.len(), ingest = %assignment.ingest.name, "Cloud Backup: starting");
+        let discarded = discarded_notices(&backup);
         *running = Some(Running {
             backup,
             assigner,
             captures: HashMap::new(),
             priced: HashMap::new(),
             changes: ChangeWatch::default(),
+            discarded,
         });
     }
     let Some(running) = running.as_mut() else {
@@ -515,22 +559,28 @@ fn report(running: &Option<Running>, off: Option<&str>) -> StatusReport {
         .iter()
         .map(|(id, capture)| {
             let info = capture.info();
-            let track = status
+            let sealed: Vec<_> = status
                 .tracks
                 .iter()
-                .find(|t| &t.camera_id == id && t.kind == TrackKind::Video);
+                .filter(|t| &t.camera_id == id && t.kind == TrackKind::Sealed)
+                .collect();
+            // The one being sealed now (the rest only finish sending).
+            let live = sealed.iter().find(|t| !t.leftover);
             CameraReport {
                 camera_id: id.clone(),
                 stream: info.stream.into(),
                 problem: info
                     .problem
-                    .or_else(|| track.and_then(|t| t.refused.clone())),
-                unconfirmed_units: track.map_or(0, |t| t.unconfirmed_units),
-                disk_bytes: track.map_or(0, |t| t.disk_bytes),
-                behind_ms: track.map_or(0, |t| t.behind_ms),
+                    .or_else(|| live.and_then(|t| t.refused.clone())),
+                unconfirmed_units: sealed.iter().map(|t| t.unconfirmed_units).sum(),
+                disk_bytes: sealed.iter().map(|t| t.disk_bytes).sum(),
+                behind_ms: sealed.iter().map(|t| t.behind_ms).max().unwrap_or(0),
                 failing: false,
                 trouble: None,
                 stream_changed: running.changes.changed(id),
+                notice: live
+                    .and_then(|t| t.notice.clone())
+                    .or_else(|| running.discarded.get(id).cloned()),
             }
         })
         .collect();
@@ -703,16 +753,35 @@ fn capture(
             }
         };
         set_info(info, stream, None);
-        let mut track: Option<Track> = None;
+        // The stream's picture rate as the recorder measured it already, if
+        // it has: what the track declares until this capture measures it.
+        let hub_fps = {
+            let state = state.blocking_read();
+            state
+                .config
+                .cameras
+                .iter()
+                .find(|c| c.id == camera_id)
+                .and_then(|camera| state.streams.video_formats(camera).get(stream).copied())
+                .and_then(|format| format.fps)
+        };
+        let mut track: Option<SealedTrack> = None;
         let mut converter: Option<(gstreamer::Caps, Option<AnnexB>)> = None;
         let mut restart = true;
         let mut sound_state = SoundState::None;
-        let mut sound_track: Option<(TrackFormat, Track)> = None;
+        // The sound's AAC format, as the track was told it.
+        let mut sound_format: Option<TrackFormat> = None;
+        // Pictures a second as they arrive, checked against the plan here.
+        let mut meter = Meter::new();
+        // What the track declares (`SealedFormat::fps`).
+        let mut declared_fps = 0.0;
+        // Over the plan's frame rate: said, nothing sealed.
+        let mut too_fast = false;
         while !stop.load(Ordering::Acquire) {
             if switchable
                 && stream == "main"
                 && has_sub
-                && track.as_ref().is_some_and(Track::over_plan)
+                && track.as_ref().is_some_and(SealedTrack::over_plan)
             {
                 tracing::info!(
                     camera = camera_id,
@@ -733,6 +802,7 @@ fn capture(
             let (unit, after_gap) = match delivery {
                 Delivery::Discontinuity { .. } => {
                     restart = true;
+                    meter.reset();
                     // A new connection's sound: a new converter.
                     sound_state = SoundState::None;
                     continue;
@@ -741,12 +811,42 @@ fn capture(
             };
             if unit.media == Media::Audio {
                 if sound {
-                    back_up_sound(&mut sound_state, &mut sound_track, backup, camera_id, &unit);
+                    let Some((format, frames)) = sound_frames(&mut sound_state, camera_id, &unit)
+                    else {
+                        continue;
+                    };
+                    if sound_format.as_ref() != Some(&format) {
+                        if let Some(track) = &track {
+                            track.set_sound(audio_config(camera_id, &format));
+                        }
+                        sound_format = Some(format);
+                    }
+                    if let Some(track) = &track {
+                        for frame in frames {
+                            track.push(MediaUnit {
+                                media: MediaKind::Audio,
+                                flags: flags::KEYFRAME,
+                                track: 0,
+                                seq: 0,
+                                time_us: frame.time_us,
+                                pts_ns: None,
+                                dts_ns: None,
+                                data: frame.data,
+                            });
+                        }
+                    }
                 }
                 continue;
             }
+            if after_gap {
+                meter.reset();
+            }
             restart |= after_gap;
             let keyframe = unit.keyframe();
+            // Every picture is measured, sent or not, so a stream that slows
+            // down to fit its plan is seen (arrival times: they never go back,
+            // unlike the times of a stream with B-frames).
+            meter.add(unit.arrived_us, unit.buffer.size(), true);
             if restart && !keyframe {
                 continue;
             }
@@ -793,26 +893,38 @@ fn capture(
                     continue;
                 }
                 set_info(info, stream, None);
-                let format = TrackFormat {
-                    codec: match next.codec {
-                        VideoCodec::H264 => Codec::H264,
-                        VideoCodec::H265 => Codec::H265,
-                    },
-                    width: Some(next.width),
-                    height: Some(next.height),
-                    sample_rate: None,
-                    channels: None,
-                    codec_data: None,
-                    sealed: None,
+                too_fast = false;
+                let codec = match next.codec {
+                    VideoCodec::H264 => Codec::H264,
+                    VideoCodec::H265 => Codec::H265,
                 };
-                // A new codec is a new track; a new size is told to the one there.
+                // A new codec is a new track (the one there finishes its
+                // object and sends what it has); a new size is told to the
+                // one there.
                 let same_codec = converter
                     .as_ref()
                     .and_then(|(_, old)| old.as_ref())
                     .is_some_and(|old| old.codec == next.codec);
                 match &track {
-                    Some(existing) if same_codec => existing.set_format(format),
-                    _ => track = Some(backup.track(camera_id, TrackKind::Video, format)),
+                    Some(existing) if same_codec => existing.set_size(next.width, next.height),
+                    _ => {
+                        // Declared until measured: what this capture or the
+                        // recorder measured, else the most the plan allows
+                        // (the plan is checked here as it is measured).
+                        declared_fps = meter.fps().or(hub_fps).unwrap_or(plan.max_fps);
+                        let spec = SealedTrackSpec::new(
+                            codec,
+                            next.width,
+                            next.height,
+                            declared_fps,
+                            sound,
+                        );
+                        let sealed = backup.sealed_track(camera_id, spec);
+                        if let Some(format) = &sound_format {
+                            sealed.set_sound(audio_config(camera_id, format));
+                        }
+                        track = Some(sealed);
+                    }
                 }
                 if let Ok(mut info) = info.lock() {
                     info.codec = Some(match next.codec {
@@ -826,6 +938,38 @@ fn capture(
             let (Some(track), Some((_, Some(annexb)))) = (&track, &converter) else {
                 continue;
             };
+            // The plan's frame rate, checked before anything is sealed: the
+            // backup server cannot count pictures inside sealed objects.
+            let plan = limits.lock().map(|l| *l).unwrap_or(Limits::P1080_10);
+            if let Some(why) = frame_rate_problem(&plan, &meter) {
+                if switchable && stream == "main" && has_sub {
+                    tracing::info!(
+                        camera = camera_id,
+                        "Cloud Backup: main stream is over the plan's frame rate; using the sub stream"
+                    );
+                    stream = "sub";
+                    continue 'connection;
+                }
+                if !too_fast {
+                    set_info(info, stream, Some(why));
+                    too_fast = true;
+                }
+                // Nothing is sealed until it fits; then from a keyframe.
+                restart = true;
+                continue;
+            }
+            if too_fast {
+                set_info(info, stream, None);
+                too_fast = false;
+            }
+            // The rate declared the next time the track opens follows what
+            // is measured.
+            if let Some(fps) = meter.fps() {
+                if (fps - declared_fps).abs() >= FPS_STEP {
+                    track.set_fps(fps);
+                    declared_fps = fps;
+                }
+            }
             let data = match unit.buffer.map_readable() {
                 Ok(map) => annexb.convert(&map, keyframe),
                 Err(_) => None,
@@ -861,15 +1005,16 @@ enum SoundState {
     Failed(gstreamer::Caps),
 }
 
-/// One sound unit into the camera's sound track (made once its AAC format
-/// is known; a new format is a new track).
-fn back_up_sound(
+/// A declared frame rate is updated when the measured one moves this much.
+const FPS_STEP: f64 = 0.5;
+
+/// One sound unit as AAC frames, with their format (once it is known).
+/// Sound the recorder cannot convert is said once and dropped.
+fn sound_frames(
     state: &mut SoundState,
-    track: &mut Option<(TrackFormat, Track)>,
-    backup: &Backup,
     camera_id: &str,
     unit: &crate::streams::SharedUnit,
-) {
+) -> Option<(TrackFormat, Vec<SoundFrame>)> {
     let same = match &*state {
         SoundState::Ready(caps, _) | SoundState::Failed(caps) => *caps == unit.caps,
         SoundState::None => false,
@@ -884,34 +1029,40 @@ fn back_up_sound(
         };
     }
     let SoundState::Ready(_, path) = state else {
-        return;
+        return None;
     };
     let frames = path.push(unit);
     if frames.is_empty() {
-        return;
+        return None;
     }
-    let Some(format) = path.format() else { return };
-    if track.as_ref().is_none_or(|(known, _)| *known != format) {
-        *track = Some((
-            format.clone(),
-            backup.track(camera_id, TrackKind::Audio, format),
-        ));
+    Some((path.format()?, frames))
+}
+
+/// The sealed objects' sound track for an AAC format (`None`: its
+/// AudioSpecificConfig cannot be read, so the sound is left out).
+fn audio_config(camera_id: &str, format: &TrackFormat) -> Option<AudioConfig> {
+    use base64::Engine;
+    let config = format
+        .codec_data
+        .as_deref()
+        .and_then(|data| base64::engine::general_purpose::STANDARD.decode(data).ok())
+        .and_then(|data| AudioConfig::from_audio_specific_config(&data).ok());
+    if config.is_none() {
+        tracing::warn!(
+            camera = camera_id,
+            "Cloud Backup: this camera's sound format cannot be backed up"
+        );
     }
-    let Some((_, track)) = track.as_ref() else {
-        return;
-    };
-    for frame in frames {
-        track.push(MediaUnit {
-            media: MediaKind::Audio,
-            flags: flags::KEYFRAME,
-            track: 0,
-            seq: 0,
-            time_us: frame.time_us,
-            pts_ns: None,
-            dts_ns: None,
-            data: frame.data,
-        });
-    }
+    config
+}
+
+/// Why a stream is over its plan's frame rate, once measured.
+fn frame_rate_problem(plan: &Limits, meter: &Meter) -> Option<String> {
+    let breach = plan.check_fps(meter.fps()?).err()?;
+    Some(format!(
+        "{} Lower the camera's frame rate, or give it a slower stream.",
+        plan.explain(&breach)
+    ))
 }
 
 /// Sleep up to `time`; true when asked to stop meanwhile.
@@ -1072,6 +1223,62 @@ mod run_tests {
         }
     }
 
+    /// An assigner whose ingest cannot be reached: the client still reads
+    /// each camera's backup key from the ticket, and seals as in an outage.
+    struct Unreachable(String);
+    impl Assigner for Unreachable {
+        fn assign(&self) -> AssignFuture<'_> {
+            let ticket = self.0.clone();
+            Box::pin(async move {
+                Ok(Assignment {
+                    ticket,
+                    server_name: "ingest.example.com".into(),
+                    quic: None,
+                    tcp: Some("127.0.0.1:1".into()),
+                    instance_key: None,
+                })
+            })
+        }
+    }
+
+    /// A valid X25519 public key (the base point) as a ticket names it.
+    const SEAL_KEY: &str = "0900000000000000000000000000000000000000000000000000000000000000";
+
+    /// A grant for `camera` with a backup key.
+    fn keyed(camera: &str, limits: Limits) -> CameraGrant {
+        CameraGrant {
+            seal_key: Some(SEAL_KEY.into()),
+            ..grant(camera, Some("main"), false, limits)
+        }
+    }
+
+    /// A client whose outage folder remembers where the ingest keeps every
+    /// camera's objects (as after an earlier connection), so it seals while
+    /// the ingest is out of reach.
+    fn outage_client(dir: &std::path::Path, cameras: &[&str]) -> ClientConfig {
+        let prefixes: serde_json::Map<String, serde_json::Value> = cameras
+            .iter()
+            .map(|camera| ((*camera).to_owned(), "backup/org/cam/".into()))
+            .collect();
+        std::fs::write(
+            dir.join(nw_backup_client::sealed::PREFIXES_FILE),
+            serde_json::Value::Object(prefixes).to_string(),
+        )
+        .unwrap();
+        ClientConfig {
+            outage_dir: Some(dir.to_owned()),
+            ..client_config()
+        }
+    }
+
+    /// The fixture's 25 pictures a second fit.
+    fn roomy() -> Limits {
+        Limits {
+            max_fps: 30.0,
+            ..Limits::P1080_10
+        }
+    }
+
     fn client_config() -> ClientConfig {
         ClientConfig {
             node_key: ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]),
@@ -1177,27 +1384,38 @@ mod run_tests {
         let fixture = CameraFile::new(250);
         let id = fixture.camera.id.clone();
         let state = state_with(vec![fixture.camera.clone()]);
-        let backup = Arc::new(Backup::start(client_config(), Arc::new(NoPlan)));
+        let outage = temp_dir("sealed");
+        let backup = Arc::new(Backup::start(
+            outage_client(&outage, &[id.as_str()]),
+            Arc::new(Unreachable(ticket_for(vec![keyed(&id, roomy())]))),
+        ));
         let capture = Capture::start(
             state.clone(),
             backup.clone(),
             id.clone(),
-            Limits::P1080_10,
+            roomy(),
             false,
             Some("main"),
         );
+        // Sealed on the recorder and kept until an ingest confirms it: the
+        // only kind of track there is.
         until(|| {
             backup
                 .status()
                 .tracks
                 .iter()
-                .any(|t| t.kind == TrackKind::Video && t.unconfirmed_units > 0)
+                .any(|t| t.kind == TrackKind::Sealed && t.unconfirmed_units > 0)
         })
         .await;
+        assert!(backup
+            .status()
+            .tracks
+            .iter()
+            .all(|t| t.kind == TrackKind::Sealed && t.refused.is_none()));
         until(|| capture.info().codec.is_some()).await;
         assert_eq!(capture.info().codec, Some("h264"));
         assert_eq!(capture.info().problem, None);
-        capture.set_limits(Limits::P1080_10);
+        capture.set_limits(roomy());
 
         let node_dir = temp_dir("node");
         let node = CloudNode::open(node_dir.join("node")).unwrap();
@@ -1217,6 +1435,7 @@ mod run_tests {
             captures,
             priced,
             changes: ChangeWatch::default(),
+            discarded: HashMap::new(),
         });
 
         // The stream is H.264, the plan was priced for H.265: a change.
@@ -1238,6 +1457,7 @@ mod run_tests {
             (id.as_str(), "main")
         );
         assert!(camera.unconfirmed_units > 0 && camera.problem.is_none());
+        assert_eq!(camera.notice, None);
         assert!(camera
             .stream_changed
             .as_deref()
@@ -1253,6 +1473,149 @@ mod run_tests {
         // Stopping what is not running is nothing.
         stop_running(&mut running).await;
         let _ = std::fs::remove_dir_all(node_dir);
+        let _ = std::fs::remove_dir_all(outage);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_camera_without_a_valid_backup_key_is_not_backed_up_and_fails() {
+        let _env = DEV_ASSIGNMENT_ENV.lock().await;
+        let fixture = CameraFile::new(250);
+        let id = fixture.camera.id.clone();
+        let state = state_with(vec![fixture.camera.clone()]);
+        let outage = temp_dir("no-key");
+        // The portal's ticket names no key for the camera.
+        let backup = Arc::new(Backup::start(
+            outage_client(&outage, &[id.as_str()]),
+            Arc::new(Unreachable(ticket_for(vec![grant(
+                &id,
+                Some("main"),
+                false,
+                roomy(),
+            )]))),
+        ));
+        let capture = Capture::start(
+            state.clone(),
+            backup.clone(),
+            id.clone(),
+            roomy(),
+            false,
+            Some("main"),
+        );
+        let node_dir = temp_dir("no-key-node");
+        let node = CloudNode::open(node_dir.join("node")).unwrap();
+        let mut captures = HashMap::new();
+        captures.insert(id.clone(), capture);
+        let mut running = Some(Running {
+            backup: backup.clone(),
+            assigner: Arc::new(PortalAssigner {
+                node: node.shared(),
+                cached: Mutex::new(None),
+            }),
+            captures,
+            priced: HashMap::new(),
+            changes: ChangeWatch::default(),
+            discarded: HashMap::new(),
+        });
+        until(|| {
+            report(&running, None).cameras[0].problem.as_deref() == Some(nw_backup_client::NO_KEY)
+        })
+        .await;
+        // The camera's pictures keep arriving; none is sealed or kept.
+        until(|| {
+            running.as_ref().unwrap().captures[&id]
+                .info()
+                .codec
+                .is_some()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let shown = report(&running, None);
+        assert_eq!(shown.cameras[0].unconfirmed_units, 0);
+        assert!(backup
+            .status()
+            .tracks
+            .iter()
+            .all(|t| t.unconfirmed_units == 0));
+        // A problem: after FAIL_AFTER the camera is failing (the recorder's
+        // `backup_failed` event).
+        let status = BackupStatus::default();
+        let start = std::time::Instant::now();
+        status.set_at(shown.clone(), start);
+        assert!(!status.report().cameras[0].failing);
+        status.set_at(shown, start + FAIL_AFTER);
+        let failing = &status.report().cameras[0];
+        assert!(failing.failing);
+        assert_eq!(failing.trouble.as_deref(), Some(nw_backup_client::NO_KEY));
+
+        stop_running(&mut running).await;
+        let _ = std::fs::remove_dir_all(node_dir);
+        let _ = std::fs::remove_dir_all(outage);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_over_the_plans_frame_rate_is_not_sealed() {
+        let _env = DEV_ASSIGNMENT_ENV.lock().await;
+        // 25 pictures a second; the plan allows 10.
+        let fixture = CameraFile::new(250);
+        let id = fixture.camera.id.clone();
+        let state = state_with(vec![fixture.camera.clone()]);
+        let outage = temp_dir("too-fast");
+        let backup = Arc::new(Backup::start(
+            outage_client(&outage, &[id.as_str()]),
+            Arc::new(Unreachable(ticket_for(vec![keyed(&id, Limits::P1080_10)]))),
+        ));
+        let capture = Capture::start(
+            state.clone(),
+            backup.clone(),
+            id.clone(),
+            Limits::P1080_10,
+            false,
+            Some("main"),
+        );
+        // Measured over a couple of seconds, then said (a named stream is
+        // never swapped for the other one).
+        until(|| capture.info().problem.is_some()).await;
+        let why = capture.info().problem.unwrap();
+        assert!(
+            why.contains("pictures a second") && why.contains("the plan allows 10"),
+            "{why}"
+        );
+        assert_eq!(capture.info().stream, "main");
+        // Nothing more is kept while it does not fit.
+        let kept = |backup: &Backup| -> usize {
+            backup
+                .status()
+                .tracks
+                .iter()
+                .map(|t| t.unconfirmed_units)
+                .sum()
+        };
+        let before = kept(&backup);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(kept(&backup), before);
+        // The plan allows it now: sealing starts again.
+        capture.set_limits(roomy());
+        until(|| capture.info().problem.is_none() && kept(&backup) > before).await;
+
+        drop_off_thread(capture).await;
+        backup.stop().await;
+        let _ = std::fs::remove_dir_all(outage);
+    }
+
+    #[test]
+    fn the_plans_frame_rate_is_checked_once_measured() {
+        let mut meter = Meter::new();
+        assert_eq!(frame_rate_problem(&Limits::P1080_10, &meter), None);
+        // Three seconds at 25 pictures a second.
+        for i in 0..75 {
+            meter.add(i * 40_000, 1000, true);
+        }
+        let why = frame_rate_problem(&Limits::P1080_10, &meter).unwrap();
+        assert!(
+            why.starts_with("This stream sends 25.0 pictures a second; the plan allows 10."),
+            "{why}"
+        );
+        assert_eq!(frame_rate_problem(&roomy(), &meter), None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1465,69 +1828,65 @@ mod run_tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn sound_is_converted_into_a_track_and_unusable_sound_is_said_once() {
-        let _env = DEV_ASSIGNMENT_ENV.lock().await;
+    #[test]
+    fn sound_is_converted_to_aac_for_the_sealed_objects_and_unusable_sound_is_said_once() {
         gstreamer::init().unwrap();
-        let backup = Backup::start(client_config(), Arc::new(NoPlan));
         let mut state = SoundState::None;
-        let mut track = None;
 
-        // Sound that cannot be backed up: failed once, nothing sent.
+        // Sound that cannot be backed up: failed once, nothing to seal.
         let odd = gstreamer::Caps::builder("audio/x-unknown").build();
-        back_up_sound(&mut state, &mut track, &backup, "cam", &sound_unit(&odd, 0));
+        assert!(sound_frames(&mut state, "cam", &sound_unit(&odd, 0)).is_none());
         assert!(matches!(&state, SoundState::Failed(caps) if *caps == odd));
-        back_up_sound(&mut state, &mut track, &backup, "cam", &sound_unit(&odd, 1));
-        assert!(track.is_none());
+        assert!(sound_frames(&mut state, "cam", &sound_unit(&odd, 1)).is_none());
 
         let encoder = ["voaacenc", "fdkaacenc", "avenc_aac", "faac"]
             .iter()
             .any(|name| gstreamer::ElementFactory::find(name).is_some());
         if !encoder || gstreamer::ElementFactory::find("alawdec").is_none() {
             eprintln!("no AAC encoder or G.711 decoder here: skipped");
-            backup.stop().await;
             return;
         }
         let alaw = gstreamer::Caps::builder("audio/x-alaw")
             .field("rate", 8000i32)
             .field("channels", 1i32)
             .build();
-        for i in 0..150 {
-            back_up_sound(
-                &mut state,
-                &mut track,
-                &backup,
-                "cam",
-                &sound_unit(&alaw, i),
-            );
-            if track.is_some() {
+        let mut converted = None;
+        for i in 0..400 {
+            converted = sound_frames(&mut state, "cam", &sound_unit(&alaw, i));
+            if converted.is_some() {
                 break;
+            }
+            // The encoder may need a moment before its first frame.
+            if i >= 150 {
+                std::thread::sleep(Duration::from_millis(5));
             }
         }
         assert!(matches!(&state, SoundState::Ready(caps, _) if *caps == alaw));
-        // The encoder may need a moment before its first frame.
-        for i in 150..400 {
-            if track.is_some() {
-                break;
-            }
-            back_up_sound(
-                &mut state,
-                &mut track,
-                &backup,
-                "cam",
-                &sound_unit(&alaw, i),
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        if let Some((format, frames)) = converted {
+            assert_eq!(format.codec, Codec::Aac);
+            assert!(!frames.is_empty());
+            // The objects' sound track is made from its AudioSpecificConfig.
+            assert!(audio_config("cam", &format).is_some());
         }
-        if track.is_some() {
-            assert!(backup
-                .status()
-                .tracks
-                .iter()
-                .any(|t| t.kind == TrackKind::Audio && t.camera_id == "cam"));
-        }
-        drop(track);
-        backup.stop().await;
+    }
+
+    #[test]
+    fn an_aac_format_gives_the_sealed_objects_their_sound_track() {
+        let format = |codec_data: Option<&str>| TrackFormat {
+            codec: Codec::Aac,
+            width: None,
+            height: None,
+            sample_rate: Some(44_100),
+            channels: Some(2),
+            codec_data: codec_data.map(str::to_owned),
+            sealed: None,
+        };
+        // AAC-LC, 44.1 kHz, stereo.
+        assert!(audio_config("cam", &format(Some("EhA="))).is_some());
+        // No configuration, or one that is not AAC's: no sound track.
+        assert!(audio_config("cam", &format(None)).is_none());
+        assert!(audio_config("cam", &format(Some("not base64"))).is_none());
+        assert!(audio_config("cam", &format(Some("AAA="))).is_none());
     }
 
     /// `NW_BACKUP_DEV_ASSIGNMENT` is process-wide: everything that reads it
