@@ -605,7 +605,7 @@ fn capture_ws_logs(filter: String) -> (CapturedWsLogs, tracing::subscriber::Defa
         .with_env_filter(filter)
         .with_writer(output.clone())
         .finish();
-    let guard = tracing::subscriber::set_default(subscriber);
+    let guard = crate::logging::test_capture::set_default(subscriber);
     (output, guard)
 }
 

@@ -1095,7 +1095,7 @@ mod tests {
                 .with_env_filter(crate::logging::default_log_filter())
                 .with_writer(logs.clone())
                 .finish();
-            let _guard = tracing::subscriber::set_default(subscriber);
+            let _guard = crate::logging::test_capture::set_default(subscriber);
             let config = crate::config::AppConfig {
                 mqtt,
                 ..crate::config::AppConfig::default()
