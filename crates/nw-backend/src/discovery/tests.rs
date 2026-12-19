@@ -740,3 +740,24 @@ fn the_grid_stream_is_suggested_even_when_sizes_are_unknown() {
     let (main, sub) = suggested_streams(&streams[1..2]);
     assert_eq!((main.as_deref(), sub), (Some("s2"), None));
 }
+
+#[test]
+fn a_cached_candidate_never_shows_its_password_in_debug_output() {
+    let mut candidate = new_candidate(
+        "c1".into(),
+        Ipv4Addr::new(10, 0, 0, 9),
+        blank_probe(),
+        Vec::new(),
+    );
+    candidate.credentials = creds("Hq4-candidate-pw-never-printed-8Ls");
+    for text in [format!("{candidate:?}"), format!("{candidate:#?}")] {
+        assert!(text.contains("Candidate"), "{text}");
+        assert!(text.contains("Credentials"), "{text}");
+        assert!(text.contains("<redacted>"), "{text}");
+        assert!(
+            !text.contains("Hq4-candidate-pw-never-printed-8Ls"),
+            "{text}"
+        );
+        assert!(!text.contains("never-printed"), "{text}");
+    }
+}
