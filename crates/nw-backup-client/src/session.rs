@@ -1,17 +1,24 @@
 //! Sessions with an ingest, one after another until stopped.
+//!
+//! Sessions speak protocol 2 (sealed tracks). An ingest that refuses it, or
+//! refuses a sealed track as something it does not know, gets nothing: the
+//! session ends with [`NEEDS_UPDATE`] and is tried again slowly. Footage is
+//! never sent to it unsealed instead.
 use crate::{
     lock, now_us,
+    sealed::{self, NEEDS_UPDATE, NO_KEY},
     transport::{self, Connected, Link},
     Assigner, Shared, TrackState,
 };
 use nw_backup_protocol::{
     frame::{Frame, MediaKind},
     messages::{
-        self, ClientMessage, Gap, Hello, OpenTrack, Ping, RefusalCode, Renew, ServerMessage,
+        self, ClientMessage, Gap, GapReason, Hello, OpenTrack, Ping, RefusalCode, Renew,
+        ServerMessage, TrackKind,
     },
     ranges::SeqRanges,
     ticket::{self, Ticket},
-    PROTOCOL_VERSION,
+    PROTOCOL_VERSION_SEALED,
 };
 use std::{
     collections::HashMap,
@@ -42,13 +49,24 @@ const MAX_SERVER_WAIT: Duration = Duration::from_secs(30 * 60);
 fn server_wait(ms: u32) -> Duration {
     Duration::from_millis(u64::from(ms)).min(MAX_SERVER_WAIT)
 }
-/// A sound run is cut into runs this long (every sound unit is a keyframe).
+/// A sound or sealed run is cut into runs this long (every such unit stands
+/// on its own).
 const SOUND_RUN_US: i64 = 2_000_000;
+
+/// Whether `unit` starts a new run after one started at `started_us`.
+fn starts_run(unit: &nw_backup_protocol::frame::MediaUnit, started_us: i64) -> bool {
+    match unit.media {
+        MediaKind::Video => unit.keyframe(),
+        MediaKind::Audio | MediaKind::Sealed => unit.time_us - started_us > SOUND_RUN_US,
+    }
+}
 
 enum Ended {
     Stopped,
     Moved(Duration),
     Failed(String),
+    /// The ingest does not take sealed tracks: nothing is sent to it.
+    NeedsUpdate,
 }
 
 static RUNS: AtomicU64 = AtomicU64::new(1);
@@ -64,12 +82,21 @@ pub(crate) async fn run(shared: Arc<Shared>, assigner: Arc<dyn Assigner>) {
         let ended = session(&shared, assigner.as_ref()).await;
         for track in lock(&shared.tracks).values() {
             lock(&track.outbox).disconnected();
+            *lock(&track.opened_key) = None;
+            if let Some(seal) = &track.seal {
+                lock(seal).disconnected();
+            }
         }
         let wait = match ended {
             Ended::Stopped => return,
             Ended::Moved(wait) => {
                 failures = 0;
                 wait
+            }
+            Ended::NeedsUpdate => {
+                tracing::warn!("cloud backup: the backup server does not take sealed footage; nothing is sent to it");
+                set_status(&shared, "retrying", None, None, Some(NEEDS_UPDATE.into()));
+                REFUSAL_RETRY
             }
             Ended::Failed(problem) => {
                 tracing::info!(%problem, "cloud backup: not connected");
@@ -113,6 +140,8 @@ async fn session(shared: &Arc<Shared>, assigner: &dyn Assigner) -> Ended {
     let Some(mut claims) = ticket::read_claims(&assignment.ticket) else {
         return Ended::Failed("The backup ticket could not be read.".into());
     };
+    // Each camera's key, for sealing while not connected too.
+    sealed::learn_keys(shared, &claims);
     let tls = shared.config.tls.clone();
     let mut problems = Vec::new();
     let mut connected: Option<Connected> = None;
@@ -142,7 +171,7 @@ async fn session(shared: &Arc<Shared>, assigner: &dyn Assigner) -> Ended {
         ));
     };
     let hello = ClientMessage::Hello(Hello {
-        protocol: PROTOCOL_VERSION,
+        protocol: PROTOCOL_VERSION_SEALED,
         ticket: assignment.ticket.clone(),
         signature: ticket::sign(
             &shared.config.node_key,
@@ -163,6 +192,9 @@ async fn session(shared: &Arc<Shared>, assigner: &dyn Assigner) -> Ended {
         }
         Ok(Ok(Some(ServerMessage::Refused(refused)))) => {
             link.close();
+            if refused.code == RefusalCode::UnsupportedProtocol {
+                return Ended::NeedsUpdate;
+            }
             return Ended::Failed(refusal_text(refused.code, &refused.message));
         }
         Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
@@ -237,9 +269,13 @@ async fn connected_session(
             if retry_at.get(&number).is_some_and(|at| *at > Instant::now()) {
                 continue;
             }
+            if track.kind == TrackKind::Unknown {
+                // Refused when it was made: never offered.
+                continue;
+            }
             if claims.camera(&track.camera_id).is_none() {
-                if track.recovered {
-                    // Left by a previous run for a camera whose plan has ended.
+                if track.leftover() {
+                    // Left for a camera whose plan has ended.
                     lock(&track.outbox).discard();
                     lock(&shared.tracks).remove(&number);
                     continue;
@@ -247,6 +283,20 @@ async fn connected_session(
                 *lock(&track.refused) = Some((None, "This camera has no backup plan.".into()));
                 retry_at.insert(number, Instant::now() + REFUSAL_RETRY);
                 continue;
+            }
+            if track.kind == TrackKind::Sealed {
+                // Opened with the key the ticket names now; the ingest checks
+                // every object against it. No valid key: not opened at all.
+                match sealed::key_in(claims, &track.camera_id) {
+                    Ok(key) => *lock(&track.opened_key) = Some(key),
+                    Err(error) => {
+                        tracing::info!(camera = %track.camera_id, %error, "cloud backup: track not opened: no valid backup key");
+                        *lock(&track.opened_key) = None;
+                        *lock(&track.refused) = Some((None, NO_KEY.into()));
+                        retry_at.insert(number, Instant::now() + REFUSAL_RETRY);
+                        continue;
+                    }
+                }
             }
             let format = lock(&track.format).clone();
             let message = ClientMessage::OpenTrack(OpenTrack {
@@ -285,7 +335,27 @@ async fn connected_session(
                     ServerMessage::TrackOpened(opened) => {
                         asked.remove(&opened.track);
                         if let Some(track) = tracks.iter().find(|t| t.number == opened.track) {
-                            {
+                            if track.kind == TrackKind::Sealed {
+                                if let Err(why) = sealed::on_opened(shared, track, &opened) {
+                                    if why == NEEDS_UPDATE {
+                                        // It opened a sealed track without
+                                        // saying where its objects go.
+                                        return say_bye(link, Ended::NeedsUpdate).await;
+                                    }
+                                    tracing::warn!(camera = %track.camera_id, "cloud backup: {why}");
+                                    *lock(&track.refused) = Some((None, why.into()));
+                                    retry_at.insert(track.number, Instant::now() + REFUSAL_RETRY);
+                                    let _ = link
+                                        .send(&ClientMessage::CloseTrack(messages::CloseTrack {
+                                            track: track.number,
+                                        }))
+                                        .await;
+                                    continue;
+                                }
+                                for gap in discarded_gaps(shared, track) {
+                                    let _ = link.send(&gap).await;
+                                }
+                            } else {
                                 let mut outbox = lock(&track.outbox);
                                 outbox.confirmed(&SeqRanges::from_wire(&opened.durable));
                                 outbox.connected();
@@ -301,6 +371,12 @@ async fn connected_session(
                         asked.remove(&refused.track);
                         open.remove(&refused.track);
                         if let Some(track) = tracks.iter().find(|t| t.number == refused.track) {
+                            if track.kind == TrackKind::Sealed && sealed::refusal_needs_update(refused.code) {
+                                // It does not know sealed tracks: nothing is
+                                // sent to it, sealed or not.
+                                tracing::info!(camera = %track.camera_id, message = %refused.message, "cloud backup: sealed track refused");
+                                return say_bye(link, Ended::NeedsUpdate).await;
+                            }
                             tracing::info!(camera = %track.camera_id, message = %refused.message, "cloud backup: track refused");
                             *lock(&track.refused) = Some((Some(refused.code), refused.message.clone()));
                         }
@@ -317,6 +393,9 @@ async fn connected_session(
                         return Ended::Moved(server_wait(moving.retry_after_ms));
                     }
                     ServerMessage::Refused(refused) => {
+                        if refused.code == RefusalCode::UnsupportedProtocol {
+                            return Ended::NeedsUpdate;
+                        }
                         return Ended::Failed(refusal_text(refused.code, &refused.message));
                     }
                     ServerMessage::TicketAccepted(_) => renewing = false,
@@ -334,14 +413,14 @@ async fn connected_session(
                 let now = now_us();
                 for track in &tracks {
                     let Some(grant) = claims.camera(&track.camera_id) else { continue };
+                    let is_open = open.contains_key(&track.number);
                     let gaps = {
                         let mut outbox = lock(&track.outbox);
                         outbox.expire(now - i64::from(grant.retention_s) * 1_000_000);
-                        outbox.take_given_up()
+                        // Kept until the track is open: an outage's gaps are
+                        // reported after it.
+                        if is_open { outbox.take_given_up() } else { Vec::new() }
                     };
-                    if !open.contains_key(&track.number) {
-                        continue;
-                    }
                     for gap in gaps {
                         let message = ClientMessage::Gap(Gap {
                             track: track.number,
@@ -353,9 +432,9 @@ async fn connected_session(
                         let _ = link.send(&message).await;
                     }
                 }
-                // Recovered tracks sent (or expired) entirely are done.
+                // Leftover tracks sent (or expired) entirely are done.
                 for track in &tracks {
-                    if track.recovered && open.contains_key(&track.number) && lock(&track.outbox).counts().units == 0 {
+                    if track.leftover() && open.contains_key(&track.number) && lock(&track.outbox).counts().units == 0 {
                         open.remove(&track.number);
                         lock(&track.outbox).discard();
                         lock(&shared.tracks).remove(&track.number);
@@ -383,8 +462,27 @@ async fn connected_session(
                         if link.send(&renew).await.is_err() {
                             return Ended::Failed("The connection to the backup server was lost.".into());
                         }
+                        sealed::learn_keys(shared, &next_claims);
+                        // The ingest keeps the key a track opened with: a
+                        // new key for a sealed track open (or being opened)
+                        // in this session needs a new session.
+                        let moved = tracks.iter().any(|track| {
+                            (open.contains_key(&track.number) || asked.contains_key(&track.number))
+                                && sealed::key_moved(track, &next_claims)
+                        });
                         *claims = next_claims;
                         renew_at = renewal_instant(claims);
+                        if moved {
+                            tracing::info!("cloud backup: a camera's backup key changed; connecting again");
+                            return say_bye(link, Ended::Moved(Duration::ZERO)).await;
+                        }
+                        // Tracks this recorder held back (no key, no plan)
+                        // are offered again under the new ticket.
+                        for track in &tracks {
+                            if matches!(lock(&track.refused).as_ref(), Some((None, _))) {
+                                retry_at.remove(&track.number);
+                            }
+                        }
                     }
                     // Assigned elsewhere: go there.
                     Ok(_) => return Ended::Moved(Duration::ZERO),
@@ -396,13 +494,40 @@ async fn connected_session(
                 }
             }
             _ = stopping.changed() => {
-                let _ = link.send(&ClientMessage::Bye).await;
-                // Let the goodbye arrive before the connection closes.
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                return Ended::Stopped;
+                return say_bye(link, Ended::Stopped).await;
             }
         }
     }
+}
+
+/// Says goodbye, and lets it arrive before the connection closes.
+async fn say_bye(link: &Link, ended: Ended) -> Ended {
+    let _ = link.send(&ClientMessage::Bye).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    ended
+}
+
+/// Gaps for unsealed footage of an earlier version that was deleted at
+/// start without being sent, for the camera of the sealed `track` that just
+/// opened (reported once). They name no unit numbers: those were another
+/// track's.
+fn discarded_gaps(shared: &Shared, track: &TrackState) -> Vec<ClientMessage> {
+    let mut discarded = lock(&shared.discarded);
+    let mut gaps = Vec::new();
+    discarded.retain(|old| {
+        if old.camera_id.as_deref() != Some(track.camera_id.as_str()) {
+            return true;
+        }
+        gaps.push(ClientMessage::Gap(Gap {
+            track: track.number,
+            seqs: None,
+            from_time_us: old.deleted.from_time_us,
+            to_time_us: old.deleted.to_time_us,
+            reason: GapReason::Unknown,
+        }));
+        false
+    });
+    gaps
 }
 
 /// Renew at two thirds of the ticket's life, and within a day whatever its
@@ -434,10 +559,7 @@ async fn send_live(track: Arc<TrackState>, link: Link) {
                 let new_run = match &run {
                     None => true,
                     Some((_, started)) => {
-                        after.is_none_or(|a| unit.seq != a + 1)
-                            || (unit.media == MediaKind::Video && unit.keyframe())
-                            || (unit.media == MediaKind::Audio
-                                && unit.time_us - started > SOUND_RUN_US)
+                        after.is_none_or(|a| unit.seq != a + 1) || starts_run(&unit, *started)
                     }
                 };
                 if new_run {
@@ -487,10 +609,7 @@ async fn send_backlog(track: Arc<TrackState>, link: Link) {
                 let new_run = match &run {
                     None => true,
                     Some((_, started)) => {
-                        last.is_none_or(|l| unit.seq != l + 1)
-                            || (unit.media == MediaKind::Video && unit.keyframe())
-                            || (unit.media == MediaKind::Audio
-                                && unit.time_us - started > SOUND_RUN_US)
+                        last.is_none_or(|l| unit.seq != l + 1) || starts_run(&unit, *started)
                     }
                 };
                 if new_run {
@@ -546,6 +665,7 @@ async fn next_message(reader: &mut transport::Reader) -> std::io::Result<Option<
 
 fn refusal_text(code: RefusalCode, message: &str) -> String {
     match code {
+        RefusalCode::UnsupportedProtocol => NEEDS_UPDATE.into(),
         RefusalCode::TicketExpired => "The backup ticket expired; asking for a new one.".into(),
         RefusalCode::Busy => "The backup server is busy; trying again.".into(),
         _ => format!("The backup server refused the connection: {message}"),
@@ -684,6 +804,15 @@ mod tests {
         })
     }
 
+    /// The answer to `open`: sealed tracks are told where their objects go.
+    fn opened_for(open: &OpenTrack) -> ServerMessage {
+        ServerMessage::TrackOpened(TrackOpened {
+            track: open.track,
+            durable: vec![],
+            object_prefix: (open.kind == TrackKind::Sealed).then(|| "backup/org/cam-1/".into()),
+        })
+    }
+
     fn base64url(bytes: &[u8]) -> String {
         const ALPHABET: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -706,13 +835,25 @@ mod tests {
 
     /// A ticket naming `cam-1` (the stand-in does not check signatures).
     fn ticket_text(life_ms: i64, retention_s: u32) -> String {
+        ticket_with_key(life_ms, retention_s, None)
+    }
+
+    /// The same, naming the public key of `secret` as the camera's backup key.
+    fn ticket_with_key(life_ms: i64, retention_s: u32, secret: Option<[u8; 32]>) -> String {
+        let mut camera = serde_json::json!({
+            "camera_id": "cam-1", "retention_s": retention_s,
+            "limits": {"max_long_side": 1920, "max_short_side": 1080,
+                       "max_fps": 30.0, "max_bitrate_bps": 4000000}
+        });
+        if let Some(secret) = secret {
+            let public = curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(secret);
+            camera["seal_key"] = ticket::hex(&public.to_bytes()).into();
+        }
         let claims = serde_json::json!({
             "v": 1, "id": "t", "org_id": "org", "node_id": "node",
             "node_key": "00".repeat(32), "audience": "localhost",
             "issued_at_ms": now_ms(), "expires_at_ms": now_ms() + life_ms,
-            "cameras": [{"camera_id": "cam-1", "retention_s": retention_s,
-                         "limits": {"max_long_side": 1920, "max_short_side": 1080,
-                                    "max_fps": 30.0, "max_bitrate_bps": 4000000}}]
+            "cameras": [camera]
         });
         format!(
             "{}.{}",
@@ -833,7 +974,7 @@ mod tests {
             }
             match message {
                 ClientMessage::Hello(_) => Reply::Send(vec![welcome()]),
-                ClientMessage::OpenTrack(open) => Reply::Send(vec![opened(open.track)]),
+                ClientMessage::OpenTrack(open) => Reply::Send(vec![opened_for(open)]),
                 ClientMessage::Ping(ping) => Reply::Send(vec![ServerMessage::Pong(ping.clone())]),
                 _ => Reply::Nothing,
             }
@@ -911,6 +1052,11 @@ mod tests {
 
     #[test]
     fn refusals_are_explained_and_the_ingests_identity_is_checked() {
+        // An ingest that does not speak protocol 2 (sealed tracks).
+        assert_eq!(
+            refusal_text(RefusalCode::UnsupportedProtocol, "protocol 2"),
+            "The backup server needs an update."
+        );
         assert!(refusal_text(RefusalCode::TicketExpired, "x").contains("expired"));
         assert!(refusal_text(RefusalCode::Busy, "x").contains("busy"));
         assert_eq!(
@@ -1193,6 +1339,60 @@ mod tests {
             "the session carries on"
         );
         assert_eq!(backup.status().state, "connected");
+        backup.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_renewed_ticket_with_another_key_for_an_open_sealed_track_starts_a_new_session() {
+        let script = friendly(|_, message| match message {
+            ClientMessage::Renew(_) => Some(Reply::Send(vec![ServerMessage::TicketAccepted(
+                TicketAccepted { expires_at_ms: 0 },
+            )])),
+            _ => None,
+        });
+        let (port, ca, seen) = ingest(script).await;
+        // Tickets about to expire: renewed after the shortest wait. The
+        // renewal names another key.
+        let backup = start(
+            &ca,
+            portal(move |call| {
+                let secret = if call == 0 { [0x11; 32] } else { [0x22; 32] };
+                Ok(assignment(port, ticket_with_key(1, 3600, Some(secret))))
+            }),
+        );
+        let track = backup.sealed_track(
+            "cam-1",
+            crate::SealedTrackSpec::new(Codec::H264, 1920, 1080, 25.0, false),
+        );
+        // The ingest keeps the key a track opened with: a goodbye, and the
+        // track opens again in a new session, under the new key.
+        until("a new session", || {
+            seen.connections.load(Ordering::SeqCst) >= 2 && seen.count("open_track") >= 2
+        })
+        .await;
+        assert!(seen.count("bye") >= 1);
+        assert_eq!(track.refusal(), None);
+        // The same key in later renewals moves nothing.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(seen.connections.load(Ordering::SeqCst), 2);
+        backup.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_hello_refused_for_its_protocol_says_the_backup_server_needs_an_update() {
+        let script = script(|_, _| {
+            Reply::Send(vec![ServerMessage::Refused(Refused {
+                code: RefusalCode::UnsupportedProtocol,
+                message: "protocol 2".into(),
+                retry_after_ms: None,
+            })])
+        });
+        let (port, ca, seen) = ingest(script).await;
+        let backup = start(&ca, fixed(port, || ticket_text(900_000, 3600)));
+        retrying_with(&backup, crate::NEEDS_UPDATE).await;
+        // Asked again only after a long wait.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(seen.connections.load(Ordering::SeqCst), 1);
         backup.stop().await;
     }
 

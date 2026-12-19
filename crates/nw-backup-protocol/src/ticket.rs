@@ -71,8 +71,10 @@ pub struct CameraGrant {
     /// 2026-11-08): the main stream while it fits `limits`, else the sub.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<String>,
-    /// An X25519 public key (hex), supplied by the portal: stored footage is
-    /// sealed to this public key.
+    /// An X25519 public key (hex), supplied by the portal: the recorder seals
+    /// the camera's footage to it before sending it (a sealed track), and
+    /// backs nothing of the camera up without a valid one
+    /// ([`seal::TicketKeys`](crate::seal::TicketKeys)).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seal_key: Option<String>,
     /// The stream as it was when the plan was priced (2026-11-17): a stream

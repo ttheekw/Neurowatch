@@ -22,6 +22,25 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 - **Fixed: editing a camera from a local tool that left out its password
   removed it.** A saved password is now kept unless the edit sets a new one
   or clears the username.
+- **Cloud Backup footage is encrypted on the recorder.** The recorder now
+  writes each backed-up minute as an MP4 file (video, and sound when the plan
+  includes it) and encrypts it as it is written, before it leaves, to the
+  camera's public backup key that NeuroWatch Cloud puts in the backup ticket.
+  The backup server stores only encrypted footage, and footage waiting while
+  the backup server can't be reached is kept encrypted too. Nothing is ever
+  sent unencrypted instead: a camera without a valid backup key is not backed
+  up and says **No valid Cloud Backup key for this camera: set it up in the
+  portal** (a Cloud Backup failed event follows if it lasts), and a backup
+  server that does not take encrypted footage gets nothing (**The backup
+  server needs an update.**). When a camera's key changes, the next file
+  starts at the next keyframe under the new key, and the camera's backup
+  status shows the old and new key fingerprints. The plan's frame rate is now
+  checked on the recorder, before encrypting. Footage an earlier version kept
+  unencrypted while the backup server was out of reach is deleted when the
+  recorder starts, not sent, and reported as missing. Needs an up-to-date
+  backup server. This is not end-to-end encryption: the recorder uses the key
+  the cloud gives it. See
+  [Encryption](docs/encryption.md#neurowatch-cloud).
 - **New: Load Streams finds a camera's streams when ONVIF is off.** On the
   **Camera** tab, **Automatic** (formerly **Automatic (ONVIF)**) still asks the
   camera over ONVIF first; when ONVIF is off or does not answer, NeuroWatch
@@ -454,7 +473,8 @@ NeuroWatch now checks that video is really being saved, and watches itself.
   (RUSTSEC-2026-0620, RUSTSEC-2026-0592); the build step that unpacks the WebRTC
   library uses `zip` 9.7 instead of 0.6.6 (six advisories, build machines only:
   no `zip` code is in NeuroWatch itself).
-- Docs: Cloud Backup is marked as coming soon, and says only you hold its key;
+- Docs: Cloud Backup is marked as coming soon, and says how its footage is
+  encrypted and where that stops short of end-to-end encryption;
   the Linux requirements name Fedora 43+ and the minimum glibc; the Home
   Assistant setup includes the **Send events to an MQTT broker** switch and
   the picture and problem topics; the comparison page is checked again.

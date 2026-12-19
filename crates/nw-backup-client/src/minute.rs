@@ -13,8 +13,12 @@
 //! - at or after each UTC minute boundary, by the keyframe's `time_us`;
 //! - after a unit flagged DISCONTINUITY, or a picture whose times went back;
 //! - when the stream's parameter sets change (encoder settings or size);
-//! - after [`MinuteSealer::set_key`] gave a different customer key, or
-//!   [`MinuteSealer::set_sound`] a different sound format.
+//! - after [`MinuteSealer::set_key`] gave a different customer key,
+//!   [`MinuteSealer::set_sound`] a different sound format, or
+//!   [`MinuteSealer::set_object_prefix`] a different object prefix.
+//!
+//! [`MinuteSealer::abandon`] drops the open object without another part
+//! (its pieces were given up); the next keyframe starts a new one.
 //!
 //! The previous object is finished just before that keyframe. A key change
 //! therefore waits for the next keyframe: no picture is lost, and the
@@ -288,6 +292,40 @@ impl MinuteSealer {
             self.renew |= self.open.is_some();
         }
         self.key = key;
+    }
+
+    /// The customer key new objects are sealed to.
+    pub fn key(&self) -> &CustomerSealKey {
+        &self.key
+    }
+
+    /// Where new objects are named (`TrackOpened::object_prefix`). A
+    /// different prefix starts a new object at the next keyframe; the open
+    /// one keeps the name it was sealed under. Object numbers go on.
+    pub fn set_object_prefix(&mut self, object_prefix: &str) {
+        if object_prefix != self.settings.object_prefix {
+            self.renew |= self.open.is_some();
+            object_prefix.clone_into(&mut self.settings.object_prefix);
+        }
+    }
+
+    /// Drops the open object without another part: nothing more of it is
+    /// sealed, not even a manifest (its pieces were given up, so nothing
+    /// sent after them could be stored). Parts of it not taken yet are
+    /// dropped too. The next keyframe starts a new object, numbered after it.
+    pub fn abandon(&mut self) -> Option<u32> {
+        let open = self.open.take()?;
+        let number = open.number;
+        self.renew = false;
+        self.parts.retain(|part| {
+            let object = match part {
+                SealedPart::Start { object, .. }
+                | SealedPart::Chunk { object, .. }
+                | SealedPart::Manifest { object, .. } => *object,
+            };
+            object != number
+        });
+        Some(number)
     }
 
     /// The sound's format (or no sound). A change starts a new object at the
