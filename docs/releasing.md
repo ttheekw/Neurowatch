@@ -73,6 +73,20 @@ keep working.
 The official repository fails an Unlimited build if the bucket or key pair is
 missing. Forks warn and retain no Unlimited artifacts without private storage.
 
+The Docker images can also be copied to Docker Hub. The `mirror-docker-hub` job
+is skipped until `DOCKERHUB_USERNAME` is set. It then copies every tag
+`publish-docker` made, without rebuilding, and checks that each one is the same
+image and can be pulled without a login. Nothing waits for it, so a failure
+there does not hold up a release; rerun the job on its own. To switch it on,
+create a public `neurowatch` repository on Docker Hub, then set (Settings →
+Secrets and variables → Actions):
+
+| Name | Kind | Value |
+|---|---|---|
+| `DOCKERHUB_USERNAME` | Variable | The Docker Hub account that signs in |
+| `DOCKERHUB_TOKEN` | Secret | An access token of that account with read and write access |
+| `DOCKERHUB_IMAGE` | Variable, optional | The repository, when it is not `<DOCKERHUB_USERNAME>/neurowatch` (an organization's, for example) |
+
 Check the values before setting the secrets: `scripts/check_downloads_bucket.sh`
 asks for any that are not in the environment, flags stray spaces, `s3://`
 prefixes and a region that does not match the endpoint, checks that the bucket

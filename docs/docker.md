@@ -384,6 +384,10 @@ configuration and Qt aborts ("Could not initialize GLX").
   (`vX.Y.Z-rc.N`) gets its `:<version>` tags only. It checks every tag's manifest with
   an empty Docker configuration to verify anonymous access.
 
+- `mirror-docker-hub` (after `publish-docker`, off until a Docker Hub login is
+  set: [Releasing](releasing.md)) copies those tags to Docker Hub and checks that
+  the digests match and that they can be pulled without a login.
+
 Manual workflow runs build and check the images without pushing. Only the free
 edition is published; NeuroWatch Unlimited buyers build their own image from
 their `.deb` (`scripts/docker.sh build --deb FILE`).

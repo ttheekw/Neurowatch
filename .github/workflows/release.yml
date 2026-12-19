@@ -676,6 +676,59 @@ jobs:
             fi
           done
 
+  # The same images on Docker Hub, copied from GHCR tag by tag (no rebuild: the
+  # digests are the same). Off until the repository variable DOCKERHUB_USERNAME
+  # is set (docs/releasing.md). Last, and nothing needs it: a Docker Hub problem
+  # never holds up a release, and the job can be rerun on its own.
+  mirror-docker-hub:
+    name: Mirror Docker images to Docker Hub
+    needs: [version, publish-docker]
+    if: (github.event_name == 'push' || github.event_name == 'release') && startsWith(github.ref, 'refs/tags/v') && vars.DOCKERHUB_USERNAME != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions: {}
+    steps:
+      - name: Copy the images and check them
+        env:
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE || format('{0}/neurowatch', vars.DOCKERHUB_USERNAME) }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$DOCKERHUB_TOKEN" ]]; then
+            echo "::error::DOCKERHUB_USERNAME is set, but the DOCKERHUB_TOKEN secret is not."
+            exit 1
+          fi
+          source="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/neurowatch"
+          mirror="docker.io/$DOCKERHUB_IMAGE"
+          version="${RELEASE_TAG#v}"
+          tags=("$version" "$version-headless" "$version-gui")
+          [[ "$PRERELEASE" == true ]] || tags+=(latest headless gui)
+          echo "$DOCKERHUB_TOKEN" | docker login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
+          for tag in "${tags[@]}"; do
+            for attempt in 1 2 3; do
+              docker buildx imagetools create --tag "$mirror:$tag" "$source:$tag" && break
+              [[ "$attempt" -lt 3 ]] || exit 1
+              sleep $((attempt * 20))
+            done
+          done
+          # An empty config, so the login cannot hide a private repository.
+          anonymous_config="$(mktemp -d)"
+          trap 'rm -rf "$anonymous_config"; docker logout docker.io' EXIT
+          digest() { docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'; }
+          for tag in "${tags[@]}"; do
+            if ! docker --config "$anonymous_config" manifest inspect "$mirror:$tag" >/dev/null; then
+              echo "::error::$mirror:$tag cannot be pulled without a login. Make the Docker Hub repository public, then rerun this job."
+              exit 1
+            fi
+            if [[ "$(digest "$source:$tag")" != "$(digest "$mirror:$tag")" ]]; then
+              echo "::error::$mirror:$tag is not the image published as $source:$tag."
+              exit 1
+            fi
+          done
+
   # The downloads page (https://neurowatch.app/downloads) reads the private
   # bucket: per version a manifest of both editions (free files link to this
   # release on GitHub) and the unlimited packages, handed only to buyers as
