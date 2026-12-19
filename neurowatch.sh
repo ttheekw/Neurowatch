@@ -18,7 +18,7 @@ NO_AUTOSTART=0
 FOREGROUND=0
 SERVICE_ARGS=()
 # Further --headless options (the cloud's --link/--name) and a command with its
-# arguments (events, cloud, storage); both go to neurowatch.headless.
+# arguments (events, cloud, storage, mcp); both go to neurowatch.headless.
 EXTRA_ARGS=()
 COMMAND_ARGS=()
 
@@ -30,6 +30,7 @@ Usage: ./neurowatch.sh [--no-autostart]
        ./neurowatch.sh events [--follow] [--camera NAME] [--limit N]
        ./neurowatch.sh cloud (status | link CODE --name NAME | unlink --yes)
        ./neurowatch.sh storage (list [--all] | set PATH)
+       ./neurowatch.sh mcp [enable | disable | status | policy]
        ./neurowatch.sh docker (headless | gui | stop | logs | status | exec ... | build ...)
        ./neurowatch.sh [--check | --bootstrap [--system --yes]]
 
@@ -65,6 +66,9 @@ Usage: ./neurowatch.sh [--no-autostart]
   storage          the recording folder: list the drives recordings can go to
                    (disks, ZFS datasets, NFS or SMB shares); set PATH records
                    to an existing folder on one of them
+  mcp              the local assistant server for AI apps on this computer
+                   (MCP over standard input and output); off until turned
+                   on with: mcp enable (mcp disable, mcp status, mcp policy)
   docker           run the container images instead (scripts/docker.sh: headless
                    recorder or desktop window, built from a release package;
                    ./neurowatch.sh docker --help)
@@ -127,7 +131,7 @@ sanitize_snap_library_paths() {
     else
         unset LD_LIBRARY_PATH
     fi
-    printf '%s\n' '==> Ignoring incompatible Snap library paths inherited by the launcher'
+    printf '%s\n' '==> Ignoring incompatible Snap library paths inherited by the launcher' >&"${note_fd:-1}"
 }
 
 restore_vscode_host_environment() {
@@ -166,7 +170,7 @@ restore_vscode_host_environment() {
     done
 
     if (( restored )); then
-        printf '%s\n' '==> Restoring host environment inherited through VS Code Snap'
+        printf '%s\n' '==> Restoring host environment inherited through VS Code Snap' >&"${note_fd:-1}"
     fi
 }
 
@@ -473,6 +477,13 @@ MODE="${mode:-$MODE}"
 [[ "${NW_STARTUP_TIMEOUT:-15}" =~ ^[1-9][0-9]*$ ]] || fail 'NW_STARTUP_TIMEOUT must be a positive integer (seconds)'
 NW_STARTUP_TIMEOUT="${NW_STARTUP_TIMEOUT:-15}"
 
+# A command's standard output is its own (the local assistant server's carries
+# only its messages): the launcher's progress notes go to standard error there.
+note_fd=1
+if [[ "$MODE" == command ]]; then
+    note_fd=2
+fi
+
 # Snap-packaged IDEs can leak their private glibc into integrated terminals.
 # Host-built Rust/Python processes must use the host glibc instead.
 sanitize_snap_library_paths
@@ -481,12 +492,12 @@ GSTREAMER_SDK=""
 if GSTREAMER_SDK="$(gstreamer_sdk_dir)"; then
     [[ -d "$GSTREAMER_SDK/lib/gstreamer-1.0" ]] \
         || fail "NW_GSTREAMER_SDK: no GStreamer runtime at $GSTREAMER_SDK (scripts/install_gstreamer_dev_sdk.sh builds it)"
-    printf '==> GStreamer for the backend: %s\n' "$GSTREAMER_SDK"
+    printf '==> GStreamer for the backend: %s\n' "$GSTREAMER_SDK" >&"$note_fd"
 else
     GSTREAMER_SDK=""
     configure_local_gstreamer_va_runtime
     [[ "${NW_GSTREAMER_SDK:-}" == 0 ]] \
-        || printf '==> GStreamer for the backend: the system'"'"'s; build the release one with scripts/install_gstreamer_dev_sdk.sh\n'
+        || printf '==> GStreamer for the backend: the system'"'"'s; build the release one with scripts/install_gstreamer_dev_sdk.sh\n' >&"$note_fd"
 fi
 
 case "$MODE" in
@@ -496,7 +507,7 @@ case "$MODE" in
         exec "$VENV/bin/python" -m neurowatch.service "${SERVICE_ARGS[@]}"
         ;;
     command)
-        # `events`, `cloud` or `storage`; neurowatch.headless rejects unknown ones.
+        # `events`, `cloud`, `storage` or `mcp`; neurowatch.headless rejects unknown ones.
         (( INSTALL_SYSTEM == 0 && CONFIRM_SYSTEM == 0 )) || fail '--system/--yes require --bootstrap'
         [[ -x "$VENV/bin/python" ]] || fail 'Python environment missing; run ./neurowatch.sh --bootstrap'
         configure_ipc_endpoint

@@ -7,6 +7,19 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **AI assistant on this computer.** `neurowatch mcp` is a local assistant
+  server for AI apps (MCP clients) on the recorder's computer, speaking MCP
+  over standard input and output, with tools for cameras, camera search,
+  events, pictures and alert rules. It is off by default: a local
+  administrator turns it on with `neurowatch mcp enable` or in **Settings →
+  Cloud → AI assistant on this computer**, choosing whether it may only view
+  or also manage cameras and alert rules, and whether it may see pictures.
+  That approves a limited assistant device on the recorder, which checks
+  every request against its policy; nothing goes through NeuroWatch Cloud.
+  Removing a camera, switching recording off and turning alerts off are
+  refused there and done in the desktop app instead. `neurowatch mcp
+  status`, `policy` and `disable` show, change and turn it off. It needs a
+  recorder linked to NeuroWatch Cloud, as approved devices belong to the link.
 - **Limited AI assistants.** An AI assistant (an MCP client) can be approved
   on the recorder's device list as its own device, with a policy saying
   which requests it may make (cameras, camera search, events, pictures,

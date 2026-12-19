@@ -23,8 +23,9 @@ terms, unless you clearly state otherwise. You keep the copyright in your work.
 This repository is the whole of NeuroWatch: live view, recording, playback,
 export, discovery and headless mode, and the NeuroWatch Cloud client:
 `crates/nw-backend/src/cloud` in the backend and `ui/neurowatch/cloud` in the
-desktop app (Settings → Cloud, the status bar light, the tray's cloud state
-and the `neurowatch cloud` commands).
+desktop app (Settings → Cloud, the status bar light, the tray's cloud state,
+the `neurowatch cloud` commands and the local assistant server,
+`neurowatch mcp`).
 `crates/nw-cloud-protocol` holds the types shared with the cloud server
 (`crates/nw-api`).
 

@@ -11,7 +11,8 @@ approved browsers and phones (``cloud.devices.*``): a one-time pairing code
 with its QR code, the list with each device's role and status, and local
 role changes, removal and a reset of the list. When the list was rolled back
 or damaged, a banner explains that portal requests are paused until it is
-reset.
+reset. Below it, the AI assistant on this computer (``assistant_panel``):
+the local assistant server's switch and policy.
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from neurowatch.cloud.assistant_panel import LocalAssistantPanel
 from neurowatch.cloud.cloud_link import (
     DEVICE_ROLES,
     PAIRING_KINDS,
@@ -56,6 +58,7 @@ from neurowatch.cloud.cloud_link import (
     parse_enrollment_code,
     role_label,
 )
+from neurowatch.cloud.local_assistant import AssistantStore
 from neurowatch.dialogs.message import ask
 from neurowatch.ipc.sync_client import SyncIpcClient
 from neurowatch.theme import mono_font, set_button_variant, set_label_role, set_status_tone
@@ -159,6 +162,7 @@ class CloudLinkPanel(QWidget):
         *,
         endpoint: str | None = None,
         rpc: CloudRpc | None = None,
+        assistant_store: AssistantStore | None = None,
     ) -> None:
         super().__init__(parent)
         self._rpc: CloudRpc = rpc or _client_rpc(endpoint)
@@ -273,6 +277,11 @@ class CloudLinkPanel(QWidget):
         self.devices_card = self._build_devices()
         self.devices_card.setVisible(False)
         layout.addWidget(self.devices_card)
+        # The AI assistant on this computer: approved on the same list.
+        self.assistant_panel = LocalAssistantPanel(self._rpc, store=assistant_store)
+        self.assistant_panel.setVisible(False)
+        self.assistant_panel.changed.connect(self.refresh_devices)
+        layout.addWidget(self.assistant_panel)
         layout.addStretch(1)
 
         self.link_button.clicked.connect(self._on_link)
@@ -554,6 +563,8 @@ class CloudLinkPanel(QWidget):
 
     def _show_devices(self, devices: DeviceList) -> None:
         self._devices = devices
+        if self._status.phase == "linked":
+            self.assistant_panel.show_devices(devices)
         if devices.fingerprint:
             self.fingerprint_label.setText(devices.fingerprint)
             self.fingerprint_row.setVisible(True)
@@ -676,6 +687,7 @@ class CloudLinkPanel(QWidget):
         self.fingerprint_row.setVisible(bool(fingerprint))
         linked = self._status.phase == "linked" and self._status.cloud_configured
         self.devices_card.setVisible(linked)
+        self.assistant_panel.setVisible(linked)
         if not linked:
             self._show_pairing(None)
             self._show_devices(DeviceList(fingerprint=fingerprint))
