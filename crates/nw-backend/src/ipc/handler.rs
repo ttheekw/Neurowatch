@@ -331,7 +331,9 @@ impl RpcHandler {
 
     /// A request from the IPC server: with local accounts on, only for a
     /// signed-in user whose role and cameras allow it, with other cameras
-    /// left out of what it returns (see [`crate::accounts::access`]).
+    /// left out of what it returns (see [`crate::accounts::access`]). Saved
+    /// camera passwords are never returned, to anyone
+    /// ([`crate::camera_credentials::redact_reply`]).
     pub async fn dispatch_gated(&self, req: Value, transport: IpcTransport) -> Value {
         self.dispatch_gated_from(req, transport, None).await
     }
@@ -384,6 +386,9 @@ impl RpcHandler {
         let Some(session) = session else {
             let caller = Caller::ipc(status_viewer.as_ref(), peer);
             let mut response = self.dispatch_as(&req, transport, &caller).await;
+            if let Some(result) = response.get_mut("result") {
+                crate::camera_credentials::redact_reply(&method, result);
+            }
             if let (Some(viewer), Some(result)) = (status_viewer, response.get_mut("result")) {
                 if let Ok(filtered) = access::filter_result(&viewer, &method, result.take()) {
                     *result = filtered;
@@ -450,6 +455,8 @@ impl RpcHandler {
         let caller = Caller::ipc(Some(&session), peer);
         let mut response = self.dispatch_as(&req, transport, &caller).await;
         if let Some(result) = response.get_mut("result") {
+            // Administrators too: no local answer carries a saved password.
+            crate::camera_credentials::redact_reply(&method, result);
             match access::filter_result(&session, &method, result.take()) {
                 Ok(filtered) => *result = filtered,
                 Err(message) => return refuse(NOT_ALLOWED, message),
@@ -777,18 +784,86 @@ impl RpcHandler {
             .at("url")
             .as_str()
             .ok_or_else(|| RpcError::invalid_params("Missing 'url'"))?;
+        let preview = params.at("preview").as_bool().unwrap_or(false);
+        let password_b64 = params
+            .at("password_b64")
+            .as_str()
+            .filter(|password| !password.is_empty());
+
+        // A saved camera tested without a new password (`camera_id`): its
+        // saved login, for its saved address only (clients never see it).
+        if let (Some(id), None) = (params.at("camera_id").as_str(), password_b64) {
+            let camera = self.saved_camera(id).await?;
+            let (url, username, password_b64) = crate::camera_credentials::login_for_test(
+                &camera,
+                url,
+                params.at("username").as_str(),
+            )
+            .map_err(RpcError::invalid_params)?;
+            return self
+                .test_stream(&url, username.as_deref(), password_b64.as_deref(), preview)
+                .await;
+        }
 
         // Inject optional separately-supplied credentials into the URL so that
         // users who fill in the username/password fields get a real connection test.
         // Only a desktop dialog that shows the picture asks for `preview`; any
         // other test reads the stream's format without decoding.
-        self.test_stream(
-            url,
-            params.at("username").as_str(),
-            params.at("password_b64").as_str(),
-            params.at("preview").as_bool().unwrap_or(false),
-        )
-        .await
+        self.test_stream(url, params.at("username").as_str(), password_b64, preview)
+            .await
+    }
+
+    /// A saved camera, by id (also one held over the camera limit).
+    async fn saved_camera(&self, id: &str) -> Result<CameraConfig, RpcError> {
+        let st = self.state.read().await;
+        st.config
+            .cameras
+            .iter()
+            .chain(&st.config.cameras_over_limit)
+            .find(|camera| camera.id == id)
+            .cloned()
+            .ok_or_else(|| RpcError::invalid_params("Camera not found"))
+    }
+
+    /// The login for asking the device at `host` for its streams: the one
+    /// given (`username`, `password_b64`), else, for a saved camera named by
+    /// `camera_id` and checked at one of its own addresses, its saved one.
+    /// The web portal never names a saved camera here.
+    async fn device_login(
+        &self,
+        params: &Value,
+        host: &str,
+        from_portal: bool,
+    ) -> Result<Option<discovery::onvif::Credentials>, RpcError> {
+        let username = params
+            .at("username")
+            .as_str()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        let allow_password_text = params.at("allow_password_text").as_bool() == Some(true);
+        let password_given = params
+            .at("password_b64")
+            .as_str()
+            .is_some_and(|password| !password.is_empty());
+        if let (Some(id), false, false) =
+            (params.at("camera_id").as_str(), password_given, from_portal)
+        {
+            let camera = self.saved_camera(id).await?;
+            let login = crate::camera_credentials::login_for_device(&camera, host, username)
+                .map_err(RpcError::invalid_params)?;
+            return Ok(
+                login.map(|(username, password)| discovery::onvif::Credentials {
+                    username,
+                    password,
+                    allow_password_text,
+                }),
+            );
+        }
+        Ok(username.map(|username| discovery::onvif::Credentials {
+            username: username.to_owned(),
+            password: decode_password(params.at("password_b64").as_str()),
+            allow_password_text,
+        }))
     }
 
     /// The USB cameras plugged into this computer, for the Camera dialog.
@@ -891,6 +966,9 @@ impl RpcHandler {
             .cameras
             .get(idx)
             .ok_or_else(|| RpcError::invalid_params("Camera not found"))?;
+        // Clients never see the saved password: one left out is kept, and
+        // cleared with the username (`camera_credentials::keep_stored_login`).
+        crate::camera_credentials::keep_stored_login(&mut cam, old, params);
         // The wall layout (`camera.set_positions`) places cameras; editing one
         // never moves it (the camera dialog sends none, which put the edited
         // camera last on the wall).
@@ -930,6 +1008,24 @@ impl RpcHandler {
             if params.at("onvif").get("allow_password_text").is_none() {
                 endpoint.allow_password_text = saved.allow_password_text;
             }
+        }
+        // A saved password kept by an edit goes only to the addresses it was
+        // saved for: a camera moved to another host needs it entered again.
+        let keeps_saved_password = cam
+            .password_b64
+            .as_deref()
+            .is_some_and(|password| !password.is_empty())
+            && cam.password_b64 == old.password_b64;
+        if keeps_saved_password
+            && crate::camera_credentials::moves_stored_credentials(
+                &to_value(old)?,
+                &to_value(&cam)?,
+                params,
+            )
+        {
+            return Err(RpcError::invalid_params(
+                "To use a new camera address, enter the camera's username and password again",
+            ));
         }
         // Clients that do not know it (older desktops and portals) keep it.
         if params.get("always_decode").is_none() {
@@ -1382,20 +1478,16 @@ impl RpcHandler {
                 Ok(json!({ "candidate": candidate }))
             }
             "camera.discovery.profiles" => {
-                let credentials = text("username").map(|username| discovery::onvif::Credentials {
-                    username: username.to_owned(),
-                    password: decode_password(params.at("password_b64").as_str()),
-                    allow_password_text: params.at("allow_password_text").as_bool() == Some(true),
-                });
+                let candidate_id = required("candidate_id")?;
+                let address = self
+                    .discovery
+                    .candidate_address(candidate_id)
+                    .map_err(failed)?;
+                let credentials = self.device_login(params, &address, from_portal).await?;
                 let cameras = self.state.read().await.config.cameras.clone();
                 let (candidate, streams, main, sub) = self
                     .discovery
-                    .profiles(
-                        required("candidate_id")?,
-                        credentials,
-                        !from_portal,
-                        &cameras,
-                    )
+                    .profiles(candidate_id, credentials, !from_portal, &cameras)
                     .await
                     .map_err(failed)?;
                 Ok(json!({
@@ -1427,14 +1519,11 @@ impl RpcHandler {
             }
             "camera.discovery.detect" => {
                 let port = optional_port(params)?;
-                let credentials = text("username").map(|username| discovery::onvif::Credentials {
-                    username: username.to_owned(),
-                    password: decode_password(params.at("password_b64").as_str()),
-                    allow_password_text: params.at("allow_password_text").as_bool() == Some(true),
-                });
+                let address = required("address")?;
+                let credentials = self.device_login(params, address, from_portal).await?;
                 let cameras = self.state.read().await.config.cameras.clone();
                 let request = discovery::detect::DetectRequest {
-                    address: required("address")?.to_owned(),
+                    address: address.to_owned(),
                     port,
                     credentials,
                     from_portal,
@@ -2606,6 +2695,349 @@ mod tests {
                 assert!(!text.contains(&secret), "{text}");
             }
         }
+    }
+
+    /// A request as the IPC server passes it on (accounts gate included).
+    async fn gated(
+        handler: &RpcHandler,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+    ) -> Value {
+        let mut request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        if let Some(session) = session {
+            request["session"] = json!(session);
+        }
+        handler
+            .dispatch_gated(request, IpcTransport::Protected)
+            .await
+    }
+
+    fn saved_login(id: &str, url: &str) -> AppConfig {
+        let mut cfg = config_with_camera(id, url);
+        cfg.cameras[0].username = Some("admin".into());
+        cfg.cameras[0].password_b64 = Some("c2VjcmV0".into());
+        cfg
+    }
+
+    #[tokio::test]
+    async fn security_local_camera_replies_never_carry_saved_passwords() {
+        use crate::accounts::{AccountsConfig, LocalUser, PasswordHash, Role};
+        let (state, handler, cfg_path) = handler_with_config("local-redact", AppConfig::default());
+        let secret_free = |reply: &Value| {
+            let text = reply.to_string();
+            assert!(reply.get("error").is_none(), "{text}");
+            assert!(
+                !text.contains("c2VjcmV0") && !text.contains("sub-secret"),
+                "{text}"
+            );
+            assert!(!text.contains("password_b64"), "{text}");
+        };
+        let added = gated(
+            &handler,
+            "camera.add",
+            json!({"id": "gate", "name": "Gate", "url": "rtsp://127.0.0.1:1/main",
+                   "sub_url": "rtsp://sub-user:sub-secret@127.0.0.1:1/sub",
+                   "username": "admin", "password_b64": "c2VjcmV0", "transport": "tcp",
+                   "notes": "", "wall_position": null}),
+            None,
+        )
+        .await;
+        secret_free(&added);
+        assert_eq!(added["result"]["has_password"], true);
+        assert_eq!(added["result"]["username"], "admin");
+        assert_eq!(added["result"]["sub_url"], "rtsp://127.0.0.1:1/sub");
+        let listed = gated(&handler, "camera.list", json!({}), None).await;
+        secret_free(&listed);
+        assert_eq!(listed["result"][0]["has_password"], true);
+        let mut edit = listed["result"][0].clone();
+        edit["name"] = json!("Front gate");
+        let updated = gated(&handler, "camera.update", edit, None).await;
+        secret_free(&updated);
+        assert_eq!(updated["result"]["has_password"], true);
+        {
+            let st = state.read().await;
+            let stored = &st.config.cameras[0];
+            assert_eq!(stored.password_b64.as_deref(), Some("c2VjcmV0"));
+            assert_eq!(
+                stored.sub_url.as_deref(),
+                Some("rtsp://sub-user:sub-secret@127.0.0.1:1/sub")
+            );
+        }
+
+        // With accounts on: administrators see no password either, and
+        // other users see neither it nor the username.
+        let user = |name: &str, role: Role| LocalUser {
+            username: name.into(),
+            role,
+            cameras: vec![],
+            password: PasswordHash::new("password-1").unwrap(),
+            two_step: None,
+        };
+        state.write().await.config.accounts = AccountsConfig {
+            enabled: true,
+            users: vec![user("root", Role::Admin), user("guard", Role::Viewer)],
+        };
+        let mut shown = Vec::new();
+        for name in ["root", "guard"] {
+            let login = gated(
+                &handler,
+                "auth.login",
+                json!({"username": name, "password": "password-1"}),
+                None,
+            )
+            .await;
+            let token = login["result"]["token"].as_str().unwrap().to_owned();
+            let listed = gated(&handler, "camera.list", json!({}), Some(&token)).await;
+            secret_free(&listed);
+            shown.push(listed["result"][0].clone());
+        }
+        teardown(&state, &cfg_path).await;
+        assert_eq!(shown[0]["username"], "admin");
+        assert_eq!(shown[0]["has_password"], true);
+        assert!(shown[1].get("username").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_local_edit_keeps_the_saved_password_and_clears_it_with_the_username() {
+        let (state, handler, cfg_path) =
+            handler_with_config("local-keep", saved_login("cam", "rtsp://127.0.0.1:1/a"));
+        let listed = gated(&handler, "camera.list", json!({}), None).await["result"][0].clone();
+        let stored = || async { state.read().await.config.cameras[0].clone() };
+        let mut passwords = Vec::new();
+        for change in [
+            json!({"name": "Renamed"}),
+            json!({"password_b64": ""}),
+            json!({"password_b64": null}),
+            json!({"username": "operator"}),
+            json!({"password_b64": "bmV3"}),
+            json!({"username": ""}),
+        ] {
+            let mut edit = listed.clone();
+            edit.as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            let reply = gated(&handler, "camera.update", edit, None).await;
+            assert!(reply["result"].is_object(), "{reply}");
+            passwords.push(stored().await.password_b64);
+        }
+        // A client that leaves the username out keeps it (and the password).
+        let mut kept = listed.clone();
+        kept.as_object_mut().unwrap().remove("username");
+        kept["password_b64"] = json!("bmV3");
+        gated(&handler, "camera.update", kept.clone(), None).await;
+        kept.as_object_mut().unwrap().remove("password_b64");
+        let reply = gated(&handler, "camera.update", kept, None).await;
+        let last = stored().await;
+        teardown(&state, &cfg_path).await;
+
+        let secret = Some("c2VjcmV0".to_owned());
+        assert_eq!(
+            passwords,
+            vec![
+                secret.clone(),
+                secret.clone(),
+                secret.clone(),
+                secret,
+                Some("bmV3".into()),
+                None
+            ]
+        );
+        assert_eq!(reply["result"]["has_password"], true, "{reply}");
+        assert!(
+            last.username.as_deref().unwrap_or_default().is_empty(),
+            "cleared before, and left out now"
+        );
+        assert_eq!(last.password_b64.as_deref(), Some("bmV3"));
+    }
+
+    #[tokio::test]
+    async fn security_a_local_edit_never_sends_the_saved_login_to_another_host() {
+        let (state, handler, cfg_path) =
+            handler_with_config("local-moved", saved_login("cam", "rtsp://127.0.0.1:1/main"));
+        let listed = gated(&handler, "camera.list", json!({}), None).await["result"][0].clone();
+        let edit = |change: Value| {
+            let mut edit = listed.clone();
+            edit.as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            edit
+        };
+        let mut refused = Vec::new();
+        for change in [
+            json!({"url": "rtsp://127.0.0.2:1/main"}),
+            json!({"url": "rtsp://127.0.0.1:2/main"}),
+            json!({"sub_url": "rtsp://127.0.0.2:1/sub"}),
+            json!({"onvif": {"device_url": "http://127.0.0.2/onvif/device_service"}}),
+            json!({"url": "rtsp://127.0.0.2:1/main", "username": "admin"}),
+            json!({"url": "rtsp://127.0.0.2:1/main", "password_b64": ""}),
+        ] {
+            refused.push(gated(&handler, "camera.update", edit(change), None).await);
+        }
+        let unchanged = state.read().await.config.cameras[0].clone();
+        let same_host = gated(
+            &handler,
+            "camera.update",
+            edit(json!({"url": "rtsp://127.0.0.1:1/other"})),
+            None,
+        )
+        .await;
+        let retyped = gated(
+            &handler,
+            "camera.update",
+            edit(json!({"url": "rtsp://127.0.0.2:1/main", "password_b64": "bmV3"})),
+            None,
+        )
+        .await;
+        let moved = state.read().await.config.cameras[0].clone();
+        let cleared = gated(
+            &handler,
+            "camera.update",
+            edit(json!({"url": "rtsp://127.0.0.3:1/main", "username": ""})),
+            None,
+        )
+        .await;
+        teardown(&state, &cfg_path).await;
+
+        for reply in refused {
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("enter the camera's username and password again")),
+                "{reply}"
+            );
+        }
+        assert_eq!(unchanged.url, "rtsp://127.0.0.1:1/main");
+        assert_eq!(unchanged.password_b64.as_deref(), Some("c2VjcmV0"));
+        assert!(same_host["result"].is_object(), "{same_host}");
+        assert!(retyped["result"].is_object(), "{retyped}");
+        assert_eq!(moved.url, "rtsp://127.0.0.2:1/main");
+        assert_eq!(moved.password_b64.as_deref(), Some("bmV3"));
+        assert!(
+            cleared["result"].is_object(),
+            "nothing saved goes along: {cleared}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_local_edit_keeps_a_login_saved_in_the_url_for_its_own_address() {
+        // Older cameras keep their login in the stream URL, which clients
+        // now get without it.
+        let mut cfg = config_with_camera("old", "rtsp://admin:se%40cret@127.0.0.1:554/main");
+        cfg.cameras[0].sub_url = Some("rtsp://admin:se%40cret@127.0.0.1/sub".into());
+        let (state, handler, cfg_path) = handler_with_config("local-url-login", cfg);
+        let listed = gated(&handler, "camera.list", json!({}), None).await["result"][0].clone();
+        assert_eq!(listed["url"], "rtsp://127.0.0.1:554/main");
+        assert_eq!(listed["has_password"], true);
+        let mut edit = listed.clone();
+        edit["url"] = json!("rtsp://127.0.0.1/live");
+        edit["streams"] = json!([{"id": "1", "url": "rtsp://127.0.0.1/live"},
+                                 {"id": "2", "url": "rtsp://127.0.0.1/sub"},
+                                 {"id": "3", "url": "rtsp://127.0.0.9/elsewhere"}]);
+        gated(&handler, "camera.update", edit.clone(), None).await;
+        let kept = state.read().await.config.cameras[0].clone();
+        edit["username"] = json!("viewer");
+        edit["password_b64"] = json!("bmV3");
+        gated(&handler, "camera.update", edit, None).await;
+        let replaced = state.read().await.config.cameras[0].clone();
+        teardown(&state, &cfg_path).await;
+
+        assert_eq!(kept.url, "rtsp://admin:se%40cret@127.0.0.1/live");
+        assert_eq!(
+            kept.sub_url.as_deref(),
+            Some("rtsp://admin:se%40cret@127.0.0.1/sub")
+        );
+        assert_eq!(kept.streams[1].url, "rtsp://admin:se%40cret@127.0.0.1/sub");
+        assert_eq!(kept.streams[2].url, "rtsp://127.0.0.9/elsewhere");
+        // A new login typed in replaces the one in the URL.
+        assert_eq!(replaced.url, "rtsp://127.0.0.1/live");
+        assert_eq!(replaced.username.as_deref(), Some("viewer"));
+        assert_eq!(replaced.password_b64.as_deref(), Some("bmV3"));
+    }
+
+    #[tokio::test]
+    async fn security_a_saved_camera_is_tested_with_its_login_at_its_own_address_only() {
+        let (state, handler, cfg_path) = handler_with_config(
+            "local-test-id",
+            saved_login("cam", "rtsp://127.0.0.1:1/main"),
+        );
+        let test = |url: &str, extra: Value| {
+            let mut params = json!({"url": url, "camera_id": "cam", "username": "admin"});
+            params
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            gated(&handler, "camera.test", params, None)
+        };
+        let moved = test("rtsp://127.0.0.2:1/main", json!({})).await;
+        let retyped = test("rtsp://127.0.0.2:1/main", json!({"password_b64": "bmV3"})).await;
+        let same_host = test("rtsp://127.0.0.1:1/other", json!({})).await;
+        let unknown = gated(
+            &handler,
+            "camera.test",
+            json!({"url": "rtsp://127.0.0.1:1/main", "camera_id": "nope"}),
+            None,
+        )
+        .await;
+        teardown(&state, &cfg_path).await;
+
+        assert_eq!(
+            moved["error"]["message"],
+            crate::camera_credentials::NOT_THE_SAVED_ADDRESS
+        );
+        assert!(retyped["result"].is_object(), "{retyped}");
+        assert!(same_host["result"].is_object(), "{same_host}");
+        assert!(!same_host.to_string().contains("c2VjcmV0"));
+        assert_eq!(unknown["error"]["message"], "Camera not found");
+    }
+
+    #[tokio::test]
+    async fn security_load_streams_uses_a_saved_cameras_login_at_its_own_address_only() {
+        use crate::discovery::detect::tests::{mock_rtsp, sdp, MockSpec, PASS, USER};
+        use base64::Engine as _;
+        let mock = mock_rtsp(MockSpec {
+            routes: vec![("/Streaming/Channels/101", sdp(1920, 1080))],
+            ..MockSpec::default()
+        })
+        .await;
+        let mut cfg = config_with_camera(
+            "cam",
+            &format!("rtsp://127.0.0.1:{}/Streaming/Channels/101", mock.port()),
+        );
+        cfg.cameras[0].username = Some(USER.into());
+        cfg.cameras[0].password_b64 = Some(base64::engine::general_purpose::STANDARD.encode(PASS));
+        let (state, handler, cfg_path) = detect_handler("detect-saved", cfg, vec![mock.port()]);
+        let started = gated(
+            &handler,
+            "camera.discovery.detect",
+            json!({"address": "127.0.0.1", "username": USER, "camera_id": "cam"}),
+            None,
+        )
+        .await;
+        let detect_id = started["result"]["detect_id"].as_str().unwrap().to_owned();
+        let done = detect_until_done(&handler, &detect_id).await;
+        let elsewhere = gated(
+            &handler,
+            "camera.discovery.detect",
+            json!({"address": "localhost", "username": USER, "camera_id": "cam"}),
+            None,
+        )
+        .await;
+        let portal = dispatch(
+            &handler,
+            "camera.discovery.detect",
+            json!({"address": "127.0.0.1", "camera_id": "cam", "_portal": true}),
+        )
+        .await;
+        teardown(&state, &cfg_path).await;
+
+        assert_eq!(done["result"]["outcome"], "found", "{done}");
+        assert!(!done.to_string().contains(PASS));
+        assert_eq!(
+            elsewhere["error"]["message"],
+            crate::camera_credentials::NOT_THE_SAVED_ADDRESS
+        );
+        assert!(portal.get("error").is_some());
     }
 
     #[tokio::test]

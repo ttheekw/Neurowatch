@@ -99,7 +99,14 @@ class CameraConfig:
     url: str = ""
     sub_url: str = ""
     username: str = ""
+    # Only ever a password typed for this request: the recorder never sends a
+    # saved one back (``has_password`` says whether there is one). Left out
+    # of updates when empty, so the recorder keeps the saved password; it is
+    # cleared with the username.
     password_b64: str = ""
+    # Whether the recorder has a password saved for this camera (in its login
+    # fields or, for older cameras, in a stream URL). Never sent back.
+    has_password: bool = False
     transport: str = "tcp"
     protocol: str = "auto"
     notes: str = ""
@@ -154,6 +161,9 @@ class CameraConfig:
 
     def to_dict(self) -> dict:
         d = asdict(self)
+        d.pop("has_password")
+        if not d.get("password_b64"):
+            d.pop("password_b64", None)
         for key in (
             "mode",
             "weekly_rules",

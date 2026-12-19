@@ -272,6 +272,7 @@ class _StreamsWorker(Worker):
         username: str,
         password: str,
         allow_password_text: bool = False,
+        camera_id: str | None = None,
     ) -> None:
         super().__init__()
         self._allow_password_text = allow_password_text
@@ -281,6 +282,9 @@ class _StreamsWorker(Worker):
         self._port = port
         self._username = username
         self._password = password
+        # A saved camera asked again without a new password: the recorder
+        # uses its saved login, at the camera's own address only.
+        self._camera_id = camera_id
 
     def run(self) -> None:
         try:
@@ -297,6 +301,8 @@ class _StreamsWorker(Worker):
                 params["password_b64"] = _password_b64(self._password)
                 if self._allow_password_text:
                     params["allow_password_text"] = True
+            if self._camera_id and not self._password:
+                params["camera_id"] = self._camera_id
             self.done.emit(client.call("camera.discovery.profiles", params))
         except Exception as e:
             self.done.emit(e)
@@ -322,6 +328,7 @@ class _DetectWorker(Worker):
         username: str,
         password: str,
         allow_password_text: bool = False,
+        camera_id: str | None = None,
     ) -> None:
         super().__init__()
         self._endpoint = endpoint
@@ -330,6 +337,8 @@ class _DetectWorker(Worker):
         self._username = username
         self._password = password
         self._allow_password_text = allow_password_text
+        # As in ``_StreamsWorker``: the saved login, used by the recorder.
+        self._camera_id = camera_id
         self._stopping = False
 
     def stop(self) -> None:
@@ -344,6 +353,8 @@ class _DetectWorker(Worker):
             params["password_b64"] = _password_b64(self._password)
             if self._allow_password_text:
                 params["allow_password_text"] = True
+        if self._camera_id and not self._password:
+            params["camera_id"] = self._camera_id
         # Not kept once sent.
         self._password = ""
         return params
@@ -501,13 +512,21 @@ class _TestWorker(Worker):
     result = Signal(object)
 
     def __init__(
-        self, url: str, username: str = "", password_b64: str = "", endpoint: str | None = None
+        self,
+        url: str,
+        username: str = "",
+        password_b64: str = "",
+        endpoint: str | None = None,
+        camera_id: str | None = None,
     ) -> None:
         super().__init__()
         self._url = url
         self._username = username
         self._password_b64 = password_b64
         self._endpoint = endpoint
+        # A saved camera tested without a new password: the recorder adds
+        # its saved login, for the camera's own address only.
+        self._camera_id = camera_id
 
     def run(self) -> None:
         try:
@@ -518,6 +537,8 @@ class _TestWorker(Worker):
                 params["username"] = self._username
             if self._password_b64:
                 params["password_b64"] = self._password_b64
+            elif self._camera_id:
+                params["camera_id"] = self._camera_id
             self.result.emit(client.call("camera.test", params))
         except Exception as e:
             self.result.emit(e)
@@ -675,8 +696,10 @@ class AddEditCameraDialog(QDialog):
         # an edit in the Advanced tab.
         self._original_streams: list[CameraStream] = list(camera.streams) if camera else []
         self._camera_id: str | None = camera.id if camera else None
-        # Kept unless a new password is typed (never shown).
-        self._saved_password_b64: str = camera.password_b64 if camera else ""
+        # The recorder has a password saved for the camera being edited. It
+        # never sends it: it is kept unless a new one is typed (or the
+        # username cleared), and checks of the camera name it by id.
+        self._has_password: bool = camera.has_password if camera else False
         self._original_discovery: DiscoveryIdentity | None = camera.discovery if camera else None
         # Main and grid stream URLs to keep selected when streams load again.
         self._keep_choice: tuple[str | None, str | None] = (None, None)
@@ -1795,16 +1818,15 @@ class AddEditCameraDialog(QDialog):
         return main, sub
 
     def _password(self) -> str:
-        """The password typed, else the one saved with the camera being edited."""
-        typed = self._pass.text()
-        if typed:
-            return typed
-        if self._saved_password_b64 and self._user.text().strip():
-            try:
-                return base64.b64decode(self._saved_password_b64).decode()
-            except (ValueError, UnicodeDecodeError):
-                return ""
-        return ""
+        """The password typed. The saved one stays with the recorder."""
+        return self._pass.text()
+
+    def _saved_camera_id(self) -> str | None:
+        """The camera being edited, for checks the recorder runs with its saved
+        login (no new password typed): Test Connection and Load Streams."""
+        if self._is_edit and self._camera_id and not self._pass.text():
+            return self._camera_id
+        return None
 
     def _credentials(self) -> tuple[str, str]:
         """(username, password); none for devices that take no credentials."""
@@ -2458,10 +2480,12 @@ class AddEditCameraDialog(QDialog):
         self._name.setText(cam.name)
         url, url_user, url_password = _split_credentials(cam.url)
         self._user.setText(cam.username or url_user)
-        if cam.password_b64:
+        if self._has_password:
+            # Never shown: kept unless a new one is typed.
             self._pass.setPlaceholderText("Saved — type a new one to change it")
         elif url_password and not cam.username:
-            # An older camera with the password in its URL: shown as a field.
+            # A login typed into the URL (the recorder never sends a saved
+            # one): shown as a field.
             self._pass.setText(url_password)
         self._notes.setText(cam.notes)
         self._a_url.setText(url)
@@ -2556,6 +2580,7 @@ class AddEditCameraDialog(QDialog):
             port,
             *self._onvif_credentials(),
             self._allow_password_text.isChecked(),
+            self._saved_camera_id(),
         )
         worker.progress.connect(self._on_detect_progress)
         worker.done.connect(self._on_detect_done)
@@ -2580,6 +2605,7 @@ class AddEditCameraDialog(QDialog):
             port,
             *self._onvif_credentials(),
             self._allow_password_text.isChecked(),
+            self._saved_camera_id(),
         )
         worker.done.connect(self._on_discover_done)
         worker.finished.connect(worker.deleteLater)
@@ -2877,7 +2903,13 @@ class AddEditCameraDialog(QDialog):
             _safe_url,
             username or "(none)",
         )
-        worker = _TestWorker(url, username, password_b64, self._endpoint)
+        worker = _TestWorker(
+            url,
+            username,
+            password_b64,
+            self._endpoint,
+            None if password_b64 else self._saved_camera_id(),
+        )
         worker.result.connect(self._on_test_result)
         worker.finished.connect(worker.deleteLater)
         worker.start()
@@ -3124,6 +3156,8 @@ class AddEditCameraDialog(QDialog):
             cam.protocol = self._a_protocol.currentText().lower()
         cam.transport = "udp" if self._a_udp.isChecked() else "tcp"
         cam.username = user
+        # Only a newly typed password is sent; left out, the recorder keeps
+        # the saved one (and clears it with the username).
         cam.password_b64 = _password_b64(password) if user else ""
         cam.notes = self._notes.text().strip()
         cam.onvif = self._onvif_endpoint(cam.url)

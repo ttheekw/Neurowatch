@@ -590,6 +590,11 @@ impl DiscoveryService {
         Ok(camera)
     }
 
+    /// A candidate's address (to check a saved camera's login may go there).
+    pub fn candidate_address(&self, candidate_id: &str) -> Result<String> {
+        Ok(self.candidate(candidate_id)?.address.to_string())
+    }
+
     /// Drop the credentials held for a candidate (after it was added).
     pub fn forget_credentials(&self, candidate_id: &str) {
         if let Some(candidate) = self.lock().candidates.get_mut(candidate_id) {

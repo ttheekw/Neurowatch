@@ -68,6 +68,11 @@ list. For a camera chosen in the search, if a Hikvision or Dahua camera's
 ONVIF service does not answer, NeuroWatch offers that maker's usual stream
 addresses instead and says so.
 
+Editing a camera that has a saved password, leave **Password** empty to keep
+it: **Load Streams** and **Test Connection** then use the saved password, but
+only at the camera's saved address. The password is never shown or sent back
+to the app. To use another address, type the password again.
+
 #### When ONVIF is off (RTSP stream addresses)
 
 For an address you typed, if the camera's ONVIF service does not answer or

@@ -177,7 +177,7 @@ def _network_camera() -> CameraConfig:
             "url": "rtsp://10.0.0.5/main",
             "sub_url": "rtsp://10.0.0.5/sub",
             "username": "admin",
-            "password_b64": "c2VjcmV0",
+            "has_password": True,
             "streams": [
                 {"id": "1", "url": "rtsp://10.0.0.5/main", "name": "Main"},
                 {"id": "2", "url": "rtsp://10.0.0.5/sub", "name": "Sub"},

@@ -180,6 +180,7 @@ from PySide6.QtWidgets import QComboBox, QLabel  # noqa: E402
 
 from neurowatch.dialogs import camera_dialog  # noqa: E402
 from neurowatch.ipc.sync_client import IpcError  # noqa: E402
+from neurowatch.models.camera import CameraConfig  # noqa: E402
 
 ENDPOINT = "unix:/tmp/neurowatch-test.sock"
 HOST = "192.168.1.64"
@@ -481,6 +482,64 @@ def test_an_onvif_result_keeps_the_device_url_that_answered(
     # Another address typed afterwards is not this camera.
     dlg._s_host.setText("192.168.1.65")
     assert dlg.get_config().onvif == {"device_url": "http://192.168.1.65:8554/onvif/device_service"}
+
+
+def _saved_camera_dialog(qtbot: object) -> camera_dialog.AddEditCameraDialog:
+    """Editing a camera the recorder has a password saved for (never sent)."""
+    camera = CameraConfig.from_dict(
+        {
+            "id": "cam-gate",
+            "name": "Gate",
+            "url": "rtsp://192.168.1.64:554/Streaming/Channels/101",
+            "username": "admin",
+            "has_password": True,
+            "onvif": {"device_url": "http://192.168.1.64/onvif/device_service"},
+        }
+    )
+    dlg = camera_dialog.AddEditCameraDialog(camera=camera, ipc_endpoint=ENDPOINT)
+    qtbot.addWidget(dlg)  # type: ignore[attr-defined]
+    dlg._show_camera_tab("onvif")
+    dlg._s_host.setText(HOST)
+    return dlg
+
+
+def test_load_streams_on_a_saved_camera_names_it_instead_of_sending_a_password(
+    qtbot: object, backend: FakeBackend
+) -> None:
+    backend.answers = {"camera.discovery.detect": [FOUND]}
+    dlg = _saved_camera_dialog(qtbot)
+    dlg._on_discover()
+    assert backend.calls[0] == (
+        "camera.discovery.detect",
+        {"address": HOST, "username": "admin", "password_b64": "", "camera_id": "cam-gate"},
+    )
+    # Saved without a password: the recorder keeps its own.
+    assert "password_b64" not in dlg.get_config().to_dict()
+    # A password typed is sent instead of the camera's id.
+    backend.calls.clear()
+    dlg._pass.setText(PASSWORD)
+    dlg._on_discover()
+    assert backend.calls[0][1] == {
+        "address": HOST,
+        "username": "admin",
+        "password_b64": base64.b64encode(PASSWORD.encode()).decode(),
+    }
+
+
+def test_an_older_recorder_reads_a_saved_cameras_streams_by_its_id(
+    qtbot: object, backend: FakeBackend
+) -> None:
+    backend.answers = {
+        "camera.discovery.detect": [IpcError(-32601, "Method not found")],
+        "camera.discovery.lookup": [{"candidate": CANDIDATE}],
+        "camera.discovery.profiles": [PROFILES],
+    }
+    dlg = _saved_camera_dialog(qtbot)
+    dlg._on_discover()
+    profiles = [params for method, params in backend.calls if method == "camera.discovery.profiles"]
+    assert profiles == [
+        {"candidate_id": "c1", "username": "admin", "password_b64": "", "camera_id": "cam-gate"}
+    ]
 
 
 def test_a_search_result_still_loads_streams_over_onvif(

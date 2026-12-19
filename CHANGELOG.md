@@ -7,6 +7,21 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- Security: saved camera passwords are no longer sent back to the desktop app
+  or to other local tools, including for administrators. Camera lists and the
+  answers to adding or editing a camera say only whether a password is saved,
+  and stream addresses come without any username or password in them, as on
+  the web portal. **Edit Camera** keeps the saved password unless you type a
+  new one, and clears it when you clear the username. **Test Connection** and
+  **Load Streams** still work without typing it again, at the camera's saved
+  address only: for another address, type the password again. An edit that
+  moves a camera to another address asks for the password again too, so a
+  saved password is never sent to a different device. Older cameras whose
+  login is part of their stream address keep it when the address is edited
+  on the same device.
+- **Fixed: editing a camera from a local tool that left out its password
+  removed it.** A saved password is now kept unless the edit sets a new one
+  or clears the username.
 - **New: Load Streams finds a camera's streams when ONVIF is off.** On the
   **Camera** tab, **Automatic** (formerly **Automatic (ONVIF)**) still asks the
   camera over ONVIF first; when ONVIF is off or does not answer, NeuroWatch
