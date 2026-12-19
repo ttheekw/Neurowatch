@@ -395,6 +395,23 @@ mod tests {
     }
 
     #[test]
+    fn approving_portal_devices_needs_a_local_admin() {
+        // The list of approved browsers and phones, pairing codes, and every
+        // change to the list: a local admin only, never without a sign-in.
+        for method in [
+            "cloud.devices.list",
+            "cloud.devices.pair_code",
+            "cloud.devices.pair_cancel",
+            "cloud.devices.revoke",
+            "cloud.devices.set_role",
+            "cloud.devices.reset",
+        ] {
+            assert!(!open(method), "{method}");
+            assert_eq!(required_role(method), Role::Admin, "{method}");
+        }
+    }
+
+    #[test]
     fn login_code_is_open_two_step_methods_need_a_session_and_reset_needs_an_admin() {
         assert!(open("auth.login_code"));
         for own in [

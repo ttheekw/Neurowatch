@@ -7,15 +7,17 @@
 //! restart makes every earlier request stale.
 //!
 //! The replay cache is keyed by `(device key, request id)`. Only requests
-//! whose signature verified are admitted ([`VerifiedRequest`]), an entry is
-//! dropped when its `rn` leaves the window, and one device holds at most
-//! [`MAX_REPLAY_PER_DEVICE`] entries: a busy device is refused, others are
-//! not affected.
+//! whose signature verified ([`VerifiedRequest`]) from a device on the
+//! approved list ([`DeviceRecord`]) are admitted, so an unknown key can
+//! never fill it. An entry is dropped when its `rn` leaves the window, and
+//! one device holds at most [`MAX_REPLAY_PER_DEVICE`] entries: a busy
+//! device is refused, others are not affected.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use super::envelope::VerifiedRequest;
+use super::ops::DeviceRecord;
 use super::wire;
 
 pub const RN_BYTES: usize = 16;
@@ -38,6 +40,9 @@ pub enum FreshnessError {
     DeviceBusy,
     #[error("the system's random numbers are not available")]
     NoRandomness,
+    /// The request's key is not the approved device given with it.
+    #[error("the device is not approved on this recorder")]
+    NotApproved,
 }
 
 impl FreshnessError {
@@ -48,6 +53,7 @@ impl FreshnessError {
             Self::Replayed => "replayed",
             Self::DeviceBusy => "device_busy",
             Self::NoRandomness => "no_randomness",
+            Self::NotApproved => "device_not_approved",
         }
     }
 }
@@ -170,13 +176,20 @@ pub struct ReplayCache {
 }
 
 impl ReplayCache {
-    /// Admit a verified request made with an accepted `rn`, once.
-    /// `freshness` must have been refreshed for the current time.
+    /// Admit a verified request from the approved device `approved`, made
+    /// with an `rn` accepted at `at`, once. `freshness` is brought up to
+    /// `at` first, so a value that has left the window is never accepted.
     pub fn admit(
         &mut self,
         request: &VerifiedRequest,
-        freshness: &Freshness,
+        approved: &DeviceRecord,
+        freshness: &mut Freshness,
+        at: Instant,
     ) -> Result<(), FreshnessError> {
+        if !wire::ct_eq(&approved.public, request.device()) {
+            return Err(FreshnessError::NotApproved);
+        }
+        freshness.refresh(at)?;
         let epoch = freshness
             .epoch_of(request.rn())
             .ok_or_else(|| FreshnessError::Stale {

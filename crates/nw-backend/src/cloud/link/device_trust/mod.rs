@@ -18,6 +18,8 @@
 //! - [`freshness`]: the recorder's freshness value and the replay cache.
 //! - [`ops`]: device-list operations and who may sign them.
 //! - [`log`]: the hash chain, head statement and anchor.
+//! - [`methods`]: the parameters and results of `devices.pair`,
+//!   `devices.apply` and `devices.list`.
 //! - [`pairing`]: pairing codes made at the recorder.
 //! - [`roles`]: the minimum role of each relayed method.
 //!
@@ -35,7 +37,9 @@
 //!   operation whose `list` is not the current one is refused
 //!   (`wrong_list`) for every origin: device, recovery, local and relay.
 //! - **Ids.** `node`, `tenant` and every `user_id` are 1 to 64 ASCII
-//!   letters, digits, `-` or `_` (`invalid_id` otherwise).
+//!   letters, digits, `-` or `_` (`invalid_id` otherwise). Like the size,
+//!   label, time and cap rules, this is an admission rule: a stored entry
+//!   is replayed without it ([`Rules::Replay`]).
 //! - **Labels.** At most 64 characters, no control characters, no
 //!   Unicode format (`Cf`) or tag characters, no line or paragraph
 //!   separators, no Hangul fillers.
@@ -57,7 +61,8 @@
 //!   counted towards the 10,000-entry cap, and its `op_id` is not used up.
 //! - **Pairing.** `devices.pair` must be signed by the key it asks to add;
 //!   [`PairingCodeState::check`] takes the verified request and enforces
-//!   it.
+//!   it. Every refusal before the MAC matches is answered with the same
+//!   code, [`PAIRING_REFUSED`].
 //! - **Logging.** `Debug` of requests, replies and pairing requests never
 //!   shows `p`, `reply_key`, a reply's result or a MAC.
 
@@ -66,6 +71,7 @@ use std::fmt;
 pub mod envelope;
 pub mod freshness;
 pub mod log;
+pub mod methods;
 pub mod ops;
 pub mod pairing;
 pub mod roles;
@@ -77,10 +83,12 @@ mod tests;
 #[cfg(test)]
 mod vectors;
 
+#[cfg(test)]
+pub use self::log::LogOutcome;
 pub use self::log::{
     entry_hash, generate_list_id, genesis_hash, Anchor, AnchorComparison, DeviceLog,
-    DeviceTrustProof, HeadStatement, ListId, LogEntry, LogError, LogOrigin, LogOutcome,
-    LIST_ID_BYTES,
+    DeviceTrustProof, HeadStatement, ListId, LogEntry, LogError, LogOrigin, PendingChange,
+    Prepared, LIST_ID_BYTES,
 };
 pub use envelope::{
     open_reply, open_request, open_request_with_key, seal_reply, seal_reply_with,
@@ -88,16 +96,22 @@ pub use envelope::{
     ReplyEnvelope, ReplyOutcome, ReplyTo, RequestEnvelope, SignedFields, VerifiedRequest,
 };
 pub use freshness::{Freshness, FreshnessError, ReplayCache};
+pub use methods::{
+    check_list_params, ApplyItem, ApplyParams, ApplyResult, ListResult, ListedDevice, OpResult,
+    PairResult, MAX_APPLY_OPS,
+};
 pub use ops::{
     AddTarget, AddedBy, Applied, Change, DeviceRecord, DeviceState, OpError, OpKind, OpOutcome,
-    OpSigner, Operation, SignedOp, Target,
+    OpSigner, Operation, Rules, SignedOp, Target,
 };
 pub use pairing::{
     confirm_mac, device_record_bytes, pairing_mac, PairingCode, PairingCodeState, PairingDevice,
-    PairingError, PairingGrant, PairingRequest, PairingSecret,
+    PairingError, PairingGrant, PairingRequest, PairingSecret, PAIRING_REFUSED,
 };
 pub use roles::{allowed_for_actor, min_role_for_method};
-pub use sealing_key::{SealingKey, SealingKeyError, SealingKeyStatement, SealingKeys};
+pub use sealing_key::{
+    startup_key, SealingKey, SealingKeyError, SealingKeyStatement, SealingKeys, StartupKey,
+};
 pub use wire::{device_id, fingerprint, fp_hash, FingerprintType};
 
 /// What an approved device may do. Ordered: `Viewer < Admin < Owner`.

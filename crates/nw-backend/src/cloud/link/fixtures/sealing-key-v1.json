@@ -1,9 +1,9 @@
 {
-  "description": "Sealing-key statement. SK = label || LP(node_id) || seal_pub || u32be(gen) || u64be(not_before) || u64be(not_after); sig = Ed25519(IK, SK). The key file holds u32be(gen) || secret.",
+  "description": "Sealing-key statement. SK = label || LP(node_id) || seal_pub || u32be(gen) || u64be(not_before) || u64be(not_after); sig = Ed25519(IK, SK). The key file holds u32be(gen) || u64be(created_at) || secret (44 bytes); created_at is the statement's not_before.",
   "gen": 3,
   "ik_public": "_RckOFqgx1tk-3jNYC-h2ZH96_drE8WO1wLqyDXp9hg",
   "ik_seed": "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk",
-  "key_file_hex": "000000031111111111111111111111111111111111111111111111111111111111111111",
+  "key_file_hex": "00000003000000006ab13b801111111111111111111111111111111111111111111111111111111111111111",
   "negatives": [
     {
       "error": "expired",

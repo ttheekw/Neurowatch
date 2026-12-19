@@ -37,6 +37,7 @@ pub const DIAGNOSTICS_REPORT_OPERATION: &str = "diagnostics_report";
 pub mod backup;
 mod clock;
 pub mod device_trust;
+pub mod devices;
 mod diagnostics;
 #[cfg(windows)]
 mod dpapi;
@@ -44,7 +45,6 @@ pub mod event_notices;
 mod exports;
 mod inventory;
 pub mod key_handover;
-pub mod sealed;
 pub mod services;
 mod websocket;
 mod windows_zone;
@@ -73,29 +73,29 @@ pub type CoverageSource = Arc<
         + Send
         + Sync,
 >;
-/// Runs one allowlisted portal request (settings, events, PTZ; desktop or headless alike).
-/// The flag says whether it arrived sealed (see [`sealed`]).
+/// Runs one allowlisted portal request (settings, events, PTZ; desktop or headless alike)
+/// for the approved device that sent it. The link opens and checks every request first
+/// (see [`devices`]): the handler only gets requests sealed to this recorder, signed by
+/// a device on its own list and allowed for that device's role.
 pub type RemoteConfigHandler = Arc<
     dyn Fn(
             String,
             Value,
-            bool,
+            device_trust::PortalActor,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = std::result::Result<Value, String>> + Send>,
         > + Send
         + Sync,
 >;
 
-/// A configuration request a browser queued for this node.
+/// A configuration request a browser queued for this node. Who sent it is
+/// never taken from the relay: it is the device that signed it.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RemoteConfigRequest {
     pub request_id: String,
     pub method: String,
     #[serde(default)]
     pub params: Value,
-    /// Supplied by the authenticated relay, outside the browser's sealed input.
-    #[serde(default)]
-    pub requester: Option<Value>,
 }
 
 /// Longest the cloud holds a configuration pull open; below the cloud
@@ -1125,6 +1125,12 @@ pub struct CloudStatusReport {
     pub clock_warning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// This recorder's fingerprint (`XXXXX-XXXXX-XXXXX-XXXXX`), which a
+    /// browser shows when it is paired.
+    pub fingerprint: String,
+    /// The approved browsers and phones: `{"count","owners","problem"}`,
+    /// `problem` being `rolled_back`, `damaged`, `unavailable` or null.
+    pub devices: Value,
 }
 
 /// A linked node talks to the cloud at least every [`THUMBNAIL_DEMAND_WAIT`]
@@ -1200,6 +1206,12 @@ fn parse_challenge_response(
     }
     Ok(response)
 }
+/// This computer's own time now, in Unix seconds (0 before 1970): what the
+/// device rules use ([`devices`]), never corrected by the cloud's answers.
+fn system_unix_now(clock: &CloudClock) -> u64 {
+    u64::try_from(clock.system_now().unix_timestamp()).unwrap_or(0)
+}
+
 struct Inner {
     dir: PathBuf,
     key: SigningKey,
@@ -1214,9 +1226,11 @@ struct Inner {
     /// Set when the cloud refused this node's credentials; cleared by the next
     /// accepted request.
     refused: bool,
-    /// Sealed web-portal requests already opened, so none is run twice.
-    sealed_replay: sealed::ReplayGuard,
-    /// The cloud's clock: what every signed or checked cloud time uses.
+    /// The approved devices and what routes portal requests through them.
+    devices: devices::DeviceTrust,
+    /// The cloud's clock: what every signed or checked cloud time uses. The
+    /// device list uses this computer's own time instead
+    /// ([`CloudClock::system_now`]), which the cloud cannot move.
     clock: Arc<CloudClock>,
 }
 impl Inner {
@@ -1262,6 +1276,53 @@ impl Inner {
             clock_warning: self.clock.warning(),
             error: pending_expired.then(|| ENROLLMENT_EXPIRED_ERROR.to_owned()),
             status: self.persisted.status.clone(),
+            fingerprint: devices::recorder_fingerprint(&self.key),
+            devices: self.devices.summary(system_unix_now(&self.clock)),
+        }
+    }
+    /// The node id and organisation of the link, while linked.
+    fn linked_ids(&self) -> Option<(String, String)> {
+        let status = &self.persisted.status;
+        if status.phase != LinkPhase::Linked {
+            return None;
+        }
+        Some((status.node_id.clone()?, status.tenant_id.clone()?))
+    }
+    /// Run `f` on the device list of the current link, with this
+    /// computer's own time (not the cloud-corrected one) and the monotonic
+    /// clock.
+    fn with_devices<T>(
+        &mut self,
+        f: impl FnOnce(&mut devices::DeviceTrust, &devices::Link<'_>, u64, std::time::Instant) -> T,
+    ) -> Result<T> {
+        let (node_id, tenant) = self.linked_ids().ok_or(CloudError::State)?;
+        let now = system_unix_now(&self.clock);
+        let link = devices::Link {
+            dir: &self.dir,
+            ik: &self.key,
+            node_id: &node_id,
+            tenant: &tenant,
+        };
+        Ok(f(&mut self.devices, &link, now, std::time::Instant::now()))
+    }
+    /// The link was made: a new device list, anchor and sealing key.
+    fn start_device_list(&mut self) {
+        let started = self.with_devices(|devices, link, now, at| {
+            if devices.is_attached() {
+                devices.start_new_link(link, now, at)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = started.and_then(|started| started) {
+            tracing::error!(%error, "Could not start the approved device list");
+        }
+    }
+    /// The link is gone (its unlinked state is saved): remove the anchor,
+    /// then the device list.
+    fn wipe_device_list(&mut self) {
+        if let Err(error) = self.devices.wipe(&self.dir) {
+            tracing::warn!(%error, "Could not remove the approved device list");
         }
     }
     /// Drop a claim/confirmation that outlived its enrollment so a new code can
@@ -1396,7 +1457,40 @@ impl CloudNode {
         let mut node = Self::open_with_options(dir, CloudOptions::default())?;
         // Historical scripted HTTP fixtures explicitly use the legacy transport.
         node.websocket = None;
+        // The device list lives in the recorder database: a private one here.
+        let db = crate::db::connection::open_in_memory().map_err(store_err)?;
+        node.attach_devices(Arc::new(Mutex::new(db)), None)?;
         Ok(node)
+    }
+
+    /// Keep the approved device list in the recorder database `db` and
+    /// audit its changes in `audit`. Loads the current link's list (making
+    /// it the first time), or removes what an earlier link left.
+    pub fn attach_devices(
+        &self,
+        db: Arc<Mutex<rusqlite::Connection>>,
+        audit: Option<Arc<crate::audit::AuditLog>>,
+    ) -> Result<()> {
+        let mut inner = self.lock()?;
+        inner.devices.attach(db, audit);
+        if inner.linked_ids().is_some() {
+            inner.with_devices(|devices, link, now, at| devices.load(link, now, at))?;
+        } else {
+            let dir = inner.dir.clone();
+            if let Err(error) = inner.devices.clean_up_unlinked(&dir) {
+                tracing::warn!(%error, "Could not remove an earlier link's device list");
+            }
+        }
+        Ok(())
+    }
+
+    /// Run `f` on the device list of the current link (not linked: an
+    /// invalid state).
+    pub fn with_devices<T>(
+        &self,
+        f: impl FnOnce(&mut devices::DeviceTrust, &devices::Link<'_>, u64, std::time::Instant) -> T,
+    ) -> Result<T> {
+        self.lock()?.with_devices(f)
     }
     pub fn open_with_options(dir: PathBuf, options: CloudOptions) -> Result<Self> {
         let CloudOptions {
@@ -1456,7 +1550,7 @@ impl CloudNode {
             cloud_endpoint,
             last_contact: None,
             refused: false,
-            sealed_replay: sealed::ReplayGuard::default(),
+            devices: devices::DeviceTrust::default(),
             clock: Arc::clone(&clock),
         };
         Ok(Self {
@@ -1663,6 +1757,9 @@ impl CloudNode {
         candidate.pending = None;
         persist_state(&inner.dir, &candidate)?;
         inner.persisted = candidate;
+        // A new link: a new device list (no device approved yet), a new
+        // anchor and a new sealing key.
+        inner.start_device_list();
         Ok(())
     }
     pub async fn begin_remote(&mut self, input: EnrollmentInput) -> Result<CloudStatus> {
@@ -1808,6 +1905,9 @@ impl CloudNode {
         inner.persisted = candidate;
         inner.endpoint = None;
         inner.endpoint_problem = None;
+        // After the unlinked state is saved: a crash before this leaves the
+        // list to the next start, which removes it.
+        inner.wipe_device_list();
         Ok(())
     }
     pub fn has_pending_unlink(&self) -> bool {
@@ -1912,6 +2012,11 @@ impl CloudNode {
         candidate.pending_unlink = None;
         persist_state(&inner.dir, &candidate)?;
         inner.persisted = candidate;
+        // The cloud confirmed the unlink. Unless a new link was made since,
+        // nothing of the old list may stay.
+        if inner.linked_ids().is_none() {
+            inner.wipe_device_list();
+        }
         Ok(())
     }
     /// Best-effort shutdown, bounded so cloud cleanup cannot delay local recording finalization.
@@ -2488,6 +2593,11 @@ impl CloudNode {
             .node_challenge(&client, &endpoint, &key, &status, CONFIG_PULL_OPERATION)
             .await?;
         let node_id = status.node_id.clone().ok_or(CloudError::State)?;
+        // The freshness value, sealing-key statement and signed head the
+        // portal hands to browsers; left out while the list cannot be used,
+        // so browsers seal nothing to this recorder until it can.
+        let device_trust =
+            self.with_devices(|devices, link, now, at| devices.proof(link, now, at))?;
         let issued = self.clock.now();
         let mut proof = json!({
             "protocol_version":1,"tenant_id":status.tenant_id,"node_id":node_id,
@@ -2495,6 +2605,9 @@ impl CloudNode {
             "issued_at":fmt_time(issued)?,"expires_at":fmt_time(issued+TimeDuration::seconds(60))?,
             "challenge":challenge,"signature":""
         });
+        if let Some(device_trust) = device_trust {
+            proof.set("device_trust", device_trust);
+        }
         proof.set(
             "signature",
             Value::String(sign_value(&key, &without_signature(&proof))?),
@@ -2619,43 +2732,29 @@ impl CloudNode {
             .ok_or_else(|| CloudError::Network("invalid diagnostics response".into()))
     }
 
-    /// Open a sealed web-portal request for `method`. Each opens only once.
-    pub fn open_sealed(&self, method: &str, envelope: &Value) -> Result<sealed::Opened> {
-        let mut inner = self.lock()?;
-        let node_id = inner
-            .persisted
-            .status
-            .node_id
-            .clone()
-            .ok_or(CloudError::State)?;
-        let key = inner.key.clone();
-        let now = self.clock.now().unix_timestamp();
-        sealed::open_request(
-            &key,
-            &node_id,
-            method,
-            envelope,
-            now,
-            &mut inner.sealed_replay,
-        )
-        .map_err(|e| CloudError::Invalid(e.to_string()))
+    /// Open and check one relayed web-portal request (see [`devices`]).
+    pub fn route_portal_request(&self, request: &RemoteConfigRequest) -> devices::Routed {
+        self.with_devices(|devices, link, now, at| {
+            devices.route(
+                link,
+                &request.method,
+                &request.request_id,
+                &request.params,
+                now,
+                at,
+            )
+        })
+        .unwrap_or_else(|_| devices::Routed::Done(Err("not_linked".into())))
     }
 
-    /// Seal an answer for the browser that sent `opened`.
-    pub fn seal_reply(
+    /// Seal the portal handler's answer for the browser that asked.
+    pub fn seal_portal_answer(
         &self,
-        opened: &sealed::Opened,
+        reply: &devices::PendingReply,
         outcome: &std::result::Result<Value, String>,
-    ) -> Result<Value> {
-        let node_id = self
-            .lock()?
-            .persisted
-            .status
-            .node_id
-            .clone()
-            .ok_or(CloudError::State)?;
-        sealed::seal_reply(&node_id, opened, outcome)
-            .map_err(|e| CloudError::Invalid(e.to_string()))
+    ) -> std::result::Result<Value, String> {
+        self.with_devices(|devices, link, now, _| devices.seal_answer(link, reply, outcome, now))
+            .unwrap_or_else(|_| Err("not_linked".into()))
     }
 
     pub async fn check_in_once(&self) -> Result<()> {
@@ -2864,7 +2963,11 @@ impl CloudNode {
             last_check_in: None,
         };
         let candidate = i.persisted.clone();
-        persist_state(&i.dir, &candidate)
+        persist_state(&i.dir, &candidate)?;
+        if i.devices.is_attached() {
+            i.with_devices(|devices, link, now, at| devices.load(link, now, at))?;
+        }
+        Ok(())
     }
 }
 
@@ -3203,8 +3306,8 @@ impl CloudScheduler {
         self
     }
 
-    /// Take the portal's requests (settings, events, PTZ; camera details
-    /// sealed), desktop or headless alike.
+    /// Take the portal's requests (settings, events, PTZ), each sealed by an
+    /// approved device, desktop or headless alike.
     pub fn with_remote_config(mut self, handler: RemoteConfigHandler) -> Self {
         self.remote_config = Some(handler);
         self
@@ -3680,57 +3783,46 @@ impl CloudScheduler {
     }
 }
 
-/// Run one web-portal request and send back its result. A sealed request is
-/// opened here and its answer sealed for the browser, so the handler never
-/// sees an envelope and the cloud never sees what was asked or answered.
+/// Run one web-portal request and send back its result. The request is
+/// opened and checked here (see [`devices`]): the handler only runs for an
+/// approved device whose role allows the method, with that device as the
+/// actor, and its answer is sealed for the browser, so the cloud never sees
+/// what was asked or answered.
 async fn run_remote_request(
     node: CloudNode,
     handler: RemoteConfigHandler,
     request: RemoteConfigRequest,
 ) {
     let method = request.method.clone();
-    let (outcome, opened) = match request.params.get("sealed") {
-        Some(envelope) => match node.open_sealed(&method, envelope) {
-            Ok(opened) => {
-                let mut params = opened.params.clone();
-                // Who asked, as the relay vouches (never what the browser
-                // sealed): plugin pages, the activity marks, camera changes
-                // (a camera's export watermark is for managers) and
-                // NeuroWatch's own plugins (managers only; the whole
-                // namespace, so no future name there takes the browser's).
-                if method == "plugins.pages"
-                    || method.starts_with("plugins.web.")
-                    || method.starts_with("plugins.official.")
-                    || method == "events.activity"
-                    || method == "camera.add"
-                    || method == "camera.update"
-                {
-                    if let Some(params) = params.as_object_mut() {
-                        params.insert(
-                            "_portal_viewer".into(),
-                            request.requester.clone().unwrap_or(Value::Null),
-                        );
-                    }
-                }
-                let outcome = handler(method.clone(), params, true).await;
-                (outcome, Some(opened))
+    let outcome = match node.route_portal_request(&request) {
+        devices::Routed::Done(outcome) => {
+            if let Err(code) = &outcome {
+                tracing::info!(method = %method, code = %code, "Web portal request refused");
             }
-            Err(error) => (Err(error.to_string()), None),
-        },
-        None => (handler(method.clone(), request.params, false).await, None),
-    };
-    match &outcome {
-        Err(error) => {
-            tracing::info!(method = %method, error = %error, "Web portal configuration request refused")
+            outcome
         }
-        Ok(_) => tracing::info!(method = %method, "Web portal configuration request applied"),
-    }
-    let outcome = match opened {
-        Some(opened) => node
-            .seal_reply(&opened, &outcome)
-            .map(|envelope| json!({ "sealed": envelope }))
-            .map_err(|e| e.to_string()),
-        None => outcome,
+        devices::Routed::Handle {
+            actor,
+            params,
+            reply,
+        } => {
+            let device_id = actor.device_id.clone();
+            let outcome = handler(method.clone(), params, actor).await;
+            match &outcome {
+                Err(error) => tracing::info!(
+                    method = %method,
+                    device_id = %device_id,
+                    error = %error,
+                    "Web portal configuration request refused"
+                ),
+                Ok(_) => tracing::info!(
+                    method = %method,
+                    device_id = %device_id,
+                    "Web portal configuration request applied"
+                ),
+            }
+            node.seal_portal_answer(&reply, &outcome)
+        }
     };
     if let Err(error) = node.push_config_result(&request.request_id, &outcome).await {
         tracing::warn!(error = %error, "Could not send a configuration result to the cloud");

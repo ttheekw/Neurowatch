@@ -18,7 +18,9 @@
 //!
 //! [`PairingCodeState::check`] takes the verified request itself and
 //! refuses it unless it is a `devices.pair` request signed by the key it
-//! asks to add (proof of possession). `node_id`, `user_id` and `tenant`
+//! asks to add (proof of possession). Its errors say why, for the
+//! recorder's own log; the device is told only [`PAIRING_REFUSED`].
+//! `node_id`, `user_id` and `tenant`
 //! are ids (1 to 64 ASCII letters, digits, `-` or `_`), so nothing can be
 //! added to the QR code's fragment.
 
@@ -46,6 +48,11 @@ pub const MAX_PAIRING_FAILURES: u8 = 5;
 /// browsers do not send to the server).
 pub const PAIR_URL: &str = "https://neurowatch.app/pair";
 pub const PAIR_URL_VERSION: u32 = 2;
+/// The one reply code for a `devices.pair` request refused before its MAC
+/// matched an active code, whatever the reason ([`PairingError::code`],
+/// which only the recorder's own log shows). So a key that is not on the
+/// list cannot learn whether a code is active, has expired or has ended.
+pub const PAIRING_REFUSED: &str = "pairing_refused";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PairingError {

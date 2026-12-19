@@ -23,10 +23,11 @@ use super::log::{
     entry_hash, genesis_hash, Anchor, AnchorComparison, DeviceLog, DeviceTrustProof, HeadStatement,
     ListId, LogEntry, LogOrigin,
 };
+use super::methods::{ListedDevice, PairResult};
 use super::ops::{self, AddTarget, DeviceState, OpSigner, Operation, SignedOp, Target};
 use super::pairing::{
     confirm_mac, device_record_bytes, pairing_mac, PairingCodeState, PairingDevice, PairingRequest,
-    PairingSecret,
+    PairingSecret, PAIRING_REFUSED,
 };
 use super::roles::PAIR_METHOD;
 use super::sealing_key::{
@@ -256,6 +257,31 @@ fn device_log_fixture_verifies() {
     check_device_log(&read_fixture("device-log-v1.json"));
 }
 
+/// `device-log-v1.json` stands for logs recorders have stored: every later
+/// version must rebuild it to the same head, whatever its admission policy
+/// becomes. Never regenerate its entries; a change to the replay rules
+/// needs a new operation version instead.
+#[test]
+fn the_stored_device_log_always_rebuilds() {
+    let v = read_fixture("device-log-v1.json");
+    let entries = log_entries_of(&v["entries"]);
+    let log = DeviceLog::rebuild(
+        &text(&v, "node_id"),
+        &bytes(&v, "ik_public"),
+        &text(&v, "tenant"),
+        bytes(&v, "list_id"),
+        &entries,
+    )
+    .unwrap();
+    assert_eq!(wire::b64(&log.head()), text(&v, "head"));
+    assert_eq!(log.seq(), number(&v, "seq"));
+    // Each entry was replayed at its stored time.
+    assert_eq!(
+        log.state().highest_time(),
+        entries.last().unwrap().applied_at
+    );
+}
+
 #[test]
 fn pairing_fixture_verifies() {
     check_pairing(&read_fixture("pairing-v1.json"));
@@ -416,7 +442,8 @@ pub(super) fn sealing_key_vectors() -> Value {
     json!({
         "description": "Sealing-key statement. SK = label || LP(node_id) || seal_pub || \
             u32be(gen) || u64be(not_before) || u64be(not_after); sig = Ed25519(IK, SK). The key \
-            file holds u32be(gen) || secret.",
+            file holds u32be(gen) || u64be(created_at) || secret (44 bytes); created_at is the \
+            statement's not_before.",
         "node_id": NODE,
         "ik_seed": wire::b64(&[IK; 32]),
         "ik_public": wire::b64(&ik_pub()),
@@ -451,10 +478,9 @@ fn check_sealing_key(v: &Value) {
         text(v, "seal_pub")
     );
     let gen = number(v, "gen") as u32;
-    let from_file =
-        SealingKey::from_file_bytes(&unhex(&text(v, "key_file_hex")), number(v, "not_before"))
-            .unwrap();
+    let from_file = SealingKey::from_file_bytes(&unhex(&text(v, "key_file_hex"))).unwrap();
     assert_eq!(from_file.gen(), gen);
+    assert_eq!(from_file.created_at(), number(v, "not_before"));
     assert_eq!(wire::b64(&from_file.public()), text(v, "seal_pub"));
     let statement = SealingKeyStatement::from_json(&v["statement"]).unwrap();
     assert_eq!(
@@ -684,10 +710,34 @@ pub(super) fn sealed_request_vectors() -> Value {
         })
     };
     let other_id = "ffffffffffffffffffffffffffffffff";
+
+    // Replies a browser must refuse.
+    let reply_json = reply.to_json();
+    let mut reply_ct_changed = reply_json.clone();
+    let mut reply_ct = wire::unb64(reply_json["ct"].as_str().unwrap()).unwrap();
+    reply_ct[0] ^= 1;
+    reply_ct_changed["ct"] = json!(wire::b64(&reply_ct));
+    let mut reply_version_1 = reply_json.clone();
+    reply_version_1["v"] = json!(1);
+    let mut reply_extra_key = reply_json.clone();
+    reply_extra_key["head"] = head.to_json();
+    let reply_negative =
+        |name: &str, method: &str, request_id: &str, envelope: Value, error: &str| {
+            json!({
+                "name": name,
+                "method": method,
+                "request_id": request_id,
+                "envelope": envelope,
+                "error": error,
+            })
+        };
     json!({
         "description": "Sealed request v2 from an approved device, and its sealed reply. \
             Each negative is opened with the method and request id it lists, then its \
-            signature is checked; error is the first check that refuses it.",
+            signature is checked; error is the first check that refuses it. Each reply \
+            negative is opened with reply_scalar and the method and request id it lists; a \
+            reply opens only for its own request id and method, unchanged, as an envelope \
+            of exactly v (2), epk, nonce and ct.",
         "node_id": NODE,
         "ik_seed": wire::b64(&[IK; 32]),
         "ik_public": wire::b64(&ik_pub),
@@ -739,6 +789,13 @@ pub(super) fn sealed_request_vectors() -> Value {
             negative("opened_as_another_method", "camera.update", REQUEST_ID, request.clone(), "unopenable"),
             negative("version_1_envelope", method, REQUEST_ID, version_1, "malformed"),
             negative("unknown_envelope_key", method, REQUEST_ID, with_requester, "malformed"),
+        ],
+        "reply_negatives": [
+            reply_negative("reply_for_another_request_id", method, other_id, reply_json.clone(), "unopenable"),
+            reply_negative("reply_for_another_method", "camera.update", REQUEST_ID, reply_json.clone(), "unopenable"),
+            reply_negative("reply_ciphertext_changed", method, REQUEST_ID, reply_ct_changed, "unopenable"),
+            reply_negative("reply_version_1", method, REQUEST_ID, reply_version_1, "malformed"),
+            reply_negative("reply_with_an_extra_key", method, REQUEST_ID, reply_extra_key, "malformed"),
         ],
     })
 }
@@ -827,6 +884,21 @@ fn check_sealed_request(v: &Value) {
         };
         let outcome = open_request(&keys, at, &ctx, &case["envelope"])
             .and_then(|opened| opened.verify_signature());
+        assert_eq!(
+            outcome.map(|_| ()).map_err(|error| error.code()),
+            Err(text(case, "error").as_str()),
+            "{}",
+            case["name"]
+        );
+    }
+    for case in cases(v, "reply_negatives") {
+        let outcome = open_reply(
+            &reply_scalar,
+            &node,
+            &text(case, "method"),
+            &text(case, "request_id"),
+            &case["envelope"],
+        );
         assert_eq!(
             outcome.map(|_| ()).map_err(|error| error.code()),
             Err(text(case, "error").as_str()),
@@ -987,6 +1059,9 @@ const NA: &str = "not_allowed";
 const SNA: &str = "signer_not_approved";
 const RES: &str = "reserved";
 const ROR: &str = "raises_own_role";
+const UNK: &str = "unknown_device";
+/// Rows in [`matrix`].
+const MATRIX_ROWS: usize = 17;
 
 /// The signer table, one row per operation (columns as [`SIGNERS`]).
 fn matrix() -> Vec<(&'static str, Target, [&'static str; 9])> {
@@ -1043,6 +1118,13 @@ fn matrix() -> Vec<(&'static str, Target, [&'static str; 9])> {
                 public: public(RECOVERY),
             },
             [A, NA, NA, A, SNA, SNA, SNA, A, NA],
+        ),
+        (
+            // A key never on the list gets a tombstone; the relay may only
+            // take away what is there.
+            "revoke_of_unknown_key",
+            Target::Revoke { public: public(57) },
+            [A, NA, NA, A, SNA, SNA, SNA, A, UNK],
         ),
         (
             "revoke_user_viewer",
@@ -1223,6 +1305,42 @@ fn special_cases() -> Vec<Value> {
         Who::Seed(OWNER),
         thirty_days,
         "accept",
+    );
+
+    // A granting operation may be issued at most a day ahead of the
+    // recorder's clock.
+    let ahead = |label: &str, by: u64| {
+        let mut operation = owner_op(label, new_viewer());
+        operation.iat = NOW + by;
+        operation.exp = operation.iat + 3600;
+        operation
+    };
+    push(
+        "granting_op_issued_over_a_day_ahead",
+        Who::Seed(OWNER),
+        ahead("special-future-iat", ops::MAX_FUTURE_IAT_SECS + 1),
+        "future_iat",
+    );
+    push(
+        "granting_op_issued_a_day_ahead",
+        Who::Seed(OWNER),
+        ahead("special-day-ahead-iat", ops::MAX_FUTURE_IAT_SECS),
+        "accept",
+    );
+    let mut raise_ahead = owner_op(
+        "special-future-raise",
+        Target::SetRole {
+            public: public(VIEWER),
+            role: Admin,
+        },
+    );
+    raise_ahead.iat = NOW + ops::MAX_FUTURE_IAT_SECS + 1;
+    raise_ahead.exp = raise_ahead.iat + 3600;
+    push(
+        "raise_issued_over_a_day_ahead",
+        Who::Seed(OWNER),
+        raise_ahead,
+        "future_iat",
     );
 
     let mut old_revoke = owner_op(
@@ -1436,10 +1554,16 @@ fn special_cases() -> Vec<Value> {
         "already_active",
     );
     push(
-        "revoke_of_unknown_key",
-        Who::Seed(OWNER),
-        owner_op("special-unknown", Target::Revoke { public: public(57) }),
-        "unknown_device",
+        "revoke_of_unknown_key_by_its_own_signature",
+        Who::Seed(UNKNOWN),
+        op(
+            "special-unknown-self",
+            device(UNKNOWN),
+            Target::Revoke {
+                public: public(UNKNOWN),
+            },
+        ),
+        "signer_not_approved",
     );
     push(
         "label_with_control_character",
@@ -1681,7 +1805,12 @@ pub(super) fn device_op_vectors() -> Value {
             no_change (valid, but the list is already as asked: nothing is logged or counted \
             and the op_id is not used up), or the error code. The matrix covers every signer \
             against every operation. The reserved verdicts change when those operations are \
-            activated.",
+            activated. A granting operation (add, raise) is refused with future_iat when its \
+            iat is more than 86400 s ahead of now. Revoking a key that is not on the list \
+            leaves a tombstone, so it can never be added; only an owner device, the recovery \
+            key or a local admin may (relay: unknown_device). These are admission rules: \
+            rebuilding a stored log (device-log-v1.json) replays entries at their applied_at \
+            without the label, id, size, cap and grant-time rules.",
         "node_id": NODE,
         "tenant": TENANT,
         "list_id": wire::b64(&LIST),
@@ -1758,7 +1887,7 @@ fn check_device_ops(v: &Value) {
         }
         checked += 1;
     }
-    assert_eq!(checked, 16 * 9 + cases(v, "cases").len());
+    assert_eq!(checked, MATRIX_ROWS * 9 + cases(v, "cases").len());
 }
 
 // device-log-v1.json
@@ -2149,6 +2278,55 @@ pub(super) fn pairing_vectors() -> Value {
         log.head().to_vec(),
     ]
     .concat();
+    // The whole exchange as the relay carries it: the sealed request and
+    // the sealed reply with the result and the head after the pairing.
+    let seal_pub = sealing_key().public();
+    let to = Recipient {
+        node_id: NODE,
+        ik_pub: &ik_pub,
+        seal_pub: &seal_pub,
+    };
+    let p_text = wire::canonical_text(&params);
+    let reply_key = wire::x25519_public(&REPLY_SCALAR);
+    let fields = SignedFields {
+        id: REQUEST_ID,
+        rn: RN,
+        iat: NOW,
+        exp: NOW + 60,
+        reply_key,
+        p: &p_text,
+    };
+    let inner = InnerRequest::sign(&key(PAIRED), &to, PAIR_METHOD, &fields).unwrap();
+    let sealed_request = seal_inner(&inner.to_text(), PAIR_METHOD, SEAL_GEN);
+    let paired_record = log
+        .state()
+        .lookup_active_device(&device.public, NOW)
+        .unwrap();
+    let pair_result = PairResult {
+        confirm,
+        sealing: sealing_key().statement(&ik(), NODE).unwrap(),
+        device: ListedDevice::from_record(paired_record),
+    };
+    let reply_head = log.head_statement(&ik(), NOW).unwrap();
+    let outcome = ReplyOutcome::Ok(pair_result.to_json());
+    let reply_to = ReplyTo {
+        node_id: NODE,
+        method: PAIR_METHOD,
+        request_id: REQUEST_ID,
+        reply_key: &reply_key,
+    };
+    let sealed_reply =
+        envelope::seal_reply_with(&[6; 32], &[8; 12], &reply_to, &outcome, &reply_head).unwrap();
+    let exchange = json!({
+        "method": PAIR_METHOD,
+        "request_id": REQUEST_ID,
+        "gen": SEAL_GEN,
+        "reply_scalar": wire::b64(&REPLY_SCALAR),
+        "inner": inner.to_text(),
+        "request": sealed_request,
+        "reply_plaintext": envelope::reply_plaintext(&outcome, &reply_head),
+        "reply": sealed_reply.to_json(),
+    });
     let wrong_secret = PairingSecret::from_bytes([0x11; 10]);
     let wrong_mac = pairing_mac(&wrong_secret, NODE, &ik_pub, &device.public, &dr).unwrap();
     let other_tenant = PairingDevice {
@@ -2194,6 +2372,7 @@ pub(super) fn pairing_vectors() -> Value {
             "signer_seed": wire::b64(&[signer; 32]),
             "params": params,
             "error": error,
+            "reply_code": PAIRING_REFUSED,
         })
     };
     json!({
@@ -2204,7 +2383,12 @@ pub(super) fn pairing_vectors() -> Value {
             device. p is sent as a devices.pair request (sealed request v2) signed by the key it \
             asks to add; each negative is signed by signer_seed. node_id, user_id and tenant \
             are 1 to 64 ASCII letters, digits, '-' or '_'; a QR code is refused for any other \
-            node_id.",
+            node_id. exchange is the whole pairing as relayed: request is the sealed request \
+            (inner is its plaintext), reply the sealed reply that opens with reply_scalar to \
+            reply_plaintext, whose result is {confirm, sealing, device} and whose head is the \
+            head confirm covers. A negative's error is the reason the recorder logs; the device \
+            is only ever answered reply_code, the same for every refusal before the MAC \
+            matches.",
         "node_id": NODE,
         "tenant": TENANT,
         "list_id": wire::b64(&LIST),
@@ -2231,6 +2415,7 @@ pub(super) fn pairing_vectors() -> Value {
         "confirm": wire::b64(&confirm),
         "head_statement": log.head_statement(&ik(), NOW).unwrap().to_json(),
         "sealing": sealing_key().statement(&ik(), NODE).unwrap().to_json(),
+        "exchange": exchange,
         "negatives": [
             negative("mac_from_another_code", PAIRED, &wrong_code, "wrong_mac"),
             negative("device_of_another_organisation", PAIRED, &wrong_tenant, "wrong_tenant"),
@@ -2329,6 +2514,48 @@ fn check_pairing(v: &Value) {
         .verify(&ik_pub, &node, NOW, 1)
         .unwrap();
 
+    // The sealed exchange: the recorder opens the request, the browser
+    // opens the reply.
+    let exchange = &v["exchange"];
+    let request_id = text(exchange, "request_id");
+    assert_eq!(text(exchange, "method"), PAIR_METHOD);
+    let keys = SealingKeys::new(sealing_key(), number(exchange, "gen") as u32).unwrap();
+    let ctx = OpenContext {
+        node_id: &node,
+        ik_pub: &ik_pub,
+        method: PAIR_METHOD,
+        request_id: &request_id,
+    };
+    let opened = open_request(&keys, at, &ctx, &exchange["request"]).unwrap();
+    assert_eq!(opened.inner().to_text(), text(exchange, "inner"));
+    let sealed = opened.verify_signature().unwrap();
+    let mut codes = PairingCodeState::default();
+    codes
+        .create_with(secret.clone(), None, DeviceKind::Phone, false, at)
+        .unwrap();
+    let sealed_grant = codes.check(&sealed, &node, &ik_pub, &tenant, at).unwrap();
+    assert_eq!(sealed_grant.device, request.device);
+    let reply = open_reply(
+        &bytes(exchange, "reply_scalar"),
+        &node,
+        PAIR_METHOD,
+        &request_id,
+        &exchange["reply"],
+    )
+    .unwrap();
+    let plaintext: Value = serde_json::from_str(&text(exchange, "reply_plaintext")).unwrap();
+    assert_eq!(Value::Object(reply.clone()), plaintext);
+    assert_eq!(reply["ok"], json!(true));
+    let reply_head = HeadStatement::from_json(&reply["head"]).unwrap();
+    reply_head.verify(&ik_pub, &node).unwrap();
+    assert_eq!(reply_head.seq, log.seq());
+    assert_eq!(reply_head.head, log.head());
+    assert_eq!(reply_head.list, list);
+    let result = PairResult::from_json(&reply["result"]).unwrap();
+    assert_eq!(result.confirm, confirm);
+    assert_eq!(result.device, ListedDevice::from_record(added));
+    result.sealing.verify(&ik_pub, &node, NOW, 1).unwrap();
+
     for case in cases(v, "negatives") {
         let mut codes = PairingCodeState::default();
         codes
@@ -2341,6 +2568,13 @@ fn check_pairing(v: &Value) {
         assert_eq!(
             outcome.map(|_| ()).map_err(|error| error.code()),
             Err(text(case, "error").as_str()),
+            "{}",
+            case["name"]
+        );
+        // Whatever the reason, the device is told the same.
+        assert_eq!(
+            text(case, "reply_code"),
+            PAIRING_REFUSED,
             "{}",
             case["name"]
         );
@@ -2383,13 +2617,24 @@ pub(super) fn config_pull_vectors() -> Value {
         .head_statement(&ik, NOW)
         .unwrap()
         .to_json();
+    // Signed, but without device_trust (an earlier recorder, or one that
+    // lost it): a browser must not take it as a proof for sealed requests.
+    let mut without_trust = proof.clone();
+    if let Some(body) = without_trust.as_object_mut() {
+        body.remove("signature");
+        body.remove("device_trust");
+    }
+    let without_text = wire::canonical_text(&without_trust);
+    without_trust["signature"] = json!(wire::b64(&ik.sign(without_text.as_bytes()).to_bytes()));
     json!({
         "description": "Signed configuration pull proof with device_trust {rn, sealing, head}. \
             signature = Ed25519(IK, the proof without signature, as compact JSON with keys in \
             byte order). The relay keeps device_trust and hands it to browsers; browsers check \
             both statements against the identity key they paired with. head.list is the list \
             id operations must name. protocol_version stays 1: it is the link protocol's \
-            number, and the signature covers device_trust.",
+            number, and the signature covers device_trust. Each negative's signature fails; \
+            each refused proof is signed correctly but must still be refused with its error \
+            (missing_device_trust: no device_trust at all).",
         "node_id": NODE,
         "list_id": wire::b64(&LIST),
         "ik_public": wire::b64(&ik_pub()),
@@ -2402,7 +2647,21 @@ pub(super) fn config_pull_vectors() -> Value {
             {"name": "head_replaced", "proof": head_changed},
             {"name": "head_of_an_earlier_list", "proof": earlier_list},
         ],
+        "refused": [
+            {
+                "name": "signed_without_device_trust",
+                "proof": without_trust,
+                "error": "missing_device_trust",
+            },
+        ],
     })
+}
+
+/// The device-trust part of a pull proof whose signature verified, as a
+/// browser reads it.
+fn device_trust_of(proof: &Value) -> Result<DeviceTrustProof, &'static str> {
+    let trust = proof.get("device_trust").ok_or("missing_device_trust")?;
+    DeviceTrustProof::from_json(trust).map_err(|error| error.code())
 }
 
 fn proof_verifies(proof: &Value, ik_pub: &[u8; 32]) -> Result<String, wire::WireError> {
@@ -2424,7 +2683,7 @@ fn check_config_pull(v: &Value) {
     let node = text(v, "node_id");
     let signed_text = proof_verifies(&v["proof"], &ik_pub).unwrap();
     assert_eq!(signed_text, text(v, "signed_text"));
-    let trust = DeviceTrustProof::from_json(&v["proof"]["device_trust"]).unwrap();
+    let trust = device_trust_of(&v["proof"]).unwrap();
     trust
         .verify(
             &ik_pub,
@@ -2439,6 +2698,17 @@ fn check_config_pull(v: &Value) {
         assert_eq!(
             proof_verifies(&case["proof"], &ik_pub),
             Err(wire::WireError::BadSignature),
+            "{}",
+            case["name"]
+        );
+    }
+    let refused = cases(v, "refused");
+    assert!(!refused.is_empty());
+    for case in refused {
+        proof_verifies(&case["proof"], &ik_pub).unwrap();
+        assert_eq!(
+            device_trust_of(&case["proof"]).map(|_| ()),
+            Err(text(case, "error").as_str()),
             "{}",
             case["name"]
         );

@@ -16,13 +16,25 @@
 //! JSON `{"list","seq","head","signed_at","sig"}`.
 //!
 //! Only operations that change the list are appended. One that changes
-//! nothing gives [`LogOutcome::NoChange`]: no entry, no `seq`, nothing
+//! nothing gives [`Prepared::NoChange`]: no entry, no `seq`, nothing
 //! counted towards the entry cap, and its `op_id` is not used up.
+//!
+//! A change is made in two steps, so the list in memory is never ahead of
+//! the database: [`DeviceLog::prepare_signed`] (or `prepare_local`,
+//! `prepare_relay`) checks the operation against the list and gives the
+//! entry and the list as it will be; the caller stores the entry, and only
+//! once that is committed calls [`DeviceLog::commit`]. A head statement is
+//! only ever signed for a committed list.
+//!
+//! Rebuilding from stored entries ([`DeviceLog::rebuild`]) checks the
+//! chain and replays each entry under [`super::ops::Rules::Replay`] at the
+//! `applied_at` it was stored with, so a later change of admission policy
+//! never makes an existing log unreadable.
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use serde_json::{json, Value};
 
-use super::ops::{Applied, DeviceState, OpError, OpOutcome, SignedOp};
+use super::ops::{Applied, Change, DeviceState, OpError, OpOutcome, SignedOp};
 use super::sealing_key::{SealingKeyError, SealingKeyStatement};
 use super::wire::{self, WireError, DEVICE_HEAD_LABEL, DEVICE_LOG_GENESIS_LABEL, DEVICE_LOG_LABEL};
 
@@ -46,6 +58,10 @@ pub enum LogError {
     Op { seq: u64, error: OpError },
     #[error("device list entry {seq} changes nothing")]
     NoChange { seq: u64 },
+    #[error("device list entry {seq} is dated before the entry it follows")]
+    AppliedAt { seq: u64 },
+    #[error("the change was prepared for another state of the device list")]
+    Stale,
     #[error("the sealing-key statement is invalid: {0}")]
     Sealing(SealingKeyError),
     #[error("the system's random numbers are not available")]
@@ -65,6 +81,8 @@ impl LogError {
             Self::OriginMismatch { .. } => "origin_mismatch",
             Self::Op { .. } => "op",
             Self::NoChange { .. } => "no_change",
+            Self::AppliedAt { .. } => "applied_at",
+            Self::Stale => "stale",
             Self::Sealing(_) => "sealing",
             Self::NoRandomness => "no_randomness",
         }
@@ -354,7 +372,45 @@ impl LogEntry {
     }
 }
 
-/// What a [`DeviceLog`] did with an operation.
+/// A change checked against the list and not yet stored: store
+/// [`Self::entry`], then [`DeviceLog::commit`] it.
+#[derive(Debug, Clone)]
+pub struct PendingChange {
+    log: DeviceLog,
+    entry: LogEntry,
+    change: Change,
+}
+
+impl PendingChange {
+    /// The entry to store.
+    pub fn entry(&self) -> &LogEntry {
+        &self.entry
+    }
+
+    /// What the entry changes.
+    pub fn change(&self) -> &Change {
+        &self.change
+    }
+
+    /// The list as it will be once the entry is committed.
+    pub fn log(&self) -> &DeviceLog {
+        &self.log
+    }
+}
+
+/// What preparing an operation gave.
+#[derive(Debug, Clone)]
+pub enum Prepared {
+    /// The list would change: store the entry, then commit.
+    Append(Box<PendingChange>),
+    /// The operation is valid but changes nothing: nothing to store, the
+    /// head and `seq` are unchanged, and its `op_id` is not used up.
+    NoChange,
+}
+
+/// What a [`DeviceLog`] did with an operation (tests apply in one step,
+/// with nothing to store first).
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogOutcome {
     /// The list changed; store this entry (and only then use the new head).
@@ -364,6 +420,7 @@ pub enum LogOutcome {
     NoChange,
 }
 
+#[cfg(test)]
 impl LogOutcome {
     /// The entry to store, if the list changed.
     pub fn entry(self) -> Option<LogEntry> {
@@ -414,8 +471,9 @@ impl DeviceLog {
 
     /// Rebuild the list `list_id` from stored entries, checking every
     /// entry's sequence number, hash (which covers `applied_at`),
-    /// signature and rules. An entry that changes nothing is refused: the
-    /// recorder never stores one.
+    /// signature and the replay rules ([`super::ops::Rules::Replay`]), at the
+    /// `applied_at` it was stored with, which never goes back. An entry
+    /// that changes nothing is refused: the recorder never stores one.
     pub fn rebuild(
         node_id: &str,
         ik_pub: &[u8; 32],
@@ -443,7 +501,10 @@ impl DeviceLog {
             if !wire::ct_eq(&hash, &entry.entry_hash) {
                 return Err(LogError::HashMismatch { seq: entry.seq });
             }
-            let applied = match log.state_apply(entry)? {
+            if entry.applied_at < log.state.highest_time() {
+                return Err(LogError::AppliedAt { seq: entry.seq });
+            }
+            let applied = match log.state_replay(entry)? {
                 OpOutcome::Applied(applied) => applied,
                 OpOutcome::NoChange => return Err(LogError::NoChange { seq: entry.seq }),
             };
@@ -455,36 +516,19 @@ impl DeviceLog {
         Ok(log)
     }
 
-    fn state_apply(&mut self, entry: &LogEntry) -> Result<OpOutcome, LogError> {
+    fn state_replay(&mut self, entry: &LogEntry) -> Result<OpOutcome, LogError> {
         let seq = entry.seq;
-        let op_error = |error| LogError::Op { seq, error };
-        match entry.origin {
-            LogOrigin::Device | LogOrigin::Recovery => {
-                let sig: [u8; 64] = entry
-                    .sig
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| LogError::Signature { seq })?;
-                let signed = SignedOp {
-                    o: entry.o.clone(),
-                    sig,
-                };
-                self.state
-                    .apply_signed_op(&signed, entry.applied_at)
-                    .map_err(op_error)
-            }
-            LogOrigin::Local | LogOrigin::Relay if !entry.sig.is_empty() => {
-                Err(LogError::Signature { seq })
-            }
-            LogOrigin::Local => self
-                .state
-                .apply_local_op(&entry.o, entry.applied_at)
-                .map_err(op_error),
-            LogOrigin::Relay => self
-                .state
-                .apply_relay_op(&entry.o, entry.applied_at)
-                .map_err(op_error),
+        let signature_fits = if entry.origin.is_signed() {
+            entry.sig.len() == 64
+        } else {
+            entry.sig.is_empty()
+        };
+        if !signature_fits {
+            return Err(LogError::Signature { seq });
         }
+        self.state
+            .replay_op(entry.origin, &entry.o, &entry.sig, entry.applied_at)
+            .map_err(|error| LogError::Op { seq, error })
     }
 
     pub fn node_id(&self) -> &str {
@@ -523,33 +567,50 @@ impl DeviceLog {
         &self.state
     }
 
-    /// Apply a signed operation. A change gives the entry to store; an
-    /// operation that changes nothing gives [`LogOutcome::NoChange`] and
-    /// leaves the log as it was. On error the log is unchanged.
-    pub fn apply_signed(&mut self, signed: &SignedOp, now: u64) -> Result<LogOutcome, LogError> {
+    /// Check a new signed operation against the list. A change gives the
+    /// entry to store and the list as it will be; an operation that changes
+    /// nothing gives [`Prepared::NoChange`]. The log itself is unchanged
+    /// either way, until [`Self::commit`].
+    pub fn prepare_signed(&self, signed: &SignedOp, now: u64) -> Result<Prepared, LogError> {
         let mut state = self.state.clone();
         let outcome = state
             .apply_signed_op(signed, now)
             .map_err(|error| self.op_error(error))?;
-        self.append(state, outcome)
+        self.prepare(state, outcome)
     }
 
-    /// Apply a local admin's operation, as [`Self::apply_signed`].
-    pub fn apply_local(&mut self, o: &str, now: u64) -> Result<LogOutcome, LogError> {
+    /// Check a local admin's new operation, as [`Self::prepare_signed`].
+    pub fn prepare_local(&self, o: &str, now: u64) -> Result<Prepared, LogError> {
         let mut state = self.state.clone();
         let outcome = state
             .apply_local_op(o, now)
             .map_err(|error| self.op_error(error))?;
-        self.append(state, outcome)
+        self.prepare(state, outcome)
     }
 
-    /// Apply a relay operation, as [`Self::apply_signed`].
-    pub fn apply_relay(&mut self, o: &str, now: u64) -> Result<LogOutcome, LogError> {
+    /// Check a new relay operation, as [`Self::prepare_signed`].
+    pub fn prepare_relay(&self, o: &str, now: u64) -> Result<Prepared, LogError> {
         let mut state = self.state.clone();
         let outcome = state
             .apply_relay_op(o, now)
             .map_err(|error| self.op_error(error))?;
-        self.append(state, outcome)
+        self.prepare(state, outcome)
+    }
+
+    /// Take a change whose entry is now stored. Refused (and nothing
+    /// changes) if the log moved on since the change was prepared.
+    pub fn commit(&mut self, pending: PendingChange) -> Result<LogEntry, LogError> {
+        let follows = pending.log.list_id == self.list_id
+            && pending.entry.seq == self.seq().saturating_add(1)
+            && pending
+                .log
+                .hash_at(self.seq())
+                .is_some_and(|hash| wire::ct_eq(&hash, &self.head()));
+        if !follows {
+            return Err(LogError::Stale);
+        }
+        *self = pending.log;
+        Ok(pending.entry)
     }
 
     fn op_error(&self, error: OpError) -> LogError {
@@ -559,12 +620,12 @@ impl DeviceLog {
         }
     }
 
-    /// Take `state` and add an entry only when the operation changed the
-    /// list; otherwise keep everything as it was.
-    fn append(&mut self, state: DeviceState, outcome: OpOutcome) -> Result<LogOutcome, LogError> {
+    /// The entry and the list after it, when the operation changed the
+    /// list.
+    fn prepare(&self, state: DeviceState, outcome: OpOutcome) -> Result<Prepared, LogError> {
         let applied: Applied = match outcome {
             OpOutcome::Applied(applied) => applied,
-            OpOutcome::NoChange => return Ok(LogOutcome::NoChange),
+            OpOutcome::NoChange => return Ok(Prepared::NoChange),
         };
         let seq = self.seq().saturating_add(1);
         let hash = entry_hash(
@@ -575,16 +636,51 @@ impl DeviceLog {
             applied.o.as_bytes(),
             &applied.sig,
         )?;
-        self.state = state;
-        self.hashes.push(hash);
-        Ok(LogOutcome::Appended(LogEntry {
-            seq,
-            origin: applied.origin,
-            o: applied.o,
-            sig: applied.sig,
-            entry_hash: hash,
-            applied_at: applied.applied_at,
-        }))
+        let mut log = self.clone();
+        log.state = state;
+        log.hashes.push(hash);
+        Ok(Prepared::Append(Box::new(PendingChange {
+            log,
+            entry: LogEntry {
+                seq,
+                origin: applied.origin,
+                o: applied.o,
+                sig: applied.sig,
+                entry_hash: hash,
+                applied_at: applied.applied_at,
+            },
+            change: applied.change,
+        })))
+    }
+
+    /// Prepare and commit at once, with nothing to store first (tests).
+    #[cfg(test)]
+    fn apply_now(&mut self, prepared: Prepared) -> Result<LogOutcome, LogError> {
+        match prepared {
+            Prepared::NoChange => Ok(LogOutcome::NoChange),
+            Prepared::Append(pending) => Ok(LogOutcome::Appended(self.commit(*pending)?)),
+        }
+    }
+
+    /// [`Self::prepare_signed`] and [`Self::commit`] at once (tests).
+    #[cfg(test)]
+    pub fn apply_signed(&mut self, signed: &SignedOp, now: u64) -> Result<LogOutcome, LogError> {
+        let prepared = self.prepare_signed(signed, now)?;
+        self.apply_now(prepared)
+    }
+
+    /// [`Self::prepare_local`] and [`Self::commit`] at once (tests).
+    #[cfg(test)]
+    pub fn apply_local(&mut self, o: &str, now: u64) -> Result<LogOutcome, LogError> {
+        let prepared = self.prepare_local(o, now)?;
+        self.apply_now(prepared)
+    }
+
+    /// [`Self::prepare_relay`] and [`Self::commit`] at once (tests).
+    #[cfg(test)]
+    pub fn apply_relay(&mut self, o: &str, now: u64) -> Result<LogOutcome, LogError> {
+        let prepared = self.prepare_relay(o, now)?;
+        self.apply_now(prepared)
     }
 
     /// The signed list id and head, as of `signed_at`.

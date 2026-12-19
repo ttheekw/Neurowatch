@@ -48,8 +48,11 @@ pub struct Services {
     pub discovery: Arc<DiscoveryService>,
     /// Clip export jobs, shared by every client.
     pub exports: Arc<crate::export::ExportService>,
-    /// The audit log (`AppState::audit`): the portal's clip exports.
+    /// The audit log (`AppState::audit`): the portal's clip exports and
+    /// changes to the approved devices.
     pub audit: Arc<crate::audit::AuditLog>,
+    /// The recorder database (`AppState::db`): the approved device list.
+    pub db: Arc<std::sync::Mutex<rusqlite::Connection>>,
     /// Analytics plugins' drawings, sent to browsers watching a camera live.
     pub overlays: Arc<crate::plugin_host::OverlayStore>,
     /// Cloud Backup's status, shared with health events and `system.status`
@@ -332,11 +335,18 @@ fn launch(
         discovery,
         exports: export_service,
         audit,
+        db,
         overlays,
         backup: backup_status,
         config_path: _,
         headless,
     } = services;
+
+    // The approved browsers and phones, kept in the recorder database; the
+    // list is loaded (or removed after an unlink) before anything runs.
+    if let Err(error) = node.attach_devices(db, Some(Arc::clone(&audit))) {
+        tracing::error!(%error, "The approved device list is not available");
+    }
 
     // Browser live view and playback, published to the cloud's SFU when a
     // linked portal asks. The node needs no media settings: each directive
@@ -644,9 +654,9 @@ fn launch(
             )
             .with_served_cameras(node.served_cameras()),
         );
-        let handler: link::RemoteConfigHandler = Arc::new(move |method, params, sealed| {
+        let handler: link::RemoteConfigHandler = Arc::new(move |method, params, actor| {
             let remote = Arc::clone(&remote);
-            Box::pin(async move { remote.execute_from_portal(&method, &params, sealed).await })
+            Box::pin(async move { remote.execute_from_portal(&method, &params, &actor).await })
         });
         scheduler = scheduler.with_remote_config(handler);
         tracing::info!(headless, "Portal settings and event channel enabled");
@@ -778,9 +788,10 @@ mod tests {
         );
         let cloud = Cloud::new();
         cloud.prepare(&mut app);
-        let (exports, audit, overlays, backup) = (
+        let (exports, audit, db, overlays, backup) = (
             Arc::clone(&app.exports),
             Arc::clone(&app.audit),
+            Arc::clone(&app.db),
             Arc::clone(&app.plugins.overlays),
             Arc::clone(&app.backup),
         );
@@ -809,6 +820,7 @@ mod tests {
             discovery: Arc::new(DiscoveryService::new()),
             exports,
             audit,
+            db,
             overlays,
             backup,
             config_path,
@@ -880,9 +892,10 @@ mod tests {
         );
         let cloud = Cloud::new();
         cloud.prepare(&mut app);
-        let (exports, audit, overlays, backup) = (
+        let (exports, audit, db, overlays, backup) = (
             Arc::clone(&app.exports),
             Arc::clone(&app.audit),
+            Arc::clone(&app.db),
             Arc::clone(&app.plugins.overlays),
             Arc::clone(&app.backup),
         );
@@ -910,6 +923,7 @@ mod tests {
             discovery: Arc::new(DiscoveryService::new()),
             exports,
             audit,
+            db,
             overlays,
             backup,
             config_path,

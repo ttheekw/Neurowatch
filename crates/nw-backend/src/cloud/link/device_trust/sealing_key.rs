@@ -5,9 +5,16 @@
 //! `SK = "nw-sealing-key-v1\0" || LP(node_id) || seal_pub[32] || u32be(gen)
 //!       || u64be(not_before) || u64be(not_after)`, `sig = Ed25519(IK, SK)`.
 //!
-//! `gen` starts at 1 and never decreases. The key is rotated when 30 days
-//! old; the previous secret still opens requests for 10 minutes. The key
-//! file holds `u32be(gen) || secret[32]`.
+//! `gen` starts at 1, never decreases and is never used for two keys: the
+//! recorder stores the highest generation it has used before a statement
+//! for a new one leaves it. The key is rotated when 30 days old (also at
+//! start-up, which covers a statement that expired while the recorder was
+//! off); the previous secret still opens requests for 10 minutes. The key
+//! file holds `u32be(gen) || u64be(created_at) || secret[32]` (44 bytes),
+//! so its statement is the same after a restart. When the file cannot be
+//! read (a Windows recorder started before the user signed in), the
+//! recorder uses a new key one generation above the highest it stored,
+//! kept in memory only.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -28,8 +35,8 @@ pub const STATEMENT_LIFETIME_SECS: u64 = MAX_STATEMENT_LIFETIME_SECS;
 pub const ROTATE_AFTER_SECS: u64 = 30 * DAY_SECS;
 /// How long the previous key still opens requests after a rotation.
 pub const PREVIOUS_KEY_GRACE: Duration = Duration::from_secs(10 * 60);
-/// Length of the key file: `u32be(gen) || secret[32]`.
-pub const SEALING_KEY_FILE_LEN: usize = 36;
+/// Length of the key file: `u32be(gen) || u64be(created_at) || secret[32]`.
+pub const SEALING_KEY_FILE_LEN: usize = 44;
 
 const STATEMENT_KEYS: [&str; 7] = [
     "v",
@@ -293,16 +300,18 @@ impl SealingKey {
         &self.secret
     }
 
-    /// The key file's plain contents: `u32be(gen) || secret[32]`.
+    /// The key file's plain contents:
+    /// `u32be(gen) || u64be(created_at) || secret[32]`.
     pub fn to_file_bytes(&self) -> Zeroizing<Vec<u8>> {
         let mut out = Zeroizing::new(Vec::with_capacity(SEALING_KEY_FILE_LEN));
         out.extend_from_slice(&self.gen.to_be_bytes());
+        out.extend_from_slice(&self.created_at.to_be_bytes());
         out.extend_from_slice(self.secret.as_slice());
         out
     }
 
     /// Read the key file's plain contents.
-    pub fn from_file_bytes(bytes: &[u8], created_at: u64) -> Result<Self, SealingKeyError> {
+    pub fn from_file_bytes(bytes: &[u8]) -> Result<Self, SealingKeyError> {
         if bytes.len() != SEALING_KEY_FILE_LEN {
             return Err(SealingKeyError::BadFile);
         }
@@ -310,10 +319,23 @@ impl SealingKey {
             .get(..4)
             .and_then(|gen| gen.try_into().ok())
             .ok_or(SealingKeyError::BadFile)?;
-        let stored = bytes.get(4..).ok_or(SealingKeyError::BadFile)?;
+        let created_at: [u8; 8] = bytes
+            .get(4..12)
+            .and_then(|created| created.try_into().ok())
+            .ok_or(SealingKeyError::BadFile)?;
+        let stored = bytes.get(12..).ok_or(SealingKeyError::BadFile)?;
         let mut secret = Zeroizing::new([0u8; 32]);
         secret.copy_from_slice(stored);
-        Self::from_zeroizing(u32::from_be_bytes(gen), secret, created_at)
+        Self::from_zeroizing(
+            u32::from_be_bytes(gen),
+            secret,
+            u64::from_be_bytes(created_at),
+        )
+    }
+
+    /// When this key's statement stops being valid (Unix seconds).
+    pub fn statement_not_after(&self) -> u64 {
+        self.created_at.saturating_add(STATEMENT_LIFETIME_SECS)
     }
 
     /// This key's statement, valid from its creation for
@@ -329,9 +351,49 @@ impl SealingKey {
             &self.public,
             self.gen,
             self.created_at,
-            self.created_at.saturating_add(STATEMENT_LIFETIME_SECS),
+            self.statement_not_after(),
         )
     }
+}
+
+/// The key a recorder starts with.
+#[derive(Debug)]
+pub struct StartupKey {
+    pub key: SealingKey,
+    /// A new key: store its generation as the highest used, then write its
+    /// file, before its statement is shown to anyone.
+    pub is_new: bool,
+}
+
+/// Choose the key to start with from the key file's key (`None` when there
+/// is no file) and the highest generation stored. The file's key is kept
+/// unless its generation is below the stored one (the file was put back
+/// from an older copy), it is due for rotation, or its statement has
+/// expired; otherwise a new key one generation above both is made.
+pub fn startup_key(
+    file: Option<SealingKey>,
+    highest_persisted_gen: u32,
+    now_unix: u64,
+) -> Result<StartupKey, SealingKeyError> {
+    let highest = match file {
+        Some(key) => {
+            let usable = key.gen >= highest_persisted_gen
+                && now_unix.saturating_sub(key.created_at) < ROTATE_AFTER_SECS
+                && now_unix < key.statement_not_after();
+            if usable {
+                return Ok(StartupKey { key, is_new: false });
+            }
+            key.gen.max(highest_persisted_gen)
+        }
+        None => highest_persisted_gen,
+    };
+    let gen = highest
+        .checked_add(1)
+        .ok_or(SealingKeyError::GenExhausted)?;
+    Ok(StartupKey {
+        key: SealingKey::generate(gen, now_unix)?,
+        is_new: true,
+    })
 }
 
 /// The current sealing key, and the previous one during its grace window.
