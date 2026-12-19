@@ -64,6 +64,11 @@ ACTION_LABELS = {
     "recording_exported": "Clip exported",
     "event_deleted": "Event deleted",
     "audit_exported": "Audit log exported",
+    "device_added": "Device approved",
+    "device_revoked": "Device removed",
+    "device_role_changed": "Device role changed",
+    "device_list_reset": "Device list reset",
+    "device_list_rolled_back": "Device list rolled back",
 }
 
 

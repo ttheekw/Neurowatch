@@ -4,6 +4,7 @@ use nw_core::json::ValueExt;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
+use crate::cloud::link::device_trust::{DeviceKind, DeviceRole};
 use crate::cloud::link::key_handover::{self, KeyHandover};
 use crate::cloud::link::{CloudError, CloudNode, EnrollmentInput};
 use crate::cloud::media_publish::PublisherSupervisor;
@@ -151,8 +152,81 @@ impl CloudHandler {
                     .map_err(cloud_error)?;
                 Ok(json!({"checked_in":true}))
             }
+            m if m.starts_with("cloud.devices.") => self.devices(m, params).await,
             _ => Err(RpcError::method_not_found()),
         }
+    }
+
+    /// The approved browsers and phones of the current link, for a local
+    /// admin (`crate::accounts::access`: unlisted methods need an admin).
+    ///
+    /// - `cloud.devices.list` `{}`: `{"fingerprint","list","seq","problem",
+    ///   "devices":[...],"pairing"}`.
+    /// - `cloud.devices.pair_code` `{"kind"?: "browser"|"phone", "role"?:
+    ///   "viewer"|"admin"|"owner"}`: a new pairing code (10 minutes, replaces
+    ///   any active one); without a role the first device is an owner and
+    ///   later ones viewers.
+    /// - `cloud.devices.pair_cancel` `{}`.
+    /// - `cloud.devices.revoke` `{"device_id"}` or `{"pub"}` (a key never on
+    ///   the list is kept out for good).
+    /// - `cloud.devices.set_role` `{"device_id","role"}`.
+    /// - `cloud.devices.reset` `{}`: a new, empty list; every browser and
+    ///   phone is paired again.
+    async fn devices(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        let params = params
+            .as_object()
+            .cloned()
+            .ok_or_else(|| RpcError::invalid_params("params must be an object"))?;
+        let allowed: &[&str] = match method {
+            "cloud.devices.list" | "cloud.devices.pair_cancel" | "cloud.devices.reset" => &[],
+            "cloud.devices.pair_code" => &["kind", "role"],
+            "cloud.devices.revoke" => &["device_id", "pub"],
+            "cloud.devices.set_role" => &["device_id", "role"],
+            _ => return Err(RpcError::method_not_found()),
+        };
+        if let Some(unknown) = params.keys().find(|key| !allowed.contains(&key.as_str())) {
+            return Err(RpcError::invalid_params(format!(
+                "unknown parameter {unknown}"
+            )));
+        }
+        let node = self.node.lock().await;
+        let result = match method {
+            "cloud.devices.list" => node.with_devices(|devices, link, now, at| {
+                Ok::<_, CloudError>(devices.local_list(link, now, at))
+            }),
+            "cloud.devices.pair_code" => {
+                let kind = match params.get("kind") {
+                    None => DeviceKind::Browser,
+                    Some(kind) => kind
+                        .as_str()
+                        .and_then(DeviceKind::parse)
+                        .filter(|kind| kind.is_interactive())
+                        .ok_or_else(|| RpcError::invalid_params("kind must be browser or phone"))?,
+                };
+                let role = match params.get("role") {
+                    None => None,
+                    Some(role) => {
+                        Some(role.as_str().and_then(DeviceRole::parse).ok_or_else(|| {
+                            RpcError::invalid_params("role must be viewer, admin or owner")
+                        })?)
+                    }
+                };
+                node.with_devices(|devices, link, now, at| {
+                    devices.pair_code(link, role, kind, now, at)
+                })
+            }
+            "cloud.devices.pair_cancel" => {
+                node.with_devices(|devices, _, _, _| Ok::<_, CloudError>(devices.pair_cancel()))
+            }
+            "cloud.devices.revoke" => {
+                node.with_devices(|devices, link, now, at| devices.revoke(link, &params, now, at))
+            }
+            "cloud.devices.set_role" => {
+                node.with_devices(|devices, link, now, at| devices.set_role(link, &params, now, at))
+            }
+            _ => node.with_devices(|devices, link, now, at| devices.reset(link, now, at)),
+        };
+        result.and_then(|result| result).map_err(cloud_error)
     }
 
     fn report(&self, node: &CloudNode) -> Result<Value, RpcError> {
@@ -320,6 +394,64 @@ mod tests {
         assert_eq!(status["cloud_endpoint"], Value::Null);
         assert_eq!(status["pending_expired"], json!(false));
         assert_eq!(status["phase"], "unlinked");
+        // The recorder's fingerprint (shown when a browser is paired) and
+        // the approved devices, none while not linked.
+        let fingerprint = status["fingerprint"].as_str().unwrap();
+        assert_eq!(fingerprint.split('-').count(), 4, "{fingerprint}");
+        assert!(fingerprint.split('-').all(|group| group.len() == 5));
+        assert_eq!(
+            status["devices"],
+            json!({"count": 0, "owners": 0, "problem": null})
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn approved_device_methods_take_strict_params_and_need_a_link() {
+        let dir = temp_dir();
+        let handler = CloudHandler::new(CloudNode::open(dir.clone()).unwrap());
+        for (method, params) in [
+            ("cloud.devices.list", json!({"all": true})),
+            ("cloud.devices.list", json!([])),
+            ("cloud.devices.pair_code", json!({"kind": "recovery"})),
+            ("cloud.devices.pair_code", json!({"kind": "mcp"})),
+            ("cloud.devices.pair_code", json!({"role": "superuser"})),
+            (
+                "cloud.devices.revoke",
+                json!({"device_id": "x", "user_id": "y"}),
+            ),
+            (
+                "cloud.devices.set_role",
+                json!({"device_id": "x", "role": "admin", "by": "z"}),
+            ),
+            ("cloud.devices.reset", json!({"confirm": true})),
+        ] {
+            let error = handler.dispatch(method, &params).await.unwrap_err();
+            assert_eq!(error.code, -32602, "{method} {params}");
+        }
+        let error = handler
+            .dispatch("cloud.devices.approve", &json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, -32601);
+        // Well formed, but there is no link and so no list.
+        for (method, params) in [
+            ("cloud.devices.list", json!({})),
+            (
+                "cloud.devices.pair_code",
+                json!({"kind": "phone", "role": "viewer"}),
+            ),
+            ("cloud.devices.pair_cancel", json!({})),
+            ("cloud.devices.revoke", json!({"device_id": "x"})),
+            (
+                "cloud.devices.set_role",
+                json!({"device_id": "x", "role": "admin"}),
+            ),
+            ("cloud.devices.reset", json!({})),
+        ] {
+            let error = handler.dispatch(method, &params).await.unwrap_err();
+            assert_eq!(error.code, -32602, "{method}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

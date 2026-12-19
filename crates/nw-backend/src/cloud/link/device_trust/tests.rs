@@ -19,6 +19,11 @@ use super::freshness::{
 use super::log::{
     entry_hash, generate_list_id, genesis_hash, head_signing_bytes, Anchor, AnchorComparison,
     DeviceLog, DeviceTrustProof, HeadStatement, LogEntry, LogError, LogOrigin, LogOutcome,
+    Prepared,
+};
+use super::methods::{
+    check_list_params, ApplyItem, ApplyParams, ApplyResult, ListResult, ListedDevice, OpResult,
+    PairResult, MAX_APPLY_OPS,
 };
 use super::ops::{
     self, AddedBy, Applied, Change, DeviceRecord, DeviceState, OpError, OpOutcome, OpSigner,
@@ -35,8 +40,9 @@ use super::roles::{
     RECOVERY_METHODS, VIEWER_METHODS,
 };
 use super::sealing_key::{
-    SealingKey, SealingKeyError, SealingKeyStatement, SealingKeys, MAX_STATEMENT_LIFETIME_SECS,
-    PREVIOUS_KEY_GRACE, ROTATE_AFTER_SECS, SEALING_KEY_FILE_LEN, STATEMENT_LIFETIME_SECS,
+    startup_key, SealingKey, SealingKeyError, SealingKeyStatement, SealingKeys,
+    MAX_STATEMENT_LIFETIME_SECS, PREVIOUS_KEY_GRACE, ROTATE_AFTER_SECS, SEALING_KEY_FILE_LEN,
+    STATEMENT_LIFETIME_SECS,
 };
 use super::vectors::{
     add, add_key, device, ik, ik_pub, key, op, op_at, op_id, paired_log, public, sealing_key,
@@ -64,11 +70,48 @@ fn numbered_public(n: u32) -> [u8; 32] {
 
 // wire
 
+/// The signing and key-derivation labels of the other protocols in this
+/// tree. The private ones are copied here as text; the public ones are
+/// read from their crates.
+fn other_in_tree_labels() -> Vec<&'static [u8]> {
+    vec![
+        nw_backup_protocol::seal::WRAP_INFO,
+        nw_backup_protocol::ticket::TICKET_DOMAIN,
+        nw_backup_protocol::ticket::FILE_TOKEN_DOMAIN,
+        b"nw-backup/1 hello\0",
+        b"nw-backup/1 renew\0",
+        nw_service_protocol::SERVICE_TICKET_DOMAIN,
+        nw_service_protocol::KEY_LIST_DOMAIN,
+        nw_service_protocol::REVOCATIONS_DOMAIN,
+        b"nw-service/1 entitlement\0",
+        b"nw-service/1 instance\0",
+        b"nw-service/1 report\0",
+    ]
+}
+
 #[test]
 fn labels_are_distinct_and_none_is_a_prefix_of_another() {
     let mut labels: Vec<&[u8]> = wire::ALL_LABELS.to_vec();
-    labels.push(nw_backup_protocol::seal::WRAP_INFO);
-    assert_eq!(labels.len(), 17);
+    labels.extend(other_in_tree_labels());
+    assert_eq!(labels.len(), 16 + 11);
+    // Transport names (TLS application protocols and exporter labels) are
+    // not signed over, but no device-trust label may start with one or be
+    // the start of one either.
+    let transport: [&[u8]; 3] = [
+        nw_backup_protocol::ALPN,
+        nw_backup_protocol::EXPORTER_LABEL,
+        b"nw-analytics/1",
+    ];
+    for label in wire::ALL_LABELS {
+        for name in transport {
+            assert!(
+                !label.starts_with(name) && !name.starts_with(label),
+                "{} and {} overlap",
+                String::from_utf8_lossy(label),
+                String::from_utf8_lossy(name)
+            );
+        }
+    }
     for (i, a) in labels.iter().enumerate() {
         for (j, b) in labels.iter().enumerate() {
             if i != j {
@@ -436,22 +479,37 @@ fn sealing_key_file_and_debug() {
     assert_eq!(sealing.public(), wire::x25519_public(&SEAL_SECRET));
     let bytes = sealing.to_file_bytes();
     assert_eq!(bytes.len(), SEALING_KEY_FILE_LEN);
+    assert_eq!(SEALING_KEY_FILE_LEN, 44);
     assert_eq!(bytes[..4], SEAL_GEN.to_be_bytes());
-    assert_eq!(bytes[4..], SEAL_SECRET);
-    // The creation time is kept beside the file, not in it.
-    let back = SealingKey::from_file_bytes(&bytes, NOW + 5).unwrap();
+    assert_eq!(bytes[4..12], NOW.to_be_bytes());
+    assert_eq!(bytes[12..], SEAL_SECRET);
+    // The creation time is in the file, so the statement is the same after
+    // a restart.
+    let back = SealingKey::from_file_bytes(&bytes).unwrap();
     assert_eq!(
         (back.gen(), back.public(), back.created_at()),
-        (SEAL_GEN, sealing.public(), NOW + 5)
+        (SEAL_GEN, sealing.public(), NOW)
     );
     assert_eq!(
-        SealingKey::from_file_bytes(&bytes[..35], NOW).unwrap_err(),
+        back.statement(&ik(), NODE).unwrap(),
+        sealing.statement(&ik(), NODE).unwrap()
+    );
+    for short in [36, 43] {
+        assert_eq!(
+            SealingKey::from_file_bytes(&bytes[..short]).unwrap_err(),
+            SealingKeyError::BadFile
+        );
+    }
+    let mut longer = bytes.to_vec();
+    longer.push(0);
+    assert_eq!(
+        SealingKey::from_file_bytes(&longer).unwrap_err(),
         SealingKeyError::BadFile
     );
     let mut zero_gen = bytes.to_vec();
     zero_gen[..4].copy_from_slice(&[0; 4]);
     assert_eq!(
-        SealingKey::from_file_bytes(&zero_gen, NOW).unwrap_err(),
+        SealingKey::from_file_bytes(&zero_gen).unwrap_err(),
         SealingKeyError::BadFile
     );
     let debug = format!("{sealing:?}");
@@ -520,6 +578,43 @@ fn sealing_key_generations_never_go_back() {
     assert_eq!(
         SealingKey::from_secret(0, [1; 32], NOW).unwrap_err(),
         SealingKeyError::BadFile
+    );
+}
+
+#[test]
+fn the_key_file_is_kept_at_start_up_only_while_it_is_current() {
+    let file = || Some(sealing_key());
+    // Young enough, and not below the stored generation: kept.
+    let kept = startup_key(file(), SEAL_GEN, NOW + 60).unwrap();
+    assert!(!kept.is_new);
+    assert_eq!(kept.key.public(), sealing_key().public());
+    // The stored generation is lower than the file's (a crash before the
+    // database write): still the file's key, whose generation the
+    // recorder then stores.
+    assert!(!startup_key(file(), SEAL_GEN - 1, NOW + 60).unwrap().is_new);
+    // The file is older than the stored generation (put back from an old
+    // copy): a new key above both.
+    let restored = startup_key(file(), SEAL_GEN + 4, NOW + 60).unwrap();
+    assert!(restored.is_new);
+    assert_eq!(restored.key.gen(), SEAL_GEN + 5);
+    assert_ne!(restored.key.public(), sealing_key().public());
+    assert_eq!(restored.key.created_at(), NOW + 60);
+    // Due for rotation while the recorder was off, or its statement has
+    // expired: a new key one generation up.
+    let due = startup_key(file(), SEAL_GEN, NOW + ROTATE_AFTER_SECS).unwrap();
+    assert!(due.is_new);
+    assert_eq!(due.key.gen(), SEAL_GEN + 1);
+    let expired = startup_key(file(), SEAL_GEN, NOW + STATEMENT_LIFETIME_SECS).unwrap();
+    assert!(expired.is_new);
+    assert_eq!(expired.key.gen(), SEAL_GEN + 1);
+    // No file yet: the first key is generation 1, or one above the stored.
+    let first = startup_key(None, 0, NOW).unwrap();
+    assert!(first.is_new);
+    assert_eq!(first.key.gen(), 1);
+    assert_eq!(startup_key(None, 9, NOW).unwrap().key.gen(), 10);
+    assert_eq!(
+        startup_key(None, u32::MAX, NOW).unwrap_err(),
+        SealingKeyError::GenExhausted
     );
 }
 
@@ -984,26 +1079,56 @@ fn freshness_rotates_every_two_minutes_and_keeps_three() {
     assert_eq!(freshness.current(), [7; 16]);
 }
 
+/// An approved browser record for the key of `seed`.
+fn approved(seed: u8) -> DeviceRecord {
+    DeviceRecord {
+        public: public(seed),
+        device_id: wire::device_id(&public(seed)),
+        kind: DeviceKind::Browser,
+        role: Some(DeviceRole::Viewer),
+        user_id: format!("user-{seed}"),
+        label: "browser".into(),
+        added_at: NOW,
+        added_by: AddedBy {
+            origin: LogOrigin::Local,
+            approver: None,
+            approver_user_id: None,
+        },
+        expires_at: None,
+    }
+}
+
 #[test]
 fn the_replay_cache_admits_each_request_once() {
     let start = Instant::now();
-    let freshness = Freshness::with_value(RN, start);
+    let mut freshness = Freshness::with_value(RN, start);
     let mut cache = ReplayCache::default();
     let request = verified(OWNER, REQUEST_ID, RN);
-    assert_eq!(cache.admit(&request, &freshness), Ok(()));
     assert_eq!(
-        cache.admit(&request, &freshness),
+        cache.admit(&request, &approved(OWNER), &mut freshness, start),
+        Ok(())
+    );
+    assert_eq!(
+        cache.admit(&request, &approved(OWNER), &mut freshness, start),
         Err(FreshnessError::Replayed)
     );
     // The same id from another device is another request.
     let other = verified(ADMIN, REQUEST_ID, RN);
-    assert_eq!(cache.admit(&other, &freshness), Ok(()));
+    assert_eq!(
+        cache.admit(&other, &approved(ADMIN), &mut freshness, start),
+        Ok(())
+    );
     assert_eq!(cache.len(), 2);
     // Made with a value this recorder never sent (or sent before it
     // restarted): stale, with the current value to retry with.
-    let restarted = Freshness::with_value([9; 16], start);
+    let mut restarted = Freshness::with_value([9; 16], start);
     let stale = cache
-        .admit(&verified(VIEWER, REQUEST_ID, RN), &restarted)
+        .admit(
+            &verified(VIEWER, REQUEST_ID, RN),
+            &approved(VIEWER),
+            &mut restarted,
+            start,
+        )
         .unwrap_err();
     assert_eq!(stale, FreshnessError::Stale { current: [9; 16] });
     assert_eq!(stale.code(), "stale");
@@ -1011,20 +1136,80 @@ fn the_replay_cache_admits_each_request_once() {
 }
 
 #[test]
+fn the_replay_cache_only_takes_requests_of_the_approved_device_given() {
+    let start = Instant::now();
+    let mut freshness = Freshness::with_value(RN, start);
+    let mut cache = ReplayCache::default();
+    // A key that is not the approved record's never gets an entry, so
+    // unknown keys cannot fill the cache.
+    let refused = cache.admit(
+        &verified(UNKNOWN, REQUEST_ID, RN),
+        &approved(OWNER),
+        &mut freshness,
+        start,
+    );
+    assert_eq!(refused, Err(FreshnessError::NotApproved));
+    assert_eq!(refused.unwrap_err().code(), "device_not_approved");
+    assert!(cache.is_empty());
+}
+
+#[test]
+fn the_replay_cache_brings_the_freshness_value_up_to_date_itself() {
+    let start = Instant::now();
+    let mut freshness = Freshness::with_value(RN, start);
+    let mut cache = ReplayCache::default();
+    // Nobody refreshed the value for ten minutes: admitting does, so the
+    // old value is no longer accepted.
+    let later = start + RN_ROTATION * 5;
+    let refused = cache.admit(
+        &verified(OWNER, REQUEST_ID, RN),
+        &approved(OWNER),
+        &mut freshness,
+        later,
+    );
+    assert!(matches!(refused, Err(FreshnessError::Stale { .. })));
+    assert_eq!(freshness.epoch(), 5);
+    assert!(!freshness.accepts(&RN));
+    assert!(cache.is_empty());
+}
+
+#[test]
 fn the_replay_cache_limits_each_device() {
-    let freshness = Freshness::with_value(RN, Instant::now());
+    let at = Instant::now();
+    let mut freshness = Freshness::with_value(RN, at);
     let mut cache = ReplayCache::default();
     for n in 0..MAX_REPLAY_PER_DEVICE {
         let id = format!("{n:032x}");
-        assert_eq!(cache.admit(&verified(OWNER, &id, RN), &freshness), Ok(()));
+        assert_eq!(
+            cache.admit(
+                &verified(OWNER, &id, RN),
+                &approved(OWNER),
+                &mut freshness,
+                at
+            ),
+            Ok(())
+        );
     }
     let next = format!("{MAX_REPLAY_PER_DEVICE:032x}");
     assert_eq!(
-        cache.admit(&verified(OWNER, &next, RN), &freshness),
+        cache.admit(
+            &verified(OWNER, &next, RN),
+            &approved(OWNER),
+            &mut freshness,
+            at
+        ),
         Err(FreshnessError::DeviceBusy)
     );
     // Another device is not held up.
-    assert_eq!(cache.admit(&verified(ADMIN, &next, RN), &freshness), Ok(()));
+    assert_eq!(
+        cache.admit(
+            &verified(ADMIN, &next, RN),
+            &approved(ADMIN),
+            &mut freshness,
+            at
+        ),
+        Ok(())
+    );
     assert_eq!(cache.len_for(&public(OWNER)), MAX_REPLAY_PER_DEVICE);
 }
 
@@ -1034,27 +1219,46 @@ fn the_replay_cache_forgets_requests_once_their_value_is_gone() {
     let mut values = counter();
     let mut freshness = Freshness::with_value(RN, start);
     let mut cache = ReplayCache::default();
+    let owner = approved(OWNER);
     cache
-        .admit(&verified(OWNER, REQUEST_ID, RN), &freshness)
+        .admit(
+            &verified(OWNER, REQUEST_ID, RN),
+            &owner,
+            &mut freshness,
+            start,
+        )
         .unwrap();
-    freshness
-        .refresh_with(start + RN_ROTATION * 2, &mut values)
-        .unwrap();
+    let two = start + RN_ROTATION * 2;
+    freshness.refresh_with(two, &mut values).unwrap();
     // Still accepted two rotations later, so still remembered.
     assert_eq!(
-        cache.admit(&verified(OWNER, REQUEST_ID, RN), &freshness),
+        cache.admit(
+            &verified(OWNER, REQUEST_ID, RN),
+            &owner,
+            &mut freshness,
+            two
+        ),
         Err(FreshnessError::Replayed)
     );
-    freshness
-        .refresh_with(start + RN_ROTATION * 3, &mut values)
-        .unwrap();
+    let three = start + RN_ROTATION * 3;
+    freshness.refresh_with(three, &mut values).unwrap();
     assert!(matches!(
-        cache.admit(&verified(OWNER, REQUEST_ID, RN), &freshness),
+        cache.admit(
+            &verified(OWNER, REQUEST_ID, RN),
+            &owner,
+            &mut freshness,
+            three
+        ),
         Err(FreshnessError::Stale { .. })
     ));
     let current = freshness.current();
     cache
-        .admit(&verified(OWNER, OTHER_REQUEST_ID, current), &freshness)
+        .admit(
+            &verified(OWNER, OTHER_REQUEST_ID, current),
+            &owner,
+            &mut freshness,
+            three,
+        )
         .unwrap();
     assert_eq!(cache.len_for(&public(OWNER)), 1);
 }
@@ -1452,10 +1656,10 @@ fn applied_operations_report_their_change() {
         local(&mut state, "role-of-revoked", set_role(VIEWER, Owner)),
         Err(OpError::Tombstoned)
     );
-    assert_eq!(
-        local(&mut state, "revoke-unknown", revoke(OTHER_IK)),
-        Err(OpError::UnknownDevice)
-    );
+    // A key never on the list: a local admin's revoke leaves a tombstone
+    // (who else may is tested below).
+    changed(local(&mut state, "revoke-unknown", revoke(OTHER_IK)));
+    assert!(state.is_tombstoned(&public(OTHER_IK)));
     let twice = add(OWNER, Browser, "user-owner", Some(Owner));
     assert_eq!(
         local(&mut state, "add-twice", twice),
@@ -1716,6 +1920,369 @@ fn who_may_revoke_devices() {
         Err(OpError::NotAllowed)
     );
     assert!(local(&mut state, "local-revokes-recovery", revoke(RECOVERY)).is_ok());
+}
+
+#[test]
+fn an_unknown_key_is_tombstoned_by_an_owner_the_recovery_key_or_a_local_admin() {
+    use DeviceKind::Browser;
+    use DeviceRole::Viewer;
+    let mut state = base_state();
+    let entries = state.entries();
+    // Keys never on the list, one per revoker.
+    let (by_owner, by_recovery, by_local) = (60u8, 61u8, 62u8);
+    let outcomes = [
+        (
+            "owner-revokes-unknown",
+            by_owner,
+            signed(&mut state, "owner-revokes-unknown", OWNER, revoke(by_owner)),
+        ),
+        (
+            "recovery-revokes-unknown",
+            by_recovery,
+            signed(
+                &mut state,
+                "recovery-revokes-unknown",
+                RECOVERY,
+                revoke(by_recovery),
+            ),
+        ),
+        (
+            "local-revokes-unknown",
+            by_local,
+            local(&mut state, "local-revokes-unknown", revoke(by_local)),
+        ),
+    ];
+    for (label, seed, outcome) in outcomes {
+        let applied = changed(outcome);
+        assert_eq!(
+            applied.change,
+            Change::Revoked {
+                publics: vec![public(seed)]
+            },
+            "{label}"
+        );
+        assert!(state.is_tombstoned(&public(seed)), "{label}");
+        assert!(state.knows_op_id(&op_id(label)), "{label}");
+    }
+    assert_eq!(state.entries(), entries + 3);
+    // A tombstoned key can never be added.
+    assert_eq!(
+        local(
+            &mut state,
+            "add-tombstoned",
+            add(by_owner, Browser, "user-x", Some(Viewer))
+        ),
+        Err(OpError::Tombstoned)
+    );
+    assert_eq!(
+        local(&mut state, "role-of-tombstoned", set_role(by_owner, Viewer)),
+        Err(OpError::Tombstoned)
+    );
+    // Revoking it again changes nothing.
+    assert_eq!(
+        signed(&mut state, "owner-revokes-again", OWNER, revoke(by_owner)),
+        Ok(OpOutcome::NoChange)
+    );
+    // The relay can only take away what is on the list; admins and viewers
+    // may not make tombstones.
+    let unknown = 63u8;
+    assert_eq!(
+        relay(&mut state, "relay-revokes-unknown", revoke(unknown)),
+        Err(OpError::UnknownDevice)
+    );
+    assert_eq!(
+        signed(&mut state, "admin-revokes-unknown", ADMIN, revoke(unknown)),
+        Err(OpError::NotAllowed)
+    );
+    assert_eq!(
+        signed(
+            &mut state,
+            "viewer-revokes-unknown",
+            VIEWER,
+            revoke(unknown)
+        ),
+        Err(OpError::NotAllowed)
+    );
+    assert!(!state.is_tombstoned(&public(unknown)));
+    // A point that is not a usable key gets no tombstone.
+    let small = Target::Revoke {
+        public: small_order_point(),
+    };
+    assert_eq!(
+        local(&mut state, "local-revokes-bad-key", small),
+        Err(OpError::BadKey)
+    );
+    assert_eq!(state.entries(), entries + 3);
+}
+
+#[test]
+fn a_grant_issued_more_than_a_day_ahead_is_refused() {
+    use DeviceKind::Browser;
+    use DeviceRole::{Admin, Viewer};
+    let mut state = base_state();
+    let target = || add(64, Browser, "user-x", Some(Viewer));
+    let ahead = |label: &str, signer: OpSigner, target: Target, by: u64| {
+        op_at(label, signer, target, NOW + by)
+    };
+    let too_far = ahead(
+        "add-too-far",
+        OpSigner::Local,
+        target(),
+        ops::MAX_FUTURE_IAT_SECS + 1,
+    );
+    let refused = state.apply_local_op(&too_far.to_text(), NOW);
+    assert_eq!(refused, Err(OpError::FutureIat));
+    assert_eq!(refused.unwrap_err().code(), "future_iat");
+    let raise = ahead(
+        "raise-too-far",
+        device(OWNER),
+        set_role(VIEWER, Admin),
+        ops::MAX_FUTURE_IAT_SECS + 1,
+    )
+    .sign(&key(OWNER))
+    .unwrap();
+    assert_eq!(state.apply_signed_op(&raise, NOW), Err(OpError::FutureIat));
+    // A day ahead is a clock that is off, and still accepted.
+    let day = ahead(
+        "add-a-day-ahead",
+        OpSigner::Local,
+        target(),
+        ops::MAX_FUTURE_IAT_SECS,
+    );
+    changed(state.apply_local_op(&day.to_text(), NOW));
+    // Taking rights away has no time limit.
+    let lower = ahead(
+        "lower-far-ahead",
+        OpSigner::Relay,
+        set_role(ADMIN, Viewer),
+        10 * ops::MAX_FUTURE_IAT_SECS,
+    );
+    changed(state.apply_relay_op(&lower.to_text(), NOW));
+}
+
+#[test]
+fn a_signed_raise_that_changed_nothing_is_checked_again_when_sent_later() {
+    use DeviceRole::{Admin, Viewer};
+    let mut state = base_state();
+    // The owner raises the viewer to admin, which it already is: nothing
+    // changes and the op_id is not used up.
+    changed(local(&mut state, "raise-first", set_role(VIEWER, Admin)));
+    let held = op("raise-held", device(OWNER), set_role(VIEWER, Admin))
+        .sign(&key(OWNER))
+        .unwrap();
+    assert_eq!(state.apply_signed_op(&held, NOW), Ok(OpOutcome::NoChange));
+    // The cloud lowers the viewer, then sends the held raise again. It is
+    // checked as a new operation: the owner may raise, it is inside its
+    // `exp`, so it applies (it can do no more than its signer could).
+    changed(relay(&mut state, "relay-lowers", set_role(VIEWER, Viewer)));
+    let mut later = state.clone();
+    changed(later.apply_signed_op(&held, NOW + 60));
+    assert_eq!(
+        later
+            .lookup_active_device(&public(VIEWER), NOW)
+            .unwrap()
+            .role,
+        Some(Admin)
+    );
+    // Past its `exp` it is refused.
+    let mut expired = state.clone();
+    assert_eq!(
+        expired.apply_signed_op(&held, NOW + 3600),
+        Err(OpError::Expired)
+    );
+    // And once its signer is no longer an approved owner, too.
+    let mut revoked = state.clone();
+    changed(local(&mut revoked, "owner-gone", revoke(OWNER)));
+    assert_eq!(
+        revoked.apply_signed_op(&held, NOW + 60),
+        Err(OpError::SignerNotApproved)
+    );
+    let mut lowered = state;
+    changed(local(&mut lowered, "owner-lowered", set_role(OWNER, Admin)));
+    assert_eq!(
+        lowered.apply_signed_op(&held, NOW + 60),
+        Err(OpError::NotAllowed)
+    );
+}
+
+/// A stored local entry `o` after `prev` at `seq`, applied at `at`.
+fn local_entry(prev: &[u8; 32], seq: u64, o: &str, at: u64) -> LogEntry {
+    LogEntry {
+        seq,
+        origin: LogOrigin::Local,
+        o: o.to_owned(),
+        sig: Vec::new(),
+        entry_hash: entry_hash(prev, seq, LogOrigin::Local, at, o.as_bytes(), &[]).unwrap(),
+        applied_at: at,
+    }
+}
+
+#[test]
+fn a_stored_log_rebuilds_without_the_admission_policy() {
+    use DeviceKind::Browser;
+    use DeviceRole::{Owner, Viewer};
+    // Entries the recorder stored under an earlier, looser policy: a long
+    // label, a user id with a character no longer allowed, and a grant
+    // whose `exp` has passed by the time of the rebuild.
+    let mut long_label = add(OWNER, Browser, "user-owner", Some(Owner));
+    if let Target::Add(added) = &mut long_label {
+        added.label = "x".repeat(ops::MAX_LABEL_CHARS + 1);
+    }
+    let first = op("old-policy-label", OpSigner::Local, long_label).to_text();
+    let mut odd_user = op(
+        "old-policy-user",
+        OpSigner::Local,
+        add(VIEWER, Browser, "user.viewer", Some(Viewer)),
+    );
+    odd_user.iat = NOW - 40 * 86_400;
+    odd_user.exp = odd_user.iat + 60;
+    let second = odd_user.to_text();
+    // Neither would be admitted now.
+    let empty = DeviceLog::new(NODE, &ik_pub(), TENANT, LIST).unwrap();
+    assert_eq!(empty.prepare_local(&first, NOW).unwrap_err().code(), "op");
+    assert!(matches!(
+        empty.prepare_local(&first, NOW),
+        Err(LogError::Op {
+            error: OpError::Label,
+            ..
+        })
+    ));
+    assert!(matches!(
+        empty.prepare_local(&second, NOW),
+        Err(LogError::Op {
+            error: OpError::InvalidId,
+            ..
+        })
+    ));
+    // But stored, they rebuild, at the time each was applied.
+    let genesis = genesis_hash(NODE, &ik_pub(), &LIST).unwrap();
+    let one = local_entry(&genesis, 1, &first, NOW - 30 * 86_400);
+    let two = local_entry(&one.entry_hash, 2, &second, NOW - 30 * 86_400);
+    let log =
+        DeviceLog::rebuild(NODE, &ik_pub(), TENANT, LIST, &[one.clone(), two.clone()]).unwrap();
+    assert_eq!(log.seq(), 2);
+    assert_eq!(log.head(), two.entry_hash);
+    assert!(log
+        .state()
+        .lookup_active_device(&public(VIEWER), NOW)
+        .is_some());
+    // The replay rules still hold: the signer table, transitions, the
+    // binding, and the time never going back.
+    let again = local_entry(&two.entry_hash, 3, &first, NOW);
+    assert!(matches!(
+        DeviceLog::rebuild(
+            NODE,
+            &ik_pub(),
+            TENANT,
+            LIST,
+            &[one.clone(), two.clone(), again]
+        ),
+        Err(LogError::Op {
+            seq: 3,
+            error: OpError::ReplayedOp
+        })
+    ));
+    let relay_add = op(
+        "relay-adds-stored",
+        OpSigner::Relay,
+        add(PHONE, Browser, "user-x", Some(Viewer)),
+    )
+    .to_text();
+    let relay_entry = LogEntry {
+        seq: 3,
+        origin: LogOrigin::Relay,
+        o: relay_add.clone(),
+        sig: Vec::new(),
+        entry_hash: entry_hash(
+            &two.entry_hash,
+            3,
+            LogOrigin::Relay,
+            NOW,
+            relay_add.as_bytes(),
+            &[],
+        )
+        .unwrap(),
+        applied_at: NOW,
+    };
+    assert!(matches!(
+        DeviceLog::rebuild(
+            NODE,
+            &ik_pub(),
+            TENANT,
+            LIST,
+            &[one.clone(), two.clone(), relay_entry]
+        ),
+        Err(LogError::Op {
+            seq: 3,
+            error: OpError::NotAllowed
+        })
+    ));
+    let revoke_viewer = op("revoke-earlier", OpSigner::Local, revoke(VIEWER)).to_text();
+    let back_in_time = local_entry(&two.entry_hash, 3, &revoke_viewer, NOW - 31 * 86_400);
+    let refused = DeviceLog::rebuild(NODE, &ik_pub(), TENANT, LIST, &[one, two, back_in_time]);
+    assert_eq!(refused.unwrap_err(), LogError::AppliedAt { seq: 3 });
+}
+
+#[test]
+fn a_change_is_prepared_then_committed_once_stored() {
+    use DeviceKind::Browser;
+    use DeviceRole::{Owner, Viewer};
+    let mut log = DeviceLog::new(NODE, &ik_pub(), TENANT, LIST).unwrap();
+    let (seq, head) = (log.seq(), log.head());
+    let pairing = op(
+        "prepared-owner",
+        OpSigner::Local,
+        add(OWNER, Browser, "user-owner", Some(Owner)),
+    );
+    let Prepared::Append(pending) = log.prepare_local(&pairing.to_text(), NOW).unwrap() else {
+        panic!("a pairing changes the list");
+    };
+    // Preparing changes nothing: a crash before the database commit loses
+    // nothing that was promised.
+    assert_eq!((log.seq(), log.head()), (seq, head));
+    assert!(log
+        .state()
+        .lookup_active_device(&public(OWNER), NOW)
+        .is_none());
+    assert_eq!(pending.entry().seq, 1);
+    assert_eq!(pending.log().head(), pending.entry().entry_hash);
+    assert_eq!(
+        pending.change(),
+        &Change::Added {
+            public: public(OWNER)
+        }
+    );
+    let stale = pending.clone();
+    let entry = log.commit(*pending).unwrap();
+    assert_eq!(entry.seq, 1);
+    assert_eq!(log.head(), entry.entry_hash);
+    assert!(log
+        .state()
+        .lookup_active_device(&public(OWNER), NOW)
+        .is_some());
+    // A change prepared against an earlier head is never committed.
+    assert_eq!(log.commit(*stale), Err(LogError::Stale));
+    assert_eq!(log.seq(), 1);
+    // An operation that changes nothing prepares nothing.
+    let same = op("prepared-same", OpSigner::Local, set_role(OWNER, Owner));
+    assert!(matches!(
+        log.prepare_local(&same.to_text(), NOW),
+        Ok(Prepared::NoChange)
+    ));
+    // The committed log is the one a rebuild gives.
+    let viewer = op(
+        "prepared-viewer",
+        device(OWNER),
+        add(VIEWER, Browser, "u", Some(Viewer)),
+    )
+    .sign(&key(OWNER))
+    .unwrap();
+    let Prepared::Append(pending) = log.prepare_signed(&viewer, NOW).unwrap() else {
+        panic!("an addition changes the list");
+    };
+    let second = log.commit(*pending).unwrap();
+    let rebuilt = DeviceLog::rebuild(NODE, &ik_pub(), TENANT, LIST, &[entry, second]).unwrap();
+    assert_eq!((rebuilt.seq(), rebuilt.head()), (log.seq(), log.head()));
 }
 
 #[test]
@@ -2834,4 +3401,154 @@ fn every_relayed_method_has_a_role_and_every_role_entry_is_relayed() {
         .collect();
     assert_eq!(relayed, mapped);
     assert_eq!(relayed.len(), 62);
+}
+
+// The parameters and results of the `devices.*` methods.
+
+fn listed_owner() -> ListedDevice {
+    let log = paired_log();
+    let record = log
+        .state()
+        .lookup_active_device(&public(OWNER), NOW)
+        .unwrap();
+    ListedDevice::from_record(record)
+}
+
+fn object(value: Value) -> serde_json::Map<String, Value> {
+    value.as_object().unwrap().clone()
+}
+
+#[test]
+fn listed_devices_round_trip_and_parse_strictly() {
+    let listed = listed_owner();
+    assert_eq!(listed.device_id, wire::device_id(&public(OWNER)));
+    assert_eq!(listed.public, public(OWNER));
+    let value = listed.to_json();
+    assert_eq!(ListedDevice::from_json(&value).unwrap(), listed);
+
+    let mutations: [fn(&mut Value); 8] = [
+        |v| v["device_id"] = json!(wire::device_id(&public(VIEWER))),
+        |v| v["extra"] = json!(1),
+        |v| {
+            v.as_object_mut().unwrap().remove("label");
+        },
+        |v| v["role"] = json!("root"),
+        |v| v["kind"] = json!("tablet"),
+        |v| v["added_by"]["extra"] = Value::Null,
+        |v| v["expires_at"] = json!("soon"),
+        |v| v["pub"] = json!(wire::b64(&[1; 31])),
+    ];
+    for (index, mutate) in mutations.iter().enumerate() {
+        let mut changed = value.clone();
+        mutate(&mut changed);
+        assert!(ListedDevice::from_json(&changed).is_err(), "{index}");
+    }
+}
+
+#[test]
+fn pair_results_round_trip_and_parse_strictly() {
+    let result = PairResult {
+        confirm: [9; 32],
+        sealing: sealing_key().statement(&ik(), NODE).unwrap(),
+        device: listed_owner(),
+    };
+    let value = result.to_json();
+    assert_eq!(PairResult::from_json(&value).unwrap(), result);
+
+    let mutations: [fn(&mut Value); 4] = [
+        |v| v["head"] = json!({}),
+        |v| v["confirm"] = json!(wire::b64(&[9; 31])),
+        |v| v["device"]["pub"] = json!(wire::b64(&public(VIEWER))),
+        |v| {
+            v.as_object_mut().unwrap().remove("sealing");
+        },
+    ];
+    for (index, mutate) in mutations.iter().enumerate() {
+        let mut changed = value.clone();
+        mutate(&mut changed);
+        assert!(PairResult::from_json(&changed).is_err(), "{index}");
+    }
+}
+
+#[test]
+fn apply_params_take_one_to_sixteen_operations_of_the_right_shape() {
+    let signed = SignedOp {
+        o: "{}".into(),
+        sig: [3; 64],
+    };
+    let item = signed.to_json();
+    let params = object(json!({"ops": [item.clone()]}));
+    let parsed = ApplyParams::from_params(&params, true).unwrap();
+    assert_eq!(parsed.ops, vec![ApplyItem::Signed(signed)]);
+    assert_eq!(parsed.to_json(), Value::Object(params.clone()));
+
+    let relay = object(json!({"ops": [{"o": "{}"}]}));
+    let parsed = ApplyParams::from_params(&relay, false).unwrap();
+    assert_eq!(parsed.ops, vec![ApplyItem::Relay("{}".into())]);
+    assert_eq!(parsed.ops[0].o(), "{}");
+    // Each shape only where it belongs: no signature from the relay, and a
+    // sealed request's operations are always signed.
+    assert!(ApplyParams::from_params(&relay, true).is_err());
+    assert!(ApplyParams::from_params(&params, false).is_err());
+
+    let full = object(json!({"ops": vec![item.clone(); MAX_APPLY_OPS]}));
+    assert_eq!(
+        ApplyParams::from_params(&full, true).unwrap().ops.len(),
+        MAX_APPLY_OPS
+    );
+    for bad in [
+        json!({"ops": []}),
+        json!({"ops": vec![item.clone(); MAX_APPLY_OPS + 1]}),
+        json!({"ops": [item.clone()], "extra": 1}),
+        json!({}),
+        json!({"ops": item.clone()}),
+        json!({"ops": [{"o": "{}", "sig": wire::b64(&[3; 63])}]}),
+    ] {
+        assert!(
+            ApplyParams::from_params(&object(bad.clone()), true).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn apply_results_name_each_operation_by_its_id() {
+    let operation = op("apply-result", OpSigner::Local, revoke(VIEWER));
+    let read = OpResult::for_op(&operation.to_text(), "accept");
+    assert_eq!(read.op_id, Some(operation.op_id));
+    let unread = OpResult::for_op("not an operation", "malformed");
+    assert_eq!(unread.op_id, None);
+    assert_eq!(
+        unread.to_json(),
+        json!({"op_id": null, "result": "malformed"})
+    );
+
+    let result = ApplyResult {
+        results: vec![read, unread],
+    };
+    assert_eq!(ApplyResult::from_json(&result.to_json()).unwrap(), result);
+    for bad in [
+        json!({"results": [{"op_id": null}]}),
+        json!({"results": [{"op_id": null, "result": "accept", "extra": 1}]}),
+        json!({"results": [{"op_id": wire::b64(&[1; 15]), "result": "accept"}]}),
+        json!({"results": [], "extra": 1}),
+    ] {
+        assert!(ApplyResult::from_json(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn list_results_round_trip_and_the_list_takes_no_parameters() {
+    let result = ListResult {
+        devices: vec![listed_owner()],
+        head: paired_log().head_statement(&ik(), NOW).unwrap(),
+    };
+    let value = result.to_json();
+    assert_eq!(ListResult::from_json(&value).unwrap(), result);
+    let mut headless = value.clone();
+    headless.as_object_mut().unwrap().remove("head");
+    assert!(ListResult::from_json(&headless).is_err());
+
+    assert!(check_list_params(&object(json!({}))).is_ok());
+    assert!(check_list_params(&object(json!({"user_id": "u"}))).is_err());
 }

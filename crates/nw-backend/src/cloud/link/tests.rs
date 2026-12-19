@@ -2340,9 +2340,199 @@ async fn a_cloud_that_refuses_this_node_is_reported_as_a_link_problem_until_it_a
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// The reply key scalar of the browsers in these tests.
+const BROWSER_REPLY_SCALAR: [u8; 32] = [21; 32];
+/// The pairing code the tests' browsers were shown.
+const BROWSER_PAIRING_SECRET: [u8; 10] = [31; 10];
+const BROWSER_USER: &str = "2b9e4c1a-6f0d-4a52-9d3e-7c1b0a8f5e21";
+
+fn identity_public(node: &CloudNode) -> [u8; 32] {
+    node.lock().unwrap().key.verifying_key().to_bytes()
+}
+
+/// The `device_trust` a configuration pull carries now.
+fn device_trust_now(node: &CloudNode) -> device_trust::DeviceTrustProof {
+    let proof = node
+        .with_devices(|devices, link, now, at| devices.proof(link, now, at))
+        .unwrap()
+        .expect("the approved device list is usable");
+    device_trust::DeviceTrustProof::from_json(&proof).unwrap()
+}
+
+/// A relayed request for `method`: `p` signed by `device` and sealed to the
+/// recorder's current sealing key, as a browser sends it.
+fn browser_request(
+    node: &CloudNode,
+    device: &SigningKey,
+    method: &str,
+    request_id: &str,
+    p: &Value,
+) -> RemoteConfigRequest {
+    let proof = device_trust_now(node);
+    browser_request_with(
+        node,
+        proof.rn,
+        &proof.sealing,
+        device,
+        method,
+        request_id,
+        p,
+    )
+}
+
+/// [`browser_request`] made with the freshness value `rn` and the sealing
+/// key of `sealing`, as a browser that read an earlier pull sends it.
+fn browser_request_with(
+    node: &CloudNode,
+    rn: [u8; 16],
+    sealing: &device_trust::SealingKeyStatement,
+    device: &SigningKey,
+    method: &str,
+    request_id: &str,
+    p: &Value,
+) -> RemoteConfigRequest {
+    let ik_pub = identity_public(node);
+    let to = device_trust::Recipient {
+        node_id: NODE,
+        ik_pub: &ik_pub,
+        seal_pub: &sealing.seal_pub,
+    };
+    let now = u64::try_from(OffsetDateTime::now_utc().unix_timestamp()).unwrap();
+    let p = device_trust::wire::canonical_text(p);
+    let fields = device_trust::SignedFields {
+        id: request_id,
+        rn,
+        iat: now,
+        exp: now + 60,
+        reply_key: device_trust::wire::x25519_public(&BROWSER_REPLY_SCALAR),
+        p: &p,
+    };
+    let inner = device_trust::InnerRequest::sign(device, &to, method, &fields).unwrap();
+    let envelope = device_trust::seal_request_with(
+        &[22; 32],
+        &[23; 12],
+        &sealing.seal_pub,
+        sealing.gen,
+        NODE,
+        method,
+        &inner.to_text(),
+    )
+    .unwrap();
+    RemoteConfigRequest {
+        request_id: request_id.into(),
+        method: method.into(),
+        params: json!({"sealed": envelope.to_json()}),
+    }
+}
+
+/// The sealed answer to `request`, opened as its browser does.
+fn open_browser_reply(
+    request: &RemoteConfigRequest,
+    answer: &Value,
+) -> serde_json::Map<String, Value> {
+    device_trust::open_reply(
+        &BROWSER_REPLY_SCALAR,
+        NODE,
+        &request.method,
+        &request.request_id,
+        &answer["sealed"],
+    )
+    .unwrap()
+}
+
+/// Route `request` here and open its sealed answer.
+fn route_sealed(node: &CloudNode, request: &RemoteConfigRequest) -> serde_json::Map<String, Value> {
+    match node.route_portal_request(request) {
+        devices::Routed::Done(Ok(answer)) => open_browser_reply(request, &answer),
+        devices::Routed::Done(Err(code)) => panic!("refused without a sealed answer: {code}"),
+        devices::Routed::Handle { .. } => panic!("{} went to the handler", request.method),
+    }
+}
+
+/// Whether `request` is refused with the plain `code` (no sealed answer).
+fn refused_plain(node: &CloudNode, request: &RemoteConfigRequest, code: &str) -> bool {
+    matches!(
+        node.route_portal_request(request),
+        devices::Routed::Done(Err(refused)) if refused == code
+    )
+}
+
+/// The `devices.pair` parameters for the browser key `public` of `user_id`
+/// in `tenant`, with the MAC under `secret`.
+fn pairing_params(
+    node: &CloudNode,
+    secret: &device_trust::PairingSecret,
+    public: [u8; 32],
+    user_id: &str,
+    tenant: &str,
+) -> Value {
+    let ik_pub = identity_public(node);
+    let pairing = device_trust::PairingDevice {
+        public,
+        label: "Office laptop".into(),
+        user_id: user_id.into(),
+        tenant: tenant.into(),
+    };
+    let record = device_trust::device_record_bytes(&pairing).unwrap();
+    let mac = device_trust::pairing_mac(secret, NODE, &ik_pub, &public, &record).unwrap();
+    device_trust::PairingRequest {
+        device: pairing,
+        mac,
+    }
+    .to_json()
+}
+
+/// A code for `role` made at the recorder, and the `devices.pair` request
+/// `device` sends for `user_id` once the code was entered.
+fn pairing_request(
+    node: &CloudNode,
+    device: &SigningKey,
+    user_id: &str,
+    role: device_trust::DeviceRole,
+    request_id: &str,
+) -> RemoteConfigRequest {
+    node.with_devices(|devices, _, _, at| {
+        devices
+            .codes_mut()
+            .create_with(
+                device_trust::PairingSecret::from_bytes(BROWSER_PAIRING_SECRET),
+                Some(role),
+                device_trust::DeviceKind::Browser,
+                false,
+                at,
+            )
+            .map(|_| ())
+    })
+    .unwrap()
+    .unwrap();
+    let p = pairing_params(
+        node,
+        &device_trust::PairingSecret::from_bytes(BROWSER_PAIRING_SECRET),
+        device.verifying_key().to_bytes(),
+        user_id,
+        TENANT,
+    );
+    browser_request(node, device, "devices.pair", request_id, &p)
+}
+
+/// Pair `device` for `user_id` with a code for `role`, as a browser does
+/// once the code was entered; returns what the recorder confirmed.
+fn pair_browser(
+    node: &CloudNode,
+    device: &SigningKey,
+    user_id: &str,
+    role: device_trust::DeviceRole,
+) -> device_trust::PairResult {
+    let request = pairing_request(node, device, user_id, role, &"e".repeat(32));
+    let reply = route_sealed(node, &request);
+    assert_eq!(reply["ok"], true, "{reply:?}");
+    device_trust::PairResult::from_json(&reply["result"]).unwrap()
+}
+
+/// A request sealed by an approved device runs here in plaintext, as that
+/// device, and its answer goes back sealed: the cloud sees neither.
 #[tokio::test]
-async fn a_sealed_portal_request_runs_in_plaintext_here_and_goes_back_sealed() {
-    let node_id = "6ba7b812-9dad-11d1-80b4-00c04fd430c8";
+async fn an_approved_devices_sealed_request_runs_here_as_that_device_and_goes_back_sealed() {
     let (endpoint, captured, server) = serve_scripted(vec![
         (
             201,
@@ -2355,50 +2545,59 @@ async fn a_sealed_portal_request_runs_in_plaintext_here_and_goes_back_sealed() {
     ]);
     let dir = temp_dir("sealed-request");
     let mut node = CloudNode::open(dir.clone()).unwrap();
-    node.install_linked_for_test(&endpoint, TENANT, node_id, 3)
+    node.install_linked_for_test(&endpoint, TENANT, NODE, 3)
         .unwrap();
-    let node_public = sealed::node_public_key(&node.lock().unwrap().key);
-    let browser_scalar = [21u8; 32];
-    let reply_key =
-        curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(browser_scalar).to_bytes();
-    let request_id = "feedfacefeedfacefeedfacefeedface";
-    let envelope = sealed::seal_request_with(
-        [22u8; 32],
-        [23u8; 12],
-        node_public,
-        node_id,
+    let browser = SigningKey::from_bytes(&[41; 32]);
+    let paired = pair_browser(
+        &node,
+        &browser,
+        BROWSER_USER,
+        device_trust::DeviceRole::Admin,
+    );
+    assert_eq!(paired.device.role, Some(device_trust::DeviceRole::Admin));
+    assert_eq!(
+        paired.sealing.seal_pub,
+        device_trust_now(&node).sealing.seal_pub
+    );
+
+    let request = browser_request(
+        &node,
+        &browser,
         "camera.discovery.profiles",
+        "feedfacefeedfacefeedfacefeedface",
         &json!({
-            "id": request_id,
-            "exp": OffsetDateTime::now_utc().unix_timestamp() + 60,
-            "reply_key": URL_SAFE_NO_PAD.encode(reply_key),
-            "params": {"candidate_id": "c1", "username": "admin", "password_b64": "c2VjcmV0"}
+            "candidate_id": "c1", "username": "admin", "password_b64": "c2VjcmV0",
+            "_portal_viewer": {"id": BROWSER_USER, "tenant_id": TENANT, "role": "owner"}
         }),
     );
     let seen = StdArc::new(StdMutex::new(Vec::new()));
     let record = StdArc::clone(&seen);
-    let handler: RemoteConfigHandler = Arc::new(move |method, params, was_sealed| {
-        record.lock().unwrap().push((method, params, was_sealed));
+    let handler: RemoteConfigHandler = Arc::new(move |method, params, actor| {
+        record.lock().unwrap().push((method, params, actor));
         Box::pin(async { Ok(json!({"streams": [{"stream_id": "s1", "name": "10.0.10.23 main"}]})) })
     });
 
-    run_remote_request(
-        node.shared(),
-        handler,
-        RemoteConfigRequest {
-            request_id: "a".repeat(32),
-            requester: None,
-            method: "camera.discovery.profiles".into(),
-            params: json!({"sealed": envelope}),
-        },
-    )
-    .await;
+    run_remote_request(node.shared(), handler, request.clone()).await;
     server.join().unwrap();
 
     let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].0, "camera.discovery.profiles");
     assert_eq!(seen[0].1["password_b64"], "c2VjcmV0");
-    assert!(seen[0].2, "the handler is told it arrived sealed");
+    assert!(
+        seen[0].1.get("_portal_viewer").is_none(),
+        "who asks is never taken from the request"
+    );
+    assert_eq!(
+        seen[0].2,
+        device_trust::PortalActor {
+            device_id: device_trust::device_id(&browser.verifying_key().to_bytes()),
+            user_id: BROWSER_USER.into(),
+            tenant: TENANT.into(),
+            role: Some(device_trust::DeviceRole::Admin),
+            kind: device_trust::DeviceKind::Browser,
+        }
+    );
     let body = captured.lock().unwrap()[1].clone();
     let text = body.to_string();
     assert!(
@@ -2406,174 +2605,1352 @@ async fn a_sealed_portal_request_runs_in_plaintext_here_and_goes_back_sealed() {
         "{text}"
     );
     let result: Value = serde_json::from_str(body["result_json"].as_str().unwrap()).unwrap();
+    let reply = open_browser_reply(&request, &result);
+    assert_eq!(reply["ok"], true);
     assert_eq!(
-        sealed::open_reply(browser_scalar, node_id, request_id, &result["sealed"]).unwrap(),
-        json!({"ok": true, "result": {"streams": [{"stream_id": "s1", "name": "10.0.10.23 main"}]}})
+        reply["result"],
+        json!({"streams": [{"stream_id": "s1", "name": "10.0.10.23 main"}]})
+    );
+    assert!(
+        reply["head"].is_object(),
+        "every reply carries the list head"
     );
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// A camera change's requester is the relay's word: whatever the browser
-/// sealed as `_portal_viewer` is replaced by the request's `requester`, or by
-/// nothing when the relay names nobody.
-#[tokio::test]
-async fn a_sealed_camera_change_carries_the_relays_requester_never_the_browsers() {
-    let node_id = "6ba7b812-9dad-11d1-80b4-00c04fd430c8";
-    let admin =
-        json!({"id": "2b9e4c1a-6f0d-4a52-9d3e-7c1b0a8f5e21", "tenant_id": TENANT, "role": "admin"});
-    for (method, requester, expected) in [
-        ("camera.update", Some(admin.clone()), admin.clone()),
-        ("camera.update", None, Value::Null),
-        ("camera.add", Some(admin.clone()), admin.clone()),
-        ("camera.add", None, Value::Null),
+/// Only devices on the recorder's own list are served, each within its
+/// role and once per request; refusals go back sealed to the browser. Of
+/// unsealed requests only the relay's own device change is taken.
+#[test]
+fn portal_requests_are_served_only_for_approved_devices_within_their_role() {
+    let dir = temp_dir("sealed-refusals");
+    let mut node = CloudNode::open(dir.clone()).unwrap();
+    node.install_linked_for_test("http://127.0.0.1:9", TENANT, NODE, 3)
+        .unwrap();
+    let viewer = SigningKey::from_bytes(&[42; 32]);
+    let viewer_public = viewer.verifying_key().to_bytes();
+    pair_browser(
+        &node,
+        &viewer,
+        BROWSER_USER,
+        device_trust::DeviceRole::Viewer,
+    );
+
+    let stranger = SigningKey::from_bytes(&[43; 32]);
+    let request = browser_request(&node, &stranger, "events.list", &"1".repeat(32), &json!({}));
+    let reply = route_sealed(&node, &request);
+    assert_eq!(reply["ok"], false);
+    assert_eq!(reply["code"], "device_not_approved");
+
+    let request = browser_request(
+        &node,
+        &viewer,
+        "camera.update",
+        &"2".repeat(32),
+        &json!({"id": "cam-1"}),
+    );
+    assert_eq!(route_sealed(&node, &request)["code"], "not_allowed");
+
+    let request = browser_request(&node, &viewer, "events.list", &"3".repeat(32), &json!({}));
+    assert!(matches!(
+        node.route_portal_request(&request),
+        devices::Routed::Handle { .. }
+    ));
+    assert_eq!(route_sealed(&node, &request)["code"], "replayed");
+
+    let request = browser_request(&node, &viewer, "devices.list", &"4".repeat(32), &json!({}));
+    let reply = route_sealed(&node, &request);
+    let listed = device_trust::ListResult::from_json(&reply["result"]).unwrap();
+    assert!(listed
+        .devices
+        .iter()
+        .any(|device| device.device_id == device_trust::device_id(&viewer_public)));
+
+    for method in [
+        "events.list",
+        "camera.update",
+        "devices.list",
+        "devices.pair",
     ] {
-        let (endpoint, _captured, server) = serve_scripted(vec![
-            (
-                201,
-                Some(json!({
-                    "protocol_version": 1, "audience": NODE_AUDIENCE, "operation": CONFIG_RESULT_OPERATION,
-                    "expires_at": "2099-01-01T00:01:00+00:00", "challenge": "server-one-time-challenge"
-                })),
-            ),
-            (204, None),
-        ]);
-        let dir = temp_dir("sealed-requester");
-        let mut node = CloudNode::open(dir.clone()).unwrap();
-        node.install_linked_for_test(&endpoint, TENANT, node_id, 3)
-            .unwrap();
-        let node_public = sealed::node_public_key(&node.lock().unwrap().key);
-        let reply_key =
-            curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped([21u8; 32]).to_bytes();
-        let request_id = "feedfacefeedfacefeedfacefeedface";
-        let envelope = sealed::seal_request_with(
-            [22u8; 32],
-            [23u8; 12],
-            node_public,
-            node_id,
-            method,
-            &json!({
-                "id": request_id,
-                "exp": OffsetDateTime::now_utc().unix_timestamp() + 60,
-                "reply_key": URL_SAFE_NO_PAD.encode(reply_key),
-                "params": {"id": "cam-1", "watermark": "off", "_portal_viewer": {"role": "owner"}}
-            }),
+        let request = RemoteConfigRequest {
+            request_id: "5".repeat(32),
+            method: method.into(),
+            params: json!({"id": "cam-1"}),
+        };
+        assert!(
+            refused_plain(&node, &request, "sealed_required"),
+            "{method}"
         );
-        let seen = StdArc::new(StdMutex::new(Vec::new()));
-        let record = StdArc::clone(&seen);
-        let handler: RemoteConfigHandler = Arc::new(move |method, params, was_sealed| {
-            record.lock().unwrap().push((method, params, was_sealed));
-            Box::pin(async { Ok(json!({})) })
-        });
+    }
 
-        run_remote_request(
-            node.shared(),
-            handler,
-            RemoteConfigRequest {
-                request_id: "a".repeat(32),
-                requester,
-                method: method.into(),
-                params: json!({"sealed": envelope}),
-            },
+    // The relay may revoke a browser (its user left the organisation).
+    let o = node
+        .with_devices(|devices, link, now, _| {
+            let log = devices.log().unwrap();
+            let iat = log.state().clock(now);
+            device_trust::Operation {
+                op_id: [7; 16],
+                node: NODE.into(),
+                node_key: device_trust::ops::node_key(&link.ik.verifying_key().to_bytes()),
+                tenant: TENANT.into(),
+                list: *log.list_id(),
+                iat,
+                exp: iat + 60,
+                signer: device_trust::OpSigner::Relay,
+                target: device_trust::Target::Revoke {
+                    public: viewer_public,
+                },
+            }
+            .to_text()
+        })
+        .unwrap();
+    let routed = node.route_portal_request(&RemoteConfigRequest {
+        request_id: "6".repeat(32),
+        method: "devices.apply".into(),
+        params: json!({"ops": [{"o": o}]}),
+    });
+    let devices::Routed::Done(Ok(applied)) = routed else {
+        panic!("the relay's change was not answered");
+    };
+    let applied = device_trust::ApplyResult::from_json(&applied).unwrap();
+    assert_eq!(applied.results[0].result, "accept");
+    let request = browser_request(&node, &viewer, "events.list", &"7".repeat(32), &json!({}));
+    assert_eq!(route_sealed(&node, &request)["code"], "device_not_approved");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The list survives a restart. A database without the list the anchor
+/// remembers (a restored backup) is refused until a local admin resets it.
+#[test]
+fn a_device_list_behind_its_anchor_is_refused_until_it_is_reset() {
+    let dir = temp_dir("devices-rolled-back");
+    let mut node = CloudNode::open(dir.clone()).unwrap();
+    let db = StdArc::new(StdMutex::new(
+        crate::db::connection::open_in_memory().unwrap(),
+    ));
+    node.attach_devices(StdArc::clone(&db), None).unwrap();
+    node.install_linked_for_test("http://127.0.0.1:9", TENANT, NODE, 3)
+        .unwrap();
+    assert!(dir.join(devices::ANCHOR_FILE).is_file());
+    let browser = SigningKey::from_bytes(&[44; 32]);
+    pair_browser(
+        &node,
+        &browser,
+        BROWSER_USER,
+        device_trust::DeviceRole::Owner,
+    );
+    let report = node.report().unwrap();
+    assert_eq!(
+        report.devices,
+        json!({"count": 1, "owners": 1, "problem": null})
+    );
+    assert_eq!(
+        report.fingerprint,
+        devices::recorder_fingerprint(&node.lock().unwrap().key)
+    );
+    let sealing = device_trust_now(&node).sealing;
+
+    // A restart with the same database: the same list and sealing key.
+    node.attach_devices(StdArc::clone(&db), None).unwrap();
+    assert_eq!(node.report().unwrap().devices["count"], 1);
+    assert_eq!(device_trust_now(&node).sealing.seal_pub, sealing.seal_pub);
+
+    let restored = StdArc::new(StdMutex::new(
+        crate::db::connection::open_in_memory().unwrap(),
+    ));
+    node.attach_devices(restored, None).unwrap();
+    assert_eq!(node.report().unwrap().devices["problem"], "rolled_back");
+    let proof = node
+        .with_devices(|devices, link, now, at| devices.proof(link, now, at))
+        .unwrap();
+    assert!(
+        proof.is_none(),
+        "browsers are not offered a list that went back"
+    );
+    let request = RemoteConfigRequest {
+        request_id: "8".repeat(32),
+        method: "events.list".into(),
+        params: json!({"sealed": {}}),
+    };
+    assert!(refused_plain(&node, &request, "device_list_rolled_back"));
+
+    let reset = node
+        .with_devices(|devices, link, now, at| devices.reset(link, now, at))
+        .unwrap()
+        .unwrap();
+    assert_eq!(reset["seq"], 0);
+    assert_eq!(
+        node.report().unwrap().devices,
+        json!({"count": 0, "owners": 0, "problem": null})
+    );
+    assert!(device_trust_now(&node).sealing.gen >= sealing.gen);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Unlinking removes the list and its anchor; linking again starts an
+/// empty list with a new sealing key of a higher generation.
+#[test]
+fn unlinking_removes_the_device_list_and_a_new_link_starts_a_new_one() {
+    let dir = temp_dir("devices-unlink");
+    let mut node = CloudNode::open(dir.clone()).unwrap();
+    node.install_linked_for_test("http://127.0.0.1:9", TENANT, NODE, 3)
+        .unwrap();
+    let browser = SigningKey::from_bytes(&[45; 32]);
+    pair_browser(
+        &node,
+        &browser,
+        BROWSER_USER,
+        device_trust::DeviceRole::Owner,
+    );
+    let before = device_trust_now(&node).sealing;
+
+    node.unlink_local().unwrap();
+    assert!(!dir.join(devices::ANCHOR_FILE).exists());
+    assert!(node.with_devices(|_, _, _, _| ()).is_err(), "not linked");
+    assert_eq!(node.report().unwrap().devices["count"], 0);
+
+    node.install_linked_for_test("http://127.0.0.1:9", TENANT, NODE, 4)
+        .unwrap();
+    assert_eq!(node.report().unwrap().devices["count"], 0);
+    let after = device_trust_now(&node).sealing;
+    assert_ne!(after.seal_pub, before.seal_pub);
+    assert!(after.gen > before.gen);
+    let request = browser_request(&node, &browser, "events.list", &"9".repeat(32), &json!({}));
+    assert_eq!(route_sealed(&node, &request)["code"], "device_not_approved");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+const DAY_SECS: u64 = 86_400;
+
+/// This computer's own time, in Unix seconds.
+fn system_secs() -> u64 {
+    u64::try_from(OffsetDateTime::now_utc().unix_timestamp()).unwrap()
+}
+
+fn browser_key(seed: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed; 32])
+}
+
+fn public_of(key: &SigningKey) -> [u8; 32] {
+    key.verifying_key().to_bytes()
+}
+
+/// A request id (32 lowercase hex characters) for `n`.
+fn request_id(n: u64) -> String {
+    format!("{n:032x}")
+}
+
+type SharedDb = StdArc<StdMutex<rusqlite::Connection>>;
+
+/// A linked node whose device list is kept in a database the test holds.
+fn linked_with_db(
+    name: &str,
+    audit: Option<StdArc<crate::audit::AuditLog>>,
+) -> (CloudNode, PathBuf, SharedDb) {
+    let dir = temp_dir(name);
+    let mut node = CloudNode::open(dir.clone()).unwrap();
+    let db = StdArc::new(StdMutex::new(
+        crate::db::connection::open_in_memory().unwrap(),
+    ));
+    node.attach_devices(StdArc::clone(&db), audit).unwrap();
+    node.install_linked_for_test("http://127.0.0.1:9", TENANT, NODE, 3)
+        .unwrap();
+    (node, dir, db)
+}
+
+/// The highest sealing-key generation stored for the link.
+fn stored_gen(db: &SharedDb) -> u32 {
+    let gen: i64 = db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT highest_sealing_gen FROM device_trust_state WHERE node_id = ?1",
+            [NODE],
+            |row| row.get(0),
         )
-        .await;
-        server.join().unwrap();
+        .unwrap();
+    u32::try_from(gen).unwrap()
+}
 
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen[0].0, method);
-        assert_eq!(seen[0].1["_portal_viewer"], expected, "{method}");
-        assert_eq!(seen[0].1["watermark"], "off");
-        fs::remove_dir_all(dir).unwrap();
+fn stored_entries(db: &SharedDb) -> i64 {
+    db.lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM device_log", [], |row| row.get(0))
+        .unwrap()
+}
+
+fn read_anchor_file(dir: &std::path::Path) -> device_trust::Anchor {
+    let text = fs::read_to_string(dir.join(devices::ANCHOR_FILE)).unwrap();
+    device_trust::Anchor::parse_text(&text).unwrap()
+}
+
+/// The `device_trust` of a pull made with this computer's clock `ahead`
+/// seconds on and the monotonic clock `later` on.
+fn device_trust_later(
+    node: &CloudNode,
+    ahead: u64,
+    later: Duration,
+) -> device_trust::DeviceTrustProof {
+    let proof = node
+        .with_devices(|devices, link, now, at| devices.proof(link, now + ahead, at + later))
+        .unwrap()
+        .expect("the approved device list is usable");
+    device_trust::DeviceTrustProof::from_json(&proof).unwrap()
+}
+
+/// Route `request` with this computer's clock `ahead` seconds on and the
+/// monotonic clock `later` on.
+fn route_later(
+    node: &CloudNode,
+    request: &RemoteConfigRequest,
+    ahead: u64,
+    later: Duration,
+) -> devices::Routed {
+    node.with_devices(|devices, link, now, at| {
+        devices.route(
+            link,
+            &request.method,
+            &request.request_id,
+            &request.params,
+            now + ahead,
+            at + later,
+        )
+    })
+    .unwrap()
+}
+
+fn reset_list(node: &CloudNode) -> Result<Value> {
+    node.with_devices(|devices, link, now, at| devices.reset(link, now, at))
+        .unwrap()
+}
+
+/// An operation on the current list signed by the approved device `signer`.
+fn signed_op(
+    node: &CloudNode,
+    signer: &SigningKey,
+    op_id: u8,
+    iat: u64,
+    exp: u64,
+    target: device_trust::Target,
+) -> device_trust::SignedOp {
+    let list = node
+        .with_devices(|devices, _, _, _| *devices.log().unwrap().list_id())
+        .unwrap();
+    device_trust::Operation {
+        op_id: [op_id; 16],
+        node: NODE.into(),
+        node_key: device_trust::ops::node_key(&identity_public(node)),
+        tenant: TENANT.into(),
+        list,
+        iat,
+        exp,
+        signer: device_trust::OpSigner::Device(public_of(signer)),
+        target,
+    }
+    .sign(signer)
+    .unwrap()
+}
+
+/// The cloud relay's own (unsigned, unsealed) `devices.apply` of `target`.
+fn relay_apply(node: &CloudNode, op_id: u8, target: device_trust::Target) -> RemoteConfigRequest {
+    let o = node
+        .with_devices(|devices, link, now, _| {
+            let log = devices.log().unwrap();
+            let iat = log.state().clock(now);
+            device_trust::Operation {
+                op_id: [op_id; 16],
+                node: NODE.into(),
+                node_key: device_trust::ops::node_key(&link.ik.verifying_key().to_bytes()),
+                tenant: TENANT.into(),
+                list: *log.list_id(),
+                iat,
+                exp: iat + 60,
+                signer: device_trust::OpSigner::Relay,
+                target,
+            }
+            .to_text()
+        })
+        .unwrap();
+    RemoteConfigRequest {
+        request_id: request_id(u64::from(op_id) + 9000),
+        method: "devices.apply".into(),
+        params: json!({"ops": [{"o": o}]}),
     }
 }
 
-/// NeuroWatch's own plugins are set up from the portal by managers only, as
-/// the relay vouches: an owner role the browser sealed itself is replaced by
-/// the request's `requester` (a viewer stays a viewer), or by nothing when
-/// the relay names nobody. The method's own fields pass as sealed.
+fn add_browser(
+    public: [u8; 32],
+    role: device_trust::DeviceRole,
+    expires_at: Option<u64>,
+) -> device_trust::Target {
+    device_trust::Target::Add(device_trust::AddTarget {
+        public,
+        kind: device_trust::DeviceKind::Browser,
+        user_id: BROWSER_USER.into(),
+        role: Some(role),
+        label: "Second laptop".into(),
+        policy: Value::Null,
+        expires_at,
+    })
+}
+
+fn is_handled(routed: &devices::Routed) -> bool {
+    matches!(routed, devices::Routed::Handle { .. })
+}
+
+/// An approved owner sends signed operations in a sealed `devices.apply`:
+/// each is applied in order, one refused does not stop the rest, and the
+/// sealed result names each operation's outcome.
+#[test]
+fn a_sealed_devices_apply_applies_each_signed_operation_in_order() {
+    let (node, dir, _db) = linked_with_db("devices-sealed-apply", None);
+    let owner = browser_key(50);
+    pair_browser(&node, &owner, BROWSER_USER, device_trust::DeviceRole::Owner);
+    let second = browser_key(51);
+    let never = browser_key(52);
+    let now = system_secs();
+    let ops = [
+        signed_op(
+            &node,
+            &owner,
+            1,
+            now - 60,
+            now + 600,
+            add_browser(public_of(&second), device_trust::DeviceRole::Viewer, None),
+        ),
+        signed_op(
+            &node,
+            &owner,
+            2,
+            now - 60,
+            now + 600,
+            device_trust::Target::Revoke {
+                public: public_of(&never),
+            },
+        ),
+        signed_op(
+            &node,
+            &owner,
+            3,
+            now - 60,
+            now + 600,
+            add_browser(public_of(&second), device_trust::DeviceRole::Admin, None),
+        ),
+        signed_op(
+            &node,
+            &owner,
+            4,
+            now - 60,
+            now + 600,
+            device_trust::Target::SetRole {
+                public: public_of(&second),
+                role: device_trust::DeviceRole::Viewer,
+            },
+        ),
+    ];
+    let signed: Vec<Value> = ops.iter().map(device_trust::SignedOp::to_json).collect();
+    let p = json!({ "ops": signed });
+    let request = browser_request(&node, &owner, "devices.apply", &request_id(1), &p);
+    let reply = route_sealed(&node, &request);
+    assert_eq!(reply["ok"], true, "{reply:?}");
+    assert!(reply["head"].is_object());
+    let applied = device_trust::ApplyResult::from_json(&reply["result"]).unwrap();
+    let results: Vec<(Option<[u8; 16]>, &str)> = applied
+        .results
+        .iter()
+        .map(|result| (result.op_id, result.result.as_str()))
+        .collect();
+    assert_eq!(
+        results,
+        [
+            (Some([1; 16]), "accept"),
+            (Some([2; 16]), "accept"),
+            (Some([3; 16]), "already_active"),
+            (Some([4; 16]), "no_change"),
+        ]
+    );
+    let listed = node
+        .with_devices(|devices, _, _, _| devices.log().unwrap().seq())
+        .unwrap();
+    assert_eq!(listed, 3, "the pairing and two changes");
+    let request = browser_request(&node, &second, "events.list", &request_id(2), &json!({}));
+    assert!(is_handled(&node.route_portal_request(&request)));
+    // The key revoked before it was ever added can never be paired.
+    let request = pairing_request(
+        &node,
+        &never,
+        BROWSER_USER,
+        device_trust::DeviceRole::Viewer,
+        &request_id(3),
+    );
+    let reply = route_sealed(&node, &request);
+    assert_eq!(
+        (&reply["ok"], &reply["code"]),
+        (&json!(false), &json!("tombstoned"))
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A request made with a freshness value no longer accepted is answered
+/// sealed, with the current value so the browser can send it once more,
+/// and is not used up.
+#[test]
+fn a_stale_request_is_answered_sealed_with_the_current_freshness_value() {
+    let (node, dir, _db) = linked_with_db("devices-stale", None);
+    let owner = browser_key(53);
+    pair_browser(&node, &owner, BROWSER_USER, device_trust::DeviceRole::Owner);
+    let proof = device_trust_now(&node);
+    let stale = browser_request_with(
+        &node,
+        [0xab; 16],
+        &proof.sealing,
+        &owner,
+        "events.list",
+        &request_id(10),
+        &json!({}),
+    );
+    let reply = route_sealed(&node, &stale);
+    assert_eq!(reply["ok"], false);
+    assert_eq!(reply["code"], "stale");
+    assert_eq!(reply["rn"], device_trust::wire::b64(&proof.rn));
+    assert!(reply["head"].is_object());
+    assert_eq!(
+        node.with_devices(|devices, _, _, _| devices.replay_len())
+            .unwrap(),
+        0
+    );
+    // Sent again with the current value, the same request runs.
+    let again = browser_request_with(
+        &node,
+        proof.rn,
+        &proof.sealing,
+        &owner,
+        "events.list",
+        &request_id(10),
+        &json!({}),
+    );
+    assert!(is_handled(&node.route_portal_request(&again)));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// When the sealing key is replaced, the previous key still opens requests
+/// for 10 minutes; after that the browser is told to fetch the new key.
+#[test]
+fn the_previous_sealing_key_opens_requests_for_ten_minutes_after_a_rotation() {
+    let (node, dir, _db) = linked_with_db("devices-rotation-grace", None);
+    let owner = browser_key(54);
+    pair_browser(&node, &owner, BROWSER_USER, device_trust::DeviceRole::Owner);
+    let before = device_trust_now(&node);
+    let first = browser_request_with(
+        &node,
+        before.rn,
+        &before.sealing,
+        &owner,
+        "events.list",
+        &request_id(20),
+        &json!({}),
+    );
+    let second = browser_request_with(
+        &node,
+        before.rn,
+        &before.sealing,
+        &owner,
+        "events.list",
+        &request_id(21),
+        &json!({}),
+    );
+    // 31 days on, the key is replaced at the next pull.
+    let rotated = device_trust_later(&node, 31 * DAY_SECS, Duration::ZERO);
+    assert_eq!(rotated.sealing.gen, before.sealing.gen + 1);
+    assert_ne!(rotated.sealing.seal_pub, before.sealing.seal_pub);
+    assert!(is_handled(&route_later(
+        &node,
+        &first,
+        31 * DAY_SECS,
+        Duration::from_secs(60),
+    )));
+    assert!(matches!(
+        route_later(&node, &second, 31 * DAY_SECS, Duration::from_secs(11 * 60)),
+        devices::Routed::Done(Err(code)) if code == "sealing_key_changed"
+    ));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A new sealing key's generation is stored before the key file is
+/// written: when it cannot be stored, the key is neither written nor used.
+#[cfg(unix)]
+#[test]
+fn a_new_sealing_keys_generation_is_stored_before_its_file_is_written() {
+    let (node, dir, db) = linked_with_db("devices-rotation-stored", None);
+    let file_gen = || {
+        let bytes = fs::read(dir.join(devices::SEALING_KEY_FILE)).unwrap();
+        device_trust::SealingKey::from_file_bytes(&bytes)
+            .unwrap()
+            .gen()
+    };
+    let start = device_trust_now(&node).sealing.gen;
+    assert_eq!((file_gen(), stored_gen(&db)), (start, start));
+
+    let rotated = device_trust_later(&node, 31 * DAY_SECS, Duration::ZERO)
+        .sealing
+        .gen;
+    assert_eq!(rotated, start + 1);
+    assert_eq!((file_gen(), stored_gen(&db)), (rotated, rotated));
+
+    // The generation cannot be stored now: no new key is written or shown.
+    db.lock()
+        .unwrap()
+        .execute("DELETE FROM device_trust_state", [])
+        .unwrap();
+    let kept = device_trust_later(&node, 62 * DAY_SECS, Duration::ZERO).sealing;
+    assert_eq!(kept.gen, rotated);
+    assert_eq!(file_gen(), rotated);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A start that can neither read nor write the sealing key file uses a new
+/// key one generation up, from memory only; the list still works.
+#[cfg(unix)]
+#[test]
+fn a_start_without_a_usable_sealing_key_file_uses_a_new_key_from_memory() {
+    let (node, dir, db) = linked_with_db("devices-key-in-memory", None);
+    let owner = browser_key(55);
+    pair_browser(&node, &owner, BROWSER_USER, device_trust::DeviceRole::Owner);
+    let before = device_trust_now(&node).sealing;
+    let key_file = dir.join(devices::SEALING_KEY_FILE);
+    fs::remove_file(&key_file).unwrap();
+    fs::create_dir(&key_file).unwrap();
+
+    node.attach_devices(StdArc::clone(&db), None).unwrap();
+    let after = device_trust_now(&node).sealing;
+    assert!(after.gen > before.gen);
+    assert_ne!(after.seal_pub, before.seal_pub);
+    assert_eq!(stored_gen(&db), after.gen);
+    assert!(node
+        .with_devices(|devices, _, _, _| devices.key_in_memory_only())
+        .unwrap());
+    assert!(key_file.is_dir(), "nothing was written over it");
+    assert_eq!(
+        node.report().unwrap().devices,
+        json!({"count": 1, "owners": 1, "problem": null})
+    );
+    let request = browser_request(&node, &owner, "events.list", &request_id(30), &json!({}));
+    assert!(is_handled(&node.route_portal_request(&request)));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A list whose stored entries cannot be read is damaged: portal requests,
+/// the relay and pairing are refused until a local admin resets it.
+#[test]
+fn a_damaged_device_list_refuses_portal_requests_until_it_is_reset() {
+    let (node, dir, db) = linked_with_db("devices-damaged", None);
+    let owner = browser_key(56);
+    pair_browser(&node, &owner, BROWSER_USER, device_trust::DeviceRole::Owner);
+    let request = browser_request(&node, &owner, "events.list", &request_id(40), &json!({}));
+    let relay = relay_apply(
+        &node,
+        40,
+        device_trust::Target::Revoke {
+            public: public_of(&owner),
+        },
+    );
+    db.lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO device_log \
+             SELECT node_id, list_id, seq + 1, origin, o, sig, x'00', applied_at \
+             FROM device_log WHERE seq = 1",
+            [],
+        )
+        .unwrap();
+
+    node.attach_devices(StdArc::clone(&db), None).unwrap();
+    assert_eq!(node.report().unwrap().devices["problem"], "damaged");
+    assert!(node
+        .with_devices(|devices, link, now, at| devices.proof(link, now, at))
+        .unwrap()
+        .is_none());
+    assert!(refused_plain(&node, &request, "device_list_damaged"));
+    assert!(refused_plain(&node, &relay, "device_list_damaged"));
+    assert!(node
+        .with_devices(|devices, link, now, at| {
+            devices.pair_code(link, None, device_trust::DeviceKind::Browser, now, at)
+        })
+        .unwrap()
+        .is_err());
+
+    assert_eq!(reset_list(&node).unwrap()["seq"], 0);
+    assert_eq!(
+        node.report().unwrap().devices,
+        json!({"count": 0, "owners": 0, "problem": null})
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A database ahead of its anchor (a crash after the commit) is used, and
+/// the anchor is brought up to date.
+#[test]
+fn a_database_ahead_of_its_anchor_is_used_and_the_anchor_rewritten() {
+    let (node, dir, db) = linked_with_db("devices-db-ahead", None);
+    let anchor_path = dir.join(devices::ANCHOR_FILE);
+    let empty_anchor = fs::read(&anchor_path).unwrap();
+    let owner = browser_key(57);
+    pair_browser(&node, &owner, BROWSER_USER, device_trust::DeviceRole::Owner);
+    assert_eq!(read_anchor_file(&dir).seq, 1);
+    // The anchor written before the pairing, as if the recorder stopped
+    // between the commit and the anchor.
+    fs::write(&anchor_path, &empty_anchor).unwrap();
+    assert_eq!(read_anchor_file(&dir).seq, 0);
+
+    node.attach_devices(StdArc::clone(&db), None).unwrap();
+    assert_eq!(
+        node.report().unwrap().devices,
+        json!({"count": 1, "owners": 1, "problem": null})
+    );
+    let anchor = read_anchor_file(&dir);
+    let head = device_trust_now(&node).head;
+    assert_eq!(
+        (anchor.seq, anchor.head, anchor.list),
+        (1, head.head, head.list)
+    );
+    let request = browser_request(&node, &owner, "events.list", &request_id(50), &json!({}));
+    assert!(is_handled(&node.route_portal_request(&request)));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A local reset of a working list starts over: a new, empty list, a new
+/// sealing key of a higher generation (the previous one dropped at once),
+/// a new freshness value and an empty replay cache. A request captured
+/// before the reset is never served after it, not even once the same
+/// browser key is paired again.
+#[test]
+fn a_reset_of_a_healthy_list_starts_over_with_a_new_sealing_key_and_freshness() {
+    let (node, dir, db) = linked_with_db("devices-reset", None);
+    let owner = browser_key(58);
+    pair_browser(&node, &owner, BROWSER_USER, device_trust::DeviceRole::Owner);
+    let before = device_trust_now(&node);
+    let captured = browser_request_with(
+        &node,
+        before.rn,
+        &before.sealing,
+        &owner,
+        "events.list",
+        &request_id(60),
+        &json!({}),
+    );
+    let served = browser_request(&node, &owner, "events.list", &request_id(61), &json!({}));
+    assert!(is_handled(&node.route_portal_request(&served)));
+    assert_eq!(
+        node.with_devices(|devices, _, _, _| devices.replay_len())
+            .unwrap(),
+        1
+    );
+
+    let reset = reset_list(&node).unwrap();
+    assert_eq!(reset["seq"], 0);
+    assert_ne!(reset["list"], device_trust::wire::b64(&before.head.list));
+    assert_eq!(
+        node.report().unwrap().devices,
+        json!({"count": 0, "owners": 0, "problem": null})
+    );
+    assert_eq!(stored_entries(&db), 0);
+    assert_eq!(
+        node.with_devices(|devices, _, _, _| devices.replay_len())
+            .unwrap(),
+        0
+    );
+    let after = device_trust_now(&node);
+    assert!(after.sealing.gen > before.sealing.gen);
+    assert_eq!(stored_gen(&db), after.sealing.gen);
+    assert_ne!(after.rn, before.rn);
+    assert_eq!(after.head.seq, 0);
+    let anchor = read_anchor_file(&dir);
+    assert_eq!((anchor.list, anchor.seq), (after.head.list, 0));
+
+    assert!(refused_plain(&node, &captured, "sealing_key_changed"));
+    pair_browser(&node, &owner, BROWSER_USER, device_trust::DeviceRole::Owner);
+    assert!(refused_plain(&node, &captured, "sealing_key_changed"));
+    // Sealed to the new key but with the freshness value from before.
+    let current = device_trust_now(&node);
+    let old_rn = browser_request_with(
+        &node,
+        before.rn,
+        &current.sealing,
+        &owner,
+        "events.list",
+        &request_id(60),
+        &json!({}),
+    );
+    let reply = route_sealed(&node, &old_rn);
+    assert_eq!(reply["code"], "stale");
+    assert_eq!(reply["rn"], device_trust::wire::b64(&current.rn));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Once a reset has emptied the stored list, the old list is not served
+/// from memory: when the new anchor cannot be written, the reset fails and
+/// every remote device stays refused until a reset succeeds.
+#[cfg(unix)]
+#[test]
+fn a_reset_whose_anchor_cannot_be_written_leaves_remote_devices_refused() {
+    let (node, dir, db) = linked_with_db("devices-reset-fails", None);
+    let owner = browser_key(59);
+    pair_browser(&node, &owner, BROWSER_USER, device_trust::DeviceRole::Owner);
+    let request = browser_request(&node, &owner, "events.list", &request_id(70), &json!({}));
+    let relay = relay_apply(
+        &node,
+        70,
+        device_trust::Target::Revoke {
+            public: public_of(&owner),
+        },
+    );
+    let anchor = dir.join(devices::ANCHOR_FILE);
+    fs::remove_file(&anchor).unwrap();
+    fs::create_dir(&anchor).unwrap();
+
+    let refused_everywhere = |node: &CloudNode| {
+        assert_eq!(node.report().unwrap().devices["problem"], "unavailable");
+        assert!(refused_plain(node, &request, "device_list_unavailable"));
+        assert!(refused_plain(node, &relay, "device_list_unavailable"));
+        assert!(node
+            .with_devices(|devices, link, now, at| devices.proof(link, now, at))
+            .unwrap()
+            .is_none());
+        assert!(node
+            .with_devices(|devices, link, now, at| {
+                devices.pair_code(link, None, device_trust::DeviceKind::Browser, now, at)
+            })
+            .unwrap()
+            .is_err());
+        let listed = node
+            .with_devices(|devices, link, now, at| devices.local_list(link, now, at))
+            .unwrap();
+        assert_eq!(listed["problem"], "unavailable");
+        assert_eq!(listed["devices"], json!([]));
+    };
+
+    assert!(reset_list(&node).is_err());
+    assert_eq!(stored_entries(&db), 0, "the database step was made");
+    refused_everywhere(&node);
+
+    // A reset without a usable stored state fails the same way.
+    db.lock()
+        .unwrap()
+        .execute("DELETE FROM device_trust_state", [])
+        .unwrap();
+    assert!(reset_list(&node).is_err());
+    refused_everywhere(&node);
+
+    // Once the anchor can be written, a reset brings back an empty list.
+    fs::remove_dir(&anchor).unwrap();
+    assert_eq!(reset_list(&node).unwrap()["seq"], 0);
+    assert_eq!(
+        node.report().unwrap().devices,
+        json!({"count": 0, "owners": 0, "problem": null})
+    );
+    assert_eq!(read_anchor_file(&dir).seq, 0);
+    let request = browser_request(&node, &owner, "events.list", &request_id(71), &json!({}));
+    assert_eq!(route_sealed(&node, &request)["code"], "device_not_approved");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A local admin raises and lowers roles and revokes devices, by device id
+/// or (for a key never on the list) by key.
+#[test]
+fn a_local_admin_changes_roles_and_revokes_approved_devices() {
+    let (node, dir, _db) = linked_with_db("devices-local-admin", None);
+    let owner = browser_key(60);
+    pair_browser(&node, &owner, BROWSER_USER, device_trust::DeviceRole::Owner);
+    let viewer = browser_key(61);
+    pair_browser(
+        &node,
+        &viewer,
+        BROWSER_USER,
+        device_trust::DeviceRole::Viewer,
+    );
+    let viewer_id = device_trust::device_id(&public_of(&viewer));
+    let set_role = |params: Value| {
+        node.with_devices(|devices, link, now, at| {
+            devices.set_role(link, params.as_object().unwrap(), now, at)
+        })
+        .unwrap()
+    };
+    let revoke = |params: Value| {
+        node.with_devices(|devices, link, now, at| {
+            devices.revoke(link, params.as_object().unwrap(), now, at)
+        })
+        .unwrap()
+    };
+
+    let request = browser_request(
+        &node,
+        &viewer,
+        "camera.update",
+        &request_id(80),
+        &json!({"id": "cam-1"}),
+    );
+    assert_eq!(route_sealed(&node, &request)["code"], "not_allowed");
+    assert_eq!(
+        set_role(json!({"device_id": viewer_id, "role": "admin"})).unwrap(),
+        json!({"result": "accept", "device_id": viewer_id, "role": "admin"})
+    );
+    let request = browser_request(
+        &node,
+        &viewer,
+        "camera.update",
+        &request_id(81),
+        &json!({"id": "cam-1"}),
+    );
+    assert!(is_handled(&node.route_portal_request(&request)));
+    assert_eq!(
+        set_role(json!({"device_id": viewer_id, "role": "admin"})).unwrap()["result"],
+        "no_change"
+    );
+    assert!(set_role(json!({"device_id": viewer_id, "role": "root"})).is_err());
+    assert!(set_role(json!({"device_id": "no-such-device", "role": "viewer"})).is_err());
+
+    assert_eq!(
+        revoke(json!({"device_id": viewer_id})).unwrap(),
+        json!({"result": "accept", "device_id": viewer_id})
+    );
+    let request = browser_request(&node, &viewer, "events.list", &request_id(82), &json!({}));
+    assert_eq!(route_sealed(&node, &request)["code"], "device_not_approved");
+
+    let never = browser_key(62);
+    let never_id = device_trust::device_id(&public_of(&never));
+    assert_eq!(
+        revoke(json!({"pub": device_trust::wire::b64(&public_of(&never))})).unwrap(),
+        json!({"result": "accept", "device_id": never_id})
+    );
+    assert!(revoke(json!({"pub": "not a key"})).is_err());
+    let request = pairing_request(
+        &node,
+        &never,
+        BROWSER_USER,
+        device_trust::DeviceRole::Viewer,
+        &request_id(83),
+    );
+    assert_eq!(route_sealed(&node, &request)["code"], "tombstoned");
+    let listed = node
+        .with_devices(|devices, link, now, at| devices.local_list(link, now, at))
+        .unwrap();
+    assert_eq!(listed["devices"].as_array().unwrap().len(), 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Every change to the list is audited as who made it: a pairing and a
+/// device's own change as that portal user and device, the relay's change
+/// as the portal, and a list found rolled back as the recorder itself.
 #[tokio::test]
-async fn a_sealed_official_plugin_request_carries_the_relays_requester_never_the_browsers() {
-    let node_id = "6ba7b812-9dad-11d1-80b4-00c04fd430c8";
-    let user = "2b9e4c1a-6f0d-4a52-9d3e-7c1b0a8f5e21";
-    let viewer = json!({"id": user, "tenant_id": TENANT, "role": "viewer"});
-    let admin = json!({"id": user, "tenant_id": TENANT, "role": "admin"});
-    for method in [
-        "plugins.official.list",
-        "plugins.official.check_update",
-        "plugins.official.run",
-        "plugins.official.job",
-        "plugins.official.cancel",
-    ] {
-        for (requester, expected) in [
-            (Some(viewer.clone()), viewer.clone()),
-            (None, Value::Null),
-            (Some(admin.clone()), admin.clone()),
-        ] {
-            let (endpoint, _captured, server) = serve_scripted(vec![
-                (
-                    201,
-                    Some(json!({
-                        "protocol_version": 1, "audience": NODE_AUDIENCE, "operation": CONFIG_RESULT_OPERATION,
-                        "expires_at": "2099-01-01T00:01:00+00:00", "challenge": "server-one-time-challenge"
-                    })),
-                ),
-                (204, None),
-            ]);
-            let dir = temp_dir("sealed-official");
-            let mut node = CloudNode::open(dir.clone()).unwrap();
-            node.install_linked_for_test(&endpoint, TENANT, node_id, 3)
-                .unwrap();
-            let node_public = sealed::node_public_key(&node.lock().unwrap().key);
-            let reply_key =
-                curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped([21u8; 32])
-                    .to_bytes();
-            let request_id = "feedfacefeedfacefeedfacefeedface";
-            let envelope = sealed::seal_request_with(
-                [22u8; 32],
-                [23u8; 12],
-                node_public,
-                node_id,
-                method,
-                &json!({
-                    "id": request_id,
-                    "exp": OffsetDateTime::now_utc().unix_timestamp() + 60,
-                    "reply_key": URL_SAFE_NO_PAD.encode(reply_key),
-                    "params": {
-                        "plugin": "nw.motion", "action": "install", "job": "j1",
-                        "_portal_viewer": {"id": user, "tenant_id": TENANT, "role": "owner"}
-                    }
-                }),
-            );
-            let seen = StdArc::new(StdMutex::new(Vec::new()));
-            let record = StdArc::clone(&seen);
-            let handler: RemoteConfigHandler = Arc::new(move |method, params, was_sealed| {
-                record.lock().unwrap().push((method, params, was_sealed));
-                Box::pin(async { Ok(json!({})) })
-            });
+async fn changes_to_the_device_list_are_audited_as_who_made_them() {
+    let audit_db: SharedDb = StdArc::new(StdMutex::new(
+        crate::db::connection::open_in_memory().unwrap(),
+    ));
+    let audit = StdArc::new(crate::audit::AuditLog::new(StdArc::clone(&audit_db)));
+    let (node, dir, _db) = linked_with_db("devices-audit", Some(StdArc::clone(&audit)));
+    let owner = browser_key(63);
+    let owner_id = device_trust::device_id(&public_of(&owner));
+    pair_browser(&node, &owner, BROWSER_USER, device_trust::DeviceRole::Owner);
+    let viewer = browser_key(64);
+    let viewer_id = device_trust::device_id(&public_of(&viewer));
+    pair_browser(
+        &node,
+        &viewer,
+        BROWSER_USER,
+        device_trust::DeviceRole::Viewer,
+    );
+    let now = system_secs();
+    let raise = signed_op(
+        &node,
+        &owner,
+        90,
+        now - 60,
+        now + 600,
+        device_trust::Target::SetRole {
+            public: public_of(&viewer),
+            role: device_trust::DeviceRole::Admin,
+        },
+    );
+    let request = browser_request(
+        &node,
+        &owner,
+        "devices.apply",
+        &request_id(90),
+        &json!({"ops": [raise.to_json()]}),
+    );
+    assert_eq!(route_sealed(&node, &request)["ok"], true);
+    let relay = relay_apply(
+        &node,
+        91,
+        device_trust::Target::Revoke {
+            public: public_of(&viewer),
+        },
+    );
+    assert!(matches!(
+        node.route_portal_request(&relay),
+        devices::Routed::Done(Ok(_))
+    ));
+    // A database put back without the list the anchor names.
+    let restored: SharedDb = StdArc::new(StdMutex::new(
+        crate::db::connection::open_in_memory().unwrap(),
+    ));
+    node.attach_devices(restored, Some(StdArc::clone(&audit)))
+        .unwrap();
+    audit.flush().await;
 
-            run_remote_request(
-                node.shared(),
-                handler,
-                RemoteConfigRequest {
-                    request_id: "a".repeat(32),
-                    requester,
-                    method: method.into(),
-                    params: json!({"sealed": envelope}),
-                },
+    let mut entries = crate::audit::store::list(
+        &audit_db.lock().unwrap(),
+        &crate::audit::store::Filter {
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    entries.reverse();
+    type Seen = (String, String, String, String, Value);
+    let seen: Vec<Seen> = entries
+        .into_iter()
+        .map(|entry| {
+            (
+                entry.action,
+                entry.actor,
+                entry.source,
+                entry.target,
+                serde_json::from_str(&entry.details).unwrap(),
             )
-            .await;
-            server.join().unwrap();
+        })
+        .collect();
+    let portal_user = format!("portal:{BROWSER_USER}");
+    let expected: Vec<Seen> = vec![
+        (
+            "device_added".to_owned(),
+            portal_user.clone(),
+            format!("cloud:{owner_id}"),
+            owner_id.clone(),
+            json!({"by": "local"}),
+        ),
+        (
+            "device_added".to_owned(),
+            portal_user.clone(),
+            format!("cloud:{viewer_id}"),
+            viewer_id.clone(),
+            json!({"by": "local"}),
+        ),
+        (
+            "device_role_changed".to_owned(),
+            portal_user,
+            format!("cloud:{owner_id}"),
+            viewer_id.clone(),
+            json!({"by": "device", "from": "viewer", "to": "admin"}),
+        ),
+        (
+            "device_revoked".to_owned(),
+            "portal".to_owned(),
+            "cloud".to_owned(),
+            viewer_id,
+            json!({"by": "relay"}),
+        ),
+        (
+            "device_list_rolled_back".to_owned(),
+            "system".to_owned(),
+            String::new(),
+            NODE.to_owned(),
+            json!({"stored_seq": null, "anchor_seq": 4}),
+        ),
+    ];
+    assert_eq!(seen, expected);
+    fs::remove_dir_all(dir).unwrap();
+}
 
-            let seen = seen.lock().unwrap();
-            assert_eq!(seen.len(), 1, "{method}");
-            assert_eq!(seen[0].0, method);
-            assert!(seen[0].2, "{method} arrived sealed");
-            assert_eq!(seen[0].1["_portal_viewer"], expected, "{method}");
-            assert_eq!(seen[0].1["plugin"], "nw.motion");
-            assert_eq!(seen[0].1["action"], "install");
-            assert_eq!(seen[0].1["job"], "j1");
-            fs::remove_dir_all(dir).unwrap();
-        }
+/// What the logs are given while pairing: the reason a pairing was
+/// refused, never the code, its QR address or a MAC.
+#[derive(Clone, Default)]
+struct CapturedLog(StdArc<StdMutex<Vec<u8>>>);
+
+impl Write for CapturedLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
     }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Every `devices.pair` refused before its MAC matched gets the same sealed
+/// answer, so a key not on the list cannot learn whether an admin is
+/// pairing; tries are counted as before; the reason is in the recorder's
+/// log, and the pairing code, its QR address and the MACs never are.
+#[test]
+fn every_pairing_refusal_gets_one_answer_and_the_code_is_never_logged() {
+    let log = CapturedLog::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .finish();
+    let secrets = tracing::subscriber::with_default(subscriber, || {
+        let (node, dir, _db) = linked_with_db("devices-pairing-refusals", None);
+        let browser = browser_key(65);
+        let other = browser_key(66);
+        let new_code = || {
+            node.with_devices(|devices, link, now, at| {
+                devices.pair_code(link, None, device_trust::DeviceKind::Browser, now, at)
+            })
+            .unwrap()
+            .unwrap()
+        };
+        let shown = new_code();
+        let code = shown["code"].as_str().unwrap().to_owned();
+        let secret = device_trust::PairingSecret::parse(&code).unwrap();
+        let wrong = device_trust::PairingSecret::from_bytes([0x11; 10]);
+        let good = pairing_params(&node, &secret, public_of(&browser), BROWSER_USER, TENANT);
+        let mut claims_role = good.clone();
+        claims_role["role"] = json!("owner");
+        let mut n = 100;
+        let mut send = |signer: &SigningKey, p: &Value| {
+            n += 1;
+            let request = browser_request(&node, signer, "devices.pair", &request_id(n), p);
+            route_sealed(&node, &request)
+        };
+        let failures = || {
+            node.with_devices(|devices, link, now, at| devices.local_list(link, now, at))
+                .unwrap()["pairing"]["failures"]
+                .clone()
+        };
+        let mut refusals = vec![
+            // A MAC under another code: one try.
+            send(
+                &browser,
+                &pairing_params(&node, &wrong, public_of(&browser), BROWSER_USER, TENANT),
+            ),
+            // Another organisation, another signer, a bad user id, a role
+            // claimed: no try.
+            send(
+                &browser,
+                &pairing_params(
+                    &node,
+                    &secret,
+                    public_of(&browser),
+                    BROWSER_USER,
+                    "another-tenant",
+                ),
+            ),
+            send(&other, &good),
+            send(
+                &browser,
+                &pairing_params(&node, &secret, public_of(&browser), "user:owner", TENANT),
+            ),
+            send(&browser, &claims_role),
+        ];
+        assert_eq!(failures(), 1, "only a wrong MAC uses a try");
+        // Four more wrong MACs end the code; then there is none.
+        for _ in 0..4 {
+            refusals.push(send(
+                &browser,
+                &pairing_params(&node, &wrong, public_of(&browser), BROWSER_USER, TENANT),
+            ));
+        }
+        assert_eq!(failures(), Value::Null, "the code has ended");
+        refusals.push(send(&browser, &good));
+        // A code that has expired.
+        let expired_code = new_code();
+        let expired_secret =
+            device_trust::PairingSecret::parse(expired_code["code"].as_str().unwrap()).unwrap();
+        let later = Duration::from_secs(11 * 60);
+        let proof = device_trust_later(&node, 0, later);
+        let expired = browser_request_with(
+            &node,
+            proof.rn,
+            &proof.sealing,
+            &browser,
+            "devices.pair",
+            &request_id(200),
+            &pairing_params(
+                &node,
+                &expired_secret,
+                public_of(&browser),
+                BROWSER_USER,
+                TENANT,
+            ),
+        );
+        match route_later(&node, &expired, 0, later) {
+            devices::Routed::Done(Ok(answer)) => {
+                refusals.push(open_browser_reply(&expired, &answer))
+            }
+            _ => panic!("the expired code was not answered sealed"),
+        }
+
+        for reply in &refusals {
+            assert_eq!(reply["ok"], false, "{reply:?}");
+            assert_eq!(reply["code"], device_trust::PAIRING_REFUSED, "{reply:?}");
+            assert_eq!(reply["error"], "The pairing request was refused");
+            assert!(reply.get("rn").is_none());
+        }
+        assert_eq!(refusals.len(), 11);
+
+        // With a current code, the same browser pairs.
+        let last = new_code();
+        let last_secret =
+            device_trust::PairingSecret::parse(last["code"].as_str().unwrap()).unwrap();
+        let last_params = pairing_params(
+            &node,
+            &last_secret,
+            public_of(&browser),
+            BROWSER_USER,
+            TENANT,
+        );
+        let paired = send(&browser, &last_params);
+        assert_eq!(paired["ok"], true, "{paired:?}");
+        fs::remove_dir_all(dir).unwrap();
+
+        let mut secrets = Vec::new();
+        for shown in [&shown, &expired_code, &last] {
+            let code = shown["code"].as_str().unwrap().to_owned();
+            secrets.push(code.replace('-', ""));
+            secrets.push(shown["qr_url"].as_str().unwrap().to_owned());
+            secrets.push(code);
+        }
+        for p in [&good, &last_params] {
+            secrets.push(p["mac"].as_str().unwrap().to_owned());
+        }
+        secrets
+    });
+    let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    for reason in [
+        "wrong_mac",
+        "wrong_tenant",
+        "wrong_signer",
+        "bad_device",
+        "malformed",
+        "too_many_failures",
+        "no_code",
+        "expired",
+    ] {
+        assert!(
+            logged.contains(&format!("reason=\"{reason}\""))
+                || logged.contains(&format!("reason={reason}")),
+            "{reason} is not logged"
+        );
+    }
+    for secret in secrets {
+        assert!(!logged.contains(&secret), "logged: {secret}");
+    }
+}
+
+/// The device rules follow this computer's own clock: moving the
+/// cloud-corrected clock by nearly two days either way changes no grant's
+/// `iat` or `exp` check, no device's expiry, and no time the list records.
+#[test]
+fn device_rules_follow_this_computers_clock_whatever_the_cloud_says() {
+    let (node, dir, db) = linked_with_db("devices-local-clock", None);
+    let owner = browser_key(67);
+    pair_browser(&node, &owner, BROWSER_USER, device_trust::DeviceRole::Owner);
+    let clock = node.clock();
+    let nearly_two_days = TimeDuration::hours(48) - TimeDuration::minutes(1);
+    for (n, shift) in [nearly_two_days, -nearly_two_days, TimeDuration::ZERO]
+        .into_iter()
+        .enumerate()
+    {
+        let local_time = clock.system_now();
+        let server = (local_time + shift)
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        clock.observe_server_time(&server, local_time, local_time);
+        let applied = clock.now() - clock.system_now();
+        assert!(
+            (applied - shift).abs() < TimeDuration::seconds(1),
+            "{n}: the cloud's clock is {applied} off"
+        );
+
+        let local = system_secs();
+        let given = node.with_devices(|_, _, now, _| now).unwrap();
+        assert!(
+            given.abs_diff(local) <= 5,
+            "{n}: {given} given, {local} here"
+        );
+        let seed = 70 + u8::try_from(n).unwrap() * 3;
+        let expiring = browser_key(seed + 2);
+        let ops = [
+            // Issued more than a day ahead of this computer's clock.
+            signed_op(
+                &node,
+                &owner,
+                seed,
+                local + DAY_SECS + 3600,
+                local + DAY_SECS + 7200,
+                add_browser(
+                    public_of(&browser_key(seed)),
+                    device_trust::DeviceRole::Viewer,
+                    None,
+                ),
+            ),
+            // Expired by this computer's clock.
+            signed_op(
+                &node,
+                &owner,
+                seed + 1,
+                local - 7200,
+                local - 60,
+                add_browser(
+                    public_of(&browser_key(seed + 1)),
+                    device_trust::DeviceRole::Viewer,
+                    None,
+                ),
+            ),
+            // Valid now, for a browser approved for an hour.
+            signed_op(
+                &node,
+                &owner,
+                seed + 2,
+                local - 60,
+                local + 600,
+                add_browser(
+                    public_of(&expiring),
+                    device_trust::DeviceRole::Viewer,
+                    Some(local + 3600),
+                ),
+            ),
+        ];
+        let results = node
+            .with_devices(|devices, link, now, at| {
+                ops.iter()
+                    .map(|op| devices.apply_signed_for_test(link, op, now, at))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert_eq!(results, ["future_iat", "expired", "accept"], "{n}");
+
+        // The browser approved for an hour is served and counted.
+        let request = browser_request(
+            &node,
+            &expiring,
+            "events.list",
+            &request_id(300 + n as u64),
+            &json!({}),
+        );
+        assert!(is_handled(&node.route_portal_request(&request)), "{n}");
+        assert_eq!(node.report().unwrap().devices["count"], 2 + n, "{n}");
+
+        // The entry, the head and the sealing key carry this computer's time.
+        let applied_at: i64 = db
+            .lock()
+            .unwrap()
+            .query_row("SELECT MAX(applied_at) FROM device_log", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(
+            u64::try_from(applied_at).unwrap().abs_diff(local) <= 5,
+            "{n}"
+        );
+        let proof = device_trust_now(&node);
+        assert!(proof.head.signed_at.abs_diff(local) <= 5, "{n}");
+        assert!(proof.sealing.not_before.abs_diff(local) <= 120, "{n}");
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -3361,10 +4738,10 @@ async fn the_scheduler_runs_the_portals_thumbnail_settings_diagnostics_and_direc
                 .collect()
         })
     });
-    let methods = StdArc::new(StdMutex::new(Vec::<(String, bool)>::new()));
+    let methods = StdArc::new(StdMutex::new(Vec::<String>::new()));
     let handled = StdArc::clone(&methods);
-    let remote: RemoteConfigHandler = Arc::new(move |method, _params, sealed| {
-        handled.lock().unwrap().push((method, sealed));
+    let remote: RemoteConfigHandler = Arc::new(move |method, _params, _actor| {
+        handled.lock().unwrap().push(method);
         Box::pin(async { Ok(json!({"applied": true})) })
     });
     let diagnostics: DiagnosticsSource = Arc::new(|| Box::pin(async { json!({"cpu": 1}) }));
@@ -3395,10 +4772,8 @@ async fn the_scheduler_runs_the_portals_thumbnail_settings_diagnostics_and_direc
     handle.shutdown().await;
 
     assert_eq!(photographed.lock().unwrap()[0], ["cam-a"]);
-    assert_eq!(
-        *methods.lock().unwrap(),
-        [("settings.get".to_owned(), false)]
-    );
+    // An unsealed request never reaches the handler; it is answered refused.
+    assert!(methods.lock().unwrap().is_empty());
     assert!(batches.load(std::sync::atomic::Ordering::SeqCst) >= 1);
     let seen = seen.lock().unwrap();
     let result = seen
@@ -3406,6 +4781,8 @@ async fn the_scheduler_runs_the_portals_thumbnail_settings_diagnostics_and_direc
         .find(|(path, _)| path.contains("config-results"))
         .unwrap();
     assert_eq!(result.1["request_id"], "0123456789abcdef0123456789abcdef");
+    assert_eq!(result.1["ok"], false);
+    assert_eq!(result.1["error"], "sealed_required");
     // The second diagnostics report carried a snapshot; the first did not.
     let reports: Vec<_> = seen
         .iter()

@@ -214,6 +214,38 @@ pub fn apply_migrations(conn: &rusqlite::Connection) -> anyhow::Result<()> {
          INSERT OR IGNORE INTO schema_version VALUES (13);",
     )
     .context("Failed to apply DB migrations v13")?;
+
+    // ── Schema version 14: approved devices ──────────────────────────
+    // The cloud link's list of devices approved for web-portal requests
+    // (`cloud::link::devices`): a hash-chained log of changes, append-only
+    // (a trigger refuses every UPDATE; rows are only deleted when the link
+    // ends or a local admin resets the list), and one row of state per
+    // link: the list instance and the highest sealing-key generation used.
+    // Older versions open the database unchanged and leave both unused.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS device_log (
+             node_id    TEXT    NOT NULL,
+             list_id    BLOB    NOT NULL,
+             seq        INTEGER NOT NULL,
+             origin     INTEGER NOT NULL,
+             o          TEXT    NOT NULL,
+             sig        BLOB    NOT NULL,
+             entry_hash BLOB    NOT NULL,
+             applied_at INTEGER NOT NULL,
+             PRIMARY KEY (node_id, list_id, seq)
+         );
+         CREATE TRIGGER IF NOT EXISTS device_log_append_only BEFORE UPDATE ON device_log
+             BEGIN SELECT RAISE(ABORT, 'the device log is append-only'); END;
+         CREATE TABLE IF NOT EXISTS device_trust_state (
+             node_id             TEXT    PRIMARY KEY,
+             list_id             BLOB    NOT NULL,
+             highest_sealing_gen INTEGER NOT NULL DEFAULT 0,
+             highest_time        INTEGER NOT NULL DEFAULT 0,
+             created_at          INTEGER NOT NULL
+         );
+         INSERT OR IGNORE INTO schema_version VALUES (14);",
+    )
+    .context("Failed to apply DB migrations v14")?;
     Ok(())
 }
 
@@ -271,7 +303,88 @@ mod tests {
         let version: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
+    }
+
+    #[test]
+    fn device_tables_are_added_to_an_existing_database_and_the_log_is_append_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        apply_migrations(&conn).unwrap();
+        // A database from the version before: no device tables.
+        conn.execute_batch(
+            "DROP TABLE device_log;
+             DROP TABLE device_trust_state;
+             DELETE FROM schema_version WHERE version = 14;
+             INSERT INTO events (ts, event_type) VALUES (1, 'motion');",
+        )
+        .unwrap();
+        apply_migrations(&conn).unwrap();
+        apply_migrations(&conn).unwrap();
+        for column in [
+            "node_id",
+            "list_id",
+            "seq",
+            "origin",
+            "o",
+            "sig",
+            "entry_hash",
+            "applied_at",
+        ] {
+            assert!(has_column(&conn, "device_log", column), "{column}");
+        }
+        for column in ["node_id", "list_id", "highest_sealing_gen", "highest_time"] {
+            assert!(has_column(&conn, "device_trust_state", column), "{column}");
+        }
+        let events: i64 = conn
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(events, 1, "existing rows are kept");
+        let version: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 14);
+
+        conn.execute(
+            "INSERT INTO device_log (node_id, list_id, seq, origin, o, sig, entry_hash, applied_at)
+             VALUES ('n', x'00', 1, 3, '{}', x'', x'01', 5)",
+            [],
+        )
+        .unwrap();
+        let refused = conn.execute("UPDATE device_log SET o = '{\"x\":1}'", []);
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("the device log is append-only"),
+            "entries cannot be edited"
+        );
+        // The same seq of the same list cannot be stored twice.
+        assert!(conn
+            .execute(
+                "INSERT INTO device_log (node_id, list_id, seq, origin, o, sig, entry_hash, applied_at)
+                 VALUES ('n', x'00', 1, 3, '{}', x'', x'02', 6)",
+                [],
+            )
+            .is_err());
+        // Ending the link removes the rows.
+        conn.execute("DELETE FROM device_log WHERE node_id = 'n'", [])
+            .unwrap();
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM device_log", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+        // The state row is updated in place (the highest sealing-key
+        // generation only goes up).
+        conn.execute(
+            "INSERT INTO device_trust_state (node_id, list_id, created_at) VALUES ('n', x'00', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE device_trust_state SET highest_sealing_gen = 3 WHERE node_id = 'n'",
+            [],
+        )
+        .unwrap();
     }
 
     #[test]

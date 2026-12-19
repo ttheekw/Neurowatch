@@ -1,5 +1,5 @@
 {
-  "description": "Signed configuration pull proof with device_trust {rn, sealing, head}. signature = Ed25519(IK, the proof without signature, as compact JSON with keys in byte order). The relay keeps device_trust and hands it to browsers; browsers check both statements against the identity key they paired with. head.list is the list id operations must name. protocol_version stays 1: it is the link protocol's number, and the signature covers device_trust.",
+  "description": "Signed configuration pull proof with device_trust {rn, sealing, head}. signature = Ed25519(IK, the proof without signature, as compact JSON with keys in byte order). The relay keeps device_trust and hands it to browsers; browsers check both statements against the identity key they paired with. head.list is the list id operations must name. protocol_version stays 1: it is the link protocol's number, and the signature covers device_trust. Each negative's signature fails; each refused proof is signed correctly but must still be refused with its error (missing_device_trust: no device_trust at all).",
   "ik_public": "_RckOFqgx1tk-3jNYC-h2ZH96_drE8WO1wLqyDXp9hg",
   "list_id": "HBwcHBwcHBwcHBwcHBwcHA",
   "min_gen": 3,
@@ -136,5 +136,22 @@
     "signature": "MTlx86PAi4rOKylTpM69WlIhFBlzlH_gVBZqNIJWgI46sOKMm0EVxqQefPVd1MzIDJjtikLGxx_gfP7tm_T5Ag",
     "tenant_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7"
   },
+  "refused": [
+    {
+      "error": "missing_device_trust",
+      "name": "signed_without_device_trust",
+      "proof": {
+        "audience": "neurowatch-cloud-node",
+        "auth_epoch": 1,
+        "challenge": "Y29uZmlnLXB1bGwtY2hhbGxlbmdl",
+        "expires_at": "2026-09-21T14:14:20Z",
+        "issued_at": "2026-09-21T14:13:20Z",
+        "node_id": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+        "protocol_version": 1,
+        "signature": "iMvQAQL23EC81q8e91iipJvo8dZqbU0KsWLSk3pn_w8-EvC4o7uMAuaVlgsCFSlKvVL0tgQmmSRurgRKOkhCAQ",
+        "tenant_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+      }
+    }
+  ],
   "signed_text": "{\"audience\":\"neurowatch-cloud-node\",\"auth_epoch\":1,\"challenge\":\"Y29uZmlnLXB1bGwtY2hhbGxlbmdl\",\"device_trust\":{\"head\":{\"head\":\"r7liQSjWFBt6ww2MPG0K35oHqfTMTuhmYg19iCQRUSg\",\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"seq\":1,\"sig\":\"bZSe7zi0KXiwoOAiZttMKcGSC-1NBzOH57-CHtSqr9BDVoexbu4kViK0bQBBVCT2RcxMD7_jsdNJzD_D8DenCQ\",\"signed_at\":1790000000},\"rn\":\"BwcHBwcHBwcHBwcHBwcHBw\",\"sealing\":{\"gen\":3,\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"not_after\":1797776000,\"not_before\":1790000000,\"seal_pub\":\"e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM\",\"sig\":\"iTwwUOghHE5wa3rgzf8zrmFgnhS579oZVSdExfWvFi-pd-9BNAWfyGDmHfxQUZQcsxeuS5iZKRzMJhbQ2jS5DA\",\"v\":1}},\"expires_at\":\"2026-09-21T14:14:20Z\",\"issued_at\":\"2026-09-21T14:13:20Z\",\"node_id\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"protocol_version\":1,\"tenant_id\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\"}"
 }

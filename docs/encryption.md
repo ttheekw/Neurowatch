@@ -48,7 +48,7 @@ on your computer, and how each of those files is protected. In short:
 | Desktop app and tray to the recorder, Windows | No (stays on this computer) | `127.0.0.1`; every request needs your local connection token. |
 | Live pictures for the video wall | Not a network connection | Shared memory on the same computer. |
 | Recorder to NeuroWatch Cloud | Yes (TLS) | Outgoing only; release builds connect only to `neurowatch.app`. NeuroWatch Cloud can read what the recorder reports. |
-| Camera addresses and passwords entered in the web portal | Yes, browser to recorder | Encrypted for the recorder inside the TLS connection; the cloud passes them on. See the limit under [NeuroWatch Cloud](#neurowatch-cloud). |
+| Requests from the web portal (settings, cameras with their addresses and passwords, events, plugins) | Yes, browser to recorder | Signed by an approved browser or phone and encrypted for the recorder inside the TLS connection; the cloud passes them on. See the limit under [NeuroWatch Cloud](#neurowatch-cloud). |
 | Live video, playback and Talk in the web portal | Yes (WebRTC) | Not end to end: it passes through NeuroWatch Cloud's media server, which can read it. |
 | Clips exported from the web portal | Yes (HTTPS) | Uploaded to cloud storage for download. |
 | Cloud Backup | Yes (TLS 1.3) | Footage is encrypted on the recorder before it is sent, to the public key NeuroWatch Cloud gives the recorder; the backup server stores only encrypted footage. Not end to end: see [NeuroWatch Cloud](#neurowatch-cloud). |
@@ -180,34 +180,84 @@ nothing.
     points and free space;
   - event notices for email alerts (see
     [Alert channels and email](#alert-channels-and-email));
-  - the settings the portal can read and change without the end-to-end
-    encryption below: the site name, the recorder-wide recording settings
-    (including the recording folder's path), event history retention and the
-    event push port, and the choice of recording drive.
+  - the recorder's current public encryption key, and a statement of its
+    approved device list signed by the recorder (a counter and a hash: no
+    device, user or role);
+  - the removals and role changes NeuroWatch Cloud itself sends (below).
 
   Camera addresses, user names and passwords are not part of any of these.
   What linking sends is also listed under
   [Privacy and responsible use](../README.md#privacy-and-responsible-use).
-- **Camera requests from the web portal are encrypted end to end.** Every
-  request about cameras, events, PTZ, Talk, alert channels and plugins, and any
-  request that carries a stream address, user name or password, is encrypted by
-  your browser for your recorder (ephemeral X25519, HKDF-SHA256, AES-256-GCM),
-  and the recorder encrypts its answer for that browser only. NeuroWatch Cloud
-  passes them on but cannot read them. The recorder refuses such a request if
-  it arrives unencrypted, if it has expired (a request is valid for at most 5
-  minutes), or if it has already received the same request. It never sends a stored camera password back to
-  the portal.
+- **The web portal's settings, camera management, event and plugin requests
+  are encrypted end to end, and served only for approved browsers and
+  phones.** These requests (settings and alert channels, cameras and PTZ,
+  events, plugins, and the approved devices themselves) are signed with your
+  browser's own device key (Ed25519) and encrypted by your browser for your
+  recorder (ephemeral X25519, HKDF-SHA256, AES-256-GCM); the recorder encrypts
+  its answer for that browser only. NeuroWatch Cloud passes them on but cannot
+  read them. Live viewing, playback, Talk, clip exports, diagnostics and
+  thumbnails are not covered by this approval yet. The recorder refuses a
+  request that arrives unencrypted, that is not signed by a browser or phone on
+  its own list of approved devices, that the device's role does not allow,
+  that is not fresh, or that it has already received. For freshness the
+  recorder checks that a request's `exp` is at most 300 seconds after its
+  `iat` and that it carries a current freshness value (the value changes every
+  2 minutes, and a value stays acceptable for a short while after it is
+  replaced); it does not compare `exp` with a clock. Who asks, and with which
+  role, comes from the recorder's list, never from NeuroWatch Cloud or the
+  request. The recorder never sends a stored camera password back to the
+  portal.
 
-  This protects your camera details from a cloud that passes messages on
-  without tampering with them. It has limits: the encryption runs in the portal
-  page your browser loads from NeuroWatch Cloud, the browser gets the
-  recorder's public key from NeuroWatch Cloud, and the recorder accepts any
-  encrypted request that reaches it over its own signed connection. A
-  compromised portal could therefore serve a page that reads what you type,
-  give your browser a different key, or send new requests of the allowed kinds.
-  It would still not receive the camera passwords stored on the recorder:
-  answers never include them, and pointing a camera at a different address
-  from the portal needs its user name and password entered again.
+  **Approving a browser or phone.** A local administrator makes a pairing code
+  at the recorder (the `cloud.devices.pair_code` method of the local
+  connection). A code is valid for 10 minutes and for one device, and five
+  wrong tries end it. The browser proves it knows the code; the recorder adds
+  the browser's key to its list with the code's role (owner, admin or viewer;
+  without a choice, the first device is an owner and later ones viewers) and
+  answers with proof that it knows the same code (a keyed hash under the code,
+  HMAC-SHA256), together with its encryption key and the statement of its
+  list, both signed with its identity key. So the browser learns the
+  recorder's keys from the recorder rather than from NeuroWatch Cloud. Every
+  pairing the recorder refuses before the code matches gets the same answer,
+  whatever the reason, so a browser without the code cannot tell whether one
+  is active; the reason is only in the recorder's own log, which never shows
+  the code. The recorder's fingerprint
+  (`XXXXX-XXXXX-XXXXX-XXXXX`) is shown with the code and in its link status.
+  Owners can then add, remove and change devices from the portal, each change
+  signed by their own device; a local administrator can do the same at the
+  recorder (`cloud.devices.list`, `revoke`, `set_role`). NeuroWatch Cloud
+  itself can remove a browser or phone or lower its role (for example when its
+  user leaves the organisation), but cannot add one or raise a role.
+
+  **The list belongs to the recorder.** It is kept in `neurowatch.db` as a
+  hash chain of its changes, its latest position is also written to
+  `cloud-node/devices.anchor`, and every answer carries a statement of it
+  signed by the recorder, so a browser notices a list that went back. If the
+  database holds less than the anchor (for example, after restoring an older
+  copy), the recorder serves none of these portal requests until a local
+  administrator resets the list (`cloud.devices.reset`); every browser and
+  phone is then paired again. A reset also replaces the recorder's encryption
+  key at once and starts a new freshness value, so a request sent before the
+  reset cannot be used after it, even by a browser paired again. From the
+  moment the reset empties the stored list, the old list is no longer served;
+  if the reset cannot finish, portal requests stay refused until it is made
+  again. Unlinking removes the list, and a new link starts an empty one. The
+  recorder's encryption key (`cloud-node/sealing.key`) is separate from its
+  identity key, which vouches for it; it is replaced every 30 days, on every
+  new link and at every reset. Approvals and their expiry, and the times the
+  list records, follow the recorder computer's own clock, not the time
+  NeuroWatch Cloud reports. Every change to the list is written to the audit
+  log.
+
+  This protects your recorder from a cloud that passes messages on, even one
+  that tampers with them: it cannot read the requests, add a device or make a
+  request a device did not sign. It has a limit: the encryption runs in the
+  portal page your browser loads from NeuroWatch Cloud. A compromised portal
+  could serve a page that reads what you type, or that uses your approved
+  browser's key while the page is open. It would still not receive the camera
+  passwords stored on the recorder: answers never include them, and pointing a
+  camera at a different address from the portal needs its user name and
+  password entered again.
 - **Live video, playback and Talk** in the web portal use WebRTC through
   NeuroWatch Cloud's media server. Each leg (recorder to media server, media
   server to browser) is encrypted, as WebRTC always is, but the video is not
@@ -323,13 +373,13 @@ NeuroWatch keeps its files in a few folders. On Linux, `~/.config/neurowatch`
 | Exported clips (MP4, manifest, signature, drawings file) | Where you save them; portal exports in the local data folder's `exports` until uploaded | No | As above. Signed exports show whether the files changed; they do not hide the video. See [Signed exports](signed-exports.md). |
 | Event pictures (JPEG) | Local data folder, `events` | No | Inside the local data folder, which is owner-only on Linux. |
 | Cloud Backup footage waiting to be sent | Local data folder, `backup-outage` | Yes: encrypted to the camera's backup key before it is kept (file names, times and sizes are not) | Inside the local data folder, which is owner-only on Linux. Footage an earlier version kept there unencrypted is deleted when the recorder starts. |
-| Recording index, events and audit log | Local data folder, `neurowatch.db` | No | Owner-only on Linux. |
+| Recording index, events, audit log and the browsers and phones approved for the web portal | Local data folder, `neurowatch.db` | No | Owner-only on Linux. |
 | Plugin drawings history | Local data folder, `overlays.db` | No | Owner-only on Linux. |
 | Settings (`config.json`) with camera addresses, user names and passwords, the MQTT password, alert tokens and webhook addresses, plugin settings | Settings folder | No (camera passwords are base64-encoded, which anyone can decode) | Owner-only on Linux; on Windows, the access of your profile folder. |
 | Local account passwords | In `config.json` | Stored only as salted PBKDF2-HMAC-SHA256 hashes | As `config.json`. |
 | Two-step sign-in secrets | In `config.json` | Yes: AES-256-GCM, key in `accounts/two-step.key` | See the key files below. |
-| Key files: `accounts/two-step.key`, `export-signing.key`, `cloud-node/node.key`, plugin credentials in `plugins/` | Settings folder | Windows: yes, with DPAPI for your Windows account. Linux: no | Owner-only on Linux, where the recorder refuses a key file that others can read. |
-| Cloud link state (`cloud-node/cloud-state.json`) | Settings folder | No (holds no key) | Owner-only on Linux. |
+| Key files: `accounts/two-step.key`, `export-signing.key`, `cloud-node/node.key`, `cloud-node/sealing.key`, plugin credentials in `plugins/` | Settings folder | Windows: yes, with DPAPI for your Windows account. Linux: no | Owner-only on Linux, where the recorder refuses a key file that others can read. |
+| Cloud link state (`cloud-node/cloud-state.json`) and the approved device list's anchor (`cloud-node/devices.anchor`) | Settings folder | No (holds no key) | Owner-only on Linux. |
 | Local connection token (Windows, or a TCP `NW_IPC_ENDPOINT`) | Local data folder, `ipc-token-…` | No | Owner-only on Linux; on Windows, an access list naming only your account. |
 | Floor plans (your site pictures, not camera pictures) | Settings folder, `floor-plans` | No | Owner-only on Linux. See [Where plans are kept](floor-plans.md#where-plans-are-kept). |
 | Logs | Linux `~/.local/state/neurowatch/logs`, Windows `%LOCALAPPDATA%\Neurowatch\logs`, and the desktop app's log in the local data folder | No | Owner-only on Linux. Logs can contain camera addresses, so check a log before you share it. |
@@ -409,8 +459,7 @@ After turning it on, check that recording keeps up in **≡ → Diagnostics**.
 - **Plain `rtsp://` and `http://` cameras** send video and sign-in details
   unencrypted. NeuroWatch cannot add encryption the camera does not offer.
 - **NeuroWatch Cloud can read what the recorder reports to it** (camera names,
-  status and hardware, diagnostics, thumbnails, event notices and the settings
-  the portal changes without end-to-end encryption). See
+  status and hardware, diagnostics, thumbnails and event notices). See
   [NeuroWatch Cloud](#neurowatch-cloud).
 - **Video in the web portal is not encrypted end to end:** NeuroWatch Cloud's
   media server can read live video.
@@ -420,8 +469,8 @@ After turning it on, check that recording keeps up in **≡ → Diagnostics**.
   it encrypts to is yours, so this is not end-to-end encryption. The backup
   server also sees when each backed-up minute starts and ends, its size, and
   its codec and picture size. See [NeuroWatch Cloud](#neurowatch-cloud).
-- **End-to-end encryption of camera requests relies on the portal page and the
-  recorder key that NeuroWatch Cloud gives your browser.** See the limit under
+- **End-to-end encryption of portal requests relies on the portal page that
+  NeuroWatch Cloud gives your browser.** See the limit under
   [NeuroWatch Cloud](#neurowatch-cloud).
 - **Camera events are encrypted only over a camera's HTTPS ONVIF connection.**
   Events a camera pushes to port 7681 are always plain HTTP; events the

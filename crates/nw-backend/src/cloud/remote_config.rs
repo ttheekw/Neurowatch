@@ -7,6 +7,14 @@
 //! same JSON-RPC methods as the desktop UI, but only an allowlisted subset,
 //! with these extra rules:
 //!
+//! * every request arrives sealed to this recorder and signed by a device on
+//!   its own list of approved devices, so the cloud relays only ciphertext;
+//!   answers are sealed too;
+//! * who asked, and with which role, comes from that list (the link layer
+//!   checks each method's minimum role before a request gets here, and
+//!   [`RemoteConfig::execute_from_portal`] checks it again first), never
+//!   from the relay; what a request changes is audited as that portal user
+//!   and device;
 //! * a recording location is only ever one of this node's drives
 //!   (`storage.select`), never a path from the request (`storage.use_folder`
 //!   is refused);
@@ -15,28 +23,24 @@
 //! * stored camera passwords are never sent back (`has_password` instead), and
 //!   an update that leaves the password out keeps it;
 //! * cloud, playback, viewer and debug settings are not reachable;
-//! * every `camera.*` request, and anything carrying a stream address or
-//!   credentials, must arrive sealed (`cloud::sealed`), so the cloud relays
-//!   only ciphertext; answers to sealed requests are sealed too;
 //! * camera searches (`camera.discovery.*`) stay inside private networks, and
 //!   their answers carry no stream URLs or interface addresses;
-//! * PTZ (`ptz.*`, sealed) takes only each command's own fields and a
-//!   `web-…` owner id, so it shares the desktop's leases and can never force
-//!   another viewer's control to stop;
-//! * `talk.probe` (sealed) only asks whether a camera has a speaker; the
-//!   sound itself arrives over the live view room, never through this relay;
+//! * PTZ (`ptz.*`) takes only each command's own fields and a `web-…` owner
+//!   id, so it shares the desktop's leases and can never force another
+//!   viewer's control to stop;
+//! * `talk.probe` only asks whether a camera has a speaker; the sound itself
+//!   arrives over the live view room, never through this relay;
 //! * event lists say whether a picture was saved (`has_image`), never its file;
-//! * analytics plugins (`plugins.*`, sealed: their addresses are local) are
-//!   managed as on the desktop's Plugins tab;
+//! * analytics plugins (`plugins.*`: their addresses are local) are managed
+//!   as on the desktop's Plugins tab;
 //! * NeuroWatch's own plugins (`plugins.official.list|check_update|run|job|
-//!   cancel`, sealed) are set up only for a portal owner or admin, as the
-//!   relay vouches (`_portal_viewer`, as below), with each method's own
-//!   fields; what they change is audited as that portal user;
-//! * a camera's export watermark choice is changed only by a portal owner or
-//!   admin, as the relay vouches (`_portal_viewer`, from the request's
-//!   `requester`, never from the browser's sealed input); the audit log
-//!   names that portal user. The recorder's own watermark setting
-//!   (`exports`) is not reachable.
+//!   cancel`) are set up only by an owner or admin, as the device list says,
+//!   with each method's own fields; what they change is audited as that
+//!   portal user and device;
+//! * a camera's export watermark choice is changed only by an owner or admin,
+//!   as the device list says; the audit log names that portal user and
+//!   device. The recorder's own watermark setting (`exports`) is not
+//!   reachable.
 
 use std::sync::Arc;
 
@@ -44,6 +48,9 @@ use serde_json::{json, Map, Value};
 use tokio::sync::RwLock;
 
 use crate::app_state::AppState;
+use crate::cloud::link::device_trust::{
+    allowed_for_actor, min_role_for_method, DeviceRole, PortalActor,
+};
 use crate::ipc::handler::{IpcTransport, RpcHandler};
 use nw_core::json::ValueExt;
 
@@ -65,33 +72,36 @@ const THUMBNAILS_PER_ANSWER: usize = 16;
 /// (`cloud::link` `MAX_CONFIG_RESULT_BYTES`), and sealing adds a third.
 const THUMBNAIL_BYTES: usize = 180_000;
 
-/// The portal vouches the requester is an owner or admin of the recorder.
-fn portal_manager(params: &Map<String, Value>) -> bool {
-    matches!(
-        params
-            .get("_portal_viewer")
-            .and_then(|viewer| viewer.get("role"))
-            .and_then(Value::as_str),
-        Some("owner" | "admin")
-    )
+/// An owner or admin of the recorder on a browser or phone, as the
+/// recorder's own device list records them.
+fn is_manager(actor: &PortalActor) -> bool {
+    actor.kind.is_interactive() && matches!(actor.role, Some(DeviceRole::Admin | DeviceRole::Owner))
 }
 
-/// Who a portal request is from in the audit log: the portal user the relay
-/// names (`portal:<user id>`), or the portal itself when it names nobody.
-fn portal_caller(params: &Map<String, Value>) -> crate::audit::Caller {
-    params
-        .get("_portal_viewer")
-        .and_then(|viewer| viewer.get("id"))
-        .and_then(Value::as_str)
-        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
-        .map_or_else(
-            crate::audit::Caller::portal,
-            crate::audit::Caller::portal_user,
-        )
+/// Who a portal request is from in the audit log: the user and device the
+/// recorder's own device list names (`portal:<user id>`, `cloud:<device id>`).
+fn caller_of(actor: &PortalActor) -> crate::audit::Caller {
+    crate::audit::Caller::portal_device(&actor.user_id, &actor.device_id)
+}
+
+/// Who a plugin's pages see asking: the portal user in its organisation, an
+/// `admin` for an owner or admin and a `viewer` for anyone else.
+fn web_viewer(actor: &PortalActor) -> crate::plugin_host::web::Viewer {
+    crate::plugin_host::web::Viewer {
+        user: format!("portal:{}:{}", actor.tenant, actor.user_id),
+        role: if is_manager(actor) { "admin" } else { "viewer" }.into(),
+        cameras: vec![],
+        session: None,
+    }
 }
 
 /// Why a camera's data is not relayed.
 const PAST_PLAN: &str = "This camera is past the recorder's plan in NeuroWatch Cloud";
+/// A method the portal never relays.
+const NOT_FROM_PORTAL: &str = "this request is not allowed from the web portal";
+/// A relayed method the device's role (from the recorder's own device list)
+/// does not allow.
+const ROLE_NOT_ALLOWED: &str = "this device's role on this recorder does not allow this request";
 
 type Outcome = Result<Value, String>;
 
@@ -138,27 +148,28 @@ impl RemoteConfig {
         }
     }
 
-    /// A request as it came from the web portal; `sealed` says whether it
-    /// arrived encrypted for this node.
-    pub async fn execute_from_portal(&self, method: &str, params: &Value, sealed: bool) -> Outcome {
-        if !sealed
-            && (method.starts_with("camera.")
-                || method.starts_with("events.")
-                || method.starts_with("ptz.")
-                || method.starts_with("talk.")
-                || method.starts_with("alerts.")
-                || method.starts_with("plugins.")
-                || carries_secret(params))
-        {
-            return Err(
-                "camera requests from the web portal must be encrypted for this recorder; reload the portal page and try again"
-                    .to_owned(),
-            );
+    /// A request as it came from the web portal, opened and checked by the
+    /// link layer: sealed to this recorder, signed by `actor`'s device on the
+    /// recorder's own list, and allowed for its role. The role map is
+    /// checked here again, first, so nothing runs for a role it does not
+    /// allow even if a caller skipped the link layer's check.
+    pub async fn execute_from_portal(
+        &self,
+        method: &str,
+        params: &Value,
+        actor: &PortalActor,
+    ) -> Outcome {
+        if !allowed_for_actor(actor, method) {
+            return Err(if min_role_for_method(method).is_none() {
+                NOT_FROM_PORTAL.to_owned()
+            } else {
+                ROLE_NOT_ALLOWED.to_owned()
+            });
         }
-        self.execute(method, params).await
+        self.execute(method, params, actor).await
     }
 
-    pub async fn execute(&self, method: &str, params: &Value) -> Outcome {
+    pub async fn execute(&self, method: &str, params: &Value, actor: &PortalActor) -> Outcome {
         let params = params
             .as_object()
             .ok_or_else(|| "params must be an object".to_owned())?;
@@ -174,7 +185,7 @@ impl RemoteConfig {
                 .and_then(Value::as_str);
             self.check_shown(named).await?;
         }
-        let answer = self.execute_shown(method, params).await?;
+        let answer = self.execute_shown(method, params, actor).await?;
         self.without_hidden(method, answer).await
     }
 
@@ -236,27 +247,14 @@ impl RemoteConfig {
         Ok(answer)
     }
 
-    async fn execute_shown(&self, method: &str, params: &Map<String, Value>) -> Outcome {
+    async fn execute_shown(
+        &self,
+        method: &str,
+        params: &Map<String, Value>,
+        actor: &PortalActor,
+    ) -> Outcome {
         match method {
             "plugins.pages" | "plugins.web.request" | "plugins.web.read" => {
-                let principal = params
-                    .get("_portal_viewer")
-                    .ok_or("Authenticated portal viewer context is missing")?;
-                let id = principal
-                    .at("id")
-                    .as_str()
-                    .filter(|id| uuid::Uuid::parse_str(id).is_ok())
-                    .ok_or("Invalid portal viewer")?;
-                let tenant = principal
-                    .at("tenant_id")
-                    .as_str()
-                    .filter(|id| uuid::Uuid::parse_str(id).is_ok())
-                    .ok_or("Invalid portal tenant")?;
-                let role = match principal.at("role").as_str() {
-                    Some("owner" | "admin") => "admin",
-                    Some("viewer") => "viewer",
-                    _ => return Err("Invalid portal viewer role".into()),
-                };
                 let mut request = pick(
                     params,
                     &[
@@ -269,21 +267,16 @@ impl RemoteConfig {
                         "offset",
                     ],
                 );
-                request.insert(
-                    "_nw_web_viewer".into(),
-                    json!(crate::plugin_host::web::Viewer {
-                        user: format!("portal:{tenant}:{id}"),
-                        role: role.into(),
-                        cameras: vec![],
-                        session: None
-                    }),
-                );
-                self.call(method, Value::Object(request)).await
+                // Who asked, from the recorder's own device list.
+                request.insert("_nw_web_viewer".into(), json!(web_viewer(actor)));
+                self.call(method, Value::Object(request), actor).await
             }
             "events.list" => {
                 // Take the cursor first: notices arriving during the DB read
                 // are replayed rather than lost between snapshot and polling.
-                let cursor = self.call("events.wait", json!({"timeout_ms":0})).await?;
+                let cursor = self
+                    .call("events.wait", json!({"timeout_ms":0}), actor)
+                    .await?;
                 let mut request = params.clone();
                 let limit = request
                     .get("limit")
@@ -291,7 +284,9 @@ impl RemoteConfig {
                     .unwrap_or(200)
                     .clamp(1, 200);
                 request.insert("limit".into(), limit.into());
-                let mut answer = self.call("events.list", Value::Object(request)).await?;
+                let mut answer = self
+                    .call("events.list", Value::Object(request), actor)
+                    .await?;
                 if let Some(events) = answer.get_mut("events").and_then(Value::as_array_mut) {
                     for event in events {
                         trim_event(event);
@@ -302,7 +297,7 @@ impl RemoteConfig {
                 Ok(answer)
             }
             "events.wait" => {
-                let mut answer = self.call("events.wait", json!({"boot":params.get("boot"), "after":params.get("after"), "timeout_ms":0})).await?;
+                let mut answer = self.call("events.wait", json!({"boot":params.get("boot"), "after":params.get("after"), "timeout_ms":0}), actor).await?;
                 if let Some(notices) = answer.get_mut("notices").and_then(Value::as_array_mut) {
                     notices.truncate(200);
                     for notice in notices.iter_mut() {
@@ -319,10 +314,10 @@ impl RemoteConfig {
             }
             // What a rule or a filter can name (the camera's own kinds, the
             // plugins bound to each camera, the recorder's and cloud's kinds).
-            "events.sources" => self.call("events.sources", json!({})).await,
+            "events.sources" => self.call("events.sources", json!({}), actor).await,
             "events.get" => {
                 let mut answer = self
-                    .call("events.get", json!({"id":params.get("id")}))
+                    .call("events.get", json!({"id":params.get("id")}), actor)
                     .await?;
                 trim_event_detail(&mut answer);
                 Ok(answer)
@@ -330,10 +325,10 @@ impl RemoteConfig {
             "events.activity" => {
                 let mut answer = self.event_activity().await?;
                 // Plugin status rides along (2026-11-16): one request a tab
-                // instead of two. Managers only, as the portal vouches (the
-                // role travels outside the browser's envelope).
-                if params.get("plugins") == Some(&Value::Bool(true)) && portal_manager(params) {
-                    if let Ok(plugins) = self.call("plugins.cameras", json!({})).await {
+                // instead of two. Managers only, as the recorder's own device
+                // list says.
+                if params.get("plugins") == Some(&Value::Bool(true)) && is_manager(actor) {
+                    if let Ok(plugins) = self.call("plugins.cameras", json!({}), actor).await {
                         answer.set("plugins", plugins);
                     }
                 }
@@ -341,11 +336,11 @@ impl RemoteConfig {
             }
             // Several event pictures in one answer (2026-11-16): a page of
             // events asks for its pictures in a few requests, not one each.
-            "events.thumbnails" => self.event_thumbnails(params).await,
+            "events.thumbnails" => self.event_thumbnails(params, actor).await,
             "events.thumbnail" => {
                 if !self.hidden_cameras().await.is_empty() {
                     let event = self
-                        .call("events.get", json!({"id":params.get("id")}))
+                        .call("events.get", json!({"id":params.get("id")}), actor)
                         .await?;
                     let event = if event.get("event").is_some() {
                         event.at("event")
@@ -354,14 +349,21 @@ impl RemoteConfig {
                     };
                     self.check_shown(event.at("camera_id").as_str()).await?;
                 }
-                self.call("events.thumbnail", json!({"id":params.get("id")}))
+                self.call("events.thumbnail", json!({"id":params.get("id")}), actor)
                     .await
             }
-            m if m.starts_with("ptz.") => self.call(m, Value::Object(ptz_params(m, params)?)).await,
+            m if m.starts_with("ptz.") => {
+                self.call(m, Value::Object(ptz_params(m, params)?), actor)
+                    .await
+            }
             // Whether the camera has a speaker the browser can talk to.
             "talk.probe" => {
-                self.call("talk.probe", json!({"camera_id": id_of_camera(params)?}))
-                    .await
+                self.call(
+                    "talk.probe",
+                    json!({"camera_id": id_of_camera(params)?}),
+                    actor,
+                )
+                .await
             }
             "camera.snapshot" => {
                 self.call(
@@ -370,16 +372,19 @@ impl RemoteConfig {
                         "camera_id": id_of(params)?,
                         (crate::export::watermark::USER_PARAM): crate::export::watermark::PORTAL_USER,
                     }),
+                    actor,
                 )
                 .await
             }
-            "events.acknowledge" => self.acknowledge_activity(params).await,
+            "events.acknowledge" => self.acknowledge_activity(params, actor).await,
             // Bookmarks: a camera's moment or span with a note, optionally
             // keeping its footage. The portal may delete bookmarks only.
             "events.bookmark" => {
                 let mut request = pick(params, &["time_ms", "end_ms", "note", "kept"]);
                 request.insert("camera_id".into(), Value::String(id_of_camera(params)?));
-                let mut answer = self.call("events.bookmark", Value::Object(request)).await?;
+                let mut answer = self
+                    .call("events.bookmark", Value::Object(request), actor)
+                    .await?;
                 trim_event(&mut answer);
                 Ok(answer)
             }
@@ -388,6 +393,7 @@ impl RemoteConfig {
                     .call(
                         "events.update_bookmark",
                         Value::Object(pick(params, &["id", "note", "kept"])),
+                        actor,
                     )
                     .await?;
                 trim_event(&mut answer);
@@ -398,19 +404,20 @@ impl RemoteConfig {
                     .get("id")
                     .and_then(Value::as_i64)
                     .ok_or("Missing 'id'")?;
-                let event = self.call("events.get", json!({"id": id})).await?;
+                let event = self.call("events.get", json!({"id": id}), actor).await?;
                 if event.at("kind") != "bookmark" {
                     return Err("only bookmarks can be deleted from the web portal".into());
                 }
-                self.call("events.delete", json!({"ids": [id]})).await
+                self.call("events.delete", json!({"ids": [id]}), actor).await
             }
-            // Alert notifications (sealed: channels hold secrets,
-            // which the recorder masks in what it returns).
-            "alerts.get" => self.call("alerts.get", json!({})).await,
+            // Alert notifications (channels hold secrets, which the
+            // recorder masks in what it returns).
+            "alerts.get" => self.call("alerts.get", json!({}), actor).await,
             "alerts.set" => {
                 self.call(
                     "alerts.set",
                     Value::Object(pick(params, &["channels", "rules"])),
+                    actor,
                 )
                 .await
             }
@@ -418,30 +425,40 @@ impl RemoteConfig {
                 self.call(
                     "alerts.test",
                     Value::Object(pick(params, &["channel_id", "channel"])),
+                    actor,
                 )
                 .await
             }
             "alerts.history" => {
-                self.call("alerts.history", Value::Object(pick(params, &["limit"])))
-                    .await
+                self.call(
+                    "alerts.history",
+                    Value::Object(pick(params, &["limit"])),
+                    actor,
+                )
+                .await
             }
-            // Analytics plugins (sealed: a plugin's address is a local path
-            // or port): the same settings and status as the desktop.
+            // Analytics plugins (a plugin's address is a local path or
+            // port): the same settings and status as the desktop.
             "plugins.get" | "plugins.status" | "plugins.cameras" | "plugins.discover" => {
-                self.call(method, json!({})).await
+                self.call(method, json!({}), actor).await
             }
             "plugins.inspect" | "plugins.add" => {
-                self.call(method, Value::Object(pick(params, &["id", "address"])))
-                    .await
+                self.call(
+                    method,
+                    Value::Object(pick(params, &["id", "address"])),
+                    actor,
+                )
+                .await
             }
             "plugins.history" => {
-                self.call("plugins.history", Value::Object(params.clone()))
+                self.call("plugins.history", Value::Object(params.clone()), actor)
                     .await
             }
             "plugins.set" => {
                 self.call(
                     "plugins.set",
                     Value::Object(pick(params, &["servers", "bindings"])),
+                    actor,
                 )
                 .await
             }
@@ -449,6 +466,7 @@ impl RemoteConfig {
                 self.call(
                     method,
                     Value::Object(pick(params, &["server", "public_key"])),
+                    actor,
                 )
                 .await
             }
@@ -456,51 +474,51 @@ impl RemoteConfig {
                 self.call(
                     method,
                     Value::Object(pick(params, &["server", "credential"])),
+                    actor,
                 )
                 .await
             }
             // NeuroWatch's own plugins (one-click setup): managers only.
             m if m.starts_with("plugins.official.") => {
-                let (request, caller) = official_request(m, params)?;
+                let (request, caller) = official_request(m, params, actor)?;
                 self.call_as(m, Value::Object(request), &caller).await
             }
-            "config.get" => self.config_get().await,
-            "config.set" => self.config_set(params).await,
-            "camera.list" => self.camera_list().await,
-            "camera.add" => self.camera_add(params).await,
-            "camera.update" => self.camera_update(params).await,
+            "config.get" => self.config_get(actor).await,
+            "config.set" => self.config_set(params, actor).await,
+            "camera.list" => self.camera_list(actor).await,
+            "camera.add" => self.camera_add(params, actor).await,
+            "camera.update" => self.camera_update(params, actor).await,
             "camera.remove" => {
-                self.call("camera.remove", json!({ "id": id_of(params)? }))
+                self.call("camera.remove", json!({ "id": id_of(params)? }), actor)
                     .await
             }
-            "recording.status_all" => self.call("recording.status_all", json!({})).await,
+            "recording.status_all" => self.call("recording.status_all", json!({}), actor).await,
             "recording.set_config" => {
                 if params.contains_key("local_storage_path") {
                     return Err(not_remote("a per-camera recording folder"));
                 }
-                self.call("recording.set_config", Value::Object(params.clone()))
+                self.call("recording.set_config", Value::Object(params.clone()), actor)
                     .await
             }
-            m if m.starts_with("camera.discovery.") => self.discovery(m, params).await,
+            m if m.starts_with("camera.discovery.") => self.discovery(m, params, actor).await,
             "storage.list" => {
                 let all = params.get("all").and_then(Value::as_bool).unwrap_or(false);
-                self.call("storage.list", json!({ "all": all })).await
+                self.call("storage.list", json!({ "all": all }), actor).await
             }
             // A drive from the node's own scan, never a path.
             "storage.select" => {
                 let mount_point = params.get("mount_point").cloned().unwrap_or(Value::Null);
-                self.call("storage.select", json!({ "mount_point": mount_point }))
+                self.call("storage.select", json!({ "mount_point": mount_point }), actor)
                     .await
             }
             _ => Err("this request is not allowed from the web portal".to_owned()),
         }
     }
 
-    async fn call(&self, method: &str, params: Value) -> Outcome {
-        // Named `portal` in the audit log: the portal's requests carry no
-        // local account.
-        self.call_as(method, params, &crate::audit::Caller::portal())
-            .await
+    async fn call(&self, method: &str, params: Value, actor: &PortalActor) -> Outcome {
+        // Named in the audit log as the portal user and device the
+        // recorder's own device list names.
+        self.call_as(method, params, &caller_of(actor)).await
     }
 
     /// [`Self::call`], named `caller` in the audit log.
@@ -523,9 +541,11 @@ impl RemoteConfig {
         }
     }
 
-    async fn camera_list(&self) -> Outcome {
-        let mut cameras = redact_all(self.call("camera.list", json!({})).await?);
-        let policies = self.call("recording.policy_status", json!({})).await?;
+    async fn camera_list(&self, actor: &PortalActor) -> Outcome {
+        let mut cameras = redact_all(self.call("camera.list", json!({}), actor).await?);
+        let policies = self
+            .call("recording.policy_status", json!({}), actor)
+            .await?;
         if let Some(cameras) = cameras.as_array_mut() {
             for camera in cameras {
                 let id = camera.at("id").as_str().unwrap_or_default().to_owned();
@@ -571,7 +591,7 @@ impl RemoteConfig {
     /// `ids` (at most [`THUMBNAILS_PER_ANSWER`]) → `images {id: picture}` as
     /// `events.thumbnail` answers, as many as fit [`THUMBNAIL_BYTES`] (the
     /// first always does), and `more`: the ids left for another request.
-    async fn event_thumbnails(&self, params: &Map<String, Value>) -> Outcome {
+    async fn event_thumbnails(&self, params: &Map<String, Value>, actor: &PortalActor) -> Outcome {
         let ids: Vec<i64> = params
             .get("ids")
             .and_then(Value::as_array)
@@ -592,7 +612,7 @@ impl RemoteConfig {
                 continue;
             }
             if !hidden.is_empty() {
-                let Ok(event) = self.call("events.get", json!({ "id": id })).await else {
+                let Ok(event) = self.call("events.get", json!({ "id": id }), actor).await else {
                     continue;
                 };
                 let event = if event.get("event").is_some() {
@@ -608,7 +628,10 @@ impl RemoteConfig {
                     continue;
                 }
             }
-            let picture = match self.call("events.thumbnail", json!({ "id": id })).await {
+            let picture = match self
+                .call("events.thumbnail", json!({ "id": id }), actor)
+                .await
+            {
                 Ok(picture) => picture,
                 Err(_) => json!({ "available": false }),
             };
@@ -623,7 +646,11 @@ impl RemoteConfig {
         Ok(json!({ "images": images, "more": more }))
     }
 
-    async fn acknowledge_activity(&self, params: &Map<String, Value>) -> Outcome {
+    async fn acknowledge_activity(
+        &self,
+        params: &Map<String, Value>,
+        actor: &PortalActor,
+    ) -> Outcome {
         if let Some(ids) = params.get("ids").and_then(Value::as_array) {
             if ids.is_empty()
                 || ids.len() > 200
@@ -632,7 +659,11 @@ impl RemoteConfig {
                 return Err("invalid event ids".into());
             }
             return self
-                .call("events.acknowledge", json!({"ids":ids,"acknowledged":true}))
+                .call(
+                    "events.acknowledge",
+                    json!({"ids":ids,"acknowledged":true}),
+                    actor,
+                )
                 .await;
         }
         let camera = params
@@ -664,7 +695,11 @@ impl RemoteConfig {
                 break;
             }
             let answer = self
-                .call("events.acknowledge", json!({"ids":ids,"acknowledged":true}))
+                .call(
+                    "events.acknowledge",
+                    json!({"ids":ids,"acknowledged":true}),
+                    actor,
+                )
                 .await?;
             changed += answer.at("changed").as_u64().unwrap_or(0);
         }
@@ -673,7 +708,12 @@ impl RemoteConfig {
 
     /// A camera search on the portal's behalf: only the fields each call
     /// takes, always as a portal request, and no addresses or URLs back.
-    async fn discovery(&self, method: &str, params: &Map<String, Value>) -> Outcome {
+    async fn discovery(
+        &self,
+        method: &str,
+        params: &Map<String, Value>,
+        actor: &PortalActor,
+    ) -> Outcome {
         let fields: &[&str] = match method {
             "camera.discovery.interfaces" => &[],
             "camera.discovery.start" => &["scope", "interface", "cidr"],
@@ -696,7 +736,7 @@ impl RemoteConfig {
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         request.insert("_portal".into(), Value::Bool(true));
-        let mut answer = self.call(method, Value::Object(request)).await?;
+        let mut answer = self.call(method, Value::Object(request), actor).await?;
         match method {
             "camera.discovery.interfaces" => {
                 for iface in answer
@@ -728,8 +768,8 @@ impl RemoteConfig {
         Ok(answer)
     }
 
-    async fn config_get(&self) -> Outcome {
-        let config = self.call("config.get", json!({})).await?;
+    async fn config_get(&self, actor: &PortalActor) -> Outcome {
+        let config = self.call("config.get", json!({}), actor).await?;
         // Desktop or headless: the portal offers desktop notifications only
         // where there is a desktop to show them on.
         let headless = self.state.read().await.headless();
@@ -741,7 +781,7 @@ impl RemoteConfig {
         }))
     }
 
-    async fn config_set(&self, params: &Map<String, Value>) -> Outcome {
+    async fn config_set(&self, params: &Map<String, Value>, actor: &PortalActor) -> Outcome {
         for (key, value) in params {
             match key.as_str() {
                 "site_name" => {
@@ -766,15 +806,17 @@ impl RemoteConfig {
                 other => return Err(not_remote(other)),
             }
         }
-        self.call("config.set", Value::Object(params.clone())).await
+        self.call("config.set", Value::Object(params.clone()), actor)
+            .await
     }
 
-    async fn camera_add(&self, params: &Map<String, Value>) -> Outcome {
+    async fn camera_add(&self, params: &Map<String, Value>, actor: &PortalActor) -> Outcome {
         if let Some(motion) = params.get("motion") {
             crate::onvif_events::validate_settings(motion)?;
         }
         let mut camera = params.clone();
-        // Who asked is the relay's word, never a camera field.
+        // Who asked comes from the recorder's own device list, never from a
+        // field of the request, and is never stored with a camera.
         camera.remove("_portal_viewer");
         if !camera.contains_key("id") {
             camera.insert("id".into(), uuid::Uuid::new_v4().to_string().into());
@@ -790,7 +832,7 @@ impl RemoteConfig {
         if privacy_masks(&camera) != Value::Null {
             return Err(not_remote("Privacy masks"));
         }
-        if watermark_choice(&camera) != Value::Null && !portal_manager(params) {
+        if watermark_choice(&camera) != Value::Null && !is_manager(actor) {
             return Err(WATERMARK_MANAGERS_ONLY.into());
         }
         for (key, default) in [
@@ -803,14 +845,15 @@ impl RemoteConfig {
         ] {
             camera.entry(key).or_insert(default);
         }
+        // The audit log names the portal user and device that asked.
         Ok(redact(
-            self.call_as("camera.add", Value::Object(camera), &portal_caller(params))
+            self.call("camera.add", Value::Object(camera), actor)
                 .await?,
         ))
     }
 
     /// Changes only the fields sent; a password left out is kept.
-    async fn camera_update(&self, params: &Map<String, Value>) -> Outcome {
+    async fn camera_update(&self, params: &Map<String, Value>, actor: &PortalActor) -> Outcome {
         if let Some(motion) = params.get("motion") {
             crate::onvif_events::validate_settings(motion)?;
         }
@@ -833,7 +876,8 @@ impl RemoteConfig {
         };
         let mut camera = current.as_object().cloned().unwrap_or_default();
         let mut changes = params.clone();
-        // Who asked is the relay's word, never a camera field.
+        // Who asked comes from the recorder's own device list, never from a
+        // field of the request, and is never stored with a camera.
         changes.remove("_portal_viewer");
         let mut changes = Value::Object(changes);
         crate::camera_credentials::preserve_url_credentials(&current, &mut changes);
@@ -885,21 +929,18 @@ impl RemoteConfig {
             return Err(not_remote("Privacy masks"));
         }
         // Whether its exports and snapshots are watermarked: changed only by
-        // a portal owner or admin, as the relay vouches (anyone else could
-        // otherwise leave the watermark out of the portal's own exports).
+        // an owner or admin, as the recorder's own device list says (anyone
+        // else could otherwise leave the watermark out of the portal's own
+        // exports).
         if watermark_choice(&camera) != watermark_choice(current.as_object().unwrap_or(&Map::new()))
-            && !portal_manager(params)
+            && !is_manager(actor)
         {
             return Err(WATERMARK_MANAGERS_ONLY.into());
         }
-        // The audit log names the portal user the relay names.
+        // The audit log names the portal user and device that asked.
         Ok(redact(
-            self.call_as(
-                "camera.update",
-                Value::Object(camera),
-                &portal_caller(params),
-            )
-            .await?,
+            self.call("camera.update", Value::Object(camera), actor)
+                .await?,
         ))
     }
 }
@@ -1035,12 +1076,12 @@ const OFFICIAL_FOR_MANAGERS: &str =
 
 /// A `plugins.official.*` request from the portal as the recorder runs it:
 /// only the method's own fields, and who asked (for the audit log). Refused
-/// for any other `plugins.official.*` name, and unless the relay vouches the
-/// requester is an owner or admin (`_portal_viewer` is the relay's word for
-/// these methods, never the browser's: `cloud::link` `run_remote_request`).
+/// for any other `plugins.official.*` name, and unless `actor` is an owner or
+/// admin on the recorder's own device list.
 fn official_request(
     method: &str,
     params: &Map<String, Value>,
+    actor: &PortalActor,
 ) -> Result<(Map<String, Value>, crate::audit::Caller), String> {
     let fields: &[&str] = match method {
         "plugins.official.list" => &[],
@@ -1049,10 +1090,10 @@ fn official_request(
         "plugins.official.job" | "plugins.official.cancel" => &["job"],
         _ => return Err("this request is not allowed from the web portal".to_owned()),
     };
-    if !portal_manager(params) {
+    if !is_manager(actor) {
         return Err(OFFICIAL_FOR_MANAGERS.to_owned());
     }
-    Ok((pick(params, fields), portal_caller(params)))
+    Ok((pick(params, fields), caller_of(actor)))
 }
 
 /// Only these fields of a portal request (the recorder checks their values).
@@ -1074,25 +1115,6 @@ fn id_of_camera(params: &Map<String, Value>) -> Result<String, String> {
         .filter(|id| !id.is_empty() && id.len() <= 128)
         .map(str::to_owned)
         .ok_or_else(|| "Missing 'camera_id'".to_owned())
-}
-
-/// Field names that carry a stream address or credentials, at any depth.
-fn carries_secret(value: &Value) -> bool {
-    const SECRET: &[&str] = &[
-        "url",
-        "sub_url",
-        "username",
-        "password",
-        "password_b64",
-        "streams",
-    ];
-    match value {
-        Value::Object(fields) => fields
-            .iter()
-            .any(|(key, value)| SECRET.contains(&key.as_str()) || carries_secret(value)),
-        Value::Array(items) => items.iter().any(carries_secret),
-        _ => false,
-    }
 }
 
 /// Every address a portal camera request sets (`url`, `sub_url`, stream and
@@ -1161,8 +1183,8 @@ fn watermark_choice(camera: &Map<String, Value>) -> Value {
 }
 
 /// Why a portal request changing a camera's watermark choice was refused:
-/// the relay did not name an owner or admin as who sent it (a viewer, or a
-/// portal that does not say who asked).
+/// the device that sent it is not an owner's or admin's on the recorder's
+/// own device list.
 const WATERMARK_MANAGERS_ONLY: &str = "Only an owner or admin of this recorder in NeuroWatch Cloud can change a camera's export watermark from the web portal";
 
 /// A camera's `rtsps://` certificate trust (`tls`: its pin, and skipping the
@@ -1257,6 +1279,7 @@ fn redact_all(cameras: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cloud::link::device_trust::DeviceKind;
     use crate::config::AppConfig;
     use crate::pipeline::hwaccel::HwAccelKind;
     use crate::stats::test_support::{StaticCameras, StaticGpu, StaticIpc, StaticSystem};
@@ -1311,36 +1334,136 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    const PORTAL_USER_ID: &str = "user-1";
+    const PORTAL_DEVICE_ID: &str = "4XKQ1T9V2M8R6Y0B3C5D7F9G1H";
+    const PORTAL_TENANT: &str = "6ba7b811-9dad-11d1-80b4-00c04fd430c8";
+
+    /// A device of the portal user on the recorder's own device list.
+    fn device(kind: DeviceKind, role: Option<DeviceRole>) -> PortalActor {
+        PortalActor {
+            device_id: PORTAL_DEVICE_ID.into(),
+            user_id: PORTAL_USER_ID.into(),
+            tenant: PORTAL_TENANT.into(),
+            role,
+            kind,
+        }
+    }
+
+    /// The portal user's browser, with `role`.
+    fn actor(role: DeviceRole) -> PortalActor {
+        device(DeviceKind::Browser, Some(role))
+    }
+
+    /// The portal user's browser, as an owner.
+    fn owner() -> PortalActor {
+        actor(DeviceRole::Owner)
+    }
+
+    /// The organisation's recovery key: on the list, with no role.
+    fn recovery_key() -> PortalActor {
+        device(DeviceKind::Recovery, None)
+    }
+
+    /// `params` with a forged `_portal_viewer` naming an owner, as the relay
+    /// used to vouch: who asked never comes from params any more.
+    fn forged_owner(mut params: Value) -> Value {
+        params.set(
+            "_portal_viewer",
+            json!({"id": PORTAL_USER_ID, "tenant_id": PORTAL_TENANT, "role": "owner"}),
+        );
+        params
+    }
+
+    impl RemoteConfig {
+        /// [`RemoteConfig::execute`] for the portal owner's browser.
+        async fn as_owner(&self, method: &str, params: &Value) -> Outcome {
+            self.execute(method, params, &owner()).await
+        }
+    }
+
     #[tokio::test]
-    async fn camera_requests_and_secrets_must_arrive_sealed() {
-        let (remote, state, path) = remote("sealed-only");
-        let unsealed_list = remote
-            .execute_from_portal("camera.list", &json!({}), false)
+    async fn settings_are_read_and_cameras_listed_for_an_approved_device() {
+        let (remote, state, path) = remote("approved-device");
+        let settings = remote
+            .execute_from_portal("config.get", &json!({}), &actor(DeviceRole::Admin))
             .await;
-        let unsealed_secret = remote
-            .execute_from_portal(
-                "config.set",
-                &json!({"recording": {"url": "rtsp://x"}}),
-                false,
-            )
-            .await;
-        let plain_settings = remote
-            .execute_from_portal("config.get", &json!({}), false)
-            .await;
-        let sealed_list = remote
-            .execute_from_portal("camera.list", &json!({}), true)
+        let listed = remote
+            .execute_from_portal("camera.list", &json!({}), &owner())
             .await;
         done(&state, &path).await;
 
-        assert!(unsealed_list.unwrap_err().contains("encrypted"));
-        assert!(unsealed_secret.unwrap_err().contains("encrypted"));
-        let settings = plain_settings.unwrap();
+        let settings = settings.unwrap();
         assert_eq!(
             settings["headless"], false,
             "a desktop recorder is configurable too"
         );
         assert!(settings["recording"].is_object());
-        assert!(sealed_list.is_ok());
+        assert!(listed.is_ok());
+    }
+
+    /// The handler checks the role map itself, first: a role the map does
+    /// not allow is refused here even if the link layer's check was
+    /// skipped, and nothing runs.
+    #[tokio::test]
+    async fn the_portal_handler_itself_refuses_a_role_the_map_does_not_allow() {
+        let (remote, state, path) = remote("role-map");
+        let logged_before = audit_entries(&state).await.len();
+        let segment_minutes = state.read().await.config.recording.segment_minutes;
+        let mut refused = Vec::new();
+        for (method, params, by) in [
+            ("config.get", json!({}), actor(DeviceRole::Viewer)),
+            (
+                "config.set",
+                json!({"recording": {"segment_minutes": segment_minutes + 1}}),
+                actor(DeviceRole::Viewer),
+            ),
+            (
+                "camera.add",
+                json!({"name": "Gate", "url": "rtsp://cam.invalid/1"}),
+                actor(DeviceRole::Viewer),
+            ),
+            (
+                "camera.add",
+                forged_owner(json!({"name": "Gate", "url": "rtsp://cam.invalid/1"})),
+                actor(DeviceRole::Viewer),
+            ),
+            ("events.list", json!({}), recovery_key()),
+            ("camera.list", json!({}), recovery_key()),
+            (
+                "events.list",
+                json!({}),
+                device(DeviceKind::Mcp, Some(DeviceRole::Owner)),
+            ),
+        ] {
+            refused.push((
+                method,
+                remote.execute_from_portal(method, &params, &by).await,
+            ));
+        }
+        // A method the map does not name is refused for anyone.
+        let unmapped = remote
+            .execute_from_portal("storage.use_folder", &json!({"path": "/srv"}), &owner())
+            .await;
+        // The same requests by a role the map allows do run.
+        let allowed = remote
+            .execute_from_portal("events.list", &json!({}), &actor(DeviceRole::Viewer))
+            .await;
+        let config = state.read().await.config.clone();
+        let logged_after = audit_entries(&state).await.len();
+        done(&state, &path).await;
+
+        for (method, outcome) in refused {
+            assert_eq!(
+                outcome.as_ref().err().map(String::as_str),
+                Some(ROLE_NOT_ALLOWED),
+                "{method}: {outcome:?}"
+            );
+        }
+        assert_eq!(unmapped.err().as_deref(), Some(NOT_FROM_PORTAL));
+        assert!(allowed.is_ok(), "{allowed:?}");
+        assert!(config.cameras.is_empty(), "no camera added");
+        assert_eq!(config.recording.segment_minutes, segment_minutes);
+        assert_eq!(logged_after, logged_before, "nothing logged as changed");
     }
 
     #[tokio::test]
@@ -1357,20 +1480,16 @@ mod tests {
             "accounts.get",
             "accounts.reset_two_step",
         ] {
-            for sealed in [false, true] {
-                let params = json!({"username": "ann"});
-                let outcome = remote.execute_from_portal(method, &params, sealed).await;
-                answers.push((method, sealed, outcome));
-            }
+            let params = json!({"username": "ann"});
+            let outcome = remote.execute_from_portal(method, &params, &owner()).await;
+            answers.push((method, outcome));
         }
         done(&state, &path).await;
-        for (method, sealed, outcome) in answers {
+        for (method, outcome) in answers {
             let error = outcome.err().unwrap_or_default();
-            // Unsealed ones may be refused sooner (they name a user); none is relayed.
             assert!(
-                error.contains("not allowed from the web portal")
-                    || (!sealed && error.contains("encrypted")),
-                "{method} (sealed: {sealed}): {error:?}"
+                error.contains("not allowed from the web portal"),
+                "{method}: {error:?}"
             );
         }
     }
@@ -1391,7 +1510,7 @@ mod tests {
             })
             .collect();
         let answer = remote
-            .execute("events.thumbnails", &json!({ "ids": ids }))
+            .as_owner("events.thumbnails", &json!({ "ids": ids }))
             .await
             .unwrap();
         for id in &ids {
@@ -1399,30 +1518,70 @@ mod tests {
         }
         assert_eq!(answer["more"], json!([]));
         assert!(remote
-            .execute("events.thumbnails", &json!({ "ids": [] }))
+            .as_owner("events.thumbnails", &json!({ "ids": [] }))
             .await
             .is_err());
         let too_many: Vec<i64> = (1..=17).collect();
         assert!(remote
-            .execute("events.thumbnails", &json!({ "ids": too_many }))
+            .as_owner("events.thumbnails", &json!({ "ids": too_many }))
             .await
             .is_err());
-        // Plugin status with the activity marks: only when the portal says a
-        // manager asks.
-        let manager = json!({"plugins": true, "_portal_viewer": {"role": "admin"}});
-        let viewer = json!({"plugins": true, "_portal_viewer": {"role": "viewer"}});
-        let with = remote.execute("events.activity", &manager).await.unwrap();
-        assert!(with["plugins"].is_object(), "{with}");
-        let without = remote.execute("events.activity", &viewer).await.unwrap();
-        assert!(without.get("plugins").is_none());
-        let unasked = remote
-            .execute("events.activity", &json!({"plugins": true}))
+        // Plugin status with the activity marks: only when the recorder's own
+        // device list says a manager asks, whatever the params say.
+        let asked = json!({"plugins": true});
+        let forged = json!({"plugins": true, "_portal_viewer": {"role": "owner"}});
+        let mut with = Vec::new();
+        for role in [DeviceRole::Admin, DeviceRole::Owner] {
+            with.push(
+                remote
+                    .execute("events.activity", &asked, &actor(role))
+                    .await
+                    .unwrap(),
+            );
+        }
+        with.push(
+            remote
+                .execute(
+                    "events.activity",
+                    &asked,
+                    &device(DeviceKind::Phone, Some(DeviceRole::Admin)),
+                )
+                .await
+                .unwrap(),
+        );
+        let by_viewer = remote
+            .execute("events.activity", &forged, &actor(DeviceRole::Viewer))
             .await
             .unwrap();
+        let by_recovery = remote
+            .execute("events.activity", &asked, &recovery_key())
+            .await
+            .unwrap();
+        let by_mcp = remote
+            .execute(
+                "events.activity",
+                &asked,
+                &device(DeviceKind::Mcp, Some(DeviceRole::Admin)),
+            )
+            .await
+            .unwrap();
+        let unasked = remote
+            .execute("events.activity", &json!({}), &owner())
+            .await
+            .unwrap();
+        for answer in &with {
+            assert!(answer["plugins"].is_object(), "{answer}");
+        }
         assert!(
-            unasked.get("plugins").is_none(),
+            by_viewer.get("plugins").is_none(),
+            "a role in params is not a role"
+        );
+        assert!(
+            by_recovery.get("plugins").is_none(),
             "no role, no plugin status"
         );
+        assert!(by_mcp.get("plugins").is_none(), "only a browser or phone");
+        assert!(unasked.get("plugins").is_none());
         done(&state, &path).await;
     }
 
@@ -1447,7 +1606,10 @@ mod tests {
         object("Car", 3000);
         let person = object("Person", 4000);
         hub.end(person.id);
-        let activity = remote.execute("events.activity", &json!({})).await.unwrap();
+        let activity = remote
+            .as_owner("events.activity", &json!({}))
+            .await
+            .unwrap();
         assert_eq!(
             activity["cameras"]["a"]["going_on"],
             json!([
@@ -1501,48 +1663,51 @@ mod tests {
                 .collect()
         };
         // No limit known (an older portal): everything, as before.
-        let all = remote.execute("events.list", &json!({})).await.unwrap();
+        let all = remote.as_owner("events.list", &json!({})).await.unwrap();
         assert_eq!(ids(&all).len(), 2);
         // The portal serves one camera, "first", under the id it was reported as.
         let first = crate::cloud::link::reported_camera_ids(&state.read().await.config.cameras)
             ["first"]
             .clone();
         *served.write().unwrap() = Some([first].into_iter().collect());
-        let listed = remote.execute("events.list", &json!({})).await.unwrap();
+        let listed = remote.as_owner("events.list", &json!({})).await.unwrap();
         assert_eq!(ids(&listed), [shown.id]);
-        let activity = remote.execute("events.activity", &json!({})).await.unwrap();
+        let activity = remote
+            .as_owner("events.activity", &json!({}))
+            .await
+            .unwrap();
         assert!(activity["cameras"].get("late").is_none());
         assert!(activity["cameras"].get("first").is_some());
         assert!(remote
-            .execute("events.get", &json!({"id": hidden.id}))
+            .as_owner("events.get", &json!({"id": hidden.id}))
             .await
             .is_err());
         assert!(remote
-            .execute("events.thumbnail", &json!({"id": hidden.id}))
+            .as_owner("events.thumbnail", &json!({"id": hidden.id}))
             .await
             .is_err_and(|e| e.contains("past the recorder's plan")));
         assert!(remote
-            .execute("camera.snapshot", &json!({"id": "late"}))
+            .as_owner("camera.snapshot", &json!({"id": "late"}))
             .await
             .is_err_and(|e| e.contains("past the recorder's plan")));
         assert!(remote
-            .execute("events.get", &json!({"id": shown.id}))
+            .as_owner("events.get", &json!({"id": shown.id}))
             .await
             .is_ok());
         // The choices a rule can name: the cameras past the plan are not listed.
-        let sources = remote.execute("events.sources", &json!({})).await.unwrap();
+        let sources = remote.as_owner("events.sources", &json!({})).await.unwrap();
         assert!(sources["cameras"].get("late").is_none());
         assert!(sources["cameras"].get("first").is_some());
         done(&state, &path).await;
     }
 
     #[tokio::test]
-    async fn event_choices_are_relayed_only_sealed_and_a_plugins_events_keep_their_plugin() {
+    async fn event_choices_are_relayed_and_a_plugins_events_keep_their_plugin() {
         use crate::events::NewEvent;
         use nw_core::event::{EventKind, EventSource};
         let (remote, state, path) = remote("portal-sources");
         let sources = remote
-            .execute_from_portal("events.sources", &json!({}), true)
+            .execute_from_portal("events.sources", &json!({}), &actor(DeviceRole::Viewer))
             .await
             .unwrap();
         assert_eq!(sources["groups"][0]["id"], "camera");
@@ -1551,13 +1716,6 @@ mod tests {
             .unwrap()
             .iter()
             .any(|k| k["kind"] == "camera_offline"));
-        assert!(
-            remote
-                .execute_from_portal("events.sources", &json!({}), false)
-                .await
-                .is_err(),
-            "event requests need the sealed envelope"
-        );
         // events.list takes `choices`, and an event a plugin raised keeps `plugin`.
         let hub = Arc::clone(&state.read().await.events);
         hub.instant(
@@ -1571,7 +1729,7 @@ mod tests {
             6,
         );
         let listed = remote
-            .execute_from_portal("events.list", &json!({"choices": ["plugin:*"]}), true)
+            .execute_from_portal("events.list", &json!({"choices": ["plugin:*"]}), &owner())
             .await
             .unwrap();
         let events = listed["events"].as_array().unwrap();
@@ -1582,7 +1740,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn event_reads_are_sealed_and_event_history_cannot_be_deleted() {
+    async fn event_reads_are_relayed_and_event_history_cannot_be_deleted() {
         use crate::events::NewEvent;
         use nw_core::event::{EventKind, EventSource};
         let (remote, state, path) = remote("portal-events");
@@ -1593,19 +1751,19 @@ mod tests {
         );
         hub.end_at(first.id, 2000);
         let history = remote
-            .execute_from_portal("events.list", &json!({"limit": 200}), true)
+            .execute_from_portal("events.list", &json!({"limit": 200}), &owner())
             .await
             .unwrap();
         assert_eq!(history["events"][0]["id"], first.id);
         let selected = remote
-            .execute_from_portal("events.get", &json!({"id":first.id}), true)
+            .execute_from_portal("events.get", &json!({"id":first.id}), &owner())
             .await
             .unwrap();
         assert_eq!(selected["id"], first.id);
         assert!(selected.get("thumbnail").is_none());
         assert!(history["boot"].is_string());
         let activity = remote
-            .execute_from_portal("events.activity", &json!({}), true)
+            .execute_from_portal("events.activity", &json!({}), &owner())
             .await
             .unwrap();
         assert_eq!(activity["cameras"]["a"]["pending"], 1);
@@ -1617,23 +1775,19 @@ mod tests {
             .execute_from_portal(
                 "events.acknowledge",
                 &json!({"camera_id":"a", "through_id":first.id}),
-                true,
+                &owner(),
             )
             .await
             .unwrap();
         let activity = remote
-            .execute_from_portal("events.activity", &json!({}), true)
+            .execute_from_portal("events.activity", &json!({}), &owner())
             .await
             .unwrap();
         assert_eq!(activity["cameras"]["a"]["pending"], 1);
         assert_eq!(activity["cameras"]["a"]["through_id"], second.id);
         assert_eq!(activity["cameras"]["a"]["active"], true);
         assert!(remote
-            .execute_from_portal("events.list", &json!({}), false)
-            .await
-            .is_err());
-        assert!(remote
-            .execute_from_portal("events.delete", &json!({"ids":[first.id]}), true)
+            .execute_from_portal("events.delete", &json!({"ids":[first.id]}), &owner())
             .await
             .is_err());
         done(&state, &path).await;
@@ -1650,7 +1804,7 @@ mod tests {
                 "events.bookmark",
                 &json!({"camera_id":"a","time_ms":1_000,"end_ms":61_000,"note":"van",
                         "kept":true,"source":"system","force":true}),
-                true,
+                &owner(),
             )
             .await
             .unwrap();
@@ -1664,7 +1818,7 @@ mod tests {
         );
         assert!(
             remote
-                .execute_from_portal("events.bookmark", &json!({"time_ms":1}), true)
+                .execute_from_portal("events.bookmark", &json!({"time_ms":1}), &owner())
                 .await
                 .is_err(),
             "a web bookmark names its camera"
@@ -1674,7 +1828,7 @@ mod tests {
             .execute_from_portal(
                 "events.update_bookmark",
                 &json!({"id":id,"kept":false}),
-                true,
+                &owner(),
             )
             .await
             .unwrap();
@@ -1690,43 +1844,36 @@ mod tests {
         );
         hub.flush_async().await.unwrap();
         assert!(remote
-            .execute_from_portal("events.delete_bookmark", &json!({"id":motion.id}), true)
+            .execute_from_portal("events.delete_bookmark", &json!({"id":motion.id}), &owner())
             .await
             .is_err());
         remote
-            .execute_from_portal("events.delete_bookmark", &json!({"id":id}), true)
+            .execute_from_portal("events.delete_bookmark", &json!({"id":id}), &owner())
             .await
             .unwrap();
         done(&state, &path).await;
     }
 
     #[tokio::test]
-    async fn alerts_are_managed_sealed_and_never_reveal_secrets() {
+    async fn alerts_are_managed_and_never_reveal_secrets() {
         let (remote, state, path) = remote("alerts");
         let settings = json!({
             "channels": [{"id": "bot", "name": "Family", "kind": "telegram",
                           "bot_token": "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ", "chat_id": "-100"}],
             "rules": [{"id": "r", "name": "Motion", "kinds": ["motion"], "channels": ["bot"]}]
         });
-        assert!(
-            remote
-                .execute_from_portal("alerts.set", &settings, false)
-                .await
-                .is_err(),
-            "secrets travel sealed only"
-        );
         let saved = remote
-            .execute_from_portal("alerts.set", &settings, true)
+            .execute_from_portal("alerts.set", &settings, &owner())
             .await
             .unwrap();
         assert!(!saved.to_string().contains("ABCDEFGHIJ"));
         let read = remote
-            .execute_from_portal("alerts.get", &json!({}), true)
+            .execute_from_portal("alerts.get", &json!({}), &owner())
             .await
             .unwrap();
         assert_eq!(read, saved);
         let history = remote
-            .execute_from_portal("alerts.history", &json!({"limit": 5}), true)
+            .execute_from_portal("alerts.history", &json!({"limit": 5}), &owner())
             .await
             .unwrap();
         assert!(history["deliveries"].is_array());
@@ -1734,7 +1881,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plugins_are_managed_from_the_portal_only_sealed() {
+    async fn plugins_are_managed_from_the_portal() {
         let (remote, state, path) = remote("plugins");
         let mut camera = nw_core::camera::CameraConfig::new("Door", "rtsp://127.0.0.1:1/door");
         camera.id = "cam-1".into();
@@ -1745,35 +1892,23 @@ mod tests {
                           "config": {"sensitivity": 7}}],
             "unexpected": true
         });
-        for method in [
-            "plugins.get",
-            "plugins.status",
-            "plugins.cameras",
-            "plugins.set",
-        ] {
-            let refused = remote.execute_from_portal(method, &settings, false).await;
-            assert!(
-                refused.unwrap_err().contains("encrypted"),
-                "{method} needs a sealed request"
-            );
-        }
         let saved = remote
-            .execute_from_portal("plugins.set", &settings, true)
+            .execute_from_portal("plugins.set", &settings, &owner())
             .await
             .unwrap();
         assert_eq!(saved["bindings"][0]["stream"], "main");
         let got = remote
-            .execute_from_portal("plugins.get", &json!({}), true)
+            .execute_from_portal("plugins.get", &json!({}), &owner())
             .await
             .unwrap();
         assert_eq!(got["servers"][0]["id"], "motion");
         let status = remote
-            .execute_from_portal("plugins.status", &json!({}), true)
+            .execute_from_portal("plugins.status", &json!({}), &owner())
             .await
             .unwrap();
         assert_eq!(status["plugins"][0]["id"], "motion");
         let cameras = remote
-            .execute_from_portal("plugins.cameras", &json!({}), true)
+            .execute_from_portal("plugins.cameras", &json!({}), &owner())
             .await
             .unwrap();
         assert_eq!(cameras["cameras"]["cam-1"][0]["plugin"], "motion");
@@ -1883,23 +2018,20 @@ mod tests {
         assert_eq!(audit_entries(state).await.len(), logged_before);
     }
 
-    /// A portal owner or admin, as the relay names them, lists, checks,
-    /// runs, follows and cancels NeuroWatch's own plugins' jobs; each request
-    /// reaches the recorder's method with its own fields.
+    /// A portal owner or admin, as the recorder's own device list names them,
+    /// lists, checks, runs, follows and cancels NeuroWatch's own plugins'
+    /// jobs; each request reaches the recorder's method with its own fields.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_portal_manager_sets_up_neurowatchs_own_plugins_sealed() {
+    async fn a_portal_manager_sets_up_neurowatchs_own_plugins() {
         let (remote, state, path, dir) = remote_for_official("official-manager");
+        let admin = actor(DeviceRole::Admin);
 
         let mut listed = Vec::new();
-        for role in ["owner", "admin"] {
+        for by in [owner(), admin.clone()] {
             listed.push(
                 remote
-                    .execute_from_portal(
-                        "plugins.official.list",
-                        &from_portal_user(role, json!({})),
-                        true,
-                    )
+                    .execute_from_portal("plugins.official.list", &json!({}), &by)
                     .await,
             );
         }
@@ -1908,52 +2040,44 @@ mod tests {
         let install = remote
             .execute_from_portal(
                 "plugins.official.run",
-                &from_portal_user("admin", json!({"plugin": "nw.motion", "action": "install"})),
-                true,
+                &json!({"plugin": "nw.motion", "action": "install"}),
+                &admin,
             )
             .await;
         let check = remote
             .execute_from_portal(
                 "plugins.official.check_update",
-                &from_portal_user("owner", json!({"plugin": "nw.detect"})),
-                true,
+                &json!({"plugin": "nw.detect"}),
+                &owner(),
             )
             .await;
         let not_ours = remote
             .execute_from_portal(
                 "plugins.official.run",
-                &from_portal_user("admin", json!({"plugin": "nw.counter", "action": "enable"})),
-                true,
+                &json!({"plugin": "nw.counter", "action": "enable"}),
+                &admin,
             )
             .await;
         // Enable runs as a job (nothing is installed, so it fails by itself).
         let started = remote
             .execute_from_portal(
                 "plugins.official.run",
-                &from_portal_user("admin", json!({"plugin": "nw.motion", "action": "enable"})),
-                true,
+                &json!({"plugin": "nw.motion", "action": "enable"}),
+                &admin,
             )
             .await;
         let job = started.as_ref().ok().map(|answer| answer["job"].clone());
         let followed = remote
-            .execute_from_portal(
-                "plugins.official.job",
-                &from_portal_user("admin", json!({"job": job})),
-                true,
-            )
+            .execute_from_portal("plugins.official.job", &json!({"job": job}), &admin)
             .await;
         let cancelled = remote
-            .execute_from_portal(
-                "plugins.official.cancel",
-                &from_portal_user("owner", json!({"job": job})),
-                true,
-            )
+            .execute_from_portal("plugins.official.cancel", &json!({"job": job}), &owner())
             .await;
         let unknown = remote
             .execute_from_portal(
                 "plugins.official.job",
-                &from_portal_user("admin", json!({"job": "no-such-job"})),
-                true,
+                &json!({"job": "no-such-job"}),
+                &admin,
             )
             .await;
         done(&state, &path).await;
@@ -1990,57 +2114,48 @@ mod tests {
         );
     }
 
-    /// Unsealed, the five are refused like other plugin requests; sealed,
-    /// anyone the relay does not vouch for as an owner or admin (no
-    /// requester, a viewer, an operator, an empty or malformed role) is
-    /// refused, and nothing runs.
+    /// Anyone the recorder's own device list does not name as an owner or
+    /// admin on a browser or phone (a viewer, the recovery key, a reserved
+    /// kind of key) is refused, whatever the params claim, and nothing runs.
     #[tokio::test]
-    async fn neurowatchs_own_plugins_are_set_up_sealed_and_by_portal_managers_only() {
+    async fn neurowatchs_own_plugins_are_set_up_by_portal_managers_only() {
         let (remote, state, path, dir) = remote_for_official("official-refused");
         let logged_before = audit_entries(&state).await.len();
         let all_fields = || json!({"plugin": "nw.motion", "action": "install", "job": "some-job"});
-        let requesters: [&dyn Fn(Value) -> Value; 7] = [
-            &|params| params,
-            &from_nobody,
-            &|params| from_portal_user("viewer", params),
-            &|params| from_portal_user("operator", params),
-            &|params| from_portal_user("", params),
-            &|params| from_portal_user("Owner", params),
-            &|mut params| {
-                params.set("_portal_viewer", json!("admin"));
-                params
-            },
+        let requesters = [
+            (actor(DeviceRole::Viewer), all_fields()),
+            (actor(DeviceRole::Viewer), forged_owner(all_fields())),
+            (recovery_key(), all_fields()),
+            (recovery_key(), forged_owner(all_fields())),
+            (
+                device(DeviceKind::Mcp, Some(DeviceRole::Owner)),
+                all_fields(),
+            ),
         ];
-        let mut unsealed = Vec::new();
         let mut refused = Vec::new();
         for method in OFFICIAL_METHODS {
-            let owner = from_portal_user("owner", all_fields());
-            unsealed.push((
-                method,
-                remote.execute_from_portal(method, &owner, false).await,
-            ));
-            for (n, with) in requesters.iter().enumerate() {
-                let outcome = remote
-                    .execute_from_portal(method, &with(all_fields()), true)
-                    .await;
-                refused.push((method, n, outcome));
+            for (n, (by, params)) in requesters.iter().enumerate() {
+                // The portal's entry point refuses by the role map first;
+                // the method's own check refuses as well without it.
+                let from_portal = remote.execute_from_portal(method, params, by).await;
+                let own_check = remote.execute(method, params, by).await;
+                refused.push((method, n, from_portal, own_check));
             }
         }
         nothing_ran(&state, logged_before).await;
         done(&state, &path).await;
         let _ = std::fs::remove_dir_all(&dir);
 
-        for (method, outcome) in unsealed {
-            assert!(
-                outcome.as_ref().unwrap_err().contains("encrypted"),
-                "{method} unsealed: {outcome:?}"
-            );
-        }
-        for (method, n, outcome) in refused {
+        for (method, n, from_portal, own_check) in refused {
             assert_eq!(
-                outcome.as_ref().err().map(String::as_str),
+                from_portal.as_ref().err().map(String::as_str),
+                Some(ROLE_NOT_ALLOWED),
+                "{method}, requester {n}: {from_portal:?}"
+            );
+            assert_eq!(
+                own_check.as_ref().err().map(String::as_str),
                 Some(OFFICIAL_FOR_MANAGERS),
-                "{method}, requester {n}: {outcome:?}"
+                "{method}, requester {n}: {own_check:?}"
             );
         }
     }
@@ -2060,49 +2175,45 @@ mod tests {
             "plugins.official.list.all",
             "plugins.official.LIST",
         ] {
-            for sealed in [false, true] {
-                let params =
-                    from_portal_user("owner", json!({"plugin": "nw.motion", "action": "install"}));
-                let outcome = remote.execute_from_portal(method, &params, sealed).await;
-                answers.push((method, sealed, outcome));
-            }
+            let params = json!({"plugin": "nw.motion", "action": "install"});
+            let outcome = remote.execute_from_portal(method, &params, &owner()).await;
+            answers.push((method, outcome));
         }
         nothing_ran(&state, logged_before).await;
         done(&state, &path).await;
         let _ = std::fs::remove_dir_all(&dir);
-        for (method, sealed, outcome) in answers {
+        for (method, outcome) in answers {
             let error = outcome.err().unwrap_or_default();
             assert!(
-                if sealed {
-                    error.contains("not allowed from the web portal")
-                } else {
-                    error.contains("encrypted")
-                },
-                "{method} (sealed: {sealed}): {error:?}"
+                error.contains("not allowed from the web portal"),
+                "{method}: {error:?}"
             );
         }
     }
 
-    /// Each method passes on only its own fields, never the requester or
+    /// Each method passes on only its own fields, never a forged requester or
     /// anything else the browser sealed, and is audited as the portal user
-    /// the relay names (the portal itself when the id is not one).
+    /// and device the recorder's own device list names.
     #[test]
     fn official_plugin_requests_keep_only_their_own_fields_and_name_the_portal_user() {
+        let admin = actor(DeviceRole::Admin);
         let sealed = || {
-            from_portal_user(
-                "admin",
-                json!({
-                    "plugin": "nw.motion", "action": "update", "job": "j1",
-                    "server": "motion", "address": "unix:/tmp/evil.sock",
-                    "public_key": "k", "_nw_web_viewer": {"role": "admin"}, "extra": true
-                }),
-            )
+            forged_owner(json!({
+                "plugin": "nw.motion", "action": "update", "job": "j1",
+                "server": "motion", "address": "unix:/tmp/evil.sock",
+                "public_key": "k", "_nw_web_viewer": {"role": "admin"}, "extra": true
+            }))
         };
         let fields = |method: &str| {
             let params = sealed();
-            let (request, caller) = official_request(method, params.as_object().unwrap()).unwrap();
+            let (request, caller) =
+                official_request(method, params.as_object().unwrap(), &admin).unwrap();
             assert_eq!(caller.actor, format!("portal:{PORTAL_USER_ID}"), "{method}");
-            assert_eq!(caller.source, "cloud", "{method}");
+            assert_eq!(
+                caller.source,
+                format!("cloud:{PORTAL_DEVICE_ID}"),
+                "{method}"
+            );
             let mut names: Vec<String> = request.keys().cloned().collect();
             names.sort();
             names
@@ -2113,13 +2224,38 @@ mod tests {
         assert_eq!(fields("plugins.official.job"), ["job"]);
         assert_eq!(fields("plugins.official.cancel"), ["job"]);
 
-        // A role the relay vouches for without a portal user id it names.
-        let mut unnamed = sealed();
-        unnamed.set("_portal_viewer", json!({"role": "owner"}));
-        let (_, caller) =
-            official_request("plugins.official.run", unnamed.as_object().unwrap()).unwrap();
-        assert_eq!(caller.actor, "portal");
-        assert_eq!(caller.source, "cloud");
+        // A viewer whose params name an owner is still a viewer.
+        let params = sealed();
+        let by_viewer = official_request(
+            "plugins.official.run",
+            params.as_object().unwrap(),
+            &actor(DeviceRole::Viewer),
+        );
+        assert_eq!(by_viewer.err().as_deref(), Some(OFFICIAL_FOR_MANAGERS));
+    }
+
+    /// A plugin's pages see who asked as the recorder's own device list
+    /// says: an `admin` for an owner or admin on a browser or phone, a
+    /// `viewer` for anyone else.
+    #[test]
+    fn plugin_pages_see_the_portal_user_and_role_from_the_device_list() {
+        for (by, role) in [
+            (owner(), "admin"),
+            (actor(DeviceRole::Admin), "admin"),
+            (device(DeviceKind::Phone, Some(DeviceRole::Owner)), "admin"),
+            (actor(DeviceRole::Viewer), "viewer"),
+            (recovery_key(), "viewer"),
+            (device(DeviceKind::Mcp, Some(DeviceRole::Admin)), "viewer"),
+        ] {
+            let viewer = web_viewer(&by);
+            assert_eq!(
+                viewer.user,
+                format!("portal:{PORTAL_TENANT}:{PORTAL_USER_ID}")
+            );
+            assert_eq!(viewer.role, role, "{by:?}");
+            assert!(viewer.cameras.is_empty());
+            assert!(viewer.session.is_none());
+        }
     }
 
     #[test]
@@ -2154,15 +2290,15 @@ mod tests {
             .execute_from_portal(
                 "camera.discovery.start",
                 &json!({"scope": "cidr", "cidr": "8.8.8.0/24", "_portal": false}),
-                true,
+                &owner(),
             )
             .await;
         let interfaces = remote
-            .execute_from_portal("camera.discovery.interfaces", &json!({}), true)
+            .execute_from_portal("camera.discovery.interfaces", &json!({}), &owner())
             .await
             .expect("interfaces");
         let unknown = remote
-            .execute_from_portal("camera.discovery.wipe", &json!({}), true)
+            .execute_from_portal("camera.discovery.wipe", &json!({}), &owner())
             .await;
         done(&state, &path).await;
 
@@ -2192,7 +2328,7 @@ mod tests {
                     .execute_from_portal(
                         method,
                         &json!({"address": "192.168.1.64", "username": "admin", "password_b64": "cHc=", "detect_id": "x"}),
-                        true,
+                        &owner(),
                     )
                     .await,
             );
@@ -2218,7 +2354,7 @@ mod tests {
                         "zones":[{"id":"bad", "kind":"include", "points":[[0,0],[2,0],[0,1]]}]
                     }
                 }),
-                true,
+                &owner(),
             )
             .await;
         assert!(
@@ -2233,11 +2369,11 @@ mod tests {
     async fn portal_images_use_the_existing_core_services_without_accepting_raw_urls() {
         let (remote, state, path) = remote("image-targets");
         let snapshot = remote
-            .execute_from_portal("camera.snapshot", &json!({"id":"missing"}), true)
+            .execute_from_portal("camera.snapshot", &json!({"id":"missing"}), &owner())
             .await
             .unwrap_err();
         let thumbnail = remote
-            .execute_from_portal("events.thumbnail", &json!({"id":-1}), true)
+            .execute_from_portal("events.thumbnail", &json!({"id":-1}), &owner())
             .await
             .unwrap_err();
         assert!(snapshot.contains("Camera not found"));
@@ -2249,12 +2385,12 @@ mod tests {
     async fn a_camera_added_from_the_portal_is_complete_and_its_password_stays_local() {
         let (remote, state, path) = remote("add");
         let added = remote
-            .execute(
+            .as_owner(
                 "camera.add",
                 &json!({"name": "Gate", "url": "rtsp://cam.invalid/1", "username": "admin", "password_b64": "c2VjcmV0"}),
             )
             .await;
-        let listed = remote.execute("camera.list", &json!({})).await;
+        let listed = remote.as_owner("camera.list", &json!({})).await;
         let stored = state.read().await.config.cameras.clone();
         done(&state, &path).await;
 
@@ -2271,7 +2407,7 @@ mod tests {
     async fn privacy_masks_are_kept_by_portal_edits_and_never_changed_from_the_portal() {
         let (remote, state, path) = remote("masks");
         let id = remote
-            .execute(
+            .as_owner(
                 "camera.add",
                 &json!({"name": "Yard", "url": "rtsp://cam.invalid/1"}),
             )
@@ -2281,19 +2417,19 @@ mod tests {
         let masks = vec![nw_core::privacy::PrivacyMask::rect(0.0, 0.0, 0.5, 0.5)];
         state.write().await.config.cameras[0].privacy_masks = masks.clone();
         let renamed = remote
-            .execute("camera.update", &json!({"id": id, "name": "Back yard"}))
+            .as_owner("camera.update", &json!({"id": id, "name": "Back yard"}))
             .await;
         let cleared = remote
-            .execute("camera.update", &json!({"id": id, "privacy_masks": []}))
+            .as_owner("camera.update", &json!({"id": id, "privacy_masks": []}))
             .await;
         let moved = remote
-            .execute(
+            .as_owner(
                 "camera.update",
                 &json!({"id": id, "privacy_masks": [{"shape": "rect", "points": [[0.5, 0.5], [1, 1]]}]}),
             )
             .await;
         let added = remote
-            .execute(
+            .as_owner(
                 "camera.add",
                 &json!({"name": "Gate", "url": "rtsp://cam.invalid/2",
                         "privacy_masks": [{"shape": "rect", "points": [[0, 0], [1, 1]]}]}),
@@ -2313,24 +2449,6 @@ mod tests {
             );
         }
         assert_eq!(stored.len(), 1);
-    }
-
-    const PORTAL_USER_ID: &str = "2b9e4c1a-6f0d-4a52-9d3e-7c1b0a8f5e21";
-
-    /// `params` as the relay hands them on when its `requester` names a
-    /// portal user of `role` (`run_remote_request`).
-    fn from_portal_user(role: &str, mut params: Value) -> Value {
-        params.set(
-            "_portal_viewer",
-            json!({"id": PORTAL_USER_ID, "tenant_id": "6a1f0e2d-3c4b-4d5e-8f70-91a2b3c4d5e6", "role": role}),
-        );
-        params
-    }
-
-    /// `params` as the relay hands them on when it names nobody.
-    fn from_nobody(mut params: Value) -> Value {
-        params.set("_portal_viewer", Value::Null);
-        params
     }
 
     /// The audit log so far, oldest first.
@@ -2364,7 +2482,7 @@ mod tests {
     ) {
         let (remote, state, path) = remote(name);
         let id = remote
-            .execute(
+            .as_owner(
                 "camera.add",
                 &json!({"name": "Yard", "url": "rtsp://cam.invalid/1"}),
             )
@@ -2375,34 +2493,37 @@ mod tests {
         (remote, state, path, id)
     }
 
-    /// A portal owner or admin, as the relay names them, changes a camera's
-    /// watermark choice; the audit log names that portal user, from the cloud.
+    /// A portal owner or admin, as the recorder's own device list names them,
+    /// changes a camera's watermark choice; the audit log names that portal
+    /// user and device.
     #[tokio::test]
     async fn a_portal_owner_or_admin_changes_a_cameras_export_watermark() {
         use nw_core::camera::WatermarkMode;
         let (remote, state, path, id) = with_camera("watermark-admin", WatermarkMode::On).await;
+        let logged_before = audit_entries(&state).await.len();
+        let admin = actor(DeviceRole::Admin);
 
         let by_admin = remote
             .execute(
                 "camera.update",
-                &from_portal_user("admin", json!({"id": id, "watermark": "off"})),
+                &json!({"id": id, "watermark": "off"}),
+                &admin,
             )
             .await;
         let after_admin = state.read().await.config.cameras[0].watermark;
         let by_owner = remote
             .execute(
                 "camera.update",
-                &from_portal_user("owner", json!({"id": id, "watermark": "inherit"})),
+                &json!({"id": id, "watermark": "inherit"}),
+                &owner(),
             )
             .await;
         let after_owner = state.read().await.config.cameras[0].watermark;
         let added = remote
             .execute(
                 "camera.add",
-                &from_portal_user(
-                    "admin",
-                    json!({"name": "Gate", "url": "rtsp://cam.invalid/2", "watermark": "on"}),
-                ),
+                &json!({"name": "Gate", "url": "rtsp://cam.invalid/2", "watermark": "on"}),
+                &admin,
             )
             .await;
         let stored = state.read().await.config.cameras.clone();
@@ -2417,12 +2538,13 @@ mod tests {
         assert_eq!(stored.len(), 2);
         assert_eq!(stored[1].watermark, WatermarkMode::On);
 
-        let actor = format!("portal:{PORTAL_USER_ID}");
+        let named = format!("portal:{PORTAL_USER_ID}");
         let by_user: Vec<(String, Value)> = entries
             .iter()
-            .filter(|e| e.actor == actor)
+            .skip(logged_before)
+            .filter(|e| e.actor == named)
             .map(|e| {
-                assert_eq!(e.source, "cloud");
+                assert_eq!(e.source, format!("cloud:{PORTAL_DEVICE_ID}"));
                 assert_eq!(e.result, "ok");
                 (
                     e.action.clone(),
@@ -2445,8 +2567,8 @@ mod tests {
         assert_eq!(by_user[2].1["fields"]["watermark"], "on");
     }
 
-    /// Anyone else (a viewer, an operator, a request the relay names nobody
-    /// for, a role the browser sealed itself) could otherwise switch the
+    /// Anyone else (a viewer, the recovery key, a reserved kind of key, any
+    /// of them with params that name an owner) could otherwise switch the
     /// watermark off for a camera and export it without one. The camera is
     /// left as it was and nothing is logged as changed.
     #[tokio::test]
@@ -2456,18 +2578,15 @@ mod tests {
         let logged_before = audit_entries(&state).await.len();
 
         let mut refused = Vec::new();
-        let requesters: [&dyn Fn(Value) -> Value; 6] = [
-            &|params| params,
-            &from_nobody,
-            &|params| from_portal_user("viewer", params),
-            &|params| from_portal_user("operator", params),
-            &|params| from_portal_user("", params),
-            &|mut params| {
-                params.set("_portal_viewer", json!("admin"));
-                params
-            },
+        let requesters = [
+            (actor(DeviceRole::Viewer), false),
+            (actor(DeviceRole::Viewer), true),
+            (recovery_key(), false),
+            (recovery_key(), true),
+            (device(DeviceKind::Mcp, Some(DeviceRole::Owner)), false),
+            (device(DeviceKind::Mcp, Some(DeviceRole::Owner)), true),
         ];
-        for with in requesters {
+        for (by, forged) in &requesters {
             for (method, params) in [
                 ("camera.update", json!({"id": id, "watermark": "off"})),
                 ("camera.update", json!({"id": id, "watermark": "inherit"})),
@@ -2480,7 +2599,12 @@ mod tests {
                     json!({"name": "Gate", "url": "rtsp://cam.invalid/2", "watermark": "off"}),
                 ),
             ] {
-                refused.push(remote.execute(method, &with(params)).await);
+                let params = if *forged {
+                    forged_owner(params)
+                } else {
+                    params
+                };
+                refused.push(remote.execute(method, &params, by).await);
             }
         }
         let stored = state.read().await.config.cameras.clone();
@@ -2509,7 +2633,7 @@ mod tests {
         use nw_core::camera::WatermarkMode;
         for mode in [WatermarkMode::On, WatermarkMode::Off] {
             let (remote, state, path, id) = with_camera("watermark-kept", mode).await;
-            let listed = remote.execute("camera.list", &json!({})).await.unwrap();
+            let listed = remote.as_owner("camera.list", &json!({})).await.unwrap();
             let as_listed = listed
                 .as_array()
                 .or_else(|| listed.get("cameras").and_then(Value::as_array))
@@ -2517,20 +2641,28 @@ mod tests {
                 .and_then(|camera| camera.get("watermark"))
                 .cloned()
                 .unwrap_or(Value::Null);
-            let requesters: [&dyn Fn(Value) -> Value; 5] = [
-                &|params| params,
-                &from_nobody,
-                &|params| from_portal_user("viewer", params),
-                &|params| from_portal_user("operator", params),
-                &|params| from_portal_user("admin", params),
+            let requesters = [
+                (owner(), false),
+                (actor(DeviceRole::Viewer), false),
+                (actor(DeviceRole::Viewer), true),
+                (recovery_key(), true),
+                (actor(DeviceRole::Admin), false),
             ];
             let mut edits = Vec::new();
-            for (n, with) in requesters.into_iter().enumerate() {
+            for (n, (by, forged)) in requesters.iter().enumerate() {
+                let with = |params: Value| {
+                    if *forged {
+                        forged_owner(params)
+                    } else {
+                        params
+                    }
+                };
                 edits.push(
                     remote
                         .execute(
                             "camera.update",
                             &with(json!({"id": id, "name": format!("Yard {n}")})),
+                            by,
                         )
                         .await,
                 );
@@ -2539,6 +2671,7 @@ mod tests {
                         .execute(
                             "camera.update",
                             &with(json!({"id": id, "notes": format!("gate {n}"), "watermark": as_listed})),
+                            by,
                         )
                         .await,
                 );
@@ -2570,7 +2703,7 @@ mod tests {
     async fn the_portal_cannot_change_the_recorders_watermark_setting() {
         let (remote, state, path) = remote("watermark-recorder");
         let by_admin = remote
-            .execute(
+            .as_owner(
                 "config.set",
                 &json!({"exports": {"watermark": {"enabled": true}}}),
             )
@@ -2589,13 +2722,13 @@ mod tests {
     async fn the_portal_cannot_change_a_cameras_certificate_trust() {
         let (remote, state, path) = remote("tls");
         let refused_add = remote
-            .execute(
+            .as_owner(
                 "camera.add",
                 &json!({"name": "Gate", "url": "rtsps://cam.invalid/1", "tls": {"skip_check": true}}),
             )
             .await;
         let id = remote
-            .execute(
+            .as_owner(
                 "camera.add",
                 &json!({"name": "Gate", "url": "rtsps://cam.invalid/1"}),
             )
@@ -2603,13 +2736,13 @@ mod tests {
             .expect("camera added")["id"]
             .clone();
         let refused_update = remote
-            .execute(
+            .as_owner(
                 "camera.update",
                 &json!({"id": id, "tls": {"skip_check": true}}),
             )
             .await;
         let renamed = remote
-            .execute("camera.update", &json!({"id": id, "name": "Front gate"}))
+            .as_owner("camera.update", &json!({"id": id, "name": "Front gate"}))
             .await;
         let mut methods = Vec::new();
         for method in [
@@ -2619,7 +2752,7 @@ mod tests {
         ] {
             methods.push(
                 remote
-                    .execute(method, &json!({"id": id, "sha256": "00".repeat(32)}))
+                    .as_owner(method, &json!({"id": id, "sha256": "00".repeat(32)}))
                     .await,
             );
         }
@@ -2640,10 +2773,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn portal_camera_changes_are_audited_as_portal() {
+    async fn portal_camera_changes_are_audited_as_the_portal_user_and_device() {
         let (remote, state, path) = remote("audited");
         let added = remote
-            .execute(
+            .as_owner(
                 "camera.add",
                 &json!({"name": "Gate", "url": "rtsp://cam.invalid/1", "username": "admin", "password_b64": "c2VjcmV0"}),
             )
@@ -2651,10 +2784,10 @@ mod tests {
             .expect("camera added");
         let id = added["id"].as_str().unwrap().to_owned();
         remote
-            .execute("camera.remove", &json!({"id": id}))
+            .as_owner("camera.remove", &json!({"id": id}))
             .await
             .expect("camera removed");
-        let refused = remote.execute("audit.list", &json!({})).await;
+        let refused = remote.as_owner("audit.list", &json!({})).await;
         let (audit, db) = {
             let st = state.read().await;
             (Arc::clone(&st.audit), Arc::clone(&st.db))
@@ -2686,11 +2819,13 @@ mod tests {
                 )
             })
             .collect();
+        let named = format!("portal:{PORTAL_USER_ID}");
+        let from = format!("cloud:{PORTAL_DEVICE_ID}");
         assert_eq!(
             seen,
             [
-                ("portal", "cloud", "camera_added", "Gate"),
-                ("portal", "cloud", "camera_removed", "Gate"),
+                (named.as_str(), from.as_str(), "camera_added", "Gate"),
+                (named.as_str(), from.as_str(), "camera_removed", "Gate"),
             ]
         );
         let all: String = entries.iter().map(|e| e.details.clone()).collect();
@@ -2701,7 +2836,7 @@ mod tests {
     async fn an_update_without_a_password_keeps_it_and_cannot_move_recordings() {
         let (remote, state, path) = remote("update");
         let id = remote
-            .execute(
+            .as_owner(
                 "camera.add",
                 &json!({"name": "Gate", "url": "rtsp://cam.invalid/1", "password_b64": "c2VjcmV0"}),
             )
@@ -2709,10 +2844,10 @@ mod tests {
             .expect("camera added")["id"]
             .clone();
         let renamed = remote
-            .execute("camera.update", &json!({"id": id, "name": "Front gate"}))
+            .as_owner("camera.update", &json!({"id": id, "name": "Front gate"}))
             .await;
         let repath = remote
-            .execute(
+            .as_owner(
                 "camera.update",
                 &json!({"id": id, "recording": {"local": {"enabled": true, "storage_path": "/etc", "quota_gb": null}}}),
             )
@@ -2734,7 +2869,7 @@ mod tests {
         // again must not send the stored ones there.
         let (remote, state, path) = remote("moved-credentials");
         let id = remote
-            .execute(
+            .as_owner(
                 "camera.add",
                 &json!({"name": "Gate", "url": "rtsp://cam.invalid/1", "username": "admin",
                         "password_b64": "c2VjcmV0", "onvif": {"device_url": "http://cam.invalid/onvif/device_service"}}),
@@ -2743,25 +2878,25 @@ mod tests {
             .expect("camera added")["id"]
             .clone();
         let moved_main = remote
-            .execute(
+            .as_owner(
                 "camera.update",
                 &json!({"id": id, "url": "rtsp://attacker.invalid/1"}),
             )
             .await;
         let moved_sub = remote
-            .execute(
+            .as_owner(
                 "camera.update",
                 &json!({"id": id, "sub_url": "rtsp://attacker.invalid/2"}),
             )
             .await;
         let moved_onvif = remote
-            .execute(
+            .as_owner(
                 "camera.update",
                 &json!({"id": id, "onvif": {"device_url": "http://attacker.invalid/onvif"}}),
             )
             .await;
         let same_host = remote
-            .execute(
+            .as_owner(
                 "camera.update",
                 &json!({"id": id, "url": "rtsp://CAM.invalid/2"}),
             )
@@ -2783,13 +2918,13 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            named.push(remote.execute("camera.update", &request).await);
+            named.push(remote.as_owner("camera.update", &request).await);
         }
-        let mut listed = remote.execute("camera.list", &json!({})).await.unwrap()[0].clone();
+        let mut listed = remote.as_owner("camera.list", &json!({})).await.unwrap()[0].clone();
         listed["url"] = json!("rtsp://attacker.invalid/1");
-        named.push(remote.execute("camera.update", &listed).await);
+        named.push(remote.as_owner("camera.update", &listed).await);
         let retyped = remote
-            .execute("camera.update",
+            .as_owner("camera.update",
                 &json!({"id": id, "url": "rtsp://new-cam.invalid/1", "username": "admin", "password_b64": "bmV3"}))
             .await;
         let stored = state.read().await.config.cameras[0].clone();
@@ -2833,12 +2968,12 @@ mod tests {
         ] {
             refused.push(
                 remote
-                    .execute("camera.add", &json!({"name": "Odd", "url": address}))
+                    .as_owner("camera.add", &json!({"name": "Odd", "url": address}))
                     .await,
             );
             refused.push(
                 remote
-                    .execute(
+                    .as_owner(
                         "camera.add",
                         &json!({"name": "Odd", "url": "rtsp://cam.invalid/1", "streams": [{"id": "x", "url": address}]}),
                     )
@@ -2846,7 +2981,7 @@ mod tests {
             );
         }
         let id = remote
-            .execute(
+            .as_owner(
                 "camera.add",
                 &json!({"name": "Gate", "url": "RTSP://cam.invalid/1", "sub_url": "",
                         "onvif": {"device_url": "http://cam.invalid/onvif/device_service"}}),
@@ -2859,10 +2994,10 @@ mod tests {
             json!({"id": id, "sub_url": "mfvideo:\\\\?\\usb#vid_046d&pid_0825\\global"}),
             json!({"id": id, "onvif": {"device_url": "file:///etc/hostname"}}),
         ] {
-            refused.push(remote.execute("camera.update", &change).await);
+            refused.push(remote.as_owner("camera.update", &change).await);
         }
         let renamed = remote
-            .execute("camera.update", &json!({"id": id, "name": "Front gate"}))
+            .as_owner("camera.update", &json!({"id": id, "name": "Front gate"}))
             .await;
         let cameras = state.read().await.config.cameras.len();
         done(&state, &path).await;
@@ -2881,7 +3016,7 @@ mod tests {
     async fn security_portal_cannot_list_the_nodes_usb_cameras() {
         let (remote, state, path) = remote("local-devices");
         let listed = remote
-            .execute_from_portal("camera.local_devices", &json!({}), true)
+            .execute_from_portal("camera.local_devices", &json!({}), &owner())
             .await;
         done(&state, &path).await;
         assert!(listed.unwrap_err().contains("not allowed"));
@@ -2902,7 +3037,7 @@ mod tests {
             height: None,
         });
         state.write().await.config.cameras.push(camera.clone());
-        let shown = remote.execute("camera.list", &json!({})).await.unwrap()[0].clone();
+        let shown = remote.as_owner("camera.list", &json!({})).await.unwrap()[0].clone();
         assert_eq!(shown["has_password"], true);
         assert_eq!(shown["url"], "rtsp://cam.invalid/main");
         assert_eq!(shown["sub_url"], "rtsp://cam.invalid/sub");
@@ -2910,7 +3045,7 @@ mod tests {
         assert!(!shown.to_string().contains("secret"));
         let mut update = shown;
         update["name"] = json!("Renamed gate");
-        let updated = remote.execute("camera.update", &update).await.unwrap();
+        let updated = remote.as_owner("camera.update", &update).await.unwrap();
         assert!(!updated.to_string().contains("secret"));
         assert_eq!(updated["has_password"], true);
         let stored = state.read().await.config.cameras[0].clone();
@@ -2925,7 +3060,7 @@ mod tests {
     async fn partial_recording_policy_updates_preserve_local_destination_and_validate_windows() {
         let (remote, state, path) = remote("policy-preservation");
         let added = remote
-            .execute(
+            .as_owner(
                 "camera.add",
                 &json!({"name":"Gate", "url":"rtsp://cam.invalid/1"}),
             )
@@ -2940,14 +3075,14 @@ mod tests {
             .execute_from_portal(
                 "camera.update",
                 &json!({"id":id,"recording":{"mode":"events","event_pre_sec":12}}),
-                true,
+                &owner(),
             )
             .await;
         assert!(changed.is_ok(), "{changed:?}");
         let stored = state.read().await.config.cameras[0].recording.clone();
         assert_eq!(stored.local.storage_path.as_deref(), Some("/local-only"));
         assert_eq!(stored.event_pre_sec, 12);
-        let listed = remote.execute("camera.list", &json!({})).await.unwrap();
+        let listed = remote.as_owner("camera.list", &json!({})).await.unwrap();
         assert_eq!(
             listed[0]["recording_policy_status"]["active_mode"],
             "events"
@@ -2956,7 +3091,7 @@ mod tests {
             listed[0]["recording_policy_status"]["cleanup_active"],
             false
         );
-        let invalid = remote.execute_from_portal("camera.update",&json!({"id":id,"recording":{"weekly_rules":[{"days":[0],"start":"24:00","end":"08:00","mode":"off"}]}}),true).await;
+        let invalid = remote.execute_from_portal("camera.update",&json!({"id":id,"recording":{"weekly_rules":[{"days":[0],"start":"24:00","end":"08:00","mode":"off"}]}}),&owner()).await;
         assert!(invalid.is_err());
         assert_eq!(state.read().await.config.cameras[0].recording, stored);
         done(&state, &path).await;
@@ -2966,22 +3101,22 @@ mod tests {
     async fn settings_change_within_bounds_but_never_by_path_or_outside_the_allowlist() {
         let (remote, state, path) = remote("settings");
         let changed = remote
-            .execute("config.set", &json!({"recording": {"segment_minutes": 5}}))
+            .as_owner("config.set", &json!({"recording": {"segment_minutes": 5}}))
             .await;
         let by_path = remote
-            .execute(
+            .as_owner(
                 "config.set",
                 &json!({"recording": {"storage_path": "/etc"}}),
             )
             .await;
         let debug = remote
-            .execute("config.set", &json!({"debug": {"gst_log": "trace"}}))
+            .as_owner("config.set", &json!({"debug": {"gst_log": "trace"}}))
             .await;
-        let unlink = remote.execute("cloud.unlink", &json!({})).await;
-        let playback = remote.execute("playback.open", &json!({})).await;
+        let unlink = remote.as_owner("cloud.unlink", &json!({})).await;
+        let playback = remote.as_owner("playback.open", &json!({})).await;
         let folder = std::env::temp_dir();
         let by_folder = remote
-            .execute(
+            .as_owner(
                 "storage.use_folder",
                 &json!({"path": folder.to_string_lossy()}),
             )
@@ -3005,15 +3140,15 @@ mod tests {
     async fn the_failover_folder_is_shown_to_the_portal_and_never_set_by_it() {
         let (remote, state, path) = remote("failover");
         state.write().await.config.recording.failover_path = Some("/srv/spare".into());
-        let shown = remote.execute("config.get", &json!({})).await;
+        let shown = remote.as_owner("config.get", &json!({})).await;
         let set = remote
-            .execute(
+            .as_owner(
                 "config.set",
                 &json!({"recording": {"failover_path": "/etc"}}),
             )
             .await;
         let off = remote
-            .execute("config.set", &json!({"recording": {"failover_path": ""}}))
+            .as_owner("config.set", &json!({"recording": {"failover_path": ""}}))
             .await;
         let config = state.read().await.config.clone();
         done(&state, &path).await;
@@ -3035,33 +3170,27 @@ mod tests {
     async fn the_portal_cannot_hand_over_a_cloud_key() {
         let (remote, state, path) = remote("portal-key-handover");
         let mut refused = Vec::new();
-        for sealed in [false, true] {
-            for step in ["query", "prove", "key"] {
-                refused.push(
-                    remote
-                        .execute_from_portal(
-                            "cloud.key_handover",
-                            &json!({"step": step, "id": "0123456789abcdef0123456789abcdef"}),
-                            sealed,
-                        )
-                        .await,
-                );
-            }
+        for step in ["query", "prove", "key"] {
+            refused.push(
+                remote
+                    .execute_from_portal(
+                        "cloud.key_handover",
+                        &json!({"step": step, "id": "0123456789abcdef0123456789abcdef"}),
+                        &owner(),
+                    )
+                    .await,
+            );
         }
         done(&state, &path).await;
         assert!(refused.iter().all(Result::is_err), "{refused:?}");
     }
 
     #[tokio::test]
-    async fn ptz_reaches_a_desktop_recorder_sealed_with_only_its_own_fields() {
+    async fn ptz_reaches_a_desktop_recorder_with_only_its_own_fields() {
         let (remote, state, path) = remote("portal-ptz");
-        // Unsealed PTZ is refused like any camera request.
-        let unsealed = remote
-            .execute_from_portal("ptz.stop", &json!({"camera_id":"a"}), false)
-            .await;
         // Unknown PTZ methods and hidden fields never reach the camera code.
         let unknown = remote
-            .execute_from_portal("ptz.reboot", &json!({"camera_id":"a"}), true)
+            .execute_from_portal("ptz.reboot", &json!({"camera_id":"a"}), &owner())
             .await;
         // A desktop recorder takes PTZ (camera operation, not configuration);
         // the camera does not exist here, so the core answers, not the relay.
@@ -3069,36 +3198,32 @@ mod tests {
             .execute_from_portal(
                 "ptz.move",
                 &json!({"camera_id":"nope","pan":0.5,"client_id":"web-tab1","url":"rtsp://x"}),
-                true,
+                &owner(),
             )
             .await;
         let bad_owner = remote
             .execute_from_portal(
                 "ptz.move",
                 &json!({"camera_id":"nope","pan":0.5,"client_id":"local"}),
-                true,
+                &owner(),
             )
             .await;
         done(&state, &path).await;
 
-        assert!(unsealed.unwrap_err().contains("encrypted"));
         assert!(unknown.unwrap_err().contains("not allowed"));
         assert_eq!(missing.unwrap_err(), "Camera not found");
         assert!(bad_owner.unwrap_err().contains("client"));
     }
 
     #[tokio::test]
-    async fn talk_probe_reaches_a_desktop_recorder_sealed_and_nothing_else_of_talk_does() {
+    async fn talk_probe_reaches_a_desktop_recorder_and_nothing_else_of_talk_does() {
         let (remote, state, path) = remote("portal-talk");
-        let unsealed = remote
-            .execute_from_portal("talk.probe", &json!({"camera_id":"a"}), false)
-            .await;
         // The camera does not exist here, so the core answers, not the relay.
         let missing = remote
             .execute_from_portal(
                 "talk.probe",
                 &json!({"camera_id":"nope","url":"rtsp://x"}),
-                true,
+                &owner(),
             )
             .await;
         // Sound goes through the live view room; the relay cannot start it.
@@ -3106,12 +3231,11 @@ mod tests {
             .execute_from_portal(
                 "talk.start",
                 &json!({"camera_id":"nope","client_id":"web-1","source":"tone"}),
-                true,
+                &owner(),
             )
             .await;
         done(&state, &path).await;
 
-        assert!(unsealed.unwrap_err().contains("encrypted"));
         assert_eq!(missing.unwrap_err(), "Camera not found");
         assert!(start.unwrap_err().contains("not allowed"));
     }
@@ -3173,21 +3297,21 @@ mod tests {
     #[tokio::test]
     async fn event_settings_are_readable_and_bounded_from_the_portal() {
         let (remote, state, path) = remote("event-settings");
-        let read = remote.execute("config.get", &json!({})).await.unwrap();
+        let read = remote.as_owner("config.get", &json!({})).await.unwrap();
         let changed = remote
-            .execute(
+            .as_owner(
                 "config.set",
                 &json!({"events": {"retention_days": 14, "push_port": 0}}),
             )
             .await;
         let hidden = remote
-            .execute(
+            .as_owner(
                 "config.set",
                 &json!({"events": {"listen_address": "0.0.0.0"}}),
             )
             .await;
         let low_port = remote
-            .execute("config.set", &json!({"events": {"push_port": 22}}))
+            .as_owner("config.set", &json!({"events": {"push_port": 22}}))
             .await;
         let events = state.read().await.config.events.clone();
         done(&state, &path).await;

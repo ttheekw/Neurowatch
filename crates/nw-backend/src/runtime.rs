@@ -412,11 +412,12 @@ async fn run() -> anyhow::Result<()> {
     // One camera-search service for every client: they share its result
     // cache and its one-search-at-a-time limit.
     let discovery = Arc::new(discovery::DiscoveryService::new());
-    let (exports, audit, overlays, backup) = {
+    let (exports, audit, db, overlays, backup) = {
         let st = state.read().await;
         (
             Arc::clone(&st.exports),
             Arc::clone(&st.audit),
+            Arc::clone(&st.db),
             Arc::clone(&st.plugins.overlays),
             Arc::clone(&st.backup),
         )
@@ -428,6 +429,7 @@ async fn run() -> anyhow::Result<()> {
         discovery: Arc::clone(&discovery),
         exports,
         audit,
+        db,
         overlays,
         backup,
         config_path: config_path.clone(),

@@ -50,6 +50,27 @@
       "verdict": "accept"
     },
     {
+      "name": "granting_op_issued_over_a_day_ahead",
+      "o": "{\"exp\":1790090001,\"iat\":1790086401,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"add\",\"op_id\":\"Y9e4dNdHGmnxlxX0bOvBCQ\",\"signer\":\"1UIH2hlJd9z0atv-wrwudbUtWopCGE_t_cAAJPDj6No\",\"target\":{\"expires_at\":null,\"kind\":\"browser\",\"label\":\"browser of user-new\",\"policy\":null,\"pub\":\"F8t5-ytBIPKx7GXkGY1uCLKOgT_rAeSkAIObheGAgM4\",\"role\":\"viewer\",\"user_id\":\"user-new\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
+      "origin": "device",
+      "sig": "bjw8eBWKVpAyc55NSHBMjf4AtzkQOjMPqy8G7o3w030BW-vLpxO4aMreP8Sdjm9r4L8lbfLM16j-MWT_9GEzDg",
+      "verdict": "future_iat"
+    },
+    {
+      "name": "granting_op_issued_a_day_ahead",
+      "o": "{\"exp\":1790090000,\"iat\":1790086400,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"add\",\"op_id\":\"su0k_vthjkM9E9bKMwRNrA\",\"signer\":\"1UIH2hlJd9z0atv-wrwudbUtWopCGE_t_cAAJPDj6No\",\"target\":{\"expires_at\":null,\"kind\":\"browser\",\"label\":\"browser of user-new\",\"policy\":null,\"pub\":\"F8t5-ytBIPKx7GXkGY1uCLKOgT_rAeSkAIObheGAgM4\",\"role\":\"viewer\",\"user_id\":\"user-new\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
+      "origin": "device",
+      "sig": "ZNaWt6r5FiE11JAzGDL5P3dm4vMvSwLEAVM3jUv4xRFneOR7bktnPm7gi4CaAEjVkrDKCV9zWcCCE8Oe-D55DQ",
+      "verdict": "accept"
+    },
+    {
+      "name": "raise_issued_over_a_day_ahead",
+      "o": "{\"exp\":1790090001,\"iat\":1790086401,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"set_role\",\"op_id\":\"E_3gCGTfhHqo_W-G5RSumg\",\"signer\":\"1UIH2hlJd9z0atv-wrwudbUtWopCGE_t_cAAJPDj6No\",\"target\":{\"pub\":\"Md6-VdN8cidosTcTHKpghwgLLgtguUvXhdFFdc-kmLw\",\"role\":\"admin\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
+      "origin": "device",
+      "sig": "-qggebQ0VRE3IWgNljpFXDjjZ9LqXM5XYUYKiLhxPkZE6ka6194hlCGhUZWXYZCOr_Djj91533pmwHVoFyJnAw",
+      "verdict": "future_iat"
+    },
+    {
       "name": "revoke_never_expires",
       "o": "{\"exp\":1782310400,\"iat\":1782224000,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"revoke\",\"op_id\":\"lmYZsrs9ZqihxHtp6uRn6Q\",\"signer\":\"1UIH2hlJd9z0atv-wrwudbUtWopCGE_t_cAAJPDj6No\",\"target\":{\"pub\":\"Md6-VdN8cidosTcTHKpghwgLLgtguUvXhdFFdc-kmLw\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
       "origin": "device",
@@ -183,11 +204,11 @@
       "verdict": "already_active"
     },
     {
-      "name": "revoke_of_unknown_key",
-      "o": "{\"exp\":1790003540,\"iat\":1789999940,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"revoke\",\"op_id\":\"zMszwmH004hIxEkYIQsw3g\",\"signer\":\"1UIH2hlJd9z0atv-wrwudbUtWopCGE_t_cAAJPDj6No\",\"target\":{\"pub\":\"Lwp7KfU2UgBc1HIKP-es0IyFpOKc1vSNGQXidtrG_-8\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
+      "name": "revoke_of_unknown_key_by_its_own_signature",
+      "o": "{\"exp\":1790003540,\"iat\":1789999940,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"revoke\",\"op_id\":\"zJZj0YslrW3Gsbayth0kMQ\",\"signer\":\"tAiM07iWLmSorDcW-4b8fnrh0CXx61YhVatmNhGyzCg\",\"target\":{\"pub\":\"tAiM07iWLmSorDcW-4b8fnrh0CXx61YhVatmNhGyzCg\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
       "origin": "device",
-      "sig": "bf9fpcfdgQ-p1Dj1KIwsbCYeo2Y-_M6bdZ7b8hRGHzSLQgRRKl8PRbtQiIDAxuL4fH6G2JQHOaSo_0f7tq_0AQ",
-      "verdict": "unknown_device"
+      "sig": "GGjoqmqSF16NVogYegwReF5ALHSxUPDwzBCXCP1gZMN1jwKyJHIp6kjMHCMVUSvUrMi_GE2ulbSAEShvgOJhDg",
+      "verdict": "signer_not_approved"
     },
     {
       "name": "label_with_control_character",
@@ -407,7 +428,7 @@
       "verdict": "bad_key"
     }
   ],
-  "description": "Device-list operations. Each case is applied on its own to the list the setup entries build, at time now. origin device: o and sig as sent (sig = Ed25519(signer, label || SHA-256(o))); local and relay: o written by the recorder, no signature. Every o names the list it is for (list, base64url of list_id); one for another list is refused with wrong_list. verdict is accept, no_change (valid, but the list is already as asked: nothing is logged or counted and the op_id is not used up), or the error code. The matrix covers every signer against every operation. The reserved verdicts change when those operations are activated.",
+  "description": "Device-list operations. Each case is applied on its own to the list the setup entries build, at time now. origin device: o and sig as sent (sig = Ed25519(signer, label || SHA-256(o))); local and relay: o written by the recorder, no signature. Every o names the list it is for (list, base64url of list_id); one for another list is refused with wrong_list. verdict is accept, no_change (valid, but the list is already as asked: nothing is logged or counted and the op_id is not used up), or the error code. The matrix covers every signer against every operation. The reserved verdicts change when those operations are activated. A granting operation (add, raise) is refused with future_iat when its iat is more than 86400 s ahead of now. Revoking a key that is not on the list leaves a tombstone, so it can never be added; only an owner device, the recovery key or a local admin may (relay: unknown_device). These are admission rules: rebuilding a stored log (device-log-v1.json) replays entries at their applied_at without the label, id, size, cap and grant-time rules.",
   "earlier_list_id": "GxsbGxsbGxsbGxsbGxsbGw",
   "ik_public": "_RckOFqgx1tk-3jNYC-h2ZH96_drE8WO1wLqyDXp9hg",
   "keys": {
@@ -988,6 +1009,69 @@
       "origin": "relay",
       "sig": "",
       "verdict": "not_allowed"
+    },
+    {
+      "name": "owner:revoke_of_unknown_key",
+      "o": "{\"exp\":1790003540,\"iat\":1789999940,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"revoke\",\"op_id\":\"Y8xVxPZqvM-6GvkSy41IYA\",\"signer\":\"1UIH2hlJd9z0atv-wrwudbUtWopCGE_t_cAAJPDj6No\",\"target\":{\"pub\":\"Lwp7KfU2UgBc1HIKP-es0IyFpOKc1vSNGQXidtrG_-8\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
+      "origin": "device",
+      "sig": "qCwWmqMad_4vqBlWYaWIew62M-Cb_tueqPwqit4czXr3jYBgDNuYruUzwre4xJf6QHOU0-CwWGEvY5DL5XeXDg",
+      "verdict": "accept"
+    },
+    {
+      "name": "admin:revoke_of_unknown_key",
+      "o": "{\"exp\":1790003540,\"iat\":1789999940,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"revoke\",\"op_id\":\"P1q5-sU6nJCDExNY1oQhMQ\",\"signer\":\"URw0oaLLUh3xa7JGuN6OeZfOI1x-drIqPXUDokgZ3Yo\",\"target\":{\"pub\":\"Lwp7KfU2UgBc1HIKP-es0IyFpOKc1vSNGQXidtrG_-8\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
+      "origin": "device",
+      "sig": "WcK1s08aKn6V58X783kd3P1ixEA8YeXAtvrK9uTMeASjzJ_ThM9mlDPYged6uIfs4OZs14TACalJt0dqapgzBQ",
+      "verdict": "not_allowed"
+    },
+    {
+      "name": "viewer:revoke_of_unknown_key",
+      "o": "{\"exp\":1790003540,\"iat\":1789999940,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"revoke\",\"op_id\":\"e0StKltSE-OqZo_n4kjt2g\",\"signer\":\"Md6-VdN8cidosTcTHKpghwgLLgtguUvXhdFFdc-kmLw\",\"target\":{\"pub\":\"Lwp7KfU2UgBc1HIKP-es0IyFpOKc1vSNGQXidtrG_-8\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
+      "origin": "device",
+      "sig": "_WUgTtd6WHVhxI4pWV8P8DcxIdmB_r7MbjmVJPkqUPOK6AbNUGZOo6ZelhUoS0zfgsZfejeA8CuDknDatXmADQ",
+      "verdict": "not_allowed"
+    },
+    {
+      "name": "recovery:revoke_of_unknown_key",
+      "o": "{\"exp\":1790003540,\"iat\":1789999940,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"revoke\",\"op_id\":\"izDjC5VPp2Fei8X_CN1OZQ\",\"signer\":\"HioTfH_iJ5-dfwZEAwoOnAtF94Hc5xrkUZwPQ4QDFlQ\",\"target\":{\"pub\":\"Lwp7KfU2UgBc1HIKP-es0IyFpOKc1vSNGQXidtrG_-8\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
+      "origin": "device",
+      "sig": "LNYgq1pHDHOjlovCUpwitmyn_Yp6UyVkxkOGCf_CdNGH7tVbGRx_X6KpAJsRO3kZE1CSDEbBcFXui3fIb1YaAA",
+      "verdict": "accept"
+    },
+    {
+      "name": "expired:revoke_of_unknown_key",
+      "o": "{\"exp\":1790003540,\"iat\":1789999940,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"revoke\",\"op_id\":\"o0mU5lo9umwnP4f10DW11Q\",\"signer\":\"MfMyLUkj02xBwQm9sAmRkxh77ZmUIJbkkmokx379DS8\",\"target\":{\"pub\":\"Lwp7KfU2UgBc1HIKP-es0IyFpOKc1vSNGQXidtrG_-8\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
+      "origin": "device",
+      "sig": "aMa4Hx_75qtZxZgSFXoZpLF0Wlnrx_6Dzf_unUbbwCxkR6n0rblc1UMXhN3zh-kqdpsv3Fmpn_L1HK-aekH3Dg",
+      "verdict": "signer_not_approved"
+    },
+    {
+      "name": "revoked:revoke_of_unknown_key",
+      "o": "{\"exp\":1790003540,\"iat\":1789999940,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"revoke\",\"op_id\":\"NWZS1S-1BYJKRGtOguHq_w\",\"signer\":\"ZMMIFf8m1cSv-OESdKOO1t0FUwSdpMEDcqlXW3p3aQk\",\"target\":{\"pub\":\"Lwp7KfU2UgBc1HIKP-es0IyFpOKc1vSNGQXidtrG_-8\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
+      "origin": "device",
+      "sig": "wFT_J8VxaxzCcBpv3-URS8FLBSbC44kikiqQC7Bo7YqsASvQwNEqrLNyYTEjJi1ZVqgdp40y3-FZSqbwOUmJDA",
+      "verdict": "signer_not_approved"
+    },
+    {
+      "name": "unknown:revoke_of_unknown_key",
+      "o": "{\"exp\":1790003540,\"iat\":1789999940,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"revoke\",\"op_id\":\"nTXSnEGJqeZ3ZnOfMaYOZw\",\"signer\":\"tAiM07iWLmSorDcW-4b8fnrh0CXx61YhVatmNhGyzCg\",\"target\":{\"pub\":\"Lwp7KfU2UgBc1HIKP-es0IyFpOKc1vSNGQXidtrG_-8\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
+      "origin": "device",
+      "sig": "F3K_xsjjvQizbw9T7O7FP3UhxiuSBZGnyEJma3Eapy0QZ44hlo37NFud3lMfw1Kmvo1HGuXN-go5AW0Id66dBg",
+      "verdict": "signer_not_approved"
+    },
+    {
+      "name": "local:revoke_of_unknown_key",
+      "o": "{\"exp\":1790003540,\"iat\":1789999940,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"revoke\",\"op_id\":\"v9TIkPGSjqTylh1jPuFJqg\",\"signer\":\"local\",\"target\":{\"pub\":\"Lwp7KfU2UgBc1HIKP-es0IyFpOKc1vSNGQXidtrG_-8\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
+      "origin": "local",
+      "sig": "",
+      "verdict": "accept"
+    },
+    {
+      "name": "relay:revoke_of_unknown_key",
+      "o": "{\"exp\":1790003540,\"iat\":1789999940,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"revoke\",\"op_id\":\"7xDD7Sc6EaONMNnZQhJIuw\",\"signer\":\"relay\",\"target\":{\"pub\":\"Lwp7KfU2UgBc1HIKP-es0IyFpOKc1vSNGQXidtrG_-8\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
+      "origin": "relay",
+      "sig": "",
+      "verdict": "unknown_device"
     },
     {
       "name": "owner:revoke_user_viewer",

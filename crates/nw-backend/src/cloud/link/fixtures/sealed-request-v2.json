@@ -1,5 +1,5 @@
 {
-  "description": "Sealed request v2 from an approved device, and its sealed reply. Each negative is opened with the method and request id it lists, then its signature is checked; error is the first check that refuses it.",
+  "description": "Sealed request v2 from an approved device, and its sealed reply. Each negative is opened with the method and request id it lists, then its signature is checked; error is the first check that refuses it. Each reply negative is opened with reply_scalar and the method and request id it lists; a reply opens only for its own request id and method, unchanged, as an envelope of exactly v (2), epk, nonce and ct.",
   "device_public": "1UIH2hlJd9z0atv-wrwudbUtWopCGE_t_cAAJPDj6No",
   "device_seed": "FRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRU",
   "exp": 1790000120,
@@ -218,6 +218,75 @@
   "reply_aad_hex": "6e772d7365616c65642d7265706c792d763200002436626137623831302d396461642d313164312d383062342d303063303466643433306338000a63616d6572612e61646400203031323334353637383961626364656630313233343536373839616263646566",
   "reply_ephemeral_scalar": "CwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCws",
   "reply_key": "UKYUCbHd0DJemxa3AOcZ6XcsBwALG9d4bpB8ZT0gSV0",
+  "reply_negatives": [
+    {
+      "envelope": {
+        "ct": "ssrvBUM5XfpUu7LSGmT1m3U8zNQ-DL316UeB2pq9qvh5socrvl5teMm6DND1Ch792fLGYhjdDFoUG6b5_vX7I4PDckhLZwGnPpxCLUVcQ6t2pYpAYxeDLN_skdtDRZjtdyU99z1UeO_ceI-RCNRBax_NjNj-_olT42T3vinh4p1UKKO5BHNIsR14bKDtAgxCWbeBltTLGXBLLLREHwK9Aadxcna4JV0_IgAc-zp_UnburxXyaWbc8QRJrWYVM1sGM7zdgbjemSXS9B6fCLt6kCiC4KeX9tlJrA_pvXwUYj2GHWbH9Fh2WeAnAfvFErOty7zc5bm0vkRuujUa5UyaM7cv7yHq53kTmSxl10X48qHapoFi7ocyk_pfxaT-",
+        "epk": "c7LYt2qptTZgAyvI9di-46OuTjs6f9Sa3oH3NHo0qmg",
+        "nonce": "DAwMDAwMDAwMDAwM",
+        "v": 2
+      },
+      "error": "unopenable",
+      "method": "camera.add",
+      "name": "reply_for_another_request_id",
+      "request_id": "ffffffffffffffffffffffffffffffff"
+    },
+    {
+      "envelope": {
+        "ct": "ssrvBUM5XfpUu7LSGmT1m3U8zNQ-DL316UeB2pq9qvh5socrvl5teMm6DND1Ch792fLGYhjdDFoUG6b5_vX7I4PDckhLZwGnPpxCLUVcQ6t2pYpAYxeDLN_skdtDRZjtdyU99z1UeO_ceI-RCNRBax_NjNj-_olT42T3vinh4p1UKKO5BHNIsR14bKDtAgxCWbeBltTLGXBLLLREHwK9Aadxcna4JV0_IgAc-zp_UnburxXyaWbc8QRJrWYVM1sGM7zdgbjemSXS9B6fCLt6kCiC4KeX9tlJrA_pvXwUYj2GHWbH9Fh2WeAnAfvFErOty7zc5bm0vkRuujUa5UyaM7cv7yHq53kTmSxl10X48qHapoFi7ocyk_pfxaT-",
+        "epk": "c7LYt2qptTZgAyvI9di-46OuTjs6f9Sa3oH3NHo0qmg",
+        "nonce": "DAwMDAwMDAwMDAwM",
+        "v": 2
+      },
+      "error": "unopenable",
+      "method": "camera.update",
+      "name": "reply_for_another_method",
+      "request_id": "0123456789abcdef0123456789abcdef"
+    },
+    {
+      "envelope": {
+        "ct": "s8rvBUM5XfpUu7LSGmT1m3U8zNQ-DL316UeB2pq9qvh5socrvl5teMm6DND1Ch792fLGYhjdDFoUG6b5_vX7I4PDckhLZwGnPpxCLUVcQ6t2pYpAYxeDLN_skdtDRZjtdyU99z1UeO_ceI-RCNRBax_NjNj-_olT42T3vinh4p1UKKO5BHNIsR14bKDtAgxCWbeBltTLGXBLLLREHwK9Aadxcna4JV0_IgAc-zp_UnburxXyaWbc8QRJrWYVM1sGM7zdgbjemSXS9B6fCLt6kCiC4KeX9tlJrA_pvXwUYj2GHWbH9Fh2WeAnAfvFErOty7zc5bm0vkRuujUa5UyaM7cv7yHq53kTmSxl10X48qHapoFi7ocyk_pfxaT-",
+        "epk": "c7LYt2qptTZgAyvI9di-46OuTjs6f9Sa3oH3NHo0qmg",
+        "nonce": "DAwMDAwMDAwMDAwM",
+        "v": 2
+      },
+      "error": "unopenable",
+      "method": "camera.add",
+      "name": "reply_ciphertext_changed",
+      "request_id": "0123456789abcdef0123456789abcdef"
+    },
+    {
+      "envelope": {
+        "ct": "ssrvBUM5XfpUu7LSGmT1m3U8zNQ-DL316UeB2pq9qvh5socrvl5teMm6DND1Ch792fLGYhjdDFoUG6b5_vX7I4PDckhLZwGnPpxCLUVcQ6t2pYpAYxeDLN_skdtDRZjtdyU99z1UeO_ceI-RCNRBax_NjNj-_olT42T3vinh4p1UKKO5BHNIsR14bKDtAgxCWbeBltTLGXBLLLREHwK9Aadxcna4JV0_IgAc-zp_UnburxXyaWbc8QRJrWYVM1sGM7zdgbjemSXS9B6fCLt6kCiC4KeX9tlJrA_pvXwUYj2GHWbH9Fh2WeAnAfvFErOty7zc5bm0vkRuujUa5UyaM7cv7yHq53kTmSxl10X48qHapoFi7ocyk_pfxaT-",
+        "epk": "c7LYt2qptTZgAyvI9di-46OuTjs6f9Sa3oH3NHo0qmg",
+        "nonce": "DAwMDAwMDAwMDAwM",
+        "v": 1
+      },
+      "error": "malformed",
+      "method": "camera.add",
+      "name": "reply_version_1",
+      "request_id": "0123456789abcdef0123456789abcdef"
+    },
+    {
+      "envelope": {
+        "ct": "ssrvBUM5XfpUu7LSGmT1m3U8zNQ-DL316UeB2pq9qvh5socrvl5teMm6DND1Ch792fLGYhjdDFoUG6b5_vX7I4PDckhLZwGnPpxCLUVcQ6t2pYpAYxeDLN_skdtDRZjtdyU99z1UeO_ceI-RCNRBax_NjNj-_olT42T3vinh4p1UKKO5BHNIsR14bKDtAgxCWbeBltTLGXBLLLREHwK9Aadxcna4JV0_IgAc-zp_UnburxXyaWbc8QRJrWYVM1sGM7zdgbjemSXS9B6fCLt6kCiC4KeX9tlJrA_pvXwUYj2GHWbH9Fh2WeAnAfvFErOty7zc5bm0vkRuujUa5UyaM7cv7yHq53kTmSxl10X48qHapoFi7ocyk_pfxaT-",
+        "epk": "c7LYt2qptTZgAyvI9di-46OuTjs6f9Sa3oH3NHo0qmg",
+        "head": {
+          "head": "r7liQSjWFBt6ww2MPG0K35oHqfTMTuhmYg19iCQRUSg",
+          "list": "HBwcHBwcHBwcHBwcHBwcHA",
+          "seq": 1,
+          "sig": "bZSe7zi0KXiwoOAiZttMKcGSC-1NBzOH57-CHtSqr9BDVoexbu4kViK0bQBBVCT2RcxMD7_jsdNJzD_D8DenCQ",
+          "signed_at": 1790000000
+        },
+        "nonce": "DAwMDAwMDAwMDAwM",
+        "v": 2
+      },
+      "error": "malformed",
+      "method": "camera.add",
+      "name": "reply_with_an_extra_key",
+      "request_id": "0123456789abcdef0123456789abcdef"
+    }
+  ],
   "reply_nonce": "DAwMDAwMDAwMDAwM",
   "reply_plaintext": "{\"head\":{\"head\":\"r7liQSjWFBt6ww2MPG0K35oHqfTMTuhmYg19iCQRUSg\",\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"seq\":1,\"sig\":\"bZSe7zi0KXiwoOAiZttMKcGSC-1NBzOH57-CHtSqr9BDVoexbu4kViK0bQBBVCT2RcxMD7_jsdNJzD_D8DenCQ\",\"signed_at\":1790000000},\"ok\":true,\"result\":{\"id\":\"cam-1\",\"name\":\"Gate\"}}",
   "reply_scalar": "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU",

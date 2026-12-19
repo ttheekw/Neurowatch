@@ -58,6 +58,13 @@ pub enum Pending {
     EventDelete {
         ids: Vec<i64>,
     },
+    /// A local admin's change to the web portal's approved devices
+    /// (`cloud.devices.revoke`, `.set_role`, `.reset`).
+    Devices {
+        action: Action,
+        /// The device named, if any.
+        device_id: Option<String>,
+    },
 }
 
 /// Requests compared before and after against the configuration.
@@ -117,11 +124,24 @@ pub async fn before(
                 | "plugins.credentials"
                 | "export.start"
                 | "events.delete"
+                | "cloud.devices.revoke"
+                | "cloud.devices.set_role"
+                | "cloud.devices.reset"
         )
     {
         return None;
     }
     match method {
+        "cloud.devices.revoke" | "cloud.devices.set_role" | "cloud.devices.reset" => {
+            Some(Pending::Devices {
+                action: match method {
+                    "cloud.devices.revoke" => Action::DeviceRevoked,
+                    "cloud.devices.set_role" => Action::DeviceRoleChanged,
+                    _ => Action::DeviceListReset,
+                },
+                device_id: text(params, "device_id").map(scrub_text),
+            })
+        }
         "auth.login" => {
             let st = state.read().await;
             let username = attempted_name(params);
@@ -403,6 +423,32 @@ pub async fn after(
                 ok,
             ));
         }
+        Pending::Devices { action, device_id } => {
+            let mut details = json!({ "by": "local" });
+            let target = match result {
+                // A key already revoked, or the role it already has: nothing
+                // changed, nothing to record.
+                Ok(answer) if answer.get("result") == Some(&json!("no_change")) => return,
+                Ok(answer) => {
+                    for key in ["role", "list"] {
+                        if let Some(value) = answer.get(key) {
+                            details.set(key, value.clone());
+                        }
+                    }
+                    answer
+                        .get("device_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or(device_id)
+                        .unwrap_or_else(|| "devices".to_owned())
+                }
+                Err(error) => {
+                    details.set("error", json!(scrub_text(&error.message)));
+                    device_id.unwrap_or_else(|| "devices".to_owned())
+                }
+            };
+            audit.record(NewEntry::new(caller, action, target, details, ok));
+        }
     }
 }
 
@@ -525,6 +571,135 @@ mod tests {
             let details: Value = serde_json::from_str(&entries[0].details).unwrap();
             assert_eq!(details["watermarked"].as_bool(), watermarked, "{details}");
         }
+    }
+
+    /// A local admin's changes to the approved devices are audited as that
+    /// admin, with what changed; a change that changed nothing is not, and
+    /// neither are reading the list or making a pairing code (a code is
+    /// never written anywhere).
+    #[tokio::test]
+    async fn local_changes_to_the_approved_devices_are_audited() {
+        let state = Arc::new(RwLock::new(AppState::new(
+            AppConfig::default(),
+            std::env::temp_dir().join(format!("nw-audit-hook-{}.json", uuid::Uuid::new_v4())),
+            HwAccelKind::Software,
+        )));
+        for method in [
+            "cloud.devices.list",
+            "cloud.devices.pair_code",
+            "cloud.devices.pair_cancel",
+        ] {
+            assert!(
+                before(method, &json!({"role": "owner"}), &state)
+                    .await
+                    .is_none(),
+                "{method}"
+            );
+        }
+        let caller = Caller {
+            actor: "ann".into(),
+            source: String::new(),
+        };
+        let cases: [(&str, Value, Result<Value, RpcError>); 5] = [
+            (
+                "cloud.devices.revoke",
+                json!({"device_id": "DEV1"}),
+                Ok(json!({"result": "accept", "device_id": "DEV1"})),
+            ),
+            (
+                "cloud.devices.set_role",
+                json!({"device_id": "DEV2", "role": "admin"}),
+                Ok(json!({"result": "accept", "device_id": "DEV2", "role": "admin"})),
+            ),
+            (
+                "cloud.devices.set_role",
+                json!({"device_id": "DEV2", "role": "admin"}),
+                Ok(json!({"result": "no_change", "device_id": "DEV2", "role": "admin"})),
+            ),
+            (
+                "cloud.devices.reset",
+                json!({}),
+                Ok(json!({"list": "AAAAAAAAAAAAAAAAAAAAAA", "seq": 0})),
+            ),
+            (
+                "cloud.devices.revoke",
+                json!({"device_id": "DEV3"}),
+                Err(RpcError::invalid_params("refused: unknown_device")),
+            ),
+        ];
+        for (method, params, result) in cases {
+            let pending = before(method, &params, &state).await.unwrap();
+            after(pending, &caller, &result, &state).await;
+        }
+        let audit = Arc::clone(&state.read().await.audit);
+        audit.flush().await;
+        let mut entries = {
+            let st = state.read().await;
+            let db = st.db.lock().unwrap();
+            crate::audit::store::list(
+                &db,
+                &crate::audit::store::Filter {
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        entries.reverse();
+        let seen: Vec<(String, String, String, Value, &str)> = entries
+            .into_iter()
+            .map(|entry| {
+                (
+                    entry.action,
+                    entry.actor,
+                    entry.target,
+                    serde_json::from_str(&entry.details).unwrap(),
+                    entry.result,
+                )
+            })
+            .collect();
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert_eq!(
+            seen[0],
+            (
+                "device_revoked".into(),
+                "ann".into(),
+                "DEV1".into(),
+                json!({"by": "local"}),
+                "ok"
+            )
+        );
+        assert_eq!(
+            seen[1],
+            (
+                "device_role_changed".into(),
+                "ann".into(),
+                "DEV2".into(),
+                json!({"by": "local", "role": "admin"}),
+                "ok"
+            )
+        );
+        assert_eq!(
+            seen[2],
+            (
+                "device_list_reset".into(),
+                "ann".into(),
+                "devices".into(),
+                json!({"by": "local", "list": "AAAAAAAAAAAAAAAAAAAAAA"}),
+                "ok"
+            )
+        );
+        assert_eq!(
+            (&seen[3].0, &seen[3].2, seen[3].4),
+            (&"device_revoked".to_owned(), &"DEV3".to_owned(), "failed")
+        );
+        assert!(
+            seen[3].3["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("unknown_device")),
+            "{:?}",
+            seen[3].3
+        );
     }
 
     #[test]

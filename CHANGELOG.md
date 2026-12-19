@@ -41,6 +41,29 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   backup server. This is not end-to-end encryption: the recorder uses the key
   the cloud gives it. See
   [Encryption](docs/encryption.md#neurowatch-cloud).
+- **The web portal's settings, camera management, event and plugin requests
+  now work only from browsers and phones the recorder approved.** Each of
+  these requests must now be signed by an approved browser or phone and
+  encrypted for the recorder; the recorder refuses anything else, and takes
+  who asks and their role (owner, admin or viewer) from its own list, never
+  from NeuroWatch Cloud. Live viewing, playback, Talk, clip exports,
+  diagnostics and thumbnails are not covered by this approval yet. A
+  local administrator approves a browser with a one-time pairing code made at
+  the recorder (valid for 10 minutes), through the local connection's
+  `cloud.devices.*` methods: `pair_code`, `pair_cancel`, `list`, `revoke`,
+  `set_role` and `reset`. The desktop app has no screen for these yet.
+  **After updating, the web portal cannot change settings, manage cameras or
+  read events and plugins on this recorder until a browser is paired at the
+  recorder once.** `cloud.status` now includes the recorder's `fingerprint`
+  and a summary of its approved `devices`. The list is kept in the recorder
+  database and checked against `devices.anchor` in the cloud link folder: if
+  the database goes back (for example, an older copy is restored), these
+  portal requests stop until the list is reset, and every browser is paired
+  again. A reset also replaces the recorder's sealing key, so nothing sent
+  before it can be used after it. Approvals, their expiry and the times the
+  list records follow the recorder computer's own clock. Unlinking removes the
+  list. Every change to it is in the audit log. See
+  [Encryption in NeuroWatch](docs/encryption.md#neurowatch-cloud).
 - **New: Load Streams finds a camera's streams when ONVIF is off.** On the
   **Camera** tab, **Automatic** (formerly **Automatic (ONVIF)**) still asks the
   camera over ONVIF first; when ONVIF is off or does not answer, NeuroWatch

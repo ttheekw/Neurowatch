@@ -8,7 +8,7 @@
   "compact": "HWX521Y2KSJ1VD90",
   "confirm": "Y_sUciuCfjDUyN8NbKVNsYm0tyHLhZbMR300UpLn_IU",
   "confirm_input_hex": "6e772d706169722d636f6e6669726d2d763100002436626137623831302d396461642d313164312d383062342d303063303466643433306338fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618e8da63a40ca687c87cfce05cb24a786c7e75cc49c70db5573f026f1c6a86ceaa000000000000000159d36824d3a374c1ee6688fe247981a9f117bbfc4c6a13f8c0ae68db4368786e",
-  "description": "Pairing at the recorder. s: 80 bits, 16 Crockford characters. DR = LP(pub) || LP(label) || LP(user_id) || LP(tenant); mac = HMAC-SHA256(s, label || LP(node_id) || IK || pub || SHA-256(DR)); confirm = HMAC-SHA256(s, confirm label || LP(node_id) || IK || pub || u64be(seq) || head) over the head that includes the new device. p is sent as a devices.pair request (sealed request v2) signed by the key it asks to add; each negative is signed by signer_seed. node_id, user_id and tenant are 1 to 64 ASCII letters, digits, '-' or '_'; a QR code is refused for any other node_id.",
+  "description": "Pairing at the recorder. s: 80 bits, 16 Crockford characters. DR = LP(pub) || LP(label) || LP(user_id) || LP(tenant); mac = HMAC-SHA256(s, label || LP(node_id) || IK || pub || SHA-256(DR)); confirm = HMAC-SHA256(s, confirm label || LP(node_id) || IK || pub || u64be(seq) || head) over the head that includes the new device. p is sent as a devices.pair request (sealed request v2) signed by the key it asks to add; each negative is signed by signer_seed. node_id, user_id and tenant are 1 to 64 ASCII letters, digits, '-' or '_'; a QR code is refused for any other node_id. exchange is the whole pairing as relayed: request is the sealed request (inner is its plaintext), reply the sealed reply that opens with reply_scalar to reply_plaintext, whose result is {confirm, sealing, device} and whose head is the head confirm covers. A negative's error is the reason the recorder logs; the device is only ever answered reply_code, the same for every refusal before the MAC matches.",
   "device_seed": "HR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0",
   "dr_hex": "0020e8da63a40ca687c87cfce05cb24a786c7e75cc49c70db5573f026f1c6a86ceaa000d4b69746368656e2070686f6e65000a757365722d6f776e6572002437633965363637392d373432352d343064652d393434622d653037666331663930616537",
   "entry": {
@@ -18,6 +18,27 @@
     "origin": 3,
     "seq": 1,
     "sig": ""
+  },
+  "exchange": {
+    "gen": 3,
+    "inner": "{\"dev\":\"6NpjpAymh8h8_OBcskp4bH51zEnHDbVXPwJvHGqGzqo\",\"exp\":1790000060,\"iat\":1790000000,\"id\":\"0123456789abcdef0123456789abcdef\",\"p\":\"{\\\"device\\\":{\\\"label\\\":\\\"Kitchen phone\\\",\\\"pub\\\":\\\"6NpjpAymh8h8_OBcskp4bH51zEnHDbVXPwJvHGqGzqo\\\",\\\"tenant\\\":\\\"7c9e6679-7425-40de-944b-e07fc1f90ae7\\\",\\\"user_id\\\":\\\"user-owner\\\"},\\\"mac\\\":\\\"zI_YJTgAQsAXGKFmopzX41iHS4ZrlDQFZn0-317QQWM\\\"}\",\"reply_key\":\"UKYUCbHd0DJemxa3AOcZ6XcsBwALG9d4bpB8ZT0gSV0\",\"rn\":\"BwcHBwcHBwcHBwcHBwcHBw\",\"sig\":\"vbJN6BGAEBiyBrrB0o-40ChJZfgccuO4YJsScz5LmMiRrZkFGendT77m7BAdyiHhhsb7ktPk6yaRHeu9eedfBQ\"}",
+    "method": "devices.pair",
+    "reply": {
+      "ct": "BrkjyVltGI6RnKRoyLsBddr31FaUK5XxPeD7Mv-j4aqXWb2uGDGL6oZoMl58V8N10Pk4SNrHLpGthsd2_YVruXGkARTIYXoSOP1fl6wG9SrttnuTbvAevlKNxfcBWTbhQwSEc4OjHfZEvO8HqKk56s_bRyfjLwa5rJMUH1Y__UIGEA9N71IIjg8G2v8h0OpJR_SlT5Y_Cx7MHtriXPnkR_IPf0_3sHiw-tNZYOhgtwwaVMdkXbxPhRAM0dCcvGapaGB60FHJWF0LLaARQvWu-SZQOy7yBi2bScqfzH6XGBteYesG_-y3EeRRWSRdQMtolMSJjQ4Jw8KgCLHjdKduoVtVyrbsAbigg4kudWVY3N_dJdYUn4Yr3S0cNbd6yCkH3qWXKGwflrNrqFmD9-0TwtWr-Pnu7hYvAtuoWwK1LSnZ05xmzX9SWc1O6P7e9q_9gP0DaXuueeQ_pwRMRXcVmhhRIvA3A-VHz8zDofpKOuyDvvb-o5ORVfOyvMhgek5W6vuQsUlC2nOb1oKdfZRkQE8dbZEMlqpQFpR3kyZzf7vYZNw9fFxZrjIB3jOHBp8tT8jJFpQG4ZKoXHdR1jghb9sBLMlDao6EbDGitVqMVHr_nWvSwHKuamciJDhQz24_WkMDCeK-nQzAtcHflkQO_sqk9J9Bo1bGbQ2F86d7yK9D8WQK24hJ6CjuioMECeNKDqA1eWzJ7NSCW90RCFl4HomNUZ0V6GIaR3y0ji_WA_906d9QG8L9JXltLk4lGrkv0ySSFx_0nO_nJQWnBUcVMkFwqlLHY5Iv-EB6FCiKvWSw91PsOX0XvNOMgUVKg5Yo5QN8Fb0Hy5nUV3jn6jZnb08hAlP-v8jvg-RfRM-VrgTZJ7EixMHvl9zQ5PuIywymLprhEzmzII-qlaJpD2UwAUtvenIQvuEj46MUY3xaSftz1a5kEFuXqLrcQ__yGnueS2AyavHNn5qXwSozusLAMbekB1jPA8hI7ULVNja1TWYXRjNQpfoYf4O5USygugIa4L_RhlffdgRPpXl2pNHvXaPAVTTBSMJWDrrvCizlaD-9IzEgpBTJbXa_aLLU6eEjpDna1afM76skHLFV6NhetZFnnO9ui9Uun32oxyZxfoWahK32_ScpK2c-yv7uPAmn7pxWzA",
+      "epk": "9bLW5g-Ud-MQwpgtqqbJE2wQihd3xZR-RI-jfWgXRVc",
+      "nonce": "CAgICAgICAgICAgI",
+      "v": 2
+    },
+    "reply_plaintext": "{\"head\":{\"head\":\"WdNoJNOjdMHuZoj-JHmBqfEXu_xMahP4wK5o20NoeG4\",\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"seq\":1,\"sig\":\"tLubTy4G0YkA5NZc1mZTzagsKW9CDgJaraRRVqPb-s5FVM-YAg308kmvgDy-g4Qpz4EdKFzdZ-o9oSTdMIW1Cw\",\"signed_at\":1790000000},\"ok\":true,\"result\":{\"confirm\":\"Y_sUciuCfjDUyN8NbKVNsYm0tyHLhZbMR300UpLn_IU\",\"device\":{\"added_at\":1790000000,\"added_by\":{\"device_id\":null,\"origin\":\"local\",\"user_id\":null},\"device_id\":\"NVZF77V6TZG4JP222RCG9C0JJ4\",\"expires_at\":null,\"kind\":\"phone\",\"label\":\"Kitchen phone\",\"pub\":\"6NpjpAymh8h8_OBcskp4bH51zEnHDbVXPwJvHGqGzqo\",\"role\":\"owner\",\"user_id\":\"user-owner\"},\"sealing\":{\"gen\":3,\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"not_after\":1797776000,\"not_before\":1790000000,\"seal_pub\":\"e06Qm75__kTEZaIgA31gjuNYl9Me-XLwf3SJLLD3PxM\",\"sig\":\"iTwwUOghHE5wa3rgzf8zrmFgnhS579oZVSdExfWvFi-pd-9BNAWfyGDmHfxQUZQcsxeuS5iZKRzMJhbQ2jS5DA\",\"v\":1}}}",
+    "reply_scalar": "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU",
+    "request": {
+      "ct": "wGgN6xSyiYUYW6ijuvEZVJ5qwRR1UMuztAsKjHkKZNCPaL2JZB4cLboZrIgozm18s9G-wSYgn8QtKdfU8U9Lmy4xgkk4nkJM3ivJKt3ssqZu0ZZI0kKQE7oEiRflYvanXjMIuXnfu0OglVCTMtuQwS1ugJgzYLBSIT4xLwRkZnLDbmHCpw_6_cnR_U9PZ8XZVmQW8RHwWvIwuxrJt7bAZNna1qgCD0xK_zuFnZ1dOS0H3EO3klM8st1qDyoOwDTEwg_Cd7kuNe47Eo3btqmssmKVNn_aAiAzK8ggrhrQpLMWmtRbegUuFEc5V6rNb3eOjyytMCQ4LqYTO67vVWUqtS0sqCMv8qoN_QwsFJHtqsiQRO33WbmiAiPmRnzE5fxk-uqSNDC8fOmvVbngWUaQ93vrHsqTCwV0OSW0SaezkCEF117vce6N3GhUP1UzkiWb6EADWLMCOAc3qVraOZzF8u4Y0puUxfaGL-Qvru4-qfPjzh0vGWy9cVMZY1YHTsIbcMTVIm3mijbhbz2MdL7u-Gd0V4EdjKri74kw_wvpn1BPLYCJyszRs7zst41vsB302902MrOgKfla2m3SZnmRJ5oiaQv4nDdCI8KSAUisDthBP7oxeM2vvcQkDwafnmntRNVcG5Mj4OPAz9XpahYegWXOq9owA0jdzaB6ShPD09Wr_sp0N720LQGDnWgQ2yl0MrmTL7WIzlZb6utIFjY7JBV5CEBXWpA3r78o1cCE4xkP3oLsPMc",
+      "epk": "Xf7dO2vUf2-ijuFdlp1bsOpTd01Ii9r53xxuASSz7yI",
+      "gen": 3,
+      "nonce": "BAQEBAQEBAQEBAQE",
+      "v": 2
+    },
+    "request_id": "0123456789abcdef0123456789abcdef"
   },
   "head": "WdNoJNOjdMHuZoj-JHmBqfEXu_xMahP4wK5o20NoeG4",
   "head_statement": {
@@ -45,6 +66,7 @@
         },
         "mac": "VanzDSOeUxV81uuqTb4Co36P2l18O7xzT6XlvWmvxXA"
       },
+      "reply_code": "pairing_refused",
       "signer_seed": "HR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0"
     },
     {
@@ -59,6 +81,7 @@
         },
         "mac": "Nh6R38x6MeOtagf2EzCbcuQtcKMD3v8fk3V14HJyRkk"
       },
+      "reply_code": "pairing_refused",
       "signer_seed": "HR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0"
     },
     {
@@ -74,6 +97,7 @@
         "mac": "zI_YJTgAQsAXGKFmopzX41iHS4ZrlDQFZn0-317QQWM",
         "role": "owner"
       },
+      "reply_code": "pairing_refused",
       "signer_seed": "HR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0"
     },
     {
@@ -88,6 +112,7 @@
         },
         "mac": "zI_YJTgAQsAXGKFmopzX41iHS4ZrlDQFZn0-317QQWM"
       },
+      "reply_code": "pairing_refused",
       "signer_seed": "HBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw"
     },
     {
@@ -102,6 +127,7 @@
         },
         "mac": "3NvyRrRKvIxhSTmdyfaeMhFE1yhSL9WqOAtzUC-Dq5M"
       },
+      "reply_code": "pairing_refused",
       "signer_seed": "HR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0"
     }
   ],

@@ -43,9 +43,9 @@ installed) and **Uninstall…**. Admin RPC: `plugins.official.list`, `plugins.of
 action: enable|install|update|uninstall}` → `{job}`, `plugins.official.job`, `plugins.official.cancel`
 and `plugins.official.check_update`. The recorder runs one such job at a time; each install, update
 and uninstall is written to the audit log as the user who started it. Through NeuroWatch Cloud the
-recorder accepts these five methods only end-to-end encrypted and only from an owner or admin of the
-recorder, as the cloud names them (never as the browser claims); each passes on only its own fields,
-and the audit log names that portal user.
+recorder accepts these five methods only end-to-end encrypted and only from a browser or phone that
+its own list approves as an owner or admin (never as the cloud or the browser claims); each passes on
+only its own fields, and the audit log names that portal user and device.
 Published for Windows x86_64 and Linux x86_64/arm64; other systems show why not.
 
 **Enable** starts an installed copy that is not running (Linux: the package's systemd user unit,
@@ -229,8 +229,8 @@ Plugin pages are shown in the NeuroWatch Cloud portal only; the desktop app has 
 and runs no local web server (its Plugins tab has built-in Settings, Live and Output views for
 every plugin). The portal shows a page in an opaque-origin iframe sandbox with the SDK. Page
 requests are sealed end to end through the existing control plane and fetched from the plugin by
-the recorder; authenticated requester identity is attached by the portal server outside the
-browser-controlled envelope. No cookies, recorder tokens or vendor credentials reach a plugin
+the recorder; who asks is the approved browser or phone that signed the request, as the
+recorder's own device list records it (its user and role), never a field of the request. No cookies, recorder tokens or vendor credentials reach a plugin
 frame. Video uses the ordinary LiveKit panel beside the page, so dashboard traffic never tunnels
 video through the page RPC. Permissions are rechecked on every request.
 

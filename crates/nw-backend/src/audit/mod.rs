@@ -160,6 +160,16 @@ pub enum Action {
     RecordingExported,
     EventDeleted,
     AuditExported,
+    /// A browser or phone was approved for web-portal requests.
+    DeviceAdded,
+    /// Approved devices were removed.
+    DeviceRevoked,
+    DeviceRoleChanged,
+    /// A local admin started a new, empty device list.
+    DeviceListReset,
+    /// The stored device list is older than the last one this recorder
+    /// wrote (restored from a backup, or changed outside it).
+    DeviceListRolledBack,
 }
 
 impl Action {
@@ -179,6 +189,11 @@ impl Action {
         Self::RecordingExported,
         Self::EventDeleted,
         Self::AuditExported,
+        Self::DeviceAdded,
+        Self::DeviceRevoked,
+        Self::DeviceRoleChanged,
+        Self::DeviceListReset,
+        Self::DeviceListRolledBack,
     ];
 
     /// The stable code stored and shown for this action.
@@ -199,6 +214,11 @@ impl Action {
             Self::RecordingExported => "recording_exported",
             Self::EventDeleted => "event_deleted",
             Self::AuditExported => "audit_exported",
+            Self::DeviceAdded => "device_added",
+            Self::DeviceRevoked => "device_revoked",
+            Self::DeviceRoleChanged => "device_role_changed",
+            Self::DeviceListReset => "device_list_reset",
+            Self::DeviceListRolledBack => "device_list_rolled_back",
         }
     }
 
@@ -243,6 +263,16 @@ impl Caller {
         Self {
             actor: format!("portal:{id}"),
             source: "cloud".into(),
+        }
+    }
+
+    /// A request from an approved device of the web portal: the user the
+    /// recorder's own device list names (`portal:<user id>`), from the
+    /// device (`cloud:<device id>`).
+    pub fn portal_device(user_id: &str, device_id: &str) -> Self {
+        Self {
+            actor: format!("portal:{user_id}"),
+            source: format!("cloud:{device_id}"),
         }
     }
 
@@ -380,6 +410,11 @@ mod tests {
                 "recording_exported",
                 "event_deleted",
                 "audit_exported",
+                "device_added",
+                "device_revoked",
+                "device_role_changed",
+                "device_list_reset",
+                "device_list_rolled_back",
             ]
         );
         for action in Action::ALL {
@@ -585,6 +620,11 @@ mod tests {
         assert_eq!(
             (user.actor.as_str(), user.source.as_str()),
             ("portal:2b9e4c1a-6f0d-4a52-9d3e-7c1b0a8f5e21", "cloud")
+        );
+        let device = Caller::portal_device("user-7", "4XKQ1T9V2M8R6Y0B3C5D7F9G1H");
+        assert_eq!(
+            (device.actor.as_str(), device.source.as_str()),
+            ("portal:user-7", "cloud:4XKQ1T9V2M8R6Y0B3C5D7F9G1H")
         );
     }
 }

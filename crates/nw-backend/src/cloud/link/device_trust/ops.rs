@@ -21,9 +21,41 @@
 //! An operation that would change nothing (revoking a key already revoked,
 //! revoking a user with no devices left, setting the role a device already
 //! has) gives [`OpOutcome::NoChange`]: it is not logged, not counted
-//! towards the entry cap, and its `op_id` is not used up.
+//! towards the entry cap, and its `op_id` is not used up. So a signed
+//! `set_role` that changed nothing can be sent again later and then apply,
+//! if the list changed in between (the device's role was lowered). It is
+//! checked again then, as a new operation: its signer must still be an
+//! approved owner, and a raise must still be inside its `exp` (at most 30
+//! days after an `iat` at most a day ahead). It can only do what its signer
+//! could do at that moment.
+//!
+//! An owner browser or phone, the recovery key or a local admin may revoke
+//! a key that is not on the list: the key gets a tombstone, so it can never
+//! be added later. The relay may not (`unknown_device`), and neither may an
+//! admin or viewer device (`not_allowed`).
+//!
+//! # Admission and replay
+//!
+//! The checks come in two sets, [`Rules`]:
+//!
+//! - Replay ([`Rules::Replay`]) is what rebuilding the list from its stored
+//!   log checks: the binding (node, node key, organisation, list), the
+//!   version, the origin and signer, the signature, that the signer was an
+//!   approved device when the entry was applied, who may make the change
+//!   (the signer table), unused `op_id`s, that the change is possible
+//!   (tombstones, already approved, unknown), reserved operations, and
+//!   that the entry changed something.
+//! - Admission ([`Rules::Admission`]) adds the policy for new operations:
+//!   label and id rules, the size of `o`, the device and log caps, and the
+//!   time limits on grants (lifetime, `exp`, an `iat` at most a day ahead,
+//!   an `expires_at` still in the future).
+//!
+//! An entry admitted once is always rebuilt, even after the admission
+//! policy is tightened. A change to the replay rules needs a new operation
+//! version (`o.v`), with entries of the earlier version replayed by the
+//! earlier rules.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use serde_json::{json, Map, Value};
@@ -45,6 +77,24 @@ pub const MAX_ACTIVE_PER_RECORDER: usize = 200;
 pub const MAX_LOG_ENTRIES: u64 = 10_000;
 /// Largest `o` text.
 pub const MAX_OP_BYTES: usize = 8 * 1024;
+/// How far ahead of the recorder's clock a granting operation's `iat` may
+/// be (a day, for clocks that are off).
+pub const MAX_FUTURE_IAT_SECS: u64 = 86_400;
+
+/// Which checks apply: see the module documentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rules {
+    /// A new operation reaching the recorder: every check.
+    Admission,
+    /// A stored entry while rebuilding the list: no admission policy.
+    Replay,
+}
+
+impl Rules {
+    fn admits(self) -> bool {
+        self == Self::Admission
+    }
+}
 
 const OP_KEYS: [&str; 11] = [
     "v", "op", "op_id", "node", "node_key", "tenant", "list", "iat", "exp", "signer", "target",
@@ -113,6 +163,8 @@ pub enum OpError {
     LogFull,
     #[error("the operation's signer does not match where it came from")]
     WrongOrigin,
+    #[error("the operation was issued more than a day ahead of the recorder's clock")]
+    FutureIat,
 }
 
 impl OpError {
@@ -145,6 +197,7 @@ impl OpError {
             Self::RecorderCap => "recorder_cap",
             Self::LogFull => "log_full",
             Self::WrongOrigin => "wrong_origin",
+            Self::FutureIat => "future_iat",
         }
     }
 }
@@ -315,7 +368,7 @@ impl Target {
         }
     }
 
-    fn parse(kind: OpKind, map: &Map<String, Value>) -> Result<Self, OpError> {
+    fn parse(kind: OpKind, map: &Map<String, Value>, rules: Rules) -> Result<Self, OpError> {
         match kind {
             OpKind::Add => {
                 wire::exact_keys(map, &ADD_KEYS)?;
@@ -336,7 +389,7 @@ impl Target {
                 Ok(Self::Add(AddTarget {
                     public: wire::get_b64(map, "pub")?,
                     kind,
-                    user_id: get_id(map, "user_id")?,
+                    user_id: get_id(map, "user_id", rules)?,
                     role,
                     label: wire::get_str(map, "label")?.to_owned(),
                     policy: map.get("policy").cloned().unwrap_or(Value::Null),
@@ -352,7 +405,7 @@ impl Target {
             OpKind::RevokeUser => {
                 wire::exact_keys(map, &["user_id"])?;
                 Ok(Self::RevokeUser {
-                    user_id: get_id(map, "user_id")?,
+                    user_id: get_id(map, "user_id", rules)?,
                 })
             }
             OpKind::SetRole => {
@@ -388,10 +441,11 @@ impl Target {
     }
 }
 
-/// A string field that must be an id (see [`wire::is_valid_id`]).
-fn get_id(map: &Map<String, Value>, key: &str) -> Result<String, OpError> {
+/// A string field that must be an id (see [`wire::is_valid_id`]) when an
+/// operation is admitted; any string when a stored one is replayed.
+fn get_id(map: &Map<String, Value>, key: &str, rules: Rules) -> Result<String, OpError> {
     let id = wire::get_str(map, key)?;
-    if wire::is_valid_id(id) {
+    if !rules.admits() || wire::is_valid_id(id) {
         Ok(id.to_owned())
     } else {
         Err(OpError::InvalidId)
@@ -450,9 +504,14 @@ impl Operation {
         wire::canonical_text(&self.to_json())
     }
 
-    /// Strict parse of `o`.
+    /// Strict parse of `o` as a new operation.
     pub fn parse(o: &str) -> Result<Self, OpError> {
-        if o.len() > MAX_OP_BYTES {
+        Self::parse_with(o, Rules::Admission)
+    }
+
+    /// Strict parse of `o`; the size and id rules only apply on admission.
+    pub fn parse_with(o: &str, rules: Rules) -> Result<Self, OpError> {
+        if rules.admits() && o.len() > MAX_OP_BYTES {
             return Err(OpError::Malformed);
         }
         let map = wire::parse_strict_object(o)?;
@@ -467,14 +526,14 @@ impl Operation {
             .ok_or(OpError::Malformed)?;
         Ok(Self {
             op_id: wire::get_b64(&map, "op_id")?,
-            node: get_id(&map, "node")?,
+            node: get_id(&map, "node", rules)?,
             node_key: wire::get_b64(&map, "node_key")?,
-            tenant: get_id(&map, "tenant")?,
+            tenant: get_id(&map, "tenant", rules)?,
             list: wire::get_b64(&map, "list")?,
             iat: wire::get_u64(&map, "iat")?,
             exp: wire::get_u64(&map, "exp")?,
             signer: OpSigner::parse(wire::get_str(&map, "signer")?)?,
-            target: Target::parse(kind, target)?,
+            target: Target::parse(kind, target, rules)?,
         })
     }
 
@@ -683,6 +742,8 @@ pub struct DeviceState {
     active: BTreeMap<[u8; 32], DeviceRecord>,
     /// Revoked keys (tombstones), kept forever with their last record.
     revoked: BTreeMap<[u8; 32], DeviceRecord>,
+    /// Tombstones of keys that were revoked without ever being on the list.
+    revoked_unknown: BTreeSet<[u8; 32]>,
     op_ids: HashSet<[u8; 16]>,
     entries: u64,
     highest_time: u64,
@@ -699,6 +760,7 @@ impl DeviceState {
             list_id,
             active: BTreeMap::new(),
             revoked: BTreeMap::new(),
+            revoked_unknown: BTreeSet::new(),
             op_ids: HashSet::new(),
             entries: 0,
             highest_time: 0,
@@ -729,7 +791,9 @@ impl DeviceState {
     }
 
     /// The recorder's clock for device rules: `max(now, highest time
-    /// applied)`, so a clock set back cannot revive an expired grant.
+    /// applied)`, so a clock set back cannot revive an expired grant. The
+    /// link passes this computer's own time as `now`, never the
+    /// cloud-corrected one.
     pub fn clock(&self, now: u64) -> u64 {
         now.max(self.highest_time)
     }
@@ -749,7 +813,12 @@ impl DeviceState {
     }
 
     pub fn is_tombstoned(&self, public: &[u8; 32]) -> bool {
-        self.revoked.contains_key(public)
+        self.revoked.contains_key(public) || self.revoked_unknown.contains(public)
+    }
+
+    /// The time of the last change (0 for an empty list).
+    pub fn highest_time(&self) -> u64 {
+        self.highest_time
     }
 
     pub fn knows_op_id(&self, op_id: &[u8; 16]) -> bool {
@@ -799,9 +868,57 @@ impl DeviceState {
             .collect()
     }
 
-    /// Apply an operation signed by a device or the recovery key.
+    /// Apply a new operation signed by a device or the recovery key.
     pub fn apply_signed_op(&mut self, signed: &SignedOp, now: u64) -> Result<OpOutcome, OpError> {
-        let op = Operation::parse(&signed.o)?;
+        self.apply_signed_with(signed, now, Rules::Admission)
+    }
+
+    /// Apply a new operation a local admin made at the recorder (pairing,
+    /// revoke, role change).
+    pub fn apply_local_op(&mut self, o: &str, now: u64) -> Result<OpOutcome, OpError> {
+        self.apply_unsigned(o, OpSigner::Local, Actor::Local, now, Rules::Admission)
+    }
+
+    /// Apply a new unsigned operation from the cloud's relay (revoke,
+    /// revoke a user, lower a role; never a recovery key).
+    pub fn apply_relay_op(&mut self, o: &str, now: u64) -> Result<OpOutcome, OpError> {
+        self.apply_unsigned(o, OpSigner::Relay, Actor::Relay, now, Rules::Admission)
+    }
+
+    /// Apply a stored entry of `origin` while rebuilding the list, at the
+    /// time it was applied (see [`Rules::Replay`]).
+    pub fn replay_op(
+        &mut self,
+        origin: LogOrigin,
+        o: &str,
+        sig: &[u8],
+        applied_at: u64,
+    ) -> Result<OpOutcome, OpError> {
+        match origin {
+            LogOrigin::Device | LogOrigin::Recovery => {
+                let sig: [u8; 64] = sig.try_into().map_err(|_| OpError::BadSignature)?;
+                let signed = SignedOp {
+                    o: o.to_owned(),
+                    sig,
+                };
+                self.apply_signed_with(&signed, applied_at, Rules::Replay)
+            }
+            LogOrigin::Local => {
+                self.apply_unsigned(o, OpSigner::Local, Actor::Local, applied_at, Rules::Replay)
+            }
+            LogOrigin::Relay => {
+                self.apply_unsigned(o, OpSigner::Relay, Actor::Relay, applied_at, Rules::Replay)
+            }
+        }
+    }
+
+    fn apply_signed_with(
+        &mut self,
+        signed: &SignedOp,
+        now: u64,
+        rules: Rules,
+    ) -> Result<OpOutcome, OpError> {
+        let op = Operation::parse_with(&signed.o, rules)?;
         let OpSigner::Device(signer) = op.signer else {
             return Err(OpError::WrongOrigin);
         };
@@ -815,19 +932,14 @@ impl DeviceState {
             .lookup_active_device(&signer, now)
             .cloned()
             .ok_or(OpError::SignerNotApproved)?;
-        self.apply(op, Actor::Device(record), now, &signed.o, &signed.sig)
-    }
-
-    /// Apply an operation a local admin made at the recorder (pairing,
-    /// revoke, role change).
-    pub fn apply_local_op(&mut self, o: &str, now: u64) -> Result<OpOutcome, OpError> {
-        self.apply_unsigned(o, OpSigner::Local, Actor::Local, now)
-    }
-
-    /// Apply an unsigned operation from the cloud's relay (revoke, revoke a
-    /// user, lower a role; never a recovery key).
-    pub fn apply_relay_op(&mut self, o: &str, now: u64) -> Result<OpOutcome, OpError> {
-        self.apply_unsigned(o, OpSigner::Relay, Actor::Relay, now)
+        self.apply(
+            op,
+            Actor::Device(record),
+            now,
+            &signed.o,
+            &signed.sig,
+            rules,
+        )
     }
 
     fn apply_unsigned(
@@ -836,8 +948,9 @@ impl DeviceState {
         expected: OpSigner,
         actor: Actor,
         now: u64,
+        rules: Rules,
     ) -> Result<OpOutcome, OpError> {
-        let op = Operation::parse(o)?;
+        let op = Operation::parse_with(o, rules)?;
         if op.signer != expected {
             return Err(OpError::WrongOrigin);
         }
@@ -846,7 +959,7 @@ impl DeviceState {
             return Err(OpError::Reserved);
         }
         let now = self.clock(now);
-        self.apply(op, actor, now, o, &[])
+        self.apply(op, actor, now, o, &[], rules)
     }
 
     fn check_binding(&self, op: &Operation) -> Result<(), OpError> {
@@ -877,16 +990,17 @@ impl DeviceState {
         now: u64,
         o: &str,
         sig: &[u8],
+        rules: Rules,
     ) -> Result<OpOutcome, OpError> {
         if self.op_ids.contains(&op.op_id) {
             return Err(OpError::ReplayedOp);
         }
         let plan = match &op.target {
-            Target::Add(add) => self.plan_add(&op, add, &actor, now)?,
+            Target::Add(add) => self.plan_add(&op, add, &actor, now, rules)?,
             Target::Revoke { public } => self.plan_revoke(public, &actor)?,
             Target::RevokeUser { user_id } => self.plan_revoke_user(user_id, &actor)?,
             Target::SetRole { public, role } => {
-                self.plan_set_role(&op, public, *role, &actor, now)?
+                self.plan_set_role(&op, public, *role, &actor, now, rules)?
             }
             Target::SetPolicy { .. } | Target::Renew { .. } | Target::SetBackupKey { .. } => {
                 return Err(OpError::Reserved);
@@ -901,8 +1015,13 @@ impl DeviceState {
             }
             Plan::Revoke(publics) => {
                 for public in &publics {
-                    if let Some(record) = self.active.remove(public) {
-                        self.revoked.insert(*public, record);
+                    match self.active.remove(public) {
+                        Some(record) => {
+                            self.revoked.insert(*public, record);
+                        }
+                        None => {
+                            self.revoked_unknown.insert(*public);
+                        }
                     }
                 }
                 Change::Revoked { publics }
@@ -932,43 +1051,47 @@ impl DeviceState {
         add: &AddTarget,
         actor: &Actor,
         now: u64,
+        rules: Rules,
     ) -> Result<Plan, OpError> {
         may_add(actor, add)?;
-        check_grant_time(op, now)?;
+        if rules.admits() {
+            check_grant_time(op, now)?;
+        }
         wire::ed25519_public(&add.public).map_err(|_| OpError::BadKey)?;
         let role_fits = match add.kind {
             DeviceKind::Browser | DeviceKind::Phone => add.role.is_some(),
             DeviceKind::Recovery => add.role.is_none(),
             DeviceKind::Mcp => false,
         };
-        if !role_fits
-            || !add.policy.is_null()
-            || add.expires_at.is_some_and(|expires| expires <= now)
-        {
+        let expired_already =
+            rules.admits() && add.expires_at.is_some_and(|expires| expires <= now);
+        if !role_fits || !add.policy.is_null() || expired_already {
             return Err(OpError::InvalidTarget);
         }
-        if !wire::is_plain_text(&add.label, MAX_LABEL_CHARS) {
+        if rules.admits() && !wire::is_plain_text(&add.label, MAX_LABEL_CHARS) {
             return Err(OpError::Label);
         }
-        if self.revoked.contains_key(&add.public) {
+        if self.is_tombstoned(&add.public) {
             return Err(OpError::Tombstoned);
         }
         if self.active.contains_key(&add.public) {
             return Err(OpError::AlreadyActive);
         }
-        if self.entries >= MAX_LOG_ENTRIES {
-            return Err(OpError::LogFull);
-        }
-        let of_user = self
-            .active
-            .values()
-            .filter(|record| record.user_id == add.user_id)
-            .count();
-        if of_user >= MAX_ACTIVE_PER_USER {
-            return Err(OpError::UserCap);
-        }
-        if self.active.len() >= MAX_ACTIVE_PER_RECORDER {
-            return Err(OpError::RecorderCap);
+        if rules.admits() {
+            if self.entries >= MAX_LOG_ENTRIES {
+                return Err(OpError::LogFull);
+            }
+            let of_user = self
+                .active
+                .values()
+                .filter(|record| record.user_id == add.user_id)
+                .count();
+            if of_user >= MAX_ACTIVE_PER_USER {
+                return Err(OpError::UserCap);
+            }
+            if self.active.len() >= MAX_ACTIVE_PER_RECORDER {
+                return Err(OpError::RecorderCap);
+            }
         }
         let (approver, approver_user_id) = match actor {
             Actor::Device(signer) => (Some(signer.public), Some(signer.user_id.clone())),
@@ -995,7 +1118,17 @@ impl DeviceState {
         let (record, already) = match (self.active.get(public), self.revoked.get(public)) {
             (Some(record), _) => (record, false),
             (None, Some(record)) => (record, true),
-            (None, None) => return Err(OpError::UnknownDevice),
+            (None, None) => {
+                // A key never on the list: a tombstone, so it can never be
+                // added, made only by those who could revoke any device.
+                may_revoke_unknown(actor)?;
+                return Ok(if self.revoked_unknown.contains(public) {
+                    Plan::Nothing
+                } else {
+                    wire::ed25519_public(public).map_err(|_| OpError::BadKey)?;
+                    Plan::Revoke(vec![*public])
+                });
+            }
         };
         may_revoke(actor, record)?;
         // Revoking twice is accepted, changes nothing and is not logged.
@@ -1033,9 +1166,10 @@ impl DeviceState {
         to: DeviceRole,
         actor: &Actor,
         now: u64,
+        rules: Rules,
     ) -> Result<Plan, OpError> {
         let Some(record) = self.active.get(public) else {
-            return Err(if self.revoked.contains_key(public) {
+            return Err(if self.is_tombstoned(public) {
                 OpError::Tombstoned
             } else {
                 OpError::UnknownDevice
@@ -1059,7 +1193,7 @@ impl DeviceState {
         if !allowed {
             return Err(OpError::NotAllowed);
         }
-        if upward {
+        if upward && rules.admits() {
             check_grant_time(op, now)?;
             if self.entries >= MAX_LOG_ENTRIES {
                 return Err(OpError::LogFull);
@@ -1083,15 +1217,32 @@ pub fn node_key(ik_pub: &[u8; 32]) -> [u8; 32] {
     wire::sha256(&[ik_pub.as_slice()])
 }
 
-/// A granting operation is valid for at most 30 days and not past `exp`.
+/// A granting operation is valid for at most 30 days, not past `exp`, and
+/// issued at most a day ahead of the recorder's clock.
 fn check_grant_time(op: &Operation, now: u64) -> Result<(), OpError> {
     if op.exp < op.iat || op.exp - op.iat > MAX_GRANT_LIFETIME_SECS {
         return Err(OpError::Lifetime);
+    }
+    if op.iat > now.saturating_add(MAX_FUTURE_IAT_SECS) {
+        return Err(OpError::FutureIat);
     }
     if now >= op.exp {
         return Err(OpError::Expired);
     }
     Ok(())
+}
+
+/// Who may revoke a key that is not on the list (and so give it a
+/// tombstone): an owner browser or phone, the recovery key, a local admin.
+/// Never the relay, which may only take away what is there.
+fn may_revoke_unknown(actor: &Actor) -> Result<(), OpError> {
+    match actor {
+        Actor::Relay => Err(OpError::UnknownDevice),
+        Actor::Local => Ok(()),
+        Actor::Device(signer) if signer.kind == DeviceKind::Recovery => Ok(()),
+        Actor::Device(_) if actor.owner_device() => Ok(()),
+        Actor::Device(_) => Err(OpError::NotAllowed),
+    }
 }
 
 /// Who may `add` what.
