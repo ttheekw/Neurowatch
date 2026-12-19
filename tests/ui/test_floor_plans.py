@@ -1075,6 +1075,34 @@ def test_dragging_the_handle_turns_the_camera_and_saves_once(qtbot) -> None:
     assert canvas.handle() is None
 
 
+def test_a_status_message_never_widens_the_window_or_moves_the_plan(qtbot) -> None:
+    """Regression (2026-12-20): "Saved" widened a window with little room to
+    spare, so the plan moved under the pointer after every change."""
+
+    def settle() -> None:
+        # A new size hint reaches the window one parent at a time.
+        for _ in range(10):
+            QApplication.processEvents()
+
+    recorder = FakeRecorder()
+    recorder.add("Ground", [{"camera_id": "gate", "x": 0.5, "y": 0.5}])
+    view = make_view(qtbot, recorder)
+    view.set_placing(True)
+    settle()
+    view.resize(view.minimumSizeHint())
+    settle()
+    size, plan = view.size(), view.canvas().image_rect()
+    for text in ("Saving…", "Saved", "Not saved: " + "the recorder's disk is full " * 8):
+        view._set_status(text)
+        settle()
+        assert (view.size(), view.canvas().image_rect()) == (size, plan), text
+        assert view.status_text() == text
+    assert view._status.text() != text and view._status.toolTip() == text
+    view.resize(4000, 700)
+    settle()
+    assert view._status.text() == text and view._status.toolTip() == ""
+
+
 def test_a_camera_at_the_edge_can_be_turned(qtbot) -> None:
     from neurowatch.widgets.floor_plans_view import HANDLE_RADIUS
 

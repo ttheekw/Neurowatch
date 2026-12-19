@@ -196,6 +196,37 @@ def error_text(error: BaseException) -> str:
     return str(error) or type(error).__name__
 
 
+class _StatusLabel(QLabel):
+    """What happened to the last change, in the room there is: a long message
+    ends in "…" (its tooltip has all of it) and never widens the window, which
+    would move the plan under the pointer."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._message = ""
+        self.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+    def message(self) -> str:
+        return self._message
+
+    def set_message(self, text: str) -> None:
+        self._message = text
+        self._fit()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._fit()
+
+    def _fit(self) -> None:
+        shown = self.fontMetrics().elidedText(
+            self._message, Qt.TextElideMode.ElideRight, self.contentsRect().width()
+        )
+        if shown != self.text():
+            self.setText(shown)
+        self.setToolTip(self._message if shown != self._message else "")
+
+
 class _ZoomButtons(QFrame):
     """Closer, farther and the whole plan, with how close it is now."""
 
@@ -1211,9 +1242,8 @@ class FloorPlansView(QWidget):
         self._remove = self._icon_button("Remove this plan…", self._on_remove)
         bar.addWidget(self._rename)
         bar.addWidget(self._remove)
-        bar.addStretch(1)
-        self._status = QLabel()
-        bar.addWidget(self._status)
+        self._status = _StatusLabel()
+        bar.addWidget(self._status, stretch=1)
         self._place = QPushButton("Place cameras")
         self._place.setCheckable(True)
         set_button_variant(self._place, "secondary")
@@ -1357,11 +1387,11 @@ class FloorPlansView(QWidget):
 
     def _set_status(self, text: str, tone: str = "muted") -> None:
         self._saved_timer.stop()
-        self._status.setText(text)
         set_status_tone(self._status, tone)
+        self._status.set_message(text)
 
     def _clear_saved(self) -> None:
-        if self._status.text() == "Saved":
+        if self._status.message() == "Saved":
             self._set_status("")
 
     def _update_legend(self) -> None:
@@ -1836,7 +1866,7 @@ class FloorPlansView(QWidget):
         self._run(lambda rpc: rpc("floor_plans.update", params), done)
 
     def status_text(self) -> str:
-        return self._status.text()
+        return self._status.message()
 
 
 def _may_admin() -> bool:
