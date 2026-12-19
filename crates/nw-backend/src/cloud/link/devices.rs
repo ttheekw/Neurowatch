@@ -92,11 +92,11 @@ use super::device_trust::pairing::{qr_svg, qr_unicode, PAIRING_CODE_LIFETIME};
 use super::device_trust::roles::PAIR_METHOD;
 use super::device_trust::{
     allowed_for_actor, check_list_params, fingerprint, generate_list_id, open_request, seal_reply,
-    startup_key, Anchor, AnchorComparison, Change, DeviceKind, DeviceLog, DeviceRecord, DeviceRole,
-    DeviceTrustProof, FingerprintType, Freshness, ListId, ListedDevice, LogEntry, LogError,
-    LogOrigin, OpResult, OpenContext, PairResult, PairingCodeState, PortalActor, Prepared,
-    ReplayCache, ReplyOutcome, ReplyTo, SealingKey, SealingKeys, VerifiedRequest, LIST_ID_BYTES,
-    PAIRING_REFUSED,
+    startup_key, strip_recorder_context, Anchor, AnchorComparison, Change, DeviceKind, DeviceLog,
+    DeviceRecord, DeviceRole, DeviceTrustProof, FingerprintType, Freshness, ListId, ListedDevice,
+    LogEntry, LogError, LogOrigin, OpResult, OpenContext, PairResult, PairingCodeState,
+    PortalActor, Prepared, ReplayCache, ReplyOutcome, ReplyTo, SealingKey, SealingKeys,
+    VerifiedRequest, LIST_ID_BYTES, PAIRING_REFUSED,
 };
 use super::{store_err, sync_dir, validate_private_file, CloudError, Result};
 use crate::audit::{Action, AuditLog, Caller, NewEntry};
@@ -172,7 +172,8 @@ impl std::fmt::Debug for PendingReply {
 #[derive(Debug)]
 pub enum Routed {
     /// Run the portal handler for `actor` with `params` (already opened
-    /// and checked), then seal its answer to `reply`.
+    /// and checked, without any parameter only the recorder sets), then
+    /// seal its answer to `reply`.
     Handle {
         actor: PortalActor,
         params: Value,
@@ -1187,7 +1188,9 @@ impl DeviceTrust {
             _ => {
                 let mut params = verified.into_params();
                 // Who asks is `actor`, from the list; never anything sent.
-                params.remove("_portal_viewer");
+                // Every method alike: no parameter only the recorder sets
+                // (`_portal_viewer`, `_nw_web_viewer`, ...) passes from here.
+                strip_recorder_context(&mut params);
                 Routed::Handle {
                     actor,
                     params: Value::Object(params),

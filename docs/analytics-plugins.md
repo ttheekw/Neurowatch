@@ -158,6 +158,15 @@ pipes). Refresh rescans; plugins already configured are marked **Already added**
 `quic://host:port` or `tls://host:port`, with the canonical colon-only forms also accepted.
 The vendor credential prompt uses the application's frameless dialog chrome and masked input.
 
+Through NeuroWatch Cloud, the plugin settings (`plugins.get`, `plugins.set`, `plugins.status`,
+`plugins.cameras`, `plugins.discover`, `plugins.inspect`, `plugins.add`, `plugins.approve` and
+`plugins.credentials`) are open only to a browser or phone that the recorder's own list approves
+as an owner or admin. The recorder checks the role when it opens the request and again before
+it runs the method. Each method passes on only its own fields, and the audit log names that
+portal user and device. Plugin pages and drawing history are open to viewers too. A request
+never chooses who asks: the recorder drops every parameter whose name starts with `_` (the
+names it uses for its own context) from every portal request.
+
 Admin RPC `plugins.discover` returns local candidates, their verified manifest and `added_as`;
 `plugins.inspect {address}` reads one signed greeting. Probing never supplies a locality
 capability, node authorization, vendor credential or camera. Work is bounded to four concurrent

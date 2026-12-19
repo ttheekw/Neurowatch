@@ -32,7 +32,17 @@
 //!   arrives over the live view room, never through this relay;
 //! * event lists say whether a picture was saved (`has_image`), never its file;
 //! * analytics plugins (`plugins.*`: their addresses are local) are managed
-//!   as on the desktop's Plugins tab;
+//!   as on the desktop's Plugins tab, only by an owner or admin, as the
+//!   device list says (`plugins.get|set|status|cameras|discover|inspect|add|
+//!   approve|credentials`), with each method's own fields; what they change
+//!   is audited as that portal user and device. Plugin pages
+//!   (`plugins.pages`, `plugins.web.*`) and drawing history
+//!   (`plugins.history`) are open to viewers: pages see the role from the
+//!   device list, never from the request;
+//! * parameters only the recorder sets (their names start with `_`: who
+//!   asks, a plugin page's viewer, the discovery flag, the watermark user)
+//!   are removed from every request before it runs, and set here again
+//!   where a method needs them;
 //! * NeuroWatch's own plugins (`plugins.official.list|check_update|run|job|
 //!   cancel`) are set up only by an owner or admin, as the device list says,
 //!   with each method's own fields; what they change is audited as that
@@ -49,7 +59,7 @@ use tokio::sync::RwLock;
 
 use crate::app_state::AppState;
 use crate::cloud::link::device_trust::{
-    allowed_for_actor, min_role_for_method, DeviceRole, PortalActor,
+    allowed_for_actor, min_role_for_method, strip_recorder_context, DeviceRole, PortalActor,
 };
 use crate::ipc::handler::{IpcTransport, RpcHandler};
 use nw_core::json::ValueExt;
@@ -93,6 +103,26 @@ fn web_viewer(actor: &PortalActor) -> crate::plugin_host::web::Viewer {
         cameras: vec![],
         session: None,
     }
+}
+
+/// A plugin page request (`plugins.pages`, `plugins.web.*`) as the recorder
+/// runs it: only the page fields, and who asked as the recorder's own device
+/// list says ([`web_viewer`]), whatever the request claimed.
+fn page_request(params: &Map<String, Value>, actor: &PortalActor) -> Map<String, Value> {
+    let mut request = pick(
+        params,
+        &[
+            "server",
+            "path",
+            "method",
+            "content_type",
+            "body_b64",
+            "token",
+            "offset",
+        ],
+    );
+    request.insert("_nw_web_viewer".into(), json!(web_viewer(actor)));
+    request
 }
 
 /// Why a camera's data is not relayed.
@@ -170,9 +200,14 @@ impl RemoteConfig {
     }
 
     pub async fn execute(&self, method: &str, params: &Value, actor: &PortalActor) -> Outcome {
-        let params = params
+        let mut params = params
             .as_object()
+            .cloned()
             .ok_or_else(|| "params must be an object".to_owned())?;
+        // Who asks is `actor`: nothing only the recorder sets is taken from
+        // the request, even from a caller that skipped the link layer.
+        strip_recorder_context(&mut params);
+        let params = &params;
         // A camera past the portal's plan: nothing of it is relayed.
         if method == "camera.snapshot"
             || method == "talk.probe"
@@ -255,21 +290,8 @@ impl RemoteConfig {
     ) -> Outcome {
         match method {
             "plugins.pages" | "plugins.web.request" | "plugins.web.read" => {
-                let mut request = pick(
-                    params,
-                    &[
-                        "server",
-                        "path",
-                        "method",
-                        "content_type",
-                        "body_b64",
-                        "token",
-                        "offset",
-                    ],
-                );
-                // Who asked, from the recorder's own device list.
-                request.insert("_nw_web_viewer".into(), json!(web_viewer(actor)));
-                self.call(method, Value::Object(request), actor).await
+                self.call(method, Value::Object(page_request(params, actor)), actor)
+                    .await
             }
             "events.list" => {
                 // Take the cursor first: notices arriving during the DB read
@@ -438,45 +460,20 @@ impl RemoteConfig {
                 .await
             }
             // Analytics plugins (a plugin's address is a local path or
-            // port): the same settings and status as the desktop.
+            // port): the same settings and status as the desktop, for
+            // owners and admins only.
             "plugins.get" | "plugins.status" | "plugins.cameras" | "plugins.discover" => {
-                self.call(method, json!({}), actor).await
+                self.plugin_set_up(method, params, actor).await
             }
-            "plugins.inspect" | "plugins.add" => {
-                self.call(
-                    method,
-                    Value::Object(pick(params, &["id", "address"])),
-                    actor,
-                )
-                .await
+            "plugins.inspect" | "plugins.add" | "plugins.set" => {
+                self.plugin_set_up(method, params, actor).await
+            }
+            "plugins.approve" | "plugins.credentials" => {
+                self.plugin_set_up(method, params, actor).await
             }
             "plugins.history" => {
                 self.call("plugins.history", Value::Object(params.clone()), actor)
                     .await
-            }
-            "plugins.set" => {
-                self.call(
-                    "plugins.set",
-                    Value::Object(pick(params, &["servers", "bindings"])),
-                    actor,
-                )
-                .await
-            }
-            "plugins.approve" => {
-                self.call(
-                    method,
-                    Value::Object(pick(params, &["server", "public_key"])),
-                    actor,
-                )
-                .await
-            }
-            "plugins.credentials" => {
-                self.call(
-                    method,
-                    Value::Object(pick(params, &["server", "credential"])),
-                    actor,
-                )
-                .await
             }
             // NeuroWatch's own plugins (one-click setup): managers only.
             m if m.starts_with("plugins.official.") => {
@@ -519,6 +516,18 @@ impl RemoteConfig {
         // Named in the audit log as the portal user and device the
         // recorder's own device list names.
         self.call_as(method, params, &caller_of(actor)).await
+    }
+
+    /// A plugin set-up method ([`plugin_request`]): owners and admins only,
+    /// with the method's own fields, audited as the portal user and device.
+    async fn plugin_set_up(
+        &self,
+        method: &str,
+        params: &Map<String, Value>,
+        actor: &PortalActor,
+    ) -> Outcome {
+        let (request, caller) = plugin_request(method, params, actor)?;
+        self.call_as(method, Value::Object(request), &caller).await
     }
 
     /// [`Self::call`], named `caller` in the audit log.
@@ -1068,6 +1077,36 @@ fn ptz_params(method: &str, params: &Map<String, Value>) -> Result<Map<String, V
     }
     Ok(request)
 }
+
+/// A plugin set-up request from the portal as the recorder runs it: only
+/// the method's own fields, and who asked (for the audit log). Refused for
+/// any other method, and unless `actor` is an owner or admin on the
+/// recorder's own device list, as for NeuroWatch's own plugins
+/// ([`official_request`]): the link layer's role map says the same, and
+/// this holds even for a caller that skipped it.
+fn plugin_request(
+    method: &str,
+    params: &Map<String, Value>,
+    actor: &PortalActor,
+) -> Result<(Map<String, Value>, crate::audit::Caller), String> {
+    let fields: &[&str] = match method {
+        "plugins.get" | "plugins.status" | "plugins.cameras" | "plugins.discover" => &[],
+        "plugins.inspect" | "plugins.add" => &["id", "address"],
+        "plugins.set" => &["servers", "bindings"],
+        "plugins.approve" => &["server", "public_key"],
+        "plugins.credentials" => &["server", "credential"],
+        _ => return Err(NOT_FROM_PORTAL.to_owned()),
+    };
+    if !is_manager(actor) {
+        return Err(PLUGINS_FOR_MANAGERS.to_owned());
+    }
+    Ok((pick(params, fields), caller_of(actor)))
+}
+
+/// Why a portal user who is not an owner or admin cannot see or change the
+/// recorder's plugin set-up.
+const PLUGINS_FOR_MANAGERS: &str =
+    "Only an owner or admin of this recorder in NeuroWatch Cloud can manage its plugins";
 
 /// Why a portal user who is not an owner or admin cannot set up NeuroWatch's
 /// own plugins.
@@ -2255,6 +2294,401 @@ mod tests {
             assert_eq!(viewer.role, role, "{by:?}");
             assert!(viewer.cameras.is_empty());
             assert!(viewer.session.is_none());
+        }
+    }
+
+    /// Where the plugin `motion` of [`with_plugin`] listens.
+    const PLUGIN_ADDRESS: &str = "unix:/nonexistent-neurowatch-test/plugins/m.sock";
+    /// The plugin key [`with_plugin`] approved.
+    const PLUGIN_KEY: &str = "abababababababababababababababababababababababababababababababab";
+    /// A vendor credential a portal user supplies for a plugin.
+    const PLUGIN_SECRET: &str = "vendor-token-c2VjcmV0";
+
+    /// [`remote`] with camera `cam-1` and the approved plugin `motion` bound
+    /// to it, its configuration (and so its plugin credentials) in a folder
+    /// of its own, returned for removal.
+    async fn with_plugin(
+        name: &str,
+    ) -> (
+        RemoteConfig,
+        Arc<RwLock<AppState>>,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let (remote, state, path) = remote(name);
+        let dir = std::env::temp_dir().join(format!("nw-remote-plugins-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let mut st = state.write().await;
+            st.config_path = dir.join("config.json");
+            let mut camera = nw_core::camera::CameraConfig::new("Door", "rtsp://127.0.0.1:1/door");
+            camera.id = "cam-1".into();
+            st.config.cameras.push(camera);
+            st.config.plugins = serde_json::from_value(json!({
+                "servers": [{
+                    "id": "motion",
+                    "address": PLUGIN_ADDRESS,
+                    "approval": {"public_key": PLUGIN_KEY, "permissions": []},
+                }],
+                "bindings": [{"server": "motion", "camera_id": "cam-1", "config": {"sensitivity": 5}}],
+            }))
+            .unwrap();
+        }
+        (remote, state, path, dir)
+    }
+
+    /// The plugin methods that change the recorder's plugin set-up, each
+    /// with fields that would change something.
+    fn plugin_changes() -> [(&'static str, Value); 4] {
+        [
+            (
+                "plugins.approve",
+                json!({"server": "motion", "public_key": "cd".repeat(32)}),
+            ),
+            ("plugins.set", json!({"servers": [], "bindings": []})),
+            (
+                "plugins.add",
+                json!({"address": "unix:/nonexistent-neurowatch-test/plugins/other.sock", "id": "other"}),
+            ),
+            (
+                "plugins.credentials",
+                json!({"server": "motion", "credential": PLUGIN_SECRET}),
+            ),
+        ]
+    }
+
+    /// The plugin methods that only read the recorder's plugin set-up.
+    const PLUGIN_READS: [&str; 5] = [
+        "plugins.get",
+        "plugins.status",
+        "plugins.cameras",
+        "plugins.discover",
+        "plugins.inspect",
+    ];
+
+    /// Anyone the recorder's own device list does not name as an owner or
+    /// admin on a browser or phone (a viewer, a browser with no role, the
+    /// recovery key, a reserved kind of key) is refused every plugin set-up
+    /// method, whatever the params claim (a forged `_portal_viewer` naming an
+    /// owner), both by the portal's entry point and by the method's own
+    /// check; nothing changes and nothing is audited.
+    #[tokio::test]
+    async fn plugin_set_up_is_for_portal_owners_and_admins_only() {
+        let (remote, state, path, dir) = with_plugin("plugins-refused").await;
+        let plugins_before = state.read().await.config.plugins.clone();
+        let logged_before = audit_entries(&state).await.len();
+        let requesters = [
+            ("viewer", actor(DeviceRole::Viewer), false),
+            ("viewer claiming owner", actor(DeviceRole::Viewer), true),
+            (
+                "viewer's phone claiming owner",
+                device(DeviceKind::Phone, Some(DeviceRole::Viewer)),
+                true,
+            ),
+            (
+                "browser with no role",
+                device(DeviceKind::Browser, None),
+                false,
+            ),
+            (
+                "browser with no role claiming owner",
+                device(DeviceKind::Browser, None),
+                true,
+            ),
+            ("recovery key claiming owner", recovery_key(), true),
+            (
+                "assistant key as owner",
+                device(DeviceKind::Mcp, Some(DeviceRole::Owner)),
+                true,
+            ),
+        ];
+        let requests = plugin_changes()
+            .into_iter()
+            .chain(PLUGIN_READS.map(|method| (method, json!({"address": PLUGIN_ADDRESS}))));
+        let mut refused = Vec::new();
+        for (method, params) in requests {
+            for (who, by, forged) in &requesters {
+                let params = if *forged {
+                    forged_owner(params.clone())
+                } else {
+                    params.clone()
+                };
+                let from_portal = remote.execute_from_portal(method, &params, by).await;
+                let own_check = remote.execute(method, &params, by).await;
+                refused.push((method, *who, from_portal, own_check));
+            }
+        }
+        let plugins_after = state.read().await.config.plugins.clone();
+        let logged_after = audit_entries(&state).await.len();
+        done(&state, &path).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(refused.len(), 9 * requesters.len());
+        for (method, who, from_portal, own_check) in refused {
+            assert_eq!(
+                from_portal.as_ref().err().map(String::as_str),
+                Some(ROLE_NOT_ALLOWED),
+                "{method}, {who}: {from_portal:?}"
+            );
+            assert_eq!(
+                own_check.as_ref().err().map(String::as_str),
+                Some(PLUGINS_FOR_MANAGERS),
+                "{method}, {who}: {own_check:?}"
+            );
+        }
+        assert_eq!(plugins_after, plugins_before, "nothing changed");
+        assert_eq!(logged_after, logged_before, "nothing audited");
+    }
+
+    /// A portal owner or admin (browser or phone) reaches each plugin set-up
+    /// method with only its own fields, even with a forged `_portal_viewer`
+    /// naming someone else; every change, and every refused attempt, is
+    /// audited as the portal user and device the recorder's own device list
+    /// names, and a credential never shows in the audit log.
+    #[tokio::test]
+    async fn portal_managers_manage_plugins_audited_as_the_portal_user_and_device() {
+        let (remote, state, path, dir) = with_plugin("plugins-managers").await;
+        let someone_else = |mut params: Value| {
+            params.set(
+                "_portal_viewer",
+                json!({"id": "user-2", "tenant_id": PORTAL_TENANT, "role": "owner"}),
+            );
+            params.set(
+                "_nw_web_viewer",
+                json!({"user": "portal:x:user-2", "role": "admin"}),
+            );
+            params
+        };
+        let managers = [
+            owner(),
+            actor(DeviceRole::Admin),
+            device(DeviceKind::Phone, Some(DeviceRole::Owner)),
+            device(DeviceKind::Phone, Some(DeviceRole::Admin)),
+        ];
+        let named = format!("portal:{PORTAL_USER_ID}");
+        let from = format!("cloud:{PORTAL_DEVICE_ID}");
+        let mut answers = Vec::new();
+        for by in &managers {
+            for method in PLUGIN_READS {
+                if matches!(method, "plugins.discover" | "plugins.inspect") {
+                    // These look at this computer's plugin sockets.
+                    continue;
+                }
+                let answer = remote.execute_from_portal(method, &json!({}), by).await;
+                assert!(answer.is_ok(), "{method}, {by:?}: {answer:?}");
+            }
+            let logged_before = audit_entries(&state).await.len();
+            // Each reaches the recorder's own method, which answers it:
+            // the credential is set and cleared again; approving needs the
+            // plugin's signed manifest and adding one already added is
+            // refused there, not for the role.
+            let credential_set = remote
+                .execute_from_portal(
+                    "plugins.credentials",
+                    &someone_else(json!({"server": "motion", "credential": PLUGIN_SECRET})),
+                    by,
+                )
+                .await;
+            let credential_cleared = remote
+                .execute_from_portal(
+                    "plugins.credentials",
+                    &json!({"server": "motion", "credential": ""}),
+                    by,
+                )
+                .await;
+            let approved = remote
+                .execute_from_portal(
+                    "plugins.approve",
+                    &someone_else(json!({"server": "motion", "public_key": "cd".repeat(32)})),
+                    by,
+                )
+                .await;
+            let added = remote
+                .execute_from_portal(
+                    "plugins.add",
+                    &someone_else(json!({"address": PLUGIN_ADDRESS, "id": "again"})),
+                    by,
+                )
+                .await;
+            let sensitivity = answers.len() + 6;
+            let set = remote
+                .execute_from_portal(
+                    "plugins.set",
+                    &someone_else(json!({
+                        "servers": [{
+                            "id": "motion",
+                            "address": PLUGIN_ADDRESS,
+                            "approval": {"public_key": PLUGIN_KEY, "permissions": []},
+                        }],
+                        "bindings": [{"server": "motion", "camera_id": "cam-1",
+                                      "config": {"sensitivity": sensitivity}}],
+                    })),
+                    by,
+                )
+                .await;
+            let entries = audit_entries(&state).await;
+            answers.push((
+                format!("{by:?}"),
+                credential_set,
+                credential_cleared,
+                approved,
+                added,
+                set,
+                entries[logged_before..].to_vec(),
+            ));
+        }
+        let plugins = state.read().await.config.plugins.clone();
+        done(&state, &path).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for (by, credential_set, credential_cleared, approved, added, set, entries) in answers {
+            assert_eq!(
+                credential_set.as_ref().ok(),
+                Some(&json!({"ok": true, "credential_set": true})),
+                "{by}: {credential_set:?}"
+            );
+            assert_eq!(
+                credential_cleared.as_ref().ok(),
+                Some(&json!({"ok": true, "credential_set": false})),
+                "{by}: {credential_cleared:?}"
+            );
+            for refused in [&approved, &added] {
+                let error = refused.as_ref().err().cloned().unwrap_or_default();
+                assert!(
+                    !error.is_empty() && error != PLUGINS_FOR_MANAGERS && error != ROLE_NOT_ALLOWED,
+                    "{by}: refused by the recorder's method, not for the role: {refused:?}"
+                );
+            }
+            assert!(set.is_ok(), "{by}: {set:?}");
+
+            let targets: Vec<&str> = entries.iter().map(|e| e.target.as_str()).collect();
+            assert!(
+                targets
+                    .iter()
+                    .filter(|t| **t == "plugins.credentials")
+                    .count()
+                    == 2,
+                "{by}: {targets:?}"
+            );
+            assert!(
+                targets.len() >= 5,
+                "{by}: each change and attempt audited: {targets:?}"
+            );
+            for entry in &entries {
+                assert_eq!(entry.actor, named, "{by}: {entry:?}");
+                assert_eq!(entry.source, from, "{by}: {entry:?}");
+                assert!(!entry.details.contains(PLUGIN_SECRET), "{by}: {entry:?}");
+                assert!(!entry.details.contains("user-2"), "{by}: {entry:?}");
+            }
+        }
+        assert_eq!(plugins.servers.len(), 1, "nothing added");
+        assert_eq!(
+            plugins.servers[0]
+                .approval
+                .as_ref()
+                .map(|a| a.public_key.as_str()),
+            Some(PLUGIN_KEY),
+            "the approved key is unchanged"
+        );
+        assert_eq!(
+            plugins.bindings[0].config["sensitivity"],
+            managers.len() + 5,
+            "the last manager's settings were saved"
+        );
+    }
+
+    /// The plugin methods pass on only their own fields: never who asked as
+    /// the browser sealed it, a plugin page's viewer or anything else, and
+    /// they are audited as the portal user and device on the list.
+    #[test]
+    fn plugin_requests_keep_only_their_own_fields_and_name_the_portal_user() {
+        let sealed = forged_owner(json!({
+            "id": "motion", "address": PLUGIN_ADDRESS, "servers": [], "bindings": [],
+            "server": "motion", "public_key": PLUGIN_KEY, "credential": PLUGIN_SECRET,
+            "_nw_web_viewer": {"role": "admin"}, "extra": true
+        }));
+        let fields = |method: &str, by: &PortalActor| {
+            let (request, caller) =
+                plugin_request(method, sealed.as_object().unwrap(), by).unwrap();
+            assert_eq!(caller.actor, format!("portal:{PORTAL_USER_ID}"), "{method}");
+            assert_eq!(
+                caller.source,
+                format!("cloud:{PORTAL_DEVICE_ID}"),
+                "{method}"
+            );
+            let mut names: Vec<String> = request.keys().cloned().collect();
+            names.sort();
+            names
+        };
+        for by in [owner(), actor(DeviceRole::Admin)] {
+            for method in [
+                "plugins.get",
+                "plugins.status",
+                "plugins.cameras",
+                "plugins.discover",
+            ] {
+                assert!(fields(method, &by).is_empty(), "{method}");
+            }
+            assert_eq!(fields("plugins.inspect", &by), ["address", "id"]);
+            assert_eq!(fields("plugins.add", &by), ["address", "id"]);
+            assert_eq!(fields("plugins.set", &by), ["bindings", "servers"]);
+            assert_eq!(fields("plugins.approve", &by), ["public_key", "server"]);
+            assert_eq!(fields("plugins.credentials", &by), ["credential", "server"]);
+        }
+        // A viewer whose params name an owner is still a viewer, and a
+        // method this does not relay is refused for anyone.
+        for (method, _) in plugin_changes() {
+            let by_viewer = plugin_request(
+                method,
+                sealed.as_object().unwrap(),
+                &actor(DeviceRole::Viewer),
+            );
+            assert_eq!(
+                by_viewer.err().as_deref(),
+                Some(PLUGINS_FOR_MANAGERS),
+                "{method}"
+            );
+        }
+        for method in [
+            "plugins.overlays",
+            "plugins.history",
+            "plugins.remove",
+            "plugins.",
+        ] {
+            let outcome = plugin_request(method, sealed.as_object().unwrap(), &owner());
+            assert_eq!(outcome.err().as_deref(), Some(NOT_FROM_PORTAL), "{method}");
+        }
+    }
+
+    /// A plugin's pages see who asks as the device list says, whatever the
+    /// params claim: a viewer claiming an owner (`_portal_viewer`) or an
+    /// `admin` page viewer (`_nw_web_viewer`) is still a viewer, and only
+    /// the page fields pass.
+    #[test]
+    fn plugin_pages_take_who_asks_from_the_device_list_never_the_params() {
+        let sealed = forged_owner(json!({
+            "server": "motion", "path": "/", "method": "GET", "offset": 0,
+            "_nw_web_viewer": {"user": "portal:x:user-2", "role": "admin"},
+            "credential": PLUGIN_SECRET,
+        }));
+        for (by, role) in [
+            (actor(DeviceRole::Viewer), "viewer"),
+            (recovery_key(), "viewer"),
+            (actor(DeviceRole::Admin), "admin"),
+            (owner(), "admin"),
+        ] {
+            let request = page_request(sealed.as_object().unwrap(), &by);
+            let mut names: Vec<&str> = request.keys().map(String::as_str).collect();
+            names.sort_unstable();
+            assert_eq!(
+                names,
+                ["_nw_web_viewer", "method", "offset", "path", "server"]
+            );
+            assert_eq!(
+                request["_nw_web_viewer"]["user"],
+                format!("portal:{PORTAL_TENANT}:{PORTAL_USER_ID}")
+            );
+            assert_eq!(request["_nw_web_viewer"]["role"], role, "{by:?}");
         }
     }
 
