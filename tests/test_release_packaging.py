@@ -1907,6 +1907,27 @@ def test_the_ci_gate_asks_github_for_this_commits_ci_runs(tmp_path: Path) -> Non
     ]
 
 
+def test_windows_installer_starts_the_recorder_again_when_an_update_does_not_go_ahead() -> None:
+    """An update that could not stop the recorder in time gave up after it had
+    stopped, and left the cameras unrecorded (2026-12-15)."""
+    script = (ROOT / "scripts/installer/windows.iss").read_text()
+    prepare = script[
+        script.index("function PrepareToInstall") : script.index("procedure DeinitializeSetup")
+    ]
+    failed = prepare[prepare.index("if not RunServiceCommand('stop') then") :]
+    assert "RestartService();" in failed
+    assert prepare.index("ServiceStopped := ServiceWasRunning;") < prepare.index("'stop'")
+    # Cancelled or rolled back later: when Setup ends, unless it was started.
+    ends = script[script.index("procedure DeinitializeSetup();") :]
+    ends = ends[: ends.index("\nend;")]
+    assert ends.index("if not ServiceStopped then") < ends.index("RestartService();")
+    restart = script[
+        script.index("procedure RestartService();") : script.index("procedure RegisterBootStart")
+    ]
+    assert "ServiceStopped := False;" in restart
+    assert "WizardForm" not in restart, "Setup's window may be gone when it runs"
+
+
 def test_windows_installer_ticks_recording_from_boot_on_a_new_install_only() -> None:
     script = (ROOT / "scripts/installer/windows.iss").read_text()
     tasks = script[script.index("[Tasks]") : script.index("[Files]")]

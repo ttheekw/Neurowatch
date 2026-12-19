@@ -443,6 +443,69 @@ def test_a_windows_process_this_session_may_not_open_still_runs(monkeypatch) -> 
     assert kernel32.closed == [kernel32.MINE, kernel32.EXITED]
 
 
+class _ProcessList:
+    """``kernel32`` where every process is closed to this session ("access
+    denied", running or ended alike) and the process list names ``running``."""
+
+    def __init__(self, running: list[int], last_error: int = 18) -> None:
+        self.running, self.last_error = running, last_error
+        self.error, self.at, self.closed = 0, 0, []
+
+        class Function:
+            def __init__(self, call) -> None:
+                self._call = call
+
+            def __call__(self, *args):
+                return self._call(*args)
+
+        self.OpenProcess = Function(self._open)
+        self.GetExitCodeProcess = Function(lambda *_a: 0)
+        self.CloseHandle = Function(self.closed.append)
+        self.CreateToolhelp32Snapshot = Function(lambda _flags, _pid: 77)
+        self.Process32FirstW = Function(self._entry)
+        self.Process32NextW = Function(self._entry)
+
+    def _open(self, *_args) -> None:
+        self.error = 5  # ERROR_ACCESS_DENIED
+
+    def _entry(self, _snapshot: int, entry) -> int:
+        if self.at >= len(self.running):
+            self.error = self.last_error
+            return 0
+        entry._obj.th32ProcessID = self.running[self.at]
+        self.at += 1
+        return 1
+
+
+@pytest.mark.parametrize(
+    ("running", "last_error", "alive"),
+    [
+        ([4, 17344, 17816], 18, True),
+        ([4, 17816], 18, False),
+        # Not read, or not to its end: taken as running, so the tray never
+        # restarts a recorder that records.
+        ([], 5, True),
+        ([4, 17816], 8, True),
+    ],
+)
+def test_a_windows_recorder_that_ended_is_gone_even_if_this_session_may_not_open_it(
+    monkeypatch, running, last_error, alive
+) -> None:
+    """An update waited 35 s for a recorder that had ended, then gave up and
+    left the cameras unrecorded (2026-12-15): something still held a handle to
+    it, and Windows answers "access denied" for such a process as well."""
+    import ctypes
+
+    from neurowatch.service import manager
+
+    kernel32 = _ProcessList(running, last_error)
+    monkeypatch.setattr(manager, "IS_WINDOWS", True)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_k: kernel32, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: kernel32.error, raising=False)
+    assert manager.process_alive(17344) is alive
+    assert kernel32.closed == [77], "the list is closed"
+
+
 def test_tray_login_entry_runs_the_tray() -> None:
     entry = tray_desktop_entry(["/venv/bin/python", "-m", "neurowatch.tray"])
     assert "Exec=/venv/bin/python -m neurowatch.tray" in entry

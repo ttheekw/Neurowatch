@@ -78,6 +78,8 @@ var
   // again on the new version (and the tray with it), so recording goes on.
   ServiceWasRunning: Boolean;
   ServiceRestarted: Boolean;
+  // The service was stopped for the update and not started again yet.
+  ServiceStopped: Boolean;
   // "Record from boot" was ticked, and whether it was turned on.
   BootStartWanted: Boolean;
   BootStartRegistered: Boolean;
@@ -116,10 +118,10 @@ var
 begin
   if not ServiceWasRunning then
     Exit;
-  WizardForm.StatusLabel.Caption := 'Starting NeuroWatch again...';
+  ServiceStopped := False;
   ServiceRestarted := RunServiceCommand('start --no-autostart');
   if ServiceRestarted then
-    Log('NeuroWatch service started on version {#AppVersion}')
+    Log('NeuroWatch service started again')
   else
     Log('NeuroWatch service did not start after the update');
   if RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'NeuroWatch') then
@@ -149,8 +151,25 @@ begin
   ServiceWasRunning := ServiceRunning();
   if ServiceWasRunning then
     Log('NeuroWatch service is running: it is started again after the update');
+  ServiceStopped := ServiceWasRunning;
   if not RunServiceCommand('stop') then
+  begin
     Result := 'NeuroWatch could not stop recording. Stop it from the tray, then retry the update.';
+    // It may have stopped, only not in time: an update that does not go ahead
+    // must not leave the cameras unrecorded.
+    Log('The update does not go ahead: starting the NeuroWatch service again');
+    RestartService();
+  end;
+end;
+
+// Setup ends. An update that stopped the service and was then cancelled or
+// rolled back starts it again, on the version that is still installed.
+procedure DeinitializeSetup();
+begin
+  if not ServiceStopped then
+    Exit;
+  Log('The update did not finish: starting the NeuroWatch service again');
+  RestartService();
 end;
 
 // Stops the uninstall (False) when the recorder cannot be stopped, or when its
@@ -340,6 +359,8 @@ begin
     WizardForm.StatusLabel.Caption := 'Removing files the previous version left behind...';
     RemoveLeftovers();
     RegisterBootStart();
+    if ServiceWasRunning then
+      WizardForm.StatusLabel.Caption := 'Starting NeuroWatch again...';
     RestartService();
   end;
 end;

@@ -142,6 +142,11 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   far stay where they are.
 - **The headless `cloud link` command** now says where to get an enrollment
   code in NeuroWatch Cloud's words: the **Recorders** page.
+- **Fixed: a Windows update could stop recording and not start it again.** With
+  **Record from boot** on, the installer could take a recorder that had already
+  stopped for one still running, give up after 35 seconds and leave the cameras
+  unrecorded. It now sees that the recorder has stopped. An update that is
+  cancelled or fails also starts recording again.
 - **Watch a USB camera live in the web portal.** A USB camera that is being
   recorded can now be watched in the browser, like any other camera: NeuroWatch
   sends the H.264 video it already makes for the recording. A USB camera that is
