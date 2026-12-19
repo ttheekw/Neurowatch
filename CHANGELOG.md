@@ -7,6 +7,12 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Floor plans: zoom, camera size and direction.** Zoom in on a plan with the
+  mouse wheel, a pinch or its buttons, and drag it to move around. **Place
+  cameras** has a **Camera size** for each plan, kept with the plan, so a large
+  site and a small room both look right in every app. A camera's direction now
+  shows as two lines around what it looks at: click the camera and drag its
+  round handle to turn it to any angle. See [Floor plans](docs/floor-plans.md).
 - Security: saved camera passwords are no longer sent back to the desktop app
   or to other local tools, including for administrators. Camera lists and the
   answers to adding or editing a camera say only whether a password is saved,

@@ -3,7 +3,12 @@
 Clicking a camera opens it live (``camera_opened``; the window shows it on its
 own on the Live tab). Administrators add, rename and remove plans and, in
 **Place cameras**, place a camera by choosing it and clicking the plan, drag a
-camera to move it and right-click it for its direction or to take it off.
+camera to move it, drag its handle to turn it, right-click it to take it off,
+and set how large this plan's cameras are drawn (kept with the plan).
+
+Everyone zooms with the wheel, a pinch or the buttons and drags the plan to
+look around. Cameras keep their size on screen while the plan grows under them,
+so close ones come apart; what a camera sees grows with the plan.
 
 The page shows no video: while it is shown the wall decodes nothing. Every
 recorder call runs on a worker thread.
@@ -37,6 +42,7 @@ from PySide6.QtGui import (
     QImage,
     QImageReader,
     QMouseEvent,
+    QNativeGestureEvent,
     QPainter,
     QPainterPath,
     QPaintEvent,
@@ -44,6 +50,7 @@ from PySide6.QtGui import (
     QPixmap,
     QRadialGradient,
     QResizeEvent,
+    QWheelEvent,
 )
 from PySide6.QtWidgets import (
     QComboBox,
@@ -54,6 +61,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QPushButton,
     QSizePolicy,
+    QSlider,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -64,9 +72,13 @@ from neurowatch.dialogs.floor_plan_dialog import FloorPlanDialog, Job, Rpc, clie
 from neurowatch.ipc.sync_client import BackendOfflineError, IpcError
 from neurowatch.models.floor_plans import (
     DIRECTIONS,
+    MAX_CAMERA_SIZE,
     MAX_MARKERS,
     METHOD_NOT_FOUND,
+    MIN_CAMERA_SIZE,
+    NORMAL_CAMERA_SIZE,
     OLDER_RECORDER,
+    SIZE_NOT_KEPT,
     FloorPlan,
     PlanMarker,
     clamp,
@@ -90,7 +102,7 @@ from neurowatch.widgets.plan_icons import paint_plan_icon, plan_icon, plan_pixma
 
 logger = logging.getLogger(__name__)
 
-#: Marker sizes in pixels.
+#: Marker sizes in pixels, at the normal camera size.
 MARKER_RADIUS = 15.0
 HIT_RADIUS = 18.0
 EVENT_RING_RADIUS = 21.0
@@ -98,16 +110,38 @@ GLYPH_SIZE = 18.0
 RECORDING_DOT_RADIUS = 4.5
 #: Longest camera name shown under a marker.
 LABEL_MAX_WIDTH = 150.0
-#: The direction a camera faces: a cone this long and this wide.
+#: A small camera is still easy to hit, and its name easy to read.
+MIN_HIT_RADIUS = 11.0
+NAME_POINTS = 9.0
+MIN_NAME_POINTS, MAX_NAME_POINTS = 7.5, 15.0
+#: What a camera sees: two lines this long (the whole plan shown) and this far
+#: apart.
 WEDGE_RADIUS = 78.0
 WEDGE_DEGREES = 60.0
+#: The handle that turns a camera: how far from its edge, how large, and the
+#: steps Shift turns it in.
+HANDLE_GAP = 26.0
+HANDLE_RADIUS = 8.0
+HANDLE_HIT_RADIUS = 13.0
+TURN_STEP = 15
+#: Zoom: 1 shows the whole plan.
+MAX_ZOOM = 8.0
+ZOOM_STEP = 1.4
+#: A wheel's notch is 120 of its units: about a fifth closer.
+WHEEL_ZOOM = 1.0015
 #: A press that moves less than this is a click, not a drag.
 DRAG_THRESHOLD = 4
 MARGIN = 16
+#: Kept free right of the plan for the zoom buttons.
+ZOOM_COLUMN = 36
 #: Space between the dots behind the plan.
 GRID = 22
 #: How long "Saved" stays.
 SAVED_MS = 4000
+#: The camera size is saved once the slider rests this long.
+SIZE_SAVE_MS = 400
+#: The slider moves in steps of this many percent.
+SIZE_STEP = 10
 #: Largest side, in pixels, a plan's image is kept at for showing.
 DISPLAY_MAX_SIDE = 4096
 
@@ -130,7 +164,8 @@ EMPTY_VIEWER = "No floor plans yet. An administrator can add them."
 PLACE_HINTS = (
     ("pin", "Choose a camera, then click the plan where it is."),
     ("move", "Drag a camera to move it."),
-    ("direction", "Right-click a camera for its direction or to take it off."),
+    ("direction", "Click a camera, then drag its round handle to turn it."),
+    ("trash", "Right-click a camera to take it off."),
 )
 
 
@@ -161,12 +196,59 @@ def error_text(error: BaseException) -> str:
     return str(error) or type(error).__name__
 
 
+class _ZoomButtons(QFrame):
+    """Closer, farther and the whole plan, with how close it is now."""
+
+    def __init__(self, canvas: FloorPlanCanvas) -> None:
+        super().__init__(canvas)
+        self.setObjectName("floorPlansZoom")
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        column = QVBoxLayout(self)
+        column.setContentsMargins(2, 2, 2, 2)
+        column.setSpacing(1)
+        self.closer = self._button("Zoom in", lambda: canvas.zoom_by(ZOOM_STEP))
+        self.level = QLabel()
+        self.level.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.farther = self._button("Zoom out", lambda: canvas.zoom_by(1 / ZOOM_STEP))
+        self.whole = self._button("Show the whole plan", canvas.show_whole_plan)
+        self.closer.setAutoRepeat(True)
+        self.farther.setAutoRepeat(True)
+        for widget in (self.closer, self.level, self.farther, self.whole):
+            column.addWidget(widget)
+
+    def _button(self, name: str, then: Callable[[], None]) -> QPushButton:
+        button = QPushButton()
+        button.setObjectName("floorPlansIcon")
+        button.setAccessibleName(name)
+        button.setToolTip(name)
+        set_button_variant(button, "ghost")
+        button.clicked.connect(lambda *_: then())
+        return button
+
+    def set_colors(self, c: ColorTokens) -> None:
+        for button, symbol in (
+            (self.closer, "plus"),
+            (self.farther, "minus"),
+            (self.whole, "fit"),
+        ):
+            button.setIcon(plan_icon(symbol, c.text, disabled=c.text_disabled))
+
+    def set_zoom(self, zoom: float) -> None:
+        self.level.setText(f"{round(zoom * 100)}%")
+        self.closer.setEnabled(zoom < MAX_ZOOM)
+        self.farther.setEnabled(zoom > 1.0)
+        self.whole.setEnabled(zoom > 1.0)
+
+
 class FloorPlanCanvas(QWidget):
-    """One plan's image, scaled to fit, with its cameras drawn on it."""
+    """One plan's image with its cameras drawn on it: the whole plan, or a
+    closer look at a part of it."""
 
     camera_opened = Signal(str)
     #: A camera dragged to a new place (camera id, x, y as fractions).
     marker_moved = Signal(str, float, float)
+    #: A camera turned with its handle (camera id, degrees clockwise from up).
+    marker_turned = Signal(str, int)
     #: Placing mode: the plan was clicked here (x, y as fractions).
     plan_clicked = Signal(float, float)
     #: Placing mode: a camera was right-clicked (camera id, global position).
@@ -180,6 +262,15 @@ class FloorPlanCanvas(QWidget):
         self.setAccessibleName("Floor plan")
         self._pixmap: QPixmap | None = None
         self._scaled: QPixmap | None = None
+        # The image at half, a quarter… of its size, made when needed: drawing
+        # a large picture much smaller than it is looks rough.
+        self._halves: list[QPixmap] = []
+        # How close (1: the whole plan) and which point of the image, as
+        # fractions, is in the middle.
+        self._zoom = 1.0
+        self._middle = QPointF(0.5, 0.5)
+        self._pan_from: QPointF | None = None
+        self._size = NORMAL_CAMERA_SIZE
         self._markers: list[PlanMarker] = []
         self._names: dict[str, str] = {}
         self._statuses: dict[str, str] = {}
@@ -190,21 +281,35 @@ class FloorPlanCanvas(QWidget):
         self._pressed: str | None = None
         self._press_pos: QPointF | None = None
         self._dragging = False
+        # Placing mode: the camera whose handle shows, and the one being
+        # turned with where its handle is from the way it faces (degrees).
+        self._selected: str | None = None
+        self._turning: str | None = None
+        self._turned = False
+        self._handle_offset = 0
         self._hover: str | None = None
         # Placing mode: the chosen camera follows the pointer until placed.
         self._ghost: str | None = None
         self._pointer: QPointF | None = None
         self._colors = active_colors()
+        self._buttons = _ZoomButtons(self)
+        self._buttons.set_zoom(self._zoom)
+        self._buttons.set_colors(self._colors)
+        self._buttons.hide()
 
     def set_colors(self, colors: ColorTokens) -> None:
         self._colors = colors
+        self._buttons.set_colors(colors)
         self.update()
 
     # -- state --------------------------------------------------------
 
     def set_pixmap(self, pixmap: QPixmap | None) -> None:
-        self._pixmap = pixmap
-        self._scaled = None
+        if pixmap is not self._pixmap:
+            self._pixmap = pixmap
+            self._scaled = None
+            self._halves = []
+        self._show_buttons()
         self.update()
 
     def has_image(self) -> bool:
@@ -212,15 +317,46 @@ class FloorPlanCanvas(QWidget):
 
     def set_markers(self, markers: list[PlanMarker]) -> None:
         self._markers = [PlanMarker(m.camera_id, m.x, m.y, m.angle) for m in markers]
-        self._pressed = None
-        self._dragging = False
+        ids = {m.camera_id for m in markers}
+        if self._selected not in ids:
+            self._selected = None
+        # A camera being moved or turned stays in hand unless it is gone.
+        if any(held is not None and held not in ids for held in (self._pressed, self._turning)):
+            self._let_go()
         self.update()
 
     def markers(self) -> list[PlanMarker]:
         return [PlanMarker(m.camera_id, m.x, m.y, m.angle) for m in self._markers]
 
     def is_dragging(self) -> bool:
-        return self._dragging
+        """A camera is being moved or turned."""
+        return self._dragging or self._turning is not None
+
+    def _let_go(self) -> None:
+        self._pressed = self._turning = None
+        self._press_pos = self._pan_from = None
+        self._dragging = self._turned = False
+
+    def select(self, camera_id: str | None) -> None:
+        """Placing mode: show the handle that turns this camera."""
+        if camera_id != self._selected:
+            self._selected = camera_id
+            self.update()
+
+    def selected(self) -> str | None:
+        return self._selected
+
+    def set_camera_size(self, percent: int) -> None:
+        """How large the cameras are drawn, in percent of the normal size."""
+        if percent != self._size:
+            self._size = percent
+            self.update()
+
+    def camera_size(self) -> int:
+        return self._size
+
+    def _scale(self) -> float:
+        return self._size / 100
 
     def set_names(self, names: dict[str, str]) -> None:
         self._names = dict(names)
@@ -247,8 +383,8 @@ class FloorPlanCanvas(QWidget):
 
     def set_editing(self, editing: bool) -> None:
         self._editing = editing
-        self._pressed = None
-        self._dragging = False
+        self._let_go()
+        self._selected = None
         self.update()
 
     def set_ghost(self, camera_id: str | None) -> None:
@@ -263,6 +399,7 @@ class FloorPlanCanvas(QWidget):
     def set_message(self, text: str) -> None:
         """Text shown instead of a plan (none: the plan)."""
         self._message = text
+        self._show_buttons()
         self.update()
 
     def visible_markers(self) -> list[PlanMarker]:
@@ -271,22 +408,93 @@ class FloorPlanCanvas(QWidget):
 
     # -- geometry -----------------------------------------------------
 
+    def _area(self) -> QRectF:
+        """Where the whole plan fits, clear of the zoom buttons."""
+        return QRectF(self.rect()).adjusted(MARGIN, MARGIN, -MARGIN - ZOOM_COLUMN, -MARGIN)
+
     def image_rect(self) -> QRectF:
-        """Where the image is drawn: as large as fits, centred."""
+        """Where the image is drawn: as large as fits and centred, or larger
+        (``zoom``) and moved so that no more than needed lies outside."""
         if not self.has_image() or self._pixmap is None:
             return QRectF()
-        area = QRectF(self.rect()).adjusted(MARGIN, MARGIN, -MARGIN, -MARGIN)
+        area = self._area()
         width, height = self._pixmap.width(), self._pixmap.height()
         if area.width() <= 0 or area.height() <= 0 or width <= 0 or height <= 0:
             return QRectF()
-        scale = min(area.width() / width, area.height() / height)
+        scale = min(area.width() / width, area.height() / height) * self._zoom
         size_w, size_h = width * scale, height * scale
+
+        def start(low: float, room: float, size: float, middle: float) -> float:
+            if size <= room:
+                return low + (room - size) / 2
+            return min(low, max(low + room - size, low + room / 2 - middle * size))
+
         return QRectF(
-            area.x() + (area.width() - size_w) / 2,
-            area.y() + (area.height() - size_h) / 2,
+            start(area.x(), area.width(), size_w, self._middle.x()),
+            start(area.y(), area.height(), size_h, self._middle.y()),
             size_w,
             size_h,
         )
+
+    def zoom(self) -> float:
+        """How close the plan is shown (1: the whole plan)."""
+        return self._zoom
+
+    def zoom_by(self, factor: float, at: QPointF | None = None) -> None:
+        """Closer (``factor`` above 1) or farther, keeping the point of the
+        plan under ``at`` (none: the middle) where it is."""
+        before = self.image_rect()
+        if before.isEmpty() or factor <= 0:
+            return
+        zoom = min(MAX_ZOOM, max(1.0, self._zoom * factor))
+        if zoom < 1.01:
+            zoom = 1.0
+        if zoom == self._zoom:
+            return
+        centre = self._area().center()
+        at = centre if at is None else at
+        x = (at.x() - before.x()) / before.width()
+        y = (at.y() - before.y()) / before.height()
+        grown = zoom / self._zoom
+        self._zoom = zoom
+        self._middle = QPointF(
+            x + (centre.x() - at.x()) / (before.width() * grown),
+            y + (centre.y() - at.y()) / (before.height() * grown),
+        )
+        self._settle()
+
+    def pan_by(self, dx: float, dy: float) -> None:
+        """Move the plan, as far as there is more of it to see."""
+        rect = self.image_rect()
+        if rect.isEmpty():
+            return
+        self._middle -= QPointF(dx / rect.width(), dy / rect.height())
+        self._settle()
+
+    def show_whole_plan(self) -> None:
+        self._zoom = 1.0
+        self._middle = QPointF(0.5, 0.5)
+        self._settle()
+
+    def _settle(self) -> None:
+        """Take the middle from where the plan is really drawn, so a move
+        past its edge is not owed back."""
+        rect, centre = self.image_rect(), self._area().center()
+        if not rect.isEmpty():
+            self._middle = QPointF(
+                (centre.x() - rect.x()) / rect.width(), (centre.y() - rect.y()) / rect.height()
+            )
+        self._buttons.set_zoom(self._zoom)
+        self._update_hover()
+        self.update()
+
+    def _show_buttons(self) -> None:
+        self._buttons.setVisible(self.has_image() and not self._message)
+        self._place_buttons()
+
+    def _place_buttons(self) -> None:
+        self._buttons.adjustSize()
+        self._buttons.move(self.width() - self._buttons.width() - 8, 8)
 
     def point_of(self, marker: PlanMarker) -> QPointF:
         rect = self.image_rect()
@@ -304,16 +512,51 @@ class FloorPlanCanvas(QWidget):
 
     def marker_at(self, pos: QPointF) -> str | None:
         """The camera drawn at ``pos`` (the topmost one)."""
+        reach = max(MIN_HIT_RADIUS, HIT_RADIUS * self._scale())
         for marker in reversed(self.visible_markers()):
             point = self.point_of(marker)
-            if math.hypot(point.x() - pos.x(), point.y() - pos.y()) <= HIT_RADIUS:
+            if math.hypot(point.x() - pos.x(), point.y() - pos.y()) <= reach:
                 return marker.camera_id
         return None
+
+    def _selected_marker(self) -> PlanMarker | None:
+        if not self._editing or self._selected is None:
+            return None
+        return next((m for m in self.visible_markers() if m.camera_id == self._selected), None)
+
+    def handle(self) -> tuple[QPointF, int] | None:
+        """Where the selected camera's handle is, and how far that is from the
+        way it faces: in front of it, or where there is room at the edge."""
+        marker = self._selected_marker()
+        if marker is None:
+            return None
+        centre, facing = self.point_of(marker), marker.angle or 0
+        away = MARKER_RADIUS * self._scale() + HANDLE_GAP
+
+        def at(offset: int) -> QPointF:
+            turn = math.radians(facing + offset)
+            return centre + QPointF(math.sin(turn), -math.cos(turn)) * away
+
+        if self._turning is not None:
+            return at(self._handle_offset), self._handle_offset
+        room = QRectF(self.rect()).adjusted(
+            HANDLE_RADIUS, HANDLE_RADIUS, -HANDLE_RADIUS, -HANDLE_RADIUS
+        )
+        offset = next((o for o in (0, 180, 90, 270) if room.contains(at(o))), 0)
+        return at(offset), offset
+
+    def _handle_at(self, pos: QPointF) -> bool:
+        handle = self.handle()
+        if handle is None:
+            return False
+        away = handle[0] - pos
+        return math.hypot(away.x(), away.y()) <= HANDLE_HIT_RADIUS
 
     # -- painting -----------------------------------------------------
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         self._scaled = None
+        self._place_buttons()
         super().resizeEvent(event)
 
     def paintEvent(self, _event: QPaintEvent) -> None:
@@ -332,13 +575,18 @@ class FloorPlanCanvas(QWidget):
             painter.end()
             return
         self._paint_plan(painter, rect, self._pixmap)
-        painter.setFont(ui_font(9.0, QFont.Weight.DemiBold))
+        points = min(MAX_NAME_POINTS, max(MIN_NAME_POINTS, NAME_POINTS * self._scale()))
+        painter.setFont(ui_font(points, QFont.Weight.DemiBold))
         markers = self.visible_markers()
-        # Every cone lies under every camera, and the one pointed at on top.
+        # What cameras see lies under every camera; the selected camera and
+        # the one pointed at are on top.
         for marker in markers:
-            self._paint_cone(painter, marker)
-        for marker in sorted(markers, key=lambda m: m.camera_id == self._hover):
+            self._paint_view(painter, marker)
+        for marker in sorted(
+            markers, key=lambda m: (m.camera_id == self._hover, m.camera_id == self._selected)
+        ):
             self._paint_marker(painter, marker)
+        self._paint_handle(painter)
         self._paint_ghost(painter)
         painter.end()
 
@@ -351,15 +599,7 @@ class FloorPlanCanvas(QWidget):
 
     def _paint_plan(self, painter: QPainter, rect: QRectF, pixmap: QPixmap) -> None:
         c = self._colors
-        ratio = self.devicePixelRatioF()
-        size = (rect.size() * ratio).toSize()
-        if self._scaled is None or self._scaled.size() != size:
-            self._scaled = pixmap.scaled(
-                size,
-                Qt.AspectRatioMode.IgnoreAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            self._scaled.setDevicePixelRatio(ratio)
+        picture = self._picture(rect, pixmap)
         painter.setPen(Qt.PenStyle.NoPen)
         for spread in (6, 4, 2):
             painter.setBrush(QColor(0, 0, 0, 22))
@@ -371,7 +611,9 @@ class FloorPlanCanvas(QWidget):
         corners.addRoundedRect(rect, 8, 8)
         painter.save()
         painter.setClipPath(corners)
-        painter.drawPixmap(rect.topLeft(), self._scaled)
+        # Only the part inside the window is drawn, however close.
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.drawPixmap(rect, picture, QRectF(picture.rect()))
         painter.restore()
         edge = QPen(QColor(c.accent if self._editing else c.border_strong), 1)
         if self._editing:
@@ -380,31 +622,81 @@ class FloorPlanCanvas(QWidget):
         painter.setPen(edge)
         painter.drawPath(corners)
 
-    def _paint_cone(self, painter: QPainter, marker: PlanMarker) -> None:
-        """The way the camera faces, fading with distance."""
+    def _picture(self, rect: QRectF, pixmap: QPixmap) -> QPixmap:
+        """The image to draw into ``rect``: scaled to fit exactly while the
+        whole plan shows, else one less than twice as large as needed (a copy
+        as large as a close plan would take hundreds of megabytes)."""
+        size = (rect.size() * self.devicePixelRatioF()).toSize()
+        if self._zoom == 1.0:
+            if self._scaled is None or self._scaled.size() != size:
+                self._scaled = pixmap.scaled(
+                    size,
+                    Qt.AspectRatioMode.IgnoreAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            return self._scaled
+        picture, level = pixmap, 0
+        while picture.width() >= 2 * size.width() and min(picture.width(), picture.height()) > 1:
+            if level == len(self._halves):
+                self._halves.append(
+                    picture.scaled(
+                        max(1, picture.width() // 2),
+                        max(1, picture.height() // 2),
+                        Qt.AspectRatioMode.IgnoreAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
+            picture = self._halves[level]
+            level += 1
+        return picture
+
+    def _paint_view(self, painter: QPainter, marker: PlanMarker) -> None:
+        """What the camera sees: a line along each side, tinted between. It
+        covers the same part of the plan however close that is."""
         if marker.angle is None:
             return
         centre = self.point_of(marker)
+        reach = WEDGE_RADIUS * self._scale() * self._zoom
         colour = QColor(state_colour(self.state_of(marker.camera_id), self._colors))
-        fade = QRadialGradient(centre, WEDGE_RADIUS)
-        for at, alpha in ((0.0, 190), (0.35, 130), (1.0, 12)):
+        fade = QRadialGradient(centre, reach)
+        for at, alpha in ((0.0, 110), (0.5, 70), (1.0, 10)):
             stop = QColor(colour)
             stop.setAlpha(alpha)
             fade.setColorAt(at, stop)
-        edge = QColor(colour)
-        edge.setAlpha(150)
-        painter.setPen(QPen(edge, 1))
+        painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(fade)
-        reach = QRectF(
-            centre.x() - WEDGE_RADIUS,
-            centre.y() - WEDGE_RADIUS,
-            WEDGE_RADIUS * 2,
-            WEDGE_RADIUS * 2,
-        )
         # Qt's angles start at 3 o'clock and turn anticlockwise; a marker's
         # start at 12 and turn clockwise.
         start = 90 - marker.angle - WEDGE_DEGREES / 2
-        painter.drawPie(reach, round(start * 16), round(WEDGE_DEGREES * 16))
+        box = QRectF(centre.x() - reach, centre.y() - reach, reach * 2, reach * 2)
+        painter.drawPie(box, round(start * 16), round(WEDGE_DEGREES * 16))
+        line = QPen(colour, 2.5 if marker.camera_id in (self._hover, self._selected) else 2.0)
+        line.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(line)
+        for side in (-1, 1):
+            turn = math.radians(marker.angle + side * WEDGE_DEGREES / 2)
+            painter.drawLine(centre, centre + QPointF(math.sin(turn), -math.cos(turn)) * reach)
+
+    def _paint_handle(self, painter: QPainter) -> None:
+        """The round handle that turns the selected camera."""
+        marker, handle = self._selected_marker(), self.handle()
+        if marker is None or handle is None:
+            return
+        c, (spot, _offset) = self._colors, handle
+        centre = self.point_of(marker)
+        away = spot - centre
+        edge = centre + away * (
+            MARKER_RADIUS * self._scale() / max(1.0, math.hypot(away.x(), away.y()))
+        )
+        painter.setPen(QPen(QColor(c.accent), 2))
+        painter.drawLine(edge, spot)
+        painter.setPen(QPen(QColor("#ffffff"), 2))
+        painter.setBrush(QColor(c.accent))
+        painter.drawEllipse(spot, HANDLE_RADIUS, HANDLE_RADIUS)
+        if self._turning is not None and marker.angle is not None:
+            self._paint_pill(
+                painter, spot + QPointF(0, -HANDLE_RADIUS - 6), f"{marker.angle}°", above=True
+            )
 
     def _paint_marker(self, painter: QPainter, marker: PlanMarker) -> None:
         self._paint_camera(
@@ -420,23 +712,30 @@ class FloorPlanCanvas(QWidget):
     ) -> None:
         """A camera's badge (its colour and symbol say its state), the marks
         for recording and for something going on, and its name."""
-        c = self._colors
+        c, scale = self._colors, self._scale()
+        radius, ring = MARKER_RADIUS * scale, EVENT_RING_RADIUS * scale
+        if not QRectF(self.rect()).adjusted(-ring, -ring, ring, ring).contains(centre):
+            return
         if camera_id in self._events:
             halo = QColor(c.warning)
             halo.setAlpha(70)
-            painter.setPen(QPen(halo, 7))
+            painter.setPen(QPen(halo, 7 * scale))
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawEllipse(centre, EVENT_RING_RADIUS, EVENT_RING_RADIUS)
-            painter.setPen(QPen(QColor(c.warning), 2.5))
-            painter.drawEllipse(centre, EVENT_RING_RADIUS, EVENT_RING_RADIUS)
+            painter.drawEllipse(centre, ring, ring)
+            painter.setPen(QPen(QColor(c.warning), max(1.5, 2.5 * scale)))
+            painter.drawEllipse(centre, ring, ring)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(0, 0, 0, 70))
-        painter.drawEllipse(centre + QPointF(0, 1.5), MARKER_RADIUS + 1.5, MARKER_RADIUS + 1.5)
-        painter.setPen(QPen(QColor(c.accent if hover else "#ffffff"), 3 if hover else 2))
+        painter.drawEllipse(centre + QPointF(0, 1.5), radius + 1.5, radius + 1.5)
+        marked = hover or (self._editing and camera_id == self._selected)
+        edge = 3.0 if marked else 2.0
+        painter.setPen(
+            QPen(QColor(c.accent if marked else "#ffffff"), edge * min(1.5, max(0.7, scale)))
+        )
         painter.setBrush(QColor(fill))
-        painter.drawEllipse(centre, MARKER_RADIUS, MARKER_RADIUS)
+        painter.drawEllipse(centre, radius, radius)
         offline = self.state_of(camera_id) == "offline"
-        glyph = QRectF(0, 0, GLYPH_SIZE, GLYPH_SIZE)
+        glyph = QRectF(0, 0, GLYPH_SIZE * scale, GLYPH_SIZE * scale)
         glyph.moveCenter(centre)
         dark, light = "#0b0f17", "#ffffff"
         ink = dark if contrast_ratio(dark, fill) >= contrast_ratio(light, fill) else light
@@ -444,26 +743,49 @@ class FloorPlanCanvas(QWidget):
             painter, glyph, "camera_off" if offline else "camera", QColor(ink), stroke=2.2
         )
         if camera_id in self._recording:
-            dot = centre + QPointF(MARKER_RADIUS * 0.78, -MARKER_RADIUS * 0.78)
+            dot = centre + QPointF(radius * 0.78, -radius * 0.78)
+            size = max(3.0, RECORDING_DOT_RADIUS * scale)
             painter.setPen(QPen(QColor("#ffffff"), 1.5))
             painter.setBrush(QColor(c.danger))
-            painter.drawEllipse(dot, RECORDING_DOT_RADIUS, RECORDING_DOT_RADIUS)
-        self._paint_name(painter, centre, self._names.get(camera_id, camera_id), hover)
+            painter.drawEllipse(dot, size, size)
+        # A camera outside the window has its name there too, not at the edge.
+        if QRectF(self.rect()).contains(centre):
+            self._paint_name(painter, centre, camera_id, hover)
 
-    def _paint_name(self, painter: QPainter, centre: QPointF, name: str, hover: bool) -> None:
+    def _paint_name(self, painter: QPainter, centre: QPointF, camera_id: str, hover: bool) -> None:
+        """Under the camera and clear of the ring around it; above when there
+        is no room, or its handle is there."""
+        scale = self._scale()
+        name = QFontMetricsF(painter.font()).elidedText(
+            self._names.get(camera_id, camera_id),
+            Qt.TextElideMode.ElideRight,
+            LABEL_MAX_WIDTH * min(1.5, max(0.8, scale)),
+        )
+        gap = EVENT_RING_RADIUS * scale + 4
+        handle = self.handle() if camera_id == self._selected else None
+        above = handle is not None and handle[0].y() - centre.y() > gap * 0.5
+        height = QFontMetricsF(painter.font()).height() + 6
+        if centre.y() + gap + height > self.height() - 2:
+            above = True
+        elif above and centre.y() - gap - height < 2:
+            above = False
+        self._paint_pill(
+            painter, centre + QPointF(0, -gap if above else gap), name, above=above, marked=hover
+        )
+
+    def _paint_pill(
+        self, painter: QPainter, at: QPointF, text: str, *, above: bool, marked: bool = False
+    ) -> None:
+        """``text`` on a rounded label above or below ``at``, never cut off at
+        the side."""
         c = self._colors
         metrics = QFontMetricsF(painter.font())
-        text = metrics.elidedText(name, Qt.TextElideMode.ElideRight, LABEL_MAX_WIDTH)
         width, height = metrics.horizontalAdvance(text) + 16, metrics.height() + 6
-        # Clear of the ring around the camera, and never cut off at the edge.
-        left = max(4.0, min(centre.x() - width / 2, self.width() - width - 4))
-        top = centre.y() + EVENT_RING_RADIUS + 4
-        if top + height > self.height() - 2:
-            top = centre.y() - EVENT_RING_RADIUS - 4 - height
-        label = QRectF(left, top, width, height)
+        left = max(4.0, min(at.x() - width / 2, self.width() - width - 4))
+        label = QRectF(left, at.y() - height if above else at.y(), width, height)
         back = QColor(c.surface)
         back.setAlpha(240)
-        painter.setPen(QPen(QColor(c.accent if hover else c.border_strong), 1))
+        painter.setPen(QPen(QColor(c.accent if marked else c.border_strong), 1))
         painter.setBrush(back)
         painter.drawRoundedRect(label, height / 2, height / 2)
         painter.setPen(QColor(c.text))
@@ -476,7 +798,9 @@ class FloorPlanCanvas(QWidget):
             or self._ghost not in self._names
             or self._pointer is None
             or self._hover is not None
-            or self._dragging
+            or self.is_dragging()
+            or self._pan_from is not None
+            or self._handle_at(self._pointer)
             or self.fraction_at(self._pointer) is None
         ):
             return
@@ -493,11 +817,22 @@ class FloorPlanCanvas(QWidget):
             if self._editing and hit is not None:
                 self.marker_menu_requested.emit(hit, event.globalPosition().toPoint())
             return
+        if event.button() == Qt.MouseButton.MiddleButton:
+            if self._press_pos is None and self._zoom > 1.0:
+                self._press_pos = self._pan_from = pos
+                self._update_cursor()
+            return
         if event.button() != Qt.MouseButton.LeftButton:
             return
-        self._pressed = hit
+        self._let_go()
         self._press_pos = pos
-        self._dragging = False
+        handle = self.handle()
+        if handle is not None and self._handle_at(pos):
+            self._turning, self._handle_offset = self._selected, handle[1]
+            return
+        self._pressed = hit
+        if self._editing:
+            self.select(hit)
 
     def leaveEvent(self, event: QEvent) -> None:
         self._pointer = None
@@ -510,39 +845,115 @@ class FloorPlanCanvas(QWidget):
         self._pointer = pos
         if self._editing and self._ghost is not None:
             self.update()
-        if self._pressed is not None and self._editing and self._press_pos is not None:
-            moved = pos - self._press_pos
-            if self._dragging or abs(moved.x()) + abs(moved.y()) >= DRAG_THRESHOLD:
-                self._dragging = True
-                self._move_marker(self._pressed, pos)
+        if self._turning is not None:
+            steps = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            self._turn_marker(self._turning, pos, steps)
             return
-        hover = self.marker_at(pos)
+        if self._press_pos is not None:
+            moved = pos - self._press_pos
+            far = abs(moved.x()) + abs(moved.y()) >= DRAG_THRESHOLD
+            if self._pressed is not None and self._editing:
+                if self._dragging or far:
+                    self._dragging = True
+                    self._move_marker(self._pressed, pos)
+                return
+            if self._pan_from is None and far and self._zoom > 1.0:
+                self._pan_from = self._press_pos
+            if self._pan_from is not None:
+                step, self._pan_from = pos - self._pan_from, pos
+                self.pan_by(step.x(), step.y())
+                return
+        self._update_hover()
+
+    def _update_hover(self) -> None:
+        """The camera under the pointer (which moved, or the plan under it)."""
+        hover = self.marker_at(self._pointer) if self._pointer is not None else None
+        if self._pan_from is not None:
+            hover = None
         if hover != self._hover:
             self._hover = hover
-            self.setCursor(
-                Qt.CursorShape.PointingHandCursor
-                if hover is not None or (self._editing and self.fraction_at(pos) is not None)
-                else Qt.CursorShape.ArrowCursor
-            )
             self.setToolTip(self._tooltip(hover) if hover else "")
             self.update()
+        self._update_cursor()
+
+    def _update_cursor(self) -> None:
+        shape = Qt.CursorShape.ArrowCursor
+        if self._pan_from is not None:
+            shape = Qt.CursorShape.ClosedHandCursor
+        elif self._pointer is not None and self._handle_at(self._pointer):
+            shape = Qt.CursorShape.CrossCursor
+        elif self._hover is not None:
+            shape = Qt.CursorShape.PointingHandCursor
+        elif self._pointer is not None and self.fraction_at(self._pointer) is not None:
+            if self._editing and self._ghost is not None:
+                shape = Qt.CursorShape.PointingHandCursor
+            elif self._zoom > 1.0:
+                shape = Qt.CursorShape.OpenHandCursor
+        if self.cursor().shape() != shape:
+            self.setCursor(shape)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() != Qt.MouseButton.LeftButton:
+        panning = self._pan_from is not None
+        if event.button() == Qt.MouseButton.MiddleButton and panning and self._pressed is None:
+            self._let_go()
+            self._update_hover()
+            return
+        if event.button() != Qt.MouseButton.LeftButton or self._press_pos is None:
             return
         pressed, dragging = self._pressed, self._dragging
-        self._pressed, self._dragging, self._press_pos = None, False, None
-        pos = event.position()
-        if self._editing:
-            if pressed is not None and dragging:
-                marker = next((m for m in self._markers if m.camera_id == pressed), None)
-                if marker is not None:
-                    self.marker_moved.emit(pressed, marker.x, marker.y)
-            elif pressed is None and (spot := self.fraction_at(pos)) is not None:
-                self.plan_clicked.emit(*spot)
+        turning, turned = self._turning, self._turned
+        self._let_go()
+        if turning is not None:
+            marker = next((m for m in self._markers if m.camera_id == turning), None)
+            if turned and marker is not None and marker.angle is not None:
+                self.marker_turned.emit(turning, marker.angle)
+        elif not panning:
+            self._released(event.position(), pressed, dragging)
+        self._update_hover()
+        self.update()
+
+    def _released(self, pos: QPointF, pressed: str | None, dragging: bool) -> None:
+        """A click, or a camera put down."""
+        if not self._editing:
+            if pressed is not None and self.marker_at(pos) == pressed:
+                self.camera_opened.emit(pressed)
+        elif pressed is not None and dragging:
+            marker = next((m for m in self._markers if m.camera_id == pressed), None)
+            if marker is not None:
+                self.marker_moved.emit(pressed, marker.x, marker.y)
+        elif pressed is None and (spot := self.fraction_at(pos)) is not None:
+            self.plan_clicked.emit(*spot)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        turned = event.angleDelta().y()
+        if turned and self.has_image() and not self._message:
+            self.zoom_by(WHEEL_ZOOM**turned, event.position())
+        event.accept()
+
+    def event(self, event: QEvent) -> bool:
+        # A pinch on a touchpad.
+        if (
+            isinstance(event, QNativeGestureEvent)
+            and event.gestureType() == Qt.NativeGestureType.ZoomNativeGesture
+        ):
+            self.zoom_by(1 + event.value(), event.position())
+            return True
+        return super().event(event)
+
+    def _turn_marker(self, camera_id: str, pos: QPointF, steps: bool) -> None:
+        """Face the camera so that its handle points to ``pos``."""
+        marker = next((m for m in self._markers if m.camera_id == camera_id), None)
+        if marker is None:
             return
-        if pressed is not None and self.marker_at(pos) == pressed:
-            self.camera_opened.emit(pressed)
+        away = pos - self.point_of(marker)
+        if math.hypot(away.x(), away.y()) < 2:
+            return
+        angle = math.degrees(math.atan2(away.x(), -away.y())) - self._handle_offset
+        if steps:
+            angle = round(angle / TURN_STEP) * TURN_STEP
+        marker.angle = round(angle) % 360
+        self._turned = True
+        self.update()
 
     def _move_marker(self, camera_id: str, pos: QPointF) -> None:
         rect = self.image_rect()
@@ -713,10 +1124,14 @@ class FloorPlansView(QWidget):
         self._generation = 0
         self._unsupported = False
         self._jobs: set[Job] = set()
-        # One marker save at a time, so the recorder stores the newest; a
-        # change made meanwhile waits here (its `floor_plans.update` params).
+        # One save at a time, so the recorder stores the newest; changes made
+        # meanwhile wait here (`floor_plans.update` params by plan).
         self._saving = False
-        self._queued_save: dict[str, Any] | None = None
+        self._queued_saves: dict[str, dict[str, Any]] = {}
+        # The plan whose camera size changed and is not sent yet.
+        self._unsaved_size: str | None = None
+        # The plan the canvas shows (another one is shown whole).
+        self._shown: str | None = None
 
         self._colors = active_colors()
         # Why the plans could not be read, when they could not.
@@ -747,6 +1162,10 @@ class FloorPlansView(QWidget):
         self._saved_timer.setSingleShot(True)
         self._saved_timer.setInterval(SAVED_MS)
         self._saved_timer.timeout.connect(self._clear_saved)
+        self._size_timer = QTimer(self)
+        self._size_timer.setSingleShot(True)
+        self._size_timer.setInterval(SIZE_SAVE_MS)
+        self._size_timer.timeout.connect(self._save_size)
         self._apply_theme()
         self._update_controls()
 
@@ -805,6 +1224,7 @@ class FloorPlansView(QWidget):
         self._canvas = FloorPlanCanvas()
         self._canvas.camera_opened.connect(self.camera_opened)
         self._canvas.marker_moved.connect(self._on_marker_moved)
+        self._canvas.marker_turned.connect(self.set_marker_angle)
         self._canvas.plan_clicked.connect(self._on_plan_clicked)
         self._canvas.marker_menu_requested.connect(self._on_marker_menu)
         column.addWidget(self._canvas, stretch=1)
@@ -859,6 +1279,23 @@ class FloorPlansView(QWidget):
         self._all_placed.hide()
         column.addWidget(self._all_placed)
         column.addStretch(0)
+
+        size_row = QHBoxLayout()
+        size_heading = QLabel("Camera size")
+        set_label_role(size_heading, "sectionTitle")
+        size_row.addWidget(size_heading)
+        size_row.addStretch(1)
+        self._size_text = QLabel()
+        set_label_role(self._size_text, "muted")
+        size_row.addWidget(self._size_text)
+        column.addLayout(size_row)
+        self._size = QSlider(Qt.Orientation.Horizontal)
+        self._size.setAccessibleName("Camera size on this plan")
+        self._size.setToolTip("How large cameras are drawn on this plan. Each plan has its own.")
+        self._size.setRange(MIN_CAMERA_SIZE // SIZE_STEP, MAX_CAMERA_SIZE // SIZE_STEP)
+        self._size.setPageStep(2)
+        self._size.valueChanged.connect(self._on_size)
+        column.addWidget(self._size)
 
         hints = QFrame()
         hints.setObjectName("floorPlansHints")
@@ -1018,6 +1455,7 @@ class FloorPlansView(QWidget):
     # -- loading ------------------------------------------------------
 
     def reload(self) -> None:
+        self._save_size()
         self._generation += 1
         generation = self._generation
         self._run(
@@ -1075,6 +1513,12 @@ class FloorPlansView(QWidget):
         self._update_controls()
         self._fill_unplaced()
         self._show_page()
+        shown = plan.id if plan is not None else None
+        if shown != self._shown:
+            self._shown = shown
+            self._canvas.select(None)
+            self._canvas.show_whole_plan()
+        self._show_size(plan.camera_size if plan is not None else NORMAL_CAMERA_SIZE)
         if plan is None:
             self._canvas.set_pixmap(None)
             self._canvas.set_markers([])
@@ -1131,10 +1575,13 @@ class FloorPlansView(QWidget):
     def _on_pick(self, index: int) -> None:
         plan_id = self._picker.itemData(index)
         if isinstance(plan_id, str) and plan_id != self._current:
+            self._save_size()
             self._current = plan_id
             self._show_current()
 
     def _on_place_toggled(self, on: bool) -> None:
+        if not on:
+            self._save_size()
         self._show_place_button()
         self._canvas.set_editing(on)
         self._side.setVisible(on)
@@ -1263,6 +1710,8 @@ class FloorPlansView(QWidget):
         markers = [m for m in markers if m.camera_id != camera_id]
         markers.append(PlanMarker(camera_id, x, y))
         self._save_markers(markers)
+        # Its handle shows, to turn it the way it faces.
+        self._canvas.select(camera_id)
 
     def _on_marker_moved(self, camera_id: str, x: float, y: float) -> None:
         markers = self._canvas.markers()
@@ -1316,34 +1765,70 @@ class FloorPlansView(QWidget):
         self._canvas.set_markers(plan.markers)
         self._fill_unplaced()
         self._update_legend()
-        params = {"id": plan.id, "markers": markers_params(markers, set(self._names))}
+        self._save(plan.id, {"markers": markers_params(markers, set(self._names))})
+
+    def _show_size(self, percent: int) -> None:
+        """Draw the cameras this large; the slider says so."""
+        self._canvas.set_camera_size(percent)
+        self._size_text.setText(f"{percent}%")
+        self._size.blockSignals(True)
+        self._size.setValue(round(percent / SIZE_STEP))
+        self._size.blockSignals(False)
+
+    def _on_size(self, value: int) -> None:
+        plan = self.current_plan()
+        if plan is None:
+            return
+        plan.camera_size = value * SIZE_STEP
+        self._show_size(plan.camera_size)
+        self._unsaved_size = plan.id
+        self._size_timer.start()
+
+    def _save_size(self) -> None:
+        """Send the camera size the slider was left at, if it is not yet."""
+        self._size_timer.stop()
+        plan_id, self._unsaved_size = self._unsaved_size, None
+        plan = next((p for p in self._plans if p.id == plan_id), None)
+        if plan is not None:
+            self._save(plan.id, {"camera_size": plan.camera_size})
+
+    def _save(self, plan_id: str, change: dict[str, Any]) -> None:
         self._set_status("Saving…")
         if self._saving:
-            self._queued_save = params
+            self._queued_saves.setdefault(plan_id, {"id": plan_id}).update(change)
             return
-        self._send_markers(params)
+        self._send({"id": plan_id, **change})
 
-    def _send_markers(self, params: dict[str, Any]) -> None:
+    def _send(self, params: dict[str, Any]) -> None:
         self._saving = True
 
         def done(result: object) -> None:
             self._saving = False
-            queued, self._queued_save = self._queued_save, None
+            queued, self._queued_saves = self._queued_saves, {}
             if isinstance(result, BaseException) or not isinstance(result, dict):
                 message = error_text(result) if isinstance(result, BaseException) else str(result)
                 self._set_status(f"Not saved: {message}", "error")
                 self.reload()
                 return
-            if queued is not None:
+            if queued:
                 # A newer change is on its way: show the recorder's answer to it.
-                self._send_markers(queued)
+                first = next(iter(queued))
+                following = queued.pop(first)
+                self._queued_saves = queued
+                self._send(following)
                 return
-            self._set_status("Saved", "success")
-            self._saved_timer.start()
+            if "camera_size" in params and result.get("camera_size") != params["camera_size"]:
+                self._set_status(SIZE_NOT_KEPT, "warning")
+            else:
+                self._set_status("Saved", "success")
+                self._saved_timer.start()
             saved = FloorPlan.from_dict(result)
             current = self.current_plan()
             if saved is not None and current is not None and current.id == saved.id:
                 current.name, current.markers = saved.name, saved.markers
+                if self._unsaved_size is None:
+                    current.camera_size = saved.camera_size
+                    self._show_size(saved.camera_size)
                 if not self._canvas.is_dragging():
                     self._canvas.set_markers(saved.markers)
                 self._fill_unplaced()

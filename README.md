@@ -270,7 +270,7 @@ NeuroWatch Cloud is an optional online service for browser access. Its plans are
 - Without linking, NeuroWatch does not send recorder data to NeuroWatch Cloud. External alerts, if configured, send data to the destinations you choose independently.
 
 ### Floor plans
-- Add pictures of your site as **floor plans** (PNG or JPEG) and place your cameras on them. Click a camera on a plan to watch it live; each camera shows whether it is online, recording, or has something going on now.
+- Add pictures of your site as **floor plans** (PNG or JPEG) and place your cameras on them. Zoom in, set how large the cameras are drawn on each plan and turn them the way they face. Click a camera on a plan to watch it live; each camera shows whether it is online, recording, or has something going on now.
 - Administrators add plans and place cameras; viewers and operators see them, limited to their own cameras. See [Floor plans](docs/floor-plans.md).
 
 ### Status and diagnostics

@@ -28,15 +28,30 @@ add it again.
    click the plan where the camera is. (Or
    double-click the camera in the list to put it in the middle of the plan.)
 3. Drag a camera to move it.
-4. Right-click a camera on the plan: **Facing** draws a wedge the way the
-   camera faces, in one of eight directions (or none); **Take off this plan**
-   removes it from the plan.
+4. Click a camera to select it, then drag its round handle to turn it the way
+   the camera faces. Two lines show what it looks at. Hold Shift to turn in
+   steps of 15 degrees. A camera you have just placed is already selected.
+5. Set **Camera size** (40% to 300%) so the cameras suit the plan: smaller on a
+   large site with many cameras, larger on a single room. Each plan keeps its
+   own size, and every app shows the plan with it.
+6. Right-click a camera on the plan: **Facing** picks one of eight directions,
+   or none; **Take off this plan** removes it from the plan.
 
 Each change is saved at once. A camera can be on several plans, and a plan
 holds up to 256 cameras. Places are stored as shares of the picture's width and
 height, so they stay right at any window size.
 
 Choose **Done placing** to finish.
+
+## Looking closer
+
+Turn the mouse wheel over the plan to zoom in where the pointer is, up to eight
+times, or pinch on a touchpad. The buttons at the top right of the plan do the
+same, and the last one shows the whole plan again. While zoomed in, drag the
+plan to move around it.
+
+Cameras stay the same size while you zoom, so cameras that are close together
+come apart. Choosing another plan shows all of it.
 
 ## Using a plan
 

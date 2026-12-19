@@ -33,6 +33,8 @@ pub const MAX_SIDE: u32 = 8192;
 pub const MAX_PLANS: usize = 50;
 pub const MAX_MARKERS: usize = 256;
 pub const MAX_NAME_CHARS: usize = 80;
+/// How large a plan's cameras are drawn, in percent of the normal size.
+pub const CAMERA_SIZES: std::ops::RangeInclusive<u16> = 40..=300;
 
 /// Serialises every read-modify-write of the folder (one recorder process).
 static STORE_LOCK: Mutex<()> = Mutex::new(());
@@ -105,6 +107,9 @@ pub struct FloorPlan {
     pub image: PlanImage,
     #[serde(default)]
     pub markers: Vec<Marker>,
+    /// How large this plan's cameras are drawn ([`CAMERA_SIZES`]); none: 100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_size: Option<u16>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -154,6 +159,18 @@ pub fn validate_name(name: &str) -> Result<String, FloorPlanError> {
         ));
     }
     Ok(name.to_owned())
+}
+
+/// A plan's camera size, in percent.
+pub fn validate_camera_size(percent: u16) -> Result<u16, FloorPlanError> {
+    if !CAMERA_SIZES.contains(&percent) {
+        return Err(FloorPlanError::Invalid(format!(
+            "A floor plan's camera size is {} to {} percent",
+            CAMERA_SIZES.start(),
+            CAMERA_SIZES.end()
+        )));
+    }
+    Ok(percent)
 }
 
 /// The format and size of an image, or why it is not accepted.
@@ -610,6 +627,7 @@ pub(crate) mod tests {
                     bytes: 1,
                 },
                 markers: Vec::new(),
+                camera_size: None,
                 extra: Map::new(),
             }],
             ..PlansFile::default()

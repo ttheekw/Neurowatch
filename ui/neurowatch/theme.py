@@ -1350,6 +1350,10 @@ QWidget#floorPlansLegend {{
 {page} QPushButton#floorPlansIcon {{
     padding: 0; min-width: 32px; max-width: 32px; min-height: 30px; max-height: 30px;
 }}
+QFrame#floorPlansZoom {{
+    background: {c.surface}; border: 1px solid {c.border}; border-radius: 8px;
+}}
+QFrame#floorPlansZoom QLabel {{ color: {c.text_muted}; font-size: 11px; }}
 {page} QLabel#floorPlansCount {{
     color: {c.info}; background: {c.accent_subtle}; border-radius: 5px;
     padding: 2px 8px; font-size: 11px; font-weight: 600;

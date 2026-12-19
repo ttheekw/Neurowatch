@@ -37,6 +37,18 @@ def _plus(p: QPainter) -> None:
     _line(p, (5.0, 12.0), (19.0, 12.0))
 
 
+def _minus(p: QPainter) -> None:
+    _line(p, (5.0, 12.0), (19.0, 12.0))
+
+
+def _fit(p: QPainter) -> None:
+    """The corners of a frame: all of the plan."""
+    _line(p, (4.0, 9.0), (4.0, 4.0), (9.0, 4.0))
+    _line(p, (15.0, 4.0), (20.0, 4.0), (20.0, 9.0))
+    _line(p, (20.0, 15.0), (20.0, 20.0), (15.0, 20.0))
+    _line(p, (9.0, 20.0), (4.0, 20.0), (4.0, 15.0))
+
+
 def _pencil(p: QPainter) -> None:
     _line(p, (4.5, 19.5), (5.5, 15.0), (15.5, 5.0), (19.0, 8.5), (9.0, 18.5), close=True)
     _line(p, (13.0, 7.5), (16.5, 11.0))
@@ -125,6 +137,8 @@ def _refresh(p: QPainter) -> None:
 _GLYPHS: dict[str, _Glyph] = {
     "plan": _plan,
     "plus": _plus,
+    "minus": _minus,
+    "fit": _fit,
     "pencil": _pencil,
     "trash": _trash,
     "pin": _pin,

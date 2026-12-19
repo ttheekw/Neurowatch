@@ -7,7 +7,8 @@
 //!                       cameras this recorder runs
 //!   floor_plans.image:  {id} → {id, format, width, height, data_b64, camera_ids}
 //!   floor_plans.add:    {name, image_b64} (PNG or JPEG) → FloorPlan
-//!   floor_plans.update: {id, name?, markers?: [{camera_id, x, y, angle?}]} → FloorPlan
+//!   floor_plans.update: {id, name?, markers?: [{camera_id, x, y, angle?}],
+//!                       camera_size?} → FloorPlan (`camera_size`: percent)
 //!   floor_plans.remove: {id} → {}
 //!
 //! The web portal cannot call them (its requests are allowlisted).
@@ -174,6 +175,7 @@ fn add(store: &Store, params: &Value, cameras: &Cameras) -> Result<Value, RpcErr
         name,
         image,
         markers: Vec::new(),
+        camera_size: None,
         extra: Map::new(),
     };
     store
@@ -201,6 +203,16 @@ fn update(store: &Store, params: &Value, cameras: &Cameras) -> Result<Value, Rpc
                 RpcError::invalid_params(format!("Invalid cameras on the plan: {e}"))
             })?),
         };
+    let camera_size = match params.get("camera_size") {
+        Some(Value::Null) | None => None,
+        Some(raw) => {
+            let percent = raw
+                .as_u64()
+                .and_then(|percent| u16::try_from(percent).ok())
+                .ok_or_else(|| RpcError::invalid_params("Invalid 'camera_size'"))?;
+            Some(floor_plans::validate_camera_size(percent).map_err(rpc_error)?)
+        }
+    };
     let mut file = store.load().map_err(rpc_error)?;
     let id = find(&file, params)?.id.clone();
     let Some(plan) = file.plans.iter_mut().find(|plan| plan.id == id) else {
@@ -208,6 +220,9 @@ fn update(store: &Store, params: &Value, cameras: &Cameras) -> Result<Value, Rpc
     };
     if let Some(name) = name {
         plan.name = name;
+    }
+    if camera_size.is_some() {
+        plan.camera_size = camera_size;
     }
     match markers {
         Some(input) => {
@@ -378,6 +393,50 @@ mod tests {
             json!({"plans": []})
         );
         assert_eq!(std::fs::read(&sb.config_path).unwrap(), config_before);
+    }
+
+    #[tokio::test]
+    async fn each_plan_keeps_its_own_camera_size() {
+        let sb = sandbox();
+        let big = sb.add("Campus", &png(100, 100)).await;
+        let small = sb.add("Lobby", &png(100, 100)).await;
+        assert!(big.get("camera_size").is_none());
+        let id = big["id"].as_str().unwrap();
+        let place = json!([{"camera_id": "gate", "x": 0.5, "y": 0.5, "angle": 37}]);
+        sb.call("floor_plans.update", json!({"id": id, "markers": place}))
+            .await
+            .unwrap();
+        for size in [40, 300, 60] {
+            let sized = sb
+                .call("floor_plans.update", json!({"id": id, "camera_size": size}))
+                .await
+                .unwrap();
+            assert_eq!(sized["camera_size"], size);
+            assert_eq!(sized["markers"], place);
+        }
+        for bad in [
+            json!(39),
+            json!(301),
+            json!(-60),
+            json!(70_000),
+            json!("60"),
+            json!(60.5),
+        ] {
+            let params = json!({"id": id, "camera_size": bad, "name": "Not stored"});
+            assert!(
+                sb.call("floor_plans.update", params).await.is_err(),
+                "{bad}"
+            );
+        }
+        // A change of something else keeps it, and the other plan has its own.
+        sb.call("floor_plans.update", json!({"id": id, "name": "Site"}))
+            .await
+            .unwrap();
+        let listed = sb.call("floor_plans.list", json!({})).await.unwrap();
+        assert_eq!(listed["plans"][0]["name"], "Site");
+        assert_eq!(listed["plans"][0]["camera_size"], 60);
+        assert_eq!(listed["plans"][1]["id"], small["id"]);
+        assert!(listed["plans"][1].get("camera_size").is_none());
     }
 
     #[tokio::test]

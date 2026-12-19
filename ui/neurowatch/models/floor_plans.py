@@ -14,6 +14,8 @@ from typing import Any
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_NAME_CHARS = 80
 MAX_MARKERS = 256
+#: How large a plan's cameras are drawn, in percent of the normal size.
+MIN_CAMERA_SIZE, MAX_CAMERA_SIZE, NORMAL_CAMERA_SIZE = 40, 300, 100
 
 #: Directions a camera can face, as (label, degrees clockwise from up).
 DIRECTIONS: tuple[tuple[str, int], ...] = (
@@ -34,6 +36,7 @@ STARTING_STATES = frozenset({"connecting", "reconnecting", "starting"})
 #: The recorder does not know ``floor_plans.*`` (JSON-RPC "method not found").
 METHOD_NOT_FOUND = -32601
 OLDER_RECORDER = "This recorder does not have floor plans yet. Update it to use them."
+SIZE_NOT_KEPT = "This recorder cannot keep a camera size yet. Update it to use this."
 
 
 @dataclass
@@ -80,6 +83,8 @@ class FloorPlan:
     height: int
     image_bytes: int
     markers: list[PlanMarker] = field(default_factory=list)
+    #: How large this plan's cameras are drawn, in percent.
+    camera_size: int = NORMAL_CAMERA_SIZE
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> FloorPlan | None:
@@ -100,6 +105,7 @@ class FloorPlan:
             height=_int(image.get("height")),
             image_bytes=_int(image.get("bytes")),
             markers=markers,
+            camera_size=clamp_camera_size(raw.get("camera_size")),
         )
 
     @property
@@ -113,6 +119,12 @@ class FloorPlan:
 
 def _int(value: object) -> int:
     return int(value) if isinstance(value, (int, float)) else 0
+
+
+def clamp_camera_size(value: object) -> int:
+    """A plan's camera size inside what can be shown (none stored: normal)."""
+    size = _int(value) or NORMAL_CAMERA_SIZE
+    return min(MAX_CAMERA_SIZE, max(MIN_CAMERA_SIZE, size))
 
 
 def clamp(value: float) -> float:
