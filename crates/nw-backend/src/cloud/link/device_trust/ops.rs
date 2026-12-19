@@ -34,6 +34,37 @@
 //! be added later. The relay may not (`unknown_device`), and neither may an
 //! admin or viewer device (`not_allowed`).
 //!
+//! # Who may sign what
+//!
+//! - An owner browser or phone: every operation but `set_backup_key`
+//!   (`renew` only for an assistant its own user approved, below).
+//! - An admin browser or phone: `add` and `revoke` of viewer browsers and
+//!   phones.
+//! - Any browser or phone, for its own user: `add` of a browser, phone or
+//!   assistant (`mcp`) at its own role or lower, `revoke` of that user's
+//!   devices, `set_policy` that narrows that user's assistant's policy
+//!   ([`McpPolicy::is_narrower_or_equal`]; a wider one needs an owner), and
+//!   `renew` of an assistant that user approved.
+//! - The recovery key: `add` (not of an assistant) and `revoke`.
+//! - An assistant device: nothing, ever.
+//! - A local admin: `add` (browsers, phones and assistants), `revoke`,
+//!   `set_role`, `set_policy`.
+//! - The relay: `revoke` of browsers, phones and assistants,
+//!   `revoke_user`, and `set_role` to a lower role; never a recovery key,
+//!   never a wider policy, never a later expiry.
+//!
+//! # Assistant devices
+//!
+//! `add` of `kind: "mcp"` needs a role, a strict versioned `policy`
+//! ([`McpPolicy`]; `policy` is `null` for every other kind) and an
+//! `expires_at` with `now < expires_at <= now + 30 days`. The device's
+//! `first_added_at` is the time it was added. `renew {pub, expires_at}`
+//! needs an assistant on the list, not revoked, that expired at most 7 days
+//! ago, a new `expires_at` with `now < expires_at <= now + 30 days` and at
+//! most 180 days after `first_added_at`, and a signer of the same user as
+//! the device that approved it. The same `expires_at` again is
+//! `no_change`, as is `set_policy` with the policy the device has.
+//!
 //! # Admission and replay
 //!
 //! The checks come in two sets, [`Rules`]:
@@ -48,7 +79,8 @@
 //! - Admission ([`Rules::Admission`]) adds the policy for new operations:
 //!   label and id rules, the size of `o`, the device and log caps, and the
 //!   time limits on grants (lifetime, `exp`, an `iat` at most a day ahead,
-//!   an `expires_at` still in the future).
+//!   an `expires_at` still in the future, an assistant's 30-day approval,
+//!   7-day renewal grace and 180-day total).
 //!
 //! An entry admitted once is always rebuilt, even after the admission
 //! policy is tightened. A change to the replay rules needs a new operation
@@ -63,6 +95,9 @@ use serde_json::{json, Map, Value};
 use super::log::{ListId, LogOrigin};
 use super::wire::{self, WireError, DEVICE_OP_LABEL};
 use super::{DeviceKind, DeviceRole, PortalActor};
+use crate::cloud::mcp_policy::{
+    McpPolicy, MAX_ASSISTANT_LIFETIME_SECS, MAX_ASSISTANT_TOTAL_SECS, RENEW_GRACE_SECS,
+};
 
 pub const OP_VERSION: u64 = 1;
 /// Longest a granting operation may be valid for (`exp - iat`).
@@ -165,6 +200,12 @@ pub enum OpError {
     WrongOrigin,
     #[error("the operation was issued more than a day ahead of the recorder's clock")]
     FutureIat,
+    #[error("the assistant's policy is invalid")]
+    Policy,
+    #[error("the assistant's expiry is outside what the recorder allows")]
+    Expiry,
+    #[error("the assistant expired too long ago to be renewed")]
+    TooLate,
 }
 
 impl OpError {
@@ -198,6 +239,9 @@ impl OpError {
             Self::LogFull => "log_full",
             Self::WrongOrigin => "wrong_origin",
             Self::FutureIat => "future_iat",
+            Self::Policy => "policy",
+            Self::Expiry => "expiry",
+            Self::TooLate => "too_late",
         }
     }
 }
@@ -291,7 +335,7 @@ pub struct AddTarget {
     /// `None` for a recovery key.
     pub role: Option<DeviceRole>,
     pub label: String,
-    /// Must be null for the kinds that can be added now.
+    /// An assistant's policy ([`McpPolicy`]); null for every other kind.
     pub policy: Value,
     pub expires_at: Option<u64>,
 }
@@ -310,12 +354,12 @@ pub enum Target {
         public: [u8; 32],
         role: DeviceRole,
     },
-    /// Reserved.
+    /// An assistant's new policy.
     SetPolicy {
         public: [u8; 32],
         policy: Value,
     },
-    /// Reserved.
+    /// An assistant's new expiry.
     Renew {
         public: [u8; 32],
         expires_at: u64,
@@ -473,14 +517,9 @@ impl Operation {
         self.target.kind()
     }
 
-    /// Defined but not accepted yet: `add` of an `mcp` device,
-    /// `set_policy`, `renew`, `set_backup_key`.
+    /// Defined but not accepted yet: `set_backup_key`.
     pub fn is_reserved(&self) -> bool {
-        match &self.target {
-            Target::Add(add) => add.kind == DeviceKind::Mcp,
-            Target::Revoke { .. } | Target::RevokeUser { .. } | Target::SetRole { .. } => false,
-            Target::SetPolicy { .. } | Target::Renew { .. } | Target::SetBackupKey { .. } => true,
-        }
+        matches!(self.target, Target::SetBackupKey { .. })
     }
 
     pub fn to_json(&self) -> Value {
@@ -607,6 +646,12 @@ pub struct DeviceRecord {
     pub added_at: u64,
     pub added_by: AddedBy,
     pub expires_at: Option<u64>,
+    /// When the device was first added (its `add`'s `applied_at`): an
+    /// assistant's renewals end 180 days after it.
+    pub first_added_at: u64,
+    /// An assistant's policy as stored ([`McpPolicy::to_value`]); null for
+    /// every other kind.
+    pub policy: Value,
 }
 
 impl DeviceRecord {
@@ -614,23 +659,10 @@ impl DeviceRecord {
         self.expires_at.is_some_and(|expires| now >= expires)
     }
 
-    /// The record as `devices.list` returns it.
+    /// The record as `devices.list` returns it (an assistant's with its
+    /// `policy` and `first_added_at`).
     pub fn to_json(&self) -> Value {
-        json!({
-            "device_id": self.device_id,
-            "pub": wire::b64(&self.public),
-            "kind": self.kind.as_str(),
-            "role": self.role.map(DeviceRole::as_str),
-            "user_id": self.user_id,
-            "label": self.label,
-            "added_at": self.added_at,
-            "added_by": {
-                "origin": self.added_by.origin.as_str(),
-                "device_id": self.added_by.approver.map(|public| wire::device_id(&public)),
-                "user_id": self.added_by.approver_user_id,
-            },
-            "expires_at": self.expires_at,
-        })
+        super::methods::ListedDevice::from_record(self).to_json()
     }
 }
 
@@ -647,6 +679,16 @@ pub enum Change {
         public: [u8; 32],
         from: DeviceRole,
         to: DeviceRole,
+    },
+    /// An assistant's policy changed.
+    PolicyChanged {
+        public: [u8; 32],
+    },
+    /// An assistant's expiry moved from `from` to `to`.
+    Renewed {
+        public: [u8; 32],
+        from: Option<u64>,
+        to: u64,
     },
 }
 
@@ -699,7 +741,7 @@ impl OpOutcome {
 
 /// Who is applying an operation.
 enum Actor {
-    Device(DeviceRecord),
+    Device(Box<DeviceRecord>),
     Local,
     Relay,
 }
@@ -728,6 +770,15 @@ enum Plan {
         public: [u8; 32],
         from: DeviceRole,
         to: DeviceRole,
+    },
+    SetPolicy {
+        public: [u8; 32],
+        policy: Value,
+    },
+    Renew {
+        public: [u8; 32],
+        from: Option<u64>,
+        to: u64,
     },
     Nothing,
 }
@@ -812,6 +863,12 @@ impl DeviceState {
             .filter(|record| !record.is_expired(now))
     }
 
+    /// A device on the list, expired or not (so an expired assistant can
+    /// be told `device_expired`).
+    pub fn lookup_listed_device(&self, public: &[u8; 32]) -> Option<&DeviceRecord> {
+        self.active.get(public)
+    }
+
     pub fn is_tombstoned(&self, public: &[u8; 32]) -> bool {
         self.revoked.contains_key(public) || self.revoked_unknown.contains(public)
     }
@@ -825,8 +882,7 @@ impl DeviceState {
         self.op_ids.contains(op_id)
     }
 
-    /// Put `record` on the list without an operation: only for testing
-    /// rules about kinds that cannot be added yet.
+    /// Put `record` on the list without an operation: only for tests.
     #[cfg(test)]
     pub(crate) fn insert_for_test(&mut self, record: DeviceRecord) {
         self.active.insert(record.public, record);
@@ -934,7 +990,7 @@ impl DeviceState {
             .ok_or(OpError::SignerNotApproved)?;
         self.apply(
             op,
-            Actor::Device(record),
+            Actor::Device(Box::new(record)),
             now,
             &signed.o,
             &signed.sig,
@@ -1002,9 +1058,13 @@ impl DeviceState {
             Target::SetRole { public, role } => {
                 self.plan_set_role(&op, public, *role, &actor, now, rules)?
             }
-            Target::SetPolicy { .. } | Target::Renew { .. } | Target::SetBackupKey { .. } => {
-                return Err(OpError::Reserved);
+            Target::SetPolicy { public, policy } => {
+                self.plan_set_policy(&op, public, policy, &actor, now, rules)?
             }
+            Target::Renew { public, expires_at } => {
+                self.plan_renew(&op, public, *expires_at, &actor, now, rules)?
+            }
+            Target::SetBackupKey { .. } => return Err(OpError::Reserved),
         };
         let change = match plan {
             Plan::Nothing => return Ok(OpOutcome::NoChange),
@@ -1031,6 +1091,18 @@ impl DeviceState {
                     record.role = Some(to);
                 }
                 Change::RoleChanged { public, from, to }
+            }
+            Plan::SetPolicy { public, policy } => {
+                if let Some(record) = self.active.get_mut(&public) {
+                    record.policy = policy;
+                }
+                Change::PolicyChanged { public }
+            }
+            Plan::Renew { public, from, to } => {
+                if let Some(record) = self.active.get_mut(&public) {
+                    record.expires_at = Some(to);
+                }
+                Change::Renewed { public, from, to }
             }
         };
         self.op_ids.insert(op.op_id);
@@ -1059,14 +1131,32 @@ impl DeviceState {
         }
         wire::ed25519_public(&add.public).map_err(|_| OpError::BadKey)?;
         let role_fits = match add.kind {
-            DeviceKind::Browser | DeviceKind::Phone => add.role.is_some(),
+            DeviceKind::Browser | DeviceKind::Phone | DeviceKind::Mcp => add.role.is_some(),
             DeviceKind::Recovery => add.role.is_none(),
-            DeviceKind::Mcp => false,
         };
-        let expired_already =
-            rules.admits() && add.expires_at.is_some_and(|expires| expires <= now);
-        if !role_fits || !add.policy.is_null() || expired_already {
+        // An assistant's expiry has its own check below (`expiry`).
+        let expired_already = rules.admits()
+            && add.kind != DeviceKind::Mcp
+            && add.expires_at.is_some_and(|expires| expires <= now);
+        let policy = if add.kind == DeviceKind::Mcp {
+            let policy = McpPolicy::from_value(&add.policy)
+                .map_err(|_| OpError::Policy)?
+                .to_value();
+            if add.expires_at.is_none() {
+                return Err(OpError::InvalidTarget);
+            }
+            policy
+        } else {
+            if !add.policy.is_null() {
+                return Err(OpError::InvalidTarget);
+            }
+            Value::Null
+        };
+        if !role_fits || expired_already {
             return Err(OpError::InvalidTarget);
+        }
+        if add.kind == DeviceKind::Mcp && rules.admits() {
+            check_assistant_expiry(add.expires_at, now, now)?;
         }
         if rules.admits() && !wire::is_plain_text(&add.label, MAX_LABEL_CHARS) {
             return Err(OpError::Label);
@@ -1111,7 +1201,114 @@ impl DeviceState {
                 approver_user_id,
             },
             expires_at: add.expires_at,
+            first_added_at: now,
+            policy,
         })))
+    }
+
+    /// The assistant `public`, for `set_policy` and `renew`: on the list
+    /// (expired or not) and of kind `mcp`.
+    fn assistant_target(&self, public: &[u8; 32]) -> Result<&DeviceRecord, OpError> {
+        let Some(record) = self.active.get(public) else {
+            return Err(if self.is_tombstoned(public) {
+                OpError::Tombstoned
+            } else {
+                OpError::UnknownDevice
+            });
+        };
+        if record.kind != DeviceKind::Mcp {
+            return Err(OpError::InvalidTarget);
+        }
+        Ok(record)
+    }
+
+    fn plan_set_policy(
+        &self,
+        op: &Operation,
+        public: &[u8; 32],
+        policy: &Value,
+        actor: &Actor,
+        now: u64,
+        rules: Rules,
+    ) -> Result<Plan, OpError> {
+        let record = self.assistant_target(public)?;
+        let new = McpPolicy::from_value(policy).map_err(|_| OpError::Policy)?;
+        // A stored policy always parses; if it somehow does not, only a
+        // local admin or an owner may replace it.
+        let narrows = McpPolicy::from_value(&record.policy)
+            .is_ok_and(|current| new.is_narrower_or_equal(&current));
+        let allowed = match actor {
+            Actor::Local => true,
+            Actor::Relay => false,
+            Actor::Device(_) if actor.owner_device() => true,
+            Actor::Device(signer) => {
+                signer.kind.is_interactive() && signer.user_id == record.user_id && narrows
+            }
+        };
+        if !allowed {
+            return Err(OpError::NotAllowed);
+        }
+        let stored = new.to_value();
+        // The policy the device already has: nothing to log.
+        if stored == record.policy {
+            return Ok(Plan::Nothing);
+        }
+        if !narrows && rules.admits() {
+            if matches!(actor, Actor::Device(_)) {
+                check_grant_time(op, now)?;
+            }
+            if self.entries >= MAX_LOG_ENTRIES {
+                return Err(OpError::LogFull);
+            }
+        }
+        Ok(Plan::SetPolicy {
+            public: *public,
+            policy: stored,
+        })
+    }
+
+    fn plan_renew(
+        &self,
+        op: &Operation,
+        public: &[u8; 32],
+        expires_at: u64,
+        actor: &Actor,
+        now: u64,
+        rules: Rules,
+    ) -> Result<Plan, OpError> {
+        let record = self.assistant_target(public)?;
+        // Only a browser or phone of the user who approved the assistant;
+        // never a local admin (who adds a new one), the relay or the
+        // recovery key.
+        let allowed = match actor {
+            Actor::Device(signer) => {
+                signer.kind.is_interactive()
+                    && record.added_by.approver_user_id.as_deref() == Some(signer.user_id.as_str())
+            }
+            Actor::Local | Actor::Relay => false,
+        };
+        if !allowed {
+            return Err(OpError::NotAllowed);
+        }
+        if record.expires_at == Some(expires_at) {
+            return Ok(Plan::Nothing);
+        }
+        if rules.admits() {
+            check_grant_time(op, now)?;
+            let current = record.expires_at.unwrap_or(0);
+            if now > current.saturating_add(RENEW_GRACE_SECS) {
+                return Err(OpError::TooLate);
+            }
+            check_assistant_expiry(Some(expires_at), now, record.first_added_at)?;
+            if self.entries >= MAX_LOG_ENTRIES {
+                return Err(OpError::LogFull);
+            }
+        }
+        Ok(Plan::Renew {
+            public: *public,
+            from: record.expires_at,
+            to: expires_at,
+        })
     }
 
     fn plan_revoke(&self, public: &[u8; 32], actor: &Actor) -> Result<Plan, OpError> {
@@ -1232,6 +1429,26 @@ fn check_grant_time(op: &Operation, now: u64) -> Result<(), OpError> {
     Ok(())
 }
 
+/// An assistant's `expires_at` at admission: after `now`, at most 30 days
+/// ahead, and at most 180 days after it was first added.
+fn check_assistant_expiry(
+    expires_at: Option<u64>,
+    now: u64,
+    first_added_at: u64,
+) -> Result<(), OpError> {
+    let Some(expires) = expires_at else {
+        return Err(OpError::InvalidTarget);
+    };
+    let fits = expires > now
+        && expires <= now.saturating_add(MAX_ASSISTANT_LIFETIME_SECS)
+        && expires <= first_added_at.saturating_add(MAX_ASSISTANT_TOTAL_SECS);
+    if fits {
+        Ok(())
+    } else {
+        Err(OpError::Expiry)
+    }
+}
+
 /// Who may revoke a key that is not on the list (and so give it a
 /// tombstone): an owner browser or phone, the recovery key, a local admin.
 /// Never the relay, which may only take away what is there.
@@ -1249,8 +1466,8 @@ fn may_revoke_unknown(actor: &Actor) -> Result<(), OpError> {
 fn may_add(actor: &Actor, add: &AddTarget) -> Result<(), OpError> {
     let allowed = match actor {
         Actor::Relay => false,
-        // Pairing at the recorder: browsers and phones.
-        Actor::Local => add.kind.is_interactive(),
+        // Pairing at the recorder: browsers, phones and assistants.
+        Actor::Local => add.kind.is_interactive() || add.kind == DeviceKind::Mcp,
         Actor::Device(signer) => match signer.kind {
             DeviceKind::Mcp => false,
             DeviceKind::Recovery => add.kind != DeviceKind::Mcp,
@@ -1261,7 +1478,7 @@ fn may_add(actor: &Actor, add: &AddTarget) -> Result<(), OpError> {
                         && add.kind.is_interactive()
                         && add.role == Some(DeviceRole::Viewer);
                     let own_user = add.user_id == signer.user_id
-                        && add.kind.is_interactive()
+                        && (add.kind.is_interactive() || add.kind == DeviceKind::Mcp)
                         && add.role.is_some_and(|added| added <= role);
                     admin_adds_viewer || own_user
                 }

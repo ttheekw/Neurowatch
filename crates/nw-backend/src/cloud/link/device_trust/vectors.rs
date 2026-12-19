@@ -63,6 +63,8 @@ pub(super) const REVOKED: u8 = 26;
 pub(super) const RECOVERY: u8 = 27;
 pub(super) const UNKNOWN: u8 = 28;
 const PAIRED: u8 = 29;
+/// The viewer's assistant (`kind: "mcp"`), approved by the viewer.
+pub(super) const ASSISTANT: u8 = 30;
 
 pub(super) fn key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
@@ -131,6 +133,32 @@ pub(super) fn add_key(
         policy: Value::Null,
         expires_at: None,
     })
+}
+
+/// An assistant policy (version 1).
+pub(super) fn assistant_policy(methods: &[&str], pictures: bool) -> Value {
+    json!({"v": 1, "methods": methods, "allow_pictures": pictures, "camera_ids": null})
+}
+
+/// What the setup's assistant may do.
+fn setup_assistant_policy() -> Value {
+    assistant_policy(&["camera.list", "events.get", "events.list"], false)
+}
+
+/// `add` of an assistant of `user` with `policy`, until `expires_at`.
+pub(super) fn add_assistant(
+    seed: u8,
+    user: &str,
+    role: DeviceRole,
+    policy: Value,
+    expires_at: u64,
+) -> Target {
+    let mut target = add(seed, DeviceKind::Mcp, user, Some(role));
+    if let Target::Add(add) = &mut target {
+        add.policy = policy;
+        add.expires_at = Some(expires_at);
+    }
+    target
 }
 
 pub(super) fn device(seed: u8) -> OpSigner {
@@ -942,6 +970,20 @@ fn setup_entries() -> Vec<SetupEntry> {
     )
     .sign(&key(OWNER))
     .unwrap();
+    let assistant = op_at(
+        "setup-assistant",
+        device(VIEWER),
+        add_assistant(
+            ASSISTANT,
+            "user-viewer",
+            DeviceRole::Viewer,
+            setup_assistant_policy(),
+            NOW + 20 * DAY_SECS,
+        ),
+        NOW - 4200,
+    )
+    .sign(&key(VIEWER))
+    .unwrap();
     vec![
         local(
             "setup-owner",
@@ -1007,6 +1049,12 @@ fn setup_entries() -> Vec<SetupEntry> {
             sig: recovery.sig.to_vec(),
             at: NOW - 4300,
         },
+        SetupEntry {
+            origin: "device",
+            o: assistant.o,
+            sig: assistant.sig.to_vec(),
+            at: NOW - 4200,
+        },
     ]
 }
 
@@ -1061,11 +1109,11 @@ const RES: &str = "reserved";
 const ROR: &str = "raises_own_role";
 const UNK: &str = "unknown_device";
 /// Rows in [`matrix`].
-const MATRIX_ROWS: usize = 17;
+const MATRIX_ROWS: usize = 19;
 
 /// The signer table, one row per operation (columns as [`SIGNERS`]).
 fn matrix() -> Vec<(&'static str, Target, [&'static str; 9])> {
-    use DeviceKind::{Browser, Mcp, Phone, Recovery};
+    use DeviceKind::{Browser, Phone, Recovery};
     use DeviceRole::{Admin, Viewer};
     vec![
         (
@@ -1095,8 +1143,25 @@ fn matrix() -> Vec<(&'static str, Target, [&'static str; 9])> {
         ),
         (
             "add_mcp_device",
-            add(56, Mcp, "user-owner", Some(Viewer)),
-            [RES; 9],
+            add_assistant(
+                56,
+                "user-owner",
+                Viewer,
+                assistant_policy(&["camera.list"], false),
+                NOW + DAY_SECS,
+            ),
+            [A, NA, NA, NA, SNA, SNA, SNA, A, NA],
+        ),
+        (
+            "add_mcp_device_for_the_viewers_user",
+            add_assistant(
+                58,
+                "user-viewer",
+                Viewer,
+                assistant_policy(&["events.list"], false),
+                NOW + DAY_SECS,
+            ),
+            [A, NA, A, NA, SNA, SNA, SNA, A, NA],
         ),
         (
             "revoke_viewer_browser",
@@ -1158,20 +1223,39 @@ fn matrix() -> Vec<(&'static str, Target, [&'static str; 9])> {
             [A, NA, NA, NA, SNA, SNA, SNA, A, A],
         ),
         (
-            "set_policy",
+            // Its own user's devices may narrow an assistant's policy.
+            "narrow_assistant_policy",
             Target::SetPolicy {
-                public: public(VIEWER),
-                policy: json!({"v": 1}),
+                public: public(ASSISTANT),
+                policy: assistant_policy(&["events.list"], false),
             },
-            [RES; 9],
+            [A, NA, A, NA, SNA, SNA, SNA, A, NA],
         ),
         (
-            "renew",
-            Target::Renew {
-                public: public(VIEWER),
-                expires_at: NOW + 86_400,
+            // Only an owner device or a local admin may widen it.
+            "widen_assistant_policy",
+            Target::SetPolicy {
+                public: public(ASSISTANT),
+                policy: assistant_policy(
+                    &[
+                        "camera.list",
+                        "events.get",
+                        "events.list",
+                        "events.thumbnail",
+                    ],
+                    true,
+                ),
             },
-            [RES; 9],
+            [A, NA, NA, NA, SNA, SNA, SNA, A, NA],
+        ),
+        (
+            // Only a device of the user who approved it.
+            "renew_assistant",
+            Target::Renew {
+                public: public(ASSISTANT),
+                expires_at: NOW + 25 * DAY_SECS,
+            },
+            [NA, NA, A, NA, SNA, SNA, SNA, NA, NA],
         ),
         (
             "set_backup_key",
@@ -1626,6 +1710,162 @@ fn special_cases() -> Vec<Value> {
         owner_op("special-policy", with_policy),
         "invalid_target",
     );
+    let mut assistant_without_policy =
+        add_assistant(56, "user-owner", Viewer, Value::Null, NOW + DAY_SECS);
+    push(
+        "assistant_without_a_policy",
+        Who::Seed(OWNER),
+        owner_op(
+            "special-assistant-no-policy",
+            assistant_without_policy.clone(),
+        ),
+        "policy",
+    );
+    if let Target::Add(add) = &mut assistant_without_policy {
+        add.policy = json!({"v": 2, "methods": [], "allow_pictures": false, "camera_ids": null});
+    }
+    push(
+        "assistant_policy_of_an_unknown_version",
+        Who::Seed(OWNER),
+        owner_op("special-assistant-policy-version", assistant_without_policy),
+        "policy",
+    );
+    push(
+        "assistant_policy_with_a_method_it_may_never_call",
+        Who::Seed(OWNER),
+        owner_op(
+            "special-assistant-policy-method",
+            add_assistant(
+                56,
+                "user-owner",
+                Viewer,
+                assistant_policy(&["config.set"], false),
+                NOW + DAY_SECS,
+            ),
+        ),
+        "policy",
+    );
+    let mut assistant_without_expiry = add_assistant(
+        56,
+        "user-owner",
+        Viewer,
+        assistant_policy(&["camera.list"], false),
+        NOW + DAY_SECS,
+    );
+    if let Target::Add(add) = &mut assistant_without_expiry {
+        add.expires_at = None;
+    }
+    push(
+        "assistant_without_an_expiry",
+        Who::Seed(OWNER),
+        owner_op("special-assistant-no-expiry", assistant_without_expiry),
+        "invalid_target",
+    );
+    push(
+        "assistant_for_more_than_30_days",
+        Who::Seed(OWNER),
+        owner_op(
+            "special-assistant-31-days",
+            add_assistant(
+                56,
+                "user-owner",
+                Viewer,
+                assistant_policy(&["camera.list"], false),
+                NOW + 30 * DAY_SECS + 1,
+            ),
+        ),
+        "expiry",
+    );
+    push(
+        "assistant_signs_nothing",
+        Who::Seed(ASSISTANT),
+        op(
+            "special-assistant-signs",
+            device(ASSISTANT),
+            Target::Revoke {
+                public: public(PHONE),
+            },
+        ),
+        "not_allowed",
+    );
+    push(
+        "renew_to_the_same_expiry",
+        Who::Seed(VIEWER),
+        op(
+            "special-renew-same",
+            device(VIEWER),
+            Target::Renew {
+                public: public(ASSISTANT),
+                expires_at: NOW + 20 * DAY_SECS,
+            },
+        ),
+        "no_change",
+    );
+    push(
+        "renew_for_more_than_30_days",
+        Who::Seed(VIEWER),
+        op(
+            "special-renew-31-days",
+            device(VIEWER),
+            Target::Renew {
+                public: public(ASSISTANT),
+                expires_at: NOW + 30 * DAY_SECS + 1,
+            },
+        ),
+        "expiry",
+    );
+    push(
+        "renew_of_a_browser",
+        Who::Seed(VIEWER),
+        op(
+            "special-renew-browser",
+            device(VIEWER),
+            Target::Renew {
+                public: public(PHONE),
+                expires_at: NOW + DAY_SECS,
+            },
+        ),
+        "invalid_target",
+    );
+    push(
+        "set_policy_of_a_browser",
+        Who::Local,
+        op(
+            "special-policy-browser",
+            OpSigner::Local,
+            Target::SetPolicy {
+                public: public(VIEWER),
+                policy: assistant_policy(&["camera.list"], false),
+            },
+        ),
+        "invalid_target",
+    );
+    push(
+        "set_policy_that_does_not_parse",
+        Who::Local,
+        op(
+            "special-policy-invalid",
+            OpSigner::Local,
+            Target::SetPolicy {
+                public: public(ASSISTANT),
+                policy: json!({"v": 1}),
+            },
+        ),
+        "policy",
+    );
+    push(
+        "the_same_policy_again",
+        Who::Seed(VIEWER),
+        op(
+            "special-policy-same",
+            device(VIEWER),
+            Target::SetPolicy {
+                public: public(ASSISTANT),
+                policy: setup_assistant_policy(),
+            },
+        ),
+        "no_change",
+    );
     push(
         "recovery_key_with_a_role",
         Who::Seed(OWNER),
@@ -1804,9 +2044,14 @@ pub(super) fn device_op_vectors() -> Value {
             list_id); one for another list is refused with wrong_list. verdict is accept, \
             no_change (valid, but the list is already as asked: nothing is logged or counted \
             and the op_id is not used up), or the error code. The matrix covers every signer \
-            against every operation. The reserved verdicts change when those operations are \
-            activated. A granting operation (add, raise) is refused with future_iat when its \
-            iat is more than 86400 s ahead of now. Revoking a key that is not on the list \
+            against every operation; set_backup_key is reserved. An assistant (kind mcp) \
+            is added with a role, a version 1 policy ({v, methods, allow_pictures, \
+            camera_ids}; null for every other kind) and an expires_at at most 30 days ahead; \
+            set_policy narrows it (its user's devices) or widens it (an owner device, a local \
+            admin); renew is signed by a device of the user who approved it, at most 7 days \
+            after it expired, to at most 30 days ahead and 180 days after first_added_at. A \
+            granting operation (add, raise, a wider policy, renew) is refused with future_iat \
+            when its iat is more than 86400 s ahead of now. Revoking a key that is not on the list \
             leaves a tombstone, so it can never be added; only an owner device, the recovery \
             key or a local admin may (relay: unknown_device). These are admission rules: \
             rebuilding a stored log (device-log-v1.json) replays entries at their applied_at \
@@ -1827,6 +2072,7 @@ pub(super) fn device_op_vectors() -> Value {
             "revoked": wire::b64(&public(REVOKED)),
             "recovery": wire::b64(&public(RECOVERY)),
             "unknown": wire::b64(&public(UNKNOWN)),
+            "assistant": wire::b64(&public(ASSISTANT)),
         },
         "setup": setup,
         "matrix": matrix_cases,
@@ -1856,8 +2102,9 @@ fn setup_state(v: &Value) -> DeviceState {
 
 fn check_device_ops(v: &Value) {
     let base = setup_state(v);
-    // Owner, admin, viewer, viewer phone, expired and recovery; one revoked.
-    assert_eq!(base.active_count(), 6);
+    // Owner, admin, viewer, viewer phone, expired, recovery and the
+    // viewer's assistant; one revoked.
+    assert_eq!(base.active_count(), 7);
     assert!(base.is_tombstoned(&bytes(&v["keys"], "revoked")));
     let now = number(v, "now");
     let mut checked = 0;

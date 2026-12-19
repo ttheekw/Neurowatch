@@ -962,6 +962,7 @@ mod tests {
             &crate::audit::Caller {
                 actor: actor.into(),
                 source: String::new(),
+                label: None,
             },
             action,
             target,

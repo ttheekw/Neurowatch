@@ -7,6 +7,24 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Limited AI assistants.** An AI assistant (an MCP client) can be approved
+  on the recorder's device list as its own device, with a policy saying
+  which requests it may make (cameras, camera search, events, pictures,
+  alert rules), whether it may see pictures and which cameras. Approvals
+  last at most 30 days; a browser or phone of the user who approved it can
+  renew it, for at most 180 days in all. The recorder checks every request
+  against the policy, answers with only the fields an assistant may see (no
+  stream addresses, logins, IP or MAC addresses, file paths or alert channel
+  settings), limits how often it asks, and needs a one-time confirmation
+  from a trusted browser or phone before an assistant removes a camera,
+  switches recording off or turns alerts off. Every request is in the audit
+  log as **AI assistant (label) via NeuroWatch Cloud**, or **on this
+  computer** for an assistant server using the protected local connection
+  (`mcp.call`). Local administrators can add one and change its policy with
+  `cloud.devices.add_assistant` and `cloud.devices.set_policy`;
+  **Settings → Cloud** lists assistants with what they may ask for.
+- Diagnostics sent to the portal now say which operating system the
+  recorder runs on.
 - Security: saved camera passwords are no longer sent back to the desktop app
   or to other local tools, including for administrators. Camera lists and the
   answers to adding or editing a camera say only whether a password is saved,

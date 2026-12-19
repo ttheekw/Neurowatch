@@ -208,6 +208,7 @@ mod tests {
         let caller = Caller {
             actor: "Ann".into(),
             source: "192.0.2.10".into(),
+            label: None,
         };
         let mut camera = NewEntry::new(
             &caller,

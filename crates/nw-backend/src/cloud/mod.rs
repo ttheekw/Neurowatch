@@ -16,6 +16,7 @@ pub mod event_notices;
 pub mod hosted_health;
 pub mod link;
 pub mod live_publish;
+pub mod mcp_policy;
 pub mod media_publish;
 pub mod playback_publish;
 pub mod previews;
@@ -640,8 +641,9 @@ fn launch(
         });
         scheduler = scheduler.with_directives(sink);
     }
-    {
-        // The portal's settings, events and PTZ, desktop or headless alike.
+    // The portal's settings, events and PTZ, desktop or headless alike; also
+    // what runs a local assistant's `mcp.call`.
+    let remote = {
         let remote = Arc::new(
             remote_config::RemoteConfig::new(
                 ipc::handler::RpcHandler::new(
@@ -654,15 +656,17 @@ fn launch(
             )
             .with_served_cameras(node.served_cameras()),
         );
+        let portal = Arc::clone(&remote);
         let handler: link::RemoteConfigHandler = Arc::new(move |method, params, actor| {
-            let remote = Arc::clone(&remote);
+            let remote = Arc::clone(&portal);
             Box::pin(async move { remote.execute_from_portal(&method, &params, &actor).await })
         });
         // Device-list changes made in the portal while this recorder was
         // offline: the list decides who may make these requests.
         scheduler = scheduler.with_remote_config(handler).with_device_ops();
         tracing::info!(headless, "Portal settings and event channel enabled");
-    }
+        remote
+    };
     let scheduler_handle = scheduler.spawn();
 
     // Cloud Backup: the cameras the portal says have a plan, copied live.
@@ -697,7 +701,8 @@ fn launch(
     let departing_node = node.shared();
     let cloud_handler = cloud_handler::CloudHandler::new(node)
         .with_publisher(Arc::clone(&publisher))
-        .with_backup_status(backup_status);
+        .with_backup_status(backup_status)
+        .with_assistant(remote);
     (
         Started {
             scheduler: scheduler_handle,

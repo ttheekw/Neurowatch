@@ -3001,7 +3001,7 @@ impl CloudNode {
         Ok(())
     }
     #[cfg(test)]
-    fn install_linked_for_test(
+    pub(crate) fn install_linked_for_test(
         &mut self,
         endpoint: &str,
         tenant: &str,

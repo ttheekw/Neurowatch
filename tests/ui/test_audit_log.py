@@ -219,6 +219,9 @@ DEVICE_ACTIONS = {
     "device_role_changed": "Device role changed",
     "device_list_reset": "Device list reset",
     "device_list_rolled_back": "Device list rolled back",
+    "device_policy_changed": "Assistant policy changed",
+    "device_renewed": "Assistant renewed",
+    "assistant_request": "Assistant request",
 }
 
 
@@ -250,3 +253,41 @@ def test_device_list_changes_are_shown_and_filtered_by_name(qtbot, recorder, mon
     filters = [dialog.action.itemText(i) for i in range(1, dialog.action.count())]
     assert filters == list(DEVICE_ACTIONS.values())
     assert all("_" not in audit_dialog.action_label(code) for code in DEVICE_ACTIONS)
+
+
+def test_an_ai_assistant_is_named_by_its_label_and_where_it_asked_from(qtbot, recorder):
+    from neurowatch.dialogs.audit_dialog import AuditLogDialog, actor_label
+
+    details = '{"assistant":"Kitchen","method":"camera.list"}'
+    assert (
+        actor_label({"actor": "mcp:DEV1", "source": "cloud", "details": details})
+        == "AI assistant (Kitchen) via NeuroWatch Cloud"
+    )
+    assert (
+        actor_label({"actor": "mcp:DEV1", "source": "local", "details": details})
+        == "AI assistant (Kitchen) on this computer"
+    )
+    assert actor_label({"actor": "mcp:DEV1", "source": "cloud", "details": "not json"}) == (
+        "AI assistant via NeuroWatch Cloud"
+    )
+    assert actor_label({"actor": "ann", "source": "cloud", "details": details}) == "ann"
+
+    recorder.pages = [
+        [
+            entry(
+                1,
+                actor="mcp:DEV1",
+                source="cloud",
+                action="assistant_request",
+                target="camera.list",
+                details=details,
+            )
+        ]
+    ]
+    dialog = AuditLogDialog(None)
+    qtbot.addWidget(dialog)
+    qtbot.waitUntil(lambda: dialog.table.rowCount() == 1)
+    user = dialog.table.item(0, 1)
+    assert user.text() == "AI assistant (Kitchen) via NeuroWatch Cloud"
+    assert user.toolTip() == "mcp:DEV1"
+    assert dialog.table.item(0, 3).text() == "Assistant request"

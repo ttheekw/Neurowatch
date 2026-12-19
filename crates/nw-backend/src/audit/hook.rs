@@ -281,6 +281,7 @@ pub async fn after(
                 let who = Caller {
                     actor: name.clone(),
                     source: caller.source.clone(),
+                    label: None,
                 };
                 audit.record(NewEntry::new(
                     &who,
@@ -308,6 +309,7 @@ pub async fn after(
                 let who = Caller {
                     actor: "unknown".into(),
                     source: caller.source.clone(),
+                    label: None,
                 };
                 audit.record(NewEntry::new(
                     &who,
@@ -324,6 +326,7 @@ pub async fn after(
                 let who = Caller {
                     actor: name.clone(),
                     source: caller.source.clone(),
+                    label: None,
                 };
                 audit.record(NewEntry::new(
                     &who,
@@ -338,6 +341,7 @@ pub async fn after(
             let who = Caller {
                 actor: username.clone().unwrap_or_else(|| caller.actor.clone()),
                 source: caller.source.clone(),
+                label: None,
             };
             let details = match result {
                 Ok(_) => Value::Null,
@@ -599,6 +603,7 @@ mod tests {
         let caller = Caller {
             actor: "ann".into(),
             source: String::new(),
+            label: None,
         };
         let cases: [(&str, Value, Result<Value, RpcError>); 5] = [
             (

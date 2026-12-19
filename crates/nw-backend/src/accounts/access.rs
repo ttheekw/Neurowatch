@@ -405,6 +405,10 @@ mod tests {
             "cloud.devices.revoke",
             "cloud.devices.set_role",
             "cloud.devices.reset",
+            "cloud.devices.add_assistant",
+            "cloud.devices.set_policy",
+            // A local assistant server's requests.
+            "mcp.call",
         ] {
             assert!(!open(method), "{method}");
             assert_eq!(required_role(method), Role::Admin, "{method}");

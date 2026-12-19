@@ -40,7 +40,13 @@
 //! * a camera's export watermark choice is changed only by an owner or admin,
 //!   as the device list says; the audit log names that portal user and
 //!   device. The recorder's own watermark setting (`exports`) is not
-//!   reachable.
+//!   reachable;
+//! * a limited assistant device (`kind: "mcp"`) runs only
+//!   [`RemoteConfig::execute_assistant`]: the methods and fields its policy
+//!   allows (`crate::cloud::mcp_policy`), a one-time confirmation from a
+//!   trusted browser or phone to remove a camera, switch recording off or
+//!   remove alerts, answers with only allowlisted fields, and an audit
+//!   entry for every request.
 
 use std::sync::Arc;
 
@@ -49,8 +55,9 @@ use tokio::sync::RwLock;
 
 use crate::app_state::AppState;
 use crate::cloud::link::device_trust::{
-    allowed_for_actor, min_role_for_method, DeviceRole, PortalActor,
+    allowed_for_actor, min_role_for_method, DeviceKind, DeviceRole, PortalActor,
 };
+use crate::cloud::mcp_policy::{self, McpGrant, Refusal};
 use crate::ipc::handler::{IpcTransport, RpcHandler};
 use nw_core::json::ValueExt;
 
@@ -80,8 +87,15 @@ fn is_manager(actor: &PortalActor) -> bool {
 
 /// Who a portal request is from in the audit log: the user and device the
 /// recorder's own device list names (`portal:<user id>`, `cloud:<device id>`).
+/// An assistant device is `mcp:<device id>`, with its label, from the
+/// cloud or the local connection.
 fn caller_of(actor: &PortalActor) -> crate::audit::Caller {
-    crate::audit::Caller::portal_device(&actor.user_id, &actor.device_id)
+    match &actor.mcp {
+        Some(grant) => {
+            crate::audit::Caller::mcp(&actor.device_id, &grant.label, grant.source.as_str())
+        }
+        None => crate::audit::Caller::portal_device(&actor.user_id, &actor.device_id),
+    }
 }
 
 /// Who a plugin's pages see asking: the portal user in its organisation, an
@@ -166,7 +180,170 @@ impl RemoteConfig {
                 ROLE_NOT_ALLOWED.to_owned()
             });
         }
+        if actor.kind == DeviceKind::Mcp {
+            // An assistant runs only with what admission granted it.
+            if actor.mcp.is_none() {
+                return Err(ROLE_NOT_ALLOWED.to_owned());
+            }
+            return self
+                .execute_assistant(method, params, actor)
+                .await
+                .map_err(|refusal| refusal.to_string());
+        }
         self.execute(method, params, actor).await
+    }
+
+    /// A request of an assistant device, admitted by the link layer (or
+    /// `mcp.call`) with its grant in `actor.mcp`. Checked again against
+    /// the allowlist and policy; a removal, a recording switched off or
+    /// fewer alerts needs the confirmation admission verified; a policy
+    /// limited to some cameras limits what is read; the answer is only
+    /// the allowlisted fields ([`mcp_policy::project`]); every request is
+    /// audited, as the assistant.
+    pub async fn execute_assistant(
+        &self,
+        method: &str,
+        params: &Value,
+        actor: &PortalActor,
+    ) -> Result<Value, Refusal> {
+        let Some(grant) = actor.mcp.as_ref() else {
+            return Err(Refusal::new(
+                mcp_policy::NOT_ALLOWED,
+                "This request was not admitted for an assistant",
+            ));
+        };
+        let outcome = self.run_assistant(method, params, actor, grant).await;
+        let entry = mcp_policy::audit_entry(
+            &actor.device_id,
+            &grant.label,
+            grant.source,
+            method,
+            outcome.as_ref().err(),
+        );
+        self.state.read().await.audit.record(entry);
+        outcome
+    }
+
+    async fn run_assistant(
+        &self,
+        method: &str,
+        params: &Value,
+        actor: &PortalActor,
+        grant: &McpGrant,
+    ) -> Result<Value, Refusal> {
+        let policy = &grant.policy;
+        if actor.kind != DeviceKind::Mcp || !allowed_for_actor(actor, method) {
+            return Err(Refusal::new(
+                mcp_policy::NOT_ALLOWED,
+                "An assistant may not make this request",
+            ));
+        }
+        if !policy.allows_method(method) {
+            return Err(Refusal::new(
+                mcp_policy::POLICY_DENIED,
+                "This assistant's policy does not allow this request",
+            ));
+        }
+        let params = params
+            .as_object()
+            .ok_or_else(|| Refusal::new(mcp_policy::MALFORMED, "params must be an object"))?;
+        let (mut request, _) = mcp_policy::split_request(params);
+        request.remove("_portal_viewer");
+        mcp_policy::check_request(method, &request, policy)?;
+        let confirmed = grant.confirmed == Some(mcp_policy::request_hash(method, &request));
+        let refused =
+            |error: String| Refusal::new(mcp_policy::REFUSED, mcp_policy::scrub_text(&error, 256));
+        let answer = match method {
+            "camera.remove" => {
+                if !confirmed {
+                    return Err(mcp_policy::confirmation_required(method, &request));
+                }
+                self.execute(method, &Value::Object(request), actor)
+                    .await
+                    .map_err(refused)?
+            }
+            "camera.update" => {
+                let current = {
+                    let state = self.state.read().await;
+                    let id = request
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    state
+                        .config
+                        .cameras
+                        .iter()
+                        .find(|camera| camera.id == id)
+                        .and_then(|camera| serde_json::to_value(camera).ok())
+                };
+                let Some(current) = current else {
+                    return Err(Refusal::new(mcp_policy::REFUSED, "Camera not found"));
+                };
+                if !confirmed && mcp_policy::camera_update_needs_confirmation(&current, &request) {
+                    return Err(mcp_policy::confirmation_required(method, &request));
+                }
+                self.execute(method, &Value::Object(request), actor)
+                    .await
+                    .map_err(refused)?
+            }
+            "alerts.set" => {
+                let current = self
+                    .execute("alerts.get", &json!({}), actor)
+                    .await
+                    .map_err(refused)?;
+                let current_rules = current
+                    .get("rules")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let rules = mcp_policy::alert_rules_for_recorder(&request);
+                if !confirmed && mcp_policy::alerts_set_needs_confirmation(&current_rules, &rules) {
+                    return Err(mcp_policy::confirmation_required(method, &request));
+                }
+                // The channels as stored (masked; the recorder keeps their
+                // secrets): an assistant changes rules only.
+                let channels = current.get("channels").cloned().unwrap_or(json!([]));
+                self.execute(
+                    method,
+                    &json!({"channels": channels, "rules": rules}),
+                    actor,
+                )
+                .await
+                .map_err(refused)?
+            }
+            "events.list" => {
+                if let Some(ids) = &policy.camera_ids {
+                    request
+                        .entry("camera_ids")
+                        .or_insert_with(|| json!(ids.iter().collect::<Vec<_>>()));
+                }
+                self.execute(method, &Value::Object(request), actor)
+                    .await
+                    .map_err(refused)?
+            }
+            "events.get" | "events.thumbnail" => {
+                if !policy.all_cameras() {
+                    let event = self
+                        .execute("events.get", &json!({"id": request.get("id")}), actor)
+                        .await
+                        .map_err(refused)?;
+                    if !mcp_policy::event_allowed(&event, policy) {
+                        return Err(Refusal::new(
+                            mcp_policy::CAMERA_NOT_ALLOWED,
+                            "This assistant's policy does not include this camera",
+                        ));
+                    }
+                }
+                self.execute(method, &Value::Object(request), actor)
+                    .await
+                    .map_err(refused)?
+            }
+            _ => self
+                .execute(method, &Value::Object(request), actor)
+                .await
+                .map_err(refused)?,
+        };
+        Ok(mcp_policy::project(method, &answer, grant))
     }
 
     pub async fn execute(&self, method: &str, params: &Value, actor: &PortalActor) -> Outcome {
@@ -1346,6 +1523,7 @@ mod tests {
             tenant: PORTAL_TENANT.into(),
             role,
             kind,
+            mcp: None,
         }
     }
 
@@ -3362,5 +3540,244 @@ mod tests {
         ] {
             assert!(check_camera_id(&bad).is_err(), "{bad}");
         }
+    }
+
+    // Limited assistant devices.
+
+    fn assistant(policy: Value, confirmed: Option<[u8; 32]>) -> PortalActor {
+        let mut actor = device(DeviceKind::Mcp, Some(DeviceRole::Owner));
+        actor.mcp = Some(Box::new(McpGrant {
+            label: "Kitchen assistant".into(),
+            policy: mcp_policy::McpPolicy::from_value(&policy).unwrap(),
+            source: mcp_policy::McpSource::Cloud,
+            confirmed,
+        }));
+        actor
+    }
+
+    fn every_method(cameras: Option<&[&str]>) -> Value {
+        json!({
+            "v": 1,
+            "methods": mcp_policy::ASSISTANT_METHODS,
+            "allow_pictures": true,
+            "camera_ids": cameras,
+        })
+    }
+
+    async fn with_cameras(state: &Arc<RwLock<AppState>>, ids: &[&str]) {
+        let mut state = state.write().await;
+        for id in ids {
+            let mut camera = nw_core::camera::CameraConfig::new(
+                *id,
+                format!("rtsp://admin:hunter2@10.0.0.5/{id}"),
+            );
+            camera.id = (*id).into();
+            camera.recording.local.enabled = true;
+            state.config.cameras.push(camera);
+        }
+    }
+
+    fn object(value: &Value) -> Map<String, Value> {
+        value.as_object().cloned().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn an_assistant_gets_only_allowlisted_fields_of_its_cameras() {
+        let (remote, state, path) = remote("assistant-read");
+        with_cameras(&state, &["front", "back"]).await;
+        let all = remote
+            .execute_from_portal(
+                "camera.list",
+                &json!({}),
+                &assistant(every_method(None), None),
+            )
+            .await;
+        let front = remote
+            .execute_assistant(
+                "camera.list",
+                &json!({}),
+                &assistant(every_method(Some(&["front"])), None),
+            )
+            .await;
+        // Without a grant from admission, nothing runs.
+        let ungranted = remote
+            .execute_from_portal(
+                "camera.list",
+                &json!({}),
+                &device(DeviceKind::Mcp, Some(DeviceRole::Owner)),
+            )
+            .await;
+        let entries = audit_entries(&state).await;
+        done(&state, &path).await;
+
+        let all = all.unwrap();
+        let text = all.to_string();
+        for secret in ["hunter2", "10.0.0.5", "rtsp", "admin"] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        assert_eq!(all.as_array().unwrap().len(), 2);
+        let front = front.unwrap();
+        assert_eq!(front.as_array().unwrap().len(), 1);
+        assert_eq!(front[0]["id"], "front");
+        assert_eq!(ungranted.err().as_deref(), Some(ROLE_NOT_ALLOWED));
+        // Each request is audited as the assistant, with its label.
+        let asked: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.action == "assistant_request")
+            .collect();
+        assert_eq!(asked.len(), 2);
+        for entry in asked {
+            assert_eq!(entry.actor, format!("mcp:{PORTAL_DEVICE_ID}"));
+            assert_eq!(entry.source, "cloud");
+            assert_eq!(entry.result, "ok");
+            assert!(
+                entry.details.contains("Kitchen assistant"),
+                "{}",
+                entry.details
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_assistant_needs_a_confirmation_to_stop_recording_or_remove_a_camera() {
+        let (remote, state, path) = remote("assistant-confirm");
+        with_cameras(&state, &["front", "back"]).await;
+        let by = assistant(every_method(None), None);
+        let renamed = remote
+            .execute_assistant(
+                "camera.update",
+                &json!({"id": "front", "name": "Porch"}),
+                &by,
+            )
+            .await;
+        let off = json!({"id": "front", "recording": {"local": {"enabled": false}}});
+        let unconfirmed = remote.execute_assistant("camera.update", &off, &by).await;
+        let still_recording = state.read().await.config.cameras[0].recording.local.enabled;
+        let removal = remote
+            .execute_from_portal("camera.remove", &json!({"id": "back"}), &by)
+            .await;
+        let still_there = state.read().await.config.cameras.len();
+        let hash = mcp_policy::request_hash("camera.update", &object(&off));
+        let confirmed = remote
+            .execute_assistant(
+                "camera.update",
+                &off,
+                &assistant(every_method(None), Some(hash)),
+            )
+            .await;
+        let stopped = !state.read().await.config.cameras[0].recording.local.enabled;
+        // A confirmation is for one request only.
+        let other = remote
+            .execute_assistant(
+                "camera.remove",
+                &json!({"id": "back"}),
+                &assistant(every_method(None), Some(hash)),
+            )
+            .await;
+        let forbidden_field = remote
+            .execute_assistant(
+                "camera.update",
+                &json!({"id": "front", "url": "rtsp://cam.invalid/1"}),
+                &by,
+            )
+            .await;
+        let other_camera = remote
+            .execute_assistant(
+                "camera.update",
+                &json!({"id": "back", "name": "Yard"}),
+                &assistant(every_method(Some(&["front"])), None),
+            )
+            .await;
+        let config = state.read().await.config.clone();
+        let entries = audit_entries(&state).await;
+        done(&state, &path).await;
+
+        assert!(renamed.is_ok(), "{renamed:?}");
+        assert_eq!(config.cameras[0].name, "Porch");
+        let refusal = unconfirmed.unwrap_err();
+        assert_eq!(refusal.code, mcp_policy::CONFIRMATION_REQUIRED);
+        assert_eq!(refusal.request_hash, Some(hash));
+        assert!(still_recording);
+        let removal = removal.unwrap_err();
+        assert_eq!(
+            mcp_policy::refusal_code(&removal),
+            Some(mcp_policy::CONFIRMATION_REQUIRED),
+            "{removal}"
+        );
+        assert_eq!(still_there, 2);
+        assert!(confirmed.is_ok(), "{confirmed:?}");
+        assert!(stopped);
+        assert_eq!(other.unwrap_err().code, mcp_policy::CONFIRMATION_REQUIRED);
+        assert_eq!(
+            forbidden_field.unwrap_err().code,
+            mcp_policy::FIELD_NOT_ALLOWED
+        );
+        assert_eq!(
+            other_camera.unwrap_err().code,
+            mcp_policy::CAMERA_NOT_ALLOWED
+        );
+        assert_eq!(config.cameras.len(), 2);
+        // The change is audited as the assistant, and so is each refusal.
+        assert!(entries.iter().any(|entry| entry.action == "camera_changed"
+            && entry.actor == format!("mcp:{PORTAL_DEVICE_ID}")));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.action == "assistant_request"
+                && entry.result == "failed"
+                && entry.details.contains(mcp_policy::CONFIRMATION_REQUIRED)));
+    }
+
+    #[tokio::test]
+    async fn an_assistant_changes_alert_rules_but_never_channels() {
+        let (remote, state, path) = remote("assistant-alerts");
+        let settings = json!({
+            "channels": [{"id": "bot", "name": "Family", "kind": "telegram",
+                          "bot_token": "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ", "chat_id": "-100"}],
+            "rules": [{"id": "r", "name": "Motion", "kinds": ["motion"], "channels": ["bot"]}]
+        });
+        remote
+            .execute_from_portal("alerts.set", &settings, &owner())
+            .await
+            .unwrap();
+        let by = assistant(every_method(None), None);
+        let read = remote
+            .execute_assistant("alerts.get", &json!({}), &by)
+            .await;
+        let added = remote
+            .execute_assistant(
+                "alerts.set",
+                &json!({"rules": [
+                    {"id": "r", "name": "Motion", "kinds": ["motion"], "channel_ids": ["bot"]},
+                    {"id": "p", "name": "Night", "kinds": ["motion"], "channel_ids": ["bot"]}
+                ]}),
+                &by,
+            )
+            .await;
+        let removed = remote
+            .execute_assistant(
+                "alerts.set",
+                &json!({"rules": [
+                    {"id": "p", "name": "Night", "kinds": ["motion"], "channel_ids": ["bot"]}
+                ]}),
+                &by,
+            )
+            .await;
+        let channel = remote
+            .execute_assistant("alerts.set", &json!({"rules": [], "channels": []}), &by)
+            .await;
+        let stored = state.read().await.config.alerts.clone();
+        done(&state, &path).await;
+
+        let read = read.unwrap();
+        assert!(!read.to_string().contains("123456"), "{read}");
+        assert!(read.get("channels").is_none());
+        assert_eq!(read["rules"][0]["channel_ids"], json!(["bot"]));
+        let added = added.unwrap();
+        assert_eq!(added["rules"].as_array().unwrap().len(), 2);
+        assert_eq!(removed.unwrap_err().code, mcp_policy::CONFIRMATION_REQUIRED);
+        assert_eq!(channel.unwrap_err().code, mcp_policy::FIELD_NOT_ALLOWED);
+        assert_eq!(stored.rules.len(), 2);
+        assert!(matches!(&stored.channels[0].target,
+            crate::alerts::ChannelTarget::Telegram { bot_token, .. } if bot_token.starts_with("123456:")));
     }
 }

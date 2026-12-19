@@ -582,9 +582,12 @@ class CloudLinkPanel(QWidget):
                 status,
                 added,
             )
+            tooltip = f"Device ID: {device.device_id}"
+            if device.kind == "mcp":
+                tooltip += f"\nMay ask for: {device.policy_text() or 'nothing'}"
             for column, text in enumerate(cells):
                 item = QTableWidgetItem(text)
-                item.setToolTip(f"Device ID: {device.device_id}")
+                item.setToolTip(tooltip)
                 if column == 0:
                     item.setData(Qt.ItemDataRole.UserRole, device.device_id)
                 table.setItem(row, column, item)

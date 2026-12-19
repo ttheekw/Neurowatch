@@ -28,6 +28,7 @@ use super::ops::{DeviceRecord, OpError, Operation, SignedOp};
 use super::sealing_key::SealingKeyStatement;
 use super::wire;
 use super::{DeviceKind, DeviceRole};
+use crate::cloud::mcp_policy::McpPolicy;
 
 /// Most operations in one `devices.apply`.
 pub const MAX_APPLY_OPS: usize = 16;
@@ -42,6 +43,21 @@ const LISTED_KEYS: [&str; 9] = [
     "added_at",
     "added_by",
     "expires_at",
+];
+
+/// An assistant's (`kind: "mcp"`) listing has two more keys.
+const LISTED_MCP_KEYS: [&str; 11] = [
+    "device_id",
+    "pub",
+    "kind",
+    "role",
+    "user_id",
+    "label",
+    "added_at",
+    "added_by",
+    "expires_at",
+    "policy",
+    "first_added_at",
 ];
 
 fn malformed<T>() -> Result<T, OpError> {
@@ -66,7 +82,8 @@ fn get_opt_u64(map: &Map<String, Value>, key: &str) -> Result<Option<u64>, OpErr
 
 /// One device as `devices.list` and `devices.pair` show it:
 /// `{"device_id","pub","kind","role","user_id","label","added_at",
-/// "added_by":{"origin","device_id","user_id"},"expires_at"}`.
+/// "added_by":{"origin","device_id","user_id"},"expires_at"}`, and for an
+/// assistant (`kind: "mcp"`) also `"policy"` and `"first_added_at"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedDevice {
     pub device_id: String,
@@ -82,6 +99,16 @@ pub struct ListedDevice {
     pub added_by_device_id: Option<String>,
     pub added_by_user_id: Option<String>,
     pub expires_at: Option<u64>,
+    /// An assistant's policy and first approval time; `None` for every
+    /// other kind.
+    pub assistant: Option<ListedAssistant>,
+}
+
+/// What `devices.list` adds for an assistant device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedAssistant {
+    pub policy: Value,
+    pub first_added_at: u64,
 }
 
 impl ListedDevice {
@@ -101,11 +128,15 @@ impl ListedDevice {
                 .map(|public| wire::device_id(&public)),
             added_by_user_id: record.added_by.approver_user_id.clone(),
             expires_at: record.expires_at,
+            assistant: (record.kind == DeviceKind::Mcp).then(|| ListedAssistant {
+                policy: record.policy.clone(),
+                first_added_at: record.first_added_at,
+            }),
         }
     }
 
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut value = json!({
             "device_id": self.device_id,
             "pub": wire::b64(&self.public),
             "kind": self.kind.as_str(),
@@ -119,13 +150,30 @@ impl ListedDevice {
                 "user_id": self.added_by_user_id,
             },
             "expires_at": self.expires_at,
-        })
+        });
+        if let (Some(assistant), Some(map)) = (&self.assistant, value.as_object_mut()) {
+            map.insert("policy".into(), assistant.policy.clone());
+            map.insert("first_added_at".into(), assistant.first_added_at.into());
+        }
+        value
     }
 
     /// Strict, as a browser reads it; `device_id` must be the key's.
     pub fn from_json(value: &Value) -> Result<Self, OpError> {
         let map = value.as_object().ok_or(OpError::Malformed)?;
-        wire::exact_keys(map, &LISTED_KEYS)?;
+        let kind = DeviceKind::parse(wire::get_str(map, "kind")?).ok_or(OpError::Malformed)?;
+        let assistant = if kind == DeviceKind::Mcp {
+            wire::exact_keys(map, &LISTED_MCP_KEYS)?;
+            let policy = map.get("policy").ok_or(OpError::Malformed)?;
+            McpPolicy::from_value(policy).map_err(|_| OpError::Malformed)?;
+            Some(ListedAssistant {
+                policy: policy.clone(),
+                first_added_at: wire::get_u64(map, "first_added_at")?,
+            })
+        } else {
+            wire::exact_keys(map, &LISTED_KEYS)?;
+            None
+        };
         let added_by = map
             .get("added_by")
             .and_then(Value::as_object)
@@ -143,7 +191,7 @@ impl ListedDevice {
         Ok(Self {
             device_id,
             public,
-            kind: DeviceKind::parse(wire::get_str(map, "kind")?).ok_or(OpError::Malformed)?,
+            kind,
             role,
             user_id: wire::get_str(map, "user_id")?.to_owned(),
             label: wire::get_str(map, "label")?.to_owned(),
@@ -152,6 +200,7 @@ impl ListedDevice {
             added_by_device_id: get_opt_str(added_by, "device_id")?,
             added_by_user_id: get_opt_str(added_by, "user_id")?,
             expires_at: get_opt_u64(map, "expires_at")?,
+            assistant,
         })
     }
 }

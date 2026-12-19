@@ -53,6 +53,10 @@ pub const APPROVE_LABEL: &[u8] = b"nw-approve-v1\0";
 pub const APPROVE_PINS_LABEL: &[u8] = b"nw-approve-pins-v1\0";
 /// Reserved for a device's statement about a recorder key (not used yet).
 pub const PIN_LABEL: &[u8] = b"nw-pin-v1\0";
+/// A trusted device's one-time confirmation of one assistant request.
+pub const ASSISTANT_CONFIRM_LABEL: &[u8] = b"nw-assistant-confirm-v1\0";
+/// The hash of an assistant request that a confirmation names.
+pub const ASSISTANT_REQUEST_LABEL: &[u8] = b"nw-assistant-request-v1\0";
 
 /// Every label above, for the uniqueness test.
 pub const ALL_LABELS: &[&[u8]] = &[
@@ -72,6 +76,8 @@ pub const ALL_LABELS: &[&[u8]] = &[
     APPROVE_LABEL,
     APPROVE_PINS_LABEL,
     PIN_LABEL,
+    ASSISTANT_CONFIRM_LABEL,
+    ASSISTANT_REQUEST_LABEL,
 ];
 
 /// Crockford base32, most significant bit first.

@@ -93,7 +93,7 @@ fn other_in_tree_labels() -> Vec<&'static [u8]> {
 fn labels_are_distinct_and_none_is_a_prefix_of_another() {
     let mut labels: Vec<&[u8]> = wire::ALL_LABELS.to_vec();
     labels.extend(other_in_tree_labels());
-    assert_eq!(labels.len(), 16 + 11);
+    assert_eq!(labels.len(), 18 + 11);
     // Transport names (TLS application protocols and exporter labels) are
     // not signed over, but no device-trust label may start with one or be
     // the start of one either.
@@ -1095,6 +1095,8 @@ fn approved(seed: u8) -> DeviceRecord {
             approver_user_id: None,
         },
         expires_at: None,
+        first_added_at: NOW,
+        policy: Value::Null,
     }
 }
 
@@ -1576,6 +1578,19 @@ fn an_operation_signed_before_a_reset_never_applies_after_it() {
 #[test]
 fn reserved_operations_and_replayed_ids_are_refused() {
     let mut state = base_state();
+    let backup = Target::SetBackupKey {
+        x25519_pub: [8; 32],
+        key_fp: "ABCDE-FGHJK-MNPQR-STVWX".into(),
+    };
+    assert_eq!(
+        signed(&mut state, "backup", OWNER, backup.clone()),
+        Err(OpError::Reserved)
+    );
+    assert_eq!(
+        local(&mut state, "backup-local", backup),
+        Err(OpError::Reserved)
+    );
+    // An assistant without a policy is refused for that, not reserved.
     let assistant = add(
         UNKNOWN,
         DeviceKind::Mcp,
@@ -1584,13 +1599,8 @@ fn reserved_operations_and_replayed_ids_are_refused() {
     );
     assert_eq!(
         signed(&mut state, "add-assistant", OWNER, assistant),
-        Err(OpError::Reserved)
+        Err(OpError::Policy)
     );
-    let renew = Target::Renew {
-        public: public(VIEWER),
-        expires_at: NOW + 60,
-    };
-    assert_eq!(local(&mut state, "renew", renew), Err(OpError::Reserved));
     changed(local(&mut state, "once", revoke(VIEWER)));
     assert!(state.knows_op_id(&op_id("once")));
     assert_eq!(
@@ -2500,6 +2510,8 @@ fn an_assistant_device_may_not_change_the_list() {
             approver_user_id: None,
         },
         expires_at: None,
+        first_added_at: NOW,
+        policy: Value::Null,
     });
     let refused = [
         (
@@ -3303,12 +3315,14 @@ fn methods_need_their_role() {
         tenant: TENANT.into(),
         role,
         kind,
+        mcp: None,
     };
     let viewer = actor(DeviceKind::Browser, Some(DeviceRole::Viewer));
     let admin = actor(DeviceKind::Phone, Some(DeviceRole::Admin));
     let owner = actor(DeviceKind::Browser, Some(DeviceRole::Owner));
     let recovery = actor(DeviceKind::Recovery, None);
     let assistant = actor(DeviceKind::Mcp, Some(DeviceRole::Owner));
+    let viewer_assistant = actor(DeviceKind::Mcp, Some(DeviceRole::Viewer));
     let roleless = actor(DeviceKind::Browser, None);
     for method in VIEWER_METHODS {
         assert!(allowed_for_actor(&viewer, method), "{method}");
@@ -3320,8 +3334,23 @@ fn methods_need_their_role() {
         assert!(allowed_for_actor(&admin, method), "{method}");
         assert!(allowed_for_actor(&owner, method), "{method}");
     }
+    for method in crate::cloud::mcp_policy::ASSISTANT_METHODS {
+        assert!(min_role_for_method(method).is_some(), "{method}");
+    }
     for method in all_mapped_methods() {
-        assert!(!allowed_for_actor(&assistant, method), "{method}");
+        // An assistant: only the assistant methods, and only those its
+        // role allows.
+        assert_eq!(
+            allowed_for_actor(&assistant, method),
+            crate::cloud::mcp_policy::ASSISTANT_METHODS.contains(&method),
+            "{method}"
+        );
+        assert_eq!(
+            allowed_for_actor(&viewer_assistant, method),
+            crate::cloud::mcp_policy::ASSISTANT_METHODS.contains(&method)
+                && min_role_for_method(method) == Some(DeviceRole::Viewer),
+            "{method}"
+        );
         assert!(!allowed_for_actor(&roleless, method), "{method}");
         assert_eq!(
             allowed_for_actor(&recovery, method),
@@ -3747,6 +3776,9 @@ fn results_are_sent_as_the_portal_reads_them() {
         OpError::LogFull,
         OpError::WrongOrigin,
         OpError::FutureIat,
+        OpError::Policy,
+        OpError::Expiry,
+        OpError::TooLate,
     ];
     let longest = "x".repeat(64);
     let mut codes: Vec<&str> = errors.iter().map(OpError::code).collect();
