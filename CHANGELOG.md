@@ -81,6 +81,16 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   list records follow the recorder computer's own clock. Unlinking removes the
   list. Every change to it is in the audit log. See
   [Encryption in NeuroWatch](docs/encryption.md#neurowatch-cloud).
+- **Device changes made in the portal while the recorder was offline now
+  reach it.** The recorder fetches the approvals, removals and role changes
+  NeuroWatch Cloud kept for it when it connects, when the portal says one is
+  waiting, and about once a minute, checks each exactly as an online change
+  (signed by an approved owner device or the recovery key; the cloud's own
+  changes may only remove a browser or phone or lower a role), and tells the
+  portal which it accepted or refused. Changes made for an earlier list, for
+  example before a reset, are refused. Nothing is fetched while the list is
+  rolled back or damaged. Each fetched change is in the audit log, marked
+  `"queued"`.
 - **New: Load Streams finds a camera's streams when ONVIF is off.** On the
   **Camera** tab, **Automatic** (formerly **Automatic (ONVIF)**) still asks the
   camera over ONVIF first; when ONVIF is off or does not answer, NeuroWatch

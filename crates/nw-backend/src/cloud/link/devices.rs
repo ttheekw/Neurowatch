@@ -74,6 +74,18 @@
 //! the head after it. The one unsealed request accepted is `devices.apply`
 //! with the cloud relay's own operations (revoke, revoke a user, lower a
 //! role), under the relay rules.
+//!
+//! # Operations kept by the cloud
+//!
+//! Operations made while the recorder was offline wait in the cloud
+//! ([`super::device_trust::queue`]): ones signed by an approved device or
+//! the recovery key, and the relay's own. The link pulls them for the
+//! current list ([`DeviceTrust::queue_list`], nothing while the list is
+//! rolled back, damaged or unavailable) and applies them with
+//! [`DeviceTrust::apply_queued`], under the same rules as `devices.apply`;
+//! the answers go back to the cloud. Each change is audited like any
+//! other, as the signing device (the portal for the relay's own), with
+//! `"queued": true` in its details.
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Write as _};
@@ -89,6 +101,7 @@ use zeroize::Zeroizing;
 use super::device_trust::methods::{ApplyItem, ApplyParams, ApplyResult, ListResult};
 use super::device_trust::ops::{self, AddTarget, OpSigner, Operation, Target};
 use super::device_trust::pairing::{qr_svg, qr_unicode, PAIRING_CODE_LIFETIME};
+use super::device_trust::queue::{PulledOps, QueuedOp};
 use super::device_trust::roles::PAIR_METHOD;
 use super::device_trust::{
     allowed_for_actor, check_list_params, fingerprint, generate_list_id, open_request, seal_reply,
@@ -181,6 +194,23 @@ pub enum Routed {
     /// The answer to send back as it is: a sealed reply (`{"sealed":..}`),
     /// the relay's result, or a plain error code.
     Done(std::result::Result<Value, String>),
+}
+
+/// What applying a pulled batch of queued operations gave.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct QueueOutcome {
+    /// The answers to send, in the order applied.
+    pub results: Vec<OpResult>,
+    /// Operations neither applied nor answered: the cloud sends them again.
+    pub held: usize,
+    /// Whether the list changed.
+    pub changed: bool,
+}
+
+/// An outcome that says nothing about the operation itself (the list could
+/// not be used or stored just now): not an answer for the cloud.
+fn is_transient(result: &str) -> bool {
+    matches!(result, STORE_FAILED | UNAVAILABLE | NO_RANDOMNESS)
 }
 
 // The database.
@@ -338,6 +368,22 @@ mod store {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
         tx.commit()
+    }
+
+    /// Whether the list `list_id` holds an entry with exactly `o` and `sig`.
+    pub fn has_entry(
+        conn: &Connection,
+        node_id: &str,
+        list_id: &ListId,
+        o: &str,
+        sig: &[u8],
+    ) -> rusqlite::Result<bool> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM device_log \
+             WHERE node_id = ?1 AND list_id = ?2 AND o = ?3 AND sig = ?4)",
+            params![node_id, list_id.as_slice(), o, sig],
+            |row| row.get(0),
+        )
     }
 
     /// Record `gen` as used (never lowers the stored value).
@@ -512,15 +558,33 @@ fn random_op_id() -> std::result::Result<[u8; 16], &'static str> {
     Ok(op_id)
 }
 
+/// Who a list change is audited as: the caller, and whether the change
+/// came from the cloud's queue of operations kept while the recorder was
+/// offline (`"queued": true` in the entry's details).
+#[derive(Clone, Copy)]
+struct AuditAs<'a> {
+    caller: &'a Caller,
+    queued: bool,
+}
+
 /// A list change for the audit log.
-fn change_entries(caller: &Caller, change: &Change, origin: LogOrigin) -> Vec<NewEntry> {
+fn change_entries(audit: AuditAs<'_>, change: &Change, origin: LogOrigin) -> Vec<NewEntry> {
+    let details = |mut details: Value| {
+        if audit.queued {
+            if let Some(map) = details.as_object_mut() {
+                map.insert("queued".into(), Value::Bool(true));
+            }
+        }
+        details
+    };
     let by = origin.as_str();
+    let caller = audit.caller;
     match change {
         Change::Added { public } => vec![NewEntry::new(
             caller,
             Action::DeviceAdded,
             super::device_trust::device_id(public),
-            json!({"by": by}),
+            details(json!({"by": by})),
             true,
         )],
         Change::Revoked { publics } => publics
@@ -530,7 +594,7 @@ fn change_entries(caller: &Caller, change: &Change, origin: LogOrigin) -> Vec<Ne
                     caller,
                     Action::DeviceRevoked,
                     super::device_trust::device_id(public),
-                    json!({"by": by}),
+                    details(json!({"by": by})),
                     true,
                 )
             })
@@ -539,7 +603,7 @@ fn change_entries(caller: &Caller, change: &Change, origin: LogOrigin) -> Vec<Ne
             caller,
             Action::DeviceRoleChanged,
             super::device_trust::device_id(public),
-            json!({"by": by, "from": from.as_str(), "to": to.as_str()}),
+            details(json!({"by": by, "from": from.as_str(), "to": to.as_str()})),
             true,
         )],
     }
@@ -1408,16 +1472,179 @@ impl DeviceTrust {
             ApplyItem::Signed(signed) => log.prepare_signed(signed, now),
             ApplyItem::Relay(o) => log.prepare_relay(o, now),
         };
-        self.store_prepared(link, prepared, Some(caller), now, at)
+        let audit = AuditAs {
+            caller,
+            queued: false,
+        };
+        self.store_prepared(link, prepared, Some(audit), now, at)
+    }
+
+    // Operations the cloud kept while the recorder was offline.
+
+    /// The list to pull queued operations for, or `None` while remote
+    /// devices are refused (rolled back, damaged, unavailable): nothing is
+    /// pulled, applied or answered then.
+    pub fn queue_list(&mut self, link: &Link<'_>, now: u64, at: Instant) -> Option<ListId> {
+        self.ensure(link, now, at);
+        if self.problem.is_some() {
+            return None;
+        }
+        self.log.as_ref().map(|log| *log.list_id())
+    }
+
+    /// Apply operations pulled for the list `list`: the signed ones, then
+    /// the relay's, each as `devices.apply` would (see
+    /// [`super::device_trust::queue`]).
+    ///
+    /// Only answers that hold are returned: `accept`, `no_change` and the
+    /// operation's own error code (`wrong_list` for one made for an
+    /// earlier list). Nothing is applied or answered while the list cannot
+    /// be used or is no longer `list` (a reset in between), and the batch
+    /// stops at an operation that could not be stored: it and the ones
+    /// after it are left for the cloud to send again, in order.
+    ///
+    /// An operation already in the log exactly as sent (its answer was
+    /// lost, so the cloud sent it again) is answered `no_change`: it was
+    /// applied when it first came, and nothing changes now.
+    pub fn apply_queued(
+        &mut self,
+        link: &Link<'_>,
+        list: &ListId,
+        pulled: &PulledOps,
+        now: u64,
+        at: Instant,
+    ) -> QueueOutcome {
+        self.ensure(link, now, at);
+        let mut outcome = QueueOutcome::default();
+        let usable =
+            self.problem.is_none() && self.log.as_ref().is_some_and(|log| log.list_id() == list);
+        if !usable {
+            outcome.held = pulled.len();
+            return outcome;
+        }
+        for (index, queued) in pulled.in_order().enumerate() {
+            let result = self.apply_one_queued(link, queued, now, at);
+            if is_transient(result) {
+                tracing::warn!(
+                    code = result,
+                    left = pulled.len() - index,
+                    "Queued device list changes were not applied; the cloud sends them again"
+                );
+                outcome.held = pulled.len() - index;
+                break;
+            }
+            outcome.changed |= result == "accept";
+            outcome.results.push(OpResult {
+                op_id: queued.op_id,
+                result: result.to_owned(),
+            });
+        }
+        outcome
+    }
+
+    /// `accept`, `no_change` or an error code for one queued operation.
+    fn apply_one_queued(
+        &mut self,
+        link: &Link<'_>,
+        queued: &QueuedOp,
+        now: u64,
+        at: Instant,
+    ) -> &'static str {
+        let item = match &queued.item {
+            Ok(item) => item,
+            Err(error) => return error.code(),
+        };
+        if self.problem.is_some() {
+            return UNAVAILABLE;
+        }
+        if self.already_logged(link, item) {
+            return "no_change";
+        }
+        let Some(log) = self.log.as_ref() else {
+            return UNAVAILABLE;
+        };
+        // Audited as who made it: the signing device or recovery key as
+        // the list names it, or the portal for the relay's own.
+        let (prepared, caller) = match item {
+            ApplyItem::Signed(signed) => {
+                let signer = Operation::parse(&signed.o)
+                    .ok()
+                    .and_then(|op| match op.signer {
+                        OpSigner::Device(public) => {
+                            log.state().lookup_active_device(&public, now).cloned()
+                        }
+                        OpSigner::Local | OpSigner::Relay => None,
+                    });
+                let caller = signer.map_or_else(Caller::portal, |record| {
+                    Caller::portal_device(&record.user_id, &record.device_id)
+                });
+                (log.prepare_signed(signed, now), caller)
+            }
+            ApplyItem::Relay(o) => (log.prepare_relay(o, now), Caller::portal()),
+        };
+        let result = self.store_prepared(
+            link,
+            prepared,
+            Some(AuditAs {
+                caller: &caller,
+                queued: true,
+            }),
+            now,
+            at,
+        );
+        let origin = match item {
+            ApplyItem::Signed(_) => "signed",
+            ApplyItem::Relay(_) => "relay",
+        };
+        match result {
+            "accept" => tracing::info!(origin, "A queued device list change was applied"),
+            "no_change" => {}
+            other if is_transient(other) => {}
+            other => tracing::info!(
+                origin,
+                code = other,
+                "A queued device list change was refused"
+            ),
+        }
+        result
+    }
+
+    /// Whether the log already holds exactly `item` (the same `o`, and for
+    /// a signed one the same signature).
+    fn already_logged(&self, link: &Link<'_>, item: &ApplyItem) -> bool {
+        let Some(log) = self.log.as_ref() else {
+            return false;
+        };
+        let known = super::device_trust::queue::op_id_of(item.o())
+            .is_some_and(|op_id| log.state().knows_op_id(&op_id));
+        if !known {
+            return false;
+        }
+        let sig: &[u8] = match item {
+            ApplyItem::Signed(signed) => &signed.sig,
+            ApplyItem::Relay(_) => &[],
+        };
+        let Ok(db) = self.db() else {
+            return false;
+        };
+        let Ok(conn) = db.lock() else {
+            return false;
+        };
+        store::has_entry(&conn, link.node_id, log.list_id(), item.o(), sig).unwrap_or(false)
+    }
+
+    /// The list and how many entries it has, to notice a change.
+    pub fn head_mark(&self) -> Option<(ListId, u64)> {
+        self.log.as_ref().map(|log| (*log.list_id(), log.seq()))
     }
 
     /// Store a prepared change and take it in; audit what it changed as
-    /// `caller` (`None`: the IPC router audits it, with the local caller).
+    /// `audit` (`None`: the IPC router audits it, with the local caller).
     fn store_prepared(
         &mut self,
         link: &Link<'_>,
         prepared: std::result::Result<Prepared, LogError>,
-        caller: Option<&Caller>,
+        audit: Option<AuditAs<'_>>,
         now: u64,
         at: Instant,
     ) -> &'static str {
@@ -1458,8 +1685,8 @@ impl DeviceTrust {
         if let Err(error) = write_anchor(link.dir, &log.anchor()) {
             tracing::warn!(%error, "Could not write the device list's anchor");
         }
-        if let Some(caller) = caller {
-            for entry in change_entries(caller, &change, origin) {
+        if let Some(audit) = audit {
+            for entry in change_entries(audit, &change, origin) {
                 self.record(entry);
             }
         }
@@ -1494,7 +1721,11 @@ impl DeviceTrust {
             target,
         };
         let prepared = log.prepare_local(&operation.to_text(), now);
-        match self.store_prepared(link, prepared, caller, now, at) {
+        let audit = caller.map(|caller| AuditAs {
+            caller,
+            queued: false,
+        });
+        match self.store_prepared(link, prepared, audit, now, at) {
             outcome @ ("accept" | "no_change") => Ok(outcome),
             code => Err(code),
         }

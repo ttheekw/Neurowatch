@@ -5436,3 +5436,6 @@ async fn a_422_drops_event_sources_first_then_the_timezone_then_held_then_hardwa
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[path = "device_ops_tests.rs"]
+mod device_ops_tests;

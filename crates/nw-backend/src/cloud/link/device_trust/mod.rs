@@ -21,6 +21,8 @@
 //! - [`methods`]: the parameters and results of `devices.pair`,
 //!   `devices.apply` and `devices.list`.
 //! - [`pairing`]: pairing codes made at the recorder.
+//! - [`queue`]: operations the cloud kept for the recorder while it was
+//!   offline (`device-operations/pull` and `/results`).
 //! - [`roles`]: the minimum role of each relayed method.
 //!
 //! # The device list's byte layouts
@@ -74,6 +76,7 @@ pub mod log;
 pub mod methods;
 pub mod ops;
 pub mod pairing;
+pub mod queue;
 pub mod roles;
 pub mod sealing_key;
 pub mod wire;
@@ -108,6 +111,7 @@ pub use pairing::{
     confirm_mac, device_record_bytes, pairing_mac, PairingCode, PairingCodeState, PairingDevice,
     PairingError, PairingGrant, PairingRequest, PairingSecret, PAIRING_REFUSED,
 };
+pub use queue::{PulledOps, QueuedOp, MAX_PULLED_OPS, MAX_RESULTS};
 pub use roles::{allowed_for_actor, min_role_for_method};
 pub use sealing_key::{
     startup_key, SealingKey, SealingKeyError, SealingKeyStatement, SealingKeys, StartupKey,
