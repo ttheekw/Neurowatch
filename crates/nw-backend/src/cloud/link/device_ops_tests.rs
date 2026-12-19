@@ -215,9 +215,9 @@ fn answer(op_id: u8, result: &str) -> (Value, String) {
     (json!(b64_id(op_id)), result.to_owned())
 }
 
-/// A body is exactly the portal's signed node proof plus `field`, signed by
-/// the recorder's identity key over everything but the signature.
-fn assert_node_proof(node: &CloudNode, body: &Value, field: &str) {
+/// A body is exactly the portal's signed node proof plus `fields`, signed
+/// by the recorder's identity key over everything but the signature.
+fn assert_node_proof(node: &CloudNode, body: &Value, fields: &[&str]) {
     let mut keys: Vec<&str> = body
         .as_object()
         .unwrap()
@@ -235,8 +235,8 @@ fn assert_node_proof(node: &CloudNode, body: &Value, field: &str) {
         "protocol_version",
         "signature",
         "tenant_id",
-        field,
     ];
+    expected.extend_from_slice(fields);
     expected.sort_unstable();
     assert_eq!(keys, expected, "{body}");
     assert_eq!(body["protocol_version"], 1);
@@ -395,12 +395,12 @@ async fn queued_signed_operations_are_pulled_applied_and_answered() {
         1,
         "a batch that was not full is not pulled again"
     );
-    assert_node_proof(&node, &pulls[0], "list");
+    assert_node_proof(&node, &pulls[0], &["list", "device_trust"]);
     assert_eq!(pulls[0]["list"], device_trust::wire::b64(&list));
     assert_eq!(pulls[0]["list"].as_str().unwrap().len(), 22);
     let results = bodies(&seen, "/device-operations/results");
     assert_eq!(results.len(), 1);
-    assert_node_proof(&node, &results[0], "results");
+    assert_node_proof(&node, &results[0], &["results", "device_trust"]);
     for item in results[0]["results"].as_array().unwrap() {
         assert_eq!(
             item.as_object().unwrap().keys().collect::<Vec<_>>(),
@@ -666,8 +666,16 @@ async fn an_operation_sent_again_is_applied_once() {
         system_secs(),
         set_role(&viewer, DeviceRole::Viewer),
     );
-    hand_out(&batches, &[grant.clone()], &[lower.clone()]);
-    hand_out(&batches, &[grant.clone()], &[lower.clone()]);
+    hand_out(
+        &batches,
+        std::slice::from_ref(&grant),
+        std::slice::from_ref(&lower),
+    );
+    hand_out(
+        &batches,
+        std::slice::from_ref(&grant),
+        std::slice::from_ref(&lower),
+    );
     // The same op_id on a different operation.
     let reused = relay_for(&node, list, 60, system_secs(), revoke(&viewer));
     hand_out(&batches, &[], &[reused]);
@@ -994,7 +1002,8 @@ async fn a_list_that_cannot_be_used_takes_nothing_and_answers_nothing() {
         devices::QueueOutcome {
             results: Vec::new(),
             held: 1,
-            changed: false
+            changed: false,
+            stopped: true,
         }
     );
     fs::remove_dir_all(dir).unwrap();
@@ -1032,7 +1041,7 @@ async fn queued_changes_are_audited_as_who_made_them() {
             None,
         ),
     );
-    hand_out(&batches, &[grant.clone()], &[]);
+    hand_out(&batches, std::slice::from_ref(&grant), &[]);
     node.sync_device_operations().await.unwrap();
     hand_out(
         &batches,
@@ -1501,5 +1510,721 @@ fn the_shared_vectors_get_their_verdicts_through_the_queue() {
     }
     let (device, relay, recovery) = checked;
     assert!(device > 100 && relay > 20 && recovery >= 17, "{checked:?}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+// The list's signed statement on the queue's requests.
+
+/// The `device_trust` a queue request carried, checked as the portal and
+/// browsers check it: exactly `rn`, `sealing` and `head`, both statements
+/// signed by the recorder's identity key.
+fn stated(node: &CloudNode, body: &Value) -> device_trust::DeviceTrustProof {
+    let proof = device_trust::DeviceTrustProof::from_json(&body["device_trust"]).unwrap();
+    proof
+        .verify(&identity_public(node), NODE, system_secs(), 0)
+        .unwrap();
+    proof
+}
+
+/// The list's `seq` and head hash now.
+fn log_head(node: &CloudNode) -> (u64, [u8; 32]) {
+    node.with_devices(|devices, _, _, _| {
+        let log = devices.log().unwrap();
+        (log.seq(), log.head())
+    })
+    .unwrap()
+}
+
+/// The outer signature covers `device_trust`: changing or dropping it
+/// breaks the proof.
+fn assert_device_trust_signed(node: &CloudNode, body: &Value) {
+    let public = URL_SAFE_NO_PAD.encode(identity_public(node));
+    let signature = body["signature"].as_str().unwrap();
+    assert!(verify_signed(&public, signature, &without_signature(body)));
+    let mut changed = body.clone();
+    changed["device_trust"]["head"]["seq"] = json!(0);
+    assert!(!verify_signed(
+        &public,
+        signature,
+        &without_signature(&changed)
+    ));
+    let mut dropped = body.clone();
+    dropped.as_object_mut().unwrap().remove("device_trust");
+    assert!(!verify_signed(
+        &public,
+        signature,
+        &without_signature(&dropped)
+    ));
+}
+
+/// The pull carries the list's signed statement as it is before the batch,
+/// the answers the statement right after it, each inside the signed proof:
+/// the portal learns the recorder's head with every exchange, not only with
+/// the next configuration pull.
+#[tokio::test]
+async fn the_pull_and_the_answers_state_the_list_before_and_after_the_batch() {
+    let (endpoint, seen, batches) = serve_queue();
+    let (node, dir, _db) = queue_node("queue-stated", &endpoint, None);
+    let owner = browser_key(220);
+    pair_browser(&node, &owner, BROWSER_USER, DeviceRole::Owner);
+    let viewer = browser_key(221);
+    let list = current_list(&node);
+    let before = log_head(&node);
+    hand_out(
+        &batches,
+        &[signed_for(
+            &node,
+            &owner,
+            list,
+            100,
+            add(
+                public_of(&viewer),
+                DeviceKind::Browser,
+                OTHER_USER,
+                Some(DeviceRole::Admin),
+            ),
+        )],
+        &[relay_for(
+            &node,
+            list,
+            101,
+            system_secs(),
+            set_role(&viewer, DeviceRole::Viewer),
+        )],
+    );
+    let pass = node.sync_device_operations().await.unwrap();
+    assert!(pass.changed);
+    let after = log_head(&node);
+    assert_eq!(after.0, before.0 + 2);
+    assert_ne!(after.1, before.1);
+
+    let pulls = bodies(&seen, "/device-operations/pull");
+    assert_eq!(pulls.len(), 1);
+    assert_node_proof(&node, &pulls[0], &["list", "device_trust"]);
+    assert_device_trust_signed(&node, &pulls[0]);
+    let head = stated(&node, &pulls[0]).head;
+    assert_eq!((head.list, head.seq, head.head), (list, before.0, before.1));
+    assert_eq!(pulls[0]["list"], device_trust::wire::b64(&head.list));
+
+    let answers = bodies(&seen, "/device-operations/results");
+    assert_eq!(answers.len(), 1);
+    assert_node_proof(&node, &answers[0], &["results", "device_trust"]);
+    assert_device_trust_signed(&node, &answers[0]);
+    let head = stated(&node, &answers[0]).head;
+    assert_eq!((head.list, head.seq, head.head), (list, after.0, after.1));
+    // The statement the configuration pull carries now names the same head.
+    let now = device_trust_now(&node).head;
+    assert_eq!((now.list, now.seq, now.head), (list, after.0, after.1));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// `device_trust` is part of what the proof signs when there is one, and
+/// left out (not null) when there is none.
+#[test]
+fn device_trust_is_signed_into_the_body_only_when_there_is_one() {
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let public = URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes());
+    let status = CloudStatus {
+        phase: LinkPhase::Linked,
+        endpoint: None,
+        tenant_id: Some(TENANT.into()),
+        node_id: Some(NODE.into()),
+        auth_epoch: Some(3),
+        last_check_in: None,
+    };
+    let issued = OffsetDateTime::now_utc();
+    let statement = json!({"rn": "r", "sealing": {}, "head": {"seq": 4}});
+    let with = device_ops::device_ops_body(
+        &key,
+        &status,
+        "c",
+        "list",
+        json!("l"),
+        Some(statement.clone()),
+        issued,
+    )
+    .unwrap();
+    assert_eq!(with["device_trust"], statement);
+    assert!(verify_signed(
+        &public,
+        with["signature"].as_str().unwrap(),
+        &without_signature(&with)
+    ));
+    let without =
+        device_ops::device_ops_body(&key, &status, "c", "list", json!("l"), None, issued).unwrap();
+    assert!(without.get("device_trust").is_none());
+    assert!(verify_signed(
+        &public,
+        without["signature"].as_str().unwrap(),
+        &without_signature(&without)
+    ));
+}
+
+/// What a cloud keeps of one recorder's queue: enough to notice a list
+/// that went back and send its removals again.
+#[derive(Default)]
+struct KeptQueue {
+    /// Batches still to hand out, in order.
+    batches: VecDeque<Value>,
+    /// Every item handed out, by `op_id`, and whether it was signed.
+    handed: std::collections::HashMap<String, (bool, Value)>,
+    /// The removals and lowered roles the recorder accepted, in order.
+    removals: Vec<(bool, Value)>,
+    /// The highest `seq` the recorder stated, per list.
+    highest: std::collections::HashMap<String, u64>,
+    /// Pulls that stated a lower `seq` than one stated before for the same
+    /// list: `(stated, highest)`.
+    regressions: Vec<(u64, u64)>,
+}
+
+impl KeptQueue {
+    /// The list and `seq` a request's `device_trust` states, noting the
+    /// highest.
+    fn note_head(&mut self, body: &Value) -> Option<(String, u64)> {
+        let head = &body["device_trust"]["head"];
+        let stated = (head["list"].as_str()?.to_owned(), head["seq"].as_u64()?);
+        let highest = self.highest.entry(stated.0.clone()).or_default();
+        *highest = (*highest).max(stated.1);
+        Some(stated)
+    }
+}
+
+/// A cloud that hands out [`KeptQueue::batches`], and to a pull stating a
+/// lower `seq` for the list than it saw before, the removals and lowered
+/// roles it had had accepted, again.
+fn serve_kept_queue() -> (String, SeenRequests, StdArc<StdMutex<KeptQueue>>) {
+    let kept = StdArc::new(StdMutex::new(KeptQueue::default()));
+    let cloud = StdArc::clone(&kept);
+    let (endpoint, seen) = serve_routes(move |path, body| {
+        let mut cloud = cloud.lock().unwrap();
+        if path.ends_with("/device-operations/pull") {
+            let highest_before = body["device_trust"]["head"]["list"]
+                .as_str()
+                .and_then(|list| cloud.highest.get(list).copied());
+            let stated = cloud.note_head(body);
+            if let (Some((_, seq)), Some(highest)) = (stated, highest_before) {
+                if seq < highest {
+                    cloud.regressions.push((seq, highest));
+                    let kind = |signed: bool| -> Vec<Value> {
+                        cloud
+                            .removals
+                            .iter()
+                            .filter(|(is_signed, _)| *is_signed == signed)
+                            .map(|(_, item)| item.clone())
+                            .collect()
+                    };
+                    return (200, json!({"signed": kind(true), "relay": kind(false)}));
+                }
+            }
+            let answer = cloud
+                .batches
+                .pop_front()
+                .unwrap_or_else(|| json!({"signed": [], "relay": []}));
+            for (signed, key) in [(true, "signed"), (false, "relay")] {
+                for item in answer[key].as_array().unwrap() {
+                    let o: Value = serde_json::from_str(item["o"].as_str().unwrap()).unwrap();
+                    let op_id = o["op_id"].as_str().unwrap().to_owned();
+                    cloud.handed.insert(op_id, (signed, item.clone()));
+                }
+            }
+            return (200, answer);
+        }
+        if path.ends_with("/device-operations/results") {
+            cloud.note_head(body);
+            for result in body["results"].as_array().unwrap() {
+                if result["result"] != "accept" {
+                    continue;
+                }
+                let Some(kept) = result["op_id"]
+                    .as_str()
+                    .and_then(|op_id| cloud.handed.get(op_id))
+                    .cloned()
+                else {
+                    continue;
+                };
+                let o: Value = serde_json::from_str(kept.1["o"].as_str().unwrap()).unwrap();
+                let removal = matches!(
+                    o["op"].as_str(),
+                    Some("revoke" | "revoke_user" | "set_role")
+                );
+                if removal && !cloud.removals.contains(&kept) {
+                    cloud.removals.push(kept);
+                }
+            }
+            return (204, Value::Null);
+        }
+        (404, json!({}))
+    });
+    (endpoint, seen, kept)
+}
+
+/// The device list as a disk image holds it: its rows in the database and
+/// `devices.anchor`.
+struct ListImage {
+    log: Vec<Vec<rusqlite::types::Value>>,
+    state: Vec<Vec<rusqlite::types::Value>>,
+    anchor: Vec<u8>,
+}
+
+fn rows(conn: &rusqlite::Connection, table: &str) -> Vec<Vec<rusqlite::types::Value>> {
+    let mut statement = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
+    let columns = statement.column_count();
+    statement
+        .query_map([], |row| (0..columns).map(|index| row.get(index)).collect())
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn take_image(db: &SharedDb, dir: &std::path::Path) -> ListImage {
+    let conn = db.lock().unwrap();
+    ListImage {
+        log: rows(&conn, "device_log"),
+        state: rows(&conn, "device_trust_state"),
+        anchor: fs::read(dir.join(devices::ANCHOR_FILE)).unwrap(),
+    }
+}
+
+/// Put the database and `devices.anchor` back to `image` together (a
+/// restored disk or virtual machine snapshot), and start the list again
+/// from them as the recorder does when it starts.
+fn put_back(node: &CloudNode, db: &SharedDb, dir: &std::path::Path, image: &ListImage) {
+    {
+        let conn = db.lock().unwrap();
+        conn.execute_batch("DELETE FROM device_log; DELETE FROM device_trust_state;")
+            .unwrap();
+        for (table, saved) in [
+            ("device_log", &image.log),
+            ("device_trust_state", &image.state),
+        ] {
+            for row in saved {
+                let marks = vec!["?"; row.len()].join(", ");
+                conn.execute(
+                    &format!("INSERT INTO {table} VALUES ({marks})"),
+                    rusqlite::params_from_iter(row.iter()),
+                )
+                .unwrap();
+            }
+        }
+    }
+    fs::write(dir.join(devices::ANCHOR_FILE), &image.anchor).unwrap();
+    node.with_devices(|devices, link, now, at| devices.load(link, now, at))
+        .unwrap();
+}
+
+/// A recorder whose database and `devices.anchor` were put back together
+/// to an earlier `seq` of the same list cannot tell, but its next pull
+/// states the lower `seq`: the cloud sends the removals and lowered roles
+/// it had had accepted again (signed ones whose `iat` is long past the
+/// time limits on grants, and the relay's own), and the recorder applies
+/// them as new: accepted, audited, the anchor brought up to date, and the
+/// head after them stated with the answers.
+#[tokio::test]
+async fn after_a_disk_is_put_back_the_portal_sends_its_removals_again_and_they_apply() {
+    let audit_db: SharedDb = StdArc::new(StdMutex::new(
+        crate::db::connection::open_in_memory().unwrap(),
+    ));
+    let audit = StdArc::new(crate::audit::AuditLog::new(StdArc::clone(&audit_db)));
+    let (endpoint, seen, cloud) = serve_kept_queue();
+    let (node, dir, db) = queue_node("queue-put-back", &endpoint, Some(StdArc::clone(&audit)));
+    let owner = browser_key(230);
+    pair_browser(&node, &owner, BROWSER_USER, DeviceRole::Owner);
+    let list = current_list(&node);
+    let devices: Vec<SigningKey> = (231..235).map(browser_key).collect();
+    let adds: Vec<SignedOp> = devices
+        .iter()
+        .enumerate()
+        .map(|(n, key)| {
+            let (kind, user) = match n {
+                0 => (DeviceKind::Browser, OTHER_USER),
+                1 => (DeviceKind::Phone, OTHER_USER),
+                2 => (DeviceKind::Browser, BROWSER_USER),
+                _ => (DeviceKind::Phone, BROWSER_USER),
+            };
+            signed_for(
+                &node,
+                &owner,
+                list,
+                110 + n as u8,
+                add(public_of(key), kind, user, Some(DeviceRole::Admin)),
+            )
+        })
+        .collect();
+    let batch = |signed: &[SignedOp], relay: &[String]| {
+        json!({
+            "signed": signed.iter().map(SignedOp::to_json).collect::<Vec<_>>(),
+            "relay": relay.iter().map(|o| json!({ "o": o })).collect::<Vec<_>>(),
+        })
+    };
+    cloud.lock().unwrap().batches.push_back(batch(&adds, &[]));
+    node.sync_device_operations().await.unwrap();
+    assert_eq!(list_seq(&node), 5);
+    let image = take_image(&db, &dir);
+    let imaged = log_head(&node);
+
+    // Removals made long ago: a signed revoke past its `exp`, a signed
+    // lower role valid for longer than any grant may be, and the relay's.
+    let now = system_secs();
+    let old = now - 40 * DAY_SECS;
+    let by_owner = |op_id: u8, iat: u64, exp: u64, target: Target| {
+        operation(
+            &node,
+            list,
+            op_id,
+            iat,
+            exp,
+            OpSigner::Device(public_of(&owner)),
+            target,
+        )
+        .sign(&owner)
+        .unwrap()
+    };
+    let signed = [
+        by_owner(120, old, old + DAY_SECS, revoke(&devices[0])),
+        by_owner(
+            121,
+            old,
+            old + 60 * DAY_SECS,
+            set_role(&devices[1], DeviceRole::Viewer),
+        ),
+    ];
+    let relay = [
+        relay_for(&node, list, 122, now - 90 * DAY_SECS, revoke(&devices[2])),
+        relay_for(
+            &node,
+            list,
+            123,
+            now - 90 * DAY_SECS,
+            set_role(&devices[3], DeviceRole::Viewer),
+        ),
+    ];
+    cloud
+        .lock()
+        .unwrap()
+        .batches
+        .push_back(batch(&signed, &relay));
+    node.sync_device_operations().await.unwrap();
+    let removed = [120, 121, 122, 123].map(|op_id| answer(op_id, "accept"));
+    assert_eq!(reported(&seen)[4..], removed);
+    let first = log_head(&node);
+    assert_eq!(first.0, 9);
+    assert_eq!(cloud.lock().unwrap().highest[&b64_list(list)], 9);
+
+    // The disk goes back to the image: the recorder sees nothing wrong.
+    put_back(&node, &db, &dir, &image);
+    assert_eq!(node.report().unwrap().devices["problem"], Value::Null);
+    assert_eq!(log_head(&node), imaged);
+    assert!(record_of(&node, &devices[0]).is_some());
+    assert_eq!(role_of(&node, &devices[1]), Some(DeviceRole::Admin));
+    assert!(record_of(&node, &devices[2]).is_some());
+    assert_eq!(role_of(&node, &devices[3]), Some(DeviceRole::Admin));
+    audit.flush().await;
+    let audited_before = queued_audit(&audit_db).len();
+
+    let pass = node.sync_device_operations().await.unwrap();
+    assert_eq!(
+        (pass.pulls, pass.received, pass.reported, pass.held),
+        (1, 4, 4, 0)
+    );
+    assert!(pass.changed);
+    assert_eq!(cloud.lock().unwrap().regressions, [(5, 9)]);
+    let pulls = bodies(&seen, "/device-operations/pull");
+    let regressed = pulls.last().unwrap();
+    assert_node_proof(&node, regressed, &["list", "device_trust"]);
+    let head = stated(&node, regressed).head;
+    assert_eq!((head.list, head.seq, head.head), (list, imaged.0, imaged.1));
+
+    let answers = reported(&seen);
+    assert_eq!(answers[answers.len() - 4..], removed);
+    let after = log_head(&node);
+    assert_eq!(after.0, first.0, "the removals are in the list again");
+    let results = bodies(&seen, "/device-operations/results");
+    let last = results.last().unwrap();
+    assert_node_proof(&node, last, &["results", "device_trust"]);
+    assert_device_trust_signed(&node, last);
+    let head = stated(&node, last).head;
+    assert_eq!((head.list, head.seq, head.head), (list, after.0, after.1));
+    let anchor = read_anchor_file(&dir);
+    assert_eq!(
+        (anchor.list, anchor.seq, anchor.head),
+        (list, after.0, after.1)
+    );
+
+    assert!(record_of(&node, &devices[0]).is_none());
+    assert_eq!(role_of(&node, &devices[1]), Some(DeviceRole::Viewer));
+    assert!(record_of(&node, &devices[2]).is_none());
+    assert_eq!(role_of(&node, &devices[3]), Some(DeviceRole::Viewer));
+    audit.flush().await;
+    let audited = queued_audit(&audit_db);
+    assert_eq!(
+        audited[audited_before..],
+        [
+            (
+                "device_revoked".to_owned(),
+                device_trust::device_id(&public_of(&devices[0]))
+            ),
+            (
+                "device_role_changed".to_owned(),
+                device_trust::device_id(&public_of(&devices[1]))
+            ),
+            (
+                "device_revoked".to_owned(),
+                device_trust::device_id(&public_of(&devices[2]))
+            ),
+            (
+                "device_role_changed".to_owned(),
+                device_trust::device_id(&public_of(&devices[3]))
+            ),
+        ]
+    );
+
+    // The next pull states the head again: nothing more is sent.
+    let pass = node.sync_device_operations().await.unwrap();
+    assert_eq!((pass.pulls, pass.received), (1, 0));
+    assert_eq!(cloud.lock().unwrap().regressions.len(), 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn b64_list(list: ListId) -> String {
+    device_trust::wire::b64(&list)
+}
+
+/// The audited list changes marked queued, oldest first: action and target.
+fn queued_audit(audit_db: &SharedDb) -> Vec<(String, String)> {
+    let mut entries = crate::audit::store::list(
+        &audit_db.lock().unwrap(),
+        &crate::audit::store::Filter {
+            limit: 200,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    entries.reverse();
+    entries
+        .into_iter()
+        .filter(|entry| serde_json::from_str::<Value>(&entry.details).unwrap()["queued"] == true)
+        .map(|entry| (entry.action, entry.target))
+        .collect()
+}
+
+// Order across batches.
+
+/// A full batch of signed operations says more may wait: the relay's
+/// operations in the same pull are held (neither applied nor answered),
+/// and the pass pulls again at once. The next signed operation applies
+/// first, so a relay `revoke_user` delivered early still removes the
+/// device an older signed operation adds for that user.
+#[tokio::test]
+async fn the_relays_wait_while_a_full_batch_of_signed_operations_may_have_more() {
+    let (endpoint, seen, batches) = serve_queue();
+    let (node, dir, _db) = queue_node("queue-order", &endpoint, None);
+    let owner = browser_key(240);
+    pair_browser(&node, &owner, BROWSER_USER, DeviceRole::Owner);
+    let list = current_list(&node);
+    let full: Vec<SignedOp> = (0..device_trust::MAX_PULLED_OPS as u8)
+        .map(|n| {
+            signed_for(
+                &node,
+                &owner,
+                list,
+                n,
+                add(
+                    public_of(&browser_key(n)),
+                    DeviceKind::Browser,
+                    &format!("user-{n}"),
+                    Some(DeviceRole::Viewer),
+                ),
+            )
+        })
+        .collect();
+    let joiner = browser_key(241);
+    let seventeenth = signed_for(
+        &node,
+        &owner,
+        list,
+        40,
+        add(
+            public_of(&joiner),
+            DeviceKind::Browser,
+            OTHER_USER,
+            Some(DeviceRole::Viewer),
+        ),
+    );
+    let leaves = relay_for(
+        &node,
+        list,
+        41,
+        system_secs(),
+        Target::RevokeUser {
+            user_id: OTHER_USER.into(),
+        },
+    );
+    hand_out(&batches, &full, std::slice::from_ref(&leaves));
+    // The second pull: the seventeenth signed operation, and the relay's
+    // removal handed out again.
+    hand_out(&batches, &[seventeenth], &[leaves]);
+
+    let pass = node.sync_device_operations().await.unwrap();
+    assert_eq!(
+        (pass.pulls, pass.received, pass.reported, pass.held),
+        (2, 19, 18, 1)
+    );
+    assert!(pass.changed && !pass.more);
+    let results = bodies(&seen, "/device-operations/results");
+    assert_eq!(results.len(), 2);
+    assert_eq!(
+        results[0]["results"].as_array().unwrap().len(),
+        device_trust::MAX_PULLED_OPS,
+        "the held removal is not answered"
+    );
+    let mut expected: Vec<(Value, String)> = (0..device_trust::MAX_PULLED_OPS as u8)
+        .map(|n| answer(n, "accept"))
+        .collect();
+    expected.extend([answer(40, "accept"), answer(41, "accept")]);
+    assert_eq!(reported(&seen), expected);
+    assert!(
+        record_of(&node, &joiner).is_none(),
+        "the user's device is removed"
+    );
+    assert!(node
+        .with_devices(|devices, _, now, _| devices
+            .log()
+            .unwrap()
+            .state()
+            .devices()
+            .all(|record| record.user_id != OTHER_USER || record.is_expired(now)))
+        .unwrap());
+    assert_eq!(list_seq(&node), 1 + 16 + 1 + 1);
+
+    // Applied directly: the relay's are held, the batch is not stopped.
+    let pulled = PulledOps::from_json(&json!({
+        "signed": full.iter().map(SignedOp::to_json).collect::<Vec<_>>(),
+        "relay": [{"o": relay_for(&node, list, 42, system_secs(), revoke(&owner))}],
+    }))
+    .unwrap();
+    let outcome = node
+        .with_devices(|devices, link, now, at| devices.apply_queued(link, &list, &pulled, now, at))
+        .unwrap();
+    assert_eq!(
+        (outcome.results.len(), outcome.held, outcome.stopped),
+        (16, 1, false)
+    );
+    assert!(outcome
+        .results
+        .iter()
+        .all(|result| result.result == "no_change"));
+    assert!(record_of(&node, &owner).is_some());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A signed operation that cannot be stored stops the pass at once, full
+/// batch or not: it, the signed ones after it and every relay operation
+/// are held and not answered, and nothing more is pulled.
+#[tokio::test]
+async fn a_store_failure_in_a_full_signed_batch_stops_the_pass() {
+    let (endpoint, seen, batches) = serve_queue();
+    let (node, dir, db) = queue_node("queue-order-failed", &endpoint, None);
+    let owner = browser_key(245);
+    pair_browser(&node, &owner, BROWSER_USER, DeviceRole::Owner);
+    let stranger = browser_key(246);
+    let list = current_list(&node);
+    let mut full: Vec<SignedOp> = vec![signed_for(&node, &stranger, list, 0, revoke(&owner))];
+    full.extend((1..device_trust::MAX_PULLED_OPS as u8).map(|n| {
+        signed_for(
+            &node,
+            &owner,
+            list,
+            n,
+            add(
+                public_of(&browser_key(n)),
+                DeviceKind::Browser,
+                &format!("user-{n}"),
+                Some(DeviceRole::Viewer),
+            ),
+        )
+    }));
+    let relay = [relay_for(
+        &node,
+        list,
+        30,
+        system_secs(),
+        set_role(&owner, DeviceRole::Viewer),
+    )];
+    hand_out(&batches, &full, &relay);
+    hand_out(&batches, &full[1..2], &relay);
+    db.lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_device_log BEFORE INSERT ON device_log \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+    let pass = node.sync_device_operations().await.unwrap();
+    assert_eq!(
+        (pass.pulls, pass.received, pass.reported, pass.held),
+        (1, 17, 1, 16)
+    );
+    assert!(!pass.more && !pass.changed);
+    assert_eq!(reported(&seen), [answer(0, "signer_not_approved")]);
+    assert_eq!(bodies(&seen, "/device-operations/pull").len(), 1);
+    assert_eq!(role_of(&node, &owner), Some(DeviceRole::Owner));
+    assert_eq!(list_seq(&node), 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+// A portal without the queue, over plain HTTPS.
+
+/// Over plain HTTPS a portal that does not keep device operations refuses
+/// their challenge (401): that is the operation not offered, not the node
+/// refused. The link is not marked refused, and the loop leaves the portal
+/// alone until its retry, wake-ups or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_queue_challenge_over_https_is_unsupported_and_leaves_the_link_alone() {
+    let challenges = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = StdArc::clone(&challenges);
+    let (endpoint, seen) = serve_routes_with(
+        move |operation| {
+            if operation.starts_with("device_ops_") {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Some((401, json!({})));
+            }
+            None
+        },
+        |_, _| (404, json!({})),
+    );
+    let (node, dir, _db) = queue_node("queue-https-unsupported", &endpoint, None);
+    let error = node.sync_device_operations().await.unwrap_err();
+    assert!(
+        matches!(&error, CloudError::NotOffered(op) if op == device_ops::DEVICE_OPS_PULL_OPERATION),
+        "{error}"
+    );
+    assert!(device_ops::is_unsupported(&error));
+    assert!(node.report().unwrap().cloud_problem.is_none());
+    assert!(seen.lock().unwrap().is_empty(), "nothing is pulled");
+
+    let count = || challenges.load(std::sync::atomic::Ordering::SeqCst);
+    let pacing = device_ops::Pacing {
+        min_gap: Duration::from_millis(50),
+        fallback: Duration::from_millis(50),
+        unsupported_retry: Duration::from_secs(3600),
+        budget: Duration::from_secs(10),
+    };
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(device_ops::run_loop(node.shared(), stopped, pacing));
+    for _ in 0..500 {
+        if count() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(count(), 2);
+    for _ in 0..3 {
+        node.signals.wake(CONFIG_PULL_OPERATION);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(count(), 2, "backs off");
+    assert!(node.report().unwrap().cloud_problem.is_none());
+    stop.send(true).unwrap();
+    task.await.unwrap();
     fs::remove_dir_all(dir).unwrap();
 }

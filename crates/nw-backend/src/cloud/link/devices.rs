@@ -82,10 +82,14 @@
 //! the recovery key, and the relay's own. The link pulls them for the
 //! current list ([`DeviceTrust::queue_list`], nothing while the list is
 //! rolled back, damaged or unavailable) and applies them with
-//! [`DeviceTrust::apply_queued`], under the same rules as `devices.apply`;
-//! the answers go back to the cloud. Each change is audited like any
-//! other, as the signing device (the portal for the relay's own), with
-//! `"queued": true` in its details.
+//! [`DeviceTrust::apply_queued`], under the same rules as `devices.apply`:
+//! the signed ones first, then the relay's, which wait while a full batch
+//! of signed ones says more may follow. The answers go back to the cloud.
+//! Both requests carry the list's signed head statement
+//! ([`DeviceTrust::proof`]): the pull the head before the batch, the
+//! answers the head after it. Each change is audited like any other, as the
+//! signing device (the portal for the relay's own), with `"queued": true`
+//! in its details.
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Write as _};
@@ -101,7 +105,7 @@ use zeroize::Zeroizing;
 use super::device_trust::methods::{ApplyItem, ApplyParams, ApplyResult, ListResult};
 use super::device_trust::ops::{self, AddTarget, OpSigner, Operation, Target};
 use super::device_trust::pairing::{qr_svg, qr_unicode, PAIRING_CODE_LIFETIME};
-use super::device_trust::queue::{PulledOps, QueuedOp};
+use super::device_trust::queue::{PulledOps, QueuedOp, MAX_PULLED_OPS};
 use super::device_trust::roles::PAIR_METHOD;
 use super::device_trust::{
     allowed_for_actor, check_list_params, fingerprint, generate_list_id, open_request, seal_reply,
@@ -205,6 +209,11 @@ pub struct QueueOutcome {
     pub held: usize,
     /// Whether the list changed.
     pub changed: bool,
+    /// The batch stopped because the list could not be used or stored just
+    /// now: pulling again would only meet the same failure. Not set when
+    /// the relay's operations were only held behind a full batch of signed
+    /// ones, which the next pull continues.
+    pub stopped: bool,
 }
 
 /// An outcome that says nothing about the operation itself (the list could
@@ -1077,8 +1086,9 @@ impl DeviceTrust {
         Ok(())
     }
 
-    /// `device_trust` for the signed configuration pull, or `None` while the
-    /// list cannot be used (browsers then refuse to seal requests).
+    /// `device_trust` for the signed configuration pull and the queued
+    /// operations' pull and answers, or `None` while the list cannot be
+    /// used (browsers then refuse to seal requests).
     pub fn proof(&mut self, link: &Link<'_>, now: u64, at: Instant) -> Option<Value> {
         self.ensure(link, now, at);
         if self.problem.is_some() {
@@ -1501,7 +1511,14 @@ impl DeviceTrust {
     /// earlier list). Nothing is applied or answered while the list cannot
     /// be used or is no longer `list` (a reset in between), and the batch
     /// stops at an operation that could not be stored: it and the ones
-    /// after it are left for the cloud to send again, in order.
+    /// after it are left for the cloud to send again, in order
+    /// ([`QueueOutcome::stopped`]).
+    ///
+    /// When the signed operations fill their batch ([`MAX_PULLED_OPS`]),
+    /// more signed ones may wait behind them, so the relay's are neither
+    /// applied nor answered: a relay removal or lowered role never
+    /// overtakes an older signed operation still waiting in the next pull.
+    /// They come again with a later pull.
     ///
     /// An operation already in the log exactly as sent (its answer was
     /// lost, so the cloud sent it again) is answered `no_change`: it was
@@ -1520,24 +1537,45 @@ impl DeviceTrust {
             self.problem.is_none() && self.log.as_ref().is_some_and(|log| log.list_id() == list);
         if !usable {
             outcome.held = pulled.len();
+            outcome.stopped = true;
             return outcome;
         }
-        for (index, queued) in pulled.in_order().enumerate() {
+        let relay_waits = pulled.signed.len() >= MAX_PULLED_OPS;
+        let ops: Vec<&QueuedOp> = if relay_waits {
+            pulled.signed.iter().collect()
+        } else {
+            pulled.in_order().collect()
+        };
+        let mut refused = 0_usize;
+        for (index, queued) in ops.iter().enumerate() {
             let result = self.apply_one_queued(link, queued, now, at);
             if is_transient(result) {
+                outcome.held = pulled.len() - index;
+                outcome.stopped = true;
                 tracing::warn!(
                     code = result,
-                    left = pulled.len() - index,
+                    left = outcome.held,
                     "Queued device list changes were not applied; the cloud sends them again"
                 );
-                outcome.held = pulled.len() - index;
                 break;
+            }
+            if !matches!(result, "accept" | "no_change") {
+                refused += 1;
             }
             outcome.changed |= result == "accept";
             outcome.results.push(OpResult {
                 op_id: queued.op_id,
                 result: result.to_owned(),
             });
+        }
+        if relay_waits && !outcome.stopped {
+            outcome.held = pulled.relay.len();
+        }
+        if refused > 0 {
+            tracing::info!(
+                refused,
+                "Queued device list changes were refused (each answered to the cloud)"
+            );
         }
         outcome
     }
@@ -1557,7 +1595,7 @@ impl DeviceTrust {
         if self.problem.is_some() {
             return UNAVAILABLE;
         }
-        if self.already_logged(link, item) {
+        if self.already_logged(link, item, queued.op_id) {
             return "no_change";
         }
         let Some(log) = self.log.as_ref() else {
@@ -1596,27 +1634,21 @@ impl DeviceTrust {
             ApplyItem::Signed(_) => "signed",
             ApplyItem::Relay(_) => "relay",
         };
-        match result {
-            "accept" => tracing::info!(origin, "A queued device list change was applied"),
-            "no_change" => {}
-            other if is_transient(other) => {}
-            other => tracing::info!(
-                origin,
-                code = other,
-                "A queued device list change was refused"
-            ),
+        // Refusals are counted and logged once per batch by the caller.
+        if result == "accept" {
+            tracing::info!(origin, "A queued device list change was applied");
         }
         result
     }
 
     /// Whether the log already holds exactly `item` (the same `o`, and for
-    /// a signed one the same signature).
-    fn already_logged(&self, link: &Link<'_>, item: &ApplyItem) -> bool {
+    /// a signed one the same signature). `op_id` is the one read from `o`
+    /// when it was pulled, so `o` is not read again here.
+    fn already_logged(&self, link: &Link<'_>, item: &ApplyItem, op_id: Option<[u8; 16]>) -> bool {
         let Some(log) = self.log.as_ref() else {
             return false;
         };
-        let known = super::device_trust::queue::op_id_of(item.o())
-            .is_some_and(|op_id| log.state().knows_op_id(&op_id));
+        let known = op_id.is_some_and(|op_id| log.state().knows_op_id(&op_id));
         if !known {
             return false;
         }

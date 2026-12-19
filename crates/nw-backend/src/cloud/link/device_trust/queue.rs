@@ -3,7 +3,8 @@
 //!
 //! The portal keeps two kinds, per recorder:
 //!
-//! - **signed**: `{"o","sig"}` exactly as an approved device or the
+//! - **signed**: `{"o","sig"}` exactly as an approved device (allowed to
+//!   make that change by the same role rules as an online change) or the
 //!   recovery key signed it (approvals, removals, role changes, recovery
 //!   keys); the portal cannot make or change one;
 //! - **relay**: `{"o"}`, the relay's own unsigned operation
@@ -15,7 +16,10 @@
 //!
 //! - `POST /v1/nodes/{node_id}/device-operations/pull` (operation
 //!   `device_ops_pull`) with `"list"`: the current list id, base64url (22
-//!   characters). The answer is `{"signed":[{"o","sig"},...],
+//!   characters), and `"device_trust"`: the list's signed statement
+//!   `{"rn","sealing","head"}` exactly as the configuration pull carries
+//!   it, as it is before the batch (left out while the list cannot be
+//!   used). The answer is `{"signed":[{"o","sig"},...],
 //!   "relay":[{"o"},...]}`, at most [`MAX_PULLED_OPS`] of each; other keys
 //!   are ignored. An operation is held for the recorder's answer for two
 //!   minutes, then handed out again.
@@ -23,14 +27,27 @@
 //!   `device_ops_result`) with `"results":[{"op_id","result"},...]`, 1 to
 //!   [`MAX_RESULTS`] items, `op_id` base64url (22 characters) or null when
 //!   `o` names none, `result` `accept`, `no_change` or the recorder's error
-//!   code (`^[a-z][a-z0-9_]{0,63}$`). The answer is 204.
+//!   code (`^[a-z][a-z0-9_]{0,63}$`), and `"device_trust"` as it is right
+//!   after the batch was applied (left out as above). The answer is 204.
+//!
+//! Both are signed node proofs: `device_trust`, when there, is signed with
+//! the rest. A head whose `seq` is lower than one the portal already had
+//! for the same list says the recorder's list went back (a disk image put
+//! back takes the database and `devices.anchor` back together); the portal
+//! can then send again the removals and lowered roles it had had
+//! accepted. They are checked as new operations and apply again: only
+//! grants have time limits.
 //!
 //! Each operation is checked exactly as in `devices.apply` (signature,
 //! binding to this recorder, its key, organisation and list, unused
 //! `op_id`, who may make the change, tombstones, time limits on grants).
-//! The signed ones are applied first, then the relay's, each kind in the
-//! order given: the cloud may only take rights away, so its removals come
-//! last and a grant delivered with them cannot undo them.
+//! Within a pull the signed ones are applied first, then the relay's, each
+//! kind in the order given: the cloud may only take rights away, so its
+//! removals come last and a grant delivered with them cannot undo them.
+//! When the signed ones fill their batch ([`MAX_PULLED_OPS`]), more may
+//! wait in the next pull, so the relay's are held (neither applied nor
+//! answered) until a pull brings fewer signed ones: a relay removal never
+//! overtakes an older signed operation still waiting.
 //!
 //! This module only reads the answer and writes the results; applying the
 //! operations and deciding which results to send is the link's job
@@ -39,7 +56,7 @@
 use serde_json::{json, Value};
 
 use super::methods::{ApplyItem, OpResult};
-use super::ops::{OpError, SignedOp};
+use super::ops::{OpError, SignedOp, MAX_OP_BYTES};
 use super::wire;
 
 /// Most operations of each kind (signed, relay) in one pull. A pull that
@@ -87,8 +104,13 @@ fn op_id_in(item: &Value) -> Option<[u8; 16]> {
     op_id_of(o)
 }
 
-/// The `op_id` of the operation text `o`, read leniently.
+/// The `op_id` of the operation text `o`, read leniently, in one parse.
+/// An `o` longer than [`MAX_OP_BYTES`] is refused anyway, so it is not
+/// parsed at all: it names no `op_id`.
 pub fn op_id_of(o: &str) -> Option<[u8; 16]> {
+    if o.len() > MAX_OP_BYTES {
+        return None;
+    }
     let value: Value = serde_json::from_str(o).ok()?;
     wire::unb64_array(value.get("op_id")?.as_str()?).ok()
 }

@@ -85,9 +85,15 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   reach it.** The recorder fetches the approvals, removals and role changes
   NeuroWatch Cloud kept for it when it connects, when the portal says one is
   waiting, and about once a minute, checks each exactly as an online change
-  (signed by an approved owner device or the recovery key; the cloud's own
-  changes may only remove a browser or phone or lower a role), and tells the
-  portal which it accepted or refused. Changes made for an earlier list, for
+  (signed by an approved device, within what its role allows, or by the
+  recovery key; the cloud's own changes may only remove a browser or phone
+  or lower a role), and tells the portal which it accepted or refused.
+  Signed changes are applied first, then the cloud's own, which wait while
+  more signed changes may follow, so a removal by the cloud never comes
+  before an older signed change. Each fetch and each answer carries the
+  signed statement of the list (before and after the changes), so the
+  portal notices a recorder whose disk was put back to an earlier copy and
+  can send its removals again. Changes made for an earlier list, for
   example before a reset, are refused. Nothing is fetched while the list is
   rolled back or damaged. Each fetched change is in the audit log, marked
   `"queued"`.

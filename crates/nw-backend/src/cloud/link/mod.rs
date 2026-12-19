@@ -2066,6 +2066,21 @@ impl CloudNode {
         url: reqwest::Url,
         body: &Value,
     ) -> Result<Value> {
+        self.control_post_json_noting(endpoint, client, url, body, true)
+            .await
+    }
+
+    /// [`Self::control_post_json`]; with `noting` false, the outcome says
+    /// nothing about the link's standing (an optional operation the portal
+    /// may not offer: its refusal is not the node's).
+    async fn control_post_json_noting(
+        &self,
+        endpoint: &CloudEndpoint,
+        client: &Option<reqwest::Client>,
+        url: reqwest::Url,
+        body: &Value,
+        noting: bool,
+    ) -> Result<Value> {
         let outcome = if let Some(transport) = &self.websocket {
             let method = if url.path().ends_with("/node-auth/challenges") {
                 "challenge"
@@ -2121,7 +2136,8 @@ impl CloudNode {
             .await
         };
         let current = self.status();
-        if current.phase == LinkPhase::Linked
+        if noting
+            && current.phase == LinkPhase::Linked
             && body["tenant_id"].as_str() == current.tenant_id.as_deref()
             && body["node_id"].as_str() == current.node_id.as_deref()
             && body["auth_epoch"].as_u64() == current.auth_epoch
@@ -2162,6 +2178,21 @@ impl CloudNode {
         status: &CloudStatus,
         operation: &str,
     ) -> Result<String> {
+        self.node_challenge_noting(client, endpoint, key, status, operation, true)
+            .await
+    }
+
+    /// [`Self::node_challenge`]; with `noting` false, a refusal does not
+    /// mark the link refused (see [`Self::control_post_json_noting`]).
+    async fn node_challenge_noting(
+        &self,
+        client: &Option<reqwest::Client>,
+        endpoint: &CloudEndpoint,
+        key: &SigningKey,
+        status: &CloudStatus,
+        operation: &str,
+        noting: bool,
+    ) -> Result<String> {
         let tenant_id = status.tenant_id.clone().ok_or(CloudError::State)?;
         let node_id = status.node_id.clone().ok_or(CloudError::State)?;
         let epoch = status.auth_epoch.ok_or(CloudError::State)?;
@@ -2178,11 +2209,12 @@ impl CloudNode {
                 Value::String(sign_value(key, &without_signature(&request))?),
             );
             let outcome = self
-                .control_post_json(
+                .control_post_json_noting(
                     endpoint,
                     client,
                     endpoint.join("v1/node-auth/challenges")?,
                     &request,
+                    noting,
                 )
                 .await;
             match outcome {

@@ -10,6 +10,22 @@
 //! damaged or unavailable, so no operation is answered that was not
 //! applied.
 //!
+//! Within a pull the signed operations are applied first, then the
+//! relay's. When the signed ones fill their batch, more may wait in the
+//! next pull, so the relay's are held (neither applied nor answered) and
+//! the pass pulls again at once: a relay removal or lowered role never
+//! overtakes an older signed operation. A change that could not be stored
+//! stops the pass instead, with it and everything after it held.
+//!
+//! Both requests carry the list's signed `device_trust` (`{"rn","sealing",
+//! "head"}`, as the configuration pull does) inside the signed proof when
+//! the list can be used: the pull the head before the batch, the answers
+//! the head right after it. So the portal sees at once when a recorder's
+//! list went back to an earlier `seq` (a restored disk image takes the
+//! database and `devices.anchor` back together, which the recorder cannot
+//! tell), and can send again the removals it had already had accepted;
+//! they are checked and applied as new ones.
+//!
 //! Passes run on their own loop: when the link comes up or reconnects,
 //! when the portal wakes the recorder with `config_pull` (as it does when
 //! it queues an operation), after a local reset of the list, and otherwise
@@ -20,9 +36,10 @@
 //! The portal takes these two requests over HTTPS only (its control
 //! WebSocket has no such methods); their challenges go the usual way, so a
 //! portal whose WebSocket does not list the operations is not asked. A
-//! portal without them (404 or 405, or not offered) is asked again only
-//! after [`DEVICE_OPS_UNSUPPORTED_RETRY`]; no failure here touches the
-//! other loops or the link's standing.
+//! portal without them (404 or 405, not offered, or a challenge refused
+//! for these operations over HTTPS) is asked again only after
+//! [`DEVICE_OPS_UNSUPPORTED_RETRY`]; no failure here touches the other
+//! loops or the link's standing.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,7 +90,9 @@ pub struct DeviceOpsPass {
     pub received: usize,
     /// Answers sent.
     pub reported: usize,
-    /// Operations neither applied nor answered (the cloud sends them again).
+    /// Operations neither applied nor answered (the cloud sends them
+    /// again): after a failure to store, or the relay's held behind a full
+    /// batch of signed ones.
     pub held: usize,
     /// Whether the list changed.
     pub changed: bool,
@@ -104,13 +123,15 @@ impl Default for Pacing {
     }
 }
 
-/// A signed node proof for `operation`'s request, carrying `field`.
+/// A signed node proof for `operation`'s request, carrying `field` and,
+/// when there is one, the list's `device_trust` (both signed with the rest).
 pub(crate) fn device_ops_body(
     key: &SigningKey,
     status: &CloudStatus,
     challenge: &str,
     field: &str,
     value: Value,
+    device_trust: Option<Value>,
     issued: OffsetDateTime,
 ) -> Result<Value> {
     let mut body = json!({
@@ -120,6 +141,9 @@ pub(crate) fn device_ops_body(
         "challenge":challenge,"signature":""
     });
     body.set(field, value);
+    if let Some(device_trust) = device_trust {
+        body.set("device_trust", device_trust);
+    }
     body.set(
         "signature",
         Value::String(sign_value(key, &without_signature(&body))?),
@@ -139,14 +163,17 @@ pub(crate) fn is_unsupported(error: &CloudError) -> bool {
 }
 
 impl CloudNode {
-    /// Send a signed `device_ops_*` request carrying `field` to `path` over
-    /// HTTPS, with its challenge taken the usual way.
+    /// Send a signed `device_ops_*` request carrying `field` (and
+    /// `device_trust`, when there is one) to `path` over HTTPS, with its
+    /// challenge taken the usual way but without a say in the link's
+    /// standing.
     async fn device_ops_request(
         &self,
         operation: &str,
         path: &str,
         field: &str,
         value: Value,
+        device_trust: Option<Value>,
         expect_content: bool,
     ) -> Result<Value> {
         let (endpoint, key, status) = {
@@ -163,9 +190,27 @@ impl CloudNode {
         let node_id = status.node_id.clone().ok_or(CloudError::State)?;
         let control = self.control_client(&endpoint).await?;
         let challenge = self
-            .node_challenge(&control, &endpoint, &key, &status, operation)
-            .await?;
-        let body = device_ops_body(&key, &status, &challenge, field, value, self.clock.now())?;
+            .node_challenge_noting(&control, &endpoint, &key, &status, operation, false)
+            .await
+            .map_err(|error| match error {
+                // Over plain HTTPS a portal that does not keep these
+                // operations refuses their challenge: the operation is not
+                // offered, the node is not refused (the other loops,
+                // which still note their own outcomes, say whether it is).
+                CloudError::Refused(_) if control.is_some() => {
+                    CloudError::NotOffered(operation.to_owned())
+                }
+                other => other,
+            })?;
+        let body = device_ops_body(
+            &key,
+            &status,
+            &challenge,
+            field,
+            value,
+            device_trust,
+            self.clock.now(),
+        )?;
         let client = match control {
             Some(client) => client,
             None => resolved_client(&endpoint).await?,
@@ -181,14 +226,21 @@ impl CloudNode {
         Ok(answer)
     }
 
-    /// The operations the cloud keeps for the list `list`.
-    pub async fn pull_device_operations(&self, list: &ListId) -> Result<PulledOps> {
+    /// The operations the cloud keeps for the list `list`; `device_trust`
+    /// is the list's signed statement as it is now (see the module
+    /// documentation), left out when there is none.
+    pub async fn pull_device_operations(
+        &self,
+        list: &ListId,
+        device_trust: Option<Value>,
+    ) -> Result<PulledOps> {
         let answer = self
             .device_ops_request(
                 DEVICE_OPS_PULL_OPERATION,
                 "pull",
                 "list",
                 queue::list_json(list),
+                device_trust,
                 true,
             )
             .await?;
@@ -196,8 +248,13 @@ impl CloudNode {
             .map_err(|_| CloudError::Network("invalid device operations".into()))
     }
 
-    /// Send the answers to pulled operations (1 to 32).
-    pub async fn report_device_operations(&self, results: &[OpResult]) -> Result<()> {
+    /// Send the answers to pulled operations (1 to 32), with the list's
+    /// signed statement as it is after they were applied.
+    pub async fn report_device_operations(
+        &self,
+        results: &[OpResult],
+        device_trust: Option<Value>,
+    ) -> Result<()> {
         let results = queue::results_json(results)
             .ok_or_else(|| CloudError::Invalid("invalid device operation results".into()))?;
         self.device_ops_request(
@@ -205,6 +262,7 @@ impl CloudNode {
             "results",
             "results",
             results,
+            device_trust,
             false,
         )
         .await
@@ -216,12 +274,15 @@ impl CloudNode {
     pub async fn sync_device_operations(&self) -> Result<DeviceOpsPass> {
         let mut pass = DeviceOpsPass::default();
         for _ in 0..MAX_PULLS_PER_PASS {
+            // The list and its statement together: the head the pull
+            // carries is the one the batch is applied on.
             let list = self.with_devices(|devices, link, now, at| {
-                devices
-                    .queue_list(link, now, at)
-                    .ok_or_else(|| devices.problem().unwrap_or(super::devices::UNAVAILABLE))
+                match devices.queue_list(link, now, at) {
+                    Some(list) => Ok((list, devices.proof(link, now, at))),
+                    None => Err(devices.problem().unwrap_or(super::devices::UNAVAILABLE)),
+                }
             })?;
-            let list = match list {
+            let (list, device_trust) = match list {
                 Ok(list) => list,
                 Err(problem) => {
                     pass.skipped = Some(problem);
@@ -229,25 +290,31 @@ impl CloudNode {
                     return Ok(pass);
                 }
             };
-            let pulled = self.pull_device_operations(&list).await?;
+            let pulled = self.pull_device_operations(&list, device_trust).await?;
             pass.pulls += 1;
             pass.received += pulled.len();
             pass.more = false;
             if pulled.is_empty() {
                 break;
             }
-            let outcome = self.with_devices(|devices, link, now, at| {
-                devices.apply_queued(link, &list, &pulled, now, at)
+            // Applied and stated together: the answers carry the head
+            // right after the batch.
+            let (outcome, device_trust) = self.with_devices(|devices, link, now, at| {
+                let outcome = devices.apply_queued(link, &list, &pulled, now, at);
+                (outcome, devices.proof(link, now, at))
             })?;
             pass.changed |= outcome.changed;
             pass.held += outcome.held;
             for chunk in outcome.results.chunks(queue::MAX_RESULTS) {
-                self.report_device_operations(chunk).await?;
+                self.report_device_operations(chunk, device_trust.clone())
+                    .await?;
                 pass.reported += chunk.len();
             }
-            // More may wait; not after a batch left for later, which would
-            // only come back the same.
-            pass.more = pulled.is_full() && outcome.held == 0;
+            // More may wait after a full batch, also when the relay's were
+            // held behind full signed ones (the next pull brings the rest
+            // of the signed ones first); not after a batch stopped by a
+            // failure, which would only come back the same.
+            pass.more = pulled.is_full() && !outcome.stopped;
             if !pass.more {
                 break;
             }

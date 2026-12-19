@@ -3594,7 +3594,9 @@ fn a_pull_answer_is_read_item_by_item_with_each_op_id() {
     let pulled = PulledOps::from_json(&answer).unwrap();
     assert_eq!(pulled.len(), 7);
     assert!(!pulled.is_full());
-    let order: Vec<(Option<[u8; 16]>, Result<&str, &'static str>)> = pulled
+    /// An item's `op_id`, and its `o` or the code it is answered with.
+    type Read<'a> = (Option<[u8; 16]>, Result<&'a str, &'static str>);
+    let order: Vec<Read<'_>> = pulled
         .in_order()
         .map(|queued| {
             (
@@ -3659,6 +3661,37 @@ fn a_pull_answer_is_read_item_by_item_with_each_op_id() {
     ] {
         assert_eq!(PulledOps::from_json(&bad), Err(OpError::Malformed), "{bad}");
     }
+}
+
+/// An `o` longer than [`MAX_OP_BYTES`] names no `op_id`: it is refused by
+/// its length before it is parsed, even when it is valid JSON with a
+/// readable `op_id` (one at the limit is still read). Pulled, such an item
+/// is kept to be answered `malformed`, without an `op_id`.
+#[test]
+fn an_oversized_o_is_not_parsed_for_its_op_id() {
+    use super::queue::{op_id_of, PulledOps};
+    let id = wire::b64(&[5; 16]);
+    let text = |len: usize| {
+        let head = format!("{{\"op_id\":\"{id}\",\"pad\":\"");
+        format!("{head}{}\"}}", "x".repeat(len - head.len() - 2))
+    };
+    let at_limit = text(MAX_OP_BYTES);
+    assert_eq!(at_limit.len(), MAX_OP_BYTES);
+    assert_eq!(op_id_of(&at_limit), Some([5; 16]));
+    let over = text(MAX_OP_BYTES + 1);
+    assert_eq!(over.len(), MAX_OP_BYTES + 1);
+    assert!(serde_json::from_str::<Value>(&over).is_ok());
+    assert_eq!(op_id_of(&over), None);
+    assert_eq!(op_id_of(&"[".repeat(4 * MAX_OP_BYTES)), None);
+
+    let pulled = PulledOps::from_json(&pull_answer(
+        vec![json!({"o": over, "sig": wire::b64(&[0; 64])})],
+        vec![json!({ "o": over })],
+    ))
+    .unwrap();
+    assert_eq!(pulled.len(), 2);
+    assert!(pulled.in_order().all(|queued| queued.op_id.is_none()));
+    assert_eq!(Operation::parse(&over), Err(OpError::Malformed));
 }
 
 #[test]
