@@ -1,0 +1,80 @@
+{
+  "alphabet": "0123456789ABCDEFGHJKMNPQRSTVWXYZ",
+  "crockford": [
+    {
+      "bits": 8,
+      "bytes_hex": "00",
+      "text": "00"
+    },
+    {
+      "bits": 8,
+      "bytes_hex": "ff",
+      "text": "ZW"
+    },
+    {
+      "bits": 12,
+      "bytes_hex": "ffff",
+      "text": "ZZR"
+    },
+    {
+      "bits": 40,
+      "bytes_hex": "123456789a",
+      "text": "28T5CY4T"
+    },
+    {
+      "bits": 80,
+      "bytes_hex": "8f3a5107c29e641db520",
+      "text": "HWX521Y2KSJ1VD90"
+    }
+  ],
+  "description": "Typed fingerprints. fp = SHA-256(label || type || 0x00 || public key). Shown: the first 100 bits in Crockford base32 (most significant bit first) as four groups of five. Device id: the first 128 bits of the device-ed25519 hash, 26 characters, the last two bits zero.",
+  "device_id": {
+    "device_id": "RB55RQZFPV90JC2FC4RMWDXP0M",
+    "public": "1UIH2hlJd9z0atv-wrwudbUtWopCGE_t_cAAJPDj6No"
+  },
+  "keys": [
+    {
+      "fingerprint": "7F28M-Q2WGG-T2G23-B1YTB",
+      "first_128_bits": "7F28MQ2WGGT2G23B1YTBWWNPJM",
+      "hash_hex": "3bc48a5c5c843428086b0fb4be72b69509c73698f342b73194f503bcc4cafeb3",
+      "public": "_RckOFqgx1tk-3jNYC-h2ZH96_drE8WO1wLqyDXp9hg",
+      "type": "recorder-ed25519"
+    },
+    {
+      "fingerprint": "RB55R-QZFPV-90JC2-FC4RM",
+      "first_128_bits": "RB55RQZFPV90JC2FC4RMWDXP0M",
+      "hash_hex": "c2ca5c5fefb6d209304f61314e37b6055bebe4295f5924c51613b47b24615a08",
+      "public": "1UIH2hlJd9z0atv-wrwudbUtWopCGE_t_cAAJPDj6No",
+      "type": "device-ed25519"
+    },
+    {
+      "fingerprint": "2ZMG2-MW0QP-KW10T-XANC8",
+      "first_128_bits": "2ZMG2MW0QPKW10TXANC8MH39MW",
+      "hash_hex": "17e9015380bda7c0835d55588a4469a771af00d403768582823ba31f1f727d5a",
+      "public": "K9OVBGEgLiQvK66DwHcRnVukrjAFg9frt5I7Im2FM0M",
+      "type": "backup-x25519"
+    },
+    {
+      "fingerprint": "50REA-SHRRS-ZFD7G-RQ9E1",
+      "first_128_bits": "50REASHRRSZFD7GRQ9E1NJRP40",
+      "hash_hex": "2830e56638c67ef69e18ba5c1acb162012b6696e063fa13944016d84cd525ab1",
+      "public": "HioTfH_iJ5-dfwZEAwoOnAtF94Hc5xrkUZwPQ4QDFlQ",
+      "type": "recovery-ed25519"
+    }
+  ],
+  "label_hex": "6e772d66702d763100",
+  "lp": [
+    {
+      "field_hex": "",
+      "lp_hex": "0000"
+    },
+    {
+      "field_hex": "63616d6572612e616464",
+      "lp_hex": "000a63616d6572612e616464"
+    },
+    {
+      "field_hex": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab",
+      "lp_hex": "012cabababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab"
+    }
+  ]
+}
