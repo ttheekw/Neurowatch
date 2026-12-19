@@ -6,6 +6,12 @@ an enrollment. The backend links to NeuroWatch Cloud (a development build to
 its development portal), so the operator only pastes this code and names the
 node; the address is never shown. The backend remains the authority and
 re-validates everything.
+
+Once linked, the web portal's settings, camera management, event and plugin
+requests are served only for browsers and phones on the recorder's own list
+of approved devices. This module also reads that list (``cloud.devices.*``)
+and the pairing codes that add to it, for the desktop panel and the command
+line alike.
 """
 
 from __future__ import annotations
@@ -13,7 +19,7 @@ from __future__ import annotations
 import re
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, tzinfo
+from datetime import UTC, datetime, tzinfo
 from typing import Any
 
 _PROOF = re.compile(r"[A-Za-z0-9_\-]{8,128}")
@@ -139,6 +145,299 @@ def local_time(value: str | None, *, local_zone: tzinfo | None = None) -> str:
     return f"{shown:%Y-%m-%d %H:%M} {zone}"
 
 
+#: Roles a browser or phone can have, most rights first.
+DEVICE_ROLES: tuple[str, ...] = ("owner", "admin", "viewer")
+#: Kinds of device a pairing code can be made for.
+PAIRING_KINDS: tuple[str, ...] = ("browser", "phone")
+#: How long a pairing code is valid when the recorder does not say.
+PAIRING_LIFETIME_S = 10 * 60
+
+_ROLE_LABELS = {"owner": "Owner", "admin": "Admin", "viewer": "Viewer"}
+_KIND_LABELS = {
+    "browser": "Browser",
+    "phone": "Phone",
+    "recovery": "Recovery key",
+    "mcp": "MCP client",
+}
+#: Who added a device to the list (``added_by.origin``).
+_ORIGINS = {
+    "local": "at the recorder",
+    "device": "from the web portal",
+    "recovery": "with a recovery key",
+    "relay": "through NeuroWatch Cloud",
+}
+_PROBLEMS = {
+    "rolled_back": (
+        "The approved device list on this recorder is older than the last one it "
+        "saved (for example, an older copy of its database was restored)."
+    ),
+    "damaged": "The approved device list on this recorder is damaged and cannot be read.",
+    "unavailable": "The approved device list on this recorder cannot be opened.",
+}
+_PAUSED = (
+    "Until the list is reset, the web portal's settings, camera management, event and "
+    "plugin requests are paused on this recorder. Resetting starts an empty list; every "
+    "browser and phone must then be paired again. Local viewing, recording and playback "
+    "keep working."
+)
+
+
+def role_label(role: str | None) -> str:
+    """``owner`` → ``Owner``; no role (a recovery key) → an em dash."""
+    if not role:
+        return "—"
+    return _ROLE_LABELS.get(role, role.replace("_", " ").capitalize())
+
+
+def kind_label(kind: str | None) -> str:
+    if not kind:
+        return "Device"
+    return _KIND_LABELS.get(kind, kind.replace("_", " ").capitalize())
+
+
+def default_pairing_role(active_owners: int) -> str:
+    """The role a new pairing code suggests: owner while no browser or phone
+    is an owner, else viewer (the recorder's own default)."""
+    return "owner" if active_owners <= 0 else "viewer"
+
+
+def list_problem_text(problem: str | None) -> str | None:
+    """Why portal requests are paused and what to do, for a list ``problem``
+    (``rolled_back``, ``damaged`` or ``unavailable``); ``None`` when there is none."""
+    if not problem:
+        return None
+    reason = _PROBLEMS.get(
+        problem, f"The approved device list on this recorder is {problem.replace('_', ' ')}."
+    )
+    return f"{reason} {_PAUSED}"
+
+
+_DEVICE_ERROR_PREFIXES = ("invalid params: ", "unsafe or invalid cloud configuration: ")
+_METHOD_NOT_FOUND = -32601
+
+
+def device_error(exc: Exception | str) -> str:
+    """A ``cloud.devices.*`` failure in plain words: the recorder's reason
+    without its wire prefixes, or why the recorder cannot do this at all."""
+    if getattr(exc, "code", None) == _METHOD_NOT_FOUND:
+        return (
+            "The running recorder does not offer approved devices: NeuroWatch Cloud is not "
+            "running on it, or it is older than this app."
+        )
+    message = str(exc).strip()
+    for prefix in _DEVICE_ERROR_PREFIXES:
+        message = message.removeprefix(prefix)
+    if "NOT PERMITTED IN THE CURRENT STATE" in message.upper():
+        return "This recorder is not linked to NeuroWatch Cloud; link it first."
+    message = operator_error(message)
+    return message[:1].upper() + message[1:] if message else "Unknown error"
+
+
+def unix_time(value: int | None, *, local_zone: tzinfo | None = None) -> str:
+    """A recorder time in seconds since 1970 in this computer's local time,
+    e.g. ``2026-12-19 14:05 CET``; empty for none."""
+    if value is None:
+        return ""
+    try:
+        shown = datetime.fromtimestamp(value, tz=UTC)
+    except (OverflowError, OSError, ValueError):
+        return ""
+    return local_time(shown.isoformat(), local_zone=local_zone)
+
+
+def _whole(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _str(value: Any) -> str:
+    return value if isinstance(value, str) else ""
+
+
+@dataclass(frozen=True)
+class DevicesSummary:
+    """``devices`` in ``cloud.status``: how many devices are approved, how
+    many of them are owners, and what is wrong with the list, if anything."""
+
+    count: int = 0
+    owners: int = 0
+    problem: str | None = None
+
+    @classmethod
+    def from_result(cls, value: Any) -> DevicesSummary | None:
+        if not isinstance(value, dict):
+            return None
+        return cls(
+            count=max(0, _whole(value.get("count")) or 0),
+            owners=max(0, _whole(value.get("owners")) or 0),
+            problem=_str(value.get("problem")) or None,
+        )
+
+    @property
+    def problem_text(self) -> str | None:
+        return list_problem_text(self.problem)
+
+    @property
+    def text(self) -> str:
+        """``2 approved devices (1 owner)``."""
+        devices = "device" if self.count == 1 else "devices"
+        owners = "owner" if self.owners == 1 else "owners"
+        line = f"{self.count} approved {devices} ({self.owners} {owners})"
+        return line if not self.problem else f"{line}; the list needs a reset"
+
+
+@dataclass(frozen=True)
+class ApprovedDevice:
+    """One device on the list, as ``cloud.devices.list`` returns it."""
+
+    device_id: str
+    label: str = ""
+    kind: str = ""
+    role: str | None = None
+    user_id: str = ""
+    added_at: int | None = None
+    added_by: str = ""
+    expires_at: int | None = None
+    expired: bool = False
+    revoked: bool = False
+
+    @classmethod
+    def from_result(cls, value: Any) -> ApprovedDevice | None:
+        if not isinstance(value, dict) or not _str(value.get("device_id")):
+            return None
+        added_by = value.get("added_by")
+        return cls(
+            device_id=value["device_id"],
+            label=_str(value.get("label")),
+            kind=_str(value.get("kind")),
+            role=_str(value.get("role")) or None,
+            user_id=_str(value.get("user_id")),
+            added_at=_whole(value.get("added_at")),
+            added_by=_str(added_by.get("origin")) if isinstance(added_by, dict) else "",
+            expires_at=_whole(value.get("expires_at")),
+            expired=value.get("expired") is True,
+            revoked=value.get("revoked") is True,
+        )
+
+    @property
+    def status(self) -> str:
+        """``active``, ``expired`` or ``revoked``."""
+        if self.revoked:
+            return "revoked"
+        return "expired" if self.expired else "active"
+
+    @property
+    def name(self) -> str:
+        return self.label or kind_label(self.kind)
+
+    @property
+    def can_change_role(self) -> bool:
+        return self.status == "active" and self.role in DEVICE_ROLES
+
+    def expiry_text(self, *, local_zone: tzinfo | None = None) -> str:
+        """``never expires``, ``expires …`` or ``expired …``."""
+        if self.expires_at is None:
+            return "never expires"
+        when = unix_time(self.expires_at, local_zone=local_zone)
+        return f"expired {when}" if self.expired else f"expires {when}"
+
+    def status_text(self, *, local_zone: tzinfo | None = None) -> str:
+        """``active, never expires``, ``active, expires …``, ``expired …`` or
+        ``revoked``."""
+        if self.status == "active":
+            return f"active, {self.expiry_text(local_zone=local_zone)}"
+        if self.status == "expired":
+            return self.expiry_text(local_zone=local_zone) if self.expires_at else "expired"
+        return self.status
+
+    def added_text(self, *, local_zone: tzinfo | None = None) -> str:
+        """``added 2026-12-19 14:05 CET at the recorder``, or what of it is known."""
+        when = unix_time(self.added_at, local_zone=local_zone)
+        origin = _ORIGINS.get(self.added_by, "")
+        return " ".join(part for part in ("added", when, origin) if part) if when or origin else ""
+
+
+@dataclass(frozen=True)
+class DeviceList:
+    """``cloud.devices.list``: the recorder's fingerprint, its approved
+    devices, what is wrong with the list (if anything) and the active
+    pairing code's role and kind (never the code itself)."""
+
+    fingerprint: str = ""
+    problem: str | None = None
+    devices: tuple[ApprovedDevice, ...] = ()
+    pairing: dict[str, Any] | None = None
+
+    @classmethod
+    def from_result(cls, value: Any) -> DeviceList:
+        if not isinstance(value, dict):
+            return cls()
+        raw = value.get("devices")
+        devices = (
+            tuple(
+                device
+                for device in (ApprovedDevice.from_result(item) for item in raw or [])
+                if device is not None
+            )
+            if isinstance(raw, list)
+            else ()
+        )
+        pairing = value.get("pairing")
+        return cls(
+            fingerprint=_str(value.get("fingerprint")),
+            problem=_str(value.get("problem")) or None,
+            devices=devices,
+            pairing=pairing if isinstance(pairing, dict) else None,
+        )
+
+    @property
+    def active_owners(self) -> int:
+        return sum(
+            1
+            for device in self.devices
+            if device.status == "active" and device.role == "owner" and device.kind in PAIRING_KINDS
+        )
+
+    @property
+    def problem_text(self) -> str | None:
+        return list_problem_text(self.problem)
+
+
+@dataclass(frozen=True)
+class PairingCode:
+    """A one-time pairing code from ``cloud.devices.pair_code``."""
+
+    code: str
+    url: str = ""
+    svg: str = ""
+    terminal: str = ""
+    role: str = ""
+    kind: str = ""
+    expires_in_s: int = PAIRING_LIFETIME_S
+    fingerprint: str = ""
+
+    @classmethod
+    def from_result(cls, value: Any) -> PairingCode | None:
+        if not isinstance(value, dict) or not _str(value.get("code")):
+            return None
+        expires = _whole(value.get("expires_in_secs"))
+        return cls(
+            code=value["code"],
+            url=_str(value.get("qr_url")),
+            svg=_str(value.get("qr_svg")),
+            terminal=_str(value.get("qr_terminal")),
+            role=_str(value.get("role")),
+            kind=_str(value.get("kind")),
+            expires_in_s=expires if expires and expires > 0 else PAIRING_LIFETIME_S,
+            fingerprint=_str(value.get("fingerprint")),
+        )
+
+    @property
+    def expiry_text(self) -> str:
+        minutes = max(1, round(self.expires_in_s / 60))
+        unit = "minute" if minutes == 1 else "minutes"
+        return f"Valid for {minutes} {unit}, for one device"
+
+
 @dataclass(frozen=True)
 class CloudLinkStatus:
     phase: str
@@ -151,6 +450,10 @@ class CloudLinkStatus:
     error: str | None = None
     clock_warning: str | None = None
     clock_offset_sec: int | None = None
+    #: The recorder's fingerprint (``XXXXX-XXXXX-XXXXX-XXXXX``), if reported.
+    fingerprint: str | None = None
+    #: The approved devices in short, if reported.
+    devices: DevicesSummary | None = None
 
     @classmethod
     def from_result(cls, result: dict[str, Any]) -> CloudLinkStatus:
@@ -178,6 +481,8 @@ class CloudLinkStatus:
             clock_offset_sec=(
                 offset if isinstance(offset, int) and not isinstance(offset, bool) else None
             ),
+            fingerprint=text("fingerprint") or None,
+            devices=DevicesSummary.from_result(result.get("devices")),
         )
 
     @property

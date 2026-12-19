@@ -165,7 +165,9 @@ impl CloudHandler {
     /// - `cloud.devices.pair_code` `{"kind"?: "browser"|"phone", "role"?:
     ///   "viewer"|"admin"|"owner"}`: a new pairing code (10 minutes, replaces
     ///   any active one); without a role the first device is an owner and
-    ///   later ones viewers.
+    ///   later ones viewers. `{"code","qr_url","qr_svg","qr_terminal","role",
+    ///   "kind","expires_in_secs","fingerprint"}`; `qr_terminal` is the QR
+    ///   code as Unicode half blocks, for a terminal.
     /// - `cloud.devices.pair_cancel` `{}`.
     /// - `cloud.devices.revoke` `{"device_id"}` or `{"pub"}` (a key never on
     ///   the list is kept out for good).

@@ -1,16 +1,28 @@
 from __future__ import annotations
 
-from datetime import timedelta, timezone
+from datetime import UTC, timedelta, timezone
 
 import pytest
 
 from neurowatch.cloud.cloud_link import (
+    DEVICE_ROLES,
+    PAIRING_KINDS,
+    ApprovedDevice,
     CloudLinkStatus,
+    DeviceList,
+    DevicesSummary,
+    PairingCode,
     begin_params,
     clock_warning,
+    default_pairing_role,
+    device_error,
+    kind_label,
+    list_problem_text,
     local_time,
     operator_error,
     parse_enrollment_code,
+    role_label,
+    unix_time,
 )
 
 TENANT = "6ba7b811-9dad-11d1-80b4-00c04fd430c8"
@@ -193,3 +205,178 @@ def test_an_expired_code_error_mentions_the_clock_and_time_zone(message):
     assert "expired" in text
     assert "time zone" in text
     assert "invalid cloud configuration" not in text
+
+
+# ── The recorder's fingerprint and approved devices ───────────────────────
+
+FINGERPRINT = "ABCDE-FGHJK-MNPQR-STVWX"
+
+
+def test_status_carries_the_fingerprint_and_the_devices_summary():
+    status = CloudLinkStatus.from_result(
+        {
+            "phase": "linked",
+            "fingerprint": FINGERPRINT,
+            "devices": {"count": 3, "owners": 1, "problem": None},
+        }
+    )
+    assert status.fingerprint == FINGERPRINT
+    assert status.devices == DevicesSummary(count=3, owners=1, problem=None)
+    assert status.devices.text == "3 approved devices (1 owner)"
+    assert status.devices.problem_text is None
+
+    older = CloudLinkStatus.from_result({"phase": "linked"})
+    assert older.fingerprint is None and older.devices is None, "an older backend"
+
+    odd = CloudLinkStatus.from_result(
+        {"phase": "linked", "fingerprint": 5, "devices": {"count": "2", "owners": True}}
+    )
+    assert odd.fingerprint is None
+    assert odd.devices == DevicesSummary(count=0, owners=0, problem=None)
+    assert DevicesSummary(count=1, owners=2).text == "1 approved device (2 owners)"
+
+
+@pytest.mark.parametrize("problem", ["rolled_back", "damaged", "unavailable"])
+def test_a_list_problem_explains_what_is_paused_and_how_to_recover(problem):
+    text = list_problem_text(problem)
+    assert text is not None
+    for words in ("settings", "camera management", "event", "plugin", "paused", "reset"):
+        assert words in text
+    assert "paired again" in text
+    assert DevicesSummary(count=1, problem=problem).text.endswith("the list needs a reset")
+    assert list_problem_text(None) is None
+    assert "some new state" in (list_problem_text("some_new_state") or "")
+
+
+def test_the_suggested_pairing_role():
+    assert default_pairing_role(0) == "owner"
+    assert default_pairing_role(1) == "viewer"
+    assert default_pairing_role(3) == "viewer"
+
+
+def test_role_and_kind_labels():
+    assert [role_label(r) for r in DEVICE_ROLES] == ["Owner", "Admin", "Viewer"]
+    assert role_label(None) == "—"
+    assert [kind_label(k) for k in PAIRING_KINDS] == ["Browser", "Phone"]
+    assert kind_label("recovery") == "Recovery key"
+    assert kind_label("mcp") == "MCP client"
+    assert kind_label("new_kind") == "New kind"
+
+
+def test_the_device_list_from_the_recorder():
+    listed = DeviceList.from_result(
+        {
+            "fingerprint": FINGERPRINT,
+            "list": "LIST",
+            "seq": 4,
+            "problem": None,
+            "pairing": {"role": "viewer", "kind": "phone", "failures": 1},
+            "devices": [
+                {
+                    "device_id": "dev-1",
+                    "pub": "AAAA",
+                    "kind": "browser",
+                    "role": "owner",
+                    "user_id": "ann",
+                    "label": "Office laptop",
+                    "added_at": 1_766_150_000,
+                    "added_by": {"origin": "local", "device_id": None, "user_id": None},
+                    "expires_at": 1_766_160_000,
+                    "expired": False,
+                },
+                {
+                    "device_id": "dev-2",
+                    "kind": "phone",
+                    "role": "owner",
+                    "user_id": "bob",
+                    "expires_at": 1_766_000_000,
+                    "expired": True,
+                },
+                {"device_id": "dev-3", "kind": "recovery", "role": None, "user_id": "ann"},
+                {"device_id": "dev-4", "kind": "browser", "role": "admin", "revoked": True},
+                {"kind": "browser"},
+                "not a device",
+            ],
+        }
+    )
+    assert listed.fingerprint == FINGERPRINT
+    assert listed.pairing == {"role": "viewer", "kind": "phone", "failures": 1}
+    assert [d.device_id for d in listed.devices] == ["dev-1", "dev-2", "dev-3", "dev-4"]
+    assert [d.status for d in listed.devices] == ["active", "expired", "active", "revoked"]
+    assert listed.active_owners == 1, "an expired owner does not count"
+    first, second, recovery, revoked = listed.devices
+    assert first.name == "Office laptop" and second.name == "Phone"
+    assert first.added_by == "local"
+    assert first.can_change_role and not second.can_change_role
+    assert not recovery.can_change_role and not revoked.can_change_role
+
+    assert first.added_text(local_zone=UTC) == "added 2025-12-19 13:13 UTC at the recorder"
+    assert second.added_text() == "", "nothing known"
+    assert ApprovedDevice("d", added_by="device").added_text() == "added from the web portal"
+    assert first.status_text(local_zone=UTC) == "active, expires 2025-12-19 16:00 UTC"
+    assert second.status_text(local_zone=UTC) == "expired 2025-12-17 19:33 UTC"
+    assert recovery.status_text() == "active, never expires"
+    assert revoked.status_text() == "revoked"
+    assert unix_time(None) == ""
+
+    assert DeviceList.from_result(None) == DeviceList()
+    assert DeviceList.from_result({"devices": "x"}).devices == ()
+
+
+def test_a_pairing_code_from_the_recorder():
+    code = PairingCode.from_result(
+        {
+            "code": "ABCD-EFGH-JKMN-PQRS",
+            "qr_url": "https://neurowatch.app/pair#v=2",
+            "qr_svg": "<svg/>",
+            "qr_terminal": "██",
+            "role": "admin",
+            "kind": "phone",
+            "expires_in_secs": 600,
+            "fingerprint": FINGERPRINT,
+        }
+    )
+    assert code is not None
+    assert (code.code, code.role, code.kind, code.fingerprint) == (
+        "ABCD-EFGH-JKMN-PQRS",
+        "admin",
+        "phone",
+        FINGERPRINT,
+    )
+    assert code.terminal == "██" and code.svg == "<svg/>"
+    assert code.expiry_text == "Valid for 10 minutes, for one device"
+    assert PairingCode.from_result({"code": "X", "expires_in_secs": 60}).expiry_text.startswith(
+        "Valid for 1 minute,"
+    )
+    assert PairingCode.from_result({"code": "X"}).expires_in_s == 600
+    assert PairingCode.from_result({"qr_svg": "<svg/>"}) is None
+    assert PairingCode.from_result(None) is None
+
+
+@pytest.mark.parametrize(
+    ("error", "text"),
+    [
+        (
+            RuntimeError(
+                "invalid params: unsafe or invalid cloud configuration: the approved device "
+                "list is damaged; reset it first"
+            ),
+            "The approved device list is damaged; reset it first",
+        ),
+        (
+            RuntimeError("cloud operation is not permitted in the current state"),
+            "This recorder is not linked to NeuroWatch Cloud; link it first.",
+        ),
+        (RuntimeError("cloud linking is not configured; set NW_CLOUD_ENDPOINT"), "not set up"),
+        (RuntimeError(""), "Unknown error"),
+    ],
+)
+def test_device_errors_in_plain_words(error, text):
+    assert text in device_error(error)
+    assert "NW_CLOUD" not in device_error(error)
+
+
+def test_a_recorder_without_device_methods():
+    from neurowatch.ipc.sync_client import IpcError
+
+    assert "does not offer approved devices" in device_error(IpcError(-32601, "Method not found"))

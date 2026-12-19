@@ -88,7 +88,7 @@ use zeroize::Zeroizing;
 
 use super::device_trust::methods::{ApplyItem, ApplyParams, ApplyResult, ListResult};
 use super::device_trust::ops::{self, AddTarget, OpSigner, Operation, Target};
-use super::device_trust::pairing::{qr_svg, PAIRING_CODE_LIFETIME};
+use super::device_trust::pairing::{qr_svg, qr_unicode, PAIRING_CODE_LIFETIME};
 use super::device_trust::roles::PAIR_METHOD;
 use super::device_trust::{
     allowed_for_actor, check_list_params, fingerprint, generate_list_id, open_request, seal_reply,
@@ -1557,7 +1557,9 @@ impl DeviceTrust {
         })
     }
 
-    /// `cloud.devices.pair_code`: a new code (replacing any active one).
+    /// `cloud.devices.pair_code`: a new code (replacing any active one), with
+    /// its QR code as SVG (`qr_svg`) and as Unicode text for a terminal
+    /// (`qr_terminal`).
     pub fn pair_code(
         &mut self,
         link: &Link<'_>,
@@ -1577,11 +1579,15 @@ impl DeviceTrust {
             .secret()
             .qr_url(link.node_id, &ik_pub)
             .map_err(|error| CloudError::Invalid(error.to_string()))?;
-        let svg = qr_svg(url.as_str()).map_err(|error| CloudError::Invalid(error.to_string()))?;
+        let qr_error =
+            |error: super::device_trust::PairingError| CloudError::Invalid(error.to_string());
+        let svg = qr_svg(url.as_str()).map_err(qr_error)?;
+        let terminal = qr_unicode(url.as_str()).map_err(qr_error)?;
         Ok(json!({
             "code": code.secret().code().as_str(),
             "qr_url": url.as_str(),
             "qr_svg": svg,
+            "qr_terminal": terminal,
             "role": code.role().as_str(),
             "kind": code.kind().as_str(),
             "expires_in_secs": PAIRING_CODE_LIFETIME.as_secs(),

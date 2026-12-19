@@ -209,9 +209,16 @@ nothing.
   portal.
 
   **Approving a browser or phone.** A local administrator makes a pairing code
-  at the recorder (the `cloud.devices.pair_code` method of the local
-  connection). A code is valid for 10 minutes and for one device, and five
-  wrong tries end it. The browser proves it knows the code; the recorder adds
+  at the recorder: in the desktop app under **Settings → Cloud → Approved
+  browsers and phones** (choose the role and whether it is a browser or a
+  phone, then **Create pairing code**), or with `neurowatch cloud pair
+  [--role owner|admin|viewer] [--kind browser|phone]` on the recorder's
+  command line, which prints the QR code in the terminal (both use the
+  `cloud.devices.pair_code` method of the local connection). Each shows the
+  code (16 characters), its QR code and pairing link, the role and device it
+  approves, and the recorder's fingerprint; **Cancel code** or `neurowatch
+  cloud pair --cancel` ends it early. A code is valid for 10 minutes and for
+  one device, and five wrong tries end it. The browser proves it knows the code; the recorder adds
   the browser's key to its list with the code's role (owner, admin or viewer;
   without a choice, the first device is an owner and later ones viewers) and
   answers with proof that it knows the same code (a keyed hash under the code,
@@ -222,10 +229,16 @@ nothing.
   whatever the reason, so a browser without the code cannot tell whether one
   is active; the reason is only in the recorder's own log, which never shows
   the code. The recorder's fingerprint
-  (`XXXXX-XXXXX-XXXXX-XXXXX`) is shown with the code and in its link status.
+  (`XXXXX-XXXXX-XXXXX-XXXXX`) is shown with the code, in its link status, in
+  **Settings → Cloud** and by `neurowatch cloud status`; check that the
+  portal shows the same one when you pair.
   Owners can then add, remove and change devices from the portal, each change
   signed by their own device; a local administrator can do the same at the
-  recorder (`cloud.devices.list`, `revoke`, `set_role`). NeuroWatch Cloud
+  recorder: **Settings → Cloud** lists every approved device with its role,
+  user and whether it is active or expired, and can change its role or
+  remove it, and so can `neurowatch cloud devices`, `neurowatch cloud
+  set-role DEVICE_ID ROLE` and `neurowatch cloud revoke DEVICE_ID`
+  (`cloud.devices.list`, `set_role`, `revoke`). NeuroWatch Cloud
   itself can remove a browser or phone or lower its role (for example when its
   user leaves the organisation), but cannot add one or raise a role.
 
@@ -235,8 +248,10 @@ nothing.
   signed by the recorder, so a browser notices a list that went back. If the
   database holds less than the anchor (for example, after restoring an older
   copy), the recorder serves none of these portal requests until a local
-  administrator resets the list (`cloud.devices.reset`); every browser and
-  phone is then paired again. A reset also replaces the recorder's encryption
+  administrator resets the list: **Settings → Cloud** then says so and offers
+  **Reset device list**, and `neurowatch cloud status` and `neurowatch cloud
+  devices` warn and name `neurowatch cloud devices --reset --yes`
+  (`cloud.devices.reset`). Every browser and phone is then paired again. A reset also replaces the recorder's encryption
   key at once and starts a new freshness value, so a request sent before the
   reset cannot be used after it, even by a browser paired again. From the
   moment the reset empties the stored list, the old list is no longer served;

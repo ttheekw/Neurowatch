@@ -15,7 +15,8 @@ of them (``storage.use_folder``); ``storage failover [PATH|off]`` shows or sets
 the folder recording continues in while the recording folder cannot be used.
 NeuroWatch Cloud (``neurowatch.cloud.headless``)
 adds its status line, ``--link CODE --name NAME`` for ``--headless`` and the
-``cloud`` commands.
+``cloud`` commands (``status``, ``link``, ``unlink``, and the approved
+browsers and phones: ``pair``, ``devices``, ``revoke``, ``set-role``).
 
 This module must not import Qt, so it also runs on servers without a display.
 """

@@ -49,9 +49,26 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   from NeuroWatch Cloud. Live viewing, playback, Talk, clip exports,
   diagnostics and thumbnails are not covered by this approval yet. A
   local administrator approves a browser with a one-time pairing code made at
-  the recorder (valid for 10 minutes), through the local connection's
-  `cloud.devices.*` methods: `pair_code`, `pair_cancel`, `list`, `revoke`,
-  `set_role` and `reset`. The desktop app has no screen for these yet.
+  the recorder (valid for 10 minutes). In the desktop app, **Settings →
+  Cloud** now shows the recorder's fingerprint and, while linked, an
+  **Approved browsers and phones** section: choose the role (owner, admin or
+  viewer; owner until there is one, then viewer) and browser or phone, press
+  **Create pairing code**, and scan the QR code or enter the 16-character code
+  shown with it, checking that the portal shows the same fingerprint. The
+  section lists every approved device with its label, kind, role, user and
+  whether it is active or expired, and can change a device's role, remove it,
+  or reset the whole list (each asks first). If the list was rolled back or
+  is damaged, a banner says that portal requests are paused until the list is
+  reset, with a **Reset device list** button. On the command line,
+  `neurowatch cloud status` adds the fingerprint and the approved devices,
+  `neurowatch cloud pair [--role owner|admin|viewer] [--kind browser|phone]`
+  prints a pairing code with its QR code in the terminal (`--cancel` ends it),
+  `neurowatch cloud devices` lists the devices (`--reset --yes` resets the
+  list), and `neurowatch cloud revoke DEVICE_ID` and `neurowatch cloud
+  set-role DEVICE_ID ROLE` remove a device or change its role. Both use the
+  local connection's `cloud.devices.*` methods (`pair_code`, `pair_cancel`,
+  `list`, `revoke`, `set_role` and `reset`); `pair_code` now also returns the
+  QR code as text for a terminal (`qr_terminal`).
   **After updating, the web portal cannot change settings, manage cameras or
   read events and plugins on this recorder until a browser is paired at the
   recorder once.** `cloud.status` now includes the recorder's `fingerprint`
