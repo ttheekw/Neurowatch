@@ -4543,6 +4543,15 @@ type SeenRequests = StdArc<StdMutex<Vec<(String, Value)>>>;
 fn serve_routes(
     route: impl Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static,
 ) -> (String, SeenRequests) {
+    serve_routes_with(|_| None, route)
+}
+
+/// [`serve_routes`], with `challenge` answering the challenge requests for
+/// the operations it chooses (`None`: the usual challenge).
+fn serve_routes_with(
+    challenge: impl Fn(&str) -> Option<(u16, Value)> + Send + Sync + 'static,
+    route: impl Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static,
+) -> (String, SeenRequests) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -4551,9 +4560,11 @@ fn serve_routes(
     let seen = StdArc::new(StdMutex::new(Vec::new()));
     let log = StdArc::clone(&seen);
     let route = StdArc::new(route);
+    let challenge = StdArc::new(challenge);
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
             let (route, log) = (StdArc::clone(&route), StdArc::clone(&log));
+            let challenge = StdArc::clone(&challenge);
             tokio::spawn(async move {
                 let mut bytes = Vec::new();
                 let mut buffer = [0_u8; 8192];
@@ -4596,10 +4607,12 @@ fn serve_routes(
                     serde_json::from_slice(&bytes[end..end + length]).unwrap_or(Value::Null);
                 let (status, reply) = if path.ends_with("/node-auth/challenges") {
                     let operation = body["operation"].as_str().unwrap_or_default();
-                    (
-                        201,
-                        export_challenge(operation, "routes-challenge-00000001"),
-                    )
+                    challenge(operation).unwrap_or_else(|| {
+                        (
+                            201,
+                            export_challenge(operation, "routes-challenge-00000001"),
+                        )
+                    })
                 } else {
                     log.lock().unwrap().push((path.clone(), body.clone()));
                     route(&path, &body)
@@ -5623,3 +5636,6 @@ fn no_relayed_method_passes_on_what_only_the_recorder_sets() {
     assert!(handled > 50, "{handled} methods checked");
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[path = "device_ops_tests.rs"]
+mod device_ops_tests;

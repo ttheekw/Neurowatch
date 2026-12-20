@@ -183,7 +183,9 @@ nothing.
   - the recorder's current public encryption key, and a statement of its
     approved device list signed by the recorder (a counter and a hash: no
     device, user or role);
-  - the removals and role changes NeuroWatch Cloud itself sends (below).
+  - the removals and role changes NeuroWatch Cloud itself sends, and the
+    recorder's answer to each device change the cloud kept for it (accepted,
+    unchanged, or the reason it was refused) (below).
 
   Camera addresses, user names and passwords are not part of any of these.
   What linking sends is also listed under
@@ -241,6 +243,40 @@ nothing.
   (`cloud.devices.list`, `set_role`, `revoke`). NeuroWatch Cloud
   itself can remove a browser or phone or lower its role (for example when its
   user leaves the organisation), but cannot add one or raise a role.
+
+  **Changes made while the recorder is offline.** NeuroWatch Cloud keeps
+  device changes made while the recorder cannot be reached, and the recorder
+  fetches them when it connects, when the cloud tells it something is
+  waiting, and about once a minute while linked (a signed request over HTTPS
+  that names its current list). Each kept change is either exactly as an
+  approved device or the recovery key signed it, which the cloud cannot make
+  or alter, or one of the cloud's own removals and lower roles above. A
+  device may sign only the changes its role allows online (an owner any, an
+  admin adding viewers, anyone adding their own devices up to their own
+  role). The recorder checks each one as it checks a change sent while it is
+  online: signature, that it is for this recorder, its key, organisation and
+  current list, that it was not used before, who may make it, removed keys,
+  and approval time limits. Within each fetch the signed changes come
+  first, then the cloud's; when a fetch brings the most signed changes it
+  takes at once (16), more may be waiting, so the cloud's changes are left
+  for a later fetch and the recorder fetches again straight away. So a
+  removal by the cloud never comes before an older signed change. It sends
+  back only an accepted, unchanged or refused answer for each, never the
+  list. A change for an earlier list (for example, one made before a reset)
+  is refused. While the list is rolled back or damaged, the recorder fetches
+  and answers nothing. In the audit log, a fetched change is marked
+  `"queued"` and shows the device that signed it, or NeuroWatch Cloud for
+  its own.
+
+  Each fetch also carries the signed statement of the list as it is before
+  the fetched changes, and each set of answers the statement right after
+  them (the same counter and hash the configuration pull carries). If a
+  recorder's whole disk is put back to an earlier copy, its database and
+  `devices.anchor` go back together and the recorder cannot tell; the
+  portal sees the lower counter and can send again the removals and lowered
+  roles the recorder had already accepted. These apply again like new ones:
+  only approvals have time limits, so an old removal is never refused for
+  its age.
 
   **The list belongs to the recorder.** It is kept in `neurowatch.db` as a
   hash chain of its changes, its latest position is also written to

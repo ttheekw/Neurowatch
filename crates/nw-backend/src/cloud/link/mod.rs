@@ -36,6 +36,7 @@ pub const DIAGNOSTICS_REPORT_OPERATION: &str = "diagnostics_report";
 
 pub mod backup;
 mod clock;
+pub mod device_ops;
 pub mod device_trust;
 pub mod devices;
 mod diagnostics;
@@ -1367,6 +1368,10 @@ pub(crate) struct CloudSignals {
     config: tokio::sync::Notify,
     diagnostics: tokio::sync::Notify,
     exports: tokio::sync::Notify,
+    /// Device-list operations kept by the cloud ([`device_ops`]): woken by
+    /// `config_pull` (the portal sends it when it queues one), by every new
+    /// connection and when the list gets a new id.
+    device_ops: tokio::sync::Notify,
     /// The connection delivering events, or 0 while none is.
     pushing: std::sync::atomic::AtomicU64,
     connections: std::sync::atomic::AtomicU64,
@@ -1386,6 +1391,11 @@ impl CloudSignals {
         };
         // A stored permit: an event that arrives mid-request is not lost.
         notify.notify_one();
+        if name == CONFIG_PULL_OPERATION {
+            // The portal also wakes the recorder this way when it queues a
+            // device-list operation for it.
+            self.device_ops.notify_one();
+        }
         Some(name)
     }
 
@@ -1402,6 +1412,7 @@ impl CloudSignals {
             &self.config,
             &self.diagnostics,
             &self.exports,
+            &self.device_ops,
         ] {
             notify.notify_one();
         }
@@ -1485,12 +1496,26 @@ impl CloudNode {
     }
 
     /// Run `f` on the device list of the current link (not linked: an
-    /// invalid state).
+    /// invalid state). When the list changed, the configuration loop is
+    /// woken so the portal gets the new head statement with the next pull,
+    /// and a new list (a reset) also takes the operations kept for it.
     pub fn with_devices<T>(
         &self,
         f: impl FnOnce(&mut devices::DeviceTrust, &devices::Link<'_>, u64, std::time::Instant) -> T,
     ) -> Result<T> {
-        self.lock()?.with_devices(f)
+        let (out, before, after) = {
+            let mut inner = self.lock()?;
+            let before = inner.devices.head_mark();
+            let out = inner.with_devices(f)?;
+            (out, before, inner.devices.head_mark())
+        };
+        if after.is_some() && after != before {
+            self.signals.config.notify_one();
+            if after.map(|(list, _)| list) != before.map(|(list, _)| list) {
+                self.signals.device_ops.notify_one();
+            }
+        }
+        Ok(out)
     }
     pub fn open_with_options(dir: PathBuf, options: CloudOptions) -> Result<Self> {
         let CloudOptions {
@@ -2041,6 +2066,21 @@ impl CloudNode {
         url: reqwest::Url,
         body: &Value,
     ) -> Result<Value> {
+        self.control_post_json_noting(endpoint, client, url, body, true)
+            .await
+    }
+
+    /// [`Self::control_post_json`]; with `noting` false, the outcome says
+    /// nothing about the link's standing (an optional operation the portal
+    /// may not offer: its refusal is not the node's).
+    async fn control_post_json_noting(
+        &self,
+        endpoint: &CloudEndpoint,
+        client: &Option<reqwest::Client>,
+        url: reqwest::Url,
+        body: &Value,
+        noting: bool,
+    ) -> Result<Value> {
         let outcome = if let Some(transport) = &self.websocket {
             let method = if url.path().ends_with("/node-auth/challenges") {
                 "challenge"
@@ -2096,7 +2136,8 @@ impl CloudNode {
             .await
         };
         let current = self.status();
-        if current.phase == LinkPhase::Linked
+        if noting
+            && current.phase == LinkPhase::Linked
             && body["tenant_id"].as_str() == current.tenant_id.as_deref()
             && body["node_id"].as_str() == current.node_id.as_deref()
             && body["auth_epoch"].as_u64() == current.auth_epoch
@@ -2137,6 +2178,21 @@ impl CloudNode {
         status: &CloudStatus,
         operation: &str,
     ) -> Result<String> {
+        self.node_challenge_noting(client, endpoint, key, status, operation, true)
+            .await
+    }
+
+    /// [`Self::node_challenge`]; with `noting` false, a refusal does not
+    /// mark the link refused (see [`Self::control_post_json_noting`]).
+    async fn node_challenge_noting(
+        &self,
+        client: &Option<reqwest::Client>,
+        endpoint: &CloudEndpoint,
+        key: &SigningKey,
+        status: &CloudStatus,
+        operation: &str,
+        noting: bool,
+    ) -> Result<String> {
         let tenant_id = status.tenant_id.clone().ok_or(CloudError::State)?;
         let node_id = status.node_id.clone().ok_or(CloudError::State)?;
         let epoch = status.auth_epoch.ok_or(CloudError::State)?;
@@ -2153,11 +2209,12 @@ impl CloudNode {
                 Value::String(sign_value(key, &without_signature(&request))?),
             );
             let outcome = self
-                .control_post_json(
+                .control_post_json_noting(
                     endpoint,
                     client,
                     endpoint.join("v1/node-auth/challenges")?,
                     &request,
+                    noting,
                 )
                 .await;
             match outcome {
@@ -3273,6 +3330,7 @@ pub struct CloudScheduler {
     remote_config: Option<RemoteConfigHandler>,
     diagnostics: Option<DiagnosticsSource>,
     exports: Option<ExportSource>,
+    device_ops: Option<device_ops::Pacing>,
 }
 impl CloudScheduler {
     pub fn new(
@@ -3291,6 +3349,7 @@ impl CloudScheduler {
             remote_config: None,
             diagnostics: None,
             exports: None,
+            device_ops: None,
         }
     }
 
@@ -3310,6 +3369,13 @@ impl CloudScheduler {
     /// approved device, desktop or headless alike.
     pub fn with_remote_config(mut self, handler: RemoteConfigHandler) -> Self {
         self.remote_config = Some(handler);
+        self
+    }
+
+    /// Take the device-list changes the cloud kept while the recorder was
+    /// offline, and answer them (see [`device_ops`]).
+    pub fn with_device_ops(mut self) -> Self {
+        self.device_ops = Some(device_ops::Pacing::default());
         self
     }
 
@@ -3440,6 +3506,11 @@ impl CloudScheduler {
             .exports
             .clone()
             .map(|source| tokio::spawn(exports::run_loop(self.node.shared(), source, rx.clone())));
+        // Device-list changes made while the recorder was offline: on their
+        // own loop, so a slow cloud never holds back the portal's requests.
+        let device_ops_loop = self.device_ops.map(|pacing| {
+            tokio::spawn(device_ops::run_loop(self.node.shared(), rx.clone(), pacing))
+        });
         let config_loop = self.remote_config.clone().map(|handler| {
             let node = self.node.shared();
             let mut stop = rx.clone();
@@ -3709,6 +3780,7 @@ impl CloudScheduler {
                         let linked = self.node.status().phase == LinkPhase::Linked;
                         if linked && !was_linked {
                             tick.reset_immediately();
+                            signals.device_ops.notify_one();
                         }
                         was_linked = linked;
                     }
@@ -3776,6 +3848,9 @@ impl CloudScheduler {
                 task.abort();
             }
             if let Some(task) = export_loop {
+                task.abort();
+            }
+            if let Some(task) = device_ops_loop {
                 task.abort();
             }
         });

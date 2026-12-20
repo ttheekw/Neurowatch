@@ -658,7 +658,9 @@ fn launch(
             let remote = Arc::clone(&remote);
             Box::pin(async move { remote.execute_from_portal(&method, &params, &actor).await })
         });
-        scheduler = scheduler.with_remote_config(handler);
+        // Device-list changes made in the portal while this recorder was
+        // offline: the list decides who may make these requests.
+        scheduler = scheduler.with_remote_config(handler).with_device_ops();
         tracing::info!(headless, "Portal settings and event channel enabled");
     }
     let scheduler_handle = scheduler.spawn();

@@ -3552,3 +3552,229 @@ fn list_results_round_trip_and_the_list_takes_no_parameters() {
     assert!(check_list_params(&object(json!({}))).is_ok());
     assert!(check_list_params(&object(json!({"user_id": "u"}))).is_err());
 }
+
+// Operations kept by the cloud.
+
+/// A pull answer with these signed and relay items.
+fn pull_answer(signed: Vec<Value>, relay: Vec<Value>) -> Value {
+    json!({"signed": signed, "relay": relay})
+}
+
+#[test]
+fn a_pull_answer_is_read_item_by_item_with_each_op_id() {
+    use super::queue::{op_id_of, PulledOps, MAX_PULLED_OPS};
+    let revoke = op(
+        "queue-revoke",
+        device(OWNER),
+        Target::Revoke {
+            public: public(VIEWER),
+        },
+    )
+    .sign(&key(OWNER))
+    .unwrap();
+    let relay = op(
+        "queue-relay",
+        OpSigner::Relay,
+        Target::RevokeUser {
+            user_id: "user-viewer".into(),
+        },
+    )
+    .to_text();
+    let unreadable_sig = json!({"o": revoke.o, "sig": "AAAA"});
+    let extra_key = json!({"o": relay, "sig": wire::b64(&[0; 64])});
+    let answer = pull_answer(
+        vec![
+            revoke.to_json(),
+            unreadable_sig,
+            json!({"o": "{\"op_id\":7}", "sig": wire::b64(&[1; 64])}),
+            json!("not an item"),
+        ],
+        vec![json!({ "o": relay }), extra_key, json!({"o": 7})],
+    );
+    let pulled = PulledOps::from_json(&answer).unwrap();
+    assert_eq!(pulled.len(), 7);
+    assert!(!pulled.is_full());
+    /// An item's `op_id`, and its `o` or the code it is answered with.
+    type Read<'a> = (Option<[u8; 16]>, Result<&'a str, &'static str>);
+    let order: Vec<Read<'_>> = pulled
+        .in_order()
+        .map(|queued| {
+            (
+                queued.op_id,
+                queued
+                    .item
+                    .as_ref()
+                    .map(ApplyItem::o)
+                    .map_err(OpError::code),
+            )
+        })
+        .collect();
+    let revoke_id = Some(op_id("queue-revoke"));
+    let relay_id = Some(op_id("queue-relay"));
+    assert_eq!(
+        order,
+        [
+            (revoke_id, Ok(revoke.o.as_str())),
+            (revoke_id, Err("malformed")),
+            // `o` is read later, as `devices.apply` reads it; no op_id in it.
+            (None, Ok("{\"op_id\":7}")),
+            (None, Err("malformed")),
+            (relay_id, Ok(relay.as_str())),
+            // The relay's items carry no signature.
+            (relay_id, Err("malformed")),
+            (None, Err("malformed")),
+        ]
+    );
+    assert_eq!(op_id_of(&revoke.o), revoke_id);
+    assert_eq!(op_id_of("{\"op_id\":\"short\"}"), None);
+    assert_eq!(op_id_of("not JSON"), None);
+    // Written back, only the readable items, as sent.
+    assert_eq!(
+        PulledOps::from_json(&pulled.to_json()).unwrap().len(),
+        3,
+        "{}",
+        pulled.to_json()
+    );
+
+    // A newer portal's extra keys are ignored; anything else about the
+    // answer's shape refuses it whole.
+    let mut extra = pull_answer(vec![], vec![]);
+    extra["next"] = json!(true);
+    assert!(PulledOps::from_json(&extra).unwrap().is_empty());
+    let full: Vec<Value> = (0..MAX_PULLED_OPS).map(|_| json!({ "o": relay })).collect();
+    assert!(PulledOps::from_json(&pull_answer(vec![], full.clone()))
+        .unwrap()
+        .is_full());
+    assert!(PulledOps::from_json(&pull_answer(full.clone(), vec![]))
+        .unwrap()
+        .is_full());
+    let mut too_many = full;
+    too_many.push(json!({ "o": relay }));
+    for bad in [
+        pull_answer(too_many.clone(), vec![]),
+        pull_answer(vec![], too_many),
+        json!({"signed": []}),
+        json!({"relay": []}),
+        json!({"signed": {}, "relay": []}),
+        json!([]),
+        Value::Null,
+    ] {
+        assert_eq!(PulledOps::from_json(&bad), Err(OpError::Malformed), "{bad}");
+    }
+}
+
+/// An `o` longer than [`MAX_OP_BYTES`] names no `op_id`: it is refused by
+/// its length before it is parsed, even when it is valid JSON with a
+/// readable `op_id` (one at the limit is still read). Pulled, such an item
+/// is kept to be answered `malformed`, without an `op_id`.
+#[test]
+fn an_oversized_o_is_not_parsed_for_its_op_id() {
+    use super::queue::{op_id_of, PulledOps};
+    let id = wire::b64(&[5; 16]);
+    let text = |len: usize| {
+        let head = format!("{{\"op_id\":\"{id}\",\"pad\":\"");
+        format!("{head}{}\"}}", "x".repeat(len - head.len() - 2))
+    };
+    let at_limit = text(MAX_OP_BYTES);
+    assert_eq!(at_limit.len(), MAX_OP_BYTES);
+    assert_eq!(op_id_of(&at_limit), Some([5; 16]));
+    let over = text(MAX_OP_BYTES + 1);
+    assert_eq!(over.len(), MAX_OP_BYTES + 1);
+    assert!(serde_json::from_str::<Value>(&over).is_ok());
+    assert_eq!(op_id_of(&over), None);
+    assert_eq!(op_id_of(&"[".repeat(4 * MAX_OP_BYTES)), None);
+
+    let pulled = PulledOps::from_json(&pull_answer(
+        vec![json!({"o": over, "sig": wire::b64(&[0; 64])})],
+        vec![json!({ "o": over })],
+    ))
+    .unwrap();
+    assert_eq!(pulled.len(), 2);
+    assert!(pulled.in_order().all(|queued| queued.op_id.is_none()));
+    assert_eq!(Operation::parse(&over), Err(OpError::Malformed));
+}
+
+#[test]
+fn results_are_sent_as_the_portal_reads_them() {
+    use super::queue::{is_result_code, results_from_json, results_json, MAX_RESULTS};
+    let results = vec![
+        OpResult {
+            op_id: Some([3; 16]),
+            result: "accept".into(),
+        },
+        OpResult {
+            op_id: None,
+            result: "malformed".into(),
+        },
+    ];
+    let value = results_json(&results).unwrap();
+    assert_eq!(
+        value,
+        json!([
+            {"op_id": wire::b64(&[3; 16]), "result": "accept"},
+            {"op_id": null, "result": "malformed"},
+        ])
+    );
+    assert_eq!(value[0]["op_id"].as_str().unwrap().len(), 22);
+    assert_eq!(results_from_json(&value).unwrap(), results);
+
+    // Every answer the rules give is a code the portal takes.
+    let errors = [
+        OpError::Malformed,
+        OpError::DuplicateKey,
+        OpError::Version,
+        OpError::WrongNode,
+        OpError::WrongNodeKey,
+        OpError::WrongTenant,
+        OpError::WrongList,
+        OpError::InvalidId,
+        OpError::Reserved,
+        OpError::BadSignature,
+        OpError::BadKey,
+        OpError::ReplayedOp,
+        OpError::Expired,
+        OpError::Lifetime,
+        OpError::SignerNotApproved,
+        OpError::NotAllowed,
+        OpError::RaisesOwnRole,
+        OpError::Tombstoned,
+        OpError::AlreadyActive,
+        OpError::UnknownDevice,
+        OpError::InvalidTarget,
+        OpError::Label,
+        OpError::UserCap,
+        OpError::RecorderCap,
+        OpError::LogFull,
+        OpError::WrongOrigin,
+        OpError::FutureIat,
+    ];
+    let longest = "x".repeat(64);
+    let mut codes: Vec<&str> = errors.iter().map(OpError::code).collect();
+    codes.extend([
+        "accept",
+        "no_change",
+        "stale",
+        "store_failed",
+        "unavailable",
+        "no_randomness",
+        "a",
+        &longest,
+    ]);
+    for code in codes {
+        assert!(is_result_code(code), "{code}");
+    }
+    let too_long = "x".repeat(65);
+    for code in ["", "Accept", "1st", "no-change", "_x", "é", &too_long] {
+        assert!(!is_result_code(code), "{code}");
+        let bad = [OpResult {
+            op_id: None,
+            result: code.to_owned(),
+        }];
+        assert_eq!(results_json(&bad), None, "{code}");
+    }
+    assert_eq!(results_json(&[]), None);
+    let most = vec![results[0].clone(); MAX_RESULTS];
+    assert!(results_json(&most).is_some());
+    let too_many = vec![results[0].clone(); MAX_RESULTS + 1];
+    assert_eq!(results_json(&too_many), None);
+}
