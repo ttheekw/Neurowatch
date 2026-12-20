@@ -5,7 +5,9 @@ Changes apply at once on the recorder (each on a worker thread): there is
 nothing to save at the end. Recorders that offer directory sign-in (LDAP or
 Active Directory) get a second page for its settings
 (``dialogs.directory_panel``); the users list then also shows the directory
-users who signed in here.
+users who signed in here. Likewise recorders that offer single sign-on
+(OpenID Connect) get a page for it (``dialogs.oidc_panel``), and list its
+users.
 """
 
 from __future__ import annotations
@@ -76,6 +78,16 @@ def is_directory_user(user: dict[str, Any]) -> bool:
     return user.get("source") == "directory"
 
 
+def is_oidc_user(user: dict[str, Any]) -> bool:
+    return user.get("source") == "oidc"
+
+
+def is_external_user(user: dict[str, Any]) -> bool:
+    """A user whose role comes from their groups elsewhere (a directory or a
+    single sign-on provider), not from this recorder."""
+    return is_directory_user(user) or is_oidc_user(user)
+
+
 def user_summary(user: dict[str, Any], cameras: dict[str, str]) -> str:
     role = ROLE_NAMES.get(str(user.get("role")), str(user.get("role")))
     allowed = user.get("cameras") or []
@@ -83,6 +95,8 @@ def user_summary(user: dict[str, Any], cameras: dict[str, str]) -> str:
     summary = f"{user.get('username', '')} · {role} · {where}"
     if is_directory_user(user):
         summary = f"{summary} · from the directory"
+    elif is_oidc_user(user):
+        summary = f"{summary} · single sign-on"
     return f"{summary} · Two-step on" if user.get("two_step") else summary
 
 
@@ -297,6 +311,11 @@ class UsersDialog(QDialog):
         self.directory = DirectoryPanel(cameras, self._calls.run)
         # Shown once the recorder says it offers directory sign-in.
         self._directory_tab = -1
+        from neurowatch.dialogs.oidc_panel import OidcPanel
+
+        self.oidc = OidcPanel(cameras, self._calls.run)
+        # Shown once the recorder says it offers single sign-on.
+        self._oidc_tab = -1
         intro = QLabel(
             "Accounts decide who may use NeuroWatch on this recorder and what they may do. "
             "They protect the app and its connection; whoever controls this computer's "
@@ -359,6 +378,10 @@ class UsersDialog(QDialog):
             for u in result.get("directory_users", [])
             if isinstance(u, dict)
         ]
+        # Single sign-on users who signed in here (newer recorders).
+        self._users += [
+            {**u, "source": "oidc"} for u in result.get("oidc_users", []) if isinstance(u, dict)
+        ]
         directory = result.get("directory")
         if isinstance(directory, dict):
             if self._directory_tab < 0:
@@ -366,6 +389,11 @@ class UsersDialog(QDialog):
                     self.directory, "Directory (LDAP / Active Directory)"
                 )
             self.directory.load(directory)
+        oidc = result.get("oidc")
+        if isinstance(oidc, dict):
+            if self._oidc_tab < 0:
+                self._oidc_tab = self.tabs.addTab(self.oidc, "Single sign-on (OIDC)")
+            self.oidc.load(oidc)
         self._enabled = bool(result.get("enabled"))
         self.require.setChecked(self._enabled)
         names = dict(self._cameras)
@@ -379,11 +407,12 @@ class UsersDialog(QDialog):
     def _sync(self) -> None:
         has = 0 <= self.users.currentRow() < len(self._users)
         row = self.users.currentRow()
-        # A directory user's role and cameras come from their groups.
-        self.edit.setEnabled(has and not is_directory_user(self._users[row]))
+        # A directory or single sign-on user's role and cameras come from
+        # their groups.
+        self.edit.setEnabled(has and not is_external_user(self._users[row]))
         self.remove.setEnabled(has)
         self.reset_two_step.setEnabled(has and bool(self._users[row].get("two_step")))
-        has_admin = any(u.get("role") == "admin" and not is_directory_user(u) for u in self._users)
+        has_admin = any(u.get("role") == "admin" and not is_external_user(u) for u in self._users)
         self.require.setEnabled(self._enabled or has_admin)
         self.require.setToolTip("" if has_admin else "Add an admin account first")
 
@@ -426,7 +455,7 @@ class UsersDialog(QDialog):
 
     def _edit(self) -> None:
         row = self.users.currentRow()
-        if not 0 <= row < len(self._users) or is_directory_user(self._users[row]):
+        if not 0 <= row < len(self._users) or is_external_user(self._users[row]):
             return
         dialog = UserDialog(self._endpoint, self._cameras, self._users[row], self)
         if run_dialog(dialog) and dialog.saved is not None:
@@ -440,18 +469,25 @@ class UsersDialog(QDialog):
         from neurowatch.dialogs.confirm import confirm_action
 
         name = str(self._users[row].get("username"))
+        if is_directory_user(self._users[row]):
+            informative = (
+                "They are signed out at once. They can sign in again with their directory "
+                "account while their groups allow it; their two-step sign-in here is removed."
+            )
+        elif is_oidc_user(self._users[row]):
+            informative = (
+                "They are signed out at once. They can sign in again with single sign-on "
+                "while their groups allow it; their two-step sign-in here is removed."
+            )
+        else:
+            informative = "They are signed out at once."
         if not confirm_action(
             self,
             "Remove user",
             f"Remove {name}?",
             confirm_text="Remove User",
             destructive=True,
-            informative_text=(
-                "They are signed out at once. They can sign in again with their directory "
-                "account while their groups allow it; their two-step sign-in here is removed."
-                if is_directory_user(self._users[row])
-                else "They are signed out at once."
-            ),
+            informative_text=informative,
         ):
             return
 

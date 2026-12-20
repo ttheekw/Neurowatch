@@ -1757,6 +1757,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn single_sign_on_methods_are_not_allowed_from_the_portal() {
+        let (remote, state, path) = remote("oidc");
+        let mut answers = Vec::new();
+        for (method, params) in [
+            ("auth.oidc_begin", json!({})),
+            ("auth.oidc_poll", json!({"flow_id": "x"})),
+            ("auth.oidc_cancel", json!({"flow_id": "x"})),
+            ("accounts.oidc.get", json!({})),
+            (
+                "accounts.oidc.set",
+                json!({"oidc": {"enabled": true, "issuer": "https://idp.example.com",
+                    "client_secret": "portal-secret"}}),
+            ),
+            (
+                "accounts.oidc.test",
+                json!({"oidc": {"issuer": "https://idp.example.com"}}),
+            ),
+            ("accounts.remove_user", json!({"username": "oidc:ann"})),
+        ] {
+            let outcome = remote.execute_from_portal(method, &params, &owner()).await;
+            answers.push((method, outcome));
+        }
+        let unchanged = state.read().await.config.accounts.oidc.is_default();
+        done(&state, &path).await;
+        assert!(unchanged, "the single sign-on settings were not touched");
+        for (method, outcome) in answers {
+            let error = outcome.err().unwrap_or_default();
+            assert!(
+                error.contains("not allowed from the web portal"),
+                "{method}: {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn pictures_come_several_at_a_time_and_plugin_status_only_for_managers() {
         use crate::events::NewEvent;
         use nw_core::event::{EventKind, EventSource};

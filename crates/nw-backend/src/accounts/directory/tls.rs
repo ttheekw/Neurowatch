@@ -101,13 +101,19 @@ impl Endpoint {
 /// Why the certificate settings cannot be used, or `Ok` (the CA file is not
 /// read here).
 pub fn check_trust(config: &DirectoryConfig) -> Result<(), String> {
-    if !config.ca_file.trim().is_empty() && !config.fingerprint.trim().is_empty() {
+    check_trust_of(&config.ca_file, &config.fingerprint)
+}
+
+/// [`check_trust`] for any connection with a CA file and a fingerprint
+/// (also single sign-on's, `crate::accounts::oidc`).
+pub fn check_trust_of(ca_file: &str, fingerprint: &str) -> Result<(), String> {
+    if !ca_file.trim().is_empty() && !fingerprint.trim().is_empty() {
         return Err(
             "Choose either a CA certificate file or a certificate fingerprint, not both".into(),
         );
     }
-    if !config.fingerprint.trim().is_empty()
-        && crate::camera_tls::normalize_fingerprint(&config.fingerprint).is_none()
+    if !fingerprint.trim().is_empty()
+        && crate::camera_tls::normalize_fingerprint(fingerprint).is_none()
     {
         return Err("The certificate fingerprint is not a SHA-256 (64 hex digits)".into());
     }
@@ -117,12 +123,19 @@ pub fn check_trust(config: &DirectoryConfig) -> Result<(), String> {
 /// The rustls settings for `config`. Reads the CA file: call off the async
 /// workers.
 pub fn client_config(config: &DirectoryConfig) -> Result<rustls::ClientConfig, String> {
-    check_trust(config)?;
+    client_config_of(&config.ca_file, &config.fingerprint)
+}
+
+/// [`client_config`] for any connection: the public certificate
+/// authorities, only those in `ca_file`, or only the certificate whose
+/// SHA-256 is `fingerprint`.
+pub fn client_config_of(ca_file: &str, fingerprint: &str) -> Result<rustls::ClientConfig, String> {
+    check_trust_of(ca_file, fingerprint)?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .map_err(|_| "TLS could not be set up".to_owned())?;
-    let fingerprint = config.fingerprint.trim();
+    let fingerprint = fingerprint.trim();
     if !fingerprint.is_empty() {
         let pinned = crate::mqtt::tls::PinnedCertificate::new(fingerprint, provider)?;
         return Ok(builder
@@ -130,7 +143,7 @@ pub fn client_config(config: &DirectoryConfig) -> Result<rustls::ClientConfig, S
             .with_custom_certificate_verifier(Arc::new(pinned))
             .with_no_client_auth());
     }
-    let ca_file = config.ca_file.trim();
+    let ca_file = ca_file.trim();
     let roots = if ca_file.is_empty() {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -144,38 +157,45 @@ pub fn client_config(config: &DirectoryConfig) -> Result<rustls::ClientConfig, S
 /// A refused server certificate in words an admin can act on, if `error`
 /// is one.
 pub fn describe(error: &std::io::Error) -> Option<String> {
-    let rustls::Error::InvalidCertificate(problem) =
-        error.get_ref()?.downcast_ref::<rustls::Error>()?
-    else {
+    certificate_problem(
+        error.get_ref()?.downcast_ref::<rustls::Error>()?,
+        "The directory server's",
+    )
+}
+
+/// A refused certificate in words an admin can act on, if `error` is one;
+/// `whose` begins the sentence ("The directory server's").
+pub fn certificate_problem(error: &rustls::Error, whose: &str) -> Option<String> {
+    let rustls::Error::InvalidCertificate(problem) = error else {
         return None;
     };
     let text = match problem {
         CertificateError::UnknownIssuer | CertificateError::BadSignature => {
-            "The directory server's certificate is not signed by a trusted certificate \
-             authority. Choose its CA certificate file, or enter its certificate fingerprint"
+            "certificate is not signed by a trusted certificate authority. Choose its CA \
+             certificate file, or enter its certificate fingerprint"
         }
         CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => {
-            "The directory server's certificate does not name the address entered. Enter the \
-             name it has, or its certificate fingerprint"
+            "certificate does not name the address entered. Enter the name it has, or its \
+             certificate fingerprint"
         }
         CertificateError::Expired | CertificateError::ExpiredContext { .. } => {
-            "The directory server's certificate has expired"
+            "certificate has expired"
         }
         CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. } => {
-            "The directory server's certificate is not valid yet (check this computer's clock)"
+            "certificate is not valid yet (check this computer's clock)"
         }
         CertificateError::Other(other)
             if other.to_string() == crate::mqtt::tls::FINGERPRINT_MISMATCH =>
         {
-            "The directory server's certificate does not match the fingerprint entered"
+            "certificate does not match the fingerprint entered"
         }
         CertificateError::Other(other) if format!("{other:?}").contains("CaUsedAsEndEntity") => {
-            "The directory server's certificate is self-signed (marked as a certificate \
-             authority). Enter its certificate fingerprint instead"
+            "certificate is self-signed (marked as a certificate authority). Enter its \
+             certificate fingerprint instead"
         }
-        _ => "The directory server's certificate was refused",
+        _ => "certificate was refused",
     };
-    Some(text.to_owned())
+    Some(format!("{whose} {text}"))
 }
 
 #[cfg(test)]

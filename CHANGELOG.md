@@ -19,6 +19,27 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   checklist there too.
 - Packages for Chocolatey, the Snap Store, Flathub and the TrueNAS apps catalog
   are ready in `packaging/`. They are not in those stores yet.
+- **Single sign-on with OpenID Connect.** People can sign in to the desktop
+  app in their web browser with their organization's identity provider, such
+  as Microsoft Entra ID, Okta, Keycloak or Google: **Sign in with** the
+  provider on the sign-in card opens the provider's page, and the card goes
+  on by itself when they are done (or **Cancel** stops it). Their groups (a
+  configurable claim, from the ID token or UserInfo) decide their role and
+  cameras, the highest role winning; users in no mapped group are refused.
+  Set it up on the new **Single sign-on (OIDC)** page of **≡ → Users &
+  Permissions…**, with **Test Connection** to read the provider's settings and
+  keys. It is off by default. The sign-in uses the authorization code flow
+  with PKCE and a `127.0.0.1` redirect; every ID token's signature, issuer,
+  audience, nonce and times are checked; the provider is reached over HTTPS
+  only, with an optional CA certificate or certificate fingerprint; a client
+  secret is stored encrypted and never shown again; and tokens are kept in
+  memory only. When the provider shows its own MFA, NeuroWatch's two-step
+  code is not asked (unless you choose otherwise). Signed-in users are checked
+  with the provider again every 15 minutes: revoked or no longer mapped users
+  are signed out, and role changes apply to open sessions. Local accounts keep
+  working beside it, and at least one local admin is required. Sign-ins,
+  settings changes and ended sessions are in the audit log. See
+  [Single sign-on](docs/oidc-sign-in.md).
 - **Sign in with LDAP or Active Directory.** People can sign in to the
   desktop app with their organization's directory account; their directory
   groups decide their role (viewer, operator or admin) and cameras, the

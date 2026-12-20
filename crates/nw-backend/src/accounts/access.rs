@@ -26,6 +26,10 @@ pub fn open(method: &str) -> bool {
             | "auth.login_code"
             | "auth.logout"
             | "auth.status"
+            // Single sign-on: start, follow and cancel a browser sign-in.
+            | "auth.oidc_begin"
+            | "auth.oidc_poll"
+            | "auth.oidc_cancel"
             | "camera.status_all"
             | "recording.status_all"
             | "stats.get_performance"
@@ -412,6 +416,21 @@ mod tests {
         ] {
             assert!(!open(method), "{method}");
             assert_eq!(required_role(method), Role::Admin, "{method}");
+        }
+    }
+
+    #[test]
+    fn a_single_sign_on_is_open_and_its_settings_need_an_admin() {
+        for sign_in in ["auth.oidc_begin", "auth.oidc_poll", "auth.oidc_cancel"] {
+            assert!(open(sign_in), "{sign_in}");
+        }
+        for settings in [
+            "accounts.oidc.get",
+            "accounts.oidc.set",
+            "accounts.oidc.test",
+        ] {
+            assert!(!open(settings), "{settings}");
+            assert_eq!(required_role(settings), Role::Admin, "{settings}");
         }
     }
 

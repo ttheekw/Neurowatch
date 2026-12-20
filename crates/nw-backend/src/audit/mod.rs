@@ -181,6 +181,10 @@ pub enum Action {
     DirectorySettingsChanged,
     /// A directory user's sessions were ended by a re-check.
     DirectorySessionRevoked,
+    /// Single sign-on settings were changed (never the client secret).
+    OidcSettingsChanged,
+    /// A single sign-on user's sessions were ended by a re-check.
+    OidcSessionRevoked,
 }
 
 impl Action {
@@ -210,6 +214,8 @@ impl Action {
         Self::AssistantRequest,
         Self::DirectorySettingsChanged,
         Self::DirectorySessionRevoked,
+        Self::OidcSettingsChanged,
+        Self::OidcSessionRevoked,
     ];
 
     /// The stable code stored and shown for this action.
@@ -240,6 +246,8 @@ impl Action {
             Self::AssistantRequest => "assistant_request",
             Self::DirectorySettingsChanged => "directory_settings_changed",
             Self::DirectorySessionRevoked => "directory_session_revoked",
+            Self::OidcSettingsChanged => "oidc_settings_changed",
+            Self::OidcSessionRevoked => "oidc_session_revoked",
         }
     }
 
@@ -478,6 +486,8 @@ mod tests {
                 "assistant_request",
                 "directory_settings_changed",
                 "directory_session_revoked",
+                "oidc_settings_changed",
+                "oidc_session_revoked",
             ]
         );
         for action in Action::ALL {

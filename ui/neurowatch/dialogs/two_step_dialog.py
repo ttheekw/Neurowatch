@@ -7,6 +7,10 @@ authenticator app, then a code from that app (``auth.two_step_confirm``),
 which shows the recovery codes once. Nothing is on until that code is
 right. The dialog keeps no copy of the secret or the codes once closed.
 
+A single sign-on user has no password on the recorder: the dialog asks none,
+and the recorder instead wants their sign-in to be recent (it says so when it
+is not).
+
 The dialog does not close while a request is under way (its answer may be
 the recovery codes), nor on the recovery codes until they are marked as
 stored. Should it close anyway, a late answer is dropped.
@@ -157,6 +161,8 @@ class TwoStepDialog(QDialog):
         user = auth.current_user() or {}
         self._username = str(user.get("username", ""))
         self._codes_left = user.get("recovery_codes_left")
+        #: Single sign-on: no password here to give.
+        self._no_password = user.get("source") == "oidc"
         self.setWindowTitle("Two-Step Sign-In")
         self.setMinimumWidth(520)
         apply_dialog_theme(self)
@@ -220,6 +226,7 @@ class TwoStepDialog(QDialog):
         self.begin_password.setAccessibleName("Your password")
         self.begin_password.returnPressed.connect(self._begin)
         form.addRow("Your password", self.begin_password)
+        form.setRowVisible(self.begin_password, not self._no_password)
         box.addLayout(form)
         row = QHBoxLayout()
         row.addStretch(1)
@@ -364,6 +371,7 @@ class TwoStepDialog(QDialog):
         self.disable_code.setMaxLength(32)
         self.disable_code.returnPressed.connect(self._disable)
         form.addRow("Your password", self.disable_password)
+        form.setRowVisible(self.disable_password, not self._no_password)
         form.addRow("Code or recovery code", self.disable_code)
         box.addLayout(form)
         row = QHBoxLayout()
@@ -439,6 +447,10 @@ class TwoStepDialog(QDialog):
         self._update_close()
 
     def _begin(self) -> None:
+        if self._no_password:
+            self.turn_on.setEnabled(False)
+            self._call("auth.two_step_begin", {}, self._begun)
+            return
         if not self.begin_password.text():
             self._fail("Enter your password.")
             return
@@ -517,18 +529,19 @@ class TwoStepDialog(QDialog):
         self._show(self.on_page)
 
     def _disable(self) -> None:
-        if not self.disable_password.text() or not self.disable_code.text().strip():
-            self._fail("Enter your password and a code from your app or a recovery code.")
-            return
+        code = self.disable_code.text().strip()
+        if self._no_password:
+            if not code:
+                self._fail("Enter a code from your app or a recovery code.")
+                return
+            params = {"code": code}
+        else:
+            if not self.disable_password.text() or not code:
+                self._fail("Enter your password and a code from your app or a recovery code.")
+                return
+            params = {"password": self.disable_password.text(), "code": code}
         self.disable.setEnabled(False)
-        self._call(
-            "auth.two_step_disable",
-            {
-                "password": self.disable_password.text(),
-                "code": self.disable_code.text().strip(),
-            },
-            self._disabled,
-        )
+        self._call("auth.two_step_disable", params, self._disabled)
 
     def _disabled(self, result: object) -> None:
         self.disable.setEnabled(True)

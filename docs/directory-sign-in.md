@@ -9,6 +9,10 @@ Directory sign-in works in the desktop app (on this computer, or connecting to
 a recorder over the network). The NeuroWatch Cloud web portal keeps its own
 sign-in and cannot read or change these settings.
 
+To sign in through your organization's identity provider in the browser
+instead (Microsoft Entra ID, Okta, Keycloak, Google), see
+[Single sign-on (OpenID Connect)](oidc-sign-in.md). Both can be on together.
+
 ## Before you start
 
 - Turn on **Require sign-in on this recorder** in **≡ → Users & Permissions…**,

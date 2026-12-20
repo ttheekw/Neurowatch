@@ -147,6 +147,28 @@ fn accounts(caller: &Caller, before: &Value, after: &Value, out: &mut Vec<NewEnt
             ));
         }
     }
+    // Single sign-on users likewise.
+    let oidc_users = |config: &Value| -> Vec<String> {
+        config
+            .pointer("/accounts/oidc_users")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|user| Some(user.get("username")?.as_str()?.to_lowercase()))
+            .collect()
+    };
+    let remaining = oidc_users(after);
+    for name in oidc_users(before) {
+        if !remaining.contains(&name) {
+            out.push(NewEntry::new(
+                caller,
+                Action::UserDeleted,
+                name,
+                json!({ "source": "oidc" }),
+                true,
+            ));
+        }
+    }
     let enabled = |config: &Value| config.pointer("/accounts/enabled").and_then(Value::as_bool);
     let (was, now) = (
         enabled(before).unwrap_or(false),
@@ -670,6 +692,31 @@ mod tests {
             [("user_deleted", "directory:ann".to_owned())]
         );
         assert_eq!(entries[0].details, json!({"source": "directory"}));
+    }
+
+    #[test]
+    fn removing_a_single_sign_on_user_is_recorded() {
+        use crate::accounts::oidc::OidcUser;
+        use crate::accounts::Role;
+        let user = |name: &str| OidcUser {
+            username: format!("oidc:{name}"),
+            issuer: "https://idp.example.com".into(),
+            subject: format!("sub-{name}"),
+            display_name: String::new(),
+            email: String::new(),
+            role: Role::Viewer,
+            cameras: vec![],
+            two_step: None,
+        };
+        let mut before = AppConfig::default();
+        before.accounts.oidc_users = vec![user("ann"), user("bob")];
+        let mut after = before.clone();
+        after.accounts.oidc_users.remove(1);
+        let entries = entries(&caller(), &json_of(&before), &json_of(&after));
+        assert_eq!(summary(&entries), [("user_deleted", "oidc:bob".to_owned())]);
+        assert_eq!(entries[0].details, json!({"source": "oidc"}));
+        // Nothing about the subject or tokens.
+        assert!(!entries[0].details.to_string().contains("sub-"));
     }
 
     #[test]

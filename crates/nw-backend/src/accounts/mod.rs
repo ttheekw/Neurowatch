@@ -31,9 +31,14 @@
 //! Directory sign-in ([`directory`], LDAP and Active Directory) is off by
 //! default. Its users are named `directory:<name>` and kept apart from the
 //! local ones; local accounts always remain, at least one of them an admin.
+//!
+//! Single sign-on ([`oidc`], OpenID Connect) is off by default too. Its users
+//! are named `oidc:<name>`, bound to the provider's subject, and kept apart
+//! from local and directory users in the same way.
 
 pub mod access;
 pub mod directory;
+pub mod oidc;
 pub mod two_step;
 
 use std::collections::HashMap;
@@ -129,6 +134,12 @@ pub struct AccountsConfig {
     /// Directory users who signed in here (made at their first sign-in).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub directory_users: Vec<directory::DirectoryUser>,
+    /// Single sign-on (OpenID Connect); off by default.
+    #[serde(default, skip_serializing_if = "oidc::OidcConfig::is_default")]
+    pub oidc: oidc::OidcConfig,
+    /// Single sign-on users who signed in here (made at their first sign-in).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oidc_users: Vec<oidc::OidcUser>,
 }
 
 /// Where a signed-in user's account is.
@@ -140,6 +151,8 @@ pub enum Source {
     Local,
     /// A directory account (`accounts.directory_users`).
     Directory,
+    /// A single sign-on account (`accounts.oidc_users`).
+    Oidc,
 }
 
 /// A user as clients see them: never the password hash, and of two-step
@@ -280,19 +293,40 @@ impl AccountsConfig {
         self.enabled && self.directory.enabled
     }
 
-    /// The two-step sign-in of a local or directory user.
+    /// The single sign-on user named `name` (`oidc:…`).
+    pub fn oidc_user(&self, name: &str) -> Option<&oidc::OidcUser> {
+        self.oidc_users
+            .iter()
+            .find(|u| u.username.eq_ignore_ascii_case(name))
+    }
+
+    /// Whether single sign-on users can sign in now: single sign-on is on,
+    /// and so is sign-in itself.
+    pub fn oidc_active(&self) -> bool {
+        self.enabled && self.oidc.enabled
+    }
+
+    /// The two-step sign-in of a local, directory or single sign-on user.
     pub fn two_step_of(&self, name: &str) -> Option<&two_step::TwoStep> {
         if directory::is_directory_name(name) {
             self.directory_user(name)?.two_step.as_ref()
+        } else if oidc::is_oidc_name(name) {
+            self.oidc_user(name)?.two_step.as_ref()
         } else {
             self.user(name)?.two_step.as_ref()
         }
     }
 
-    /// Where a local or directory user's two-step sign-in is stored.
+    /// Where a local, directory or single sign-on user's two-step sign-in is
+    /// stored.
     pub fn two_step_slot(&mut self, name: &str) -> Option<&mut Option<two_step::TwoStep>> {
         if directory::is_directory_name(name) {
             self.directory_users
+                .iter_mut()
+                .find(|u| u.username.eq_ignore_ascii_case(name))
+                .map(|u| &mut u.two_step)
+        } else if oidc::is_oidc_name(name) {
+            self.oidc_users
                 .iter_mut()
                 .find(|u| u.username.eq_ignore_ascii_case(name))
                 .map(|u| &mut u.two_step)
@@ -330,7 +364,32 @@ impl AccountsConfig {
                     .into(),
             );
         }
+        // The same for single sign-on: the provider may be unreachable too.
+        if self.oidc.enabled && self.admins() == 0 {
+            return Err(
+                "single sign-on needs at least one local admin account, so an admin can \
+                        still sign in when the sign-in provider cannot be reached"
+                    .into(),
+            );
+        }
         self.directory.validate()?;
+        self.oidc.validate()?;
+        if self.oidc_users.len() > oidc::MAX_OIDC_USERS {
+            return Err(format!(
+                "at most {} single sign-on users",
+                oidc::MAX_OIDC_USERS
+            ));
+        }
+        if let Some(bad) = self
+            .oidc_users
+            .iter()
+            .find(|u| !oidc::is_oidc_name(&u.username))
+        {
+            return Err(format!(
+                "'{}' is not a single sign-on user name",
+                bad.username
+            ));
+        }
         if self.directory_users.len() > directory::MAX_DIRECTORY_USERS {
             return Err(format!(
                 "at most {} directory users",
@@ -359,14 +418,10 @@ pub struct Session {
 }
 
 impl Session {
-    /// Where the user's account is. Directory users' names have a `:`,
-    /// which local names never have.
+    /// Where the user's account is. Directory and single sign-on users'
+    /// names have a `:`, which local names never have.
     pub fn source(&self) -> Source {
-        if directory::is_directory_name(&self.username) {
-            Source::Directory
-        } else {
-            Source::Local
-        }
+        source_of(&self.username)
     }
 
     pub fn of(user: &LocalUser) -> Self {
@@ -375,6 +430,18 @@ impl Session {
             username: view.username,
             role: view.role,
             cameras: view.cameras,
+        }
+    }
+
+    pub fn of_oidc(user: &oidc::OidcUser) -> Self {
+        Self {
+            username: user.username.clone(),
+            role: user.role,
+            cameras: if user.role == Role::Admin {
+                Vec::new()
+            } else {
+                user.cameras.clone()
+            },
         }
     }
 
@@ -395,9 +462,23 @@ impl Session {
     }
 }
 
+/// Where a user named `name` keeps their account.
+pub fn source_of(name: &str) -> Source {
+    if directory::is_directory_name(name) {
+        Source::Directory
+    } else if oidc::is_oidc_name(name) {
+        Source::Oidc
+    } else {
+        Source::Local
+    }
+}
+
 struct Live {
     username: String,
     last_seen: Instant,
+    /// When the session began (single sign-on users set up two-step sign-in
+    /// only soon after signing in).
+    started: Instant,
     source: Source,
 }
 
@@ -507,6 +588,8 @@ pub struct Sessions {
     pending: Mutex<HashMap<String, Pending>>,
     enrolling: Mutex<HashMap<String, Enrol>>,
     directory_checks: Mutex<HashMap<String, DirectoryCheck>>,
+    /// Single sign-on users' re-checks and tokens (in memory only).
+    oidc_checks: Mutex<HashMap<String, oidc::Check>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -601,6 +684,7 @@ impl Sessions {
             Live {
                 username: user.username.clone(),
                 last_seen: Instant::now(),
+                started: Instant::now(),
                 source: Source::Local,
             },
         );
@@ -622,6 +706,7 @@ impl Sessions {
             Live {
                 username: user.username.clone(),
                 last_seen: now,
+                started: now,
                 source: Source::Directory,
             },
         );
@@ -674,6 +759,123 @@ impl Sessions {
         self.live()
             .retain(|_, live| live.source != Source::Directory);
         locked(&self.directory_checks).clear();
+    }
+
+    /// Keep `tokens` for single sign-on user `name`, who the provider just
+    /// allowed at `at` (before their session starts: a two-step code may
+    /// come first).
+    pub fn oidc_signed_in_with(&self, name: &str, tokens: oidc::Tokens, at: Instant) {
+        locked(&self.oidc_checks).insert(
+            name.to_lowercase(),
+            oidc::Check {
+                checked: at,
+                verified: at,
+                tokens: Some(tokens),
+                since: at,
+            },
+        );
+    }
+
+    /// A new session for a single sign-on user the provider just allowed
+    /// (their tokens kept by [`Self::oidc_signed_in_with`]).
+    pub fn start_oidc_session(&self, user: &oidc::OidcUser) -> Result<(String, Session), String> {
+        let token = random_bytes::<32>()
+            .map(|bytes| hex(&bytes))
+            .ok_or("could not start a session")?;
+        let now = Instant::now();
+        self.live().insert(
+            token.clone(),
+            Live {
+                username: user.username.clone(),
+                last_seen: now,
+                started: now,
+                source: Source::Oidc,
+            },
+        );
+        let mut checks = locked(&self.oidc_checks);
+        let check = checks
+            .entry(user.username.to_lowercase())
+            .or_insert_with(|| oidc::Check {
+                checked: now,
+                verified: now,
+                tokens: None,
+                since: now,
+            });
+        check.checked = now;
+        check.verified = now;
+        drop(checks);
+        tracing::info!(username = %user.username, role = user.role.label(), "Signed in with single sign-on");
+        Ok((token, Session::of_oidc(user)))
+    }
+
+    /// The provider confirmed `name` at `at`; `tokens` replace the kept ones
+    /// when given (a refresh).
+    pub fn oidc_verified(&self, name: &str, at: Instant, tokens: Option<oidc::Tokens>) {
+        if let Some(check) = locked(&self.oidc_checks).get_mut(&name.to_lowercase()) {
+            check.checked = at;
+            check.verified = at;
+            if tokens.is_some() {
+                check.tokens = tokens;
+            }
+        }
+    }
+
+    /// The provider could not be asked about `name` at `at`.
+    pub fn oidc_unchecked(&self, name: &str, at: Instant) {
+        if let Some(check) = locked(&self.oidc_checks).get_mut(&name.to_lowercase()) {
+            check.checked = at;
+        }
+    }
+
+    pub fn oidc_check(&self, name: &str) -> Option<oidc::Check> {
+        locked(&self.oidc_checks).get(&name.to_lowercase()).cloned()
+    }
+
+    /// Single sign-on users with a live session, once each. Kept tokens of
+    /// users without one are forgotten (after a two-step code's time).
+    pub fn oidc_signed_in(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .live()
+            .values()
+            .filter(|live| live.source == Source::Oidc)
+            .map(|live| live.username.to_lowercase())
+            .collect();
+        names.sort();
+        names.dedup();
+        locked(&self.oidc_checks)
+            .retain(|name, check| names.contains(name) || check.since.elapsed() < CHALLENGE_TTL);
+        names
+    }
+
+    /// End every single sign-on session (single sign-on turned off), and
+    /// forget their tokens.
+    pub fn end_oidc_sessions(&self) {
+        self.live().retain(|_, live| live.source != Source::Oidc);
+        locked(&self.oidc_checks).clear();
+    }
+
+    /// How long ago the session behind `token` began, if it is current.
+    pub fn session_age(&self, token: &str) -> Option<Duration> {
+        self.live().get(token).map(|live| live.started.elapsed())
+    }
+
+    /// Make every kept single sign-on check `by` older (tests).
+    #[cfg(test)]
+    pub fn age_oidc_checks_for_test(&self, by: Duration) {
+        let back = |at: Instant| at.checked_sub(by).unwrap_or(at);
+        for check in locked(&self.oidc_checks).values_mut() {
+            check.checked = back(check.checked);
+            check.verified = back(check.verified);
+            check.since = back(check.since);
+        }
+    }
+
+    /// Make every session `by` older (tests).
+    #[cfg(test)]
+    pub fn age_sessions_for_test(&self, by: Duration) {
+        for live in self.live().values_mut() {
+            live.started = live.started.checked_sub(by).unwrap_or(live.started);
+        }
     }
 
     /// Sign in a user without two-step sign-in; a new session token, or why
@@ -738,6 +940,13 @@ impl Sessions {
         self.challenge_for(&user.username, binding)
     }
 
+    /// A code-step challenge for a single sign-on user with two-step
+    /// sign-in (after the provider's sign-in).
+    pub fn start_oidc_challenge(&self, user: &oidc::OidcUser) -> Option<String> {
+        let binding = user.two_step.as_ref()?.secret.nonce.clone();
+        self.challenge_for(&user.username, binding)
+    }
+
     fn challenge_for(&self, username: &str, binding: String) -> Option<String> {
         let challenge = hex(&random_bytes::<32>()?);
         let name = username.to_lowercase();
@@ -768,6 +977,17 @@ impl Sessions {
             accounts
                 .directory_user(&entry.user)
                 .filter(|_| accounts.directory_active())
+                .filter(|u| {
+                    u.two_step
+                        .as_ref()
+                        .is_some_and(|t| t.secret.nonce == entry.password_salt)
+                })
+                .map(|u| u.username.clone())
+        } else if oidc::is_oidc_name(&entry.user) {
+            // Only while single sign-on is on, for the same enrolment.
+            accounts
+                .oidc_user(&entry.user)
+                .filter(|_| accounts.oidc_active())
                 .filter(|u| {
                     u.two_step
                         .as_ref()
@@ -845,6 +1065,12 @@ impl Sessions {
                 .directory_user(&entry.username)
                 .filter(|_| accounts.directory_active())
                 .map(Session::of_directory),
+            // Only while single sign-on is on, as last read from the
+            // provider.
+            Source::Oidc => accounts
+                .oidc_user(&entry.username)
+                .filter(|_| accounts.oidc_active())
+                .map(Session::of_oidc),
         };
         let Some(session) = session else {
             live.remove(token);
@@ -865,6 +1091,7 @@ impl Sessions {
             .retain(|_, live| !live.username.eq_ignore_ascii_case(username));
         self.end_two_step(username);
         locked(&self.directory_checks).remove(&username.to_lowercase());
+        locked(&self.oidc_checks).remove(&username.to_lowercase());
     }
 
     /// Make every pending challenge and enrolment out of date.
