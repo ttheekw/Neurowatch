@@ -11,6 +11,11 @@
 </p>
 
 <p align="center">
+  <img src="docs/images/app-live-and-playback.webp" width="100%" alt="The NeuroWatch window showing a live wall of cameras with a large parking lot tile and the camera list, and in front of it the Playback page playing four cameras in step above their recording timeline."><br>
+  <sub>Live view and Playback, on test cameras. Footage: MEVA (Kitware, IARPA), <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>.</sub>
+</p>
+
+<p align="center">
   <a href="https://neurowatch.app/downloads?version=latest&platform=windows&arch=x86_64&kind=installer"><img src="https://img.shields.io/badge/Download_for_Windows-10_%26_11,_64--bit-2563eb?style=for-the-badge" alt="Download NeuroWatch for Windows 10 and 11"></a>
   &nbsp;
   <a href="https://neurowatch.app/downloads?version=latest&platform=linux&arch=x86_64&kind=deb"><img src="https://img.shields.io/badge/Download_for_Ubuntu_%2F_Debian-.deb,_64--bit-E95420?style=for-the-badge" alt="Download NeuroWatch for Ubuntu and Debian"></a>
