@@ -1,0 +1,69 @@
+# NeuroWatch for Flathub (packaging/flathub/README.md).
+# It repackages the official .deb: the bundled GStreamer, WebRTC and Qt builds
+# are the ones every other NeuroWatch download carries.
+id: io.github.ttheekw.neurowatch
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+command: neurowatch
+finish-args:
+  # Cameras and NeuroWatch Cloud.
+  - --share=network
+  # The window.
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  # Listening to a camera, and talking through one.
+  - --socket=pulseaudio
+  # Decoding on the graphics card, and USB cameras (/dev/video*).
+  - --device=all
+  # The recorder keeps running after the window closes and hands it live
+  # pictures through shared memory: a window opened later must see the same.
+  - --allow=per-app-dev-shm
+  # Recordings: the default folder by its own path (the app does not follow a
+  # translated Videos folder), and drives chosen in Settings.
+  - --filesystem=~/Videos/neurowatch:create
+  - --filesystem=/media
+  - --filesystem=/run/media
+  - --filesystem=/mnt
+  # Flathub brings new versions: no notice to download one.
+  - --env=NW_UPDATE_CHECK=0
+  # The tray icon.
+  - --talk-name=org.kde.StatusNotifierWatcher
+modules:
+  - name: neurowatch
+    buildsystem: simple
+    build-options:
+      # Prebuilt programs: PyInstaller's carries its payload after the ELF data.
+      strip: false
+      no-debuginfo: true
+    build-commands:
+      - ar p neurowatch.deb "$(ar t neurowatch.deb | grep '^data.tar')" > data.tar
+      - tar -xf data.tar --no-same-owner
+      - mv opt/neurowatch /app/neurowatch
+      - install -d /app/bin
+      - ln -s ../neurowatch/neurowatch /app/bin/neurowatch
+      - >-
+        for size in 48x48 64x64 128x128 256x256; do
+        install -Dm644 "usr/share/icons/hicolor/$size/apps/neurowatch.png"
+        "/app/share/icons/hicolor/$size/apps/$FLATPAK_ID.png" || exit 1; done
+      - install -Dm644 usr/share/icons/hicolor/scalable/apps/neurowatch.svg "/app/share/icons/hicolor/scalable/apps/$FLATPAK_ID.svg"
+      - install -Dm644 usr/share/applications/neurowatch.desktop "/app/share/applications/$FLATPAK_ID.desktop"
+      - desktop-file-edit --set-icon="$FLATPAK_ID" "/app/share/applications/$FLATPAK_ID.desktop"
+      - install -Dm644 "usr/share/metainfo/$FLATPAK_ID.metainfo.xml" "/app/share/metainfo/$FLATPAK_ID.metainfo.xml"
+      - >-
+        sed -i -e "s|>neurowatch.desktop</launchable>|>$FLATPAK_ID.desktop</launchable>|"
+        -e "s|>neurowatch</icon>|>$FLATPAK_ID</icon>|"
+        "/app/share/metainfo/$FLATPAK_ID.metainfo.xml"
+      - install -Dm644 -t "/app/share/licenses/$FLATPAK_ID" usr/share/doc/neurowatch/LICENSE usr/share/doc/neurowatch/NOTICE
+    sources:
+      - type: file
+        only-arches: [x86_64]
+        url: https://github.com/ttheekw/Neurowatch/releases/download/v0.2.4/neurowatch_0.2.4-1_amd64.deb
+        sha256: e46571c4ed1fe4b920e09bf8a6fc459ba56d60217b16967e0ff2f55241602998
+        dest-filename: neurowatch.deb
+      - type: file
+        only-arches: [aarch64]
+        url: https://github.com/ttheekw/Neurowatch/releases/download/v0.2.4/neurowatch_0.2.4-1_arm64.deb
+        sha256: b5b87b284173e54a2c3046a3a22d89ffcd5a6d4dcc04c4c74996c426f2bfb145
+        dest-filename: neurowatch.deb

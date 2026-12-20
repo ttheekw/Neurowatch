@@ -120,6 +120,26 @@ there first). After a failure, fix the commit and tag a new one, or re-run the
 failed CI jobs and then the release. Manual runs (below) publish nothing and are
 not gated.
 
+## Stores
+
+| Store | Folder | What it carries |
+|---|---|---|
+| Chocolatey | `packaging/chocolatey/` | Downloads the Windows installer |
+| Snap Store | `packaging/snap/` | The .deb, strictly confined |
+| Flathub | `packaging/flathub/` | The .deb on the freedesktop runtime |
+| TrueNAS apps | `packaging/truenas/` | The headless Docker image |
+| Unraid | `packaging/unraid/` | The headless Docker image (`:latest`, nothing to update) |
+
+Each folder's README says how to build, try and submit it. Stores carry stable
+releases only. After publishing one, check its `SHA256SUMS` (above), then:
+
+```bash
+python3 scripts/update_store_packages.py X.Y.Z SHA256SUMS
+```
+
+It writes the version, download links and checksums into the first four.
+Commit that, then follow each README's submitting steps.
+
 ## First run without publishing
 
 Commit and push the packaging changes. In **Actions → Release → Run workflow**,

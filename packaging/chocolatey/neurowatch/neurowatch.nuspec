@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>neurowatch</id>
+    <version>0.2.4</version>
+    <packageSourceUrl>https://github.com/ttheekw/Neurowatch/tree/main/packaging/chocolatey</packageSourceUrl>
+    <owners>ttheekw</owners>
+    <title>NeuroWatch</title>
+    <authors>NeuroWatch Project</authors>
+    <projectUrl>https://neurowatch.app</projectUrl>
+    <iconUrl>https://cdn.jsdelivr.net/gh/ttheekw/Neurowatch@v0.2.4/scripts/installer/linux/icons/neurowatch-256.png</iconUrl>
+    <licenseUrl>https://github.com/ttheekw/Neurowatch/blob/main/LICENSE</licenseUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <projectSourceUrl>https://github.com/ttheekw/Neurowatch</projectSourceUrl>
+    <docsUrl>https://github.com/ttheekw/Neurowatch#readme</docsUrl>
+    <bugTrackerUrl>https://github.com/ttheekw/Neurowatch/issues</bugTrackerUrl>
+    <releaseNotes>https://github.com/ttheekw/Neurowatch/releases/tag/v0.2.4</releaseNotes>
+    <tags>neurowatch nvr cctv camera surveillance onvif rtsp video-recorder foss</tags>
+    <summary>Watch and record your security cameras</summary>
+    <description><![CDATA[
+NeuroWatch is a network video recorder for your computer. It shows your IP cameras on a live video wall, records them in the background, and lets you play back and export recordings.
+
+## Features
+
+- Live video wall with pages, layouts and extra windows
+- Finds ONVIF cameras on your network
+- Keeps recording in the background after the window closes
+- Playback with a timeline, and clip export to MP4
+- Free and open source
+
+## Notes
+
+- NeuroWatch installs for one Windows user: the one whose account runs `choco`. Run it from that user's own administrator prompt, not from another administrator's account.
+- An update stops the recorder while the files are replaced, then starts it again.
+- Uninstalling keeps your recordings and settings.
+]]></description>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

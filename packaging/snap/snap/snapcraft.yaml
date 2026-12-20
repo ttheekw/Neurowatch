@@ -1,0 +1,87 @@
+# NeuroWatch for the Snap Store (packaging/snap/README.md).
+# It repackages the official .deb, strictly confined.
+name: neurowatch
+title: NeuroWatch
+version: '0.2.4'
+summary: Watch and record your security cameras
+description: |
+  NeuroWatch is a network video recorder for your computer. It shows your IP
+  cameras on a live video wall, records them in the background, and lets you
+  play back and export recordings.
+
+  - Live video wall with pages, layouts and extra windows
+  - Finds ONVIF cameras on your network
+  - Keeps recording in the background after the window closes
+  - Playback with a timeline, and clip export to MP4
+  - Free and open source
+
+  Recordings go to Videos/neurowatch in your home folder. To record to another
+  drive: sudo snap connect neurowatch:removable-media. For USB cameras:
+  sudo snap connect neurowatch:camera.
+
+  NeuroWatch is provided as is, without any warranty.
+license: Apache-2.0
+website: https://neurowatch.app
+source-code: https://github.com/ttheekw/Neurowatch
+issues: https://github.com/ttheekw/Neurowatch/issues
+contact: https://github.com/ttheekw/Neurowatch/issues
+icon: snap/local/neurowatch.png
+
+# The Ubuntu release the Docker images run on.
+base: core24
+grade: stable
+confinement: strict
+compression: lzo
+
+platforms:
+  amd64:
+  arm64:
+
+apps:
+  neurowatch:
+    command: bin/neurowatch-snap
+    extensions: [gnome]
+    desktop: usr/share/applications/neurowatch.desktop
+    common-id: io.github.ttheekw.neurowatch
+    plugs:
+      - network
+      - network-bind
+      # Which network the cameras are searched on.
+      - network-observe
+      # Videos/neurowatch, and folders chosen in Settings.
+      - home
+      - removable-media
+      # Drives and their free space; processor and memory use.
+      - mount-observe
+      - system-observe
+      - hardware-observe
+      - audio-playback
+      - audio-record
+      # USB cameras.
+      - camera
+
+parts:
+  neurowatch:
+    plugin: nil
+    source:
+      - on amd64: https://github.com/ttheekw/Neurowatch/releases/download/v0.2.4/neurowatch_0.2.4-1_amd64.deb
+      - on arm64: https://github.com/ttheekw/Neurowatch/releases/download/v0.2.4/neurowatch_0.2.4-1_arm64.deb
+    source-type: deb
+    source-checksum:
+      - on amd64: sha256/e46571c4ed1fe4b920e09bf8a6fc459ba56d60217b16967e0ff2f55241602998
+      - on arm64: sha256/b5b87b284173e54a2c3046a3a22d89ffcd5a6d4dcc04c4c74996c426f2bfb145
+    build-attributes: [no-patchelf]
+    # Not in the GNOME runtime: the video output for X11 sessions.
+    stage-packages: [libxv1]
+    override-build: |
+      cp -a opt usr "$CRAFT_PART_INSTALL/"
+      rm -f "$CRAFT_PART_INSTALL/usr/bin/neurowatch"
+      sed -i 's|^Icon=.*|Icon=${SNAP}/usr/share/icons/hicolor/256x256/apps/neurowatch.png|' \
+        "$CRAFT_PART_INSTALL/usr/share/applications/neurowatch.desktop"
+
+  launcher:
+    plugin: dump
+    source: snap/local
+    organize:
+      neurowatch-snap: bin/neurowatch-snap
+    stage: [bin/neurowatch-snap]

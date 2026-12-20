@@ -34,6 +34,12 @@
   </description>
   <launchable type="desktop-id">neurowatch.desktop</launchable>
   <icon type="stock">neurowatch</icon>
+  <screenshots>
+    <screenshot type="default">
+      <caption>The live video wall</caption>
+      <image>https://raw.githubusercontent.com/ttheekw/Neurowatch/main/docs/images/store-video-wall.png</image>
+    </screenshot>
+  </screenshots>
   <url type="homepage">https://github.com/ttheekw/Neurowatch</url>
   <url type="bugtracker">https://github.com/ttheekw/Neurowatch/issues</url>
   <categories>

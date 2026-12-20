@@ -1,0 +1,34 @@
+{% set tpl = ix_lib.base.render.Render(values) %}
+
+{% set nvr = tpl.add_container(values.consts.neurowatch_container_name, "image") %}
+{% set perms = tpl.deps.perms(values.consts.perms_container_name) %}
+{% set owner = {"uid": values.run_as.user, "gid": values.run_as.group, "mode": "check"} %}
+
+{% do nvr.set_user(values.run_as.user, values.run_as.group) %}
+{# The image's own check: the recorder answers. #}
+{% do nvr.healthcheck.use_built_in() %}
+{# Time to finish the recording files when the app stops. #}
+{% do nvr.set_grace_period(30) %}
+{% do nvr.environment.add_user_envs(values.neurowatch.additional_envs) %}
+
+{% set mounts = [
+  (values.consts.data_path, values.storage.data),
+  (values.consts.recordings_path, values.storage.recordings),
+] %}
+{% for store in values.storage.additional_storage %}
+  {% do mounts.append((store.mount_path, store)) %}
+{% endfor %}
+{% for path, store in mounts %}
+  {% do nvr.add_storage(path, store) %}
+  {% do perms.add_or_skip_action(path, store, owner) %}
+{% endfor %}
+
+{% if perms.has_actions() %}
+  {% do perms.activate() %}
+  {% do nvr.depends.add_dependency(values.consts.perms_container_name, "service_completed_successfully") %}
+{% endif %}
+
+{% do tpl.notes.set_body(values.consts.notes_body) %}
+{% do tpl.notes.declare_risk("host_network") %}
+
+{{ tpl.render() | tojson }}

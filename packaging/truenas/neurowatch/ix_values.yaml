@@ -1,0 +1,18 @@
+images:
+  image:
+    repository: ghcr.io/ttheekw/neurowatch
+    tag: "0.2.4"
+  container_utils_image: {}
+
+consts:
+  neurowatch_container_name: neurowatch
+  perms_container_name: permissions
+  data_path: /data
+  recordings_path: /recordings
+  notes_body: |
+    This is the headless recorder. It has no web page of its own: add, watch and
+    manage cameras in NeuroWatch Cloud (https://neurowatch.app) after linking it.
+
+    To link it, get a code in NeuroWatch Cloud, open this app's shell and run:
+
+        neurowatch cloud link CODE --name "My TrueNAS"

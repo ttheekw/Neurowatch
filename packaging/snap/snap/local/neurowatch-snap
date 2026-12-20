@@ -1,0 +1,16 @@
+#!/bin/sh
+# Starts NeuroWatch inside the snap.
+set -e
+# snapd copies a snap's private home ($SNAP_USER_DATA) at every update:
+# recordings must not be in it, and a recorder still running must keep the
+# same settings. Recordings go to the real home folder, everything else to the
+# folder all versions of the snap share.
+export HOME="$SNAP_REAL_HOME"
+export XDG_CONFIG_HOME="$SNAP_USER_COMMON/config"
+export XDG_DATA_HOME="$SNAP_USER_COMMON/share"
+export XDG_STATE_HOME="$SNAP_USER_COMMON/state"
+export XDG_CACHE_HOME="$SNAP_USER_COMMON/cache"
+mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+# The store brings new versions: no notice to download one.
+export NW_UPDATE_CHECK=0
+exec "$SNAP/opt/neurowatch/neurowatch" "$@"
