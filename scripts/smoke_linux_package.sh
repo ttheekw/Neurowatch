@@ -13,6 +13,13 @@ case "${1:?expected deb, rpm or arch}" in
 esac
 # GStreamer itself must come entirely from our bundle.
 python3 /work/scripts/smoke_release.py /opt/neurowatch
+# The window must open with this system's own graphics driver.
+case "$1" in
+    deb) DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb libgl1-mesa-dri ;;
+    rpm) dnf install -y xorg-x11-server-Xvfb mesa-dri-drivers ;;
+    arch) pacman -S --noconfirm --needed xorg-server-xvfb mesa ;;
+esac
+bash /work/scripts/smoke_linux_window.sh /opt/neurowatch
 
 # An update says so and removes what the old version left behind (here the
 # same package again: the package manager runs its update scripts).

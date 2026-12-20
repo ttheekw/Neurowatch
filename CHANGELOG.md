@@ -7,6 +7,14 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Fixed: NeuroWatch did not open on newer Linux systems in an X11 session.**
+  On Ubuntu 24.04 and 26.04, Debian 13, Fedora and Arch with the Mesa graphics
+  drivers it stopped at start with "Could not initialize GLX", and in a Wayland
+  session its window ran without OpenGL. The packages brought older C++ and X11
+  libraries than those drivers need; NeuroWatch now uses the system's. Every
+  release is now checked by opening its window on each supported system.
+- **Fixed: the tray icon did not start with the window** on Linux systems without
+  their own copies of some libraries NeuroWatch brings.
 - **Floor plans: zoom, camera size and direction.** Zoom in on a plan with the
   mouse wheel, a pinch or its buttons, and drag it to move around. **Place
   cameras** has a **Camera size** for each plan, kept with the plan, so a large

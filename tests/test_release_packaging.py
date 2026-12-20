@@ -742,6 +742,35 @@ def test_linux_packages_announce_updates_and_remove_leftovers() -> None:
     assert "--reinstall" in smoke and "The update left old files behind" in smoke
 
 
+def test_the_packaged_app_starts_another_copy_of_itself_afresh() -> None:
+    """The window starts the tray after putting the system's library path back;
+    PyInstaller must then set the bundle's up again in the new process."""
+    entry = (ROOT / "scripts/entrypoints/neurowatch_ui.py").read_text()
+    reset = entry.index('os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"')
+    assert entry.index("\nrestore_host_environment()") < reset < entry.index("import main")
+    # The variable exists since PyInstaller 6.9.
+    linux = (ROOT / "scripts/package_release_linux.sh").read_text()
+    major, minor = re.search(r"pyinstaller==(\d+)\.(\d+)", linux).groups()
+    assert (int(major), int(minor)) >= (6, 9)
+
+
+def test_linux_window_uses_the_systems_cxx_and_x11_libraries() -> None:
+    # The build machine's older copies, loaded first, leave a newer system's
+    # Mesa without OpenGL and Qt aborts with "Could not initialize GLX".
+    linux = (ROOT / "scripts/package_release_linux.sh").read_text()
+    bundled = linux.index('"$BUNDLE_DIR/app/neurowatch-ui"\n')
+    removal = linux[bundled : linux.index("LAUNCH", bundled)]
+    removal = removal[removal.index("rm -f ") :]
+    for library in ("libstdc++.so.6", "libgcc_s.so.1", "libX11.so.6", "libX11-xcb.so.1"):
+        assert library in removal
+    # The release opens the window on every distribution it installs on.
+    smoke = (ROOT / "scripts/smoke_linux_package.sh").read_text()
+    assert "smoke_linux_window.sh /opt/neurowatch" in smoke
+    assert "GPU preview renderer" in (ROOT / "scripts/smoke_linux_window.sh").read_text()
+    surface = (ROOT / "ui/neurowatch/widgets/gpu_video_surface.py").read_text()
+    assert "GPU preview renderer" in surface, "the line the check waits for"
+
+
 @pytest.mark.skipif(shutil.which("sh") is None, reason="needs a POSIX shell")
 def test_linux_leftover_cleanup_removes_only_unlisted_program_files(tmp_path: Path) -> None:
     internal = tmp_path / "app/neurowatch-ui/_internal"

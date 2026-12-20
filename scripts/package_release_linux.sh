@@ -265,6 +265,11 @@ echo "[3/5] Packaging UI from pyproject.toml with PyInstaller"
     --collect-submodules neurowatch.cloud \
     "$ROOT/scripts/entrypoints/neurowatch_ui.py"
 cp -a "$WORK_DIR/pyinstaller-dist/neurowatch-ui" "$BUNDLE_DIR/app/neurowatch-ui"
+# The graphics driver (Mesa) is the system's, and a newer one needs its own
+# newer C++ and X11 libraries. With this build machine's older copies loaded
+# first it finds no OpenGL, and Qt aborts ("Could not initialize GLX"). Every
+# supported system has them: the recorder and Mesa itself already use them.
+rm -f "$BUNDLE_DIR/app/neurowatch-ui/_internal/"{libstdc++.so.6,libgcc_s.so.1,libX11.so.6,libX11-xcb.so.1}
 
 cat > "$BUNDLE_DIR/neurowatch" <<'LAUNCH'
 #!/usr/bin/env bash
