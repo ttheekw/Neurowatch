@@ -1,0 +1,36 @@
+app_version: 0.2.4
+capabilities: []
+categories:
+- security
+changelog_url: https://github.com/ttheekw/Neurowatch/releases
+date_added: '2026-12-20'
+description: Network video recorder for RTSP and ONVIF cameras, watched and managed in NeuroWatch Cloud.
+home: https://neurowatch.app
+host_mounts: []
+icon: https://media.sys.truenas.net/apps/neurowatch/icons/icon.png
+keywords:
+- camera
+- nvr
+- onvif
+- rtsp
+- surveillance
+lib_version: 2.3.24
+lib_version_hash: ''
+maintainers:
+- email: dev@truenas.com
+  name: truenas
+  url: https://www.truenas.com/
+name: neurowatch
+run_as_context:
+- description: Container [neurowatch] can run as any non-root user and group.
+  gid: 568
+  group_name: Host group is [apps]
+  uid: 568
+  user_name: Host user is [apps]
+screenshots: []
+sources:
+- https://github.com/ttheekw/Neurowatch
+- https://github.com/ttheekw/Neurowatch/pkgs/container/neurowatch
+title: NeuroWatch
+train: community
+version: 1.0.0

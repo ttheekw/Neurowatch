@@ -15,6 +15,8 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   release is now checked by opening its window on each supported system.
 - **Fixed: the tray icon did not start with the window** on Linux systems without
   their own copies of some libraries NeuroWatch brings.
+- Packages for Chocolatey, the Snap Store, Flathub and the TrueNAS apps catalog
+  are ready in `packaging/`. They are not in those stores yet.
 - **Floor plans: zoom, camera size and direction.** Zoom in on a plan with the
   mouse wheel, a pinch or its buttons, and drag it to move around. **Place
   cameras** has a **Camera size** for each plan, kept with the plan, so a large
