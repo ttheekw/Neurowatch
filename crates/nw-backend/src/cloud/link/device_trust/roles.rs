@@ -200,6 +200,7 @@ mod tests {
             tenant: "t".into(),
             role,
             kind,
+            mcp: None,
         };
         for method in manager_only {
             assert_eq!(

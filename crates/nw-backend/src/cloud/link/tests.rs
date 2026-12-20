@@ -5577,6 +5577,7 @@ fn a_managers_plugin_changes_reach_the_handler_as_the_listed_device_only() {
             tenant: TENANT.into(),
             role: Some(role),
             kind: device_trust::DeviceKind::Browser,
+            mcp: None,
         };
         for (method, p) in plugin_changes() {
             for requester in relay_requesters() {
