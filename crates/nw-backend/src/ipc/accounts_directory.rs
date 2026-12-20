@@ -141,6 +141,7 @@ fn audit_sign_in(
             let who = Caller {
                 actor: target.to_owned(),
                 source: caller.source.clone(),
+                label: None,
             };
             audit.record(NewEntry::new(&who, Action::SignInOk, target, details, true));
         }
@@ -148,6 +149,7 @@ fn audit_sign_in(
             let who = Caller {
                 actor: "unknown".into(),
                 source: caller.source.clone(),
+                label: None,
             };
             audit.record(NewEntry::new(
                 &who,
