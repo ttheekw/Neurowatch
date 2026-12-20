@@ -327,6 +327,34 @@ nothing.
   assistant's device id instead; the same checks apply and the audit log
   says **on this computer**.
 
+  **The AI assistant on this computer.** `neurowatch mcp` is such a
+  server: an AI app on the recorder's computer (an MCP client) starts it
+  and talks to it over standard input and output, and nothing it asks or
+  receives passes through NeuroWatch Cloud. It is off until a local
+  administrator turns it on, with `neurowatch mcp enable` or in
+  **Settings → Cloud → AI assistant on this computer**. That adds an
+  assistant device to the list (`cloud.devices.add_assistant`, for at most
+  30 days) with the policy chosen there: view (cameras, events and alert
+  rules) or manage (also renaming cameras and changing their recording,
+  searching for and adding cameras and changing alert rules), pictures only
+  when allowed, and every camera or some. Its key is made on that computer
+  and its private half is thrown away at once, so the device can be used
+  only through the protected local connection, never through the cloud.
+  The computer keeps only whether the server is on and the device's id,
+  name, policy and expiry, in `local-assistant.json` in the user's
+  NeuroWatch state folder, readable by its owner only. Turning it off
+  (`neurowatch mcp disable`) removes the device; renewing it replaces the
+  device with a new one. No browser or phone takes part, so the server
+  never sends a confirmation: removing a camera, making a camera record or
+  keep less, and removing, turning off or narrowing an alert rule are
+  refused (`confirmation_required`) and are done in the desktop app
+  instead. The list exists only while the recorder is
+  linked, so the AI assistant on this computer needs a linked recorder; on
+  an unlinked one it says so and does nothing. The protected local
+  connection is open to every program of the same user on that computer:
+  the policy limits what an AI app asks through this server, not what that
+  user's other programs can do.
+
   **The list belongs to the recorder.** It is kept in `neurowatch.db` as a
   hash chain of its changes, its latest position is also written to
   `cloud-node/devices.anchor`, and every answer carries a statement of it

@@ -17,6 +17,10 @@ NeuroWatch Cloud (``neurowatch.cloud.headless``)
 adds its status line, ``--link CODE --name NAME`` for ``--headless`` and the
 ``cloud`` commands (``status``, ``link``, ``unlink``, and the approved
 browsers and phones: ``pair``, ``devices``, ``revoke``, ``set-role``).
+``mcp`` is the local assistant server for AI apps on this computer (MCP over
+standard input and output, ``neurowatch.cloud.mcp_cli``) and its setup
+(``enable``, ``disable``, ``status``, ``policy``); the server writes nothing
+but its messages to standard output.
 
 This module must not import Qt, so it also runs on servers without a display.
 """
@@ -447,9 +451,11 @@ def _parser() -> argparse.ArgumentParser:
         "path", nargs="?", help="a folder on another drive, or 'off'; without it: the status"
     )
     from neurowatch.cloud import headless as cloud_cli  # it imports this module
+    from neurowatch.cloud import mcp_cli
 
     cloud_cli.add_monitor_arguments(watch)
     cloud_cli.add_commands(commands)
+    mcp_cli.add_commands(commands)
     return parser
 
 
@@ -668,6 +674,7 @@ def _unreachable(exc: Exception) -> str:
 
 def main(argv: list[str] | None = None, out: TextIO = sys.stdout) -> int:
     from neurowatch.cloud import headless as cloud_cli  # it imports this module
+    from neurowatch.cloud import mcp_cli
 
     args = _parser().parse_args(argv)
     # These commands report connection problems themselves, in plain words;
@@ -676,6 +683,10 @@ def main(argv: list[str] | None = None, out: TextIO = sys.stdout) -> int:
     rpc = client_rpc(args.endpoint)
     say = _Printer(out)
     try:
+        if args.command == "mcp":
+            # The server's standard output carries its messages only.
+            served = mcp_cli.run_command(args, rpc, say)
+            return int(served) if served is not None else 2
         if args.command == "monitor":
             say(NO_WARRANTY)
             if args.service:
