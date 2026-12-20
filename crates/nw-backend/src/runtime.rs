@@ -331,6 +331,11 @@ async fn run() -> anyhow::Result<()> {
             shutdown_tx.subscribe(),
         ));
         tokio::spawn(mqtt.run(Arc::clone(&state), hub, shutdown_tx.subscribe()));
+        // Signed-in directory users are looked up again now and then.
+        tokio::spawn(crate::accounts::directory::recheck::run(
+            Arc::clone(&state),
+            shutdown_tx.subscribe(),
+        ));
     }
     // Spawn a pipeline supervisor for each configured camera
     {

@@ -144,6 +144,16 @@ pub async fn before(
         }
         "auth.login" => {
             let st = state.read().await;
+            // Directory sign-ins are audited by the accounts handler, which
+            // knows why the directory refused one.
+            let route = crate::accounts::directory::route(
+                &st.config.accounts,
+                text(params, "auth_source"),
+                text(params, "username").unwrap_or_default(),
+            );
+            if route == Ok(crate::accounts::directory::Route::Directory) {
+                return None;
+            }
             let username = attempted_name(params);
             Some(Pending::SignIn {
                 enabled: st.config.accounts.enabled,
@@ -246,7 +256,17 @@ fn failure(method: &str, params: &Value, st: &AppState) -> (Action, String) {
             };
             (action, name)
         }
-        "accounts.remove_user" => (Action::UserDeleted, attempted_name(params)),
+        "accounts.remove_user" => {
+            let name = text(params, "username").map(str::trim).unwrap_or_default();
+            let directory = crate::accounts::directory::is_directory_name(name)
+                && crate::accounts::directory::valid_typed_name(name);
+            let target = if directory {
+                scrub_text(name)
+            } else {
+                attempted_name(params)
+            };
+            (Action::UserDeleted, target)
+        }
         "accounts.set_enabled" => (Action::SignInRequirementChanged, "accounts.enabled".into()),
         _ => (Action::SettingChanged, method.to_owned()),
     }

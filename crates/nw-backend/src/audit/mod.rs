@@ -177,6 +177,10 @@ pub enum Action {
     /// A request from a limited assistant device (`mcp:<device id>`),
     /// answered or refused.
     AssistantRequest,
+    /// Directory sign-in settings were changed (never the password).
+    DirectorySettingsChanged,
+    /// A directory user's sessions were ended by a re-check.
+    DirectorySessionRevoked,
 }
 
 impl Action {
@@ -204,6 +208,8 @@ impl Action {
         Self::DevicePolicyChanged,
         Self::DeviceRenewed,
         Self::AssistantRequest,
+        Self::DirectorySettingsChanged,
+        Self::DirectorySessionRevoked,
     ];
 
     /// The stable code stored and shown for this action.
@@ -232,6 +238,8 @@ impl Action {
             Self::DevicePolicyChanged => "device_policy_changed",
             Self::DeviceRenewed => "device_renewed",
             Self::AssistantRequest => "assistant_request",
+            Self::DirectorySettingsChanged => "directory_settings_changed",
+            Self::DirectorySessionRevoked => "directory_session_revoked",
         }
     }
 
@@ -468,6 +476,8 @@ mod tests {
                 "device_policy_changed",
                 "device_renewed",
                 "assistant_request",
+                "directory_settings_changed",
+                "directory_session_revoked",
             ]
         );
         for action in Action::ALL {

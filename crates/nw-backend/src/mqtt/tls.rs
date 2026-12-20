@@ -38,7 +38,7 @@ pub(super) const MAX_CA_FILE: u64 = 1024 * 1024;
 
 /// What the connection fails with when the broker presents another
 /// certificate than the one whose fingerprint was entered.
-pub(super) const FINGERPRINT_MISMATCH: &str =
+pub(crate) const FINGERPRINT_MISMATCH: &str =
     "the broker's certificate does not match the fingerprint entered";
 
 /// The fingerprint of the broker certificate a connection refused, as
@@ -199,7 +199,7 @@ pub(super) fn describe(error: &rumqttc::TlsError) -> Option<String> {
 }
 
 /// The certificates in the PEM file at `path`, as trust anchors.
-fn ca_file_roots(path: &Path) -> Result<RootCertStore, String> {
+pub(crate) fn ca_file_roots(path: &Path) -> Result<RootCertStore, String> {
     let unreadable = |reason: String| {
         format!(
             "Could not read the CA certificate file {}: {reason}",
@@ -240,14 +240,14 @@ fn ca_file_roots(path: &Path) -> Result<RootCertStore, String> {
 /// Accepts only the broker certificate with this SHA-256 (of its DER), and
 /// checks the handshake signature with that certificate's public key.
 #[derive(Debug)]
-pub(super) struct PinnedCertificate {
+pub(crate) struct PinnedCertificate {
     sha256: [u8; 32],
     provider: Arc<CryptoProvider>,
 }
 
 impl PinnedCertificate {
     /// `fingerprint` in any form `camera_tls::normalize_fingerprint` reads.
-    pub(super) fn new(fingerprint: &str, provider: Arc<CryptoProvider>) -> Result<Self, String> {
+    pub(crate) fn new(fingerprint: &str, provider: Arc<CryptoProvider>) -> Result<Self, String> {
         let invalid = || "The certificate fingerprint is not a SHA-256".to_owned();
         let normalized =
             crate::camera_tls::normalize_fingerprint(fingerprint).ok_or_else(invalid)?;

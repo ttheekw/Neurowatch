@@ -73,6 +73,8 @@ ACTION_LABELS = {
     "device_policy_changed": "Assistant policy changed",
     "device_renewed": "Assistant renewed",
     "assistant_request": "Assistant request",
+    "directory_settings_changed": "Directory settings changed",
+    "directory_session_revoked": "Directory session ended",
 }
 
 

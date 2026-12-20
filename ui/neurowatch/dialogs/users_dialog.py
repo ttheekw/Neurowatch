@@ -2,7 +2,10 @@
 whether it requires sign-in; and changing your own password.
 
 Changes apply at once on the recorder (each on a worker thread): there is
-nothing to save at the end.
+nothing to save at the end. Recorders that offer directory sign-in (LDAP or
+Active Directory) get a second page for its settings
+(``dialogs.directory_panel``); the users list then also shows the directory
+users who signed in here.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QPushButton,
     QRadioButton,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -68,11 +72,17 @@ class _Call(Worker):
             self.done.emit(exc)
 
 
+def is_directory_user(user: dict[str, Any]) -> bool:
+    return user.get("source") == "directory"
+
+
 def user_summary(user: dict[str, Any], cameras: dict[str, str]) -> str:
     role = ROLE_NAMES.get(str(user.get("role")), str(user.get("role")))
     allowed = user.get("cameras") or []
     where = ", ".join(cameras.get(c, c) for c in allowed) if allowed else "every camera"
     summary = f"{user.get('username', '')} · {role} · {where}"
+    if is_directory_user(user):
+        summary = f"{summary} · from the directory"
     return f"{summary} · Two-step on" if user.get("two_step") else summary
 
 
@@ -274,8 +284,19 @@ class UsersDialog(QDialog):
         self.setWindowTitle("Users & Permissions")
         self.setMinimumSize(560, 460)
         apply_dialog_theme(self)
-        layout = install_dialog_chrome(self, "Users & permissions", resizable=True)
+        outer = install_dialog_chrome(self, "Users & permissions", resizable=True)
+        outer.setSpacing(10)
+        self.tabs = QTabWidget()
+        outer.addWidget(self.tabs, 1)
+        accounts_page = QWidget()
+        layout = QVBoxLayout(accounts_page)
         layout.setSpacing(10)
+        self.tabs.addTab(accounts_page, "Accounts")
+        from neurowatch.dialogs.directory_panel import DirectoryPanel
+
+        self.directory = DirectoryPanel(cameras, self._calls.run)
+        # Shown once the recorder says it offers directory sign-in.
+        self._directory_tab = -1
         intro = QLabel(
             "Accounts decide who may use NeuroWatch on this recorder and what they may do. "
             "They protect the app and its connection; whoever controls this computer's "
@@ -319,7 +340,7 @@ class UsersDialog(QDialog):
         close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         close.rejected.connect(self.reject)
         style_button_box(close)
-        layout.addWidget(close)
+        outer.addWidget(close)
         self._calls.run("accounts.get", {}, self._loaded)
         self._sync()
 
@@ -332,6 +353,19 @@ class UsersDialog(QDialog):
             self._note(f"Could not read the accounts: {result}", "error")
             return
         self._users = [u for u in result.get("users", []) if isinstance(u, dict)]
+        # Directory users who signed in here (newer recorders).
+        self._users += [
+            {**u, "source": "directory"}
+            for u in result.get("directory_users", [])
+            if isinstance(u, dict)
+        ]
+        directory = result.get("directory")
+        if isinstance(directory, dict):
+            if self._directory_tab < 0:
+                self._directory_tab = self.tabs.addTab(
+                    self.directory, "Directory (LDAP / Active Directory)"
+                )
+            self.directory.load(directory)
         self._enabled = bool(result.get("enabled"))
         self.require.setChecked(self._enabled)
         names = dict(self._cameras)
@@ -344,11 +378,12 @@ class UsersDialog(QDialog):
 
     def _sync(self) -> None:
         has = 0 <= self.users.currentRow() < len(self._users)
-        self.edit.setEnabled(has)
-        self.remove.setEnabled(has)
         row = self.users.currentRow()
+        # A directory user's role and cameras come from their groups.
+        self.edit.setEnabled(has and not is_directory_user(self._users[row]))
+        self.remove.setEnabled(has)
         self.reset_two_step.setEnabled(has and bool(self._users[row].get("two_step")))
-        has_admin = any(u.get("role") == "admin" for u in self._users)
+        has_admin = any(u.get("role") == "admin" and not is_directory_user(u) for u in self._users)
         self.require.setEnabled(self._enabled or has_admin)
         self.require.setToolTip("" if has_admin else "Add an admin account first")
 
@@ -391,7 +426,7 @@ class UsersDialog(QDialog):
 
     def _edit(self) -> None:
         row = self.users.currentRow()
-        if not 0 <= row < len(self._users):
+        if not 0 <= row < len(self._users) or is_directory_user(self._users[row]):
             return
         dialog = UserDialog(self._endpoint, self._cameras, self._users[row], self)
         if run_dialog(dialog) and dialog.saved is not None:
@@ -411,7 +446,12 @@ class UsersDialog(QDialog):
             f"Remove {name}?",
             confirm_text="Remove User",
             destructive=True,
-            informative_text="They are signed out at once.",
+            informative_text=(
+                "They are signed out at once. They can sign in again with their directory "
+                "account while their groups allow it; their two-step sign-in here is removed."
+                if is_directory_user(self._users[row])
+                else "They are signed out at once."
+            ),
         ):
             return
 

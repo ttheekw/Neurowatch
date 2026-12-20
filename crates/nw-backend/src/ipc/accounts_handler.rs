@@ -20,6 +20,16 @@
 //!   accounts.set_enabled: {enabled} → {enabled} (needs an admin)
 //!   accounts.reset_two_step: {username} → {enabled, users} (an admin turns a user's two-step sign-in off)
 //!
+//! Directory sign-in (LDAP, Active Directory; [`crate::accounts::directory`]):
+//!   auth.status also says {directory: {enabled, label?, local_fallback}}: never an
+//!     address, DN or secret
+//!   auth.login also takes `auth_source`: `directory`, `local` or `auto` (the default:
+//!     local accounts, unless directory sign-in is on and no local user has the name)
+//!   accounts.get also returns {directory: {settings, has_bind_password}, directory_users}
+//!   accounts.set_directory: {directory: {fields…, bind_password?}} → {directory}
+//!   accounts.test_directory: {directory?: {fields…, bind_password?}, username?} →
+//!     {ok, error?, user?: {dn, login, groups, disabled, role, cameras}} (no session)
+//!
 //! The IPC server's gate ([`super::handler::RpcHandler::dispatch_gated`])
 //! decides who may call which: sign-in itself is open, a user's own
 //! `auth.two_step_*` needs their session, `accounts.*` needs an admin once
@@ -38,11 +48,16 @@ use nw_core::ipc::RpcError;
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
+use crate::accounts::directory::{self as dir, DirectoryClient};
 use crate::accounts::two_step::{self, Code, TwoStep};
 use crate::accounts::{
-    self, AccountsConfig, LocalUser, Login, PasswordHash, Role, Session, Sessions, UserView,
+    self, AccountsConfig, LocalUser, Login, PasswordHash, Role, Session, Sessions, Source, UserView,
 };
 use crate::app_state::AppState;
+use crate::audit::Caller;
+
+#[path = "accounts_directory.rs"]
+mod directory;
 
 /// Seconds since 1970, for the code's time step.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -61,6 +76,42 @@ const IS_OFF: &str = "two-step sign-in is off for this account";
 pub struct AccountsHandler {
     state: Arc<RwLock<AppState>>,
     clock: Clock,
+    directory: Arc<dyn DirectoryClient>,
+}
+
+/// Whose two-step sign-in a request is about: a local or a directory user.
+#[derive(Clone)]
+struct Owner {
+    username: String,
+    two_step: Option<TwoStep>,
+    /// A local user's password; none for a directory user (the directory
+    /// checks theirs).
+    password: Option<PasswordHash>,
+}
+
+impl Owner {
+    fn of(accounts: &AccountsConfig, name: &str) -> Option<Self> {
+        if dir::is_directory_name(name) {
+            accounts
+                .directory_user(name)
+                .filter(|_| accounts.directory_active())
+                .map(|u| Self {
+                    username: u.username.clone(),
+                    two_step: u.two_step.clone(),
+                    password: None,
+                })
+        } else {
+            accounts.user(name).map(|u| Self {
+                username: u.username.clone(),
+                two_step: u.two_step.clone(),
+                password: Some(u.password.clone()),
+            })
+        }
+    }
+
+    fn is_directory(&self) -> bool {
+        self.password.is_none()
+    }
 }
 
 fn text<'a>(params: &'a Value, key: &str) -> Result<&'a str, RpcError> {
@@ -102,15 +153,14 @@ fn start_again(message: &str) -> RpcError {
 
 /// The signed-in user as clients see themselves.
 fn user_json(accounts: &AccountsConfig, session: &Session) -> Value {
-    let two_step = accounts
-        .user(&session.username)
-        .and_then(|u| u.two_step.as_ref());
+    let two_step = accounts.two_step_of(&session.username);
     json!({
         "username": session.username,
         "role": session.role,
         "cameras": session.cameras,
         "two_step": two_step.is_some(),
         "recovery_codes_left": two_step.map_or(0, |t| t.recovery.len()),
+        "source": session.source(),
     })
 }
 
@@ -136,10 +186,8 @@ impl Proof {
 /// requests at once: this runs under the state's write lock).
 fn spend(accounts: &mut AccountsConfig, username: &str, proof: &Proof) -> Result<(), String> {
     let two_step = accounts
-        .users
-        .iter_mut()
-        .find(|u| u.username.eq_ignore_ascii_case(username))
-        .and_then(|u| u.two_step.as_mut())
+        .two_step_slot(username)
+        .and_then(|slot| slot.as_mut())
         .ok_or(IS_OFF)?;
     match proof {
         Proof::Step(step) if *step > two_step.last_step => two_step.last_step = *step,
@@ -156,14 +204,13 @@ fn spend(accounts: &mut AccountsConfig, username: &str, proof: &Proof) -> Result
     Ok(())
 }
 
-fn find_user<'a>(
+/// Where a local or directory user's two-step sign-in is stored.
+fn two_step_slot<'a>(
     accounts: &'a mut AccountsConfig,
     username: &str,
-) -> Result<&'a mut LocalUser, String> {
+) -> Result<&'a mut Option<TwoStep>, String> {
     accounts
-        .users
-        .iter_mut()
-        .find(|u| u.username.eq_ignore_ascii_case(username))
+        .two_step_slot(username)
         .ok_or_else(|| "user not found".into())
 }
 
@@ -172,7 +219,15 @@ impl AccountsHandler {
         Self {
             state,
             clock: Arc::new(system_clock),
+            directory: Arc::new(dir::ldap::LdapDirectory),
         }
+    }
+
+    /// Directory answers from `client` instead of a server (tests).
+    #[cfg(test)]
+    pub fn with_directory_client(mut self, client: Arc<dyn DirectoryClient>) -> Self {
+        self.directory = client;
+        self
     }
 
     /// Codes checked against `clock` instead of the system's time (tests).
@@ -183,6 +238,17 @@ impl AccountsHandler {
     }
 
     pub async fn dispatch(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        self.dispatch_as(method, params, &Caller::system()).await
+    }
+
+    /// `dispatch` for `caller`: directory sign-ins are audited here (the
+    /// audit hook leaves them to this handler, which knows the outcome).
+    pub async fn dispatch_as(
+        &self,
+        method: &str,
+        params: &Value,
+        caller: &Caller,
+    ) -> Result<Value, RpcError> {
         match method {
             "auth.status" => {
                 let st = self.state.read().await;
@@ -191,9 +257,27 @@ impl AccountsHandler {
                         .session(&st.config.accounts, token)
                         .map(|session| user_json(&st.config.accounts, &session))
                 });
-                Ok(json!({"enabled": st.config.accounts.enabled, "user": user}))
+                Ok(json!({
+                    "enabled": st.config.accounts.enabled,
+                    "user": user,
+                    "directory": directory::status(&st.config.accounts),
+                }))
             }
-            "auth.login" => self.login(params).await,
+            "auth.login" => {
+                let route = {
+                    let st = self.state.read().await;
+                    dir::route(
+                        &st.config.accounts,
+                        params["auth_source"].as_str(),
+                        params["username"].as_str().unwrap_or_default(),
+                    )
+                    .map_err(RpcError::invalid_params)?
+                };
+                match route {
+                    dir::Route::Local => self.login(params).await,
+                    dir::Route::Directory => self.login_directory(params, caller).await,
+                }
+            }
             "auth.login_code" => self.login_code(params).await,
             "auth.logout" => {
                 if let Some(token) = params["token"].as_str() {
@@ -211,9 +295,23 @@ impl AccountsHandler {
                 Ok(Self::view(&st.config.accounts))
             }
             "accounts.set_user" => self.set_user(params).await,
+            "accounts.set_directory" => self.set_directory(params, caller).await,
+            "accounts.test_directory" => self.test_directory(params).await,
             "accounts.remove_user" => {
                 let username = text(params, "username")?.to_owned();
                 self.change(|accounts| {
+                    // A directory user's record (made again at their next
+                    // sign-in, without their two-step sign-in).
+                    if dir::is_directory_name(&username) {
+                        let before = accounts.directory_users.len();
+                        accounts
+                            .directory_users
+                            .retain(|u| !u.username.eq_ignore_ascii_case(&username));
+                        if accounts.directory_users.len() == before {
+                            return Err("user not found".into());
+                        }
+                        return Ok(());
+                    }
                     let before = accounts.users.len();
                     accounts
                         .users
@@ -242,7 +340,7 @@ impl AccountsHandler {
             "accounts.reset_two_step" => {
                 let username = text(params, "username")?.to_owned();
                 self.change(|accounts| {
-                    find_user(accounts, &username)?.two_step = None;
+                    *two_step_slot(accounts, &username)? = None;
                     Ok(())
                 })
                 .await?;
@@ -256,7 +354,17 @@ impl AccountsHandler {
 
     fn view(accounts: &AccountsConfig) -> Value {
         let users: Vec<UserView> = accounts.users.iter().map(UserView::from).collect();
-        json!({"enabled": accounts.enabled, "users": users})
+        let directory_users: Vec<Value> = accounts
+            .directory_users
+            .iter()
+            .map(dir::DirectoryUser::view)
+            .collect();
+        json!({
+            "enabled": accounts.enabled,
+            "users": users,
+            "directory": accounts.directory.view(),
+            "directory_users": directory_users,
+        })
     }
 
     /// Apply `edit` to a copy of the accounts; keep it only if valid and saved.
@@ -277,16 +385,13 @@ impl AccountsHandler {
     }
 
     /// The user behind `params.token`, the sessions and the key file's path.
-    async fn signed_in(
-        &self,
-        params: &Value,
-    ) -> Result<(LocalUser, Arc<Sessions>, PathBuf), RpcError> {
+    async fn signed_in(&self, params: &Value) -> Result<(Owner, Arc<Sessions>, PathBuf), RpcError> {
         let token = text(params, "token")?;
         let st = self.state.read().await;
         let user = st
             .sessions
             .session(&st.config.accounts, token)
-            .and_then(|session| st.config.accounts.user(&session.username).cloned())
+            .and_then(|session| Owner::of(&st.config.accounts, &session.username))
             .ok_or_else(|| RpcError::invalid_params("Sign in again first"))?;
         Ok((
             user,
@@ -303,7 +408,7 @@ impl AccountsHandler {
     async fn check_code(
         &self,
         key_path: &std::path::Path,
-        user: &LocalUser,
+        user: &Owner,
         code: &str,
         recovery: bool,
     ) -> Result<Option<Proof>, RpcError> {
@@ -443,9 +548,9 @@ impl AccountsHandler {
         };
         let user = sessions
             .challenge_user(&accounts, challenge)
-            .and_then(|name| accounts.user(&name).cloned())
+            .and_then(|name| Owner::of(&accounts, &name))
             .ok_or_else(|| start_again(START_AGAIN))?;
-        let key = user.username.to_ascii_lowercase();
+        let key = user.username.to_lowercase();
         // Taken before the code is checked, so codes sent at once cannot get
         // past the lockout or the challenge's tries.
         let attempt = sessions
@@ -481,14 +586,23 @@ impl AccountsHandler {
         drop(attempt);
         sessions.clear_failures(&key);
         let st = self.state.read().await;
-        let current = st
-            .config
-            .accounts
-            .user(&user.username)
-            .ok_or_else(|| start_again(START_AGAIN))?;
-        let (token, session) = sessions
-            .start_session(current)
-            .map_err(RpcError::internal)?;
+        let (token, session) = if user.is_directory() {
+            let current = st
+                .config
+                .accounts
+                .directory_user(&user.username)
+                .filter(|_| st.config.accounts.directory_active())
+                .ok_or_else(|| start_again(START_AGAIN))?;
+            sessions.start_directory_session(current)
+        } else {
+            let current = st
+                .config
+                .accounts
+                .user(&user.username)
+                .ok_or_else(|| start_again(START_AGAIN))?;
+            sessions.start_session(current)
+        }
+        .map_err(RpcError::internal)?;
         tracing::info!(username = %user.username, with = proof.kind(), "Two-step sign-in passed");
         Ok(json!({"token": token, "user": user_json(&st.config.accounts, &session)}))
     }
@@ -501,9 +615,21 @@ impl AccountsHandler {
                 "Two-step sign-in is already on for your account",
             ));
         }
-        let key = user.username.to_ascii_lowercase();
+        if user.is_directory()
+            && self
+                .state
+                .read()
+                .await
+                .config
+                .accounts
+                .directory
+                .trust_directory_mfa
+        {
+            return Err(RpcError::invalid_params(directory::MFA_TRUSTED));
+        }
+        let key = user.username.to_lowercase();
         let attempt = sessions.attempt(&key).map_err(RpcError::invalid_params)?;
-        if !verify(user.password.clone(), password).await {
+        if !self.password_is_right(&user, password).await? {
             attempt.failed();
             tracing::warn!(username = %user.username, "Wrong password for two-step sign-in setup");
             return Err(RpcError::invalid_params("The password is wrong"));
@@ -532,7 +658,7 @@ impl AccountsHandler {
                 "Two-step sign-in is already on for your account",
             ));
         }
-        let key = user.username.to_ascii_lowercase();
+        let key = user.username.to_lowercase();
         let attempt = sessions.attempt(&key).map_err(RpcError::invalid_params)?;
         let secret = sessions
             .enrolment(&user.username)
@@ -564,12 +690,12 @@ impl AccountsHandler {
             .ok_or_else(|| RpcError::internal("Could not make recovery codes"))?;
         let name = user.username.clone();
         self.change(move |accounts| {
-            let stored = find_user(accounts, &name)?;
-            if stored.two_step.is_some() {
+            let stored = two_step_slot(accounts, &name)?;
+            if stored.is_some() {
                 return Err("Two-step sign-in is already on for your account".into());
             }
             // The code typed here cannot be used again to sign in.
-            stored.two_step = Some(TwoStep {
+            *stored = Some(TwoStep {
                 secret: sealed,
                 last_step: step,
                 recovery: hashes,
@@ -593,7 +719,7 @@ impl AccountsHandler {
                 "Enter the current code from your authenticator app",
             ));
         }
-        let key = user.username.to_ascii_lowercase();
+        let key = user.username.to_lowercase();
         let attempt = sessions.attempt(&key).map_err(RpcError::invalid_params)?;
         let Some(proof) = self.check_code(&key_path, &user, code, false).await? else {
             attempt.failed();
@@ -608,7 +734,7 @@ impl AccountsHandler {
         let name = user.username.clone();
         self.change(move |accounts| {
             spend(accounts, &name, &proof)?;
-            if let Some(two_step) = find_user(accounts, &name)?.two_step.as_mut() {
+            if let Some(two_step) = two_step_slot(accounts, &name)?.as_mut() {
                 two_step.recovery = hashes;
             }
             Ok(())
@@ -625,9 +751,9 @@ impl AccountsHandler {
         if user.two_step.is_none() {
             return Err(RpcError::invalid_params(IS_OFF));
         }
-        let key = user.username.to_ascii_lowercase();
+        let key = user.username.to_lowercase();
         let attempt = sessions.attempt(&key).map_err(RpcError::invalid_params)?;
-        if !verify(user.password.clone(), password).await {
+        if !self.password_is_right(&user, password).await? {
             attempt.failed();
             tracing::warn!(username = %user.username, "Wrong password turning two-step sign-in off");
             return Err(RpcError::invalid_params("The password is wrong"));
@@ -640,7 +766,7 @@ impl AccountsHandler {
         let name = user.username.clone();
         self.change(move |accounts| {
             spend(accounts, &name, &proof)?;
-            find_user(accounts, &name)?.two_step = None;
+            *two_step_slot(accounts, &name)? = None;
             Ok(())
         })
         .await?;
@@ -662,6 +788,9 @@ impl AccountsHandler {
                 .sessions
                 .session(&st.config.accounts, &token)
                 .ok_or_else(|| RpcError::invalid_params("Sign in again first"))?;
+            if session.source() == Source::Directory {
+                return Err(RpcError::invalid_params(directory::CHANGE_IN_DIRECTORY));
+            }
             let stored = st
                 .config
                 .accounts
