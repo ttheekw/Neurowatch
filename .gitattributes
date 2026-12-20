@@ -21,3 +21,6 @@ tests/fixtures/signed-export/** -filter -diff -merge -text
 # their exact bytes, so no checkout may change their line endings.
 crates/nw-release-verify/tests/fixtures/** -text
 crates/nw-release-verify/trust/** -text
+# SAML responses signed by libxml2 and OpenSSL (the SAML tests' fixture):
+# their signatures cover exact bytes.
+crates/nw-backend/src/accounts/saml/testdata/** -text

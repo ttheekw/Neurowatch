@@ -81,11 +81,16 @@ fn reason(status: u16) -> &'static str {
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        411 => "Length Required",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
         _ => "Error",
     }
 }
 
-async fn respond(stream: &mut TcpStream, status: u16, html: &str) {
+/// Send `html` with `status` and headers that keep it out of caches, frames
+/// and referrers, then close (also the SAML ACS listener's answers).
+pub async fn respond(stream: &mut TcpStream, status: u16, html: &str) {
     let head = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: text/html; charset=utf-8\r\n\
 Content-Length: {}\r\nCache-Control: no-store\r\nPragma: no-cache\r\n\

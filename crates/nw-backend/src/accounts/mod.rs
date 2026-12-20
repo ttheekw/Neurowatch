@@ -35,10 +35,15 @@
 //! Single sign-on ([`oidc`], OpenID Connect) is off by default too. Its users
 //! are named `oidc:<name>`, bound to the provider's subject, and kept apart
 //! from local and directory users in the same way.
+//!
+//! SAML 2.0 single sign-on ([`saml`]) is off by default as well. Its users are
+//! named `saml:<name>`, bound to the IdP's entity ID and their `NameID`, and
+//! their sessions also end at the IdP's `SessionNotOnOrAfter`.
 
 pub mod access;
 pub mod directory;
 pub mod oidc;
+pub mod saml;
 pub mod two_step;
 
 use std::collections::HashMap;
@@ -140,6 +145,12 @@ pub struct AccountsConfig {
     /// Single sign-on users who signed in here (made at their first sign-in).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub oidc_users: Vec<oidc::OidcUser>,
+    /// SAML 2.0 single sign-on; off by default.
+    #[serde(default, skip_serializing_if = "saml::SamlConfig::is_default")]
+    pub saml: saml::SamlConfig,
+    /// SAML users who signed in here (made at their first sign-in).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saml_users: Vec<saml::SamlUser>,
 }
 
 /// Where a signed-in user's account is.
@@ -153,6 +164,8 @@ pub enum Source {
     Directory,
     /// A single sign-on account (`accounts.oidc_users`).
     Oidc,
+    /// A SAML single sign-on account (`accounts.saml_users`).
+    Saml,
 }
 
 /// A user as clients see them: never the password hash, and of two-step
@@ -306,12 +319,27 @@ impl AccountsConfig {
         self.enabled && self.oidc.enabled
     }
 
+    /// The SAML user named `name` (`saml:…`).
+    pub fn saml_user(&self, name: &str) -> Option<&saml::SamlUser> {
+        self.saml_users
+            .iter()
+            .find(|u| u.username.eq_ignore_ascii_case(name))
+    }
+
+    /// Whether SAML users can sign in now: SAML is on, and so is sign-in
+    /// itself.
+    pub fn saml_active(&self) -> bool {
+        self.enabled && self.saml.enabled
+    }
+
     /// The two-step sign-in of a local, directory or single sign-on user.
     pub fn two_step_of(&self, name: &str) -> Option<&two_step::TwoStep> {
         if directory::is_directory_name(name) {
             self.directory_user(name)?.two_step.as_ref()
         } else if oidc::is_oidc_name(name) {
             self.oidc_user(name)?.two_step.as_ref()
+        } else if saml::is_saml_name(name) {
+            self.saml_user(name)?.two_step.as_ref()
         } else {
             self.user(name)?.two_step.as_ref()
         }
@@ -327,6 +355,11 @@ impl AccountsConfig {
                 .map(|u| &mut u.two_step)
         } else if oidc::is_oidc_name(name) {
             self.oidc_users
+                .iter_mut()
+                .find(|u| u.username.eq_ignore_ascii_case(name))
+                .map(|u| &mut u.two_step)
+        } else if saml::is_saml_name(name) {
+            self.saml_users
                 .iter_mut()
                 .find(|u| u.username.eq_ignore_ascii_case(name))
                 .map(|u| &mut u.two_step)
@@ -372,8 +405,27 @@ impl AccountsConfig {
                     .into(),
             );
         }
+        // And for SAML.
+        if self.saml.enabled && self.admins() == 0 {
+            return Err(
+                "SAML single sign-on needs at least one local admin account, so an admin can \
+                        still sign in when the IdP cannot be reached"
+                    .into(),
+            );
+        }
         self.directory.validate()?;
         self.oidc.validate()?;
+        self.saml.validate()?;
+        if self.saml_users.len() > saml::MAX_SAML_USERS {
+            return Err(format!("at most {} SAML users", saml::MAX_SAML_USERS));
+        }
+        if let Some(bad) = self
+            .saml_users
+            .iter()
+            .find(|u| !saml::is_saml_name(&u.username))
+        {
+            return Err(format!("'{}' is not a SAML user name", bad.username));
+        }
         if self.oidc_users.len() > oidc::MAX_OIDC_USERS {
             return Err(format!(
                 "at most {} single sign-on users",
@@ -445,6 +497,18 @@ impl Session {
         }
     }
 
+    pub fn of_saml(user: &saml::SamlUser) -> Self {
+        Self {
+            username: user.username.clone(),
+            role: user.role,
+            cameras: if user.role == Role::Admin {
+                Vec::new()
+            } else {
+                user.cameras.clone()
+            },
+        }
+    }
+
     pub fn of_directory(user: &directory::DirectoryUser) -> Self {
         Self {
             username: user.username.clone(),
@@ -468,6 +532,8 @@ pub fn source_of(name: &str) -> Source {
         Source::Directory
     } else if oidc::is_oidc_name(name) {
         Source::Oidc
+    } else if saml::is_saml_name(name) {
+        Source::Saml
     } else {
         Source::Local
     }
@@ -480,6 +546,9 @@ struct Live {
     /// only soon after signing in).
     started: Instant,
     source: Source,
+    /// When the session ends whatever the requests (SAML: the IdP's
+    /// `SessionNotOnOrAfter` or the longest session), and why.
+    ends: Option<(Instant, &'static str)>,
 }
 
 /// When a directory user's sessions were last checked against the
@@ -590,7 +659,16 @@ pub struct Sessions {
     directory_checks: Mutex<HashMap<String, DirectoryCheck>>,
     /// Single sign-on users' re-checks and tokens (in memory only).
     oidc_checks: Mutex<HashMap<String, oidc::Check>>,
+    /// When the session a SAML user is about to get must end (set at their
+    /// IdP sign-in, used when it starts, perhaps after a two-step code).
+    saml_ends: Mutex<HashMap<String, (Instant, Instant, &'static str)>>,
+    /// SAML sessions that ended on time, for the audit log
+    /// ([`saml::expiry`]).
+    saml_ended: Mutex<Vec<(String, &'static str)>>,
 }
+
+/// Ended SAML sessions kept for the audit log at most.
+const MAX_SAML_ENDED: usize = 1000;
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
@@ -686,6 +764,7 @@ impl Sessions {
                 last_seen: Instant::now(),
                 started: Instant::now(),
                 source: Source::Local,
+                ends: None,
             },
         );
         tracing::info!(username = %user.username, role = user.role.label(), "Signed in");
@@ -708,6 +787,7 @@ impl Sessions {
                 last_seen: now,
                 started: now,
                 source: Source::Directory,
+                ends: None,
             },
         );
         self.directory_verified(&user.username, now);
@@ -790,6 +870,7 @@ impl Sessions {
                 last_seen: now,
                 started: now,
                 source: Source::Oidc,
+                ends: None,
             },
         );
         let mut checks = locked(&self.oidc_checks);
@@ -852,6 +933,111 @@ impl Sessions {
     pub fn end_oidc_sessions(&self) {
         self.live().retain(|_, live| live.source != Source::Oidc);
         locked(&self.oidc_checks).clear();
+    }
+
+    /// The SAML user `name` signed in with the IdP at `at`: the session
+    /// they get next ends after `lasts` (for `reason`).
+    pub fn saml_signed_in_until(&self, name: &str, lasts: Duration, reason: &'static str) {
+        let now = Instant::now();
+        let mut ends = locked(&self.saml_ends);
+        ends.retain(|_, (_, since, _)| since.elapsed() < CHALLENGE_TTL);
+        ends.insert(name.to_lowercase(), (now + lasts, now, reason));
+    }
+
+    /// A new session for a SAML user the IdP just allowed, ending when
+    /// [`Self::saml_signed_in_until`] said (or after the default longest
+    /// session).
+    pub fn start_saml_session(&self, user: &saml::SamlUser) -> Result<(String, Session), String> {
+        let token = random_bytes::<32>()
+            .map(|bytes| hex(&bytes))
+            .ok_or("could not start a session")?;
+        let now = Instant::now();
+        let ends = locked(&self.saml_ends)
+            .remove(&user.username.to_lowercase())
+            .map(|(end, _, reason)| (end, reason))
+            .unwrap_or((
+                now + Duration::from_secs(saml::DEFAULT_MAX_SESSION_SECS),
+                "max_session",
+            ));
+        if ends.0 <= now {
+            return Err("the IdP's session has already ended; sign in again".into());
+        }
+        self.live().insert(
+            token.clone(),
+            Live {
+                username: user.username.clone(),
+                last_seen: now,
+                started: now,
+                source: Source::Saml,
+                ends: Some(ends),
+            },
+        );
+        tracing::info!(username = %user.username, role = user.role.label(), "Signed in with SAML");
+        Ok((token, Session::of_saml(user)))
+    }
+
+    /// SAML users with a live session, once each.
+    pub fn saml_signed_in(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .live()
+            .values()
+            .filter(|live| live.source == Source::Saml)
+            .map(|live| live.username.to_lowercase())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// End every SAML session (SAML turned off, or another IdP): the names
+    /// signed out.
+    pub fn end_saml_sessions(&self) -> Vec<String> {
+        let mut ended = Vec::new();
+        self.live().retain(|_, live| {
+            if live.source == Source::Saml {
+                ended.push(live.username.clone());
+                false
+            } else {
+                true
+            }
+        });
+        locked(&self.saml_ends).clear();
+        ended.sort();
+        ended.dedup();
+        ended
+    }
+
+    /// SAML sessions that reached their end (removed now), with why.
+    pub fn take_saml_ended(&self) -> Vec<(String, &'static str)> {
+        let now = Instant::now();
+        let mut ended = std::mem::take(&mut *locked(&self.saml_ended));
+        self.live().retain(|_, live| match live.ends {
+            Some((end, reason)) if end <= now => {
+                ended.push((live.username.clone(), reason));
+                false
+            }
+            _ => true,
+        });
+        ended
+    }
+
+    /// Bring every SAML session's end `by` closer (tests).
+    #[cfg(test)]
+    pub fn age_saml_ends_for_test(&self, by: Duration) {
+        for live in self.live().values_mut() {
+            if let Some((end, reason)) = live.ends {
+                live.ends = Some((end.checked_sub(by).unwrap_or(end), reason));
+            }
+        }
+    }
+
+    /// When the session behind `token` ends whatever the requests (tests).
+    #[cfg(test)]
+    pub fn session_ends_in(&self, token: &str) -> Option<Duration> {
+        self.live()
+            .get(token)
+            .and_then(|live| live.ends)
+            .map(|(end, _)| end.saturating_duration_since(Instant::now()))
     }
 
     /// How long ago the session behind `token` began, if it is current.
@@ -947,6 +1133,13 @@ impl Sessions {
         self.challenge_for(&user.username, binding)
     }
 
+    /// A code-step challenge for a SAML user with two-step sign-in (after
+    /// the IdP's sign-in).
+    pub fn start_saml_challenge(&self, user: &saml::SamlUser) -> Option<String> {
+        let binding = user.two_step.as_ref()?.secret.nonce.clone();
+        self.challenge_for(&user.username, binding)
+    }
+
     fn challenge_for(&self, username: &str, binding: String) -> Option<String> {
         let challenge = hex(&random_bytes::<32>()?);
         let name = username.to_lowercase();
@@ -988,6 +1181,17 @@ impl Sessions {
             accounts
                 .oidc_user(&entry.user)
                 .filter(|_| accounts.oidc_active())
+                .filter(|u| {
+                    u.two_step
+                        .as_ref()
+                        .is_some_and(|t| t.secret.nonce == entry.password_salt)
+                })
+                .map(|u| u.username.clone())
+        } else if saml::is_saml_name(&entry.user) {
+            // Only while SAML is on, for the same enrolment.
+            accounts
+                .saml_user(&entry.user)
+                .filter(|_| accounts.saml_active())
                 .filter(|u| {
                     u.two_step
                         .as_ref()
@@ -1057,6 +1261,19 @@ impl Sessions {
             live.remove(token);
             return None;
         }
+        // Past its end (a SAML session): refused, and kept for the audit log.
+        if let Some((end, reason)) = entry.ends {
+            if end <= Instant::now() {
+                let username = entry.username.clone();
+                live.remove(token);
+                drop(live);
+                let mut ended = locked(&self.saml_ended);
+                if ended.len() < MAX_SAML_ENDED {
+                    ended.push((username, reason));
+                }
+                return None;
+            }
+        }
         let session = match entry.source {
             Source::Local => accounts.user(&entry.username).map(Session::of),
             // Only while directory sign-in is on, and as last read from the
@@ -1071,6 +1288,11 @@ impl Sessions {
                 .oidc_user(&entry.username)
                 .filter(|_| accounts.oidc_active())
                 .map(Session::of_oidc),
+            // Only while SAML is on, as last read from the IdP.
+            Source::Saml => accounts
+                .saml_user(&entry.username)
+                .filter(|_| accounts.saml_active())
+                .map(Session::of_saml),
         };
         let Some(session) = session else {
             live.remove(token);
@@ -1092,6 +1314,7 @@ impl Sessions {
         self.end_two_step(username);
         locked(&self.directory_checks).remove(&username.to_lowercase());
         locked(&self.oidc_checks).remove(&username.to_lowercase());
+        locked(&self.saml_ends).remove(&username.to_lowercase());
     }
 
     /// Make every pending challenge and enrolment out of date.

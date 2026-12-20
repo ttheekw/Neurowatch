@@ -24,6 +24,10 @@ it went (``auth.oidc_poll``) until the browser comes back, a two-step code is
 needed, or the user cancels (``auth.oidc_cancel``; also on closing the card
 or choosing another way to sign in). The password never passes through this
 app, and local accounts stay beside it.
+
+SAML 2.0 single sign-on (``auth.status`` says ``saml.enabled``) works the
+same way with its own button, "Sign in with <SAML provider>", and the
+methods ``auth.saml_begin``, ``auth.saml_poll`` and ``auth.saml_cancel``.
 """
 
 from __future__ import annotations
@@ -64,6 +68,7 @@ DIRECTORY_NAME_MAX = 256
 LABEL_MAX = 64
 #: Single sign-on's name when the admin gave the provider none.
 SSO_DEFAULT_LABEL = "Single sign-on"
+SAML_DEFAULT_LABEL = "SAML single sign-on"
 SSO_WAITING_NOTE = (
     "Finish signing in to {label} in your browser. This card goes on by itself when you are done."
 )
@@ -95,6 +100,15 @@ def oidc_of(status: object) -> dict[str, Any] | None:
     return None
 
 
+def saml_of(status: object) -> dict[str, Any] | None:
+    """The SAML single sign-on an ``auth.status`` answer offers, or None
+    when it is off or the recorder is older."""
+    saml = status.get("saml") if isinstance(status, dict) else None
+    if isinstance(saml, dict) and saml.get("enabled") is True:
+        return saml
+    return None
+
+
 def sso_button_text(oidc: dict[str, Any] | None) -> str:
     """ "Sign in with <provider>" for the card's button."""
     label = oidc.get("label") if isinstance(oidc, dict) else None
@@ -102,6 +116,13 @@ def sso_button_text(oidc: dict[str, Any] | None) -> str:
     if not text or text.lower() == SSO_DEFAULT_LABEL.lower():
         return "Sign in with single sign-on"
     return f"Sign in with {text}"
+
+
+def saml_button_text(saml: dict[str, Any] | None) -> str:
+    """ "Sign in with <SAML provider>" for the card's SAML button."""
+    label = saml.get("label") if isinstance(saml, dict) else None
+    text = label.strip()[:LABEL_MAX] if isinstance(label, str) else ""
+    return f"Sign in with {text or SAML_DEFAULT_LABEL}"
 
 
 def _open_in_browser(url: str) -> bool:
@@ -190,6 +211,7 @@ class SignInPrompt(CenteredPrompt):
         directory: dict[str, Any] | None = None,
         oidc: dict[str, Any] | None = None,
         open_url: OpenUrl | None = None,
+        saml: dict[str, Any] | None = None,
     ) -> None:
         super().__init__("Sign in", "Sign in to NeuroWatch", note or PASSWORD_NOTE)
         self._given_note = note
@@ -204,6 +226,11 @@ class SignInPrompt(CenteredPrompt):
         self._source = "local"
         #: Single sign-on the recorder offers (``auth.status``), or None.
         self._oidc: dict[str, Any] | None = None
+        #: SAML single sign-on the recorder offers (``auth.status``), or None.
+        self._saml: dict[str, Any] | None = None
+        #: Which single sign-on the browser sign-in under way uses: "oidc" or
+        #: "saml" (the prefix of its ``auth.*`` methods).
+        self._sso_kind = "oidc"
         self._open_url = open_url or _open_in_browser
         #: The browser sign-in being waited for, if any.
         self._flow_id: str | None = None
@@ -217,9 +244,15 @@ class SignInPrompt(CenteredPrompt):
         self.sso_button = QPushButton(sso_button_text(None))
         self.sso_button.setAccessibleName("Sign in with single sign-on in the browser")
         self.sso_button.setAutoDefault(False)
-        self.sso_button.clicked.connect(self._begin_sso)
+        self.sso_button.clicked.connect(lambda: self._begin_sso("oidc"))
         self.sso_button.hide()
         self.add_content(self.sso_button)
+        self.saml_button = QPushButton(saml_button_text(None))
+        self.saml_button.setAccessibleName("Sign in with SAML single sign-on in the browser")
+        self.saml_button.setAutoDefault(False)
+        self.saml_button.clicked.connect(lambda: self._begin_sso("saml"))
+        self.saml_button.hide()
+        self.add_content(self.saml_button)
 
         self.fields = QWidget(self)
         form = QFormLayout(self.fields)
@@ -291,6 +324,8 @@ class SignInPrompt(CenteredPrompt):
 
         if oidc is not None:
             self.set_oidc(oidc)
+        if saml is not None:
+            self.set_saml(saml)
         if directory is not None:
             self.set_directory(directory)
         elif ask is None:
@@ -307,6 +342,7 @@ class SignInPrompt(CenteredPrompt):
     def _status_read(self, status: object) -> None:
         self._status_worker = None
         self.set_oidc(oidc_of(status))
+        self.set_saml(saml_of(status))
         self.set_directory(directory_of(status))
 
     def set_directory(self, directory: dict[str, Any] | None) -> None:
@@ -364,7 +400,8 @@ class SignInPrompt(CenteredPrompt):
     def set_oidc(self, oidc: dict[str, Any] | None) -> None:
         """Offer single sign-on (``auth.status``'s ``oidc``) or not."""
         if not (isinstance(oidc, dict) and oidc.get("enabled") is True):
-            self.cancel_sso()
+            if self._sso_kind == "oidc":
+                self.cancel_sso()
             self._oidc = None
             self.sso_button.hide()
             return
@@ -374,28 +411,74 @@ class SignInPrompt(CenteredPrompt):
             self.sso_button.show()
         self.adjustSize()
 
+    def set_saml(self, saml: dict[str, Any] | None) -> None:
+        """Offer SAML single sign-on (``auth.status``'s ``saml``) or not."""
+        if not (isinstance(saml, dict) and saml.get("enabled") is True):
+            if self._sso_kind == "saml":
+                self.cancel_sso()
+            self._saml = None
+            self.saml_button.hide()
+            return
+        self._saml = saml
+        self.saml_button.setText(saml_button_text(saml))
+        if not self.in_code_step() and self._flow_id is None:
+            self.saml_button.show()
+        self.adjustSize()
+
     def oidc_label(self) -> str:
         label = self._oidc.get("label") if self._oidc else None
         text = label.strip() if isinstance(label, str) else ""
         return text[:LABEL_MAX] or SSO_DEFAULT_LABEL
 
+    def saml_label(self) -> str:
+        label = self._saml.get("label") if self._saml else None
+        text = label.strip() if isinstance(label, str) else ""
+        return text[:LABEL_MAX] or SAML_DEFAULT_LABEL
+
+    def sso_label(self) -> str:
+        """The name of the single sign-on under way (or last started)."""
+        return self.saml_label() if self._sso_kind == "saml" else self.oidc_label()
+
+    def _offered(self, kind: str) -> dict[str, Any] | None:
+        return self._saml if kind == "saml" else self._oidc
+
+    def _show_sso_buttons(self) -> None:
+        if self._oidc is not None:
+            self.sso_button.show()
+        if self._saml is not None:
+            self.saml_button.show()
+
+    def _hide_sso_buttons(self) -> None:
+        self.sso_button.hide()
+        self.saml_button.hide()
+
+    def _restore_sso_buttons(self) -> None:
+        for button in (self.sso_button, self.saml_button):
+            button.setEnabled(True)
+        self.sso_button.setText(sso_button_text(self._oidc))
+        self.saml_button.setText(saml_button_text(self._saml))
+
     def waiting_for_browser(self) -> bool:
         return self._flow_id is not None
 
-    def _begin_sso(self) -> None:
-        if self._worker is not None or self._oidc is None or self.in_code_step():
+    def _begin_sso(self, kind: str = "oidc") -> None:
+        if self._worker is not None or self._offered(kind) is None or self.in_code_step():
             return
+        if self._flow_id is not None:
+            return
+        self._sso_kind = kind
         self.error.hide()
-        self.sso_button.setEnabled(False)
+        button = self.saml_button if kind == "saml" else self.sso_button
+        for each in (self.sso_button, self.saml_button):
+            each.setEnabled(False)
         self.sign_in.setEnabled(False)
-        self.sso_button.setText("Starting…")
-        self._run("auth.oidc_begin", {}, self._sso_begun)
+        button.setText("Starting…")
+        self._run(f"auth.{kind}_begin", {}, self._sso_begun)
 
     def _sso_begun(self, result: object) -> None:
         self._worker = None
-        self.sso_button.setEnabled(True)
         self.sign_in.setEnabled(True)
-        self.sso_button.setText(sso_button_text(self._oidc))
+        self._restore_sso_buttons()
         flow_id = result.get("flow_id") if isinstance(result, dict) else None
         url = result.get("authorize_url") if isinstance(result, dict) else None
         if not isinstance(flow_id, str) or not isinstance(url, str):
@@ -415,11 +498,11 @@ class SignInPrompt(CenteredPrompt):
     def _show_waiting_step(self, url: str) -> None:
         self.error.hide()
         self._set_texts(
-            f"Signing in with {self.oidc_label()}",
-            SSO_WAITING_NOTE.format(label=self.oidc_label()),
+            f"Signing in with {self.sso_label()}",
+            SSO_WAITING_NOTE.format(label=self.sso_label()),
         )
         self.fields.hide()
-        self.sso_button.hide()
+        self._hide_sso_buttons()
         self.sign_in.hide()
         self.sso_waiting.show()
         if self._open_url(url):
@@ -440,7 +523,7 @@ class SignInPrompt(CenteredPrompt):
     def _poll_sso(self) -> None:
         if self._flow_id is None or self._poll_worker is not None:
             return
-        worker = _Call(self._ask, "auth.oidc_poll", {"flow_id": self._flow_id})
+        worker = _Call(self._ask, f"auth.{self._sso_kind}_poll", {"flow_id": self._flow_id})
         self._poll_worker = worker
         flow_id = self._flow_id
         worker.done.connect(lambda result: self._sso_polled(flow_id, result))
@@ -490,7 +573,7 @@ class SignInPrompt(CenteredPrompt):
         if flow_id is None:
             return
         self._leave_waiting_step()
-        worker = _Call(self._ask, "auth.oidc_cancel", {"flow_id": flow_id})
+        worker = _Call(self._ask, f"auth.{self._sso_kind}_cancel", {"flow_id": flow_id})
         self._cancel_workers.append(worker)
         worker.done.connect(lambda _result: self._forget_cancel(worker))
         worker.finished.connect(worker.deleteLater)
@@ -521,7 +604,7 @@ class SignInPrompt(CenteredPrompt):
         self.error.hide()
         self._set_texts("Two-step sign-in", CODE_NOTE)
         self.fields.hide()
-        self.sso_button.hide()
+        self._hide_sso_buttons()
         self.code_fields.show()
         self.button("quit").hide()
         self.sign_in.hide()
@@ -540,8 +623,7 @@ class SignInPrompt(CenteredPrompt):
         self.code_fields.hide()
         self.sso_waiting.hide()
         self.fields.show()
-        if self._oidc is not None:
-            self.sso_button.show()
+        self._show_sso_buttons()
         self.back.hide()
         self.verify.hide()
         self.button("quit").show()

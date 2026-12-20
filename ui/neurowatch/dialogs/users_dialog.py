@@ -7,7 +7,8 @@ Active Directory) get a second page for its settings
 (``dialogs.directory_panel``); the users list then also shows the directory
 users who signed in here. Likewise recorders that offer single sign-on
 (OpenID Connect) get a page for it (``dialogs.oidc_panel``), and list its
-users.
+users; and so do recorders that offer SAML 2.0 single sign-on
+(``dialogs.saml_panel``).
 """
 
 from __future__ import annotations
@@ -82,10 +83,14 @@ def is_oidc_user(user: dict[str, Any]) -> bool:
     return user.get("source") == "oidc"
 
 
+def is_saml_user(user: dict[str, Any]) -> bool:
+    return user.get("source") == "saml"
+
+
 def is_external_user(user: dict[str, Any]) -> bool:
     """A user whose role comes from their groups elsewhere (a directory or a
     single sign-on provider), not from this recorder."""
-    return is_directory_user(user) or is_oidc_user(user)
+    return is_directory_user(user) or is_oidc_user(user) or is_saml_user(user)
 
 
 def user_summary(user: dict[str, Any], cameras: dict[str, str]) -> str:
@@ -97,6 +102,8 @@ def user_summary(user: dict[str, Any], cameras: dict[str, str]) -> str:
         summary = f"{summary} · from the directory"
     elif is_oidc_user(user):
         summary = f"{summary} · single sign-on"
+    elif is_saml_user(user):
+        summary = f"{summary} · SAML single sign-on"
     return f"{summary} · Two-step on" if user.get("two_step") else summary
 
 
@@ -316,6 +323,11 @@ class UsersDialog(QDialog):
         self.oidc = OidcPanel(cameras, self._calls.run)
         # Shown once the recorder says it offers single sign-on.
         self._oidc_tab = -1
+        from neurowatch.dialogs.saml_panel import SamlPanel
+
+        self.saml = SamlPanel(cameras, self._calls.run)
+        # Shown once the recorder says it offers SAML single sign-on.
+        self._saml_tab = -1
         intro = QLabel(
             "Accounts decide who may use NeuroWatch on this recorder and what they may do. "
             "They protect the app and its connection; whoever controls this computer's "
@@ -382,6 +394,10 @@ class UsersDialog(QDialog):
         self._users += [
             {**u, "source": "oidc"} for u in result.get("oidc_users", []) if isinstance(u, dict)
         ]
+        # SAML users who signed in here (newer recorders).
+        self._users += [
+            {**u, "source": "saml"} for u in result.get("saml_users", []) if isinstance(u, dict)
+        ]
         directory = result.get("directory")
         if isinstance(directory, dict):
             if self._directory_tab < 0:
@@ -394,6 +410,11 @@ class UsersDialog(QDialog):
             if self._oidc_tab < 0:
                 self._oidc_tab = self.tabs.addTab(self.oidc, "Single sign-on (OIDC)")
             self.oidc.load(oidc)
+        saml = result.get("saml")
+        if isinstance(saml, dict):
+            if self._saml_tab < 0:
+                self._saml_tab = self.tabs.addTab(self.saml, "SAML 2.0")
+            self.saml.load(saml)
         self._enabled = bool(result.get("enabled"))
         self.require.setChecked(self._enabled)
         names = dict(self._cameras)
@@ -478,6 +499,11 @@ class UsersDialog(QDialog):
             informative = (
                 "They are signed out at once. They can sign in again with single sign-on "
                 "while their groups allow it; their two-step sign-in here is removed."
+            )
+        elif is_saml_user(self._users[row]):
+            informative = (
+                "They are signed out at once. They can sign in again with SAML single "
+                "sign-on while their groups allow it; their two-step sign-in here is removed."
             )
         else:
             informative = "They are signed out at once."

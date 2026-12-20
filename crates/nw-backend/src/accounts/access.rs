@@ -30,6 +30,10 @@ pub fn open(method: &str) -> bool {
             | "auth.oidc_begin"
             | "auth.oidc_poll"
             | "auth.oidc_cancel"
+            // SAML single sign-on: likewise.
+            | "auth.saml_begin"
+            | "auth.saml_poll"
+            | "auth.saml_cancel"
             | "camera.status_all"
             | "recording.status_all"
             | "stats.get_performance"
@@ -428,6 +432,23 @@ mod tests {
             "accounts.oidc.get",
             "accounts.oidc.set",
             "accounts.oidc.test",
+        ] {
+            assert!(!open(settings), "{settings}");
+            assert_eq!(required_role(settings), Role::Admin, "{settings}");
+        }
+    }
+
+    #[test]
+    fn a_saml_sign_in_is_open_and_its_settings_need_an_admin() {
+        for sign_in in ["auth.saml_begin", "auth.saml_poll", "auth.saml_cancel"] {
+            assert!(open(sign_in), "{sign_in}");
+        }
+        for settings in [
+            "accounts.saml.get",
+            "accounts.saml.set",
+            "accounts.saml.test",
+            "accounts.saml.import_metadata",
+            "accounts.saml.sp_metadata",
         ] {
             assert!(!open(settings), "{settings}");
             assert_eq!(required_role(settings), Role::Admin, "{settings}");
