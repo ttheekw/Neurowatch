@@ -54,7 +54,13 @@
 - **Connect your existing cameras.** Add RTSP streams or use **Search Network** to discover ONVIF cameras. Compatibility depends on the camera's streams and ONVIF support.
 - **Keep recording in the background.** Recording carries on after you close the window, can start automatically, and reconnects cameras when they drop.
 - **Watch from anywhere, if you want to.** Optional NeuroWatch Cloud access shows your cameras in a browser. Cloud plans are separate from the desktop editions.
+- **Know what happened.** Free plugins find movement ([NeuroWatch Motion](#motion-detection)) and people, cars, animals and other objects ([NeuroWatch Detect](#object-detection)), on your own computer, without a graphics card to buy. Each find is an event you can open and play from the recording.
 - **Light by design, in Rust.** Recording, browser viewing and clip export never decode video (the one exception: converting H.265 for a browser that can't play it), every reader of a camera stream shares one connection and one buffer, and a picture is decoded at most once however many walls and plugins use it. [How it works](#how-it-works).
+
+<p align="center">
+  <img src="docs/images/app-object-detection.webp" width="100%" alt="Four live cameras with labelled boxes around cars and people, such as Car 88% and Person 78%, and in front of them the Events page with a list of car and motion events and one event's picture, times and Play Recording button."><br>
+  <sub>NeuroWatch Detect and Motion on test cameras, and the events they found. Footage: MEVA (Kitware, IARPA), <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>.</sub>
+</p>
 
 Comparing recorders? See [NeuroWatch compared with Frigate, Shinobi, Bluecherry, ZoneMinder, Agent DVR, Viseron, Scrypted and Blue Iris](docs/comparison.md), including when each one is the better choice.
 
