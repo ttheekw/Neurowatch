@@ -184,6 +184,9 @@ pub fn diagnostics_snapshot(
     json!({
         "captured_at_utc": perf.captured_at_utc,
         "app_version": env!("CARGO_PKG_VERSION"),
+        // `linux`, `windows`, `macos`, …: so support knows which recorder
+        // build it is looking at.
+        "os": std::env::consts::OS,
         "process": perf.process,
         "system": system,
         "gpu": perf.gpu,
@@ -288,6 +291,19 @@ mod tests {
         assert_eq!(cameras.len(), 1);
         assert_eq!(cameras[0]["camera_id"], "camera-1");
         assert_eq!(cameras[0]["decoder_drops"], 2);
+    }
+
+    #[test]
+    fn the_snapshot_names_the_operating_system() {
+        let snapshot = diagnostics_snapshot(
+            perf(),
+            json!({}),
+            &HashMap::new(),
+            SystemInfo::default(),
+            &[],
+        );
+        assert_eq!(snapshot["os"], std::env::consts::OS);
+        assert!(!std::env::consts::OS.is_empty());
     }
 
     /// 256 cameras with long readings: the report is sent, with every camera.

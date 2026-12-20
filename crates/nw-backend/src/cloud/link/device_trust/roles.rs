@@ -112,15 +112,21 @@ pub fn min_role_for_method(method: &str) -> Option<DeviceRole> {
 }
 
 /// Whether `actor` may call `method`: a recovery key only the device-list
-/// methods, an assistant device nothing yet, a browser or phone what its
-/// role allows.
+/// methods, an assistant device only the assistant methods its role allows
+/// ([`crate::cloud::mcp_policy::ASSISTANT_METHODS`]; its policy is checked
+/// when its request is admitted), a browser or phone what its role allows.
 pub fn allowed_for_actor(actor: &PortalActor, method: &str) -> bool {
-    match actor.kind {
-        DeviceKind::Mcp => false,
-        DeviceKind::Recovery => RECOVERY_METHODS.contains(&method),
-        DeviceKind::Browser | DeviceKind::Phone => min_role_for_method(method)
+    let role_allows = || {
+        min_role_for_method(method)
             .zip(actor.role)
-            .is_some_and(|(needed, role)| role >= needed),
+            .is_some_and(|(needed, role)| role >= needed)
+    };
+    match actor.kind {
+        DeviceKind::Mcp => {
+            crate::cloud::mcp_policy::ASSISTANT_METHODS.contains(&method) && role_allows()
+        }
+        DeviceKind::Recovery => RECOVERY_METHODS.contains(&method),
+        DeviceKind::Browser | DeviceKind::Phone => role_allows(),
     }
 }
 

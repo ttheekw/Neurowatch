@@ -2596,6 +2596,7 @@ async fn an_approved_devices_sealed_request_runs_here_as_that_device_and_goes_ba
             tenant: TENANT.into(),
             role: Some(device_trust::DeviceRole::Admin),
             kind: device_trust::DeviceKind::Browser,
+            mcp: None,
         }
     );
     let body = captured.lock().unwrap()[1].clone();
@@ -5639,3 +5640,6 @@ fn no_relayed_method_passes_on_what_only_the_recorder_sets() {
 
 #[path = "device_ops_tests.rs"]
 mod device_ops_tests;
+
+#[path = "assistant_route_tests.rs"]
+mod assistant_route_tests;

@@ -509,9 +509,9 @@ async fn queued_relay_operations_only_take_rights_away() {
             list,
             41,
             iat,
-            Target::SetPolicy {
-                public: public_of(&admin),
-                policy: json!({"cameras": ["cam-1"]}),
+            Target::SetBackupKey {
+                x25519_pub: [9; 32],
+                key_fp: "AAAAA-BBBBB-CCCCC-DDDDD".into(),
             },
         ),
         signed_for(&node, &owner, list, 42, revoke(&admin)).o,

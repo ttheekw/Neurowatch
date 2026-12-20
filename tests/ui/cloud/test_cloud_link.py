@@ -259,7 +259,7 @@ def test_role_and_kind_labels():
     assert role_label(None) == "—"
     assert [kind_label(k) for k in PAIRING_KINDS] == ["Browser", "Phone"]
     assert kind_label("recovery") == "Recovery key"
-    assert kind_label("mcp") == "MCP client"
+    assert kind_label("mcp") == "AI assistant"
     assert kind_label("new_kind") == "New kind"
 
 
@@ -321,6 +321,45 @@ def test_the_device_list_from_the_recorder():
 
     assert DeviceList.from_result(None) == DeviceList()
     assert DeviceList.from_result({"devices": "x"}).devices == ()
+
+
+def test_an_ai_assistant_on_the_device_list():
+    listed = DeviceList.from_result(
+        {
+            "devices": [
+                {
+                    "device_id": "dev-9",
+                    "kind": "mcp",
+                    "role": "admin",
+                    "user_id": "ann",
+                    "label": "Kitchen assistant",
+                    "expires_at": 1_766_160_000,
+                    "first_added_at": 1_766_150_000,
+                    "policy": {
+                        "v": 1,
+                        "methods": ["camera.list", "events.list", "events.thumbnail"],
+                        "allow_pictures": True,
+                        "camera_ids": ["front"],
+                    },
+                },
+                {"device_id": "dev-10", "kind": "mcp", "role": "viewer", "policy": "bad"},
+            ]
+        }
+    )
+    assistant, broken = listed.devices
+    assert assistant.name == "Kitchen assistant"
+    assert kind_label(assistant.kind) == "AI assistant"
+    assert assistant.first_added_at == 1_766_150_000
+    assert assistant.policy_text() == "3 kinds of request, pictures, 1 camera"
+    assert not assistant.can_change_role, "an assistant keeps its role"
+    assert broken.policy is None and broken.policy_text() == ""
+    every = ApprovedDevice(
+        "d",
+        kind="mcp",
+        policy={"methods": ["camera.list"], "allow_pictures": False, "camera_ids": None},
+    )
+    assert every.policy_text() == "1 kind of request, no pictures, every camera"
+    assert ApprovedDevice("b", kind="browser", policy={"methods": []}).policy_text() == ""
 
 
 def test_a_pairing_code_from_the_recorder():

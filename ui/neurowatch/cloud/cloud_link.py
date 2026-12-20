@@ -157,7 +157,7 @@ _KIND_LABELS = {
     "browser": "Browser",
     "phone": "Phone",
     "recovery": "Recovery key",
-    "mcp": "MCP client",
+    "mcp": "AI assistant",
 }
 #: Who added a device to the list (``added_by.origin``).
 _ORIGINS = {
@@ -299,6 +299,10 @@ class ApprovedDevice:
     expires_at: int | None = None
     expired: bool = False
     revoked: bool = False
+    #: An AI assistant's policy (``kind`` ``mcp``): what it may ask for.
+    policy: dict[str, Any] | None = None
+    #: When an AI assistant was first approved (its renewals end 180 days on).
+    first_added_at: int | None = None
 
     @classmethod
     def from_result(cls, value: Any) -> ApprovedDevice | None:
@@ -316,6 +320,8 @@ class ApprovedDevice:
             expires_at=_whole(value.get("expires_at")),
             expired=value.get("expired") is True,
             revoked=value.get("revoked") is True,
+            policy=value.get("policy") if isinstance(value.get("policy"), dict) else None,
+            first_added_at=_whole(value.get("first_added_at")),
         )
 
     @property
@@ -331,7 +337,24 @@ class ApprovedDevice:
 
     @property
     def can_change_role(self) -> bool:
-        return self.status == "active" and self.role in DEVICE_ROLES
+        # An AI assistant keeps the role it was approved with.
+        return self.status == "active" and self.role in DEVICE_ROLES and self.kind != "mcp"
+
+    def policy_text(self) -> str:
+        """What an AI assistant may do, in a few words (empty for other kinds):
+        ``3 kinds of request, no pictures, every camera``."""
+        if self.kind != "mcp" or self.policy is None:
+            return ""
+        methods = self.policy.get("methods")
+        count = len(methods) if isinstance(methods, list) else 0
+        requests = f"{count} kind{'s' if count != 1 else ''} of request"
+        pictures = "pictures" if self.policy.get("allow_pictures") is True else "no pictures"
+        cameras = self.policy.get("camera_ids")
+        if isinstance(cameras, list):
+            where = f"{len(cameras)} camera{'s' if len(cameras) != 1 else ''}"
+        else:
+            where = "every camera"
+        return f"{requests}, {pictures}, {where}"
 
     def expiry_text(self, *, local_zone: tzinfo | None = None) -> str:
         """``never expires``, ``expires …`` or ``expired …``."""

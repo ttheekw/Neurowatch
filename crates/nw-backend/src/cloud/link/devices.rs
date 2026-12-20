@@ -117,6 +117,7 @@ use super::device_trust::{
 };
 use super::{store_err, sync_dir, validate_private_file, CloudError, Result};
 use crate::audit::{Action, AuditLog, Caller, NewEntry};
+use crate::cloud::mcp_policy::{self, McpGuard, McpSource, Refusal};
 
 /// The anchor file, beside `node.key`.
 pub const ANCHOR_FILE: &str = "devices.anchor";
@@ -140,6 +141,7 @@ const MALFORMED: &str = "malformed";
 const STORE_FAILED: &str = "store_failed";
 const NOT_ALLOWED: &str = "not_allowed";
 const DEVICE_NOT_APPROVED: &str = "device_not_approved";
+const DEVICE_EXPIRED: &str = mcp_policy::DEVICE_EXPIRED;
 const NO_RANDOMNESS: &str = "no_randomness";
 
 /// The plain error for a request refused because of `problem`.
@@ -174,6 +176,9 @@ pub struct PendingReply {
     method: String,
     request_id: String,
     reply_key: [u8; 32],
+    /// An assistant device's request: an error from the handler that
+    /// starts with an assistant refusal code keeps that code.
+    assistant: bool,
 }
 
 impl std::fmt::Debug for PendingReply {
@@ -616,6 +621,20 @@ fn change_entries(audit: AuditAs<'_>, change: &Change, origin: LogOrigin) -> Vec
             details(json!({"by": by, "from": from.as_str(), "to": to.as_str()})),
             true,
         )],
+        Change::PolicyChanged { public } => vec![NewEntry::new(
+            caller,
+            Action::DevicePolicyChanged,
+            super::device_trust::device_id(public),
+            details(json!({"by": by})),
+            true,
+        )],
+        Change::Renewed { public, from, to } => vec![NewEntry::new(
+            caller,
+            Action::DeviceRenewed,
+            super::device_trust::device_id(public),
+            details(json!({"by": by, "from": from, "expires_at": to})),
+            true,
+        )],
     }
 }
 
@@ -637,6 +656,8 @@ pub struct DeviceTrust {
     /// Why remote devices are refused ([`ROLLED_BACK`], [`DAMAGED`],
     /// [`UNAVAILABLE`]).
     problem: Option<&'static str>,
+    /// Rate limits and used confirmations of assistant devices.
+    mcp: McpGuard,
 }
 
 impl DeviceTrust {
@@ -666,6 +687,7 @@ impl DeviceTrust {
         self.replay = ReplayCache::default();
         self.codes.cancel();
         self.problem = None;
+        self.mcp = McpGuard::default();
     }
 
     fn db(&self) -> Result<Arc<Mutex<Connection>>> {
@@ -1181,6 +1203,7 @@ impl DeviceTrust {
             method: method.to_owned(),
             request_id: request_id.to_owned(),
             reply_key: *verified.reply_key(),
+            assistant: false,
         };
         // The freshness value first, for every request.
         let Some(freshness) = self.freshness.as_mut() else {
@@ -1206,13 +1229,22 @@ impl DeviceTrust {
             return self.pair(link, &verified, &reply, now, at);
         }
         // Every other request: a device on the list, once, allowed its role.
-        let record = self
-            .log
-            .as_ref()
-            .and_then(|log| log.state().lookup_active_device(verified.device(), now))
-            .cloned();
-        let Some(record) = record else {
-            return self.refused(link, &reply, DEVICE_NOT_APPROVED, now);
+        let record = self.log.as_ref().and_then(|log| {
+            let state = log.state();
+            state
+                .lookup_listed_device(verified.device())
+                .map(|record| (record.clone(), record.is_expired(state.clock(now))))
+        });
+        let record = match record {
+            Some((record, false)) => record,
+            Some((record, true)) if record.kind == DeviceKind::Mcp => {
+                let refusal = Refusal::new(
+                    DEVICE_EXPIRED,
+                    "This assistant's approval has expired; renew it from a trusted browser or phone",
+                );
+                return self.assistant_refused(link, &reply, &record, method, &refusal, now);
+            }
+            _ => return self.refused(link, &reply, DEVICE_NOT_APPROVED, now),
         };
         let admitted = match self.freshness.as_mut() {
             Some(freshness) => self.replay.admit(&verified, &record, freshness, at),
@@ -1234,7 +1266,39 @@ impl DeviceTrust {
                 now,
             );
         }
-        let actor = PortalActor::from_record(&record, link.tenant);
+        let mut actor = PortalActor::from_record(&record, link.tenant);
+        if record.kind == DeviceKind::Mcp {
+            // An assistant: only the assistant methods, under its policy,
+            // and every request audited (refusals here, the rest where
+            // they run).
+            let mut params = verified.into_params();
+            params.remove("_portal_viewer");
+            let Some(state) = self.log.as_ref().map(DeviceLog::state) else {
+                return Routed::Done(Err(problem_error(UNAVAILABLE)));
+            };
+            let admitted = if allowed_for_actor(&actor, method) {
+                self.mcp
+                    .admit(state, &record, method, &params, McpSource::Cloud, now, at)
+            } else {
+                Err(Refusal::new(
+                    NOT_ALLOWED,
+                    "An assistant may not make this request",
+                ))
+            };
+            match admitted {
+                Ok(grant) => actor.mcp = Some(Box::new(grant)),
+                Err(refusal) => {
+                    return self.assistant_refused(link, &reply, &record, method, &refusal, now)
+                }
+            }
+            let mut reply = reply;
+            reply.assistant = true;
+            return Routed::Handle {
+                actor,
+                params: Value::Object(params),
+                reply,
+            };
+        }
         if !allowed_for_actor(&actor, method) {
             return self.refused(link, &reply, NOT_ALLOWED, now);
         }
@@ -1286,7 +1350,12 @@ impl DeviceTrust {
             Ok(result) => ReplyOutcome::Ok(result.clone()),
             Err(error) => ReplyOutcome::Err {
                 error: error.clone(),
-                code: "refused".into(),
+                code: reply
+                    .assistant
+                    .then(|| mcp_policy::refusal_code(error))
+                    .flatten()
+                    .unwrap_or("refused")
+                    .into(),
                 rn: None,
             },
         };
@@ -1294,6 +1363,36 @@ impl DeviceTrust {
             Routed::Done(done) => done,
             Routed::Handle { .. } => Err(problem_error(UNAVAILABLE)),
         }
+    }
+
+    /// An assistant request refused before it ran: audited, and answered
+    /// with the refusal's code and text.
+    fn assistant_refused(
+        &self,
+        link: &Link<'_>,
+        reply: &PendingReply,
+        record: &DeviceRecord,
+        method: &str,
+        refusal: &Refusal,
+        now: u64,
+    ) -> Routed {
+        self.record(mcp_policy::audit_entry(
+            &record.device_id,
+            &record.label,
+            McpSource::Cloud,
+            method,
+            Some(refusal),
+        ));
+        self.sealed(
+            link,
+            reply,
+            ReplyOutcome::Err {
+                error: refusal.to_string(),
+                code: refusal.code.into(),
+                rn: None,
+            },
+            now,
+        )
     }
 
     fn refused(&self, link: &Link<'_>, reply: &PendingReply, code: &str, now: u64) -> Routed {
@@ -1939,6 +2038,162 @@ impl DeviceTrust {
             map.insert("role".into(), json!(role.as_str()));
         }
         Ok(result)
+    }
+
+    /// `cloud.devices.add_assistant` `{"pub","label","policy","expires_at"
+    /// | "expires_in_days","role"?,"user_id"?}`: a limited assistant added
+    /// at the recorder (role `viewer` and user `local` unless named).
+    pub fn add_assistant(
+        &mut self,
+        link: &Link<'_>,
+        params: &Map<String, Value>,
+        now: u64,
+        at: Instant,
+    ) -> Result<Value> {
+        self.ensure(link, now, at);
+        let invalid = |what: &str| CloudError::Invalid(what.to_owned());
+        let public = params
+            .get("pub")
+            .and_then(Value::as_str)
+            .and_then(|text| super::device_trust::wire::unb64_array(text).ok())
+            .ok_or_else(|| invalid("pub must be a base64url Ed25519 key"))?;
+        let label = params
+            .get("label")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("name the assistant with a label"))?;
+        let role = match params.get("role") {
+            None | Some(Value::Null) => DeviceRole::Viewer,
+            Some(role) => role
+                .as_str()
+                .and_then(DeviceRole::parse)
+                .ok_or_else(|| invalid("role must be viewer, admin or owner"))?,
+        };
+        let user_id = match params.get("user_id") {
+            None | Some(Value::Null) => "local",
+            Some(user_id) => user_id
+                .as_str()
+                .filter(|user_id| !user_id.is_empty())
+                .ok_or_else(|| invalid("user_id must be text"))?,
+        };
+        let policy = params
+            .get("policy")
+            .ok_or_else(|| invalid("give the assistant a policy"))?;
+        mcp_policy::McpPolicy::from_value(policy)
+            .map_err(|error| CloudError::Invalid(format!("policy: {error}")))?;
+        let clock = self.usable_log()?.state().clock(now);
+        let expires_at = match (params.get("expires_at"), params.get("expires_in_days")) {
+            (Some(at), None) => at
+                .as_u64()
+                .ok_or_else(|| invalid("expires_at must be a Unix time"))?,
+            (None, Some(days)) => days
+                .as_u64()
+                .filter(|days| (1..=30).contains(days))
+                .map(|days| clock.saturating_add(days.saturating_mul(86_400)))
+                .ok_or_else(|| invalid("expires_in_days must be 1 to 30"))?,
+            _ => return Err(invalid("give expires_at or expires_in_days")),
+        };
+        let target = Target::Add(AddTarget {
+            public,
+            kind: DeviceKind::Mcp,
+            user_id: user_id.to_owned(),
+            role: Some(role),
+            label: label.to_owned(),
+            policy: policy.clone(),
+            expires_at: Some(expires_at),
+        });
+        let mut result = self.local_change(link, public, target, now, at)?;
+        if let Some(map) = result.as_object_mut() {
+            map.insert("expires_at".into(), json!(expires_at));
+        }
+        Ok(result)
+    }
+
+    /// `cloud.devices.set_policy` `{"device_id","policy"}`: an assistant's
+    /// new policy, wider or narrower.
+    pub fn set_policy(
+        &mut self,
+        link: &Link<'_>,
+        params: &Map<String, Value>,
+        now: u64,
+        at: Instant,
+    ) -> Result<Value> {
+        self.ensure(link, now, at);
+        let policy = params
+            .get("policy")
+            .ok_or_else(|| CloudError::Invalid("give the assistant a policy".into()))?;
+        mcp_policy::McpPolicy::from_value(policy)
+            .map_err(|error| CloudError::Invalid(format!("policy: {error}")))?;
+        let public = self.find_key(params)?;
+        let target = Target::SetPolicy {
+            public,
+            policy: policy.clone(),
+        };
+        self.local_change(link, public, target, now, at)
+    }
+
+    /// Admit a request of the assistant `device_id` from a local assistant
+    /// server (`mcp.call` over the protected local connection): the same
+    /// checks as through the cloud, refusals audited, the actor to run it
+    /// as returned.
+    pub fn admit_local_assistant(
+        &mut self,
+        link: &Link<'_>,
+        device_id: &str,
+        method: &str,
+        params: &Map<String, Value>,
+        now: u64,
+        at: Instant,
+    ) -> std::result::Result<PortalActor, Refusal> {
+        self.ensure(link, now, at);
+        if self.problem.is_some() {
+            return Err(Refusal::new(
+                mcp_policy::REFUSED,
+                "The approved device list is not available",
+            ));
+        }
+        let Some(log) = self.log.as_ref() else {
+            return Err(Refusal::new(
+                mcp_policy::REFUSED,
+                "The approved device list is not available",
+            ));
+        };
+        let state = log.state();
+        let Some(record) = state
+            .devices()
+            .find(|record| record.device_id == device_id && record.kind == DeviceKind::Mcp)
+            .cloned()
+        else {
+            return Err(Refusal::new(
+                mcp_policy::NOT_ALLOWED,
+                "No assistant with this id is approved on this recorder",
+            ));
+        };
+        let mut actor = PortalActor::from_record(&record, link.tenant);
+        let admitted = if allowed_for_actor(&actor, method) || record.is_expired(state.clock(now)) {
+            self.mcp
+                .admit(state, &record, method, params, McpSource::Local, now, at)
+        } else {
+            Err(Refusal::new(
+                mcp_policy::NOT_ALLOWED,
+                "An assistant may not make this request",
+            ))
+        };
+        match admitted {
+            Ok(grant) => {
+                actor.mcp = Some(Box::new(grant));
+                Ok(actor)
+            }
+            Err(refusal) => {
+                self.record(mcp_policy::audit_entry(
+                    &record.device_id,
+                    &record.label,
+                    McpSource::Local,
+                    method,
+                    Some(&refusal),
+                ));
+                Err(refusal)
+            }
+        }
     }
 
     /// The current sealing key's public half and generation (tests).

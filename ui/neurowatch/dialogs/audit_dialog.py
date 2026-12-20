@@ -7,6 +7,7 @@ and can be exported as CSV. Times are shown in this computer's time zone.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -69,12 +70,35 @@ ACTION_LABELS = {
     "device_role_changed": "Device role changed",
     "device_list_reset": "Device list reset",
     "device_list_rolled_back": "Device list rolled back",
+    "device_policy_changed": "Assistant policy changed",
+    "device_renewed": "Assistant renewed",
+    "assistant_request": "Assistant request",
 }
 
 
 def action_label(code: str) -> str:
     """A readable name for an action code (a newer recorder's, as words)."""
     return ACTION_LABELS.get(code) or code.replace("_", " ").capitalize()
+
+
+def actor_label(entry: dict[str, Any]) -> str:
+    """Who an entry names. A limited AI assistant (``mcp:<device id>``) is
+    named by its label from the entry's details and where it asked from."""
+    actor = str(entry.get("actor", ""))
+    if not actor.startswith("mcp:"):
+        return actor
+    label = ""
+    details = entry.get("details")
+    try:
+        parsed = json.loads(details) if isinstance(details, str) and details else details
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict) and isinstance(parsed.get("assistant"), str):
+        label = parsed["assistant"].strip()
+    name = f"AI assistant ({label})" if label else "AI assistant"
+    if str(entry.get("source", "")) == "cloud":
+        return f"{name} via NeuroWatch Cloud"
+    return f"{name} on this computer"
 
 
 def local_time(ts_ms: int) -> str:
@@ -286,7 +310,7 @@ class AuditLogDialog(QDialog):
         result = str(entry.get("result", ""))
         cells = (
             local_time(int(entry.get("ts_ms", 0))),
-            str(entry.get("actor", "")),
+            actor_label(entry),
             str(entry.get("source", "")),
             action_label(code),
             str(entry.get("target", "")),
@@ -297,6 +321,8 @@ class AuditLogDialog(QDialog):
             item = QTableWidgetItem(text)
             if COLUMNS[column] in ("Target", "Details"):
                 item.setToolTip(text)
+            elif COLUMNS[column] == "User" and text != str(entry.get("actor", "")):
+                item.setToolTip(str(entry.get("actor", "")))
             elif COLUMNS[column] == "Action":
                 item.setToolTip(code)
             self.table.setItem(row, column, item)

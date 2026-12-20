@@ -352,6 +352,7 @@ mod tests {
         Caller {
             actor: "ann".into(),
             source: String::new(),
+            label: None,
         }
     }
 

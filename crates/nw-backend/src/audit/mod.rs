@@ -170,6 +170,13 @@ pub enum Action {
     /// The stored device list is older than the last one this recorder
     /// wrote (restored from a backup, or changed outside it).
     DeviceListRolledBack,
+    /// What a limited assistant device may do was changed.
+    DevicePolicyChanged,
+    /// A limited assistant device's approval was extended.
+    DeviceRenewed,
+    /// A request from a limited assistant device (`mcp:<device id>`),
+    /// answered or refused.
+    AssistantRequest,
 }
 
 impl Action {
@@ -194,6 +201,9 @@ impl Action {
         Self::DeviceRoleChanged,
         Self::DeviceListReset,
         Self::DeviceListRolledBack,
+        Self::DevicePolicyChanged,
+        Self::DeviceRenewed,
+        Self::AssistantRequest,
     ];
 
     /// The stable code stored and shown for this action.
@@ -219,6 +229,9 @@ impl Action {
             Self::DeviceRoleChanged => "device_role_changed",
             Self::DeviceListReset => "device_list_reset",
             Self::DeviceListRolledBack => "device_list_rolled_back",
+            Self::DevicePolicyChanged => "device_policy_changed",
+            Self::DeviceRenewed => "device_renewed",
+            Self::AssistantRequest => "assistant_request",
         }
     }
 
@@ -238,8 +251,12 @@ pub struct Caller {
     /// `unknown` (sign-in is off, so nobody is named).
     pub actor: String,
     /// The peer's IP address for TCP connections from another computer;
-    /// `cloud` for the web portal; empty when local or unknown.
+    /// `cloud` for the web portal; `cloud` or `local` for an assistant;
+    /// empty when local or unknown.
     pub source: String,
+    /// A limited assistant's label, written into each entry's details as
+    /// `assistant` (see [`Caller::mcp`]).
+    pub label: Option<String>,
 }
 
 impl Caller {
@@ -247,6 +264,7 @@ impl Caller {
         Self {
             actor: "system".into(),
             source: String::new(),
+            label: None,
         }
     }
 
@@ -254,6 +272,7 @@ impl Caller {
         Self {
             actor: "portal".into(),
             source: "cloud".into(),
+            label: None,
         }
     }
 
@@ -263,6 +282,7 @@ impl Caller {
         Self {
             actor: format!("portal:{id}"),
             source: "cloud".into(),
+            label: None,
         }
     }
 
@@ -273,6 +293,18 @@ impl Caller {
         Self {
             actor: format!("portal:{user_id}"),
             source: format!("cloud:{device_id}"),
+            label: None,
+        }
+    }
+
+    /// A limited assistant device (`kind: "mcp"`): `mcp:<device id>`,
+    /// from `source` (`cloud` through NeuroWatch Cloud, `local` over the
+    /// local connection), its `label` kept in each entry's details.
+    pub fn mcp(device_id: &str, label: &str, source: &str) -> Self {
+        Self {
+            actor: format!("mcp:{device_id}"),
+            source: source.to_owned(),
+            label: Some(label.to_owned()),
         }
     }
 
@@ -281,6 +313,7 @@ impl Caller {
         Self {
             actor: session.map_or_else(|| "unknown".to_owned(), |s| s.username.clone()),
             source: source_of(peer),
+            label: None,
         }
     }
 }
@@ -317,6 +350,10 @@ impl NewEntry {
         details: Value,
         ok: bool,
     ) -> Self {
+        let details = match &caller.label {
+            None => details,
+            Some(label) => with_assistant(details, label),
+        };
         Self {
             at_ms: crate::events::now_ms(),
             actor: caller.actor.clone(),
@@ -326,6 +363,19 @@ impl NewEntry {
             details,
             ok,
         }
+    }
+}
+
+/// `details` with the assistant's `label` added (an object; nothing else
+/// is wrapped, so its shape stays as written).
+fn with_assistant(details: Value, label: &str) -> Value {
+    match details {
+        Value::Null => serde_json::json!({ "assistant": label }),
+        Value::Object(mut map) => {
+            map.insert("assistant".into(), Value::String(label.to_owned()));
+            Value::Object(map)
+        }
+        other => other,
     }
 }
 
@@ -415,6 +465,9 @@ mod tests {
                 "device_role_changed",
                 "device_list_reset",
                 "device_list_rolled_back",
+                "device_policy_changed",
+                "device_renewed",
+                "assistant_request",
             ]
         );
         for action in Action::ALL {
@@ -604,7 +657,8 @@ mod tests {
             Caller::ipc(Some(&session), peer),
             Caller {
                 actor: "ann".into(),
-                source: "192.0.2.10".into()
+                source: "192.0.2.10".into(),
+                label: None,
             }
         );
         assert_eq!(Caller::ipc(None, None).actor, "unknown");
@@ -626,5 +680,23 @@ mod tests {
             (device.actor.as_str(), device.source.as_str()),
             ("portal:user-7", "cloud:4XKQ1T9V2M8R6Y0B3C5D7F9G1H")
         );
+        let assistant = Caller::mcp("6M0QK7X3V9T2R8Y4B1C5D7F9G0", "Kitchen helper", "local");
+        assert_eq!(
+            (assistant.actor.as_str(), assistant.source.as_str()),
+            ("mcp:6M0QK7X3V9T2R8Y4B1C5D7F9G0", "local")
+        );
+        // The label rides in every entry's details, whatever they hold.
+        let entry = NewEntry::new(&assistant, Action::CameraRemoved, "cam", Value::Null, true);
+        assert_eq!(entry.details, json!({"assistant": "Kitchen helper"}));
+        let entry = NewEntry::new(
+            &assistant,
+            Action::CameraChanged,
+            "cam",
+            json!({"fields": {"name": "Gate"}}),
+            true,
+        );
+        assert_eq!(entry.details["assistant"], "Kitchen helper");
+        assert_eq!(entry.details["fields"]["name"], "Gate");
+        assert_eq!(Caller::portal().label, None);
     }
 }

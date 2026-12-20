@@ -303,13 +303,17 @@ impl RpcHandler {
             "camera.onvif.detect" | "snapshot.capture" => {
                 self.events.dispatch(method, params).await
             }
-            // Cloud methods are for local callers on the protected socket only.
-            m if m.starts_with("cloud.") => match &self.cloud {
-                Some(cloud) if transport == IpcTransport::Protected => {
-                    cloud.dispatch(m, params).await
+            // Cloud methods, and a local assistant server's requests (run
+            // under the assistant's device-list policy), are for local
+            // callers on the protected socket only.
+            m if m.starts_with("cloud.") || m == crate::cloud::cloud_handler::MCP_CALL => {
+                match &self.cloud {
+                    Some(cloud) if transport == IpcTransport::Protected => {
+                        cloud.dispatch(m, params).await
+                    }
+                    _ => Err(RpcError::method_not_found()),
                 }
-                _ => Err(RpcError::method_not_found()),
-            },
+            }
             _ => Err(RpcError::method_not_found()),
         };
         if let Some(pending) = pending {
@@ -4513,6 +4517,83 @@ mod tests {
         assert_eq!(tcp["error"]["code"], -32601, "never over plain TCP");
         assert_eq!(error_code(&without_cloud), -32601);
         assert_eq!(error_code(&unknown), -32601);
+    }
+
+    /// A local assistant server's `mcp.call`: protected socket only, for an
+    /// assistant on the device list, under its policy, answered with the
+    /// allowlisted fields and a stable refusal code.
+    #[tokio::test]
+    async fn assistant_calls_are_served_on_the_protected_socket_under_their_policy() {
+        let mut cfg = config_with_camera("cam-1", "rtsp://admin:hunter2@10.0.0.5/a");
+        cfg.cameras[0].name = "Porch".into();
+        let (state, handler, cfg_path) = handler_with_config("mcp-call", cfg);
+        let remote = Arc::new(crate::cloud::remote_config::RemoteConfig::new(
+            RpcHandler::new(Arc::clone(&state), test_viewer_manager(), test_aggregator()),
+            Arc::clone(&state),
+        ));
+        let node_dir = std::env::temp_dir().join(format!("nw-mcp-call-{}", uuid::Uuid::new_v4()));
+        let mut node = crate::cloud::link::CloudNode::open(node_dir.clone()).expect("node opens");
+        let db = Arc::clone(&state.read().await.db);
+        node.attach_devices(db, None).unwrap();
+        node.install_linked_for_test(
+            "http://127.0.0.1:9",
+            "6ba7b811-9dad-11d1-80b4-00c04fd430c8",
+            "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+            3,
+        )
+        .unwrap();
+        let handler = handler.with_cloud(Arc::new(
+            crate::cloud::cloud_handler::CloudHandler::new(node).with_assistant(remote),
+        ));
+        let key = ed25519_dalek::SigningKey::from_bytes(&[74; 32]);
+        let public = key.verifying_key().to_bytes();
+        let added = dispatch(
+            &handler,
+            "cloud.devices.add_assistant",
+            json!({
+                "pub": crate::cloud::link::device_trust::wire::b64(&public),
+                "label": "Kitchen assistant",
+                "role": "admin",
+                "policy": {"v": 1, "methods": ["camera.list"], "allow_pictures": false, "camera_ids": null},
+                "expires_in_days": 7,
+            }),
+        )
+        .await;
+        let device_id = added["result"]["device_id"].as_str().unwrap().to_owned();
+        let call = |method: &str| {
+            json!({"jsonrpc": "2.0", "id": 1, "method": "mcp.call",
+                   "params": {"device_id": device_id, "method": method, "params": {}}})
+        };
+        let listed = handler
+            .dispatch_from(&call("camera.list"), IpcTransport::Protected)
+            .await;
+        let denied = handler
+            .dispatch_from(&call("events.list"), IpcTransport::Protected)
+            .await;
+        let tcp = handler
+            .dispatch_from(&call("camera.list"), IpcTransport::Tcp)
+            .await;
+        let unknown = dispatch(
+            &handler,
+            "mcp.call",
+            json!({"device_id": device_id, "method": "camera.list", "as": "owner"}),
+        )
+        .await;
+        teardown(&state, &cfg_path).await;
+        let _ = std::fs::remove_dir_all(node_dir);
+
+        assert_eq!(added["result"]["result"], "accept", "{added}");
+        let cameras = listed["result"].as_array().expect("cameras");
+        assert_eq!(cameras.len(), 1);
+        assert_eq!(cameras[0]["name"], "Porch");
+        let text = listed.to_string();
+        assert!(
+            !text.contains("hunter2") && !text.contains("10.0.0.5"),
+            "{text}"
+        );
+        assert_eq!(denied["error"]["data"]["code"], "policy_denied", "{denied}");
+        assert_eq!(tcp["error"]["code"], -32601, "never over plain TCP");
+        assert_eq!(error_code(&unknown), -32602);
     }
 
     #[tokio::test]

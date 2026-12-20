@@ -23,7 +23,8 @@
 //! - [`pairing`]: pairing codes made at the recorder.
 //! - [`queue`]: operations the cloud kept for the recorder while it was
 //!   offline (`device-operations/pull` and `/results`).
-//! - [`roles`]: the minimum role of each relayed method.
+//! - [`roles`]: the minimum role of each relayed method, and the few an
+//!   assistant device may call.
 //!
 //! # The device list's byte layouts
 //!
@@ -65,6 +66,14 @@
 //!   [`PairingCodeState::check`] takes the verified request and enforces
 //!   it. Every refusal before the MAC matches is answered with the same
 //!   code, [`PAIRING_REFUSED`].
+//! - **Assistant devices.** `add` of `kind: "mcp"` carries a strict,
+//!   versioned `policy` (every other kind `null`) and an `expires_at` at
+//!   most 30 days ahead; `set_policy {pub, policy}` changes it (only an
+//!   owner, a local admin, or for a narrower policy a device of the same
+//!   user); `renew {pub, expires_at}` extends it (only a device of the user
+//!   who approved it, at most 7 days after it expired, at most 30 days
+//!   ahead and 180 days after it was first added). An assistant device
+//!   never signs an operation.
 //! - **Logging.** `Debug` of requests, replies and pairing requests never
 //!   shows `p`, `reply_key`, a reply's result or a MAC.
 
@@ -81,6 +90,10 @@ pub mod roles;
 pub mod sealing_key;
 pub mod wire;
 
+#[cfg(test)]
+mod assistant_log_tests;
+#[cfg(test)]
+mod assistant_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -154,8 +167,10 @@ impl fmt::Display for DeviceRole {
 }
 
 /// What kind of key a device is. `Recovery` is the organisation's recovery
-/// key (no role; it may only change the list). `Mcp` is reserved: it is
-/// parsed but cannot be added yet.
+/// key (no role; it may only change the list). `Mcp` is a limited assistant
+/// device: approved for at most 30 days at a time with a policy
+/// ([`crate::cloud::mcp_policy`]), it may call a few methods and never
+/// change the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeviceKind {
     Browser,
@@ -208,10 +223,15 @@ pub struct PortalActor {
     /// `None` only for a recovery key.
     pub role: Option<DeviceRole>,
     pub kind: DeviceKind,
+    /// For an assistant device: what admitting this request found (its
+    /// label, policy, source and confirmation). An assistant actor without
+    /// it is refused everything.
+    pub mcp: Option<Box<crate::cloud::mcp_policy::McpGrant>>,
 }
 
 impl PortalActor {
-    /// The actor for `record` on a link with `tenant`.
+    /// The actor for `record` on a link with `tenant` (an assistant's grant
+    /// is added when its request is admitted).
     pub fn from_record(record: &DeviceRecord, tenant: &str) -> Self {
         Self {
             device_id: record.device_id.clone(),
@@ -219,6 +239,7 @@ impl PortalActor {
             tenant: tenant.to_owned(),
             role: record.role,
             kind: record.kind,
+            mcp: None,
         }
     }
 }

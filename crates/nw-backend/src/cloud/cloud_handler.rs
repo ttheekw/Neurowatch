@@ -70,10 +70,37 @@ fn begin_input(params: &Value) -> Result<BeginInput, RpcError> {
 }
 use nw_core::ipc::RpcError;
 
+use crate::cloud::mcp_policy::Refusal;
+use crate::cloud::remote_config::RemoteConfig;
+
+/// A local assistant server's request (protected transport only).
+pub const MCP_CALL: &str = "mcp.call";
+
+/// An assistant refusal as a JSON-RPC error: its text, and `data` with
+/// the stable `code` and, when a confirmation is needed, the
+/// `request_hash` to confirm.
+fn refusal_error(refusal: Refusal) -> RpcError {
+    let mut data = json!({"code": refusal.code});
+    if let (Some(hash), Some(map)) = (refusal.request_hash, data.as_object_mut()) {
+        map.insert(
+            "request_hash".into(),
+            json!(crate::cloud::link::device_trust::wire::b64(&hash)),
+        );
+    }
+    RpcError {
+        code: -32000,
+        message: refusal.to_string(),
+        data: Some(data),
+    }
+}
+
 pub struct CloudHandler {
     node: Mutex<CloudNode>,
     publisher: Option<std::sync::Arc<PublisherSupervisor>>,
     backup: Option<std::sync::Arc<super::backup::BackupStatus>>,
+    /// What runs a local assistant's `mcp.call`, under the same checks as
+    /// the portal's.
+    assistant: Option<std::sync::Arc<RemoteConfig>>,
 }
 
 impl CloudHandler {
@@ -82,7 +109,14 @@ impl CloudHandler {
             node: Mutex::new(node),
             publisher: None,
             backup: None,
+            assistant: None,
         }
+    }
+
+    /// Serve `mcp.call` with `remote`.
+    pub fn with_assistant(mut self, remote: std::sync::Arc<RemoteConfig>) -> Self {
+        self.assistant = Some(remote);
+        self
     }
 
     pub fn with_backup_status(
@@ -153,8 +187,60 @@ impl CloudHandler {
                 Ok(json!({"checked_in":true}))
             }
             m if m.starts_with("cloud.devices.") => self.devices(m, params).await,
+            // Boxed: it runs requests through the IPC handler that calls this.
+            MCP_CALL => Box::pin(self.mcp_call(params)).await,
             _ => Err(RpcError::method_not_found()),
         }
+    }
+
+    /// `mcp.call` `{"device_id","method","params"?}`: a request of the
+    /// assistant device `device_id` from a local assistant server. The
+    /// assistant must be on the device list of the current link; the
+    /// request goes through the same allowlist, policy, confirmation,
+    /// limits, projection and audit as one through the cloud (source
+    /// `local`). A refusal is an error with `data: {"code",
+    /// "request_hash"?}`.
+    async fn mcp_call(&self, params: &Value) -> Result<Value, RpcError> {
+        let remote = self
+            .assistant
+            .clone()
+            .ok_or_else(RpcError::method_not_found)?;
+        let map = params
+            .as_object()
+            .ok_or_else(|| RpcError::invalid_params("params must be an object"))?;
+        if let Some(unknown) = map
+            .keys()
+            .find(|key| !["device_id", "method", "params"].contains(&key.as_str()))
+        {
+            return Err(RpcError::invalid_params(format!(
+                "unknown parameter {unknown}"
+            )));
+        }
+        let text = |key: &str| {
+            map.get(key)
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty() && text.len() <= 128)
+                .ok_or_else(|| RpcError::invalid_params(format!("{key} must be text")))
+        };
+        let device_id = text("device_id")?;
+        let method = text("method")?;
+        let request = match map.get("params") {
+            None | Some(Value::Null) => serde_json::Map::new(),
+            Some(Value::Object(request)) => request.clone(),
+            Some(_) => return Err(RpcError::invalid_params("params must be an object")),
+        };
+        let actor = {
+            let node = self.node.lock().await;
+            node.with_devices(|devices, link, now, at| {
+                devices.admit_local_assistant(link, device_id, method, &request, now, at)
+            })
+            .map_err(cloud_error)?
+        }
+        .map_err(refusal_error)?;
+        remote
+            .execute_assistant(method, &Value::Object(request), &actor)
+            .await
+            .map_err(refusal_error)
     }
 
     /// The approved browsers and phones of the current link, for a local
@@ -172,6 +258,11 @@ impl CloudHandler {
     /// - `cloud.devices.revoke` `{"device_id"}` or `{"pub"}` (a key never on
     ///   the list is kept out for good).
     /// - `cloud.devices.set_role` `{"device_id","role"}`.
+    /// - `cloud.devices.add_assistant` `{"pub","label","policy","expires_at"
+    ///   | "expires_in_days","role"?,"user_id"?}`: a limited assistant
+    ///   (`kind: "mcp"`), at most 30 days.
+    /// - `cloud.devices.set_policy` `{"device_id","policy"}`: an assistant's
+    ///   policy.
     /// - `cloud.devices.reset` `{}`: a new, empty list; every browser and
     ///   phone is paired again.
     async fn devices(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
@@ -184,6 +275,16 @@ impl CloudHandler {
             "cloud.devices.pair_code" => &["kind", "role"],
             "cloud.devices.revoke" => &["device_id", "pub"],
             "cloud.devices.set_role" => &["device_id", "role"],
+            "cloud.devices.add_assistant" => &[
+                "pub",
+                "label",
+                "policy",
+                "expires_at",
+                "expires_in_days",
+                "role",
+                "user_id",
+            ],
+            "cloud.devices.set_policy" => &["device_id", "pub", "policy"],
             _ => return Err(RpcError::method_not_found()),
         };
         if let Some(unknown) = params.keys().find(|key| !allowed.contains(&key.as_str())) {
@@ -226,6 +327,11 @@ impl CloudHandler {
             "cloud.devices.set_role" => {
                 node.with_devices(|devices, link, now, at| devices.set_role(link, &params, now, at))
             }
+            "cloud.devices.add_assistant" => node.with_devices(|devices, link, now, at| {
+                devices.add_assistant(link, &params, now, at)
+            }),
+            "cloud.devices.set_policy" => node
+                .with_devices(|devices, link, now, at| devices.set_policy(link, &params, now, at)),
             _ => node.with_devices(|devices, link, now, at| devices.reset(link, now, at)),
         };
         result.and_then(|result| result).map_err(cloud_error)
@@ -427,10 +533,27 @@ mod tests {
                 json!({"device_id": "x", "role": "admin", "by": "z"}),
             ),
             ("cloud.devices.reset", json!({"confirm": true})),
+            (
+                "cloud.devices.add_assistant",
+                json!({"pub": "x", "label": "a", "policy": {}, "by": "z"}),
+            ),
+            (
+                "cloud.devices.set_policy",
+                json!({"device_id": "x", "policy": {}, "role": "owner"}),
+            ),
         ] {
             let error = handler.dispatch(method, &params).await.unwrap_err();
             assert_eq!(error.code, -32602, "{method} {params}");
         }
+        // No assistant runner attached: `mcp.call` is not served.
+        let error = handler
+            .dispatch(
+                "mcp.call",
+                &json!({"device_id": "x", "method": "camera.list"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, -32601);
         let error = handler
             .dispatch("cloud.devices.approve", &json!({}))
             .await
@@ -450,11 +573,37 @@ mod tests {
                 json!({"device_id": "x", "role": "admin"}),
             ),
             ("cloud.devices.reset", json!({})),
+            (
+                "cloud.devices.add_assistant",
+                json!({"pub": "x", "label": "a", "policy": {}, "expires_in_days": 1}),
+            ),
+            (
+                "cloud.devices.set_policy",
+                json!({"device_id": "x", "policy": {}}),
+            ),
         ] {
             let error = handler.dispatch(method, &params).await.unwrap_err();
             assert_eq!(error.code, -32602, "{method}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_assistant_refusal_carries_its_code_and_request_hash() {
+        let error = refusal_error(crate::cloud::mcp_policy::confirmation_required(
+            "camera.remove",
+            &serde_json::Map::new(),
+        ));
+        assert_eq!(error.code, -32000);
+        let data = error.data.unwrap();
+        assert_eq!(data["code"], "confirmation_required");
+        assert_eq!(data["request_hash"].as_str().unwrap().len(), 43);
+        assert!(error.message.starts_with("confirmation_required: "));
+        let error = refusal_error(crate::cloud::mcp_policy::Refusal::new(
+            crate::cloud::mcp_policy::POLICY_DENIED,
+            "no",
+        ));
+        assert_eq!(error.data.unwrap(), json!({"code": "policy_denied"}));
     }
 
     fn legacy_request(endpoint: &str) -> Value {

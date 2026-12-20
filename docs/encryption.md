@@ -175,9 +175,10 @@ nothing.
     model, serial number and network hardware (MAC) address;
   - which times have recordings, and the recorder's time zone;
   - thumbnails the portal asks for;
-  - diagnostics while a portal page shows them: resource use, the video
-    decoder, each camera's stream health, and the drives with their mount
-    points and free space;
+  - diagnostics while a portal page shows them: the app version and operating
+    system (`linux`, `windows`, …), resource use, the video decoder, each
+    camera's stream health, and the drives with their mount points and free
+    space;
   - event notices for email alerts (see
     [Alert channels and email](#alert-channels-and-email));
   - the recorder's current public encryption key, and a statement of its
@@ -277,6 +278,54 @@ nothing.
   roles the recorder had already accepted. These apply again like new ones:
   only approvals have time limits, so an old removal is never refused for
   its age.
+
+  **Limited AI assistants.** An AI assistant (an MCP client) can be
+  approved on the list as its own device (`kind: "mcp"`) with its own
+  Ed25519 key, a role and a policy: which requests it may make (from a fixed
+  list: list cameras, rename them and change their recording settings,
+  remove a camera, search for cameras and add one, read events and their
+  pictures, take a snapshot, read and change alert rules), whether it may
+  see pictures, and which cameras (every camera, or some). It is added from
+  the portal by an owner, or by a browser or phone for its own user at the
+  same role or lower, or at the recorder (`cloud.devices.add_assistant`),
+  and its approval lasts at most 30 days. Only a browser or phone of the
+  user who approved it, with a role at least the assistant's, can renew it
+  (a user whose role was lowered below the assistant's cannot keep it
+  going), up to 7 days after it expired, at most
+  30 days ahead each time and never past 180 days after it was first
+  approved; after that it is approved again as a new device. Its user's
+  devices may narrow its policy; a wider one needs an owner device or a
+  local administrator (`cloud.devices.set_policy`). NeuroWatch Cloud can
+  remove it but never add one, widen a policy or extend an approval, and an
+  assistant can never change the list itself.
+
+  An assistant's requests are encrypted and signed like a browser's, and
+  the recorder checks each one against the list and the policy, field by
+  field, before it runs: an expired assistant gets `device_expired`, and a
+  request or field outside its policy is refused with a stable code.
+  Answers carry only named fields, never stream addresses, camera logins,
+  IP or MAC addresses, file paths, alert channel settings or privacy mask
+  details; free text is cleaned of anything that looks like an address. An
+  assistant changes alert rules only, never channels. A one-time
+  confirmation signed by a trusted browser or phone whose role allows the
+  request is needed to remove a camera; for any change of a camera's
+  recording settings that records less at any minute of the week
+  (continuous before events before off, judged over the whole weekly
+  schedule), switches its recording off, or shortens the padding around
+  events or how long footage without events is kept; and for any change of
+  alert rules that removes or turns off an enabled rule or changes it in
+  any way but a strictly wider one (more kinds, plugins, cameras, channels
+  or hours, a shorter quiet time). Renaming a camera, recording or keeping
+  more, adding rules and turning a rule on need none. The confirmation
+  (`approve`) is bound to this recorder, its
+  list, the assistant and the exact request, valid at most 10 minutes, used
+  once). Each assistant may make 60 requests a minute, and the login of a
+  camera found by a search can be tried 5 times in 15 minutes. Every
+  request, allowed or refused, is in the audit log as **AI assistant
+  (label) via NeuroWatch Cloud**. An assistant server on the recorder's
+  computer can call `mcp.call` on the protected local connection with the
+  assistant's device id instead; the same checks apply and the audit log
+  says **on this computer**.
 
   **The list belongs to the recorder.** It is kept in `neurowatch.db` as a
   hash chain of its changes, its latest position is also written to
