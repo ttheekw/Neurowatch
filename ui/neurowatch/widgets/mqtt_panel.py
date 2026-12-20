@@ -5,6 +5,10 @@ The panel reads ``mqtt.get`` when created, saves with ``mqtt.set`` (the
 recorder reconnects at once) and checks a broker with ``mqtt.test``; every
 call runs on a background worker. While shown it reads ``mqtt.status`` every
 few seconds, so the connection state follows a save without a reopen.
+
+When a test fails because the broker's certificate is not trusted, the panel
+shows its fingerprint and asks whether to trust it. Yes only fills in the
+fingerprint and tests again; it is kept once the settings are saved.
 """
 
 from __future__ import annotations
@@ -28,13 +32,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from neurowatch.dialogs.message import ask
 from neurowatch.ipc.sync_client import SyncIpcClient
+from neurowatch.models.certificate import format_fingerprint
 from neurowatch.models.mqtt import (
     DEFAULT_PORT,
     DEFAULT_TLS_PORT,
     KEPT_SECRET,
     MqttSettings,
     MqttStatus,
+    MqttTestResult,
     topics_help,
 )
 from neurowatch.theme import set_button_variant, set_label_role, set_status_tone
@@ -381,16 +388,56 @@ class MqttPanel(QWidget):
         elif method == "mqtt.status":
             self._show_status(MqttStatus.from_json(result))
         elif method == "mqtt.test" and isinstance(result, dict):
-            # About the form's settings, so without the saved login's note;
-            # the next status read brings it back.
-            if result.get("ok"):
-                self.status_label.setText(
-                    "The broker accepted the connection. Save to start sending."
-                )
-                set_status_tone(self.status_label, "success")
-            else:
-                self.status_label.setText(
-                    f"Test failed: {result.get('error') or 'unknown problem'}."
-                )
-                set_status_tone(self.status_label, "error")
+            self._on_tested(MqttTestResult.from_json(result))
+            return
         self._update_controls()
+
+    def _on_tested(self, result: MqttTestResult) -> None:
+        # About the form's settings, so without the saved login's note; the
+        # next status read brings it back.
+        if result.ok:
+            self.status_label.setText("The broker accepted the connection. Save to start sending.")
+            set_status_tone(self.status_label, "success")
+        else:
+            self.status_label.setText(f"Test failed: {result.error}.")
+            set_status_tone(self.status_label, "error")
+        self._update_controls()
+        settings = self.settings()
+        # With a CA file chosen, only that file decides. A closed window asks
+        # nothing more.
+        if result.certificate is None or settings.ca_file or not self.window().isVisible():
+            return
+        if self._ask_to_trust(settings, result.certificate):
+            self.fingerprint_edit.setText(result.certificate)
+            self.status_label.setText(
+                "The certificate's fingerprint is entered. Test the connection again, then save."
+            )
+            set_status_tone(self.status_label, "info")
+            self._on_test()
+
+    def _ask_to_trust(self, settings: MqttSettings, certificate: str) -> bool:
+        """Whether to trust the certificate the broker presented; no login was
+        sent to it."""
+        broker = f"{settings.host}:{settings.port}"
+        if settings.fingerprint:
+            found = (
+                f"{broker} presented another certificate than the one entered. The broker may "
+                "have a new certificate, or something else may be answering at its address."
+            )
+        else:
+            found = (
+                f"NeuroWatch cannot check the certificate {broker} presented. This is usual for "
+                "a broker that made its own."
+            )
+        return ask(
+            self,
+            "Trust this certificate?",
+            f"{found}\n\nSHA-256 fingerprint:\n{format_fingerprint(certificate)}\n\n"
+            "Compare it with your broker's own before trusting it. NeuroWatch then connects only "
+            "to a broker with exactly this certificate. Your user name and password have not "
+            "been sent.",
+            yes_text="Trust Certificate",
+            no_text="Cancel",
+            default_yes=False,
+            destructive=bool(settings.fingerprint),
+        )
