@@ -44,7 +44,8 @@
 //!   assistant (`mcp`) at its own role or lower, `revoke` of that user's
 //!   devices, `set_policy` that narrows that user's assistant's policy
 //!   ([`McpPolicy::is_narrower_or_equal`]; a wider one needs an owner), and
-//!   `renew` of an assistant that user approved.
+//!   `renew` of an assistant that user approved, at the signer's role or
+//!   lower.
 //! - The recovery key: `add` (not of an assistant) and `revoke`.
 //! - An assistant device: nothing, ever.
 //! - A local admin: `add` (browsers, phones and assistants), `revoke`,
@@ -62,8 +63,9 @@
 //! needs an assistant on the list, not revoked, that expired at most 7 days
 //! ago, a new `expires_at` with `now < expires_at <= now + 30 days` and at
 //! most 180 days after `first_added_at`, and a signer of the same user as
-//! the device that approved it. The same `expires_at` again is
-//! `no_change`, as is `set_policy` with the policy the device has.
+//! the device that approved it whose role is at least the assistant's. The
+//! same `expires_at` again is `no_change`, as is `set_policy` with the
+//! policy the device has.
 //!
 //! # Admission and replay
 //!
@@ -75,12 +77,17 @@
 //!   approved device when the entry was applied, who may make the change
 //!   (the signer table), unused `op_id`s, that the change is possible
 //!   (tombstones, already approved, unknown), reserved operations, and
-//!   that the entry changed something.
+//!   that the entry changed something. An assistant's policy is read by
+//!   its frozen version 1 shape ([`McpPolicy::from_stored_v1`]) and
+//!   compared with the frozen [`McpPolicy::narrower_or_equal_v1`], never
+//!   against the current method allowlist, camera cap or camera id rule.
 //! - Admission ([`Rules::Admission`]) adds the policy for new operations:
-//!   label and id rules, the size of `o`, the device and log caps, and the
-//!   time limits on grants (lifetime, `exp`, an `iat` at most a day ahead,
-//!   an `expires_at` still in the future, an assistant's 30-day approval,
-//!   7-day renewal grace and 180-day total).
+//!   label and id rules, the size of `o`, the device and log caps, an
+//!   assistant policy's methods, cameras and camera ids
+//!   ([`McpPolicy::from_value`]), and the time limits on grants
+//!   (lifetime, `exp`, an `iat` at most a day ahead, an `expires_at` still
+//!   in the future, an assistant's 30-day approval, 7-day renewal grace and
+//!   180-day total).
 //!
 //! An entry admitted once is always rebuilt, even after the admission
 //! policy is tightened. A change to the replay rules needs a new operation
@@ -1139,9 +1146,7 @@ impl DeviceState {
             && add.kind != DeviceKind::Mcp
             && add.expires_at.is_some_and(|expires| expires <= now);
         let policy = if add.kind == DeviceKind::Mcp {
-            let policy = McpPolicy::from_value(&add.policy)
-                .map_err(|_| OpError::Policy)?
-                .to_value();
+            let policy = parse_policy(&add.policy, rules)?.to_stored_v1();
             if add.expires_at.is_none() {
                 return Err(OpError::InvalidTarget);
             }
@@ -1232,11 +1237,14 @@ impl DeviceState {
         rules: Rules,
     ) -> Result<Plan, OpError> {
         let record = self.assistant_target(public)?;
-        let new = McpPolicy::from_value(policy).map_err(|_| OpError::Policy)?;
-        // A stored policy always parses; if it somehow does not, only a
-        // local admin or an owner may replace it.
-        let narrows = McpPolicy::from_value(&record.policy)
-            .is_ok_and(|current| new.is_narrower_or_equal(&current));
+        let new = parse_policy(policy, rules)?;
+        // The stored policy is read by its shape only, whatever the
+        // admission rules are now. It always parses; if it somehow does
+        // not, only a local admin or an owner may replace it.
+        let narrows = McpPolicy::from_stored_v1(&record.policy).is_ok_and(|current| match rules {
+            Rules::Admission => new.is_narrower_or_equal(&current),
+            Rules::Replay => new.narrower_or_equal_v1(&current),
+        });
         let allowed = match actor {
             Actor::Local => true,
             Actor::Relay => false,
@@ -1248,7 +1256,7 @@ impl DeviceState {
         if !allowed {
             return Err(OpError::NotAllowed);
         }
-        let stored = new.to_value();
+        let stored = new.to_stored_v1();
         // The policy the device already has: nothing to log.
         if stored == record.policy {
             return Ok(Plan::Nothing);
@@ -1277,13 +1285,21 @@ impl DeviceState {
         rules: Rules,
     ) -> Result<Plan, OpError> {
         let record = self.assistant_target(public)?;
-        // Only a browser or phone of the user who approved the assistant;
-        // never a local admin (who adds a new one), the relay or the
-        // recovery key.
+        // Only a browser or phone of the user who approved the assistant,
+        // whose role now is at least the assistant's (as for `add`: a
+        // user lowered since cannot keep an assistant above their role
+        // going); never a local admin (who adds a new one), the relay or
+        // the recovery key. On rebuild the signer's role is the one the
+        // list gave it when the entry was applied, so a later change of
+        // role never stops a stored log from rebuilding.
         let allowed = match actor {
             Actor::Device(signer) => {
                 signer.kind.is_interactive()
                     && record.added_by.approver_user_id.as_deref() == Some(signer.user_id.as_str())
+                    && signer
+                        .role
+                        .zip(record.role)
+                        .is_some_and(|(own, assistant)| assistant <= own)
             }
             Actor::Local | Actor::Relay => false,
         };
@@ -1407,6 +1423,19 @@ impl DeviceState {
             }
         })
     }
+}
+
+/// An assistant's policy in an `add` or `set_policy`: on admission the
+/// strict current policy ([`McpPolicy::from_value`]); on rebuild, for
+/// operations of version 1 (the only one), its frozen shape only
+/// ([`McpPolicy::from_stored_v1`]), so a stored entry never depends on
+/// the current method allowlist, camera cap or camera id rule.
+fn parse_policy(policy: &Value, rules: Rules) -> Result<McpPolicy, OpError> {
+    match rules {
+        Rules::Admission => McpPolicy::from_value(policy),
+        Rules::Replay => McpPolicy::from_stored_v1(policy),
+    }
+    .map_err(|_| OpError::Policy)
 }
 
 /// `SHA-256(IK)`, the `node_key` every operation names.

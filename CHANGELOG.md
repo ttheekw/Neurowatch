@@ -12,12 +12,17 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   which requests it may make (cameras, camera search, events, pictures,
   alert rules), whether it may see pictures and which cameras. Approvals
   last at most 30 days; a browser or phone of the user who approved it can
-  renew it, for at most 180 days in all. The recorder checks every request
-  against the policy, answers with only the fields an assistant may see (no
-  stream addresses, logins, IP or MAC addresses, file paths or alert channel
-  settings), limits how often it asks, and needs a one-time confirmation
-  from a trusted browser or phone before an assistant removes a camera,
-  switches recording off or turns alerts off. Every request is in the audit
+  renew it while their role is at least the assistant's, for at most 180
+  days in all. The recorder checks every request against the policy,
+  answers with only the fields an assistant may see (no stream addresses,
+  logins, IP or MAC addresses, file paths or alert channel settings), limits
+  how often it asks, and needs a one-time confirmation from a trusted
+  browser or phone before an assistant removes a camera, makes a camera
+  record less at any time of the week (switched off, events instead of
+  continuous, a shorter schedule) or keep less (less padding around events,
+  footage without events kept for a shorter time), or removes, turns off or
+  narrows an alert rule in any way (fewer kinds, plugins, cameras, hours or
+  channels, or a longer quiet time). Every request is in the audit
   log as **AI assistant (label) via NeuroWatch Cloud**, or **on this
   computer** for an assistant server using the protected local connection
   (`mcp.call`). Local administrators can add one and change its policy with

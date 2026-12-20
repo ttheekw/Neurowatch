@@ -269,6 +269,97 @@ fn narrower_means_fewer_methods_no_new_pictures_and_fewer_cameras() {
     assert!(wide.allows_method("events.thumbnail"));
 }
 
+#[test]
+fn a_stored_policy_is_read_by_its_shape_not_todays_admission_rules() {
+    let many: Vec<String> = (0..=MAX_POLICY_CAMERAS)
+        .map(|n| format!("cam-{n}"))
+        .collect();
+    let beyond = [
+        // A method today's allowlist does not have.
+        policy(
+            &["events.list", "camera.retired", "camera.list"],
+            true,
+            None,
+        ),
+        // Camera ids outside today's rule.
+        policy(&["camera.list"], false, Some(&["front door", "b/c"])),
+        // More cameras than today's cap.
+        json!({"v": 1, "methods": ["camera.list"], "allow_pictures": false, "camera_ids": many}),
+    ];
+    for value in &beyond {
+        assert_eq!(
+            McpPolicy::from_value(value),
+            Err(PolicyError::Malformed),
+            "{value}"
+        );
+        let stored = McpPolicy::from_stored_v1(value).unwrap();
+        // Stored canonically, and read back the same.
+        assert_eq!(
+            McpPolicy::from_stored_v1(&stored.to_stored_v1()),
+            Ok(stored.clone())
+        );
+        assert!(stored.narrower_or_equal_v1(&stored));
+    }
+    let retired = McpPolicy::from_stored_v1(&beyond[0]).unwrap();
+    assert_eq!(
+        retired.to_stored_v1(),
+        json!({"v": 1, "methods": ["camera.list", "camera.retired", "events.list"],
+               "allow_pictures": true, "camera_ids": null})
+    );
+    // The frozen comparison works on these as on any other.
+    let fewer = McpPolicy::from_stored_v1(&policy(&["camera.retired"], false, None)).unwrap();
+    assert!(fewer.narrower_or_equal_v1(&retired));
+    assert!(!retired.narrower_or_equal_v1(&fewer));
+    let odd_cameras = McpPolicy::from_stored_v1(&beyond[1]).unwrap();
+    let one_odd =
+        McpPolicy::from_stored_v1(&policy(&["camera.list"], false, Some(&["b/c"]))).unwrap();
+    assert!(one_odd.narrower_or_equal_v1(&odd_cameras));
+    assert!(!odd_cameras.narrower_or_equal_v1(&one_odd));
+    // The shape is still checked.
+    for (value, error) in [
+        (
+            json!({"v": 2, "methods": [], "allow_pictures": false, "camera_ids": null}),
+            PolicyError::Version,
+        ),
+        (
+            json!({"v": 1, "methods": [], "allow_pictures": false}),
+            PolicyError::Malformed,
+        ),
+        (
+            json!({"v": 1, "methods": [], "allow_pictures": false, "camera_ids": null, "x": 0}),
+            PolicyError::Malformed,
+        ),
+        (
+            policy(&["camera.list", "camera.list"], false, None),
+            PolicyError::Malformed,
+        ),
+        (
+            policy(&[], false, Some(&["a", "a"])),
+            PolicyError::Malformed,
+        ),
+        (
+            json!({"v": 1, "methods": [1], "allow_pictures": false, "camera_ids": null}),
+            PolicyError::Malformed,
+        ),
+        (
+            json!({"v": 1, "methods": [], "allow_pictures": "no", "camera_ids": null}),
+            PolicyError::Malformed,
+        ),
+        (
+            json!({"v": 1, "methods": [], "allow_pictures": false, "camera_ids": "a"}),
+            PolicyError::Malformed,
+        ),
+        (Value::Null, PolicyError::Malformed),
+    ] {
+        assert_eq!(McpPolicy::from_stored_v1(&value), Err(error), "{value}");
+    }
+    // A policy admission accepts reads the same both ways.
+    let admitted = policy(&["events.list", "camera.list"], true, Some(&["b", "a"]));
+    let strict = McpPolicy::from_value(&admitted).unwrap();
+    assert_eq!(McpPolicy::from_stored_v1(&admitted), Ok(strict.clone()));
+    assert_eq!(strict.to_value(), strict.to_stored_v1());
+}
+
 // Requests.
 
 #[test]
@@ -364,11 +455,15 @@ fn requests_carry_only_the_allowed_fields_and_cameras() {
 
 #[test]
 fn turning_recording_or_alerts_off_needs_a_confirmation() {
+    // A whole-day rule is "00:00" to "00:00" (the recorder refuses "24:00",
+    // and a schedule it cannot read now needs a confirmation).
     let recording = json!({
         "id": "front",
-        "recording": {"local": {"enabled": true}, "mode": "continuous", "weekly_rules": [{"days": [1], "start": "00:00", "end": "24:00", "mode": "continuous"}]}
+        "recording": {"local": {"enabled": true}, "mode": "continuous", "weekly_rules": [{"days": [1], "start": "00:00", "end": "00:00", "mode": "continuous"}]}
     });
-    let needs = |request: Value| camera_update_needs_confirmation(&recording, &object(request));
+    let facts = CameraFacts::default();
+    let needs =
+        |request: Value| camera_update_needs_confirmation(&recording, &object(request), facts);
     assert!(needs(
         json!({"id": "front", "recording": {"local": {"enabled": false}}})
     ));
@@ -377,34 +472,31 @@ fn turning_recording_or_alerts_off_needs_a_confirmation() {
         json!({"id": "front", "recording": {"weekly_rules": []}})
     ));
     assert!(needs(
-        json!({"id": "front", "recording": {"weekly_rules": [{"days": [1], "start": "00:00", "end": "24:00", "mode": "off"}]}})
+        json!({"id": "front", "recording": {"weekly_rules": [{"days": [1], "start": "00:00", "end": "00:00", "mode": "off"}]}})
     ));
     assert!(!needs(json!({"id": "front", "name": "Porch"})));
     assert!(!needs(
         json!({"id": "front", "recording": {"local": {"enabled": true}}})
     ));
+    // Longer padding after events (the default is 15 seconds).
     assert!(!needs(
-        json!({"id": "front", "recording": {"event_post_sec": 10}})
+        json!({"id": "front", "recording": {"event_post_sec": 20}})
     ));
     // Already off: switching it off again is no change.
     let off = json!({"recording": {"local": {"enabled": false}, "mode": "off"}});
     assert!(!camera_update_needs_confirmation(
         &off,
-        &object(json!({"id": "front", "recording": {"local": {"enabled": false}, "mode": "off"}}))
+        &object(json!({"id": "front", "recording": {"local": {"enabled": false}, "mode": "off"}})),
+        facts
     ));
 
-    let current = [
-        json!({"id": "a", "enabled": true}),
-        json!({"id": "b", "enabled": false}),
-    ];
-    let same = [json!({"id": "a", "enabled": true})];
+    let rule = |id: &str, enabled: bool| json!({"id": id, "name": "Rule", "enabled": enabled, "kinds": ["motion"], "channels": ["mail"]});
+    let current = [rule("a", true), rule("b", false)];
+    let same = [rule("a", true)];
     assert!(!alerts_set_needs_confirmation(&current, &same));
     assert!(alerts_set_needs_confirmation(&current, &[]));
-    assert!(alerts_set_needs_confirmation(
-        &current,
-        &[json!({"id": "a", "enabled": false})]
-    ));
-    let more = [json!({"id": "a"}), json!({"id": "c", "enabled": true})];
+    assert!(alerts_set_needs_confirmation(&current, &[rule("a", false)]));
+    let more = [rule("a", true), rule("c", true)];
     assert!(!alerts_set_needs_confirmation(&current, &more));
 
     let stored = alert_rules_for_recorder(&object(json!({

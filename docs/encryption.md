@@ -289,7 +289,9 @@ nothing.
   the portal by an owner, or by a browser or phone for its own user at the
   same role or lower, or at the recorder (`cloud.devices.add_assistant`),
   and its approval lasts at most 30 days. Only a browser or phone of the
-  user who approved it can renew it, up to 7 days after it expired, at most
+  user who approved it, with a role at least the assistant's, can renew it
+  (a user whose role was lowered below the assistant's cannot keep it
+  going), up to 7 days after it expired, at most
   30 days ahead each time and never past 180 days after it was first
   approved; after that it is approved again as a new device. Its user's
   devices may narrow its policy; a wider one needs an owner device or a
@@ -304,10 +306,18 @@ nothing.
   Answers carry only named fields, never stream addresses, camera logins,
   IP or MAC addresses, file paths, alert channel settings or privacy mask
   details; free text is cleaned of anything that looks like an address. An
-  assistant changes alert rules only, never channels. Removing a camera,
-  switching a camera's recording off and removing or turning off alert
-  rules need a one-time confirmation signed by a trusted browser or phone
-  whose role allows the request (`approve`: bound to this recorder, its
+  assistant changes alert rules only, never channels. A one-time
+  confirmation signed by a trusted browser or phone whose role allows the
+  request is needed to remove a camera; for any change of a camera's
+  recording settings that records less at any minute of the week
+  (continuous before events before off, judged over the whole weekly
+  schedule), switches its recording off, or shortens the padding around
+  events or how long footage without events is kept; and for any change of
+  alert rules that removes or turns off an enabled rule or changes it in
+  any way but a strictly wider one (more kinds, plugins, cameras, channels
+  or hours, a shorter quiet time). Renaming a camera, recording or keeping
+  more, adding rules and turning a rule on need none. The confirmation
+  (`approve`) is bound to this recorder, its
   list, the assistant and the exact request, valid at most 10 minutes, used
   once). Each assistant may make 60 requests a minute, and the login of a
   camera found by a search can be tried 5 times in 15 minutes. Every

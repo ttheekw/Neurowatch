@@ -30,10 +30,14 @@
 //!    [`CANDIDATE_ATTEMPTS_PER_WINDOW`] per [`CANDIDATE_WINDOW`] per
 //!    `candidate_id` (`candidate_limited`).
 //! 7. **One-time confirmations** ([`Confirmation`]): removing a camera,
-//!    turning a camera's recording off (`recording.local.enabled: false` or
-//!    `mode: "off"`, a weekly rule that turns it off, or emptying its weekly
-//!    schedule) and turning alerts off (an enabled rule disabled or removed)
-//!    need `approve`: a statement signed by an active browser or phone (never
+//!    a `camera.update` that stops, restricts or shortens recording or what
+//!    is kept, decided by its effect on the camera's week
+//!    ([`camera_update_needs_confirmation`]: any minute recorded less, less
+//!    event padding or a shorter retention of unmarked footage, as well as
+//!    `recording.local.enabled: false`, `mode: "off"`, a weekly rule that
+//!    turns it off or emptying its weekly schedule), and an `alerts.set`
+//!    that removes, disables or changes an enabled rule in any way but a
+//!    strictly wider one ([`alerts_set_needs_confirmation`]) need `approve`: a statement signed by an active browser or phone (never
 //!    an assistant or the recovery key) whose role allows the method, for
 //!    this recorder's node, key, organisation and list, naming this
 //!    assistant and the request's hash ([`request_hash`]), at most
@@ -246,7 +250,9 @@ pub enum PolicyError {
     Malformed,
 }
 
-const POLICY_KEYS: [&str; 4] = ["v", "methods", "allow_pictures", "camera_ids"];
+/// The keys of a version 1 policy as rebuilding the device list reads it.
+/// Frozen: see [`McpPolicy::from_stored_v1`].
+const STORED_V1_KEYS: [&str; 4] = ["v", "methods", "allow_pictures", "camera_ids"];
 
 /// What one assistant device may do, chosen when it is approved and
 /// changed with `set_policy`. Strict JSON, version 1:
@@ -254,6 +260,12 @@ const POLICY_KEYS: [&str; 4] = ["v", "methods", "allow_pictures", "camera_ids"];
 /// with exactly these keys (no duplicates), `methods` a set of
 /// [`ASSISTANT_METHODS`], `camera_ids` null for every camera or a set of
 /// at most [`MAX_POLICY_CAMERAS`] camera ids.
+///
+/// Two readers: [`Self::from_value`] for a new policy (admission: the
+/// shape and the current rules) and [`Self::from_stored_v1`] for one
+/// already on the device list (the shape only, frozen), so a later release
+/// that removes a method, tightens camera ids or lowers the camera cap
+/// still rebuilds every stored list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpPolicy {
     pub methods: BTreeSet<String>,
@@ -266,47 +278,69 @@ pub struct McpPolicy {
 pub type PolicyV1 = McpPolicy;
 
 impl McpPolicy {
-    /// Strict: see the type's documentation. Duplicate keys are refused
-    /// where the text is read ([`Self::parse_text`], and the operation
-    /// that carries it).
+    /// Strict, for a new policy: the version 1 shape
+    /// ([`Self::from_stored_v1`]) and the current admission rules: every
+    /// method one of [`ASSISTANT_METHODS`], at most [`MAX_POLICY_CAMERAS`]
+    /// cameras, each a valid camera id. Duplicate keys are refused where
+    /// the text is read ([`Self::parse_text`], and the operation that
+    /// carries it).
     pub fn from_value(value: &Value) -> Result<Self, PolicyError> {
-        let map = value.as_object().ok_or(PolicyError::Malformed)?;
-        match map.get("v").map(Value::as_u64) {
-            Some(Some(POLICY_VERSION)) => {}
-            Some(Some(_)) => return Err(PolicyError::Version),
-            _ => return Err(PolicyError::Malformed),
-        }
-        wire::exact_keys(map, &POLICY_KEYS).map_err(|_| PolicyError::Malformed)?;
-        let mut methods = BTreeSet::new();
-        for method in map
-            .get("methods")
-            .and_then(Value::as_array)
-            .ok_or(PolicyError::Malformed)?
+        let policy = Self::from_stored_v1(value)?;
+        if policy
+            .methods
+            .iter()
+            .any(|method| !ASSISTANT_METHODS.contains(&method.as_str()))
         {
-            let method = method.as_str().ok_or(PolicyError::Malformed)?;
-            if !ASSISTANT_METHODS.contains(&method) || !methods.insert(method.to_owned()) {
+            return Err(PolicyError::Malformed);
+        }
+        if let Some(ids) = &policy.camera_ids {
+            if ids.len() > MAX_POLICY_CAMERAS || !ids.iter().all(|id| is_camera_id(id)) {
                 return Err(PolicyError::Malformed);
             }
         }
+        Ok(policy)
+    }
+
+    /// A policy as stored on the device list, read while rebuilding the
+    /// list from its log (operations of version 1) and when a list is
+    /// read back. Only the shape: an object with exactly the version 1
+    /// keys, `v` 1, `methods` a list of distinct strings, `allow_pictures`
+    /// a boolean, `camera_ids` null or a list of distinct strings. No
+    /// method allowlist, camera cap or camera id rule: those are admission
+    /// rules and may be tightened by a later release, while an entry
+    /// admitted once must always rebuild.
+    ///
+    /// Frozen: never change what this accepts or gives. A new policy
+    /// shape needs a new operation version with its own reader.
+    pub fn from_stored_v1(value: &Value) -> Result<Self, PolicyError> {
+        let map = value.as_object().ok_or(PolicyError::Malformed)?;
+        match map.get("v").map(Value::as_u64) {
+            Some(Some(1)) => {}
+            Some(Some(_)) => return Err(PolicyError::Version),
+            _ => return Err(PolicyError::Malformed),
+        }
+        wire::exact_keys(map, &STORED_V1_KEYS).map_err(|_| PolicyError::Malformed)?;
+        let distinct = |value: Option<&Value>| -> Result<BTreeSet<String>, PolicyError> {
+            let mut set = BTreeSet::new();
+            for item in value
+                .and_then(Value::as_array)
+                .ok_or(PolicyError::Malformed)?
+            {
+                let item = item.as_str().ok_or(PolicyError::Malformed)?;
+                if !set.insert(item.to_owned()) {
+                    return Err(PolicyError::Malformed);
+                }
+            }
+            Ok(set)
+        };
+        let methods = distinct(map.get("methods"))?;
         let allow_pictures = map
             .get("allow_pictures")
             .and_then(Value::as_bool)
             .ok_or(PolicyError::Malformed)?;
         let camera_ids = match map.get("camera_ids") {
             Some(Value::Null) => None,
-            Some(Value::Array(ids)) => {
-                if ids.len() > MAX_POLICY_CAMERAS {
-                    return Err(PolicyError::Malformed);
-                }
-                let mut set = BTreeSet::new();
-                for id in ids {
-                    let id = id.as_str().ok_or(PolicyError::Malformed)?;
-                    if !is_camera_id(id) || !set.insert(id.to_owned()) {
-                        return Err(PolicyError::Malformed);
-                    }
-                }
-                Some(set)
-            }
+            ids @ Some(Value::Array(_)) => Some(distinct(ids)?),
             _ => return Err(PolicyError::Malformed),
         };
         Ok(Self {
@@ -321,10 +355,17 @@ impl McpPolicy {
         Self::from_value(&wire::parse_strict_json(text).map_err(|_| PolicyError::Malformed)?)
     }
 
-    /// The policy as stored and shown (sorted sets).
+    /// The policy as stored and shown: [`Self::to_stored_v1`].
     pub fn to_value(&self) -> Value {
+        self.to_stored_v1()
+    }
+
+    /// The version 1 stored form (sorted sets), what an `add` or
+    /// `set_policy` puts on the list, on admission and on rebuild alike.
+    /// Frozen, like [`Self::from_stored_v1`].
+    pub fn to_stored_v1(&self) -> Value {
         json!({
-            "v": POLICY_VERSION,
+            "v": 1,
             "methods": self.methods.iter().collect::<Vec<_>>(),
             "allow_pictures": self.allow_pictures,
             "camera_ids": self.camera_ids.as_ref().map(|ids| ids.iter().collect::<Vec<_>>()),
@@ -334,8 +375,15 @@ impl McpPolicy {
     /// Whether `self` allows nothing that `other` does not: its methods a
     /// subset, pictures only if `other` allows them, and its cameras a
     /// subset (every camera is wider than any list). `set_policy` from a
-    /// non-owner device must narrow.
+    /// non-owner device must narrow. Today the same as
+    /// [`Self::narrower_or_equal_v1`]; admission may tighten this one.
     pub fn is_narrower_or_equal(&self, other: &Self) -> bool {
+        self.narrower_or_equal_v1(other)
+    }
+
+    /// [`Self::is_narrower_or_equal`] as rebuilding a version 1 entry
+    /// decides it: by the sets alone, with no admission constant. Frozen.
+    pub fn narrower_or_equal_v1(&self, other: &Self) -> bool {
         let cameras = match (&self.camera_ids, &other.camera_ids) {
             (_, None) => true,
             (None, Some(_)) => false,
@@ -627,15 +675,107 @@ fn check_recording(recording: &Value) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Whether a `camera.update` turns the camera's recording off: recording
-/// switched off, the mode set to `off`, a weekly schedule emptied, or a new
-/// weekly schedule with a rule that records nothing. `current` is the
-/// camera as stored.
-pub fn camera_update_needs_confirmation(current: &Value, request: &Map<String, Value>) -> bool {
+/// What the recorder knows about a camera beyond its stored settings, for
+/// [`camera_update_needs_confirmation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CameraFacts {
+    /// The recorder records every camera, whatever the camera's own switch
+    /// says (`recording.local_all_cameras`).
+    pub records_all_cameras: bool,
+}
+
+/// Whether a `camera.update` stops, restricts or shortens the camera's
+/// recording or what it keeps, decided by effect. `current` is the camera
+/// as stored, `facts` what else the recorder knows about it. Needs a
+/// confirmation:
+///
+/// - the earlier triggers: recording switched off while it records, the
+///   mode set to `off`, a weekly schedule emptied, or a new schedule with a
+///   rule that records nothing;
+/// - any minute of the week recording less than before: the recording
+///   settings as they are and as they would be after the update (merged as
+///   the recorder merges them) are laid out as weekly grids
+///   ([`crate::recording::policy::weekly_modes`]) and ranked continuous >
+///   events > off, a camera that does not record at all being off
+///   everywhere, and a minute whose mode stays the same never being a
+///   drop. Events rank below continuous whether or not the camera can
+///   raise events (a camera with no motion source and no plugin raising
+///   events for it keeps nothing an event marks), so moving any minute
+///   from continuous to events needs a confirmation. Events already in
+///   the stored settings rank as events even on such a camera: the
+///   recorder keeps its footage while no detector can mark it, so taking
+///   them away stops recording;
+/// - less padding around events or a shorter time unmarked footage is
+///   kept (`event_pre_sec`, `event_post_sec`, `non_event_keep_hours`
+///   lower than stored, the recorder's default standing for a value not
+///   stored);
+/// - recording settings or a schedule that cannot be read into a grid
+///   (failing closed).
+///
+/// A request without `recording` (a new name) needs none, and neither does
+/// one that keeps or widens what is recorded and kept.
+pub fn camera_update_needs_confirmation(
+    current: &Value,
+    request: &Map<String, Value>,
+    facts: CameraFacts,
+) -> bool {
+    use crate::recording::policy::weekly_modes;
+    use nw_core::camera::{CameraRecordingConfig, RecordingMode};
+
     let Some(recording) = request.get("recording") else {
         return false;
     };
-    let stored = current.get("recording").unwrap_or(&Value::Null);
+    let stored = current
+        .get("recording")
+        .filter(|stored| stored.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if turns_recording_off(&stored, recording) {
+        return true;
+    }
+    let Some(changes) = recording.as_object() else {
+        return true;
+    };
+    let merged = merge_recording(&stored, changes);
+    let (Ok(old), Ok(new)) = (
+        serde_json::from_value::<CameraRecordingConfig>(stored),
+        serde_json::from_value::<CameraRecordingConfig>(merged),
+    ) else {
+        return true;
+    };
+    if new.non_event_keep_hours < old.non_event_keep_hours
+        || new.event_pre_sec < old.event_pre_sec
+        || new.event_post_sec < old.event_post_sec
+    {
+        return true;
+    }
+    let grid = |settings: &CameraRecordingConfig| {
+        weekly_modes(settings.mode, &settings.weekly_rules)
+            .ok()
+            .map(|modes| (settings.local.enabled || facts.records_all_cameras, modes))
+    };
+    let (Some((was_on, before)), Some((is_on, after))) = (grid(&old), grid(&new)) else {
+        return true;
+    };
+    let rank = |on: bool, mode: RecordingMode| -> u8 {
+        match mode {
+            _ if !on => 0,
+            RecordingMode::Continuous => 2,
+            RecordingMode::Events => 1,
+            RecordingMode::Off => 0,
+        }
+    };
+    before
+        .iter()
+        .zip(&after)
+        .any(|(old_mode, new_mode)| rank(is_on, *new_mode) < rank(was_on, *old_mode))
+}
+
+/// The earlier, literal triggers: recording switched off while it records,
+/// the mode set to `off`, a weekly schedule emptied, or a new weekly
+/// schedule with a rule that records nothing. `stored` is the camera's
+/// recording settings, `recording` the request's.
+fn turns_recording_off(stored: &Value, recording: &Value) -> bool {
     let records = stored
         .get("local")
         .and_then(|local| local.get("enabled"))
@@ -669,17 +809,119 @@ pub fn camera_update_needs_confirmation(current: &Value, request: &Map<String, V
     false
 }
 
-/// Whether an `alerts.set` turns alerts off: a rule enabled now is left out
-/// or disabled. `current` and `rules` as the recorder stores them.
-pub fn alerts_set_needs_confirmation(current: &[Value], rules: &[Value]) -> bool {
-    let enabled = |rule: &Value| rule.get("enabled").and_then(Value::as_bool) != Some(false);
-    current.iter().filter(|rule| enabled(rule)).any(|rule| {
-        let id = rule.get("id");
-        match rules.iter().find(|new| new.get("id") == id) {
-            None => true,
-            Some(new) => !enabled(new),
+/// The recording settings after `camera.update`, as the recorder merges
+/// them: each field the request sets replaces the stored one, except
+/// `local`, whose fields are set one by one.
+fn merge_recording(stored: &Value, changes: &Map<String, Value>) -> Value {
+    let mut merged = stored.as_object().cloned().unwrap_or_default();
+    for (field, value) in changes {
+        if field == "local" {
+            if let Some(local_changes) = value.as_object() {
+                let local = merged.entry("local").or_insert(Value::Null);
+                if !local.is_object() {
+                    *local = json!({});
+                }
+                if let Some(local) = local.as_object_mut() {
+                    local.extend(local_changes.clone());
+                }
+                continue;
+            }
         }
+        merged.insert(field.clone(), value.clone());
+    }
+    Value::Object(merged)
+}
+
+/// Whether an `alerts.set` (which replaces every rule) turns alerts off or
+/// sends fewer of them, decided rule by rule for each rule enabled now:
+/// left out, disabled, or changed in any way but a strictly wider one
+/// ([`alert_rule_covers`]). `current` and `rules` as the recorder stores
+/// them (`channels`). New rules, enabling a disabled rule, a new name and
+/// any edit of a rule disabled now need none: a rule that is off sends
+/// nothing, so changing it can only add alerts. A rule that cannot be read
+/// counts as changed.
+pub fn alerts_set_needs_confirmation(current: &[Value], rules: &[Value]) -> bool {
+    use crate::alerts::config::AlertRule;
+    let read = |rule: &Value| serde_json::from_value::<AlertRule>(rule.clone()).ok();
+    current.iter().any(|stored| {
+        let Some(old) = read(stored) else {
+            // Unreadable: changed unless it was off.
+            return stored.get("enabled").and_then(Value::as_bool) != Some(false);
+        };
+        if !old.enabled {
+            return false;
+        }
+        let new = rules
+            .iter()
+            .find(|new| new.get("id").and_then(Value::as_str) == Some(old.id.as_str()))
+            .and_then(read);
+        !new.is_some_and(|new| alert_rule_covers(&new, &old))
     })
+}
+
+/// Whether the rule `new` sends at least every alert `old` sends: still
+/// enabled; its kinds and channels supersets; its plugins every plugin
+/// (`"*"`) or a superset; its cameras every camera (empty) or a superset of
+/// a list; active at every minute `old` is (an empty schedule: always); a
+/// cooldown no longer. Anything it cannot compare counts as narrower.
+fn alert_rule_covers(
+    new: &crate::alerts::config::AlertRule,
+    old: &crate::alerts::config::AlertRule,
+) -> bool {
+    use crate::alerts::config::ANY_PLUGIN;
+    let plugins = new.plugins.iter().any(|id| id == ANY_PLUGIN)
+        || old.plugins.iter().all(|id| new.plugins.contains(id));
+    let cameras = new.cameras.is_empty()
+        || (!old.cameras.is_empty() && old.cameras.iter().all(|id| new.cameras.contains(id)));
+    let schedule = match (alert_minutes(&new.schedule), alert_minutes(&old.schedule)) {
+        (Some(new), Some(old)) => old.iter().zip(&new).all(|(was, is)| !was || *is),
+        _ => false,
+    };
+    new.enabled
+        && old.kinds.iter().all(|kind| new.kinds.contains(kind))
+        && plugins
+        && cameras
+        && old.channels.iter().all(|id| new.channels.contains(id))
+        && new.cooldown_sec <= old.cooldown_sec
+        && schedule
+}
+
+/// The minutes of the week (Monday 00:00 first) an alert schedule is
+/// active, as `AlertWindow::contains` decides them: a window from `start`
+/// to `end` on each of its days, an `end` not after `start` running into
+/// the next day (Sunday into Monday); an empty schedule is always active.
+/// `None` for a window the recorder would not accept (no days, a day past
+/// Sunday, a time that is not HH:MM, `start` equal to `end`).
+fn alert_minutes(schedule: &[crate::alerts::config::AlertWindow]) -> Option<Vec<bool>> {
+    use crate::recording::policy::minute_of_day;
+    const DAY: usize = 1440;
+    const WEEK: usize = 7 * DAY;
+    if schedule.is_empty() {
+        return Some(vec![true; WEEK]);
+    }
+    let mut active = vec![false; WEEK];
+    for window in schedule {
+        let start = minute_of_day(&window.start).ok()?;
+        let end = minute_of_day(&window.end).ok()?;
+        if window.days.is_empty() || start == end {
+            return None;
+        }
+        for day in &window.days {
+            let day = usize::from(*day);
+            if day > 6 {
+                return None;
+            }
+            let length = if start < end {
+                end - start
+            } else {
+                DAY - start + end
+            };
+            for offset in 0..length {
+                *active.get_mut((day * DAY + start + offset) % WEEK)? = true;
+            }
+        }
+    }
+    Some(active)
 }
 
 /// The assistant's alert rules as the recorder stores them: `channel_ids`
@@ -1558,5 +1800,7 @@ pub fn event_allowed(answer: &Value, policy: &McpPolicy) -> bool {
     event_camera_allowed(answer, policy)
 }
 
+#[cfg(test)]
+mod confirmation_tests;
 #[cfg(test)]
 mod tests;

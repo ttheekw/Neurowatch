@@ -61,6 +61,21 @@ fn grid(rules: &[ScheduleRule]) -> Result<Vec<Option<RecordingMode>>, &'static s
     Ok(slots)
 }
 
+/// The mode at every minute of the week, Monday 00:00 first (10080
+/// minutes): the rule covering it, or `default` where none does. The same
+/// grid [`effective_mode`] and [`next_change`] read (overnight rules run
+/// into the next day, a rule whose end equals its start covers its whole
+/// day); fails like [`validate_schedule`].
+pub fn weekly_modes(
+    default: RecordingMode,
+    rules: &[ScheduleRule],
+) -> Result<Vec<RecordingMode>, &'static str> {
+    Ok(grid(rules)?
+        .into_iter()
+        .map(|slot| slot.unwrap_or(default))
+        .collect())
+}
+
 pub fn validate_schedule(rules: &[ScheduleRule]) -> Result<(), &'static str> {
     grid(rules).map(|_| ())
 }

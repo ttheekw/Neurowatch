@@ -630,3 +630,244 @@ fn only_set_backup_key_is_reserved() {
         Err(OpError::Reserved)
     );
 }
+
+/// A second owner (`user-second`), who approves an admin assistant for
+/// another user, and later an assistant of its own.
+const SECOND_OWNER: u8 = 41;
+const OWN_ASSISTANT: u8 = 42;
+
+#[test]
+fn a_viewer_cannot_renew_an_admin_assistant_it_approved() {
+    use DeviceRole::{Admin, Owner, Viewer};
+    let mut state = base();
+    change(signed(
+        &mut state,
+        "second-owner",
+        OWNER,
+        add(
+            SECOND_OWNER,
+            DeviceKind::Browser,
+            "user-second",
+            Some(Owner),
+        ),
+    ));
+    let target = assistant(OTHER_ASSISTANT, "user-viewer", Admin, wide(), NOW + DAY);
+    change(signed(&mut state, "approve", SECOND_OWNER, target));
+    // As an owner it renews the admin assistant it approved.
+    change(signed(
+        &mut state,
+        "renew-as-owner",
+        SECOND_OWNER,
+        renew(OTHER_ASSISTANT, NOW + 2 * DAY),
+    ));
+    // Lowered to viewer, its browser may no longer keep it going.
+    change(signed(
+        &mut state,
+        "lower",
+        OWNER,
+        Target::SetRole {
+            public: public(SECOND_OWNER),
+            role: Viewer,
+        },
+    ));
+    let refused = signed(
+        &mut state,
+        "renew-as-viewer",
+        SECOND_OWNER,
+        renew(OTHER_ASSISTANT, NOW + 3 * DAY),
+    );
+    assert_eq!(refused, Err(OpError::NotAllowed));
+    assert_eq!(refused.unwrap_err().code(), "not_allowed");
+    assert_eq!(
+        record(&state, OTHER_ASSISTANT).expires_at,
+        Some(NOW + 2 * DAY)
+    );
+    // An assistant at its own role (viewer) it still renews.
+    let own = assistant(OWN_ASSISTANT, "user-second", Viewer, narrow(), NOW + DAY);
+    change(signed(&mut state, "own-assistant", SECOND_OWNER, own));
+    change(signed(
+        &mut state,
+        "renew-own-assistant",
+        SECOND_OWNER,
+        renew(OWN_ASSISTANT, NOW + 2 * DAY),
+    ));
+}
+
+#[test]
+fn a_renewal_admitted_before_the_signer_was_lowered_still_rebuilds() {
+    use super::log::{DeviceLog, LogEntry};
+    use DeviceRole::{Admin, Owner, Viewer};
+    let mut log = DeviceLog::new(NODE, &ik_pub(), TENANT, LIST).unwrap();
+    let mut entries: Vec<LogEntry> = Vec::new();
+    let pair = op_at(
+        "pair-owner",
+        OpSigner::Local,
+        add(OWNER, DeviceKind::Browser, "user-owner", Some(Owner)),
+        NOW - 500,
+    );
+    entries.push(
+        log.apply_local(&pair.to_text(), NOW - 500)
+            .unwrap()
+            .entry()
+            .unwrap(),
+    );
+    let steps = [
+        (
+            "add-admin",
+            OWNER,
+            add(ADMIN, DeviceKind::Browser, "user-admin", Some(Admin)),
+            NOW - 400,
+        ),
+        (
+            "admin-adds-assistant",
+            ADMIN,
+            assistant(ASSISTANT, "user-admin", Admin, wide(), NOW + DAY),
+            NOW - 300,
+        ),
+        (
+            "admin-renews",
+            ADMIN,
+            renew(ASSISTANT, NOW + 2 * DAY),
+            NOW - 200,
+        ),
+        (
+            "admin-lowered",
+            OWNER,
+            Target::SetRole {
+                public: public(ADMIN),
+                role: Viewer,
+            },
+            NOW - 100,
+        ),
+    ];
+    for (label, seed, target, at) in steps {
+        let signed = op_at(label, device(seed), target, at)
+            .sign(&key(seed))
+            .unwrap();
+        entries.push(log.apply_signed(&signed, at).unwrap().entry().unwrap());
+    }
+    // Now a viewer, the same browser can no longer renew it.
+    let late = op_at(
+        "viewer-renews",
+        device(ADMIN),
+        renew(ASSISTANT, NOW + 3 * DAY),
+        NOW,
+    )
+    .sign(&key(ADMIN))
+    .unwrap();
+    assert!(log.apply_signed(&late, NOW).is_err());
+    // The stored renewal was checked against the role the list gave its
+    // signer then: the log rebuilds to the same list.
+    let rebuilt = DeviceLog::rebuild(NODE, &ik_pub(), TENANT, LIST, &entries).unwrap();
+    assert_eq!(rebuilt.head(), log.head());
+    let renewed = rebuilt
+        .state()
+        .lookup_listed_device(&public(ASSISTANT))
+        .unwrap();
+    assert_eq!(renewed.expires_at, Some(NOW + 2 * DAY));
+    assert_eq!(
+        rebuilt
+            .state()
+            .lookup_listed_device(&public(ADMIN))
+            .unwrap()
+            .role,
+        Some(Viewer)
+    );
+}
+
+/// Policies only today's admission refuses: a method no longer (or not
+/// yet) offered, a camera id outside today's rule, more cameras than
+/// today's cap.
+fn beyond_admission() -> [Value; 3] {
+    let many: Vec<String> = (0..=crate::cloud::mcp_policy::MAX_POLICY_CAMERAS)
+        .map(|n| format!("cam-{n}"))
+        .collect();
+    [
+        policy(
+            &["camera.list", "events.list", "camera.retired"],
+            true,
+            None,
+        ),
+        policy(
+            &["camera.list", "events.list"],
+            false,
+            Some(&["front door", "x.y"]),
+        ),
+        json!({"v": 1, "methods": ["camera.list"], "allow_pictures": false, "camera_ids": many}),
+    ]
+}
+
+#[test]
+fn a_stored_policy_beyond_todays_admission_rules_still_rebuilds() {
+    use DeviceRole::Viewer;
+    for (n, stored) in beyond_admission().into_iter().enumerate() {
+        let parsed = McpPolicy::from_stored_v1(&stored).unwrap();
+        // Admission refuses the add.
+        let add = assistant(ASSISTANT, "user-viewer", Viewer, stored.clone(), NOW + DAY);
+        let added = op_at(&format!("add-{n}"), device(VIEWER), add, NOW - 300)
+            .sign(&key(VIEWER))
+            .unwrap();
+        assert_eq!(
+            base().apply_signed_op(&added, NOW - 300),
+            Err(OpError::Policy),
+            "{stored}"
+        );
+        // Rebuilding a log that holds it accepts it, stored as admission
+        // stores a policy (sorted sets).
+        let mut state = base();
+        change(state.replay_op(LogOrigin::Device, &added.o, &added.sig, NOW - 300));
+        assert_eq!(record(&state, ASSISTANT).policy, parsed.to_stored_v1());
+        // A narrower one from the viewer's own browser, also beyond
+        // today's rules: refused on admission, rebuilt on replay.
+        let mut narrower = parsed.clone();
+        narrower.allow_pictures = false;
+        if let Some(first) = narrower.methods.iter().next().cloned() {
+            narrower.methods.remove(&first);
+        }
+        let narrowed = op_at(
+            &format!("narrow-{n}"),
+            device(PHONE),
+            set_policy(ASSISTANT, narrower.to_stored_v1()),
+            NOW - 200,
+        )
+        .sign(&key(PHONE))
+        .unwrap();
+        let mut admitted = state.clone();
+        assert_eq!(
+            admitted.apply_signed_op(&narrowed, NOW - 200),
+            Err(OpError::Policy)
+        );
+        change(state.replay_op(LogOrigin::Device, &narrowed.o, &narrowed.sig, NOW - 200));
+        assert_eq!(record(&state, ASSISTANT).policy, narrower.to_stored_v1());
+        // Wider again from the same browser: refused on replay too, by the
+        // frozen comparison.
+        let widened = op_at(
+            &format!("widen-{n}"),
+            device(PHONE),
+            set_policy(ASSISTANT, stored.clone()),
+            NOW - 100,
+        )
+        .sign(&key(PHONE))
+        .unwrap();
+        assert_eq!(
+            state.replay_op(LogOrigin::Device, &widened.o, &widened.sig, NOW - 100),
+            Err(OpError::NotAllowed)
+        );
+    }
+    // The shape is still checked on replay.
+    let mut state = base();
+    let malformed = assistant(
+        ASSISTANT,
+        "user-viewer",
+        Viewer,
+        json!({"v": 1, "methods": "camera.list", "allow_pictures": false, "camera_ids": null}),
+        NOW + DAY,
+    );
+    let added = op_at("malformed", device(VIEWER), malformed, NOW - 300)
+        .sign(&key(VIEWER))
+        .unwrap();
+    assert_eq!(
+        state.replay_op(LogOrigin::Device, &added.o, &added.sig, NOW - 300),
+        Err(OpError::Policy)
+    );
+}

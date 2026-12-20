@@ -91,6 +91,8 @@ pub mod sealing_key;
 pub mod wire;
 
 #[cfg(test)]
+mod assistant_log_tests;
+#[cfg(test)]
 mod assistant_tests;
 #[cfg(test)]
 mod tests;

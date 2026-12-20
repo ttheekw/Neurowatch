@@ -1,0 +1,91 @@
+{
+  "assistant": {
+    "approver": "1O7Bhp-xuKToF1Fq1akxVXy1aAXD6xbo86gD1kffeGk",
+    "expires_at": 1791727500,
+    "first_added_at": 1789999200,
+    "policy": {
+      "allow_pictures": true,
+      "camera_ids": null,
+      "methods": [
+        "alerts.get",
+        "camera.list",
+        "events.get",
+        "events.list",
+        "events.thumbnail"
+      ],
+      "v": 1
+    },
+    "pub": "dyyKRCt9sG4WbPvBzLy83m8-unak6Y7z_8UZUCI31u8",
+    "role": "admin",
+    "user_id": "user-member"
+  },
+  "description": "A stored device log with assistant entries: a local admin pairs an owner browser; the owner adds a member browser (admin); the member approves an assistant (kind mcp, role admin) with a version 1 policy; the member narrows its policy; the owner widens it; the member renews it; the owner lowers the member to viewer. Every later version must rebuild these entries to head, with the assistant as listed in assistant (its policy stored as on admission, sorted) and the member a viewer, whatever its admission rules become. Never regenerated.",
+  "entries": [
+    {
+      "applied_at": 1789999000,
+      "entry_hash": "D-utVozADQMhjeRABD2RsUfKcu1VhQ_sWQw3f00JCMg",
+      "o": "{\"exp\":1790002600,\"iat\":1789999000,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"add\",\"op_id\":\"nclw0fDJuVt2lL2v8kyeNg\",\"signer\":\"local\",\"target\":{\"expires_at\":null,\"kind\":\"browser\",\"label\":\"browser of user-owner\",\"policy\":null,\"pub\":\"4oqJcHUzMr1y_vQT5rCy7xtKrdp6osFB8jNxKmh2s1E\",\"role\":\"owner\",\"user_id\":\"user-owner\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
+      "origin": 3,
+      "seq": 1,
+      "sig": ""
+    },
+    {
+      "applied_at": 1789999100,
+      "entry_hash": "s97rD0LVycN11Fhk4hdKShSqAdOJ1_PZApbet8_GXCM",
+      "o": "{\"exp\":1790002700,\"iat\":1789999100,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"add\",\"op_id\":\"Es9RMOkCTOqX0SfFv5eedA\",\"signer\":\"4oqJcHUzMr1y_vQT5rCy7xtKrdp6osFB8jNxKmh2s1E\",\"target\":{\"expires_at\":null,\"kind\":\"browser\",\"label\":\"browser of user-member\",\"policy\":null,\"pub\":\"1O7Bhp-xuKToF1Fq1akxVXy1aAXD6xbo86gD1kffeGk\",\"role\":\"admin\",\"user_id\":\"user-member\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
+      "origin": 1,
+      "seq": 2,
+      "sig": "Gqv9wbtgeekzl5Oh0wq3ez3O5BSG7d1pIZu7x1b3OTQe_8HWOJQJx_04FMwNkMksUTl4L_WE2tPBlgxSKhqfCA"
+    },
+    {
+      "applied_at": 1789999200,
+      "entry_hash": "B5xEfYrEnYIpfh8eOLy50UkuI-n7z7KBp98-WKOoWX0",
+      "o": "{\"exp\":1790002800,\"iat\":1789999200,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"add\",\"op_id\":\"rdlVSuAHruv99uOh7k4ejQ\",\"signer\":\"1O7Bhp-xuKToF1Fq1akxVXy1aAXD6xbo86gD1kffeGk\",\"target\":{\"expires_at\":1790863200,\"kind\":\"mcp\",\"label\":\"mcp of user-member\",\"policy\":{\"allow_pictures\":true,\"camera_ids\":[\"yard\",\"front\"],\"methods\":[\"events.list\",\"camera.list\",\"events.get\",\"events.thumbnail\"],\"v\":1},\"pub\":\"dyyKRCt9sG4WbPvBzLy83m8-unak6Y7z_8UZUCI31u8\",\"role\":\"admin\",\"user_id\":\"user-member\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
+      "origin": 1,
+      "seq": 3,
+      "sig": "knkWAIS5k6FLeGhoRD9eltLMlW_OIjt8wk10s-42atZDgb1cZBbfMXILiURFA00jRxXZPG6L0RCb0H2NbjVMAg"
+    },
+    {
+      "applied_at": 1789999300,
+      "entry_hash": "mi1md_T-08i5F8ty634Cd4MEnEQLCjJ9IJWtYdm6dJg",
+      "o": "{\"exp\":1790002900,\"iat\":1789999300,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"set_policy\",\"op_id\":\"irsS3YNYCAjM4q1iXHJ8pQ\",\"signer\":\"1O7Bhp-xuKToF1Fq1akxVXy1aAXD6xbo86gD1kffeGk\",\"target\":{\"policy\":{\"allow_pictures\":false,\"camera_ids\":[\"front\"],\"methods\":[\"events.list\",\"camera.list\"],\"v\":1},\"pub\":\"dyyKRCt9sG4WbPvBzLy83m8-unak6Y7z_8UZUCI31u8\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
+      "origin": 1,
+      "seq": 4,
+      "sig": "SJUTV67avL1BkbcY6PYyq3K0njXhoWr30TyaWvA5LAjsvkuqdbZwhDHrZ-tAPtjqEfI1EY8n1-grRGCprnuzCQ"
+    },
+    {
+      "applied_at": 1789999400,
+      "entry_hash": "HKDBgLnTvQ8kw0CbzHfaV3InVIJ94eEC6hCMt8RmDHg",
+      "o": "{\"exp\":1790003000,\"iat\":1789999400,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"set_policy\",\"op_id\":\"kGsRLkbW8tE-5pK_nniKTA\",\"signer\":\"4oqJcHUzMr1y_vQT5rCy7xtKrdp6osFB8jNxKmh2s1E\",\"target\":{\"policy\":{\"allow_pictures\":true,\"camera_ids\":null,\"methods\":[\"alerts.get\",\"camera.list\",\"events.get\",\"events.list\",\"events.thumbnail\"],\"v\":1},\"pub\":\"dyyKRCt9sG4WbPvBzLy83m8-unak6Y7z_8UZUCI31u8\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
+      "origin": 1,
+      "seq": 5,
+      "sig": "ylyF8YW1TsEwysws_VxnlNgFsQ14D71X1AKzBztdxaQeM5VqPyBJl96F7HZGj38-0voqUzuCHC__-IrN2489CQ"
+    },
+    {
+      "applied_at": 1789999500,
+      "entry_hash": "Ktj0pd6eg-F87qT_pJnPIOwzwg0ARi4gr0f1diPGcsE",
+      "o": "{\"exp\":1790003100,\"iat\":1789999500,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"renew\",\"op_id\":\"329XtE--95ZKrVrxq0QVZw\",\"signer\":\"1O7Bhp-xuKToF1Fq1akxVXy1aAXD6xbo86gD1kffeGk\",\"target\":{\"expires_at\":1791727500,\"pub\":\"dyyKRCt9sG4WbPvBzLy83m8-unak6Y7z_8UZUCI31u8\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
+      "origin": 1,
+      "seq": 6,
+      "sig": "Xv8NWpgsFJytD1maPwkK2SkpJaJPDVx6zSQoSF53XWB0vz73BkesfFteJdVxcATwoOQmR-dGMsLNf7UkslvmBA"
+    },
+    {
+      "applied_at": 1789999600,
+      "entry_hash": "eoiDjhiS2faqWyZ715fd1m7BGWvjcCZw0zaPTt4mkJA",
+      "o": "{\"exp\":1790003200,\"iat\":1789999600,\"list\":\"HBwcHBwcHBwcHBwcHBwcHA\",\"node\":\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\",\"node_key\":\"28KYJRxRMhtyZueNHBUcK2Kv-MuVspMJbTRjAYVE-s4\",\"op\":\"set_role\",\"op_id\":\"Of_cTLM-E4hlehWmoFPfPg\",\"signer\":\"4oqJcHUzMr1y_vQT5rCy7xtKrdp6osFB8jNxKmh2s1E\",\"target\":{\"pub\":\"1O7Bhp-xuKToF1Fq1akxVXy1aAXD6xbo86gD1kffeGk\",\"role\":\"viewer\"},\"tenant\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"v\":1}",
+      "origin": 1,
+      "seq": 7,
+      "sig": "bdTEPmT5L83N4gvps4CJ8nyM-zL3EPfpynboDqCpSDyYtwIWtCdi7mmtrG-wcDGxRVpn3qNzUA11jeEGcG-_Aw"
+    }
+  ],
+  "head": "eoiDjhiS2faqWyZ715fd1m7BGWvjcCZw0zaPTt4mkJA",
+  "ik_public": "_RckOFqgx1tk-3jNYC-h2ZH96_drE8WO1wLqyDXp9hg",
+  "list_id": "HBwcHBwcHBwcHBwcHBwcHA",
+  "member": {
+    "pub": "1O7Bhp-xuKToF1Fq1akxVXy1aAXD6xbo86gD1kffeGk",
+    "role": "viewer"
+  },
+  "node_id": "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+  "seq": 7,
+  "tenant": "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+}

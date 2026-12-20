@@ -165,7 +165,9 @@ impl ListedDevice {
         let assistant = if kind == DeviceKind::Mcp {
             wire::exact_keys(map, &LISTED_MCP_KEYS)?;
             let policy = map.get("policy").ok_or(OpError::Malformed)?;
-            McpPolicy::from_value(policy).map_err(|_| OpError::Malformed)?;
+            // A listed policy is one already on the list: read by its
+            // stored shape, never by today's admission rules.
+            McpPolicy::from_stored_v1(policy).map_err(|_| OpError::Malformed)?;
             Some(ListedAssistant {
                 policy: policy.clone(),
                 first_added_at: wire::get_u64(map, "first_added_at")?,

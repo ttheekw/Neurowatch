@@ -220,7 +220,7 @@ pub(super) const FIXTURES: [(&str, Generator); 7] = [
     ("config-pull-v2.json", config_pull_vectors),
 ];
 
-fn fixture_path(name: &str) -> PathBuf {
+pub(super) fn fixture_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("src/cloud/link/fixtures")
         .join(name)

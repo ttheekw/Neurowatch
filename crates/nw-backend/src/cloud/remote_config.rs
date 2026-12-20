@@ -195,8 +195,10 @@ impl RemoteConfig {
 
     /// A request of an assistant device, admitted by the link layer (or
     /// `mcp.call`) with its grant in `actor.mcp`. Checked again against
-    /// the allowlist and policy; a removal, a recording switched off or
-    /// fewer alerts needs the confirmation admission verified; a policy
+    /// the allowlist and policy; a removal, less recording or retention
+    /// ([`mcp_policy::camera_update_needs_confirmation`]) or fewer alerts
+    /// ([`mcp_policy::alerts_set_needs_confirmation`]) needs the
+    /// confirmation admission verified; a policy
     /// limited to some cameras limits what is read; the answer is only
     /// the allowlisted fields ([`mcp_policy::project`]); every request is
     /// audited, as the assistant.
@@ -274,12 +276,21 @@ impl RemoteConfig {
                         .cameras
                         .iter()
                         .find(|camera| camera.id == id)
-                        .and_then(|camera| serde_json::to_value(camera).ok())
+                        .and_then(|camera| {
+                            // Whether every camera records: what the stored
+                            // camera alone does not say.
+                            let facts = mcp_policy::CameraFacts {
+                                records_all_cameras: state.config.recording.local_all_cameras,
+                            };
+                            Some((serde_json::to_value(camera).ok()?, facts))
+                        })
                 };
-                let Some(current) = current else {
+                let Some((current, facts)) = current else {
                     return Err(Refusal::new(mcp_policy::REFUSED, "Camera not found"));
                 };
-                if !confirmed && mcp_policy::camera_update_needs_confirmation(&current, &request) {
+                if !confirmed
+                    && mcp_policy::camera_update_needs_confirmation(&current, &request, facts)
+                {
                     return Err(mcp_policy::confirmation_required(method, &request));
                 }
                 self.execute(method, &Value::Object(request), actor)
@@ -3725,6 +3736,69 @@ mod tests {
             .any(|entry| entry.action == "assistant_request"
                 && entry.result == "failed"
                 && entry.details.contains(mcp_policy::CONFIRMATION_REQUIRED)));
+    }
+
+    #[tokio::test]
+    async fn an_assistant_needs_a_confirmation_to_record_or_keep_less() {
+        let (remote, state, path) = remote("assistant-record-less");
+        // Continuous recording, no motion source and no plugin.
+        with_cameras(&state, &["front"]).await;
+        let by = assistant(every_method(None), None);
+        let mut refused = Vec::new();
+        for recording in [
+            json!({"mode": "events"}),
+            json!({"weekly_rules": [{"days": [0], "start": "03:00", "end": "03:01", "mode": "continuous"}],
+                   "mode": "events"}),
+            json!({"event_pre_sec": 5}),
+            json!({"event_post_sec": 0}),
+        ] {
+            let request = json!({"id": "front", "recording": recording});
+            refused.push(
+                remote
+                    .execute_assistant("camera.update", &request, &by)
+                    .await,
+            );
+        }
+        let unchanged = state.read().await.config.cameras[0].recording.clone();
+        // More padding and a longer retention are free.
+        let wider =
+            json!({"id": "front", "recording": {"event_post_sec": 30, "non_event_keep_hours": 24}});
+        let widened = remote.execute_assistant("camera.update", &wider, &by).await;
+        // With a confirmation, events it is.
+        let events = json!({"id": "front", "recording": {"mode": "events"}});
+        let hash = mcp_policy::request_hash("camera.update", &object(&events));
+        let confirmed = remote
+            .execute_assistant(
+                "camera.update",
+                &events,
+                &assistant(every_method(None), Some(hash)),
+            )
+            .await;
+        // Shorter retention of unmarked footage on the events camera.
+        let shorter = json!({"id": "front", "recording": {"non_event_keep_hours": 0}});
+        let shortened = remote
+            .execute_assistant("camera.update", &shorter, &by)
+            .await;
+        let after = state.read().await.config.cameras[0].recording.clone();
+        done(&state, &path).await;
+
+        for outcome in refused {
+            let refusal = outcome.unwrap_err();
+            assert_eq!(refusal.code, mcp_policy::CONFIRMATION_REQUIRED, "{refusal}");
+        }
+        assert_eq!(unchanged.mode, nw_core::camera::RecordingMode::Continuous);
+        assert_eq!(
+            (unchanged.event_pre_sec, unchanged.event_post_sec),
+            (10, 15)
+        );
+        assert!(widened.is_ok(), "{widened:?}");
+        assert!(confirmed.is_ok(), "{confirmed:?}");
+        assert_eq!(
+            shortened.unwrap_err().code,
+            mcp_policy::CONFIRMATION_REQUIRED
+        );
+        assert_eq!(after.mode, nw_core::camera::RecordingMode::Events);
+        assert_eq!((after.event_post_sec, after.non_event_keep_hours), (30, 24));
     }
 
     #[tokio::test]
