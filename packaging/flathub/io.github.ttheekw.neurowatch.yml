@@ -26,6 +26,8 @@ finish-args:
   - --filesystem=/media
   - --filesystem=/run/media
   - --filesystem=/mnt
+  # Flathub brings new versions: no notice to download one.
+  - --env=NW_UPDATE_CHECK=0
   # The tray icon.
   - --talk-name=org.kde.StatusNotifierWatcher
 modules:

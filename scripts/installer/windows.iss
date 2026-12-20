@@ -181,12 +181,12 @@ begin
   Result := RunServiceCommand('stop');
   if not Result then
   begin
-    MsgBox('NeuroWatch could not stop recording. Stop it from the tray icon, then uninstall again.', mbError, MB_OK);
+    SuppressibleMsgBox('NeuroWatch could not stop recording. Stop it from the tray icon, then uninstall again.', mbError, MB_OK, IDOK);
     Exit;
   end;
   Result := RunServiceCommand('uninstall');
   if not Result then
-    MsgBox('NeuroWatch could not remove its startup entries. Removing record from boot needs an administrator''s permission. Accept the prompt, or turn Record from boot off in NeuroWatch, Settings, Startup, then uninstall again.', mbError, MB_OK);
+    SuppressibleMsgBox('NeuroWatch could not remove its startup entries. Removing record from boot needs an administrator''s permission. Accept the prompt, or turn Record from boot off in NeuroWatch, Settings, Startup, then uninstall again.', mbError, MB_OK, IDOK);
 end;
 
 function InitializeSetup(): Boolean;

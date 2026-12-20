@@ -14,6 +14,9 @@ asks first. Recording goes on after the window closes: the recorder then runs
 in the first sandbox, and `--allow=per-app-dev-shm` lets a window opened later
 show its live pictures.
 
+NeuroWatch Motion and Detect cannot be installed from the Plugins page inside
+the sandbox: they run as systemd user services.
+
 ## Build, run and check it
 
 ```bash

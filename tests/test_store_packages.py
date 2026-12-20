@@ -115,3 +115,10 @@ def test_the_stores_screenshot_is_in_the_repository() -> None:
     for image in images:
         assert image.startswith(base) and image.endswith(".png")
         assert (ROOT / image.removeprefix(base)).is_file()
+
+
+def test_the_store_not_the_app_offers_updates() -> None:
+    manifest = (ROOT / "packaging/flathub/io.github.ttheekw.neurowatch.yml").read_text()
+    launcher = (ROOT / "packaging/snap/snap/local/neurowatch-snap").read_text()
+    assert "- --env=NW_UPDATE_CHECK=0" in manifest
+    assert launcher.index("export NW_UPDATE_CHECK=0") < launcher.index("exec ")

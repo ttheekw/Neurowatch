@@ -18,6 +18,10 @@ choco upgrade neurowatch --source . -y --force   # while it records
 choco uninstall neurowatch -y
 ```
 
+Check before submitting that the recorder is not left running as administrator
+after the upgrade (Task Manager, **Details**, the **Elevated** column): the
+installer starts it again itself, with the rights `choco` has.
+
 `choco pack` also works without Windows:
 
 ```bash

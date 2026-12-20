@@ -2033,8 +2033,8 @@ def test_windows_uninstall_stops_and_says_what_to_do_when_the_task_stays() -> No
     assert "Result := True" not in uninstall
     stop, remove = uninstall.split("Result := RunServiceCommand('uninstall');")
     assert "Result := RunServiceCommand('stop');" in stop
-    assert re.search(r"if not Result then\s+begin\s+MsgBox\('[^']*stop[^']*'.*\);\s+Exit;", stop)
-    failed = re.search(r"if not Result then\s+MsgBox\('((?:[^']|'')*)', mbError, MB_OK\);", remove)
+    assert re.search(r"if not Result then\s+begin\s+SuppressibleMsgBox\('[^']*stop[^']*'.*\);\s+Exit;", stop)
+    failed = re.search(r"if not Result then\s+SuppressibleMsgBox\('((?:[^']|'')*)', mbError, MB_OK, IDOK\);", remove)
     assert failed is not None
     assert failed.group(1).replace("''", "'") == (
         "NeuroWatch could not remove its startup entries. Removing record from boot needs an"

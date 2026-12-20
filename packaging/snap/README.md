@@ -13,6 +13,8 @@ Limits inside the snap:
 
 - NeuroWatch cannot start at sign-in: the systemd user service is out of reach.
   Recording goes on after the window closes, until you sign out.
+- NeuroWatch Motion and Detect cannot be installed from the Plugins page: they
+  run as systemd user services.
 - These need a connection by hand unless the store grants them:
   `removable-media` (recording to another drive), `camera` (USB cameras),
   `audio-record` (talking through a camera), and `network-observe`,
