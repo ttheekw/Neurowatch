@@ -1,7 +1,19 @@
 //! The lowest role each relayed method needs. The recorder decides roles
 //! from its own device list; a method that is not listed is refused.
+//!
+//! Who asks never comes from a request's parameters either: parameters
+//! whose name starts with `_` are the recorder's own context (who asks as
+//! `_portal_viewer`, a plugin page's `_nw_web_viewer`, the discovery flag
+//! `_portal`, the watermark user `_nw_watermark_user`), set by the recorder
+//! after a request is opened, and [`strip_recorder_context`] removes any a
+//! browser sealed.
+
+use serde_json::{Map, Value};
 
 use super::{DeviceKind, DeviceRole, PortalActor};
+
+/// The first character of a parameter only the recorder sets.
+pub const RECORDER_CONTEXT_PREFIX: char = '_';
 
 /// Methods a viewer (and anyone above) may call.
 pub const VIEWER_METHODS: &[&str] = &[
@@ -109,5 +121,122 @@ pub fn allowed_for_actor(actor: &PortalActor, method: &str) -> bool {
         DeviceKind::Browser | DeviceKind::Phone => min_role_for_method(method)
             .zip(actor.role)
             .is_some_and(|(needed, role)| role >= needed),
+    }
+}
+
+/// Remove every top-level parameter only the recorder sets (its name starts
+/// with [`RECORDER_CONTEXT_PREFIX`]) from a portal request's `params`. No
+/// relayed method takes such a field from the portal, so this applies to
+/// every method alike: a new method cannot take who asks from the browser.
+/// Returns how many were removed.
+pub fn strip_recorder_context(params: &mut Map<String, Value>) -> usize {
+    let before = params.len();
+    params.retain(|name, _| !name.starts_with(RECORDER_CONTEXT_PREFIX));
+    before - params.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Every recorder-set field goes, whatever its value; the method's own
+    /// fields (nested ones included) stay as they were.
+    #[test]
+    fn recorder_context_sealed_by_a_browser_is_removed_and_nothing_else() {
+        let mut params = json!({
+            "_portal_viewer": {"id": "user-2", "tenant_id": "t", "role": "owner"},
+            "_nw_web_viewer": {"user": "portal:t:user-2", "role": "admin"},
+            "_nw_watermark_user": "someone else",
+            "_portal": false,
+            "_": 1,
+            "_future_context": true,
+            "server": "motion",
+            "bindings": [{"server": "motion", "config": {"_kept": 1}}],
+            "public_key_": "k"
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        assert_eq!(strip_recorder_context(&mut params), 6);
+        let mut names: Vec<&str> = params.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["bindings", "public_key_", "server"]);
+        assert_eq!(params["bindings"][0]["config"]["_kept"], 1);
+        assert_eq!(strip_recorder_context(&mut params), 0);
+    }
+
+    /// The plugin methods that change or reveal the recorder's plugin set-up
+    /// need an owner or admin on a browser or phone; plugin pages and drawing
+    /// history stay open to viewers (pages see the role, not the params).
+    #[test]
+    fn plugin_methods_need_the_roles_the_map_names() {
+        let manager_only = [
+            "plugins.get",
+            "plugins.set",
+            "plugins.status",
+            "plugins.cameras",
+            "plugins.discover",
+            "plugins.inspect",
+            "plugins.add",
+            "plugins.approve",
+            "plugins.credentials",
+        ];
+        let viewers_too = [
+            "plugins.pages",
+            "plugins.web.request",
+            "plugins.web.read",
+            "plugins.history",
+        ];
+        let by = |kind, role| PortalActor {
+            device_id: "d".into(),
+            user_id: "u".into(),
+            tenant: "t".into(),
+            role,
+            kind,
+        };
+        for method in manager_only {
+            assert_eq!(
+                min_role_for_method(method),
+                Some(DeviceRole::Admin),
+                "{method}"
+            );
+            for kind in [DeviceKind::Browser, DeviceKind::Phone] {
+                assert!(allowed_for_actor(
+                    &by(kind, Some(DeviceRole::Owner)),
+                    method
+                ));
+                assert!(allowed_for_actor(
+                    &by(kind, Some(DeviceRole::Admin)),
+                    method
+                ));
+                assert!(!allowed_for_actor(
+                    &by(kind, Some(DeviceRole::Viewer)),
+                    method
+                ));
+                assert!(!allowed_for_actor(&by(kind, None), method), "{method}");
+            }
+            assert!(!allowed_for_actor(&by(DeviceKind::Recovery, None), method));
+            assert!(!allowed_for_actor(
+                &by(DeviceKind::Mcp, Some(DeviceRole::Owner)),
+                method
+            ));
+        }
+        for method in viewers_too {
+            assert_eq!(
+                min_role_for_method(method),
+                Some(DeviceRole::Viewer),
+                "{method}"
+            );
+            for role in DeviceRole::ALL {
+                assert!(allowed_for_actor(
+                    &by(DeviceKind::Browser, Some(role)),
+                    method
+                ));
+            }
+            assert!(!allowed_for_actor(&by(DeviceKind::Recovery, None), method));
+        }
+        // An "operator" is no role on the device list: it cannot be named.
+        assert_eq!(DeviceRole::parse("operator"), None);
     }
 }

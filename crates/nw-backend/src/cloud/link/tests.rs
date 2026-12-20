@@ -5436,3 +5436,190 @@ async fn a_422_drops_event_sources_first_then_the_timezone_then_held_then_hardwa
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// `p` with what only the recorder sets added by the browser, each naming
+/// someone else or a weaker rule: who asks as an owner (as the relay used to
+/// vouch), a plugin page's viewer, the watermark user and the discovery flag.
+fn with_forged_context(p: Value) -> Value {
+    let mut p = p;
+    for (name, value) in [
+        (
+            "_portal_viewer",
+            json!({"id": "someone-else", "tenant_id": TENANT, "role": "owner"}),
+        ),
+        (
+            "_nw_web_viewer",
+            json!({"user": format!("portal:{TENANT}:someone-else"), "role": "admin"}),
+        ),
+        ("_nw_watermark_user", json!("someone-else")),
+        ("_portal", json!(false)),
+    ] {
+        p[name] = value;
+    }
+    p
+}
+
+/// `request` as the relay hands it on in a configuration pull: with the
+/// relay's own `requester` word, or none.
+fn as_relayed(request: &RemoteConfigRequest, requester: Option<&Value>) -> RemoteConfigRequest {
+    let mut relayed = json!({
+        "request_id": request.request_id,
+        "method": request.method,
+        "params": request.params,
+    });
+    if let Some(requester) = requester {
+        relayed["requester"] = requester.clone();
+    }
+    serde_json::from_value(relayed).unwrap()
+}
+
+/// The plugin methods that change the recorder's plugin set-up, each with
+/// fields that would change something.
+fn plugin_changes() -> [(&'static str, Value); 4] {
+    [
+        (
+            "plugins.approve",
+            json!({"server": "motion", "public_key": "ab".repeat(32)}),
+        ),
+        ("plugins.set", json!({"servers": [], "bindings": []})),
+        (
+            "plugins.add",
+            json!({"address": "unix:/run/user/1000/neurowatch/plugins/m.sock", "id": "motion"}),
+        ),
+        (
+            "plugins.credentials",
+            json!({"server": "motion", "credential": "vendor-token"}),
+        ),
+    ]
+}
+
+/// What the relay may say about who asks: nothing, an owner, a viewer, or a
+/// role the recorder does not know. None of it is ever taken.
+fn relay_requesters() -> [Option<Value>; 4] {
+    [
+        None,
+        Some(json!({"id": BROWSER_USER, "tenant_id": TENANT, "role": "owner"})),
+        Some(json!({"id": BROWSER_USER, "tenant_id": TENANT, "role": "viewer"})),
+        Some(json!({"id": BROWSER_USER, "tenant_id": TENANT, "role": "operator"})),
+    ]
+}
+
+/// A viewer's browser that seals itself an owner (`_portal_viewer`) is still
+/// a viewer: its plugin changes are refused here, sealed, and never reach the
+/// handler, whatever the relay's `requester` says and when it says nothing.
+#[test]
+fn a_viewer_claiming_to_be_an_owner_cannot_change_plugins() {
+    let (node, dir, _db) = linked_with_db("plugins-forged-owner", None);
+    let viewer = browser_key(70);
+    pair_browser(
+        &node,
+        &viewer,
+        BROWSER_USER,
+        device_trust::DeviceRole::Viewer,
+    );
+    let mut n = 1_000;
+    for (method, p) in plugin_changes() {
+        for requester in relay_requesters() {
+            n += 1;
+            let request = browser_request(
+                &node,
+                &viewer,
+                method,
+                &request_id(n),
+                &with_forged_context(p.clone()),
+            );
+            let relayed = as_relayed(&request, requester.as_ref());
+            let reply = route_sealed(&node, &relayed);
+            assert_eq!(reply["ok"], false, "{method}, {requester:?}: {reply:?}");
+            assert_eq!(
+                reply["code"], "not_allowed",
+                "{method}, {requester:?}: {reply:?}"
+            );
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// An owner's or admin's plugin changes reach the handler as that device,
+/// as the recorder's own list records it, with only the method's own fields:
+/// what the browser sealed as who asks (or as anything else only the
+/// recorder sets) is gone, and the relay's `requester`, there or not,
+/// changes nothing.
+#[test]
+fn a_managers_plugin_changes_reach_the_handler_as_the_listed_device_only() {
+    let (node, dir, _db) = linked_with_db("plugins-managers", None);
+    let owner = browser_key(71);
+    let admin = browser_key(72);
+    pair_browser(&node, &owner, BROWSER_USER, device_trust::DeviceRole::Owner);
+    pair_browser(&node, &admin, BROWSER_USER, device_trust::DeviceRole::Admin);
+    let mut n = 2_000;
+    for (key, role) in [
+        (&owner, device_trust::DeviceRole::Owner),
+        (&admin, device_trust::DeviceRole::Admin),
+    ] {
+        let listed = device_trust::PortalActor {
+            device_id: device_trust::device_id(&public_of(key)),
+            user_id: BROWSER_USER.into(),
+            tenant: TENANT.into(),
+            role: Some(role),
+            kind: device_trust::DeviceKind::Browser,
+        };
+        for (method, p) in plugin_changes() {
+            for requester in relay_requesters() {
+                n += 1;
+                let request = browser_request(
+                    &node,
+                    key,
+                    method,
+                    &request_id(n),
+                    &with_forged_context(p.clone()),
+                );
+                let routed = node.route_portal_request(&as_relayed(&request, requester.as_ref()));
+                let devices::Routed::Handle { actor, params, .. } = routed else {
+                    panic!("{method}, {role:?}, {requester:?}: {routed:?}");
+                };
+                assert_eq!(actor, listed, "{method}, {requester:?}");
+                assert_eq!(params, p, "{method}, {role:?}, {requester:?}");
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Not only the plugin methods: every method that reaches the handler
+/// arrives without any parameter only the recorder sets, so a method added
+/// later cannot take who asks from the browser either.
+#[test]
+fn no_relayed_method_passes_on_what_only_the_recorder_sets() {
+    let (node, dir, _db) = linked_with_db("recorder-context", None);
+    let owner = browser_key(73);
+    pair_browser(&node, &owner, BROWSER_USER, device_trust::DeviceRole::Owner);
+    let own_fields = json!({
+        "id": "cam-1",
+        "camera_id": "cam-1",
+        "settings": {"_nested_fields_stay": true},
+    });
+    let mut handled = 0;
+    for (n, method) in device_trust::roles::all_mapped_methods().enumerate() {
+        // The device list's own methods are answered by the link itself.
+        if method.starts_with("devices.") {
+            continue;
+        }
+        let request = browser_request(
+            &node,
+            &owner,
+            method,
+            &request_id(3_000 + n as u64),
+            &with_forged_context(own_fields.clone()),
+        );
+        let routed = node.route_portal_request(&as_relayed(&request, None));
+        let devices::Routed::Handle { actor, params, .. } = routed else {
+            panic!("{method}: {routed:?}");
+        };
+        assert_eq!(params, own_fields, "{method}");
+        assert_eq!(actor.role, Some(device_trust::DeviceRole::Owner));
+        handled += 1;
+    }
+    assert!(handled > 50, "{handled} methods checked");
+    fs::remove_dir_all(dir).unwrap();
+}

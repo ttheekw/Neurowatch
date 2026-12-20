@@ -108,7 +108,7 @@ pub use pairing::{
     confirm_mac, device_record_bytes, pairing_mac, PairingCode, PairingCodeState, PairingDevice,
     PairingError, PairingGrant, PairingRequest, PairingSecret, PAIRING_REFUSED,
 };
-pub use roles::{allowed_for_actor, min_role_for_method};
+pub use roles::{allowed_for_actor, min_role_for_method, strip_recorder_context};
 pub use sealing_key::{
     startup_key, SealingKey, SealingKeyError, SealingKeyStatement, SealingKeys, StartupKey,
 };
