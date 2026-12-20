@@ -9,6 +9,7 @@
 //! [`RunningCloud::shutdown`] when the backend stops, before the cameras stop.
 
 pub mod backup;
+pub mod backup_events;
 pub mod backup_sound;
 pub mod cloud_handler;
 pub mod encoded_replay;

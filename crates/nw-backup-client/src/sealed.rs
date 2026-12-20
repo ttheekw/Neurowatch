@@ -457,6 +457,21 @@ impl SealState {
         store(parts, now_us(), track, outbox, None).0
     }
 
+    /// An event clip ended: the open object is finished now (its last chunk
+    /// and manifest sent, not held until the next clip), and the next object
+    /// starts at the next keyframe. The current picture group is not kept:
+    /// the next clip brings its own.
+    pub(crate) fn end_clip(&mut self, track: u32, outbox: &mut Outbox) -> u64 {
+        if self.stopped {
+            return 0;
+        }
+        let kept = self.finish(track, outbox);
+        self.gop.clear();
+        self.gop_bytes = 0;
+        self.gop_dropped = true;
+        kept
+    }
+
     /// The backup stops or the track goes: the open object is finished, and
     /// nothing more is sealed.
     pub(crate) fn stop(&mut self, track: u32, outbox: &mut Outbox) -> u64 {
@@ -711,6 +726,31 @@ impl SealedTrack {
         if newest > 0 {
             self.state.pushed.send_replace(newest);
         }
+    }
+
+    /// An event clip ended (the camera is backed up as event clips): the
+    /// object being sealed is finished now, so all of the clip is sent
+    /// without waiting for the next one. The next clip starts a new object at
+    /// its first keyframe; pictures before one are dropped.
+    pub fn end_clip(&self) {
+        let Some(seal) = &self.state.seal else {
+            return;
+        };
+        let newest = {
+            let mut seal = lock(seal);
+            let mut outbox = lock(&self.state.outbox);
+            seal.end_clip(self.state.number, &mut outbox)
+        };
+        if newest > 0 {
+            self.state.pushed.send_replace(newest);
+        }
+    }
+
+    /// Time of the camera left out on purpose (between event clips, µs on
+    /// the units' clock): reported to the ingest as a `Gap` that names no
+    /// unit numbers, so it gives up nothing.
+    pub fn left_out(&self, from_time_us: i64, to_time_us: i64) {
+        lock(&self.state.outbox).left_out(from_time_us, to_time_us, GapReason::BetweenEvents);
     }
 
     /// The sound's AAC format (or none). A change starts a new object at the

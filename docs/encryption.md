@@ -300,9 +300,15 @@ nothing.
   - **What the backup server sees:** each file's name (camera, date and
     time), when it starts and ends, how many pictures it holds, its size, the
     codec and picture size, the frame rate the recorder measured and whether
-    it holds sound. It cannot see the pictures or hear the sound.
+    it holds sound. It cannot see the pictures or hear the sound. For a
+    camera backed up as [event clips](cloud-backup.md), it also sees when
+    each clip starts and ends, and so when the camera saw motion or a
+    detection, and the times between clips, which the recorder reports as
+    time with no footage.
   - **On the recorder**, the newest few seconds of a backed-up camera's video
     are held unencrypted in memory while they are encrypted, never on disk.
+    A camera backed up as event clips also holds its pre-roll (5 seconds by
+    default, at most 60 and 32 MB) unencrypted in memory between clips.
   - **While the backup server cannot be reached**, the recorder keeps the
     footage waiting to be sent on its own disk, already encrypted. Footage an
     earlier version kept there unencrypted is deleted when the recorder starts,

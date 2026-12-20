@@ -90,7 +90,58 @@ pub struct CameraGrant {
     /// ingest before protocol 2 ignores it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub require_sealed: bool,
+    /// What of the camera's footage is backed up: all of it, or clips around
+    /// its motion and detection events. Left out when continuous, so grants
+    /// without it sign the same bytes as before; absent (older tickets):
+    /// continuous.
+    #[serde(default, skip_serializing_if = "BackupMode::is_continuous")]
+    pub mode: BackupMode,
+    /// Event clips: seconds kept before an event starts
+    /// ([`pre_roll_seconds`](Self::pre_roll_seconds); absent: the default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_roll_s: Option<u32>,
+    /// Event clips: seconds kept after an event ends
+    /// ([`post_roll_seconds`](Self::post_roll_seconds); absent: the default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_roll_s: Option<u32>,
+    /// The name of a trip the owner set in the portal (backup while they are
+    /// away), for the recorder to show. Absent: no trip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trip_name: Option<String>,
+    /// When that trip ends (ms since the Unix epoch). Absent: no end set, or
+    /// no trip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trip_ends_at_ms: Option<i64>,
 }
+
+/// What of a camera's footage a plan backs up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupMode {
+    /// Everything the camera sends (every ticket before event clips).
+    #[default]
+    Continuous,
+    /// Clips around the camera's motion and detection events: from a
+    /// keyframe up to the pre-roll before each event until the post-roll
+    /// after it, with nothing in between.
+    Events,
+}
+
+impl BackupMode {
+    pub fn is_continuous(&self) -> bool {
+        *self == BackupMode::Continuous
+    }
+}
+
+/// Event clips: seconds kept before an event when a grant does not say.
+pub const DEFAULT_PRE_ROLL_S: u32 = 5;
+/// Event clips: seconds kept after an event when a grant does not say.
+pub const DEFAULT_POST_ROLL_S: u32 = 15;
+/// The longest pre-roll a recorder keeps (it holds that much of the camera
+/// in memory all the time).
+pub const MAX_PRE_ROLL_S: u32 = 60;
+/// The longest post-roll a recorder keeps.
+pub const MAX_POST_ROLL_S: u32 = 300;
 
 /// A stream as a plan priced it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -219,6 +270,30 @@ impl CameraGrant {
             self.move_every_s.clamp(60, 86_400)
         }
     }
+
+    /// Event clips: seconds kept before an event starts, at most
+    /// [`MAX_PRE_ROLL_S`] ([`DEFAULT_PRE_ROLL_S`] when the grant does not say).
+    pub fn pre_roll_seconds(&self) -> u32 {
+        clamp_pre_roll(self.pre_roll_s)
+    }
+
+    /// Event clips: seconds kept after an event ends, at most
+    /// [`MAX_POST_ROLL_S`] ([`DEFAULT_POST_ROLL_S`] when the grant does not say).
+    pub fn post_roll_seconds(&self) -> u32 {
+        clamp_post_roll(self.post_roll_s)
+    }
+}
+
+/// A pre-roll as a recorder keeps it: the default when unset, never more
+/// than [`MAX_PRE_ROLL_S`].
+pub fn clamp_pre_roll(seconds: Option<u32>) -> u32 {
+    seconds.unwrap_or(DEFAULT_PRE_ROLL_S).min(MAX_PRE_ROLL_S)
+}
+
+/// A post-roll as a recorder keeps it: the default when unset, never more
+/// than [`MAX_POST_ROLL_S`].
+pub fn clamp_post_roll(seconds: Option<u32>) -> u32 {
+    seconds.unwrap_or(DEFAULT_POST_ROLL_S).min(MAX_POST_ROLL_S)
 }
 
 impl Ticket {
@@ -496,6 +571,11 @@ mod tests {
                 hot_s: 0,
                 move_every_s: 0,
                 require_sealed: false,
+                mode: BackupMode::Continuous,
+                pre_roll_s: None,
+                post_roll_s: None,
+                trip_name: None,
+                trip_ends_at_ms: None,
             }],
         }
     }
@@ -776,6 +856,11 @@ mod tests {
             hot_s,
             move_every_s,
             require_sealed: false,
+            mode: BackupMode::Continuous,
+            pre_roll_s: None,
+            post_roll_s: None,
+            trip_name: None,
+            trip_ends_at_ms: None,
         };
         assert_eq!(
             grant(3600, 0, 0).hot_seconds(),
@@ -947,6 +1032,11 @@ mod tests {
                 tolerance_percent: 20,
             }),
             require_sealed: false,
+            mode: BackupMode::Continuous,
+            pre_roll_s: None,
+            post_roll_s: None,
+            trip_name: None,
+            trip_ends_at_ms: None,
         }
     }
 
@@ -1012,5 +1102,132 @@ mod tests {
         }))
         .unwrap();
         assert!(!old.cameras[0].require_sealed);
+    }
+
+    /// Grants from before event clips name no mode: they are continuous,
+    /// and a continuous grant writes exactly the bytes it did before.
+    #[test]
+    fn a_grant_without_a_mode_is_continuous_and_signs_the_same_bytes() {
+        let old: CameraGrant = serde_json::from_value(serde_json::json!({
+            "camera_id": "cam-1", "retention_s": 60,
+            "limits": {"max_long_side": 1, "max_short_side": 1,
+                       "max_fps": 1.0, "max_bitrate_bps": 1}
+        }))
+        .unwrap();
+        assert_eq!(old.mode, BackupMode::Continuous);
+        assert!(old.mode.is_continuous());
+        assert_eq!((old.pre_roll_s, old.post_roll_s), (None, None));
+        assert_eq!(
+            (old.trip_name.as_deref(), old.trip_ends_at_ms),
+            (None, None)
+        );
+        assert_eq!(
+            (old.pre_roll_seconds(), old.post_roll_seconds()),
+            (DEFAULT_PRE_ROLL_S, DEFAULT_POST_ROLL_S)
+        );
+        assert_eq!(BackupMode::default(), BackupMode::Continuous);
+
+        // Written back: none of the new fields appear.
+        let json = serde_json::to_string(&old).unwrap();
+        assert_eq!(
+            json,
+            r#"{"camera_id":"cam-1","retention_s":60,"sound":false,"limits":{"max_long_side":1,"max_short_side":1,"max_fps":1.0,"max_bitrate_bps":1}}"#
+        );
+        // Saying continuous outright reads the same and writes nothing more.
+        let said: CameraGrant = serde_json::from_value(serde_json::json!({
+            "camera_id": "cam-1", "retention_s": 60, "mode": "continuous",
+            "limits": {"max_long_side": 1, "max_short_side": 1,
+                       "max_fps": 1.0, "max_bitrate_bps": 1}
+        }))
+        .unwrap();
+        assert_eq!(said, old);
+        assert_eq!(serde_json::to_string(&said).unwrap(), json);
+        // A mode this recorder does not know is not taken for continuous.
+        assert!(serde_json::from_value::<CameraGrant>(serde_json::json!({
+            "camera_id": "cam-1", "retention_s": 60, "mode": "sometimes",
+            "limits": {"max_long_side": 1, "max_short_side": 1,
+                       "max_fps": 1.0, "max_bitrate_bps": 1}
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn an_event_clip_grant_round_trips_with_its_rolls_and_trip() {
+        let grant = CameraGrant {
+            mode: BackupMode::Events,
+            pre_roll_s: Some(8),
+            post_roll_s: Some(30),
+            trip_name: Some("Summer holiday".into()),
+            trip_ends_at_ms: Some(NOW + 86_400_000),
+            ..full_grant()
+        };
+        let json = serde_json::to_string(&grant).unwrap();
+        let tail = format!(
+            r#""tolerance_percent":20}},"mode":"events","pre_roll_s":8,"post_roll_s":30,"trip_name":"Summer holiday","trip_ends_at_ms":{}}}"#,
+            NOW + 86_400_000
+        );
+        assert!(json.ends_with(&tail), "{json}");
+        let read: CameraGrant = serde_json::from_str(&json).unwrap();
+        assert_eq!(read, grant);
+        assert_eq!((read.pre_roll_seconds(), read.post_roll_seconds()), (8, 30));
+
+        // Signed and verified like any other claim.
+        let (portal, node) = keys();
+        let mut ticket = ticket(&node);
+        ticket.cameras = vec![grant.clone()];
+        let text = issue(&ticket, &portal);
+        let got = verify(
+            &text,
+            &[portal.verifying_key()],
+            "ingest-1.neurowatch.app",
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(got.cameras[0], grant);
+        assert_eq!(
+            read_claims(&text).unwrap().cameras[0].mode,
+            BackupMode::Events
+        );
+
+        // Events with the rolls left to the recorder: its defaults.
+        let bare: CameraGrant =
+            serde_json::from_str(&format!(r#"{}"mode":"events"}}"#, protocol_1_prefix())).unwrap();
+        assert_eq!(bare.mode, BackupMode::Events);
+        assert_eq!(
+            (bare.pre_roll_seconds(), bare.post_roll_seconds()),
+            (DEFAULT_PRE_ROLL_S, DEFAULT_POST_ROLL_S)
+        );
+        assert!(serde_json::to_string(&bare)
+            .unwrap()
+            .ends_with(r#""mode":"events"}"#));
+    }
+
+    /// `full_grant()`'s JSON up to its closing brace, for adding fields.
+    fn protocol_1_prefix() -> String {
+        let json = serde_json::to_string(&full_grant()).unwrap();
+        format!("{},", json.strip_suffix('}').unwrap())
+    }
+
+    #[test]
+    fn rolls_are_clamped_to_what_a_recorder_keeps() {
+        assert_eq!(clamp_pre_roll(None), DEFAULT_PRE_ROLL_S);
+        assert_eq!(clamp_post_roll(None), DEFAULT_POST_ROLL_S);
+        assert_eq!(clamp_pre_roll(Some(0)), 0);
+        assert_eq!(clamp_post_roll(Some(0)), 0);
+        assert_eq!(clamp_pre_roll(Some(MAX_PRE_ROLL_S)), MAX_PRE_ROLL_S);
+        assert_eq!(clamp_pre_roll(Some(MAX_PRE_ROLL_S + 1)), MAX_PRE_ROLL_S);
+        assert_eq!(clamp_pre_roll(Some(u32::MAX)), MAX_PRE_ROLL_S);
+        assert_eq!(clamp_post_roll(Some(MAX_POST_ROLL_S + 1)), MAX_POST_ROLL_S);
+        assert_eq!(clamp_post_roll(Some(u32::MAX)), MAX_POST_ROLL_S);
+        let grant = CameraGrant {
+            mode: BackupMode::Events,
+            pre_roll_s: Some(3600),
+            post_roll_s: Some(3600),
+            ..full_grant()
+        };
+        assert_eq!(
+            (grant.pre_roll_seconds(), grant.post_roll_seconds()),
+            (MAX_PRE_ROLL_S, MAX_POST_ROLL_S)
+        );
     }
 }

@@ -557,6 +557,11 @@ fn ticket(seal_key: Option<&str>) -> Ticket {
             seal_key: seal_key.map(str::to_owned),
             priced: None,
             require_sealed: false,
+            mode: crate::ticket::BackupMode::Continuous,
+            pre_roll_s: None,
+            post_roll_s: None,
+            trip_name: None,
+            trip_ends_at_ms: None,
         }],
     }
 }

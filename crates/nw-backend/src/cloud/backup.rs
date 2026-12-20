@@ -24,7 +24,15 @@
 //! [`CHANGED_AFTER`] (bitrate, frame rate, size, H.265 → H.264) is still
 //! backed up, and is reported (`CameraReport::stream_changed`, the
 //! `backup_stream_changed` event) until it is back or priced again.
-use std::collections::HashMap;
+//!
+//! A plan may back up only event clips (`CameraGrant::mode`
+//! [`BackupMode::Events`]): the capture then follows the camera's motion and
+//! detection events and sends only the clips around them, with their pre-
+//! and post-roll ([`super::backup_events`]). A continuous plan (every ticket
+//! without a mode) is copied as before: no pre-roll buffer, no events
+//! followed. A renewed ticket can switch a camera between the two without
+//! restarting its capture.
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,12 +46,14 @@ use nw_backup_protocol::{
     frame::{flags, MediaKind, MediaUnit},
     limits::{Limits, Meter},
     messages::{Codec, TrackFormat, TrackKind},
-    ticket::{self, PricedStream, SeenStream},
+    ticket::{self, BackupMode, CameraGrant, PricedStream, SeenStream},
 };
 use nw_core::encoded::VideoCodec;
+use nw_core::event::{EventNotice, EventPhase, EventRecord};
 use serde::Serialize;
-use tokio::sync::{watch, RwLock};
+use tokio::sync::{broadcast, watch, RwLock};
 
+use super::backup_events::{ClipSettings, EventGate, Output};
 use super::backup_sound::{SoundFrame, SoundPath};
 use super::link::backup::{parse_backup_reply, BackupAssignment};
 use super::link::services::BACKUP_SERVICE;
@@ -136,6 +146,61 @@ pub struct CameraReport {
     /// an earlier version was deleted unsent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    /// What of the camera is backed up: all of it (left out), or event clips.
+    #[serde(skip_serializing_if = "BackupMode::is_continuous")]
+    pub mode: BackupMode,
+    /// Event clips: seconds kept before and after each event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_roll_s: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_roll_s: Option<u32>,
+    /// A trip the owner set in the portal, going on now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trip: Option<TripReport>,
+}
+
+/// A trip named in a camera's grant (the owner is away).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TripReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// When it ends (ms since the Unix epoch), if set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ends_at_ms: Option<i64>,
+}
+
+/// Longest trip name shown.
+const TRIP_NAME_CHARS: usize = 80;
+
+impl TripReport {
+    /// The trip a grant names, cleaned for showing (`None`: no trip).
+    fn of(grant: &CameraGrant) -> Option<Self> {
+        let name = grant
+            .trip_name
+            .as_deref()
+            .map(|name| {
+                name.chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect::<String>()
+                    .trim()
+                    .chars()
+                    .take(TRIP_NAME_CHARS)
+                    .collect::<String>()
+            })
+            .filter(|name| !name.is_empty());
+        if name.is_none() && grant.trip_ends_at_ms.is_none() {
+            return None;
+        }
+        Some(Self {
+            name,
+            ends_at_ms: grant.trip_ends_at_ms,
+        })
+    }
+
+    /// Still going on at `now_ms` (a trip without an end is).
+    fn going_on(&self, now_ms: i64) -> bool {
+        self.ends_at_ms.is_none_or(|end| end > now_ms)
+    }
 }
 
 /// Which backed-up streams have sent more than they were priced for, and
@@ -325,6 +390,8 @@ struct Running {
     /// Cameras whose unencrypted outage footage (an earlier version's) was
     /// deleted at start, with what to say.
     discarded: HashMap<String, String>,
+    /// Each camera's trip, from the newest ticket (grants that name one).
+    trips: HashMap<String, TripReport>,
 }
 
 /// What to say about unencrypted outage footage an earlier version left,
@@ -454,6 +521,7 @@ fn apply(
             priced: HashMap::new(),
             changes: ChangeWatch::default(),
             discarded,
+            trips: HashMap::new(),
         });
     }
     let Some(running) = running.as_mut() else {
@@ -465,12 +533,19 @@ fn apply(
         .iter()
         .filter_map(|grant| Some((grant.camera_id.clone(), grant.priced.clone()?)))
         .collect();
-    // Cameras with a plan get a capture (limits follow plan changes);
-    // cameras that lost theirs stop.
+    running.trips = claims
+        .cameras
+        .iter()
+        .filter_map(|grant| Some((grant.camera_id.clone(), TripReport::of(grant)?)))
+        .collect();
+    // Cameras with a plan get a capture (limits, and event clips or not,
+    // follow plan changes); cameras that lost theirs stop.
     for grant in &claims.cameras {
+        let clips = ClipSettings::for_grant(grant);
         match running.captures.get(&grant.camera_id) {
             Some(capture) if capture.sound == grant.sound && capture.named == named(grant) => {
-                capture.set_limits(grant.limits)
+                capture.set_limits(grant.limits);
+                capture.set_clips(clips);
             }
             existing => {
                 // New, sound switched on or off, or another stream: (re)start its capture.
@@ -486,6 +561,7 @@ fn apply(
                     grant.limits,
                     grant.sound,
                     named(grant),
+                    clips,
                 );
                 running.captures.insert(grant.camera_id.clone(), capture);
             }
@@ -554,6 +630,7 @@ fn report(running: &Option<Running>, off: Option<&str>) -> StatusReport {
         };
     };
     let status = running.backup.status();
+    let now_ms = crate::events::now_ms();
     let mut cameras: Vec<CameraReport> = running
         .captures
         .iter()
@@ -581,6 +658,18 @@ fn report(running: &Option<Running>, off: Option<&str>) -> StatusReport {
                 notice: live
                     .and_then(|t| t.notice.clone())
                     .or_else(|| running.discarded.get(id).cloned()),
+                mode: if info.clips.is_some() {
+                    BackupMode::Events
+                } else {
+                    BackupMode::Continuous
+                },
+                pre_roll_s: info.clips.map(|clips| clips.pre_roll_s()),
+                post_roll_s: info.clips.map(|clips| clips.post_roll_s()),
+                trip: running
+                    .trips
+                    .get(id)
+                    .filter(|trip| trip.going_on(now_ms))
+                    .cloned(),
             }
         })
         .collect();
@@ -615,6 +704,44 @@ struct CaptureInfo {
     problem: Option<String>,
     /// The codec being sent (`h264`, `h265`), once known.
     codec: Option<&'static str>,
+    /// Event clips, as the plan asks now (`None`: continuous).
+    clips: Option<ClipSettings>,
+}
+
+/// Whether a capture sends event clips, and with which rolls: set by the
+/// plan check, read by the capture thread only when it changed.
+struct ClipControl {
+    wanted: Mutex<Option<ClipSettings>>,
+    changed: AtomicBool,
+}
+
+impl ClipControl {
+    fn new(clips: Option<ClipSettings>) -> Self {
+        Self {
+            wanted: Mutex::new(clips),
+            // A continuous capture never has anything to set up.
+            changed: AtomicBool::new(clips.is_some()),
+        }
+    }
+
+    fn set(&self, clips: Option<ClipSettings>) {
+        if let Ok(mut wanted) = self.wanted.lock() {
+            if *wanted != clips {
+                *wanted = clips;
+                self.changed.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// What changed since the last look, if anything (one atomic load when
+    /// nothing did).
+    fn take_change(&self) -> Option<Option<ClipSettings>> {
+        if !self.changed.load(Ordering::Acquire) {
+            return None;
+        }
+        self.changed.store(false, Ordering::Release);
+        self.wanted.lock().ok().map(|wanted| *wanted)
+    }
 }
 
 /// The stream a plan is for, as the capture names it (`None`: an older
@@ -637,9 +764,11 @@ struct Capture {
     thread: Option<std::thread::JoinHandle<()>>,
     info: Arc<Mutex<CaptureInfo>>,
     limits: Arc<Mutex<Limits>>,
+    clips: Arc<ClipControl>,
 }
 
 impl Capture {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         state: Arc<RwLock<AppState>>,
         backup: Arc<Backup>,
@@ -647,21 +776,25 @@ impl Capture {
         limits: Limits,
         sound: bool,
         named: Option<&'static str>,
+        clips: Option<ClipSettings>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let info = Arc::new(Mutex::new(CaptureInfo {
             stream: named.unwrap_or("main"),
             problem: None,
             codec: None,
+            clips,
         }));
         let limits = Arc::new(Mutex::new(limits));
+        let clips = Arc::new(ClipControl::new(clips));
         let thread = std::thread::Builder::new()
             .name(format!("backup-{camera_id}"))
             .spawn({
-                let (stop, info, limits) = (stop.clone(), info.clone(), limits.clone());
+                let (stop, info, limits, clips) =
+                    (stop.clone(), info.clone(), limits.clone(), clips.clone());
                 move || {
                     capture(
-                        &state, &backup, &camera_id, &limits, sound, named, &info, &stop,
+                        &state, &backup, &camera_id, &limits, sound, named, &info, &stop, &clips,
                     )
                 }
             })
@@ -674,6 +807,7 @@ impl Capture {
             thread,
             info,
             limits,
+            clips,
         }
     }
 
@@ -684,6 +818,15 @@ impl Capture {
     fn set_limits(&self, limits: Limits) {
         if let Ok(mut current) = self.limits.lock() {
             *current = limits;
+        }
+    }
+
+    /// Event clips with these rolls, or continuous (`None`): the capture
+    /// switches on its next unit, without reconnecting.
+    fn set_clips(&self, clips: Option<ClipSettings>) {
+        self.clips.set(clips);
+        if let Ok(mut info) = self.info.lock() {
+            info.clips = clips;
         }
     }
 }
@@ -718,10 +861,16 @@ fn capture(
     named: Option<&'static str>,
     info: &Mutex<CaptureInfo>,
     stop: &AtomicBool,
+    clips: &ClipControl,
 ) {
     let mut stream: &'static str = named.unwrap_or("main");
     // A named stream is never swapped for the other one.
     let switchable = named.is_none();
+    // Event clips: the gate and the camera's events, kept across
+    // reconnections; `None` (continuous) has neither.
+    let mut clipping: Option<Clipping> = None;
+    // What the gate says to do, reused.
+    let mut outputs: Vec<Output> = Vec::new();
     'connection: while !stop.load(Ordering::Acquire) {
         let subscribed = {
             let state = state.blocking_read();
@@ -778,6 +927,21 @@ fn capture(
         // Over the plan's frame rate: said, nothing sealed.
         let mut too_fast = false;
         while !stop.load(Ordering::Acquire) {
+            if let Some(wanted) = clips.take_change() {
+                switch_clips(
+                    &mut clipping,
+                    wanted,
+                    state,
+                    camera_id,
+                    track.is_some(),
+                    &mut outputs,
+                );
+                apply_outputs(track.as_ref(), &mut outputs);
+            }
+            if let Some(clipping) = clipping.as_mut() {
+                clipping.follow(camera_id, &mut outputs);
+                apply_outputs(track.as_ref(), &mut outputs);
+            }
             if switchable
                 && stream == "main"
                 && has_sub
@@ -823,7 +987,7 @@ fn capture(
                     }
                     if let Some(track) = &track {
                         for frame in frames {
-                            track.push(MediaUnit {
+                            let unit = MediaUnit {
                                 media: MediaKind::Audio,
                                 flags: flags::KEYFRAME,
                                 track: 0,
@@ -832,7 +996,8 @@ fn capture(
                                 pts_ns: None,
                                 dts_ns: None,
                                 data: frame.data,
-                            });
+                            };
+                            deliver(track, clipping.as_mut(), unit, &mut outputs);
                         }
                     }
                 }
@@ -923,6 +1088,10 @@ fn capture(
                         if let Some(format) = &sound_format {
                             sealed.set_sound(audio_config(camera_id, format));
                         }
+                        if let Some(clipping) = clipping.as_mut() {
+                            // What the pre-roll holds was for the old track.
+                            clipping.gate.new_track();
+                        }
                         track = Some(sealed);
                     }
                 }
@@ -982,7 +1151,7 @@ fn capture(
             if restart {
                 unit_flags |= flags::DISCONTINUITY;
             }
-            track.push(MediaUnit {
+            let unit = MediaUnit {
                 media: MediaKind::Video,
                 flags: unit_flags,
                 track: 0,
@@ -991,8 +1160,180 @@ fn capture(
                 pts_ns: unit.buffer.pts().map(gstreamer::ClockTime::nseconds),
                 dts_ns: unit.buffer.dts().map(gstreamer::ClockTime::nseconds),
                 data,
-            });
+            };
+            deliver(track, clipping.as_mut(), unit, &mut outputs);
             restart = false;
+        }
+    }
+}
+
+/// A unit for the track: straight in (continuous), or through the
+/// event-clip gate.
+fn deliver(
+    track: &SealedTrack,
+    clipping: Option<&mut Clipping>,
+    unit: MediaUnit,
+    outputs: &mut Vec<Output>,
+) {
+    match clipping {
+        None => track.push(unit),
+        Some(clipping) => {
+            clipping.gate.unit(unit, outputs);
+            apply_outputs(Some(track), outputs);
+        }
+    }
+}
+
+/// Does what the gate said (with no track, there is nothing to do it to).
+fn apply_outputs(track: Option<&SealedTrack>, outputs: &mut Vec<Output>) {
+    for output in outputs.drain(..) {
+        let Some(track) = track else { continue };
+        match output {
+            Output::Unit(unit) => track.push(unit),
+            Output::EndClip => track.end_clip(),
+            Output::LeftOut { from_us, to_us } => track.left_out(from_us, to_us),
+        }
+    }
+}
+
+/// How often a clipping capture checks the events it follows against the
+/// ones the recorder has open (a notice can be missed when it falls behind).
+const RECHECK_EVENTS: Duration = Duration::from_secs(10);
+
+/// A capture sending event clips: its gate and the recorder's events.
+struct Clipping {
+    gate: EventGate,
+    notices: broadcast::Receiver<EventNotice>,
+    hub: Arc<crate::events::EventHub>,
+    checked: Instant,
+}
+
+impl Clipping {
+    /// Follows the recorder's events (subscribed before the open ones are
+    /// read, so none is missed between).
+    fn start(gate: EventGate, hub: Arc<crate::events::EventHub>, camera_id: &str) -> Self {
+        let notices = hub.subscribe();
+        let mut clipping = Self {
+            gate,
+            notices,
+            hub,
+            checked: Instant::now(),
+        };
+        let mut outputs = Vec::new();
+        clipping.recheck(camera_id, &mut outputs);
+        // Nothing is held yet: a clip that starts here waits for a keyframe.
+        debug_assert!(outputs.iter().all(|o| !matches!(o, Output::Unit(_))));
+        clipping
+    }
+
+    /// The events that came since the last look.
+    fn follow(&mut self, camera_id: &str, outputs: &mut Vec<Output>) {
+        loop {
+            match self.notices.try_recv() {
+                Ok(notice) => self.notice(&notice, camera_id, outputs),
+                Err(broadcast::error::TryRecvError::Lagged(missed)) => {
+                    tracing::debug!(
+                        camera = camera_id,
+                        missed,
+                        "Cloud Backup: event notices missed; checking open events"
+                    );
+                    self.recheck(camera_id, outputs);
+                }
+                Err(
+                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
+                ) => break,
+            }
+        }
+        if self.checked.elapsed() >= RECHECK_EVENTS {
+            self.recheck(camera_id, outputs);
+        }
+    }
+
+    fn notice(&mut self, notice: &EventNotice, camera_id: &str, outputs: &mut Vec<Output>) {
+        let event = &notice.event;
+        if !starts_clips(event, camera_id) {
+            return;
+        }
+        let start_us = event.start_ms.saturating_mul(1000);
+        match (notice.phase, event.end_ms) {
+            (EventPhase::Start | EventPhase::Update, None) => {
+                self.gate.event_started(event.id, start_us, outputs);
+            }
+            (_, end_ms) => {
+                let end_us = end_ms
+                    .unwrap_or_else(crate::events::now_ms)
+                    .saturating_mul(1000);
+                self.gate.event_ended(event.id, start_us, end_us, outputs);
+            }
+        }
+    }
+
+    /// Takes the camera's open events from the recorder: ones not followed
+    /// start, followed ones no longer open have ended.
+    fn recheck(&mut self, camera_id: &str, outputs: &mut Vec<Output>) {
+        self.checked = Instant::now();
+        let open: Vec<EventRecord> = self
+            .hub
+            .open_events()
+            .into_iter()
+            .filter(|event| starts_clips(event, camera_id))
+            .collect();
+        let ids: BTreeSet<i64> = open.iter().map(|event| event.id).collect();
+        for event in &open {
+            self.gate
+                .event_started(event.id, event.start_ms.saturating_mul(1000), outputs);
+        }
+        let now_us = crate::events::now_ms().saturating_mul(1000);
+        for id in self.gate.open_events() {
+            if !ids.contains(&id) {
+                self.gate.event_ended(id, now_us, now_us, outputs);
+            }
+        }
+    }
+}
+
+/// Whether an event starts this camera's clips: its motion and detections
+/// (motion, intrusion, a line crossed, a plugin's object), whoever saw them.
+fn starts_clips(event: &EventRecord, camera_id: &str) -> bool {
+    event.camera_id.as_deref() == Some(camera_id) && event.kind.is_activity()
+}
+
+/// The plan switched this capture between continuous and event clips, or
+/// changed its rolls. `sending`: a track exists (continuous units went to
+/// it until now).
+fn switch_clips(
+    clipping: &mut Option<Clipping>,
+    wanted: Option<ClipSettings>,
+    state: &RwLock<AppState>,
+    camera_id: &str,
+    sending: bool,
+    outputs: &mut Vec<Output>,
+) {
+    let now_us = crate::events::now_ms().saturating_mul(1000);
+    match (clipping.take(), wanted) {
+        (None, None) => {}
+        (Some(mut running), Some(settings)) => {
+            running.gate.set_settings(settings);
+            *clipping = Some(running);
+        }
+        (Some(running), None) => {
+            tracing::info!(camera = camera_id, "Cloud Backup: backing up continuously");
+            running.gate.into_continuous(now_us, outputs);
+        }
+        (None, Some(settings)) => {
+            tracing::info!(
+                camera = camera_id,
+                pre_roll_s = settings.pre_roll_s(),
+                post_roll_s = settings.post_roll_s(),
+                "Cloud Backup: backing up event clips"
+            );
+            let gate = if sending {
+                EventGate::after_continuous(settings, now_us, outputs)
+            } else {
+                EventGate::new(settings)
+            };
+            let hub = Arc::clone(&state.blocking_read().events);
+            *clipping = Some(Clipping::start(gate, hub, camera_id));
         }
     }
 }
@@ -1322,6 +1663,11 @@ mod run_tests {
                 tolerance_percent: 20,
             }),
             require_sealed: false,
+            mode: nw_backup_protocol::ticket::BackupMode::Continuous,
+            pre_roll_s: None,
+            post_roll_s: None,
+            trip_name: None,
+            trip_ends_at_ms: None,
         }
     }
 
@@ -1396,6 +1742,7 @@ mod run_tests {
             roomy(),
             false,
             Some("main"),
+            None,
         );
         // Sealed on the recorder and kept until an ingest confirms it: the
         // only kind of track there is.
@@ -1436,6 +1783,7 @@ mod run_tests {
             priced,
             changes: ChangeWatch::default(),
             discarded: HashMap::new(),
+            trips: HashMap::new(),
         });
 
         // The stream is H.264, the plan was priced for H.265: a change.
@@ -1500,6 +1848,7 @@ mod run_tests {
             roomy(),
             false,
             Some("main"),
+            None,
         );
         let node_dir = temp_dir("no-key-node");
         let node = CloudNode::open(node_dir.join("node")).unwrap();
@@ -1515,6 +1864,7 @@ mod run_tests {
             priced: HashMap::new(),
             changes: ChangeWatch::default(),
             discarded: HashMap::new(),
+            trips: HashMap::new(),
         });
         until(|| {
             report(&running, None).cameras[0].problem.as_deref() == Some(nw_backup_client::NO_KEY)
@@ -1571,6 +1921,7 @@ mod run_tests {
             Limits::P1080_10,
             false,
             Some("main"),
+            None,
         );
         // Measured over a couple of seconds, then said (a named stream is
         // never swapped for the other one).
@@ -1633,6 +1984,7 @@ mod run_tests {
                 limits,
                 false,
                 named,
+                None,
             )
         };
         let problem_of = |capture: &Capture| capture.info().problem;
@@ -1785,6 +2137,207 @@ mod run_tests {
         );
         stop_running(&mut running).await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A grant for event clips, with a backup key.
+    fn clipped(camera: &str, pre_roll_s: u32, post_roll_s: u32) -> CameraGrant {
+        CameraGrant {
+            mode: BackupMode::Events,
+            pre_roll_s: Some(pre_roll_s),
+            post_roll_s: Some(post_roll_s),
+            ..keyed(camera, roomy())
+        }
+    }
+
+    fn kept(backup: &Backup) -> usize {
+        backup
+            .status()
+            .tracks
+            .iter()
+            .map(|t| t.unconfirmed_units)
+            .sum()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_event_clip_camera_seals_nothing_until_an_event_and_then_its_clip() {
+        let _env = DEV_ASSIGNMENT_ENV.lock().await;
+        let fixture = CameraFile::new(250);
+        let id = fixture.camera.id.clone();
+        let state = state_with(vec![fixture.camera.clone()]);
+        let outage = temp_dir("clips");
+        let backup = Arc::new(Backup::start(
+            outage_client(&outage, &[id.as_str()]),
+            Arc::new(Unreachable(ticket_for(vec![clipped(&id, 1, 1)]))),
+        ));
+        let capture = Capture::start(
+            state.clone(),
+            backup.clone(),
+            id.clone(),
+            roomy(),
+            false,
+            Some("main"),
+            Some(ClipSettings::seconds(1, 1)),
+        );
+        // The camera's pictures arrive (its codec is known) but no event
+        // happened: nothing is sealed or kept.
+        until(|| capture.info().codec.is_some()).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(kept(&backup), 0, "nothing between events");
+        assert_eq!(capture.info().problem, None);
+
+        // Motion: the pre-roll and what follows are sealed.
+        let hub = Arc::clone(&state.read().await.events);
+        let motion = hub.start(crate::events::NewEvent::new(
+            Some(id.clone()),
+            nw_core::event::EventKind::Motion,
+            nw_core::event::EventSource::Builtin,
+        ));
+        until(|| kept(&backup) > 0).await;
+        hub.end(motion.id);
+
+        // An event of another camera, or not motion or a detection, starts
+        // nothing (checked on the pure gate's input filter).
+        let mut other = motion.clone();
+        other.camera_id = Some("another".into());
+        assert!(!starts_clips(&other, &id));
+        let mut offline = motion.clone();
+        offline.kind = nw_core::event::EventKind::CameraOffline;
+        assert!(!starts_clips(&offline, &id));
+        assert!(starts_clips(&motion, &id));
+
+        drop_off_thread(capture).await;
+        backup.stop().await;
+        let _ = std::fs::remove_dir_all(outage);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_renewed_ticket_switches_event_clips_on_and_off_without_restarting_the_capture() {
+        let _env = DEV_ASSIGNMENT_ENV.lock().await;
+        let dir = temp_dir("clip-switch");
+        let node = CloudNode::open(dir.join("node")).unwrap();
+        let source = BackupSource {
+            state: state_with(vec![]),
+            outage_dir: dir.join("outage"),
+            status: Arc::new(BackupStatus::default()),
+        };
+        let mut running: Option<Running> = None;
+        let continuous = grant("cam-a", Some("main"), false, Limits::P1080_10);
+        apply(
+            &node,
+            &source,
+            &mut running,
+            assignment(ticket_for(vec![continuous.clone()]), None),
+        )
+        .unwrap();
+        let first = Arc::clone(&running.as_ref().unwrap().captures["cam-a"].clips);
+        assert_eq!(first.take_change(), None, "continuous: nothing to set up");
+        let shown = report(&running, None);
+        assert_eq!(shown.cameras[0].mode, BackupMode::Continuous);
+        let json = serde_json::to_value(&shown.cameras[0]).unwrap();
+        for absent in ["mode", "pre_roll_s", "post_roll_s", "trip"] {
+            assert!(
+                json.get(absent).is_none(),
+                "continuous reports as before: {json}"
+            );
+        }
+
+        // Event clips, with a trip: the same capture switches.
+        let mut events = CameraGrant {
+            mode: BackupMode::Events,
+            pre_roll_s: Some(8),
+            post_roll_s: None,
+            trip_name: Some("  Away\u{7} for the weekend ".into()),
+            trip_ends_at_ms: Some(crate::events::now_ms() + 3_600_000),
+            ..continuous.clone()
+        };
+        apply(
+            &node,
+            &source,
+            &mut running,
+            assignment(ticket_for(vec![events.clone()]), None),
+        )
+        .unwrap();
+        let capture = &running.as_ref().unwrap().captures["cam-a"];
+        assert!(Arc::ptr_eq(&first, &capture.clips), "not restarted");
+        let camera = report(&running, None).cameras[0].clone();
+        assert_eq!(camera.mode, BackupMode::Events);
+        assert_eq!((camera.pre_roll_s, camera.post_roll_s), (Some(8), Some(15)));
+        let trip = camera.trip.clone().unwrap();
+        assert_eq!(trip.name.as_deref(), Some("Away  for the weekend"));
+        let json = serde_json::to_value(&camera).unwrap();
+        assert_eq!(json["mode"], "events");
+        assert_eq!(json["trip"]["name"], "Away  for the weekend");
+
+        // A trip that has ended is not shown.
+        events.trip_ends_at_ms = Some(crate::events::now_ms() - 1);
+        apply(
+            &node,
+            &source,
+            &mut running,
+            assignment(ticket_for(vec![events]), None),
+        )
+        .unwrap();
+        assert_eq!(report(&running, None).cameras[0].trip, None);
+
+        // Back to continuous: still the same capture.
+        apply(
+            &node,
+            &source,
+            &mut running,
+            assignment(ticket_for(vec![continuous]), None),
+        )
+        .unwrap();
+        let capture = &running.as_ref().unwrap().captures["cam-a"];
+        assert!(Arc::ptr_eq(&first, &capture.clips));
+        assert_eq!(
+            report(&running, None).cameras[0].mode,
+            BackupMode::Continuous
+        );
+        stop_running(&mut running).await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_continuous_capture_never_sets_up_clips_and_changes_are_seen_once() {
+        let control = ClipControl::new(None);
+        assert_eq!(control.take_change(), None);
+        control.set(None);
+        assert_eq!(control.take_change(), None, "the same plan is no change");
+        let clips = Some(ClipSettings::seconds(5, 15));
+        control.set(clips);
+        assert_eq!(control.take_change(), Some(clips));
+        assert_eq!(control.take_change(), None, "seen once");
+        control.set(None);
+        assert_eq!(control.take_change(), Some(None));
+        // A capture that starts clipped sets up at once.
+        assert_eq!(ClipControl::new(clips).take_change(), Some(clips));
+    }
+
+    #[test]
+    fn a_trip_is_read_from_its_grant_and_shown_while_it_goes_on() {
+        let base = grant("c", None, false, Limits::P1080_10);
+        assert_eq!(TripReport::of(&base), None, "no trip");
+        let blank = CameraGrant {
+            trip_name: Some(" \n ".into()),
+            ..base.clone()
+        };
+        assert_eq!(TripReport::of(&blank), None, "a blank name is no trip");
+        let long = CameraGrant {
+            trip_name: Some("x".repeat(500)),
+            ..base.clone()
+        };
+        assert_eq!(
+            TripReport::of(&long).unwrap().name.unwrap().chars().count(),
+            TRIP_NAME_CHARS
+        );
+        let until = CameraGrant {
+            trip_ends_at_ms: Some(1_000),
+            ..base
+        };
+        let trip = TripReport::of(&until).unwrap();
+        assert_eq!(trip.name, None);
+        assert!(trip.going_on(999) && !trip.going_on(1_000));
+        assert!(TripReport::default().going_on(i64::MAX), "no end: going on");
     }
 
     #[test]

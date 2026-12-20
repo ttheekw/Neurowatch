@@ -55,6 +55,16 @@ pub struct Budget {
     pub dir: Option<PathBuf>,
 }
 
+/// Time left out on purpose, naming no units (a camera backed up as event
+/// clips sends nothing between its clips): reported as a `Gap` without unit
+/// numbers, so the ingest gives up nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeftOut {
+    pub from_time_us: i64,
+    pub to_time_us: i64,
+    pub reason: GapReason,
+}
+
 /// Units given up, merged into one report per reason and run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GivenUp {
@@ -132,6 +142,8 @@ pub struct Outbox {
     writing: Option<u32>,
     next_file: u32,
     given_up: Vec<GivenUp>,
+    /// Time left out on purpose, not yet reported (no units).
+    left_out: Vec<LeftOut>,
     /// While connected: the first live unit (a keyframe), once pushed.
     live_from: Option<u64>,
     connected: bool,
@@ -164,6 +176,7 @@ impl Outbox {
             writing: None,
             next_file: 0,
             given_up: Vec::new(),
+            left_out: Vec::new(),
             live_from: None,
             connected: false,
             gop_us: i64::MIN,
@@ -577,6 +590,29 @@ impl Outbox {
     /// Gaps not yet reported.
     pub fn take_given_up(&mut self) -> Vec<GivenUp> {
         std::mem::take(&mut self.given_up)
+    }
+
+    /// Note time left out on purpose (no units of it were numbered), to be
+    /// reported with the gaps. Empty or backwards spans are nothing; the
+    /// oldest go beyond [`MAX_GIVEN_UP`].
+    pub fn left_out(&mut self, from_time_us: i64, to_time_us: i64, reason: GapReason) {
+        if to_time_us <= from_time_us {
+            return;
+        }
+        self.left_out.push(LeftOut {
+            from_time_us,
+            to_time_us,
+            reason,
+        });
+        if self.left_out.len() > MAX_GIVEN_UP {
+            let excess = self.left_out.len() - MAX_GIVEN_UP;
+            self.left_out.drain(..excess);
+        }
+    }
+
+    /// Time left out not yet reported.
+    pub fn take_left_out(&mut self) -> Vec<LeftOut> {
+        std::mem::take(&mut self.left_out)
     }
 
     /// A session started: live sending waits for the next keyframe.
@@ -1140,6 +1176,33 @@ mod tests {
         assert_eq!(back.counts().units, 0);
         drop(back);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn time_left_out_is_reported_apart_from_units_given_up() {
+        let mut outbox = Outbox::new(MediaKind::Video, 1, memory_only(1 << 20));
+        outbox.left_out(1_000, 5_000, GapReason::BetweenEvents);
+        outbox.left_out(9_000, 9_000, GapReason::BetweenEvents);
+        outbox.left_out(9_000, 8_000, GapReason::BetweenEvents);
+        assert!(outbox.take_given_up().is_empty(), "no units were given up");
+        assert_eq!(
+            outbox.take_left_out(),
+            vec![LeftOut {
+                from_time_us: 1_000,
+                to_time_us: 5_000,
+                reason: GapReason::BetweenEvents
+            }],
+            "empty and backwards spans are nothing"
+        );
+        assert!(outbox.take_left_out().is_empty(), "reported once");
+        // Waiting for a track that does not open: bounded.
+        for i in 0..(MAX_GIVEN_UP as i64 + 10) {
+            outbox.left_out(i * 10, i * 10 + 5, GapReason::BetweenEvents);
+        }
+        let kept = outbox.take_left_out();
+        assert_eq!(kept.len(), MAX_GIVEN_UP);
+        assert_eq!(kept[0].from_time_us, 100, "the oldest went");
+        assert_eq!(outbox.counts().units, 0);
     }
 
     #[test]

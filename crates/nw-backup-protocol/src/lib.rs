@@ -16,7 +16,9 @@
 //!    already holds of it, or `TrackRefused` (not in the plan, over its
 //!    [limits](limits), unsupported);
 //! 3. recorder → [media units](frame::MediaUnit), numbered per track without
-//!    gaps; `Gap` when it lost some or gave them up;
+//!    gaps; `Gap` when it lost some or gave them up, or (naming no unit
+//!    numbers) when it left time out on purpose: a camera backed up as event
+//!    clips ([`BackupMode::Events`]) sends nothing between its clips;
 //! 4. ingest → `Ack` with each track's durable ranges, about once a second;
 //! 5. recorder → `Renew` before the ticket expires; ingest → `Move` when it is
 //!    being drained, and the recorder reconnects elsewhere.
@@ -47,6 +49,8 @@ pub mod ranges;
 pub mod seal;
 pub mod sps;
 pub mod ticket;
+
+pub use ticket::BackupMode;
 
 /// The protocol version a recorder without sealed tracks sends in `Hello`.
 ///

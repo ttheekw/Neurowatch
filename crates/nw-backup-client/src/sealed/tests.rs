@@ -51,6 +51,11 @@ fn ticket(seal_key: Option<String>) -> Ticket {
             seal_key,
             priced: None,
             require_sealed: false,
+            mode: nw_backup_protocol::ticket::BackupMode::Continuous,
+            pre_roll_s: None,
+            post_roll_s: None,
+            trip_name: None,
+            trip_ends_at_ms: None,
         }],
     }
 }
@@ -422,6 +427,43 @@ async fn stopping_finishes_the_open_object_and_seals_nothing_after() {
     let count = after.len();
     push_pictures(&track, 30..60);
     assert_eq!(pieces(&track).len(), count, "nothing after the stop");
+}
+
+#[tokio::test]
+async fn an_event_clip_ends_its_object_at_once_and_the_next_clip_starts_at_a_keyframe() {
+    let (backup, track) = ready(&SECRET);
+    push_pictures(&track, 0..30);
+    track.end_clip();
+    let first = pieces(&track);
+    let Some((_, _, SealedPiece::Manifest { manifest, .. })) = first.last() else {
+        panic!("the clip's object was not finished");
+    };
+    assert!(manifest.complete, "finished properly, not cut short");
+    assert_eq!(manifest.frames, 30);
+    let count = first.len();
+    // Ending again, or pictures before the next clip's keyframe: nothing.
+    track.end_clip();
+    push_pictures(&track, 30..40);
+    assert_eq!(pieces(&track).len(), count, "no object without a keyframe");
+    // The next clip: a new object from its first keyframe.
+    push_pictures(&track, 75..90);
+    track.end_clip();
+    let all = pieces(&track);
+    let made = objects(&all);
+    assert_eq!(made.len(), 2);
+    assert_eq!(made[&1].start_time_us, picture(75).time_us);
+    assert_eq!(made[&1].manifest.as_ref().unwrap().frames, 15);
+    assert!(made[&1].manifest.as_ref().unwrap().complete);
+    for object in made.values() {
+        assert!(open_object(&SECRET, &object.name, &object.bytes).is_ok());
+    }
+    // The time between: reported as left out, with no unit numbers.
+    track.left_out(picture(29).time_us, picture(75).time_us);
+    let left = lock(&track.state.outbox).take_left_out();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].reason, GapReason::BetweenEvents);
+    assert!(lock(&track.state.outbox).take_given_up().is_empty());
+    backup.stop().await;
 }
 
 #[tokio::test]
