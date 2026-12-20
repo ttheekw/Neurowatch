@@ -1676,6 +1676,86 @@ def test_only_a_stable_release_moves_the_docker_latest_tags(
     assert set(inspected) == (own | (set() if prerelease else moving))
 
 
+def _mirror(workflow: str, folder: Path, docker: str = "", **env: str) -> tuple[int, str, str]:
+    """Run the Docker Hub job's script with a stand-in ``docker``."""
+    script = _step_script(_jobs(workflow)["mirror-docker-hub"], "Copy the images and check them")
+    calls = _fake_tool(folder, "docker", docker)
+    _fake_tool(folder, "sleep")
+    result = subprocess.run(
+        ["bash", "-c", script],
+        cwd=folder,
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": f"{folder}{os.pathsep}{os.defpath}",
+            "RELEASE_TAG": "v0.3.0",
+            "PRERELEASE": "false",
+            "GITHUB_REPOSITORY_OWNER": "Owner",
+            "DOCKERHUB_USERNAME": "someone",
+            "DOCKERHUB_TOKEN": "hub-token",
+            "DOCKERHUB_IMAGE": "someone/neurowatch",
+            **env,
+        },
+    )
+    text = calls.read_text() if calls.exists() else ""
+    return result.returncode, text, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("prerelease", [True, False])
+def test_docker_hub_gets_the_tags_of_the_published_images(
+    workflow: str, tmp_path: Path, prerelease: bool
+) -> None:
+    version = "0.3.0-rc.1" if prerelease else "0.3.0"
+    code, calls, output = _mirror(
+        workflow, tmp_path, RELEASE_TAG=f"v{version}", PRERELEASE=str(prerelease).lower()
+    )
+    assert code == 0, output
+    copied = re.findall(
+        r"imagetools create --tag docker\.io/someone/neurowatch:(\S+) "
+        r"ghcr\.io/owner/neurowatch:(\S+)",
+        calls,
+    )
+    assert all(to == of for to, of in copied)
+    expected = {version, f"{version}-headless", f"{version}-gui"}
+    if not prerelease:
+        expected |= {"latest", "headless", "gui"}
+    assert {to for to, _ in copied} == expected
+    assert "hub-token" not in calls + output
+
+
+def test_the_docker_hub_copy_is_off_by_default_and_holds_nothing_up(workflow: str) -> None:
+    jobs = _jobs(workflow)
+    job = jobs["mirror-docker-hub"]
+    assert "vars.DOCKERHUB_USERNAME != ''" in job
+    assert "startsWith(github.ref, 'refs/tags/v')" in job
+    assert "needs: [version, publish-docker]" in job
+    for name, other in jobs.items():
+        needs = re.search(r"^    needs: (.+)$", other, re.MULTILINE)
+        assert not needs or "mirror-docker-hub" not in needs.group(1), name
+
+
+def test_the_docker_hub_copy_fails_on_a_missing_token_or_another_image(
+    workflow: str, tmp_path: Path
+) -> None:
+    code, calls, output = _mirror(workflow, tmp_path, DOCKERHUB_TOKEN="")
+    assert code == 1 and "DOCKERHUB_TOKEN" in output and calls == ""
+
+    (tmp_path / "private").mkdir()
+    code, _, output = _mirror(
+        workflow, tmp_path / "private", 'case "$*" in *"manifest inspect"*) exit 1;; esac\n'
+    )
+    assert code == 1 and "Make the Docker Hub repository public" in output
+
+    (tmp_path / "other").mkdir()
+    code, _, output = _mirror(
+        workflow,
+        tmp_path / "other",
+        'case "$*" in *"inspect docker.io"*) echo sha256:b;; '
+        '*"inspect ghcr.io"*) echo sha256:a;; esac\n',
+    )
+    assert code == 1 and "is not the image published as" in output
+
+
 @pytest.mark.parametrize("prerelease", [True, False])
 def test_a_release_candidate_never_reaches_the_downloads_index(
     workflow: str, tmp_path: Path, prerelease: bool
