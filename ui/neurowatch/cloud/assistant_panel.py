@@ -55,8 +55,9 @@ logger = logging.getLogger(__name__)
 _INTRO = (
     "Let an AI app on this computer (an MCP client that starts the command "
     f"'{SERVER_COMMAND}') use this recorder within the limits below. Its requests stay on "
-    "this computer and the recorder checks each one. Removing a camera, switching recording "
-    "off and turning alerts off are never done this way: do them here in NeuroWatch."
+    "this computer and the recorder checks each one. Removing a camera, making a camera "
+    "record or keep less, and removing, turning off or narrowing an alert rule are never done "
+    "this way: do them here in NeuroWatch."
 )
 _ACCESS_TEXT = {
     "view": "View cameras, events and alert rules",

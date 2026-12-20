@@ -32,8 +32,10 @@ _DESKTOP = (
     "the NeuroWatch desktop app instead."
 )
 _NEEDS_CONFIRMATION = (
-    "Switching a camera's recording off (recording.local.enabled false, mode off, a weekly "
-    "rule with mode off, or an empty weekly schedule) needs a one-time confirmation. " + _DESKTOP
+    "A change that makes the camera record less at any minute of the week (recording off, "
+    "events instead of continuous, a shorter or partly-off weekly schedule) or keep less "
+    "(lower event_pre_sec, event_post_sec or non_event_keep_hours), or recording settings "
+    "that cannot be read, needs a one-time confirmation. " + _DESKTOP
 )
 
 _ID = {"type": "string", "minLength": 1, "maxLength": 128}
@@ -366,7 +368,10 @@ TOOLS: tuple[Tool, ...] = (
         description=(
             "Replace the recorder's alert rules with this list: read them with alerts_list "
             "first and send every rule to keep. Channels are named by their IDs only. Leaving "
-            "out or turning off a rule that is on needs a one-time confirmation. " + _DESKTOP
+            "out or turning off a rule that is on, or changing it in any way that is not "
+            "strictly wider (fewer kinds, plugins, cameras, channels or hours, or a longer "
+            "cooldown), needs a one-time confirmation. Adding rules, turning a rule on and "
+            "strictly wider changes need none. " + _DESKTOP
         ),
         input_schema=_schema(
             {"rules": {"type": "array", "items": _ALERT_RULE, "maxItems": 64}}, ("rules",)

@@ -44,9 +44,9 @@
 //! * a limited assistant device (`kind: "mcp"`) runs only
 //!   [`RemoteConfig::execute_assistant`]: the methods and fields its policy
 //!   allows (`crate::cloud::mcp_policy`), a one-time confirmation from a
-//!   trusted browser or phone to remove a camera, switch recording off or
-//!   remove alerts, answers with only allowlisted fields, and an audit
-//!   entry for every request.
+//!   trusted browser or phone to remove a camera, make a camera record or
+//!   keep less, or remove, turn off or narrow an alert rule, answers with
+//!   only allowlisted fields, and an audit entry for every request.
 
 use std::sync::Arc;
 

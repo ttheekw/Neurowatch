@@ -345,9 +345,10 @@ nothing.
   NeuroWatch state folder, readable by its owner only. Turning it off
   (`neurowatch mcp disable`) removes the device; renewing it replaces the
   device with a new one. No browser or phone takes part, so the server
-  never sends a confirmation: removing a camera, switching recording off
-  and turning alerts off are refused (`confirmation_required`) and are done
-  in the desktop app instead. The list exists only while the recorder is
+  never sends a confirmation: removing a camera, making a camera record or
+  keep less, and removing, turning off or narrowing an alert rule are
+  refused (`confirmation_required`) and are done in the desktop app
+  instead. The list exists only while the recorder is
   linked, so the AI assistant on this computer needs a linked recorder; on
   an unlinked one it says so and does nothing. The protected local
   connection is open to every program of the same user on that computer:

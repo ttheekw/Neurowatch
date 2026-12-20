@@ -16,10 +16,12 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   or also manage cameras and alert rules, and whether it may see pictures.
   That approves a limited assistant device on the recorder, which checks
   every request against its policy; nothing goes through NeuroWatch Cloud.
-  Removing a camera, switching recording off and turning alerts off are
-  refused there and done in the desktop app instead. `neurowatch mcp
-  status`, `policy` and `disable` show, change and turn it off. It needs a
-  recorder linked to NeuroWatch Cloud, as approved devices belong to the link.
+  Changes that need a one-time confirmation from a trusted browser or phone
+  (removing a camera, making a camera record or keep less, or removing,
+  turning off or narrowing an alert rule) are refused there and done in the
+  desktop app instead. `neurowatch mcp status`, `policy` and `disable` show,
+  change and turn it off. It needs a recorder linked to NeuroWatch Cloud, as
+  approved devices belong to the link.
 - **Limited AI assistants.** An AI assistant (an MCP client) can be approved
   on the recorder's device list as its own device, with a policy saying
   which requests it may make (cameras, camera search, events, pictures,
