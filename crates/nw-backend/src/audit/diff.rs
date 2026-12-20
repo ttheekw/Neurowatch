@@ -125,6 +125,28 @@ fn accounts(caller: &Caller, before: &Value, after: &Value, out: &mut Vec<NewEnt
             ));
         }
     }
+    // Directory users are made at sign-in; an admin can only remove one.
+    let directory_users = |config: &Value| -> Vec<String> {
+        config
+            .pointer("/accounts/directory_users")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|user| Some(user.get("username")?.as_str()?.to_lowercase()))
+            .collect()
+    };
+    let remaining = directory_users(after);
+    for name in directory_users(before) {
+        if !remaining.contains(&name) {
+            out.push(NewEntry::new(
+                caller,
+                Action::UserDeleted,
+                name,
+                json!({ "source": "directory" }),
+                true,
+            ));
+        }
+    }
     let enabled = |config: &Value| config.pointer("/accounts/enabled").and_then(Value::as_bool);
     let (was, now) = (
         enabled(before).unwrap_or(false),
@@ -624,6 +646,29 @@ mod tests {
         assert_eq!(entries[3].details, json!({"old": false, "new": true}));
         let text: String = entries.iter().map(|e| e.details.to_string()).collect();
         assert!(!text.contains("salt") && !text.contains("hash"), "{text}");
+    }
+
+    #[test]
+    fn removing_a_directory_user_is_recorded() {
+        use crate::accounts::directory::DirectoryUser;
+        use crate::accounts::Role;
+        let directory_user = |name: &str| DirectoryUser {
+            username: format!("directory:{name}"),
+            dn: format!("CN={name},DC=example,DC=com"),
+            role: Role::Viewer,
+            cameras: vec![],
+            two_step: None,
+        };
+        let mut before = AppConfig::default();
+        before.accounts.directory_users = vec![directory_user("ann"), directory_user("bob")];
+        let mut after = before.clone();
+        after.accounts.directory_users.remove(0);
+        let entries = entries(&caller(), &json_of(&before), &json_of(&after));
+        assert_eq!(
+            summary(&entries),
+            [("user_deleted", "directory:ann".to_owned())]
+        );
+        assert_eq!(entries[0].details, json!({"source": "directory"}));
     }
 
     #[test]

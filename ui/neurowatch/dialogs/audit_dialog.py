@@ -69,6 +69,8 @@ ACTION_LABELS = {
     "device_role_changed": "Device role changed",
     "device_list_reset": "Device list reset",
     "device_list_rolled_back": "Device list rolled back",
+    "directory_settings_changed": "Directory settings changed",
+    "directory_session_revoked": "Directory session ended",
 }
 
 

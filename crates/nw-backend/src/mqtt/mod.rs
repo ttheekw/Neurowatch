@@ -10,7 +10,9 @@
 
 pub mod config;
 pub mod discovery;
-mod tls;
+/// Also the directory sign-in connection's certificate checks
+/// (`crate::accounts::directory::tls`).
+pub(crate) mod tls;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};

@@ -26,6 +26,7 @@ fn security_handler(name: &str) -> (Arc<RwLock<AppState>>, RpcHandler, std::path
             two_step: None,
         })
         .collect(),
+        ..Default::default()
     };
     let path = test_config_path(name);
     let state = Arc::new(RwLock::new(AppState::with_database(

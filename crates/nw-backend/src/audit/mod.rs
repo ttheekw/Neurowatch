@@ -170,6 +170,10 @@ pub enum Action {
     /// The stored device list is older than the last one this recorder
     /// wrote (restored from a backup, or changed outside it).
     DeviceListRolledBack,
+    /// Directory sign-in settings were changed (never the password).
+    DirectorySettingsChanged,
+    /// A directory user's sessions were ended by a re-check.
+    DirectorySessionRevoked,
 }
 
 impl Action {
@@ -194,6 +198,8 @@ impl Action {
         Self::DeviceRoleChanged,
         Self::DeviceListReset,
         Self::DeviceListRolledBack,
+        Self::DirectorySettingsChanged,
+        Self::DirectorySessionRevoked,
     ];
 
     /// The stable code stored and shown for this action.
@@ -219,6 +225,8 @@ impl Action {
             Self::DeviceRoleChanged => "device_role_changed",
             Self::DeviceListReset => "device_list_reset",
             Self::DeviceListRolledBack => "device_list_rolled_back",
+            Self::DirectorySettingsChanged => "directory_settings_changed",
+            Self::DirectorySessionRevoked => "directory_session_revoked",
         }
     }
 
@@ -415,6 +423,8 @@ mod tests {
                 "device_role_changed",
                 "device_list_reset",
                 "device_list_rolled_back",
+                "directory_settings_changed",
+                "directory_session_revoked",
             ]
         );
         for action in Action::ALL {

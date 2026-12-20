@@ -1495,6 +1495,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn directory_sign_in_methods_are_not_allowed_from_the_portal() {
+        let (remote, state, path) = remote("directory");
+        let mut answers = Vec::new();
+        for (method, params) in [
+            ("auth.status", json!({})),
+            (
+                "auth.login",
+                json!({"username": "ann", "password": "pw", "auth_source": "directory"}),
+            ),
+            ("accounts.get", json!({})),
+            (
+                "accounts.set_directory",
+                json!({"directory": {"enabled": true, "url": "ldaps://dc.example.com"}}),
+            ),
+            ("accounts.test_directory", json!({"username": "ann"})),
+            ("accounts.remove_user", json!({"username": "directory:ann"})),
+        ] {
+            let outcome = remote.execute_from_portal(method, &params, &owner()).await;
+            answers.push((method, outcome));
+        }
+        let unchanged = state.read().await.config.accounts.directory.is_default();
+        done(&state, &path).await;
+        assert!(unchanged, "the directory settings were not touched");
+        for (method, outcome) in answers {
+            let error = outcome.err().unwrap_or_default();
+            assert!(
+                error.contains("not allowed from the web portal"),
+                "{method}: {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn pictures_come_several_at_a_time_and_plugin_status_only_for_managers() {
         use crate::events::NewEvent;
         use nw_core::event::{EventKind, EventSource};

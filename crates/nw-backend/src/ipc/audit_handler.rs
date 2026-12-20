@@ -326,6 +326,7 @@ mod tests {
                     user("root", Role::Admin, "root-password-1"),
                     user("guard", Role::Viewer, "guard-password-1"),
                 ],
+                ..Default::default()
             },
             ..AppConfig::default()
         }

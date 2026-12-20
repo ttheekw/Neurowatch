@@ -292,7 +292,7 @@ impl RpcHandler {
             m if m.starts_with("plugins.") => self.plugins.dispatch_as(m, params, caller).await,
             m if m.starts_with("talk.") => self.talk_dispatch(m, params).await,
             m if m.starts_with("auth.") || m.starts_with("accounts.") => {
-                self.accounts.dispatch(m, params).await
+                self.accounts.dispatch_as(m, params, caller).await
             }
             m if m.starts_with("viewer.") => self.viewer.dispatch(m, params).await,
             m if m.starts_with("audit.") => self.audit.dispatch(m, params, caller).await,
@@ -2169,6 +2169,7 @@ mod tests {
                 user("root", Role::Admin, vec![]),
                 user("guard", Role::Viewer, vec!["cam-1".into()]),
             ],
+            ..Default::default()
         };
         let (state, handler, cfg_path) = handler_with_config("accounts-gate", cfg);
         let call = |method: &str, params: Value, session: Option<&str>| {
@@ -2600,6 +2601,7 @@ mod tests {
                     user("guard", Role::Viewer),
                     user("op", Role::Operator),
                 ],
+                ..Default::default()
             },
             ..AppConfig::default()
         };
@@ -2777,6 +2779,7 @@ mod tests {
         state.write().await.config.accounts = AccountsConfig {
             enabled: true,
             users: vec![user("root", Role::Admin), user("guard", Role::Viewer)],
+            ..Default::default()
         };
         let mut shown = Vec::new();
         for name in ["root", "guard"] {

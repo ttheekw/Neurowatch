@@ -9,6 +9,12 @@ An account with two-step sign-in answers a right password with a challenge
 instead of a session; the prompt then asks for a code from the user's
 authenticator app, or a recovery code, in the same card
 (``auth.login_code``).
+
+When the recorder has directory sign-in on (LDAP or Active Directory; its
+``auth.status`` says ``directory.enabled``), the card signs in with a
+directory account by default and offers "Use a local account" beside it:
+local accounts always work, also when the directory cannot be reached. With
+directory sign-in off the card is unchanged.
 """
 
 from __future__ import annotations
@@ -17,7 +23,7 @@ from collections.abc import Callable
 from typing import Any
 
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QFormLayout, QLabel, QLineEdit, QWidget
+from PySide6.QtWidgets import QFormLayout, QLabel, QLineEdit, QPushButton, QWidget
 
 from neurowatch.ipc import auth
 from neurowatch.service import probe
@@ -34,6 +40,25 @@ CODE_NOTE = (
 )
 #: Recovery codes left at or below which the app suggests making new ones.
 FEW_RECOVERY_CODES = 2
+#: Shown in directory mode; ``{label}`` is the directory's name on this recorder.
+DIRECTORY_NOTE = "Sign in with your {label} account, as you do on your organization's computers."
+USE_LOCAL = "Use a local account"
+USE_DIRECTORY = "Use a directory account"
+#: The longest local user name, and the longest directory name typed
+#: (for example a user principal name, name@example.com).
+LOCAL_NAME_MAX = 32
+DIRECTORY_NAME_MAX = 256
+#: The longest directory name shown on the card.
+LABEL_MAX = 64
+
+
+def directory_of(status: object) -> dict[str, Any] | None:
+    """The directory sign-in an ``auth.status`` answer offers, or None when
+    it is off or the recorder is older."""
+    directory = status.get("directory") if isinstance(status, dict) else None
+    if isinstance(directory, dict) and directory.get("enabled") is True:
+        return directory
+    return None
 
 
 def _ask(endpoint: str | None) -> Ask:
@@ -110,12 +135,24 @@ class SignInPrompt(CenteredPrompt):
     """User name and password, then a code for two-step accounts;
     ``choose()`` returns "sign_in" once signed in."""
 
-    def __init__(self, endpoint: str | None = None, ask: Ask | None = None, note: str = "") -> None:
+    def __init__(
+        self,
+        endpoint: str | None = None,
+        ask: Ask | None = None,
+        note: str = "",
+        directory: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__("Sign in", "Sign in to NeuroWatch", note or PASSWORD_NOTE)
+        self._given_note = note
         self._note = note or PASSWORD_NOTE
         self._ask = ask or _ask(endpoint)
         self._worker: _Call | None = None
+        self._status_worker: _Call | None = None
         self._challenge: str | None = None
+        #: Directory sign-in the recorder offers (``auth.status``), or None.
+        self._directory: dict[str, Any] | None = None
+        #: "directory" or "local" while directory sign-in is offered.
+        self._source = "local"
 
         self.fields = QWidget(self)
         form = QFormLayout(self.fields)
@@ -130,6 +167,12 @@ class SignInPrompt(CenteredPrompt):
         self.username.returnPressed.connect(self.password.setFocus)
         form.addRow("User name", self.username)
         form.addRow("Password", self.password)
+        self.source_toggle = QPushButton(USE_LOCAL)
+        self.source_toggle.setFlat(True)
+        self.source_toggle.setAutoDefault(False)
+        self.source_toggle.clicked.connect(self._toggle_source)
+        self.source_toggle.hide()
+        form.addRow(self.source_toggle)
         self.add_content(self.fields)
 
         self.code_fields = QWidget(self)
@@ -161,6 +204,71 @@ class SignInPrompt(CenteredPrompt):
         self.verify.hide()
         self.sign_in.setDefault(True)
         self.username.setFocus()
+
+        if directory is not None:
+            self.set_directory(directory)
+        elif ask is None:
+            # Off the UI thread: a recorder that is slow to answer does not
+            # hold the card up (local sign-in works meanwhile).
+            worker = _Call(self._ask, "auth.status", {})
+            self._status_worker = worker
+            worker.done.connect(self._status_read)
+            worker.finished.connect(worker.deleteLater)
+            worker.start()
+
+    # --- directory sign-in -------------------------------------------------
+
+    def _status_read(self, status: object) -> None:
+        self._status_worker = None
+        self.set_directory(directory_of(status))
+
+    def set_directory(self, directory: dict[str, Any] | None) -> None:
+        """Offer directory sign-in (``auth.status``'s ``directory``) or not."""
+        if not (isinstance(directory, dict) and directory.get("enabled") is True):
+            self._directory = None
+            self.source_toggle.hide()
+            self._use_source("local")
+            return
+        self._directory = directory
+        self.source_toggle.show()
+        self._use_source("directory")
+
+    def directory_label(self) -> str:
+        label = self._directory.get("label") if self._directory else None
+        text = label.strip() if isinstance(label, str) else ""
+        return text[:LABEL_MAX] or "directory"
+
+    def source(self) -> str | None:
+        """``auth_source`` for ``auth.login``; None when the recorder offers
+        local accounts only (older recorders do not know the parameter)."""
+        return self._source if self._directory is not None else None
+
+    def _toggle_source(self) -> None:
+        if self._worker is not None or self.in_code_step():
+            return
+        self._use_source("local" if self._source == "directory" else "directory")
+        self.error.hide()
+        self.username.setFocus()
+
+    def _use_source(self, source: str) -> None:
+        self._source = source if self._directory is not None else "local"
+        if self._source == "directory":
+            self.username.setMaxLength(DIRECTORY_NAME_MAX)
+            self.username.setPlaceholderText("name or name@example.com")
+            self.username.setAccessibleName(f"{self.directory_label()} user name")
+            self.source_toggle.setText(USE_LOCAL)
+            self._note = self._given_note or DIRECTORY_NOTE.format(label=self.directory_label())
+        else:
+            if len(self.username.text()) > LOCAL_NAME_MAX:
+                self.username.clear()
+            self.username.setMaxLength(LOCAL_NAME_MAX)
+            self.username.setPlaceholderText("")
+            self.username.setAccessibleName("User name")
+            self.source_toggle.setText(USE_DIRECTORY)
+            self._note = self._given_note or PASSWORD_NOTE
+        if not self.in_code_step():
+            self._set_texts("Sign in to NeuroWatch", self._note)
+            self.adjustSize()
 
     # --- steps -------------------------------------------------------------
 
@@ -239,16 +347,17 @@ class SignInPrompt(CenteredPrompt):
             self._show_error("Enter your user name and password.")
             return
         self.sign_in.setEnabled(False)
+        self.source_toggle.setEnabled(False)
         self.sign_in.setText("Signing in…")
-        self._run(
-            "auth.login",
-            {
-                "username": self.username.text().strip(),
-                "password": self.password.text(),
-                "two_step": True,
-            },
-            self._password_checked,
-        )
+        params: dict[str, Any] = {
+            "username": self.username.text().strip(),
+            "password": self.password.text(),
+            "two_step": True,
+        }
+        source = self.source()
+        if source is not None:
+            params["auth_source"] = source
+        self._run("auth.login", params, self._password_checked)
 
     def _ask_code(self) -> None:
         code = self.code.text().strip()
@@ -281,6 +390,7 @@ class SignInPrompt(CenteredPrompt):
     def _password_checked(self, result: object) -> None:
         self._worker = None
         self.sign_in.setEnabled(True)
+        self.source_toggle.setEnabled(True)
         self.sign_in.setText("Sign In")
         if isinstance(result, dict) and isinstance(result.get("token"), str):
             self._accept_session(result)
@@ -318,8 +428,9 @@ class SignInPrompt(CenteredPrompt):
         super().reject()
 
     def done(self, result: int) -> None:
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.wait(10_000)
+        for worker in (self._worker, self._status_worker):
+            if worker is not None and worker.isRunning():
+                worker.wait(10_000)
         self._challenge = None
         self.code.clear()
         self.password.clear()

@@ -27,8 +27,13 @@
 //! (`accounts/two-step.key`); if that key is missing or changed, codes for
 //! those users cannot be checked and are refused (fail closed) until an admin
 //! resets their two-step sign-in. Recovery codes do not need the key.
+//!
+//! Directory sign-in ([`directory`], LDAP and Active Directory) is off by
+//! default. Its users are named `directory:<name>` and kept apart from the
+//! local ones; local accounts always remain, at least one of them an admin.
 
 pub mod access;
+pub mod directory;
 pub mod two_step;
 
 use std::collections::HashMap;
@@ -115,6 +120,26 @@ pub struct AccountsConfig {
     pub enabled: bool,
     #[serde(default)]
     pub users: Vec<LocalUser>,
+    /// Directory sign-in (LDAP, Active Directory); off by default.
+    #[serde(
+        default,
+        skip_serializing_if = "directory::DirectoryConfig::is_default"
+    )]
+    pub directory: directory::DirectoryConfig,
+    /// Directory users who signed in here (made at their first sign-in).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directory_users: Vec<directory::DirectoryUser>,
+}
+
+/// Where a signed-in user's account is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// A local account (`accounts.users`).
+    #[default]
+    Local,
+    /// A directory account (`accounts.directory_users`).
+    Directory,
 }
 
 /// A user as clients see them: never the password hash, and of two-step
@@ -242,6 +267,43 @@ impl AccountsConfig {
         self.users.iter().filter(|u| u.role == Role::Admin).count()
     }
 
+    /// The directory user named `name` (`directory:…`).
+    pub fn directory_user(&self, name: &str) -> Option<&directory::DirectoryUser> {
+        self.directory_users
+            .iter()
+            .find(|u| u.username.eq_ignore_ascii_case(name))
+    }
+
+    /// Whether directory users can sign in now: directory sign-in is on,
+    /// and so is sign-in itself.
+    pub fn directory_active(&self) -> bool {
+        self.enabled && self.directory.enabled
+    }
+
+    /// The two-step sign-in of a local or directory user.
+    pub fn two_step_of(&self, name: &str) -> Option<&two_step::TwoStep> {
+        if directory::is_directory_name(name) {
+            self.directory_user(name)?.two_step.as_ref()
+        } else {
+            self.user(name)?.two_step.as_ref()
+        }
+    }
+
+    /// Where a local or directory user's two-step sign-in is stored.
+    pub fn two_step_slot(&mut self, name: &str) -> Option<&mut Option<two_step::TwoStep>> {
+        if directory::is_directory_name(name) {
+            self.directory_users
+                .iter_mut()
+                .find(|u| u.username.eq_ignore_ascii_case(name))
+                .map(|u| &mut u.two_step)
+        } else {
+            self.users
+                .iter_mut()
+                .find(|u| u.username.eq_ignore_ascii_case(name))
+                .map(|u| &mut u.two_step)
+        }
+    }
+
     /// Why these accounts cannot be used, or `Ok`.
     pub fn validate(&self) -> Result<(), String> {
         if self.users.len() > MAX_USERS {
@@ -260,6 +322,28 @@ impl AccountsConfig {
         if self.enabled && self.admins() == 0 {
             return Err("sign-in needs at least one admin, or nobody could change settings".into());
         }
+        // Break-glass: a local admin can sign in when the directory cannot.
+        if self.directory.enabled && self.admins() == 0 {
+            return Err(
+                "directory sign-in needs at least one local admin account, so an admin \
+                        can still sign in when the directory cannot be reached"
+                    .into(),
+            );
+        }
+        self.directory.validate()?;
+        if self.directory_users.len() > directory::MAX_DIRECTORY_USERS {
+            return Err(format!(
+                "at most {} directory users",
+                directory::MAX_DIRECTORY_USERS
+            ));
+        }
+        if let Some(bad) = self
+            .directory_users
+            .iter()
+            .find(|u| !directory::is_directory_name(&u.username))
+        {
+            return Err(format!("'{}' is not a directory user name", bad.username));
+        }
         Ok(())
     }
 }
@@ -267,6 +351,7 @@ impl AccountsConfig {
 /// A signed-in user, as the IPC gate sees them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
+    /// A local user's name, or `directory:<name>` for a directory user.
     pub username: String,
     pub role: Role,
     /// Empty: every camera.
@@ -274,12 +359,34 @@ pub struct Session {
 }
 
 impl Session {
+    /// Where the user's account is. Directory users' names have a `:`,
+    /// which local names never have.
+    pub fn source(&self) -> Source {
+        if directory::is_directory_name(&self.username) {
+            Source::Directory
+        } else {
+            Source::Local
+        }
+    }
+
     pub fn of(user: &LocalUser) -> Self {
         let view = UserView::from(user);
         Self {
             username: view.username,
             role: view.role,
             cameras: view.cameras,
+        }
+    }
+
+    pub fn of_directory(user: &directory::DirectoryUser) -> Self {
+        Self {
+            username: user.username.clone(),
+            role: user.role,
+            cameras: if user.role == Role::Admin {
+                Vec::new()
+            } else {
+                user.cameras.clone()
+            },
         }
     }
 
@@ -291,14 +398,24 @@ impl Session {
 struct Live {
     username: String,
     last_seen: Instant,
+    source: Source,
+}
+
+/// When a directory user's sessions were last checked against the
+/// directory, and last found still allowed ([`directory::recheck`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectoryCheck {
+    pub checked: Instant,
+    pub verified: Instant,
 }
 
 /// A right password of a two-step user, waiting for their code.
 struct Pending {
     /// The user's name in lower case.
     user: String,
-    /// Their password's salt when the challenge was made: a changed
-    /// password ends it.
+    /// A local user's password salt when the challenge was made (a changed
+    /// password ends it); for a directory user, their sealed secret's nonce
+    /// (a reset of their two-step sign-in ends it).
     password_salt: String,
     expires: Instant,
     wrong: u8,
@@ -389,6 +506,7 @@ pub struct Sessions {
     failures: Mutex<HashMap<String, Failures>>,
     pending: Mutex<HashMap<String, Pending>>,
     enrolling: Mutex<HashMap<String, Enrol>>,
+    directory_checks: Mutex<HashMap<String, DirectoryCheck>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -407,6 +525,17 @@ impl Sessions {
         match accounts.user(username) {
             Some(user) => user.username.to_ascii_lowercase(),
             None => UNKNOWN_NAMES.to_owned(),
+        }
+    }
+
+    /// The failure counter's key for a directory sign-in as `typed`: the
+    /// user's own when they signed in here before under that name, else one
+    /// shared by every other directory name (so the table cannot grow).
+    pub fn directory_failure_key(accounts: &AccountsConfig, typed: &str) -> String {
+        let name = directory::qualified(typed);
+        match accounts.directory_user(&name) {
+            Some(user) => user.username.clone(),
+            None => directory::PREFIX.to_owned(),
         }
     }
 
@@ -472,10 +601,79 @@ impl Sessions {
             Live {
                 username: user.username.clone(),
                 last_seen: Instant::now(),
+                source: Source::Local,
             },
         );
         tracing::info!(username = %user.username, role = user.role.label(), "Signed in");
         Ok((token, Session::of(user)))
+    }
+
+    /// A new session for a directory user the directory just allowed.
+    pub fn start_directory_session(
+        &self,
+        user: &directory::DirectoryUser,
+    ) -> Result<(String, Session), String> {
+        let token = random_bytes::<32>()
+            .map(|bytes| hex(&bytes))
+            .ok_or("could not start a session")?;
+        let now = Instant::now();
+        self.live().insert(
+            token.clone(),
+            Live {
+                username: user.username.clone(),
+                last_seen: now,
+                source: Source::Directory,
+            },
+        );
+        self.directory_verified(&user.username, now);
+        tracing::info!(username = %user.username, role = user.role.label(), "Signed in with the directory");
+        Ok((token, Session::of_directory(user)))
+    }
+
+    /// The directory allowed `name` at `at` (a sign-in or a re-check).
+    pub fn directory_verified(&self, name: &str, at: Instant) {
+        locked(&self.directory_checks).insert(
+            name.to_lowercase(),
+            DirectoryCheck {
+                checked: at,
+                verified: at,
+            },
+        );
+    }
+
+    /// The directory could not be asked about `name` at `at`.
+    pub fn directory_unchecked(&self, name: &str, at: Instant) {
+        if let Some(check) = locked(&self.directory_checks).get_mut(&name.to_lowercase()) {
+            check.checked = at;
+        }
+    }
+
+    pub fn directory_check(&self, name: &str) -> Option<DirectoryCheck> {
+        locked(&self.directory_checks)
+            .get(&name.to_lowercase())
+            .copied()
+    }
+
+    /// Directory users with a live session, once each.
+    pub fn directory_signed_in(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .live()
+            .values()
+            .filter(|live| live.source == Source::Directory)
+            .map(|live| live.username.to_lowercase())
+            .collect();
+        names.sort();
+        names.dedup();
+        // Forget checks of users no longer signed in.
+        locked(&self.directory_checks).retain(|name, _| names.contains(name));
+        names
+    }
+
+    /// End every directory user's session (directory sign-in turned off).
+    pub fn end_directory_sessions(&self) {
+        self.live()
+            .retain(|_, live| live.source != Source::Directory);
+        locked(&self.directory_checks).clear();
     }
 
     /// Sign in a user without two-step sign-in; a new session token, or why
@@ -531,8 +729,18 @@ impl Sessions {
     /// A new code-step challenge for `user`, replacing any earlier one of
     /// theirs (one per user, so the table holds at most [`MAX_USERS`]).
     pub fn start_challenge(&self, user: &LocalUser) -> Option<String> {
+        self.challenge_for(&user.username, user.password.salt.clone())
+    }
+
+    /// A code-step challenge for a directory user with two-step sign-in.
+    pub fn start_directory_challenge(&self, user: &directory::DirectoryUser) -> Option<String> {
+        let binding = user.two_step.as_ref()?.secret.nonce.clone();
+        self.challenge_for(&user.username, binding)
+    }
+
+    fn challenge_for(&self, username: &str, binding: String) -> Option<String> {
         let challenge = hex(&random_bytes::<32>()?);
-        let name = user.username.to_ascii_lowercase();
+        let name = username.to_lowercase();
         let mut pending = locked(&self.pending);
         let now = Instant::now();
         pending.retain(|_, p| p.expires > now && p.user != name);
@@ -540,7 +748,7 @@ impl Sessions {
             challenge.clone(),
             Pending {
                 user: name,
-                password_salt: user.password.salt.clone(),
+                password_salt: binding,
                 expires: now + CHALLENGE_TTL,
                 wrong: 0,
                 checking: 0,
@@ -555,11 +763,25 @@ impl Sessions {
     pub fn challenge_user(&self, accounts: &AccountsConfig, challenge: &str) -> Option<String> {
         let mut pending = locked(&self.pending);
         let entry = pending.get(challenge)?;
-        let user = accounts
-            .user(&entry.user)
-            .filter(|u| u.two_step.is_some() && u.password.salt == entry.password_salt);
+        let user = if directory::is_directory_name(&entry.user) {
+            // Only while directory sign-in is on, for the same enrolment.
+            accounts
+                .directory_user(&entry.user)
+                .filter(|_| accounts.directory_active())
+                .filter(|u| {
+                    u.two_step
+                        .as_ref()
+                        .is_some_and(|t| t.secret.nonce == entry.password_salt)
+                })
+                .map(|u| u.username.clone())
+        } else {
+            accounts
+                .user(&entry.user)
+                .filter(|u| u.two_step.is_some() && u.password.salt == entry.password_salt)
+                .map(|u| u.username.clone())
+        };
         match user {
-            Some(user) if entry.expires > Instant::now() => Some(user.username.clone()),
+            Some(user) if entry.expires > Instant::now() => Some(user),
             _ => {
                 pending.remove(challenge);
                 None
@@ -578,7 +800,7 @@ impl Sessions {
         let mut enrolling = locked(&self.enrolling);
         enrolling.retain(|_, e| e.expires > now);
         enrolling.insert(
-            username.to_ascii_lowercase(),
+            username.to_lowercase(),
             Enrol {
                 secret,
                 expires: now + ENROL_TTL,
@@ -588,7 +810,7 @@ impl Sessions {
 
     /// The secret waiting for `username`'s confirmation, if not expired.
     pub fn enrolment(&self, username: &str) -> Option<zeroize::Zeroizing<Vec<u8>>> {
-        let name = username.to_ascii_lowercase();
+        let name = username.to_lowercase();
         let mut enrolling = locked(&self.enrolling);
         match enrolling.get(&name) {
             Some(enrol) if enrol.expires > Instant::now() => Some(enrol.secret.clone()),
@@ -602,7 +824,7 @@ impl Sessions {
 
     /// Forget `username`'s code challenges and unconfirmed enrolment.
     pub fn end_two_step(&self, username: &str) {
-        let name = username.to_ascii_lowercase();
+        let name = username.to_lowercase();
         locked(&self.pending).retain(|_, p| p.user != name);
         locked(&self.enrolling).remove(&name);
     }
@@ -615,12 +837,21 @@ impl Sessions {
             live.remove(token);
             return None;
         }
-        let Some(user) = accounts.user(&entry.username) else {
+        let session = match entry.source {
+            Source::Local => accounts.user(&entry.username).map(Session::of),
+            // Only while directory sign-in is on, and as last read from the
+            // directory (re-checks keep the record current).
+            Source::Directory => accounts
+                .directory_user(&entry.username)
+                .filter(|_| accounts.directory_active())
+                .map(Session::of_directory),
+        };
+        let Some(session) = session else {
             live.remove(token);
             return None;
         };
         entry.last_seen = Instant::now();
-        Some(Session::of(user))
+        Some(session)
     }
 
     pub fn logout(&self, token: &str) {
@@ -633,6 +864,7 @@ impl Sessions {
         self.live()
             .retain(|_, live| !live.username.eq_ignore_ascii_case(username));
         self.end_two_step(username);
+        locked(&self.directory_checks).remove(&username.to_lowercase());
     }
 
     /// Make every pending challenge and enrolment out of date.
@@ -761,6 +993,7 @@ mod tests {
         let mut accounts = AccountsConfig {
             enabled: true,
             users: vec![user("ana", Role::Viewer, "password1")],
+            ..Default::default()
         };
         assert!(accounts.validate().is_err(), "no admin");
         accounts.users.push(user("Boss", Role::Admin, "password2"));
@@ -782,6 +1015,7 @@ mod tests {
                 user("ana", Role::Operator, "password1"),
                 user("root", Role::Admin, "password2"),
             ],
+            ..Default::default()
         };
         let sessions = Sessions::default();
         let (token, session) = sessions.login(&accounts, "ANA", "password1").unwrap();
@@ -828,6 +1062,7 @@ mod tests {
         let accounts = AccountsConfig {
             enabled: true,
             users: vec![user("ana", Role::Operator, "password1")],
+            ..Default::default()
         };
         let sessions = Sessions::default();
         let started = Instant::now();
@@ -880,6 +1115,7 @@ mod tests {
         let accounts = AccountsConfig {
             enabled: true,
             users: vec![with_two_step(user("ana", Role::Admin, "password1"))],
+            ..Default::default()
         };
         let sessions = Sessions::default();
         for _ in 0..3 {
@@ -916,6 +1152,7 @@ mod tests {
                 with_two_step(user("ana", Role::Admin, "password1")),
                 user("bob", Role::Viewer, "password2"),
             ],
+            ..Default::default()
         };
         let sessions = Sessions::default();
         assert!(sessions.login(&accounts, "ana", "nope").is_err());
@@ -993,6 +1230,7 @@ mod tests {
         let accounts = AccountsConfig {
             enabled: true,
             users: vec![with_two_step(user("ana", Role::Admin, "password1"))],
+            ..Default::default()
         };
         let sessions = Sessions::default();
         let challenge = sessions.start_challenge(&accounts.users[0]).unwrap();
@@ -1023,6 +1261,7 @@ mod tests {
         let mut accounts = AccountsConfig {
             enabled: true,
             users: vec![with_two_step(user("ana", Role::Admin, "password1"))],
+            ..Default::default()
         };
         let sessions = Sessions::default();
         let first = sessions.start_challenge(&accounts.users[0]).unwrap();

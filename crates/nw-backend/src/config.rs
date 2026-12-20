@@ -772,7 +772,7 @@ fn is_default_exports(exports: &ExportsConfig) -> bool {
 }
 
 fn is_default_accounts(accounts: &crate::accounts::AccountsConfig) -> bool {
-    !accounts.enabled && accounts.users.is_empty()
+    *accounts == crate::accounts::AccountsConfig::default()
 }
 
 fn is_default_alerts(alerts: &crate::alerts::AlertsConfig) -> bool {

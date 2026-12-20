@@ -7,6 +7,26 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Sign in with LDAP or Active Directory.** People can sign in to the
+  desktop app with their organization's directory account; their directory
+  groups decide their role (viewer, operator or admin) and cameras, the
+  highest role winning. Nobody needs an account on the recorder first. Set it
+  up on the new **Directory (LDAP / Active Directory)** page of **≡ → Users &
+  Permissions…**, with **Test Connection** to check the settings and see the
+  role a user would get. It is off by default, and with it off nothing about
+  sign-in changes. Local accounts keep working beside it (**Use a local
+  account** on the sign-in card), and at least one local admin is required so
+  you can always sign in when the directory cannot be reached. The connection
+  is encrypted (LDAPS or StartTLS, with an optional CA certificate or
+  certificate fingerprint) unless plain LDAP is explicitly allowed, and the
+  service account's password is stored encrypted and never shown again.
+  Directory users can use NeuroWatch's two-step sign-in, unless you choose to
+  trust the directory's own MFA. Signed-in directory users are checked again
+  every 15 minutes (configurable): turned-off, deleted or no longer mapped
+  users are signed out, role changes apply to open sessions, and if the
+  directory stays unreachable their sessions end after three missed checks.
+  Directory sign-ins, settings changes and ended sessions are in the audit
+  log. See [Directory sign-in](docs/directory-sign-in.md).
 - **Floor plans: zoom, camera size and direction.** Zoom in on a plan with the
   mouse wheel, a pinch or its buttons, and drag it to move around. **Place
   cameras** has a **Camera size** for each plan, kept with the plan, so a large

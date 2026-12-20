@@ -159,23 +159,35 @@ fn key_from(bytes: &[u8]) -> io::Result<Key> {
 
 /// The key, if its file is there and private.
 pub fn load_key(path: &Path) -> io::Result<Key> {
-    let bytes = Zeroizing::new(nw_analytics_sdk::secrets::read(path, KEY_PURPOSE)?);
-    key_from(&bytes)
+    load_key_for(path, KEY_PURPOSE)
 }
 
 /// The key, created (owner-only) when there is none yet. An existing key is
 /// never replaced.
 pub fn load_or_create_key(path: &Path) -> io::Result<Key> {
-    match load_key(path) {
+    load_or_create_key_for(path, KEY_PURPOSE)
+}
+
+/// A key file of another use (`purpose`), e.g. the directory service
+/// account's password key.
+pub(crate) fn load_key_for(path: &Path, purpose: &[u8]) -> io::Result<Key> {
+    let bytes = Zeroizing::new(nw_analytics_sdk::secrets::read(path, purpose)?);
+    key_from(&bytes)
+}
+
+pub(crate) fn load_or_create_key_for(path: &Path, purpose: &[u8]) -> io::Result<Key> {
+    match load_key_for(path, purpose) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let bytes = Zeroizing::new(
                 random_bytes::<KEY_BYTES>()
                     .ok_or_else(|| io::Error::other("no random numbers from the system"))?,
             );
-            match nw_analytics_sdk::secrets::write(path, KEY_PURPOSE, bytes.as_slice(), false) {
+            match nw_analytics_sdk::secrets::write(path, purpose, bytes.as_slice(), false) {
                 Ok(()) => key_from(bytes.as_slice()),
                 // Another request created it first: use theirs.
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => load_key(path),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    load_key_for(path, purpose)
+                }
                 Err(error) => Err(error),
             }
         }
@@ -212,17 +224,15 @@ fn aad(username: &str) -> Vec<u8> {
 
 /// `secret` encrypted for `username` under `key`.
 pub fn seal(key: &Key, username: &str, secret: &[u8]) -> Option<SealedSecret> {
+    seal_with(key, &aad(username), secret)
+}
+
+/// `secret` encrypted under `key`, bound to `aad` (what it is for).
+pub(crate) fn seal_with(key: &Key, aad: &[u8], secret: &[u8]) -> Option<SealedSecret> {
     let cipher = Aes256Gcm::new_from_slice(key.0.as_slice()).ok()?;
     let nonce: [u8; NONCE_BYTES] = random_bytes()?;
-    let aad = aad(username);
     let data = cipher
-        .encrypt(
-            &Nonce::from(nonce),
-            Payload {
-                msg: secret,
-                aad: &aad,
-            },
-        )
+        .encrypt(&Nonce::from(nonce), Payload { msg: secret, aad })
         .ok()?;
     Some(SealedSecret {
         v: SEALED_VERSION,
@@ -238,6 +248,15 @@ pub fn open(
     username: &str,
     sealed: &SealedSecret,
 ) -> Result<Zeroizing<Vec<u8>>, OpenError> {
+    open_with(key, &aad(username), sealed)
+}
+
+/// The secret sealed under `key` for `aad`.
+pub(crate) fn open_with(
+    key: &Key,
+    aad: &[u8],
+    sealed: &SealedSecret,
+) -> Result<Zeroizing<Vec<u8>>, OpenError> {
     if sealed.v != SEALED_VERSION {
         return Err(OpenError::Damaged);
     }
@@ -249,15 +268,8 @@ pub fn open(
         .ok_or(OpenError::Damaged)?;
     let data = unb64(&sealed.data).ok_or(OpenError::Damaged)?;
     let cipher = Aes256Gcm::new_from_slice(key.0.as_slice()).map_err(|_| OpenError::Damaged)?;
-    let aad = aad(username);
     cipher
-        .decrypt(
-            &Nonce::from(nonce),
-            Payload {
-                msg: &data,
-                aad: &aad,
-            },
-        )
+        .decrypt(&Nonce::from(nonce), Payload { msg: &data, aad })
         .map(Zeroizing::new)
         .map_err(|_| OpenError::Damaged)
 }
