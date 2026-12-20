@@ -6,7 +6,7 @@ Each step is judged from data the window already reads (see
 ``models/first_run.py``); the card refreshes with the window's 2 s camera
 poll and reads ``cloud.status`` once when it appears and after its Cloud
 button. Closed (✕) or finished, it stays hidden at later starts; ≡ → Getting
-Started brings it back.
+Started brings it back. Fullscreen hides it, unless it was asked for there.
 """
 
 from __future__ import annotations
@@ -213,9 +213,16 @@ def _stylesheet(c: ColorTokens) -> str:
 
 class FirstRunChecklist(QFrame):
     """The Getting started card. ``host`` is the Live page it floats on,
-    ``anchor`` the wall whose bottom-right corner it sits in."""
+    ``anchor`` the wall whose bottom-right corner it sits in, ``title_bar``
+    the bar with the ≡ menu (hidden in compact view)."""
 
-    def __init__(self, hooks: ChecklistHooks, host: QWidget, anchor: QWidget) -> None:
+    def __init__(
+        self,
+        hooks: ChecklistHooks,
+        host: QWidget,
+        anchor: QWidget,
+        title_bar: QWidget | None = None,
+    ) -> None:
         super().__init__(host)
         self.setObjectName("firstRunChecklist")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -225,9 +232,12 @@ class FirstRunChecklist(QFrame):
         self._hooks = hooks
         self._host = host
         self._anchor = anchor
+        self._title_bar = title_bar
         self._saved = load_saved()
         #: Opened from the ≡ menu: stays until closed, even when complete.
         self._pinned = False
+        #: Opened from the ≡ menu in fullscreen: shown for this fullscreen.
+        self._asked_fullscreen = False
         #: The recorder has answered a poll: the steps are known.
         self._ready = False
         #: Whether a new setup switches it on was decided (by an admin's poll).
@@ -333,6 +343,7 @@ class FirstRunChecklist(QFrame):
     def reopen(self) -> None:
         """≡ → Getting Started: show it on the Live tab until it is closed."""
         self._pinned = True
+        self._asked_fullscreen = self.window().isFullScreen()
         self._collapsed = False
         show_live = self._hooks.actions.get("live")
         if show_live is not None:
@@ -342,6 +353,7 @@ class FirstRunChecklist(QFrame):
     def dismiss(self) -> None:
         """✕: hide it, now and at later starts (≡ brings it back)."""
         self._pinned = False
+        self._asked_fullscreen = False
         if self._saved is not Saved.COMPLETED:
             self._saved = Saved.DISMISSED
             save_saved(self._saved)
@@ -423,8 +435,15 @@ class FirstRunChecklist(QFrame):
     def _wanted(self) -> bool:
         from neurowatch.ipc.auth import may
 
-        if not may("admin") or not self._hooks.panels_shown():
+        if not self.window().isFullScreen():
+            self._asked_fullscreen = False
+        if not may("admin"):
             return False
+        if not self._hooks.panels_shown():
+            # Compact view or fullscreen. Fullscreen keeps the title bar, so
+            # its ≡ menu must be able to open the card; compact view hides it.
+            bar = self._title_bar
+            return self._asked_fullscreen and bar is not None and not bar.isHidden()
         return self._pinned or (self._ready and self._saved is Saved.ACTIVE)
 
     def _apply_visibility(self) -> None:
@@ -517,7 +536,11 @@ def install(
     """Put the card over ``anchor`` (the wall), on the page that holds it
     (the Live page, so other tabs hide it), refresh it with ``poll_done`` and
     add ≡ → Getting Started (admins)."""
-    card = FirstRunChecklist(hooks, anchor.parentWidget() or anchor, anchor)
+    from neurowatch.widgets.title_bar import TitleBar
+
+    card = FirstRunChecklist(
+        hooks, anchor.parentWidget() or anchor, anchor, window.findChild(TitleBar)
+    )
     poll_done.connect(card.on_poll)
     window.installEventFilter(card)
     add_menu_action(MENU_TEXT, card.reopen, "admin")

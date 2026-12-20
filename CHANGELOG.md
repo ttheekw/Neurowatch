@@ -15,6 +15,8 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   release is now checked by opening its window on each supported system.
 - **Fixed: the tray icon did not start with the window** on Linux systems without
   their own copies of some libraries NeuroWatch brings.
+- **Fixed: ≡ → Getting Started did nothing in fullscreen.** It now opens the
+  checklist there too.
 - Packages for Chocolatey, the Snap Store, Flathub and the TrueNAS apps catalog
   are ready in `packaging/`. They are not in those stores yet.
 - **Sign in with LDAP or Active Directory.** People can sign in to the

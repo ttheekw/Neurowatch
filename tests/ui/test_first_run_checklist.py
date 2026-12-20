@@ -443,6 +443,59 @@ def test_it_stays_out_of_compact_view_and_other_tabs(make_window) -> None:
     assert _card(win).isVisible()
 
 
+def test_the_menu_opens_it_in_fullscreen_too(make_window) -> None:
+    """Fullscreen keeps the title bar and its ≡ menu, so Getting Started must
+    show the card there: it did nothing before."""
+    win = make_window(cameras=2)
+    _poll(win)
+    win.showFullScreen()
+    QApplication.processEvents()
+    assert win._title_bar.isVisible()
+    _trigger_menu(win, "Getting Started")
+    QApplication.processEvents()
+    assert _shown(win)
+    assert win._wall.geometry().contains(_card(win).geometry())
+    _poll(win)
+    assert _shown(win)  # the next poll leaves it
+    # Compact view has nothing over the wall; neither has its fullscreen.
+    win._set_compact(True)
+    _poll(win)
+    assert not _shown(win)
+    win._set_compact(False)
+    _poll(win)
+    assert _shown(win)
+    _card(win)._close.click()
+    assert not _shown(win)
+
+
+def test_fullscreen_shows_no_checklist_nobody_asked_for_there(make_window) -> None:
+    win = make_window(cameras=2)
+    _poll(win)
+    _trigger_menu(win, "Getting Started")
+    assert _shown(win)
+    win.showFullScreen()
+    QApplication.processEvents()
+    _poll(win)
+    assert not _shown(win)  # opened in the window: fullscreen is for the cameras
+    win.showNormal()
+    QApplication.processEvents()
+    _poll(win)
+    assert _shown(win)
+    # Asked for in fullscreen, it counts for that fullscreen only.
+    win.showFullScreen()
+    QApplication.processEvents()
+    _trigger_menu(win, "Getting Started")
+    assert _shown(win)
+    win.showNormal()
+    QApplication.processEvents()
+    _poll(win)
+    assert _shown(win)
+    win.showFullScreen()
+    QApplication.processEvents()
+    _poll(win)
+    assert not _shown(win)
+
+
 def test_installing_it_reads_nothing_from_the_recorder(monkeypatch, qtbot) -> None:
     """The card is made hidden, asks the recorder nothing while it is
     built, and adds one admin entry to the ≡ menu."""
