@@ -217,6 +217,14 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   stopped for one still running, give up after 35 seconds and leave the cameras
   unrecorded. It now sees that the recorder has stopped. An update that is
   cancelled or fails also starts recording again.
+- **Measure what your recordings take.** A new script,
+  `scripts/measure_bitrate.py`, reports each camera's recorded bit rate, its
+  95th percentile, the storage a day of continuous recording takes and what
+  each calendar day actually took. Given the recorder's index, it also reports
+  the share of recorded time with motion and the storage a day of motion-only
+  recording would take. It needs Python 3 and `ffprobe` (FFmpeg) and only reads:
+  it never changes recordings or the index. See
+  [Sizing a recorder](docs/sizing.md#measure-your-own-recordings).
 - **Watch a USB camera live in the web portal.** A USB camera that is being
   recorded can now be watched in the browser, like any other camera: NeuroWatch
   sends the H.264 video it already makes for the recording. A USB camera that is

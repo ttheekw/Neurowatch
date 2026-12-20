@@ -101,6 +101,24 @@ In the order the 64-camera run met them:
 6. Open **≡ → Diagnostics**. The banner names the current bottleneck. Read **Backend CPU (one-core scale)**, **System CPU** and **System Memory**, graphics card usage where the driver reports it, and each camera's frame rate and dropped frames. Compare how much the recording folder grows in an hour with [Storage](#storage).
 7. A recorder can also run without a screen, as the Raspberry Pi did: see [Running without a screen](../README.md#running-without-a-screen).
 
+### Measure your own recordings
+
+[`scripts/measure_bitrate.py`](../scripts/measure_bitrate.py) reports what a pilot actually recorded. It needs Python 3.12 or newer and `ffprobe` (part of FFmpeg), nothing else. Point it at the recording folder (by default `~/Videos/neurowatch`), one camera's folder or one day's folder:
+
+```bash
+python3 scripts/measure_bitrate.py ~/Videos/neurowatch
+python3 scripts/measure_bitrate.py ~/Videos/neurowatch/front_door --index ~/.local/share/neurowatch/neurowatch.db
+```
+
+For each camera it shows the recorded time, the mean bit rate of the files (sound and container included: what the disk takes), the video bit rate and its 95th percentile over one-second windows, the GB a day of continuous recording takes (Mbit/s × 10.8, as in [Storage](#storage)), and the GB each calendar day actually took, with how much of the day was recorded.
+
+- **`--index`** reads the recorder's index (`neurowatch.db`) and adds the share of recorded time inside motion events, from 5 seconds before to 15 seconds after each (`--pre-roll`, `--post-roll`, `--event-types`), and the GB a day recording only that footage would take at that share.
+- **`--motion-only`** is for files that already hold only motion footage: their GB a day is counted over the calendar days they cover.
+- **`--compare 2,4`** shows reference bit rates, their GB a day, and each camera's measured rate as a percentage of them.
+- **`--format markdown|csv|json`**, `--output FILE` and `--per-file` choose the output; `--utc` counts days in UTC instead of local time, like the day folders; `--no-packets` is a faster estimate from each file's size and length.
+
+It changes nothing: recordings are only read by `ffprobe`, and the index is opened read-only for one short query, so it can run while the recorder records. (SQLite may create the index's usual `-wal` and `-shm` files beside it if they are missing; the index's content is not changed.) Each file's length is measured from its own video, so files cut by other tools, such as FFmpeg's segment muxer, are placed in time correctly too; `--no-packets` relies on the length the container states. On Windows, the file `ffprobe` is reading at that moment cannot be deleted; if cleanup picks it, it is deleted on cleanup's next pass. Exit status: 0 when the report was written, 1 when nothing could be measured, 2 for a wrong command line, 3 when `ffprobe` is missing, 4 when the index cannot be read.
+
 ## Not measured yet
 
 No camera count is given for any of these:
