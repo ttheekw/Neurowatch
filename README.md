@@ -242,7 +242,7 @@ People, cars, animals and other objects are found by a second free plugin, **[Ne
 - **Who:** the signed-in user. With sign-in off nobody is named, so entries say **unknown**; changes the recorder makes by itself say **system**, and requests from the NeuroWatch Cloud web portal say **portal** (a camera added or changed there says `portal:` and the portal user's id when NeuroWatch Cloud names who sent the request). **Source** is the other computer's address for connections from another computer, and empty for this computer.
 - **Not recorded:** automatic clean-ups (recording retention, disk cleanup, archive moves, deleting old exported clips), the wall layout, window positions and display preferences the app saves as you use it, and changes made outside the app by editing or importing the configuration file.
 - **Kept** for 90 days (change it in **Settings → Recording → Audit log**, 1 to 3650 days) and at most 100,000 entries; the oldest go first. Entries cannot be changed or deleted through NeuroWatch. Like the configuration, the database file can still be changed by the computer account NeuroWatch runs as.
-- Filter by time, user, action and text; times are shown in this computer's time zone. **Export CSV…** saves the entries that match the filters, with times in UTC. A cell that starts with `=`, `+`, `-` or `@` gets a leading apostrophe, so a spreadsheet shows it as text instead of running it as a formula.
+- Filter by time, user, action and text; times are shown in the recorder's [time zone](#time-zone). **Export CSV…** saves the entries that match the filters, with times in UTC. A cell that starts with `=`, `+`, `-` or `@` gets a leading apostrophe, so a spreadsheet shows it as text instead of running it as a formula.
 
 ### Recording and playback
 - Record all cameras or only the ones you choose, around the clock, to your computer's drive.
@@ -264,6 +264,12 @@ People, cars, animals and other objects are found by a second free plugin, **[Ne
 - **Export watermark (optional, off by default):** **Settings → Recording → Export watermark** burns the camera name, the recording time of each picture, the site name and who exported it into exported clips and snapshots, for every camera or per camera. Recordings and live view are not changed. Watermarked exports need a hardware H.264 encoder (on Windows, Media Foundation's, which may run on the CPU) and are refused without one. See [docs/watermark.md](docs/watermark.md).
 - **Playback with sound:** recordings with audio play it back. The first camera with audio is heard; click another tile's speaker to switch, or the same one to mute. Sound keeps its normal pitch from 0.5× to 2× speed and is muted at faster or slower speeds.
 - **Sound in the web portal:** live view and recordings watched in the portal carry the camera's sound too. It starts muted; click **Sound off** above the video to hear it. Recordings play their sound at 1× speed.
+
+### Time zone
+- NeuroWatch uses the computer's time zone (or `TZ`, as in [Docker](#running-in-docker)) unless you choose another for the recorder: **Settings → General → Time zone**, `neurowatch timezone set Asia/Tokyo` on the command line (`neurowatch timezone set system` goes back to the computer's, `neurowatch timezone` shows the zone in use), or the recorder's **Settings** in NeuroWatch Cloud (owners and admins). Choose a time zone by its name (such as `Asia/Tokyo` or `Europe/Berlin`) or **System default**; UTC offsets such as `+09:00` and POSIX `TZ` rules such as `EST5EDT` are not taken.
+- It applies at once, without a restart, to the dates of the recording folders, recording schedules, alert rule hours and alert messages, the archive's hours, exported clips' names and watermarks, and the times the desktop app and the `neurowatch` commands show. The backend's log and the audit log's CSV export stay in UTC.
+- Changing the time zone near midnight moves new recordings to the day folder of the new zone's date; recordings already written keep their folders, and playback finds them all.
+- A linked recorder reports the time zone it uses to NeuroWatch Cloud, for the times in email alerts and the day of the daily email allowance (unless the recorder has its own **Time zone for email alerts** in the portal). The portal shows times in your browser's time zone and names the recorder's.
 
 ### Always recording, in the background
 - NeuroWatch keeps recording after you close the window. By default it starts by itself when you log in. Configure **Settings → Startup** to change this or to record from boot, before anyone signs in (Linux and Windows; see [Recording before sign-in on Windows](#recording-before-sign-in-on-windows)).
@@ -502,6 +508,8 @@ NeuroWatch starts as a background service. On Linux with systemd, it enables sta
 
 To record to another folder, for example on a ZFS dataset or an NFS or SMB share, `neurowatch storage list` shows the drives recordings can go to and `neurowatch storage set PATH` records to an existing folder on one of them. Recordings made so far stay where they are. See [Recording to a ZFS dataset or a NAS share](docs/docker.md#recording-to-a-zfs-dataset-or-a-nas-share). `neurowatch storage failover PATH` sets a failover folder recording continues in while the recording folder can't be used (`neurowatch storage failover` shows its status, `off` turns it off).
 
+The recorder uses the computer's time zone (or `TZ`) unless you choose another: `neurowatch timezone` shows the time zone in use, `neurowatch timezone set Asia/Tokyo` sets it and `neurowatch timezone set system` goes back to the computer's. See [Time zone](#time-zone).
+
 With NeuroWatch Cloud:
 - Once linked, manage its cameras, recording and drive from the web portal (open the recorder, then **Settings**).
 - From another terminal: `neurowatch cloud status`, `neurowatch cloud link CODE --name NAME`, `neurowatch cloud unlink --yes`.
@@ -558,10 +566,12 @@ Closing the window stops the container and recording, so use the headless image 
 
 | For | Add | Needs on the computer |
 |---|---|---|
-| Your time zone (recording schedules, folder dates and the times commands print; otherwise UTC) | `-e TZ=Europe/Berlin` (your zone's name) | Nothing |
+| Your time zone (recording schedules, folder dates and the times commands print; otherwise UTC, unless you choose one in NeuroWatch, see below) | `-e TZ=Europe/Berlin` (your zone's name) | Nothing |
 | Intel or AMD graphics (VA-API) | `--device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)"` | The graphics driver (included with Linux) |
 | NVIDIA graphics (NVDEC) | `--gpus all` | The NVIDIA driver and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) |
 | Camera sound through your speakers (window only) | `-v "$XDG_RUNTIME_DIR/pulse/native:/run/host/pulse" -e PULSE_SERVER=unix:/run/host/pulse` | PulseAudio or PipeWire (most desktops); check that `$XDG_RUNTIME_DIR/pulse/native` exists first |
+
+A time zone chosen in NeuroWatch overrides `TZ` and needs no new container: `docker exec --user "$(id -u):$(id -g)" neurowatch neurowatch-docker timezone set Asia/Tokyo` (`timezone set system` goes back to `TZ`, `timezone` shows the zone in use), **Settings → General → Time zone** in the window, or the recorder's **Settings** in NeuroWatch Cloud. See [Time zone](docs/docker.md#time-zone).
 
 With a graphics card option, the status bar shows **VA-API** or **NVIDIA NVDEC** instead of **CPU Decode** (or check with `docker logs neurowatch 2>&1 | grep "Hardware acceleration"`). Without one, video is decoded on the processor. After changing options, remove the container and run it again (`docker stop neurowatch && docker rm neurowatch`); your settings and recordings stay. Step-by-step setup for each card, the NVIDIA Container Toolkit, and what to do if it still says CPU Decode: [Decoding on the graphics card](docs/docker.md#decoding-on-the-graphics-card-va-api-nvidia).
 

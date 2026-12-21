@@ -80,7 +80,10 @@ docker run -d --name neurowatch-gui --network host \
 
 ### Time zone
 
-The containers run on UTC unless you pass `TZ`: add for example
+The containers run on UTC unless you pass `TZ` or choose a time zone in
+NeuroWatch.
+
+**With `TZ`:** add for example
 `-e TZ=Asia/Tokyo` or `-e TZ=America/New_York` to the `docker run` line (or a
 `TZ:` entry under `environment:` in `docker/compose.yml`; `scripts/docker.sh`
 takes it after `--`: `-- -e TZ=Europe/Berlin`). The images carry the time zone
@@ -88,9 +91,39 @@ data (`tzdata`), so `TZ` sets the recorder's time zone: recording schedules,
 the dates of the recording folders, exported videos' names and time stamps,
 alert messages and the times the `neurowatch-docker` commands and the gui
 window show follow it. A name the data does not know
-leaves UTC. The backend's own log (`docker logs`) keeps UTC times, marked with
-a `Z`. The image has no `/etc/localtime`, so the time zone the recorder reports
-to NeuroWatch Cloud stays unset in a container, with or without `TZ`.
+leaves UTC.
+
+**In NeuroWatch:** the recorder's own time zone setting overrides `TZ`, and
+is kept in the data folder (`"timezone"` in `config.json`), so it stays when
+the container is replaced. Set it from the command line (the run script:
+`scripts/docker.sh exec timezone set Asia/Tokyo`):
+
+```bash
+docker exec --user "$(id -u):$(id -g)" neurowatch neurowatch-docker timezone                     # the setting and the zone in use
+docker exec --user "$(id -u):$(id -g)" neurowatch neurowatch-docker timezone set Asia/Tokyo      # use Tokyo time from now on
+docker exec --user "$(id -u):$(id -g)" neurowatch neurowatch-docker timezone set system          # back to TZ (or UTC)
+```
+
+or in the gui window (**Settings → General → Time zone**), or from NeuroWatch
+Cloud (the recorder's **Settings**, **Time zone**; owners and admins only).
+It takes IANA time zone names such as `Asia/Tokyo` or `Europe/Berlin`, or
+**System default** (`system` on the command line) to follow `TZ` again. UTC
+offsets such as `+09:00`, POSIX `TZ` rules such as `EST5EDT` and unknown names
+are refused, and nothing changes. A change applies at once, without a
+restart: the next recording segment, schedule check and alert use the new
+zone. A recording segment being written stays in the day folder it started in.
+Changing the zone near midnight moves new recordings to the day folder of the
+new zone's date; recordings already written keep their folders.
+
+**NeuroWatch Cloud:** a linked recorder reports the time zone it follows: the
+setting when one is chosen, else `TZ` when it is a time zone name. NeuroWatch
+Cloud uses it for the times in email alerts and for the day of the daily
+email allowance, unless the recorder has its own **Time zone for email
+alerts** in the portal. With neither the setting nor such a `TZ` (a POSIX
+rule, or no `TZ` at all), no time zone is reported. The portal shows times in
+your browser's time zone, with the recorder's named as **Recorder time zone**.
+
+The backend's own log (`docker logs`) keeps UTC times, marked with a `Z`.
 
 ### Update check (gui)
 
@@ -165,7 +198,8 @@ with the same `--cap-drop ALL --security-opt no-new-privileges` and 30 s stop
 as above, so `docker exec` needs `--user 99:100`: root in the container (the
 Docker tab's **Console**) has no capabilities and can't reach the recorder.
 Its WebUI link opens NeuroWatch Cloud. Unraid passes its own time zone as
-`TZ`, which sets the recorder's time zone (see [Time zone](#time-zone)).
+`TZ`, which sets the recorder's time zone unless one is chosen in NeuroWatch
+(see [Time zone](#time-zone)).
 `scripts/unraid_lint.sh` checks the template folder (`--self-test` also
 checks that broken copies are refused); `scripts/unraid_run.sh command` prints
 the `docker run` line the template makes, and `scripts/unraid_run.sh test`

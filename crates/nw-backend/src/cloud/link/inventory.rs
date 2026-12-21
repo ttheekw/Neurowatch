@@ -16,7 +16,8 @@ use nw_core::camera::CameraConfig;
 use serde::Serialize;
 
 /// The operating system's timezone as an IANA name ("Asia/Colombo"), for the
-/// inventory's `timezone`; `None` when it cannot be read or is not a plain
+/// recorder's system time zone (`local_time`, and through it the inventory's
+/// `timezone`); `None` when it cannot be read or is not a plain
 /// name of at most 64 characters. Reads `/etc/localtime`, or on Windows the
 /// zone's id through Win32 (`windows_zone`, never WinRT: that crashed 0.1.12):
 /// cheap, and not cached so a changed zone follows on the next report.
@@ -26,6 +27,28 @@ pub fn system_timezone() -> Option<String> {
     #[cfg(not(windows))]
     let name = iana_time_zone::get_timezone().ok();
     name.filter(|name| is_timezone_name(name))
+}
+
+/// The recorder's time zone for the inventory's `timezone`: the IANA name of
+/// the zone its local times follow (`local_time::effective`), so the portal's
+/// email alert times and quota day follow the recorder's time zone setting.
+/// That is the setting when one is chosen, else the system zone as the
+/// clock reads it: `TZ` when it is set (a container's usual way, `TZ` being
+/// an IANA name), else the operating system's zone. `None` when that zone has
+/// no IANA name (a POSIX `TZ` rule) or nothing sets a zone at all, as before.
+/// Read again on every report, so a changed setting follows on the next one.
+pub fn recorder_timezone() -> Option<String> {
+    reported_timezone(crate::local_time::effective())
+}
+
+/// The inventory's `timezone` for the effective zone `zone`.
+pub(crate) fn reported_timezone(zone: crate::local_time::EffectiveZone) -> Option<String> {
+    // With nothing setting a zone the C library uses UTC; that is a guess,
+    // not a zone the recorder was given, so it is left out as before.
+    if zone.source == crate::local_time::ZoneSource::Utc {
+        return None;
+    }
+    zone.name.filter(|name| is_timezone_name(name))
 }
 
 /// A plausible IANA name: 1 to 64 characters of letters, digits and `/ _ + -`.
@@ -452,5 +475,148 @@ mod status_tests {
         let sent = serde_json::to_value(&cameras).unwrap();
         assert!(sent[0].get("held").is_none() && sent[1].get("held").is_none());
         assert_eq!(sent[2]["held"], true);
+    }
+}
+
+#[cfg(test)]
+mod timezone_tests {
+    use super::{recorder_timezone, reported_timezone, system_timezone};
+    use crate::local_time::{self, testing, EffectiveZone, ZoneSource};
+    use time::OffsetDateTime;
+
+    /// The inventory's `timezone` with the system zone read from `tz` and
+    /// `system` (the setting in force is the real one).
+    fn reported_with(tz: Option<&str>, system: Option<&str>) -> Option<String> {
+        reported_timezone(local_time::effective_at_with(
+            OffsetDateTime::now_utc(),
+            tz,
+            system,
+        ))
+    }
+
+    #[test]
+    fn a_chosen_time_zone_is_reported_whatever_the_system_says() {
+        let _zone = testing::change_blocking();
+        local_time::set_zone(Some("Asia/Tokyo")).expect("valid");
+        for (tz, system) in [
+            (None, None),
+            (None, Some("Europe/Berlin")),
+            (Some("America/New_York"), Some("Europe/Berlin")),
+            (Some("EST5EDT"), None),
+            (Some(""), None),
+        ] {
+            assert_eq!(
+                reported_with(tz, system).as_deref(),
+                Some("Asia/Tokyo"),
+                "TZ {tz:?}, system {system:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_setting_the_system_zone_is_reported() {
+        let _zone = testing::change_blocking();
+        assert_eq!(
+            reported_with(None, Some("Europe/Berlin")).as_deref(),
+            Some("Europe/Berlin")
+        );
+        assert_eq!(
+            reported_with(None, Some("America/Argentina/Buenos_Aires")).as_deref(),
+            Some("America/Argentina/Buenos_Aires")
+        );
+        // Nothing sets a zone: the clock is UTC by default, not by choice,
+        // so nothing is reported, as before.
+        assert_eq!(reported_with(None, None), None);
+    }
+
+    /// A container: no system zone (`/etc/localtime` removed), `TZ` set.
+    #[cfg(unix)]
+    #[test]
+    fn without_a_system_zone_an_iana_tz_value_is_reported() {
+        let _zone = testing::change_blocking();
+        for tz in [
+            "Asia/Tokyo",
+            ":Asia/Tokyo",
+            "/usr/share/zoneinfo/Asia/Tokyo",
+        ] {
+            assert_eq!(
+                reported_with(Some(tz), None).as_deref(),
+                Some("Asia/Tokyo"),
+                "{tz}"
+            );
+        }
+        // The C library reads `TZ` before the system's zone: so does this.
+        assert_eq!(
+            reported_with(Some("America/New_York"), Some("Europe/Berlin")).as_deref(),
+            Some("America/New_York")
+        );
+        // A POSIX rule, an unknown name or an empty TZ (UTC) has no IANA name.
+        for tz in ["JST-9", "EST5EDT,M3.2.0/2,M11.1.0/2", "Mars/Base", ""] {
+            assert_eq!(reported_with(Some(tz), None), None, "{tz:?}");
+            assert_eq!(
+                reported_with(Some(tz), Some("Europe/Berlin")),
+                None,
+                "{tz:?}: the clock follows TZ, not the system zone"
+            );
+        }
+    }
+
+    #[test]
+    fn only_plain_names_from_a_chosen_or_given_zone_are_reported() {
+        let zone = |name: Option<&str>, source| EffectiveZone {
+            name: name.map(str::to_owned),
+            source,
+            utc_offset_minutes: 0,
+            abbreviation: "UTC".into(),
+        };
+        assert_eq!(
+            reported_timezone(zone(Some("Asia/Tokyo"), ZoneSource::Setting)).as_deref(),
+            Some("Asia/Tokyo")
+        );
+        assert_eq!(
+            reported_timezone(zone(Some("Etc/UTC"), ZoneSource::System)).as_deref(),
+            Some("Etc/UTC")
+        );
+        assert_eq!(
+            reported_timezone(zone(Some("UTC"), ZoneSource::Tz)).as_deref(),
+            Some("UTC")
+        );
+        assert_eq!(reported_timezone(zone(None, ZoneSource::Tz)), None);
+        assert_eq!(reported_timezone(zone(Some("UTC"), ZoneSource::Utc)), None);
+        assert_eq!(
+            reported_timezone(zone(Some("Not A Zone"), ZoneSource::System)),
+            None
+        );
+        let long = format!("America/{}", "A".repeat(64));
+        assert_eq!(
+            reported_timezone(zone(Some(&long), ZoneSource::System)),
+            None
+        );
+    }
+
+    /// Through the real resolver: each report reads the zone again, so a
+    /// changed or cleared setting is what the next report carries.
+    #[test]
+    fn the_reported_zone_follows_the_setting_live() {
+        let _zone = testing::change_blocking();
+        let system = recorder_timezone();
+        local_time::set_zone(Some("Pacific/Chatham")).expect("valid");
+        assert_eq!(recorder_timezone().as_deref(), Some("Pacific/Chatham"));
+        local_time::set_zone(Some("america/new_york")).expect("valid");
+        assert_eq!(recorder_timezone().as_deref(), Some("America/New_York"));
+        local_time::set_zone(Some("")).expect("cleared");
+        let cleared = recorder_timezone();
+        assert_eq!(cleared, system, "back to the system zone");
+        local_time::set_zone(Some("Asia/Kolkata")).expect("valid");
+        assert_eq!(recorder_timezone().as_deref(), Some("Asia/Kolkata"));
+        local_time::set_zone(None).expect("cleared");
+        assert_eq!(recorder_timezone(), system);
+
+        // Without a setting it is the system zone as the clock reads it.
+        if std::env::var_os("TZ").is_none() || cfg!(not(unix)) {
+            let expected = system_timezone()
+                .map(|name| local_time::validate(&name).ok().flatten().unwrap_or(name));
+            assert_eq!(cleared, expected);
+        }
     }
 }
