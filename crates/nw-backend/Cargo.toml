@@ -55,6 +55,11 @@ base64             = "0.22"
 ring               = "0.17"
 rusqlite           = { workspace = true }
 time               = { version = "0.3", features = ["local-offset", "formatting", "parsing"] }
+# The recorder's time zone setting (src/local_time.rs): IANA zone rules from a
+# copy of the time zone database built into the binary, so a chosen zone works
+# the same on Windows and in containers without system zone data. Without
+# default features: the system zone is still read through the C library.
+jiff               = { version = "1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 getrandom          = "0.2"
 libc               = "0.2"
 reqwest            = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }

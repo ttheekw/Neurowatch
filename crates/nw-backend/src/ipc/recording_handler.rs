@@ -1520,6 +1520,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_config_enabling_local_creates_dated_camera_directory() {
+        let _zone = crate::local_time::testing::steady().await;
         let cam = local_camera("cam-enable-local");
         let state = isolated_state(vec![cam.clone()]).await;
         let storage_root = test_config_path("enable-storage");
@@ -1592,6 +1593,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_then_stop_toggles_recording_state_for_local_camera() {
+        let _zone = crate::local_time::testing::steady().await;
         let mut cam = local_camera("cam-start-stop");
         let storage_root = test_config_path("start-storage");
         cam.recording.local.storage_path = Some(storage_root.to_string_lossy().into_owned());

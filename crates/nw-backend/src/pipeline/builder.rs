@@ -693,6 +693,7 @@ mod tests {
     /// folder is dated in the past writes its segments into today's folder.
     #[test]
     fn a_real_recording_run_writes_into_todays_folder() {
+        let _zone = crate::local_time::testing::steady_blocking();
         gstreamer::init().unwrap();
         let camera = std::env::temp_dir()
             .join(format!("nw-rec-day-{}", uuid::Uuid::new_v4().simple()))

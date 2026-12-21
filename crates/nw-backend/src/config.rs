@@ -11,6 +11,17 @@ pub struct AppConfig {
     #[serde(default, skip_serializing_if = "RuntimeMode::is_local_standalone")]
     pub runtime_mode: RuntimeMode,
     pub site_name: String,
+    /// The recorder's time zone, an IANA name ("Asia/Tokyo"); `None` (or
+    /// left out) follows the system zone or `TZ`. Recording day folders,
+    /// schedules, alert rule hours and texts, the archive window, export
+    /// file names and watermarks follow it (`crate::local_time`). A stored
+    /// name that is not valid is logged and treated as not set.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_timezone",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub timezone: Option<String>,
     pub wall: WallConfig,
     pub cameras: Vec<CameraConfig>,
     /// Cameras beyond this build's camera limit, kept as they were but not
@@ -923,6 +934,7 @@ impl Default for AppConfig {
             version: 4,
             runtime_mode: RuntimeMode::LocalStandalone,
             site_name: "My Site".into(),
+            timezone: None,
             wall: WallConfig {
                 rows: 3,
                 cols: 3,
@@ -957,6 +969,49 @@ impl Default for AppConfig {
             plugins: crate::plugin_host::PluginsConfig::default(),
         }
     }
+}
+
+/// Why the last config read refused its stored time zone, kept for
+/// [`take_refused_timezone`]: the config is read before logging starts.
+static REFUSED_TIMEZONE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Why the stored time zone was refused, once (`None`: it was not).
+pub fn take_refused_timezone() -> Option<String> {
+    REFUSED_TIMEZONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
+fn refuse_timezone(problem: String) {
+    tracing::warn!(%problem, "The time zone in the config file is not valid; using the system time zone");
+    *REFUSED_TIMEZONE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(problem);
+}
+
+/// The stored time zone, kept only when it is a valid setting: anything else
+/// (a hand-edited "+09:00", a POSIX rule, a number) is logged and read as no
+/// setting, so the recorder still starts, on the system zone.
+fn deserialize_timezone<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(name) => match crate::local_time::validate(&name) {
+            Ok(name) => name,
+            Err(error) => {
+                refuse_timezone(error.to_string());
+                None
+            }
+        },
+        other => {
+            refuse_timezone(format!("{other} is not a time zone name"));
+            None
+        }
+    })
 }
 
 /// Write `bytes` to a new file only its owner can read (the config holds
@@ -1080,5 +1135,83 @@ impl AppConfig {
         })?;
         tracing::debug!(path = %path.display(), "Config saved");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod timezone_tests {
+    use super::*;
+
+    fn temp_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("nw-timezone-{name}-{}.json", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn the_time_zone_is_written_only_when_set_and_read_back() {
+        let unset = serde_json::to_value(AppConfig::default()).unwrap();
+        assert!(
+            unset.get("timezone").is_none(),
+            "an unset zone is not written"
+        );
+        let config = AppConfig {
+            timezone: Some("Asia/Tokyo".into()),
+            ..AppConfig::default()
+        };
+        let path = temp_path("round-trip");
+        config.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let loaded = AppConfig::load_or_default(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(text.contains("\"timezone\": \"Asia/Tokyo\""), "{text}");
+        assert_eq!(loaded.timezone.as_deref(), Some("Asia/Tokyo"));
+        assert_eq!(loaded.version, 4, "no config version change");
+    }
+
+    #[test]
+    fn a_config_without_the_field_follows_the_system_zone() {
+        let mut document = serde_json::to_value(AppConfig::default()).unwrap();
+        document.as_object_mut().unwrap().remove("timezone");
+        let config: AppConfig = serde_json::from_value(document.clone()).unwrap();
+        assert_eq!(config.timezone, None);
+        for empty in [serde_json::json!(null), serde_json::json!("")] {
+            document["timezone"] = empty.clone();
+            let config: AppConfig = serde_json::from_value(document.clone()).unwrap();
+            assert_eq!(config.timezone, None, "{empty}");
+        }
+        document["timezone"] = serde_json::json!(" asia/tokyo ");
+        let config: AppConfig = serde_json::from_value(document).unwrap();
+        assert_eq!(config.timezone.as_deref(), Some("Asia/Tokyo"), "canonical");
+    }
+
+    /// A hand-edited value that is not a valid zone must not stop the
+    /// recorder from starting: it is read as no setting, and said once the
+    /// log is open.
+    #[test]
+    fn an_invalid_stored_time_zone_is_read_as_unset() {
+        let _zone = crate::local_time::testing::change_blocking();
+        let _ = take_refused_timezone();
+        for bad in [
+            serde_json::json!("+09:00"),
+            serde_json::json!("EST5EDT"),
+            serde_json::json!("Mars/Base"),
+            serde_json::json!("   "),
+            serde_json::json!("A".repeat(80)),
+            serde_json::json!(540),
+            serde_json::json!(["Asia/Tokyo"]),
+        ] {
+            let mut document = serde_json::to_value(AppConfig::default()).unwrap();
+            document["site_name"] = serde_json::json!("Kept");
+            document["timezone"] = bad.clone();
+            let path = temp_path("invalid");
+            std::fs::write(&path, document.to_string()).unwrap();
+            let loaded = AppConfig::load_or_default(&path);
+            let _ = std::fs::remove_file(&path);
+            let loaded = loaded.unwrap_or_else(|error| panic!("{bad}: {error:#}"));
+            assert_eq!(loaded.timezone, None, "{bad}");
+            assert_eq!(loaded.site_name, "Kept", "{bad}: the rest is read");
+            let problem = take_refused_timezone();
+            assert!(problem.is_some(), "{bad}: the refusal is kept for the log");
+            assert_eq!(take_refused_timezone(), None, "said once");
+        }
     }
 }

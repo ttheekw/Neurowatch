@@ -243,7 +243,8 @@ pub fn default_file_name(camera_name: &str, start_ms: i64) -> String {
     )
 }
 
-/// The local time zone's offset at `at` (`crate::local_time`).
+/// The recorder's offset from UTC at `at`: the time zone setting, else the
+/// system zone (`crate::local_time`).
 fn local_offset(at: time::OffsetDateTime) -> Option<time::UtcOffset> {
     crate::local_time::offset_at(at)
 }
@@ -1026,6 +1027,31 @@ mod tests {
         assert!(validate_range(-5, 2_000).is_err());
         assert!(validate_range(0, MAX_RANGE_MS).is_ok());
         assert!(validate_range(0, MAX_RANGE_MS + 1).is_err());
+    }
+
+    /// Export file names give the start in the recorder's time zone setting,
+    /// with its daylight saving time.
+    #[test]
+    fn default_names_follow_the_time_zone_setting() {
+        let _zone = crate::local_time::testing::change_blocking();
+        // 2026-07-01 23:30:05 UTC.
+        let summer = 1_782_948_605_000;
+        crate::local_time::set_zone(Some("Asia/Tokyo")).unwrap();
+        assert_eq!(
+            default_file_name("Gate", summer),
+            "Gate_2026-07-02_08-30-05.mp4"
+        );
+        crate::local_time::set_zone(Some("Europe/Berlin")).unwrap();
+        assert_eq!(
+            default_file_name("Gate", summer),
+            "Gate_2026-07-02_01-30-05.mp4",
+            "CEST, UTC+2"
+        );
+        // 2026-01-01 23:30:05 UTC: CET, UTC+1.
+        assert_eq!(
+            default_file_name("Gate", 1_767_310_205_000),
+            "Gate_2026-01-02_00-30-05.mp4"
+        );
     }
 
     #[test]

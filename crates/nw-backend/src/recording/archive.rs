@@ -639,6 +639,34 @@ mod tests {
     use super::*;
     use crate::db::schema::apply_migrations;
 
+    /// The archive window is read on the recorder's clock: the time zone
+    /// setting, changed live.
+    #[test]
+    fn the_archive_window_follows_the_time_zone_setting() {
+        let _zone = crate::local_time::testing::change_blocking();
+        let window = |zone: &str, ahead: i32| {
+            let offset = time::UtcOffset::from_whole_seconds(ahead * 60).unwrap();
+            let local = time::OffsetDateTime::now_utc().to_offset(offset);
+            let minute = usize::from(local.hour()) * 60 + usize::from(local.minute());
+            let at = |m: usize| format!("{:02}:{:02}", (m / 60) % 24, m % 60);
+            crate::local_time::set_zone(Some(zone)).unwrap();
+            let config = |from: usize, to: usize| ArchiveConfig {
+                hours: Some(crate::config::ArchiveHours {
+                    start: at(from),
+                    end: at(to),
+                }),
+                ..ArchiveConfig::default()
+            };
+            (
+                within_hours(&config(minute, minute + 30)),
+                within_hours(&config(minute + 120, minute + 180)),
+            )
+        };
+        // Tokyo is always UTC+9, Kolkata UTC+5:30.
+        assert_eq!(window("Asia/Tokyo", 540), (true, false));
+        assert_eq!(window("Asia/Kolkata", 330), (true, false));
+    }
+
     struct Fixture {
         dir: PathBuf,
         db: Arc<Mutex<Connection>>,
@@ -873,6 +901,7 @@ mod tests {
     /// archive whose marker went (unmounted share) is missing and untouched.
     #[tokio::test]
     async fn a_pass_respects_hours_and_the_archive_marker() {
+        let _zone = crate::local_time::testing::steady().await;
         let fx = Fixture::new();
         let mut config = crate::config::AppConfig::default();
         config.recording.storage_path = fx.dir.join("local").to_string_lossy().into_owned();

@@ -326,6 +326,8 @@ fn grey_picture(width: u32, height: u32) -> (gstreamer::Buffer, VideoInfo) {
 
 #[test]
 fn a_real_picture_gets_the_watermark_in_its_corner_and_nothing_else_changes() {
+    // The expected text is read again here: no zone change in between.
+    let _zone = crate::local_time::testing::steady_blocking();
     let (mut buffer, info) = grey_picture(640, 360);
     let before = buffer.map_readable().unwrap().to_vec();
     let mut stamper = Stamper::new(watermark());
@@ -397,6 +399,8 @@ fn a_picture_it_cannot_draw_on_is_refused() {
 
 #[test]
 fn a_snapshot_jpeg_comes_back_watermarked_in_its_corner() {
+    // The expected text is read again here: no zone change in between.
+    let _zone = crate::local_time::testing::steady_blocking();
     let grey = image::RgbImage::from_pixel(640, 360, image::Rgb([90, 140, 90]));
     let mut jpeg = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 75)
@@ -719,6 +723,8 @@ fn differences(a: &[u8], b: &[u8], width: u32, overlay: &Overlay) -> (f64, f64, 
 
 #[test]
 fn a_real_recording_exports_with_the_watermark_in_every_picture_and_nothing_else_changed() {
+    // The expected text is read again here: no zone change in between.
+    let _zone = crate::local_time::testing::steady_blocking();
     if !can_transcode() {
         return;
     }
@@ -810,6 +816,8 @@ fn a_real_recording_exports_with_the_watermark_in_every_picture_and_nothing_else
 
 #[test]
 fn a_real_timelapse_is_watermarked_too() {
+    // The expected text is read again here: no zone change in between.
+    let _zone = crate::local_time::testing::steady_blocking();
     if !can_transcode() {
         return;
     }
@@ -904,6 +912,8 @@ fn an_export_whose_encoder_fails_leaves_no_unwatermarked_clip() {
 /// watermark names, and one changed byte of the clip is found.
 #[test]
 fn a_signed_watermarked_export_verifies_and_one_changed_byte_is_found() {
+    // The expected text is read again here: no zone change in between.
+    let _zone = crate::local_time::testing::steady_blocking();
     use crate::export::signing::{self, SignatureStatus, Verdict};
     use std::sync::atomic::{AtomicBool, AtomicU32};
     if !can_transcode() {
@@ -1053,6 +1063,8 @@ fn an_unwatermarked_manifest_has_no_watermark_field() {
 /// picture is only read: the watermark goes into a copy.
 #[test]
 fn odd_sized_pictures_are_watermarked_in_a_copy_and_only_in_the_box() {
+    // The expected text is read again here: no zone change in between.
+    let _zone = crate::local_time::testing::steady_blocking();
     for (width, height) in [(321, 241), (1279, 719), (1920, 1081), (642, 362)] {
         let (buffer, info) = grey_picture(width, height);
         let original = buffer.map_readable().unwrap().to_vec();
@@ -1157,6 +1169,31 @@ fn a_list_of_pictures_is_never_passed_on_unwatermarked() {
     assert_eq!(tally.failed.load(Ordering::Relaxed), 1);
     assert_eq!(tally.stamped.load(Ordering::Relaxed), 1);
     assert!(tally.check().is_err(), "the export fails");
+}
+
+/// The watermark's times follow the recorder's time zone setting.
+#[test]
+fn the_watermark_follows_the_time_zone_setting() {
+    let _zone = crate::local_time::testing::change_blocking();
+    let mark = watermark();
+    crate::local_time::set_zone(Some("Asia/Tokyo")).unwrap();
+    assert_eq!(
+        mark.lines(mark.made_ms),
+        [
+            "Front Door | 2026-12-09 19:00:00 +09:00".to_owned(),
+            "Warehouse | exported 2026-12-09 19:00 +09:00 by alice".to_owned(),
+        ]
+    );
+    crate::local_time::set_zone(Some("Australia/Lord_Howe")).unwrap();
+    assert_eq!(
+        mark.lines(mark.made_ms)[0],
+        "Front Door | 2026-12-09 21:00:00 +11:00"
+    );
+    // In its winter: half an hour less.
+    assert_eq!(
+        mark.lines(mark.made_ms - 182 * 86_400_000)[0],
+        "Front Door | 2026-06-10 20:30:00 +10:30"
+    );
 }
 
 /// Each picture shows the offset from UTC in force at its own recorded time:

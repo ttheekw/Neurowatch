@@ -568,6 +568,8 @@ impl RpcHandler {
             "status": "running",
             "cameras": st.config.cameras.len(),
             "site_name": st.config.site_name,
+            // The zone the recorder's local times follow (`config.get`).
+            "timezone_effective": crate::local_time::effective(),
             "video_acceleration": acceleration_json(st.hwaccel),
             "pid": std::process::id(),
             // `nw-backend --supervise` (`supervise.rs`), when it runs this one.
@@ -1247,6 +1249,10 @@ impl RpcHandler {
         let cfg = &st.config;
         Ok(json!({
             "site_name": cfg.site_name,
+            // The setting ("": the system time zone) and, read-only, the zone
+            // local times follow now: what clients show and convert with.
+            "timezone": cfg.timezone.clone().unwrap_or_default(),
+            "timezone_effective": crate::local_time::effective(),
             "wall": {
                 "rows": cfg.wall.rows,
                 "cols": cfg.wall.cols,
@@ -4629,6 +4635,191 @@ mod tests {
         assert_eq!(tcp["error"]["code"], -32601, "never over plain TCP");
         // Without a cloud (or on an older recorder): not found.
         assert_eq!(error_code(&without_cloud), -32601);
+    }
+    /// `offset` minutes east of UTC as an offset.
+    fn minutes_east(minutes: i32) -> time::UtcOffset {
+        time::UtcOffset::from_whole_seconds(minutes * 60).unwrap()
+    }
+
+    #[tokio::test]
+    async fn config_get_and_set_change_the_time_zone_live() {
+        let _zone = crate::local_time::testing::change().await;
+        let (state, handler, cfg_path) = handler_with_config("timezone", AppConfig::default());
+
+        let unset = dispatch(&handler, "config.get", json!({})).await;
+        assert_eq!(unset["result"]["timezone"], "", "{unset}");
+        let system = &unset["result"]["timezone_effective"];
+        assert_ne!(system["source"], "setting", "{system}");
+        assert!(["system", "tz", "utc"].contains(&system["source"].as_str().unwrap()));
+        assert!(system["utc_offset_minutes"].is_i64());
+        assert!(system["abbreviation"].is_string());
+        assert!(system.get("name").is_some(), "always present, may be null");
+
+        let set = dispatch(&handler, "config.set", json!({"timezone": "Asia/Tokyo"})).await;
+        assert_eq!(
+            set["result"],
+            json!({"ok": true}),
+            "applied without a restart"
+        );
+        let got = dispatch(&handler, "config.get", json!({})).await;
+        let on_disk = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+        // Live: the next day folder and schedule reading use Tokyo time.
+        let now = time::OffsetDateTime::now_utc();
+        let folder = crate::app_state::current_local_date_stamp();
+        let calendar = crate::recording::policy::local_calendar().unwrap();
+        let tokyo = now.to_offset(minutes_east(540));
+
+        assert_eq!(got["result"]["timezone"], "Asia/Tokyo");
+        assert_eq!(
+            got["result"]["timezone_effective"],
+            json!({
+                "name": "Asia/Tokyo",
+                "source": "setting",
+                "utc_offset_minutes": 540,
+                "abbreviation": "JST",
+            })
+        );
+        assert!(
+            on_disk.contains("\"timezone\": \"Asia/Tokyo\""),
+            "{on_disk}"
+        );
+        let after = time::OffsetDateTime::now_utc().to_offset(minutes_east(540));
+        let stamp = |at: time::OffsetDateTime| {
+            format!(
+                "{:04}-{:02}-{:02}",
+                at.year(),
+                u8::from(at.month()),
+                at.day()
+            )
+        };
+        assert!(folder == stamp(tokyo) || folder == stamp(after), "{folder}");
+        let minute = |at: time::OffsetDateTime| {
+            (
+                at.weekday().number_days_from_monday(),
+                usize::from(at.hour()) * 60 + usize::from(at.minute()),
+            )
+        };
+        assert!(calendar == minute(tokyo) || calendar == minute(after));
+
+        // Leaving the key out keeps it; a name is stored in its canonical form.
+        let other = dispatch(&handler, "config.set", json!({"site_name": "Depot"})).await;
+        assert!(other["result"].is_object(), "{other}");
+        assert_eq!(
+            state.read().await.config.timezone.as_deref(),
+            Some("Asia/Tokyo")
+        );
+        let lower = dispatch(
+            &handler,
+            "config.set",
+            json!({"timezone": " america/new_york "}),
+        )
+        .await;
+        assert!(lower["result"].is_object(), "{lower}");
+        assert_eq!(
+            state.read().await.config.timezone.as_deref(),
+            Some("America/New_York")
+        );
+        assert_eq!(
+            crate::local_time::zone_setting().as_deref(),
+            Some("America/New_York")
+        );
+
+        // "" and null both go back to the system time zone.
+        for clear in [json!(""), json!(null)] {
+            let reset = dispatch(&handler, "config.set", json!({"timezone": "Asia/Tokyo"})).await;
+            assert!(reset["result"].is_object(), "{reset}");
+            let cleared = dispatch(&handler, "config.set", json!({"timezone": clear})).await;
+            assert!(cleared["result"].is_object(), "{cleared}");
+            let got = dispatch(&handler, "config.get", json!({})).await;
+            let on_disk = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+            assert_eq!(got["result"]["timezone"], "", "{clear}");
+            assert_ne!(got["result"]["timezone_effective"]["source"], "setting");
+            assert_eq!(
+                got["result"]["timezone_effective"],
+                unset["result"]["timezone_effective"]
+            );
+            assert!(!on_disk.contains("\"timezone\""), "{on_disk}");
+            assert_eq!(state.read().await.config.timezone, None);
+            assert_eq!(crate::local_time::zone_setting(), None);
+        }
+        teardown(&state, &cfg_path).await;
+    }
+
+    #[tokio::test]
+    async fn config_set_refuses_a_time_zone_that_is_not_valid_and_changes_nothing() {
+        let _zone = crate::local_time::testing::change().await;
+        let (state, handler, cfg_path) =
+            handler_with_config("timezone-refused", AppConfig::default());
+        let set = dispatch(&handler, "config.set", json!({"timezone": "Asia/Tokyo"})).await;
+        assert!(set["result"].is_object(), "{set}");
+        let saved = std::fs::read_to_string(&cfg_path).unwrap();
+
+        let too_long = format!("Europe/{}", "x".repeat(70));
+        for bad in [
+            json!("+09:00"),
+            json!("UTC+9"),
+            json!("EST5EDT"),
+            json!("EST5EDT,M3.2.0/2,M11.1.0/2"),
+            json!("   "),
+            json!("Mars/Base"),
+            json!(too_long),
+            json!(9),
+            json!(true),
+            json!({"name": "Asia/Tokyo"}),
+        ] {
+            let refused = dispatch(
+                &handler,
+                "config.set",
+                json!({"site_name": "Changed", "timezone": bad.clone()}),
+            )
+            .await;
+            assert!(refused["error"]["message"].is_string(), "{bad}: {refused}");
+            let st = state.read().await;
+            assert_eq!(st.config.site_name, "My Site", "{bad}: nothing changes");
+            assert_eq!(st.config.timezone.as_deref(), Some("Asia/Tokyo"), "{bad}");
+            drop(st);
+            assert_eq!(
+                crate::local_time::zone_setting().as_deref(),
+                Some("Asia/Tokyo"),
+                "{bad}"
+            );
+            assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), saved, "{bad}");
+        }
+        let refused = dispatch(&handler, "config.set", json!({"timezone": "+09:00"})).await;
+        let message = refused["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("UTC offset"), "{message}");
+        teardown(&state, &cfg_path).await;
+    }
+
+    #[tokio::test]
+    async fn system_status_reports_the_effective_time_zone() {
+        let _zone = crate::local_time::testing::change().await;
+        let (state, handler, cfg_path) =
+            handler_with_config("timezone-status", AppConfig::default());
+        let system = dispatch(&handler, "system.status", json!({})).await;
+        let set = dispatch(
+            &handler,
+            "config.set",
+            json!({"timezone": "Australia/Lord_Howe"}),
+        )
+        .await;
+        let chosen = dispatch(&handler, "system.status", json!({})).await;
+        teardown(&state, &cfg_path).await;
+
+        let zone = &system["result"]["timezone_effective"];
+        assert_eq!(
+            zone.as_object().map(|zone| zone.len()),
+            Some(4),
+            "name, source, offset and abbreviation: {zone}"
+        );
+        assert_ne!(zone["source"], "setting");
+        assert!(set["result"].is_object(), "{set}");
+        let zone = &chosen["result"]["timezone_effective"];
+        assert_eq!(zone["name"], "Australia/Lord_Howe");
+        assert_eq!(zone["source"], "setting");
+        // +10:30 or +11:00, whichever it is now.
+        assert!([630, 660].contains(&zone["utc_offset_minutes"].as_i64().unwrap()));
+        assert!(["+1030", "+11"].contains(&zone["abbreviation"].as_str().unwrap()));
     }
 }
 
