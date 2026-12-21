@@ -265,10 +265,14 @@ def test_repeated_clicks_leave_at_most_one_menu(qtbot, monkeypatch, online) -> N
 def _open_tab(qtbot, monkeypatch, answer: object):
     backend = FakeBackend(answer)
     monkeypatch.setattr(camera_dialog, "SyncIpcClient", backend.client)
+    tested: list[str] = []
+    monkeypatch.setattr(
+        camera_dialog.AddEditCameraDialog,
+        "_on_test",
+        lambda self: tested.append(self._main_url()),
+    )
     dlg = camera_dialog.AddEditCameraDialog(ipc_endpoint=ENDPOINT)
     qtbot.addWidget(dlg)
-    tested: list[str] = []
-    monkeypatch.setattr(dlg, "_on_test", lambda: tested.append(dlg._main_url()))
     dlg.show()
     assert "camera.local_devices" not in backend.calls, "asked for only when wanted"
     dlg._add_usb_btn.click()
