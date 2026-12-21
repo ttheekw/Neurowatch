@@ -567,6 +567,17 @@ def binding_decoding(status: BindingStatus | None, plugin_name: str) -> Decoding
     )
 
 
+def binding_note(status: BindingStatus | None) -> str:
+    """What the plugin has to say while it runs all the same: why it decodes
+    or detects on the CPU although hardware was asked for. "" for nothing."""
+    if status is None or status.state != "active" or status.plugin_state != "running":
+        return ""
+    note = status.plugin_detail.strip()
+    if note.startswith("on the CPU: "):
+        note = f"Decoding {note}"
+    return note
+
+
 def binding_text(
     binding: PluginBinding,
     status: BindingStatus | None,

@@ -6,12 +6,14 @@ from typing import Any
 
 from neurowatch.dialogs import settings_dialog
 from neurowatch.dialogs.settings_dialog import SettingsDialog
+from neurowatch.models import video_decoder
 from neurowatch.models.video_decoder import (
     AccelerationNotice,
     DecoderStatus,
     acceleration_notice,
     decoder_choices,
     decoder_from_config,
+    h265_notice,
     restart_reply,
 )
 
@@ -234,3 +236,44 @@ def test_settings_warns_that_the_graphics_card_has_no_driver(qtbot, monkeypatch)
     dlg._on_decoder_status(status)
     assert dlg._decoder_warning.text() == _DRIVER_MISSING["reason"]
     assert not dlg._decoder_warning.isHidden()
+
+
+def test_h265_that_an_arm_board_decodes_on_the_cpu() -> None:
+    def row(camera: str, codec: str = "h265", **more: Any) -> dict[str, Any]:
+        return {"camera_id": camera, "codec": codec, "roles": {"desktop": 1}, **more}
+
+    v4l2 = {"kind": "v4l2_m2m"}
+    software = {"kind": "software", "decoder_preference": "auto"}
+    names = {"a": "Gate", "b": "Yard"}
+    said = h265_notice(v4l2, [row("a"), row("b", "h264"), row("a")], names, board="")
+    assert "Cameras: Gate." in said and "set these cameras' streams to H.264" in said
+    # Only what the recorder decodes: a camera that is only recorded is not.
+    assert h265_notice(v4l2, [row("a", roles={"recording": 1})], names, board="") == ""
+    always = row("b", roles={"recording": 1}, always_decoded=True)
+    assert "Cameras: Yard." in h265_notice(v4l2, [always], names, board="")
+    many = h265_notice(v4l2, [row(f"c{n}") for n in range(6)], {}, board="")
+    assert "c0, c1, c2, c3 and 2 more" in many
+    # A Raspberry Pi 5 has a decoder for H.265 only: nothing else is reported.
+    for board in ("Raspberry Pi 5 Model B Rev 1.0", "Raspberry Pi Compute Module 5 Rev 1.0"):
+        assert "is not supported yet" in h265_notice(software, [row("a")], names, board=board)
+    chosen = {"kind": "software", "decoder_preference": "software"}
+    waiting = {**software, "reason_code": "GPU_NOT_ACCESSIBLE"}
+    pi5 = "Raspberry Pi 5 Model B Rev 1.0"
+    for info, board in (
+        (chosen, pi5),
+        (waiting, pi5),
+        (software, "Raspberry Pi 3 Model B Plus Rev 1.3"),
+        (software, ""),
+        ({"kind": "vaapi"}, ""),
+        (None, pi5),
+    ):
+        assert h265_notice(info, [row("a")], names, board=board) == "", (info, board)
+    assert h265_notice(v4l2, None, names, board="") == "", "an older recorder"
+
+
+def test_settings_says_an_arm_boards_decoder_is_for_h264_only(monkeypatch) -> None:
+    monkeypatch.setattr(video_decoder, "board_name", lambda: "")
+    status = DecoderStatus.from_status({"video_acceleration": {"kind": "v4l2_m2m"}})
+    assert status.active == "V4L2"
+    assert status.warning.startswith("H.265 cameras are decoded on the CPU")
+    assert DecoderStatus.from_status({"video_acceleration": {"kind": "vaapi"}}).warning == ""

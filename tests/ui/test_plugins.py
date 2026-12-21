@@ -314,6 +314,41 @@ def test_camera_page_says_who_decodes_and_scales_the_pictures(qtbot) -> None:
     )
 
 
+def test_camera_page_says_why_a_running_plugin_is_on_the_cpu(qtbot) -> None:
+    why = (
+        "CUDA could not be used: libcublas.so.12 is missing: install the CUDA 12 runtime libraries"
+    )
+    board = "on the CPU: this Raspberry Pi's H.265 decoder is not supported yet"
+
+    class FallenRecorder(FakeRecorder):
+        detail: str | None = why
+
+        def __call__(self, method: str, params: dict[str, Any]) -> Any:
+            result = super().__call__(method, params)
+            if method == "plugins.status":
+                for plugin in result["plugins"]:
+                    for view in plugin["bindings"].values():
+                        view["plugin"]["detail"] = self.detail
+            return result
+
+    recorder = FallenRecorder()
+    recorder.config = {
+        "servers": [{"id": "motion", "address": "unix:/tmp/m.sock", "enabled": True}],
+        "bindings": [{"server": "motion", "camera_id": "c1", "enabled": True, "config": {}}],
+    }
+    view = _view(qtbot, recorder)
+    view._select(("motion", "c1"))
+    view._refresh_status()
+    assert view.camera_note.isVisibleTo(view)
+    assert view.camera_note.text() == why
+    recorder.detail = board
+    view._refresh_status()
+    qtbot.waitUntil(lambda: view.camera_note.text().startswith("Decoding on the CPU: this"))
+    recorder.detail = None
+    view._refresh_status()
+    qtbot.waitUntil(lambda: not view.camera_note.isVisibleTo(view))
+
+
 def _wait_saved(qtbot, view, recorder: FakeRecorder, count: int) -> None:
     qtbot.waitUntil(
         lambda: (

@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from neurowatch.models.video_decoder import acceleration_notice
+from neurowatch.models.video_decoder import acceleration_notice, h265_notice
 from neurowatch.utils.network import format_bitrate
 from neurowatch.utils.threads import Worker
 from neurowatch.widgets.camera_diagnostics import CameraDiagnostics
@@ -423,6 +423,13 @@ class PerformancePage(QWidget):
         telemetry_layout.addWidget(self._gpu_reason_label, 3, 0, 1, 2)
         gpu_layout.addLayout(telemetry_layout)
         body_layout.addWidget(self._gpu_container)
+        # H.265 on the CPU of an ARM board whose hardware decoder it cannot use.
+        self._h265_label = QLabel("")
+        self._h265_label.setObjectName("h265Notice")
+        self._h265_label.setWordWrap(True)
+        self._h265_label.setStyleSheet(f"font-size: 12px; color: {_DRIVER_MISSING_COLOR};")
+        self._h265_label.setVisible(False)
+        body_layout.addWidget(self._h265_label)
 
         self._cameras_container = self._labeled_section("Camera health & connections")
         cameras_layout = self._cameras_container.layout()
@@ -598,6 +605,11 @@ class PerformancePage(QWidget):
         # VA-API can be actively decoding even when its driver exposes no live
         # utilization counters.
         self._render_acceleration(snap.get("video_acceleration") or {})
+        h265 = h265_notice(
+            snap.get("video_acceleration"), snap.get("stream_connections"), self._names
+        )
+        self._h265_label.setText(h265)
+        self._h265_label.setVisible(bool(h265))
 
         # GPU telemetry
         gpu = snap.get("gpu", {}) or {}

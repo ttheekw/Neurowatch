@@ -440,3 +440,25 @@ def test_stream_connections_show_roles_rates_and_disconnected_streams(qtbot):
         "1.0 MiB · 25 frames · 3 drops",
     ):
         assert value in text, (value, text)
+
+
+def test_h265_on_the_cpu_of_an_arm_board_is_said_with_the_cameras(qtbot):
+    rows = [
+        {"camera_id": "gate", "stream": "main", "codec": "h265", "roles": {"desktop": 1}},
+        {"camera_id": "yard", "stream": "main", "codec": "h264", "roles": {"desktop": 1}},
+    ]
+    v4l2 = {"kind": "v4l2_m2m", "label": "V4L2", "hardware": True}
+    client = _StubClient(_snapshot(video_acceleration=v4l2, stream_connections=rows))
+    page = PerformancePage(ipc_client=client, refresh_interval_ms=0)
+    qtbot.addWidget(page)
+    page.set_camera_names({"gate": "Front gate", "yard": "Yard"})
+    _wait_render(qtbot, page)
+    assert page._h265_label.isVisibleTo(page)
+    assert "hardware decoder for H.264 only" in page._h265_label.text()
+    assert "Cameras: Front gate." in page._h265_label.text()
+
+    client = _StubClient(_snapshot(stream_connections=rows))
+    other = PerformancePage(ipc_client=client, refresh_interval_ms=0)
+    qtbot.addWidget(other)
+    _wait_render(qtbot, other)
+    assert not other._h265_label.isVisibleTo(other), "NVDEC decodes H.265"
