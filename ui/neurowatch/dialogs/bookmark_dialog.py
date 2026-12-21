@@ -9,7 +9,6 @@ has saved it.
 from __future__ import annotations
 
 import logging
-from datetime import datetime
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
@@ -34,6 +33,7 @@ from neurowatch.theme import (
     set_status_tone,
     style_button_box,
 )
+from neurowatch.utils import recorder_time
 from neurowatch.utils.threads import Worker
 from neurowatch.widgets.form_parts import Segmented
 from neurowatch.widgets.window_chrome import install_dialog_chrome
@@ -106,7 +106,8 @@ class BookmarkDialog(QDialog):
         layout = install_dialog_chrome(self, "Edit bookmark" if editing else "Add bookmark")
         layout.setSpacing(12)
 
-        when = QLabel(datetime.fromtimestamp(self._at_ms / 1000).strftime("%a %d %b %Y, %H:%M:%S"))
+        # The recorder's time zone, as the timeline and events show it.
+        when = QLabel(recorder_time.format_ms(self._at_ms, "%a %d %b %Y, %H:%M:%S", ""))
         set_label_role(when, "emphasis")
         form = QFormLayout()
         form.setHorizontalSpacing(14)

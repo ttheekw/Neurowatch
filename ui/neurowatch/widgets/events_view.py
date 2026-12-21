@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from PySide6.QtCore import QDate, QDateTime, Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QResizeEvent, QShowEvent
 from PySide6.QtWidgets import (
     QComboBox,
@@ -39,6 +39,7 @@ from neurowatch.theme import (
     set_label_role,
     set_status_tone,
 )
+from neurowatch.utils import recorder_time
 from neurowatch.utils.dialogs import run_dialog
 from neurowatch.utils.threads import Worker, retire
 from neurowatch.widgets.event_list import EventImageLoader, EventListView
@@ -242,8 +243,10 @@ class EventsView(QWidget):
         custom_layout = QHBoxLayout(self._custom_range)
         custom_layout.setContentsMargins(0, 0, 0, 0)
         custom_layout.setSpacing(8)
-        self._from_date = QDateEdit(QDate.currentDate().addDays(-6))
-        self._to_date = QDateEdit(QDate.currentDate())
+        # Days on the recorder's calendar (recorder_time), as events are filed.
+        today = recorder_time.qdate_today()
+        self._from_date = QDateEdit(today.addDays(-6))
+        self._to_date = QDateEdit(today)
         for name, date_field in (("From", self._from_date), ("Through", self._to_date)):
             date_field.setCalendarPopup(True)
             date_field.setDisplayFormat("dd MMM yyyy")
@@ -489,18 +492,25 @@ class EventsView(QWidget):
         ongoing = self._state_filter.currentData()
         if isinstance(ongoing, bool):
             params["ongoing"] = ongoing
-        range_ = self._range_filter.currentData()
-        now = QDateTime.currentDateTime()
-        if range_ == "today":
-            params["from_ms"] = QDate.currentDate().startOfDay().toMSecsSinceEpoch()
-        elif range_ in ("24h", "7d", "30d"):
-            params["from_ms"] = now.addSecs(
-                -86400 * {"24h": 1, "7d": 7, "30d": 30}[range_]
-            ).toMSecsSinceEpoch()
-        elif range_ == "custom":
-            params["from_ms"] = self._from_date.date().startOfDay().toMSecsSinceEpoch()
-            params["to_ms"] = self._to_date.date().addDays(1).startOfDay().toMSecsSinceEpoch() - 1
+        params.update(self._range_params(self._range_filter.currentData()))
         return params
+
+    def _range_params(self, range_: object, now_ms: int | None = None) -> dict[str, int]:
+        """``from_ms``/``to_ms`` for a time filter; "today" and the custom days
+        are days on the recorder's calendar, in its time zone."""
+        now = recorder_time.now_ms() if now_ms is None else now_ms
+        if range_ == "today":
+            return {"from_ms": recorder_time.local_midnight_ms(recorder_time.today(now))}
+        if range_ in ("24h", "7d", "30d"):
+            return {"from_ms": now - 86_400_000 * {"24h": 1, "7d": 7, "30d": 30}[str(range_)]}
+        if range_ == "custom":
+            first = recorder_time.date_from_qdate(self._from_date.date())
+            last = recorder_time.date_from_qdate(self._to_date.date())
+            return {
+                "from_ms": recorder_time.local_midnight_ms(first),
+                "to_ms": recorder_time.day_bounds_ms(last)[1] - 1,
+            }
+        return {}
 
     def _matches(self, event: Event) -> bool:
         camera = self._camera_filter.currentData()
@@ -709,6 +719,19 @@ class EventsView(QWidget):
         super().showEvent(event)
         if self._dirty:
             self._render()
+
+    def recorder_zone_changed(self) -> None:
+        """Group, name and filter days in the recorder's new time zone."""
+        if self._range_filter.currentData() in ("today", "custom"):
+            self._filters_changed()  # the days begin at other instants: load again
+            return
+        if not self.isVisible():
+            self._dirty = True
+            return
+        self._render()
+        selected = self._preview.current_event
+        if selected is not None:
+            self._show_details(selected)
 
     # ------------------------------------------------------------------
     # List

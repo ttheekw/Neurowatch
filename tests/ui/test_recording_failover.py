@@ -115,7 +115,8 @@ def test_headless_failover_shows_sets_and_turns_off(monkeypatch, tmp_path) -> No
     backend = _Backend({"config.set": {}, "recording.failover_status": status})
     said: list[str] = []
     assert headless.failover_command(backend, None, said.append) == 0
-    assert backend.calls == [("recording.failover_status", {})]
+    # The recorder's time zone is read to print its times (``since 14:03``).
+    assert backend.calls == [("recording.failover_status", {}), ("system.status", {})]
     assert said == [
         f"Failover folder: {tmp_path}",
         "Ready. Recording goes to the failover folder only if needed.",

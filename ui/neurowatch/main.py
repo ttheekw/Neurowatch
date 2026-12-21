@@ -106,6 +106,7 @@ from neurowatch.service.update_prefs import (
     update_check_forced_off,
 )
 from neurowatch.theme import app_icon, apply_app_theme, icon_path
+from neurowatch.utils import recorder_time
 from neurowatch.utils.dialogs import run_dialog
 from neurowatch.utils.private_files import (
     PrivateRotatingFileHandler,
@@ -761,6 +762,9 @@ class MainWindow(QMainWindow):
         self._config_reload_timer.setSingleShot(True)
         self._config_reload_timer.setInterval(500)
         self._config_reload_timer.timeout.connect(self._reload_config_after_change)
+        # Recorder times follow the recorder's time zone (config.get and each
+        # system.status); open views repaint when it changes.
+        recorder_time.add_listener(self._on_recorder_zone_changed)
 
         self._update_page_display()
 
@@ -951,6 +955,7 @@ class MainWindow(QMainWindow):
         if self._shutting_down:
             return
         self._shutting_down = True
+        recorder_time.remove_listener(self._on_recorder_zone_changed)
         self._alarm_view.shutdown()
         unsaved_windows = self._windows_save_timer.isActive() or self._windows_save_pending
         for timer in self.findChildren(QTimer):
@@ -2798,6 +2803,9 @@ class MainWindow(QMainWindow):
         self._apply_autoscroll()
 
     def _apply_settings(self) -> None:
+        # At startup, after Settings are saved and when the config file
+        # changes: recorder times follow the recorder's time zone.
+        recorder_time.update(self._config)
         self._status_bar.set_storage_path(
             str(self._config.get("recording", {}).get("storage_path") or "~/Videos/neurowatch")
         )
@@ -3057,6 +3065,9 @@ class MainWindow(QMainWindow):
         self._plugin_notice.set_offline(offline_plugin_names(status), can_open=may("admin"))
         if isinstance(status, dict):
             self._decoder_notice.set_acceleration(status.get("video_acceleration"))
+            # A zone changed from the portal, the CLI or a clock change.
+            if "timezone_effective" in status:
+                recorder_time.update(status)
         self._backup_indicator.set_status(status)
         self._transcode_notice.set_status(status)
         # Each wall tile of a camera with a plan shows its backup symbol too.
@@ -3212,6 +3223,17 @@ class MainWindow(QMainWindow):
             if self._compact:
                 self._status_bar.set_inline(True)  # the strip's form again
                 self._compact_bar.set_status(self._status_bar)
+
+    def _on_recorder_zone_changed(self) -> None:
+        """The recorder's time zone changed: open views show their times in
+        the new zone at once (no restart)."""
+        if self._shutting_down:
+            return
+        self._playback_view.recorder_zone_changed()
+        self._events_view.recorder_zone_changed()
+        self._plugins_view.recorder_zone_changed()
+        for wall in self._walls():
+            wall.update()  # tile clocks
 
     def _on_config_file_changed(self, path: str) -> None:
         # Re-add path: editors often write a temp file then rename, dropping the watcher entry
@@ -3518,8 +3540,8 @@ def main() -> None:
 
         sys.exit(service_main(list(launch.rest)))
     if launch.mode == "command":
-        # `neurowatch events ...`, `neurowatch cloud ...`, `neurowatch storage ...`
-        # or `neurowatch mcp ...`.
+        # `neurowatch events ...`, `neurowatch cloud ...`, `neurowatch storage ...`,
+        # `neurowatch timezone ...` or `neurowatch mcp ...`.
         from neurowatch.headless import main as headless_main
 
         sys.exit(headless_main(list(launch.rest)))

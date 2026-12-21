@@ -2,21 +2,22 @@
 
 Admins only (the ≡ menu offers it to them, and the recorder refuses anyone
 else). Entries are read a page at a time on worker threads, newest first,
-and can be exported as CSV. Times are shown in this computer's time zone.
+and can be exported as CSV. Times are shown and picked in the recorder's time
+zone (``recorder_time``); the CSV keeps UTC.
 """
 
 from __future__ import annotations
 
+import datetime
 import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QDate, QDateTime, QTime, Signal
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
-    QDateTimeEdit,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -38,6 +39,7 @@ from neurowatch.theme import (
     set_status_tone,
     style_button_box,
 )
+from neurowatch.utils import recorder_time
 from neurowatch.utils.threads import Worker, retire
 from neurowatch.widgets.window_chrome import install_dialog_chrome
 
@@ -104,8 +106,8 @@ def actor_label(entry: dict[str, Any]) -> str:
 
 
 def local_time(ts_ms: int) -> str:
-    """A UTC time in milliseconds, in this computer's time zone."""
-    return QDateTime.fromMSecsSinceEpoch(int(ts_ms)).toString("yyyy-MM-dd HH:mm:ss")
+    """A UTC time in milliseconds, in the recorder's time zone."""
+    return recorder_time.format_ms(int(ts_ms), "%Y-%m-%d %H:%M:%S", "")
 
 
 class _Call(Worker):
@@ -171,10 +173,14 @@ class AuditLogDialog(QDialog):
         layout.setSpacing(10)
 
         filters = QHBoxLayout()
-        today = QDate.currentDate()
-        self.since = QDateTimeEdit(QDateTime(today.addDays(-DEFAULT_DAYS), QTime(0, 0)))
-        self.until = QDateTimeEdit(QDateTime(today, QTime(23, 59, 59)))
+        today = recorder_time.today()
+        first = today - datetime.timedelta(days=DEFAULT_DAYS)
+        self.since = recorder_time.datetime_edit(recorder_time.local_midnight_ms(first))
+        self.until = recorder_time.datetime_edit(
+            recorder_time.from_wall(today, datetime.time(23, 59, 59))
+        )
         for edit, name in ((self.since, "From"), (self.until, "To")):
+            edit.setToolTip(recorder_time.shown_in_text())
             edit.setCalendarPopup(True)
             edit.setDisplayFormat("yyyy-MM-dd HH:mm")
             edit.setAccessibleName(name)
@@ -237,8 +243,8 @@ class AuditLogDialog(QDialog):
     def filters(self) -> dict[str, Any]:
         """The ``audit.list`` / ``audit.export`` filters chosen."""
         params: dict[str, Any] = {
-            "from_ms": self.since.dateTime().toMSecsSinceEpoch(),
-            "to_ms": self.until.dateTime().toMSecsSinceEpoch(),
+            "from_ms": recorder_time.ms_from_qdatetime(self.since.dateTime()),
+            "to_ms": recorder_time.ms_from_qdatetime(self.until.dateTime()),
         }
         if user := self.user.text().strip():
             params["actor"] = user
@@ -331,7 +337,7 @@ class AuditLogDialog(QDialog):
 
     def export_csv(self) -> None:
         """Save the entries that match the filters as a CSV file."""
-        suggested = f"neurowatch-audit-{QDate.currentDate().toString('yyyyMMdd')}.csv"
+        suggested = f"neurowatch-audit-{recorder_time.today():%Y%m%d}.csv"
         path, _ = QFileDialog.getSaveFileName(
             self, "Export Audit Log", suggested, "CSV files (*.csv)"
         )

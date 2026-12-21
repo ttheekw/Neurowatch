@@ -22,7 +22,6 @@ from collections.abc import Callable
 from PySide6.QtCore import QDateTime, Qt, QTimer, Signal
 from PySide6.QtGui import QActionGroup, QCloseEvent, QKeySequence, QShortcut, QShowEvent
 from PySide6.QtWidgets import (
-    QDateTimeEdit,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -54,6 +53,7 @@ from neurowatch.theme import (
     set_label_role,
     style_calendar,
 )
+from neurowatch.utils import recorder_time
 from neurowatch.utils.dialogs import run_dialog
 from neurowatch.utils.threads import Worker, retire
 from neurowatch.widgets.cell_widget import AUDIO_AVAILABLE, AUDIO_NONE, AUDIO_ON, CellWidget
@@ -76,13 +76,14 @@ _RANGE_FORMAT = "yyyy-MM-dd HH:mm"
 
 def _to_minute(value: QDateTime) -> QDateTime:
     """``value`` without seconds and milliseconds."""
-    time = value.time()
-    return QDateTime(value.date(), time.addSecs(-time.second()).addMSecs(-time.msec()))
+    return recorder_time.to_minute(value)
 
 
-def _default_range() -> tuple[QDateTime, QDateTime]:
-    end = _to_minute(QDateTime.currentDateTime())
-    return end.addSecs(-3600), end
+def _default_range_ms() -> tuple[int, int]:
+    """The last hour ending now, in whole minutes."""
+    now = recorder_time.now_ms()
+    end = now - now % 60_000
+    return end - 3_600_000, end
 
 
 #: How often open sessions are asked whether their recording has audio (a
@@ -310,9 +311,11 @@ class PlaybackView(QWidget):
         dt_layout.setContentsMargins(0, 10, 0, 0)
         dt_layout.setSpacing(7)
 
-        one_hour_ago, now = _default_range()
+        one_hour_ago, now = map(recorder_time.qdatetime_for, _default_range_ms())
 
-        self._from_dt = QDateTimeEdit(one_hour_ago)
+        # The fields show and take the recorder's time zone (recorder_time).
+        self._from_dt = recorder_time.datetime_edit()
+        self._from_dt.setDateTime(one_hour_ago)
         self._from_dt.setCalendarPopup(True)
         self._from_dt.setDisplayFormat("yyyy-MM-dd HH:mm")
         self._from_dt.setStyleSheet(self._dt_style())
@@ -324,7 +327,8 @@ class PlaybackView(QWidget):
         dt_layout.addWidget(from_label)
         dt_layout.addWidget(self._from_dt)
 
-        self._to_dt = QDateTimeEdit(now)
+        self._to_dt = recorder_time.datetime_edit()
+        self._to_dt.setDateTime(now)
         self._to_dt.setCalendarPopup(True)
         self._to_dt.setDisplayFormat("yyyy-MM-dd HH:mm")
         self._to_dt.setStyleSheet(self._dt_style())
@@ -335,15 +339,19 @@ class PlaybackView(QWidget):
         to_label.setBuddy(self._to_dt)
         dt_layout.addWidget(to_label)
         dt_layout.addWidget(self._to_dt)
-        local_time = QLabel("Times are shown in your local time zone")
-        set_label_role(local_time, "muted")
-        local_time.setWordWrap(True)
-        dt_layout.addWidget(local_time)
+        self._zone_note = QLabel(recorder_time.shown_in_text())
+        self._zone_note.setObjectName("playbackZoneNote")
+        set_label_role(self._zone_note, "muted")
+        self._zone_note.setWordWrap(True)
+        dt_layout.addWidget(self._zone_note)
         # The scroll wheel over these fields changed them while scrolling the
         # panel (the end could move before the start unnoticed): only a field
         # clicked into takes the wheel.
         self._wheel_guard = guard_wheel(self, self._from_dt, self._to_dt)
         self._range_edited = False
+        # The range's instants, kept to show the same range when the
+        # recorder's time zone changes.
+        self._range_ms = self._picked_range_ms()
         for field in (self._from_dt, self._to_dt):
             field.dateTimeChanged.connect(self._on_range_edited)
 
@@ -623,8 +631,8 @@ class PlaybackView(QWidget):
         # that read the same compare as different (or the other way round).
         start = _to_minute(self._from_dt.dateTime())
         end = _to_minute(self._to_dt.dateTime())
-        start_ms = int(start.toMSecsSinceEpoch())
-        end_ms = int(end.toMSecsSinceEpoch())
+        start_ms = recorder_time.ms_from_qdatetime(start, near_ms=self._range_ms[0])
+        end_ms = recorder_time.ms_from_qdatetime(end, near_ms=self._range_ms[1])
         if end_ms <= start_ms:
             self._show_placeholder(
                 f"The end time ({end.toString(_RANGE_FORMAT)}) must be later than "
@@ -664,13 +672,9 @@ class PlaybackView(QWidget):
             if item is not None:
                 checked = item.data(Qt.ItemDataRole.UserRole) == camera_id
                 item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
-        moment = QDateTime.fromMSecsSinceEpoch(ts_ms)
-        self._setting_range = True
-        try:
-            self._from_dt.setDateTime(_to_minute(moment.addSecs(-MOMENT_MARGIN_S)))
-            self._to_dt.setDateTime(_to_minute(moment.addSecs(MOMENT_MARGIN_S + 60)))
-        finally:
-            self._setting_range = False
+        start = ts_ms - MOMENT_MARGIN_S * 1000
+        end = ts_ms + (MOMENT_MARGIN_S + 60) * 1000
+        self._set_range_ms(start - start % 60_000, end - end % 60_000)
         self._range_edited = True  # chosen: no longer follows the clock
         self._open_at_ms = ts_ms
         self._on_load()
@@ -1106,16 +1110,33 @@ class PlaybackView(QWidget):
     def _on_range_edited(self) -> None:
         if not self._setting_range:
             self._range_edited = True
+            self._range_ms = self._picked_range_ms()
+
+    def _picked_range_ms(self) -> tuple[int, int]:
+        return (
+            recorder_time.ms_from_qdatetime(self._from_dt.dateTime()),
+            recorder_time.ms_from_qdatetime(self._to_dt.dateTime()),
+        )
+
+    def _set_range_ms(self, start_ms: int, end_ms: int) -> None:
+        self._setting_range = True
+        try:
+            self._from_dt.setDateTime(recorder_time.qdatetime_for(start_ms))
+            self._to_dt.setDateTime(recorder_time.qdatetime_for(end_ms))
+        finally:
+            self._setting_range = False
+        self._range_ms = (start_ms, end_ms)
 
     def _reset_range(self) -> None:
         """The last hour, ending now (whole minutes)."""
-        start, end = _default_range()
-        self._setting_range = True
-        try:
-            self._from_dt.setDateTime(start)
-            self._to_dt.setDateTime(end)
-        finally:
-            self._setting_range = False
+        self._set_range_ms(*_default_range_ms())
+
+    def recorder_zone_changed(self) -> None:
+        """Show the same range, the timeline and the note in the recorder's
+        new time zone."""
+        self._zone_note.setText(recorder_time.shown_in_text())
+        self._set_range_ms(*self._range_ms)
+        self._timeline.recorder_zone_changed()
 
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)

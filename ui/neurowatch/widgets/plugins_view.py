@@ -25,7 +25,6 @@ import hashlib
 import logging
 import time
 from collections.abc import Callable
-from datetime import datetime
 from typing import Any
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
@@ -92,6 +91,7 @@ from neurowatch.theme import (
     set_label_role,
     set_status_tone,
 )
+from neurowatch.utils import recorder_time
 from neurowatch.utils.dialogs import run_dialog
 from neurowatch.widgets.analytics_paint import marker_pixmap
 from neurowatch.widgets.form_parts import settings_card
@@ -158,12 +158,12 @@ def _events_today(count: int) -> str:
 
 
 def _midnight_ms(now: float) -> int:
-    today = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
-    return int(today.timestamp() * 1000)
+    """When today began on the recorder's clock (``now`` in seconds)."""
+    return recorder_time.local_midnight_ms(recorder_time.today(now * 1000))
 
 
 def output_counts(events: list[Event], now: float) -> tuple[int, int, int]:
-    """Events in the last hour, today (local) and the last 7 days."""
+    """Events in the last hour, today (the recorder's day) and the last 7 days."""
     now_ms = int(now * 1000)
     hour = sum(1 for e in events if e.start_ms >= now_ms - 3_600_000)
     today = sum(1 for e in events if e.start_ms >= _midnight_ms(now))
@@ -1276,6 +1276,10 @@ class PluginsView(QWidget):
         server, _binding = selected
         self._apply(self._snapshot.config.with_binding(self._editor.binding(server.id)))
 
+    def recorder_zone_changed(self) -> None:
+        """Count "today" and show event times in the recorder's new time zone."""
+        self._load_output()
+
     def _load_output(self) -> None:
         selected = self._selected_binding()
         if selected is None or self._output_job is not None:
@@ -1323,7 +1327,7 @@ class PluginsView(QWidget):
                 parts.append(duration_text(event))
             if event.score is not None:
                 parts.append(f"score {event.score * 100:.0f}%")
-            day = datetime.fromtimestamp(event.start_ms / 1000).strftime("%a %d %b")
+            day = recorder_time.strftime("%a %d %b", event.start_ms)
             item = QListWidgetItem("  ·  ".join(parts) + f"\n{day}, {clock_text(event.start_ms)}")
             item.setToolTip("Double-click to play the recording")
             item.setData(Qt.ItemDataRole.UserRole, event)

@@ -51,6 +51,7 @@ from neurowatch.theme import (
     set_status_tone,
     style_calendar,
 )
+from neurowatch.utils import recorder_time
 from neurowatch.utils.screens import screen_of
 from neurowatch.utils.threads import Worker
 from neurowatch.widgets.cell_widget import CellWidget
@@ -99,17 +100,20 @@ class _IpcCalls(Worker):
             self.done.emit(exc)
 
 
+# The fields show and take the recorder's time zone (recorder_time), as the
+# recorder names its recordings and exports.
+
+
 def _to_minute(value: QDateTime) -> QDateTime:
-    time = value.time()
-    return QDateTime(value.date(), time.addSecs(-time.second()).addMSecs(-time.msec()))
+    return recorder_time.to_minute(value)
 
 
-def _ms(value: QDateTime) -> int:
-    return int(value.toMSecsSinceEpoch())
+def _ms(value: QDateTime, near_ms: float | None = None) -> int:
+    return recorder_time.ms_from_qdatetime(value, near_ms=near_ms)
 
 
 def _shown(ms: int) -> str:
-    return QDateTime.fromMSecsSinceEpoch(ms).toString(_RANGE_FORMAT)
+    return recorder_time.qdatetime_for(ms).toString(_RANGE_FORMAT)
 
 
 class ExportVideoDialog(QDialog):
@@ -245,8 +249,9 @@ class ExportVideoDialog(QDialog):
         self.camera_combo.setMinimumWidth(180)
         for cam in self._cameras:
             self.camera_combo.addItem(cam.name or cam.id[:8], cam.id)
-        end = _to_minute(QDateTime.currentDateTime())
-        self.from_edit = self._datetime_edit(end.addSecs(-3600), _RANGE_FORMAT, "Range start")
+        now = recorder_time.now_ms()
+        end = now - now % 60_000
+        self.from_edit = self._datetime_edit(end - 3_600_000, _RANGE_FORMAT, "Range start")
         self.to_edit = self._datetime_edit(end, _RANGE_FORMAT, "Range end")
         self.load_button = QPushButton("Load")
         self.load_button.setAccessibleName("Load recordings")
@@ -266,7 +271,7 @@ class ExportVideoDialog(QDialog):
     def _build_clip_row(self) -> QHBoxLayout:
         row = QHBoxLayout()
         row.setSpacing(8)
-        now = QDateTime.currentDateTime()
+        now = recorder_time.now_ms()
         self.start_edit = self._datetime_edit(now, _CLIP_FORMAT, "Clip start")
         self.end_edit = self._datetime_edit(now, _CLIP_FORMAT, "Clip end")
         self.start_here = QPushButton("Start at playhead")
@@ -396,8 +401,9 @@ class ExportVideoDialog(QDialog):
             wanted = wanted.boundedTo(room)
         return wanted.expandedTo(self.minimumSizeHint())
 
-    def _datetime_edit(self, value: QDateTime, fmt: str, name: str) -> QDateTimeEdit:
-        edit = QDateTimeEdit(value)
+    def _datetime_edit(self, at_ms: int, fmt: str, name: str) -> QDateTimeEdit:
+        edit = recorder_time.datetime_edit(at_ms)
+        edit.setToolTip(recorder_time.shown_in_text())
         edit.setDisplayFormat(fmt)
         edit.setCalendarPopup(True)
         edit.setAccessibleName(name)
@@ -478,8 +484,8 @@ class ExportVideoDialog(QDialog):
         self._event_preset = (event, cutoff, pre, post)
         self.camera_combo.setCurrentIndex(self.camera_combo.findData(camera.id))
         start, end = clip.bounds
-        self.from_edit.setDateTime(QDateTime.fromMSecsSinceEpoch(start - start % 60_000))
-        self.to_edit.setDateTime(QDateTime.fromMSecsSinceEpoch((end // 60_000 + 1) * 60_000))
+        self.from_edit.setDateTime(recorder_time.qdatetime_for(start - start % 60_000))
+        self.to_edit.setDateTime(recorder_time.qdatetime_for((end // 60_000 + 1) * 60_000))
         self._on_load()
 
     def _on_load(self) -> None:
@@ -584,7 +590,7 @@ class ExportVideoDialog(QDialog):
         self._loaded = (camera_id, start, end)
         for edit in (self.start_edit, self.end_edit):
             edit.setDateTimeRange(
-                QDateTime.fromMSecsSinceEpoch(start), QDateTime.fromMSecsSinceEpoch(end)
+                recorder_time.qdatetime_for(start), recorder_time.qdatetime_for(end)
             )
         self.timeline.set_trim(first, last)
         trim = self.timeline.trim() or (first, last)
@@ -663,8 +669,8 @@ class ExportVideoDialog(QDialog):
         """Show the clip in the fields and its length."""
         self._syncing = True
         try:
-            self.start_edit.setDateTime(QDateTime.fromMSecsSinceEpoch(int(start)))
-            self.end_edit.setDateTime(QDateTime.fromMSecsSinceEpoch(int(end)))
+            self.start_edit.setDateTime(recorder_time.qdatetime_for(int(start)))
+            self.end_edit.setDateTime(recorder_time.qdatetime_for(int(end)))
         finally:
             self._syncing = False
         problem = self._clip_problem(int(start), int(end))
@@ -674,8 +680,10 @@ class ExportVideoDialog(QDialog):
     def _on_clip_edited(self) -> None:
         if self._syncing or not self._loaded:
             return
-        start = _ms(self.start_edit.dateTime())
-        end = _ms(self.end_edit.dateTime())
+        # A wall time the clock shows twice (going back) keeps the clip's side.
+        before = self.timeline.trim() or (None, None)
+        start = _ms(self.start_edit.dateTime(), before[0])
+        end = _ms(self.end_edit.dateTime(), before[1])
         if self.sender() is self.start_edit:
             end = max(end, start + MIN_TRIM_MS)
         else:

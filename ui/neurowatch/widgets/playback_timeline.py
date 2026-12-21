@@ -57,6 +57,7 @@ from neurowatch.models.events import (
     full_time_text,
 )
 from neurowatch.theme import COLORS, mono_font, playback_transport_stylesheet, ui_font
+from neurowatch.utils import recorder_time
 
 logger = logging.getLogger(__name__)
 
@@ -99,27 +100,30 @@ _DAY_STEPS = (2, 3, 7, 14, 30, 60, 90, 180, 365)
 _SPEEDS = ((0.25, "×¼"), (0.5, "×½"), (1.0, "×1"), (2.0, "×2"), (4.0, "×4"))
 
 
-def _local_offset_ms(at_ms: int) -> int:
-    """The local time zone's offset from UTC at `at_ms`."""
-    try:
-        offset = datetime.datetime.fromtimestamp(at_ms / 1000).astimezone().utcoffset()
-    except (OverflowError, OSError, ValueError):
-        return 0
-    return int(offset.total_seconds() * 1000) if offset else 0
-
-
 def ruler_ticks(view_start_ms: int, view_end_ms: int, track_w: int) -> tuple[int, list[int]]:
-    """Ruler spacing and mark times for a view: on local clock boundaries
-    (whole hours, local midnight), as close as about 80 px between labels allows."""
+    """Ruler spacing and mark times for a view: on the recorder's clock
+    boundaries (whole hours, midnight in the recorder's time zone), as close
+    as about 80 px between labels allows. Marks stay on those boundaries
+    across a daylight saving change inside the view."""
     duration = max(1, view_end_ms - view_start_ms)
     max_ticks = max(1, int(track_w // _MIN_TICK_SPACING_PX))
     step = next((s for s in _RULER_STEPS_MS if duration / s <= max_ticks), None)
     if step is None:
         days = math.ceil(duration / max_ticks / _DAY_MS)
         step = next((d for d in _DAY_STEPS if d >= days), days) * _DAY_MS
-    offset = _local_offset_ms(view_start_ms)
-    first = -(-(view_start_ms + offset) // step) * step - offset
-    ticks = list(range(first, view_end_ms + 1, step))
+    ticks: list[int] = []
+    try:
+        wall_start = recorder_time.wall_ms(view_start_ms)
+        wall_end = recorder_time.wall_ms(view_end_ms)
+        # A clock going back can make the end's wall time earlier than the start's.
+        first = -(-min(wall_start, wall_end) // step) * step
+        for wall in range(first, max(wall_start, wall_end) + 1, step):
+            at = recorder_time.from_wall_ms(wall)
+            # Wall times in a gap land on the same instant as the next mark.
+            if view_start_ms <= at <= view_end_ms and (not ticks or at > ticks[-1]):
+                ticks.append(at)
+    except (OverflowError, OSError, ValueError):
+        ticks = list(range(-(-view_start_ms // step) * step, view_end_ms + 1, step))
     if not ticks:
         ticks = [view_start_ms]
     return step, ticks
@@ -128,7 +132,7 @@ def ruler_ticks(view_start_ms: int, view_end_ms: int, track_w: int) -> tuple[int
 def tick_label(at_ms: int, step_ms: int) -> str:
     """A ruler label: seconds close up, the date at midnight, else HH:MM."""
     try:
-        local = datetime.datetime.fromtimestamp(at_ms / 1000)
+        local = recorder_time.to_local(at_ms)
     except (OverflowError, OSError, ValueError):
         return _ms_to_hms(at_ms)
     if step_ms < 60_000:
@@ -494,8 +498,7 @@ class PlaybackTimeline(QWidget):
                     and at is not None
                 ):
                     try:
-                        local = datetime.datetime.fromtimestamp(at / 1000)
-                        text = local.strftime("%a, %d %b %Y\n%H:%M:%S")
+                        text = recorder_time.strftime("%a, %d %b %Y\n%H:%M:%S", at)
                     except (ValueError, OverflowError, OSError):
                         text = _ms_to_hms(at)
                     QToolTip.showText(event.globalPos(), text, self)
@@ -691,9 +694,7 @@ class PlaybackTimeline(QWidget):
         for tick in ticks:
             if ruler_h > _RULER_H:
                 try:
-                    text = datetime.datetime.fromtimestamp(tick / 1000).strftime(
-                        "%H:%M:%S" if step < 60_000 else "%H:%M"
-                    )
+                    text = recorder_time.strftime("%H:%M:%S" if step < 60_000 else "%H:%M", tick)
                 except (ValueError, OverflowError, OSError):
                     text = _ms_to_hms(tick)
             else:
@@ -720,13 +721,14 @@ class PlaybackTimeline(QWidget):
         return labels
 
     def _day_bands(self, width: int | None = None) -> list[tuple[int, int, QRect, str]]:
-        """Visible local calendar days, with labels contained in their own span."""
+        """Visible calendar days on the recorder's clock, with labels contained
+        in their own span."""
         if self.ruler_height() == _RULER_H:
             return []
         try:
-            day = datetime.datetime.fromtimestamp(self._view_start_ms / 1000).date()
-            start_year = datetime.datetime.fromtimestamp(self._range_start_ms / 1000).year
-            end_year = datetime.datetime.fromtimestamp(self._range_end_ms / 1000).year
+            day = recorder_time.date_of(self._view_start_ms)
+            start_year = recorder_time.date_of(self._range_start_ms).year
+            end_year = recorder_time.date_of(self._range_end_ms).year
         except (ValueError, OverflowError, OSError):
             return []
         left, right, track_w = self._track_bounds(width)
@@ -736,8 +738,7 @@ class PlaybackTimeline(QWidget):
         while True:
             try:
                 following = day + datetime.timedelta(days=1)
-                start = int(datetime.datetime.combine(day, datetime.time()).timestamp() * 1000)
-                end = int(datetime.datetime.combine(following, datetime.time()).timestamp() * 1000)
+                start, end = recorder_time.day_bounds_ms(day)
             except (ValueError, OverflowError, OSError):
                 break
             if start >= self._view_end_ms:
@@ -835,7 +836,7 @@ class PlaybackTimeline(QWidget):
     def _motion_rect(self, event: Event, row_y: int, row_h: int) -> QRect:
         end = event.end_ms
         if end is None:
-            end = min(int(datetime.datetime.now().timestamp() * 1000), self._range_end_ms)
+            end = min(int(time.time() * 1000), self._range_end_ms)
         # Instant events remain visible at a minimum width even in long ranges.
         if event.start_ms > self._view_end_ms or end < self._view_start_ms:
             return QRect()
@@ -1009,11 +1010,17 @@ class PlaybackTimeline(QWidget):
 
         return best_start if best_start is not None else ts_ms
 
+    def recorder_zone_changed(self) -> None:
+        """Redraw the ruler, day bands and time label in the recorder's new
+        time zone (``recorder_time``)."""
+        self._update_time_label()
+        self.update()
+
     def _update_time_label(self) -> None:
         text = _ms_to_hms(self._playhead_ms)
         if self._range_end_ms - self._range_start_ms > 86_400_000 or self._spans_days():
             try:
-                day = datetime.datetime.fromtimestamp(self._playhead_ms / 1000).strftime("%b %d")
+                day = recorder_time.strftime("%b %d", self._playhead_ms)
                 text = f"{day} {text}"
             except (OverflowError, OSError, ValueError):
                 pass
@@ -1022,8 +1029,8 @@ class PlaybackTimeline(QWidget):
 
     def _spans_days(self) -> bool:
         try:
-            first = datetime.datetime.fromtimestamp(self._range_start_ms / 1000).date()
-            last = datetime.datetime.fromtimestamp(self._range_end_ms / 1000).date()
+            first = recorder_time.date_of(self._range_start_ms)
+            last = recorder_time.date_of(self._range_end_ms)
         except (OverflowError, OSError, ValueError):
             return False
         return first != last
@@ -1108,7 +1115,7 @@ class PlaybackTimeline(QWidget):
 def _ms_to_hms(ms: int) -> str:
     """Format milliseconds as HH:MM:SS.
 
-    Uses local wall-clock formatting for epoch-like timestamps when possible.
+    Uses the recorder's wall clock for epoch-like timestamps when possible.
     Falls back safely for out-of-range values to avoid paint-event exceptions.
     """
     total_sec = ms // 1000
@@ -1119,8 +1126,7 @@ def _ms_to_hms(ms: int) -> str:
         try:
             # datetime supports years up to 9999. Keep UI robust if DB data is malformed.
             if ms <= 253_402_300_799_000:
-                dt = datetime.datetime.fromtimestamp(ms / 1000.0)
-                return dt.strftime("%H:%M:%S")
+                return recorder_time.strftime("%H:%M:%S", ms)
         except (OverflowError, OSError, ValueError):
             pass
         # Safe fallback: normalize to time-of-day without datetime conversion.

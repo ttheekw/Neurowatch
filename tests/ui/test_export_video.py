@@ -377,10 +377,11 @@ def dialog(qtbot, monkeypatch):
 
 
 def _load(dlg: ExportVideoDialog, segments: list[dict]) -> None:
-    from PySide6.QtCore import QDateTime
+    from neurowatch.utils.recorder_time import qdatetime_for
 
-    dlg.from_edit.setDateTime(QDateTime.fromMSecsSinceEpoch(T0))
-    dlg.to_edit.setDateTime(QDateTime.fromMSecsSinceEpoch(T0 + 3_600_000))
+    # The fields hold the recorder's wall time (recorder_time).
+    dlg.from_edit.setDateTime(qdatetime_for(T0))
+    dlg.to_edit.setDateTime(qdatetime_for(T0 + 3_600_000))
     dlg.load_button.click()
     params, handler = dlg.calls.last("playback.get_timeline")  # type: ignore[attr-defined]
     assert params["camera_id"] == "cam-b"
@@ -492,17 +493,17 @@ def test_a_range_without_recordings_says_so(dialog):
 
 
 def test_clip_fields_and_playhead_buttons_move_the_handles(dialog):
-    from PySide6.QtCore import QDateTime
+    from neurowatch.utils.recorder_time import ms_from_qdatetime, qdatetime_for
 
     start = _minute(T0)
     _load(dialog, [{"start_ms": start, "end_ms": start + 600_000}])
-    dialog.start_edit.setDateTime(QDateTime.fromMSecsSinceEpoch(start + 60_000))
+    dialog.start_edit.setDateTime(qdatetime_for(start + 60_000))
     assert dialog.timeline.trim() == (start + 60_000, start + 600_000)
     dialog.timeline.set_playhead(start + 90_000)
     dialog.end_here.click()
     assert dialog.timeline.trim() == (start + 60_000, start + 90_000)
     assert dialog.length_label.text() == "Length 0:30"
-    assert dialog.end_edit.dateTime().toMSecsSinceEpoch() == start + 90_000
+    assert ms_from_qdatetime(dialog.end_edit.dateTime()) == start + 90_000
 
 
 def test_export_asks_for_a_file_then_follows_the_job(dialog, monkeypatch, tmp_path):
@@ -710,10 +711,10 @@ def test_a_scroll_passing_over_a_field_does_not_change_it(dialog, qtbot):
 
 
 def test_a_backwards_range_says_which_times_it_compared(dialog):
-    from PySide6.QtCore import QDateTime
+    from neurowatch.utils.recorder_time import qdatetime_for
 
-    dialog.from_edit.setDateTime(QDateTime.fromMSecsSinceEpoch(T0))
-    dialog.to_edit.setDateTime(QDateTime.fromMSecsSinceEpoch(T0).addYears(-1))
+    dialog.from_edit.setDateTime(qdatetime_for(T0))
+    dialog.to_edit.setDateTime(qdatetime_for(T0).addYears(-1))
     dialog.load_button.click()
     text = dialog.status_label.text()
     assert "end (" in text and "start (" in text

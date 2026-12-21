@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import copy
 import time
-from datetime import datetime
 from typing import Any
 
 from PySide6.QtCore import QSize, Qt, Signal
@@ -44,6 +43,7 @@ from neurowatch.theme import (
     set_status_tone,
     themed_menu,
 )
+from neurowatch.utils import recorder_time
 from neurowatch.utils.dialogs import run_dialog
 from neurowatch.utils.threads import Worker
 from neurowatch.widgets.window_chrome import install_dialog_chrome, resize_window
@@ -261,9 +261,8 @@ class AlertsDialog(QDialog):
             self._history.addItem("Nothing sent since the recorder started.")
             return
         for delivery in deliveries:
-            when = datetime.fromtimestamp(int(delivery.get("at_ms", 0)) / 1000).strftime(
-                "%d %b %H:%M:%S"
-            )
+            # The recorder's time zone, as its alert texts.
+            when = recorder_time.format_ms(int(delivery.get("at_ms", 0)), "%d %b %H:%M:%S")
             outcome = (
                 "Sent" if delivery.get("ok") else f"Not sent: {delivery.get('error') or 'error'}"
             )
@@ -290,7 +289,8 @@ class AlertsDialog(QDialog):
         self._settings = AlertSettings.from_dict(saved)
         self._saved = copy.deepcopy(self._settings)
         self._render()
-        self._note(f"Saved at {time.strftime('%H:%M:%S')}.", "success")
+        saved_at = recorder_time.format_ms(time.time() * 1000, "%H:%M:%S")
+        self._note(f"Saved at {saved_at}.", "success")
 
     # -- lists ---------------------------------------------------------
 

@@ -36,6 +36,17 @@ def _private_state_dir(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def _recorder_time_zone():
+    """Recorder times start in this process's own time zone, as with a backend
+    that reports none; a zone a test sets never reaches the next test."""
+    from neurowatch.utils import recorder_time
+
+    recorder_time.reset()
+    yield
+    recorder_time.reset()
+
+
+@pytest.fixture(autouse=True)
 def _no_playback_drawing_network():
     """Playback widgets never query the user's drawing database in UI tests."""
     from neurowatch.ipc import playback_analytics

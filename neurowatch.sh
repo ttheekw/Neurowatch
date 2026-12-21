@@ -18,7 +18,7 @@ NO_AUTOSTART=0
 FOREGROUND=0
 SERVICE_ARGS=()
 # Further --headless options (the cloud's --link/--name) and a command with its
-# arguments (events, cloud, storage, mcp); both go to neurowatch.headless.
+# arguments (events, cloud, storage, timezone, mcp); both go to neurowatch.headless.
 EXTRA_ARGS=()
 COMMAND_ARGS=()
 
@@ -30,6 +30,7 @@ Usage: ./neurowatch.sh [--no-autostart]
        ./neurowatch.sh events [--follow] [--camera NAME] [--limit N]
        ./neurowatch.sh cloud (status | link CODE --name NAME | unlink --yes)
        ./neurowatch.sh storage (list [--all] | set PATH)
+       ./neurowatch.sh timezone [set ZONE | set system | list [TEXT]]
        ./neurowatch.sh mcp [enable | disable | status | policy]
        ./neurowatch.sh docker (headless | gui | stop | logs | status | exec ... | build ...)
        ./neurowatch.sh [--check | --bootstrap [--system --yes]]
@@ -66,6 +67,9 @@ Usage: ./neurowatch.sh [--no-autostart]
   storage          the recording folder: list the drives recordings can go to
                    (disks, ZFS datasets, NFS or SMB shares); set PATH records
                    to an existing folder on one of them
+  timezone         the recorder's time zone: shows it; set ZONE sets an IANA
+                   zone such as Asia/Tokyo, set system goes back to the
+                   system time zone; list [TEXT] shows the zone names
   mcp              the local assistant server for AI apps on this computer
                    (MCP over standard input and output); off until turned
                    on with: mcp enable (mcp disable, mcp status, mcp policy)
@@ -507,7 +511,7 @@ case "$MODE" in
         exec "$VENV/bin/python" -m neurowatch.service "${SERVICE_ARGS[@]}"
         ;;
     command)
-        # `events`, `cloud`, `storage` or `mcp`; neurowatch.headless rejects unknown ones.
+        # `events`, `cloud`, `storage`, `timezone` or `mcp`; neurowatch.headless rejects unknown ones.
         (( INSTALL_SYSTEM == 0 && CONFIRM_SYSTEM == 0 )) || fail '--system/--yes require --bootstrap'
         [[ -x "$VENV/bin/python" ]] || fail 'Python environment missing; run ./neurowatch.sh --bootstrap'
         configure_ipc_endpoint

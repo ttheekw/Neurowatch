@@ -7,8 +7,9 @@ back once the recording folder works again."""
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass
+
+from neurowatch.utils import recorder_time
 
 
 def supports_failover(config: object) -> bool:
@@ -33,7 +34,8 @@ def _text(value: object) -> str:
 
 
 def _clock(ms: int) -> str:
-    return time.strftime("%H:%M", time.localtime(ms / 1000))
+    """``14:03`` in the recorder's time zone."""
+    return recorder_time.format_ms(ms, "%H:%M")
 
 
 @dataclass(frozen=True)
