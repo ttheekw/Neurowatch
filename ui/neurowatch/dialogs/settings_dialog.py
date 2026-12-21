@@ -1545,6 +1545,9 @@ class SettingsDialog(QDialog):
         cfg["debug"]["gst_log"] = self._gst_log.currentText()
         cfg["debug"]["extended"] = self._extended_debug.isChecked()
         cfg["debug"].pop("log_path", None)  # the recorder's to say, not a setting
+        # Saved by its own box on the Cloud tab as soon as it is ticked: the
+        # copy this window opened with would switch it back.
+        cfg.pop("web_portal", None)
         keep_days = int(self._export_keep_days.value())
         if self._has_exports_setting or keep_days != 0:
             exports = cfg.get("exports")

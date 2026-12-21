@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from neurowatch.cloud.link_panel import CloudLinkPanel
 from neurowatch.cloud.web_permissions import WebPermissionsPanel
+from neurowatch.dialogs.settings_dialog import SettingsDialog
 
 
 class _Recorder:
@@ -62,3 +63,15 @@ def test_an_older_recorder_and_an_unlinked_one_show_nothing(app, qtbot):
     qtbot.addWidget(unlinked)
     qtbot.waitUntil(lambda: not unlinked._busy)
     assert unlinked.permissions_panel.isHidden()
+
+
+def test_saving_the_settings_window_keeps_the_choice(app, qtbot, monkeypatch):
+    """The window sends its copy of the settings on Save, from before the box
+    was ticked: that switched the choice off again."""
+    monkeypatch.setattr(SettingsDialog, "_scan_drives", lambda self: None)
+    monkeypatch.setattr(SettingsDialog, "_read_archive_status", lambda self: None)
+    dialog = SettingsDialog({"web_portal": {"add_usb_cameras": False}, "site_name": "Office"})
+    qtbot.addWidget(dialog)
+    sent = dialog.get_config()
+    assert "web_portal" not in sent
+    assert sent["site_name"] == "Office"
