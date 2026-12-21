@@ -352,6 +352,9 @@ mod tests {
             "events.delete",
             "storage.select",
             "storage.use_folder",
+            "storage.add",
+            "storage.add_folder",
+            "storage.remove",
             "camera.discovery.start",
             "camera.local_devices",
             // A camera's certificate trust: what it pins, and the change shown.

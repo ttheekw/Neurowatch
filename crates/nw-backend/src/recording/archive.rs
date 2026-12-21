@@ -189,7 +189,8 @@ pub fn overlap(archive: &Path, recording_roots: &[PathBuf]) -> Option<String> {
 /// Every recording location of `st`'s configuration, the failover folder
 /// included.
 pub fn recording_roots(st: &AppState) -> Vec<PathBuf> {
-    let mut roots = vec![st.global_storage_root()];
+    // Every recording drive (`recording::pool`).
+    let mut roots = st.pool_roots();
     for cam in &st.config.cameras {
         let root = st.camera_storage_root(cam);
         if !roots.contains(&root) {

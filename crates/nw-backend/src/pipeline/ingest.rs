@@ -127,6 +127,9 @@ pub struct IngestSupervisor {
     progress: Arc<Progress>,
     /// Instead of [`WRITE_STALL_TIMEOUT`] (tests).
     write_stall: Duration,
+    /// Where each segment goes with several recording drives
+    /// (`crate::recording::pool`).
+    placement: Option<Arc<crate::recording::pool::Placement>>,
 }
 
 impl IngestSupervisor {
@@ -165,6 +168,7 @@ impl IngestSupervisor {
             warned: None,
             progress: Arc::default(),
             write_stall: WRITE_STALL_TIMEOUT,
+            placement: None,
         }
     }
 
@@ -190,6 +194,21 @@ impl IngestSupervisor {
     pub fn with_recording(mut self, storage_path: String, segment_minutes: u32) -> Self {
         self.recording = Some((storage_path, segment_minutes));
         self
+    }
+
+    /// Follow the camera's place among several recording drives at each segment.
+    pub fn with_placement(mut self, placement: Arc<crate::recording::pool::Placement>) -> Self {
+        self.placement = Some(placement);
+        self
+    }
+
+    /// The segment writers' view of the camera's place (`builder::file_segments_by_day`).
+    pub(crate) fn segment_placement(
+        &self,
+    ) -> Option<(Arc<crate::recording::pool::Placement>, String)> {
+        self.placement
+            .as_ref()
+            .map(|placement| (Arc::clone(placement), self.cam_id.to_string()))
     }
 
     pub fn with_health_counters(mut self, counters: Arc<HealthCounters>) -> Self {
@@ -467,7 +486,7 @@ impl IngestSupervisor {
         let attempt = match builder::build(&description) {
             Ok(pipeline) => {
                 // Each segment into the folder of the day it is written (a run can last days).
-                builder::file_segments_by_day(&pipeline);
+                builder::file_segments_by_day(&pipeline, self.segment_placement());
                 self.run_recording(&pipeline)
             }
             Err(error) => failed(error.to_string()),

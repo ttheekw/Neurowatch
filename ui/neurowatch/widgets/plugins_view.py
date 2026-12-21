@@ -78,6 +78,7 @@ from neurowatch.models.plugins import (
     PluginsConfig,
     PluginServer,
     binding_decoding,
+    binding_note,
     binding_text,
     connection_notices,
     group_status,
@@ -400,6 +401,14 @@ class PluginsView(QWidget):
         set_label_role(self.camera_decoding, "hint")
         self.camera_decoding.setVisible(False)
         titles.addWidget(self.camera_decoding)
+        # Why it runs on the CPU although hardware was asked for.
+        self.camera_note = QLabel("")
+        self.camera_note.setObjectName("pluginNote")
+        self.camera_note.setWordWrap(True)
+        self.camera_note.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        set_status_tone(self.camera_note, "warning")
+        self.camera_note.setVisible(False)
+        titles.addWidget(self.camera_note)
         header.addLayout(titles, 1)
         self.unbind_button = QPushButton("Unbind Camera…")
         self.unbind_button.setToolTip(
@@ -1559,12 +1568,16 @@ class PluginsView(QWidget):
                 "\n".join(
                     [f"Decoding: {lines.decoding}"]
                     + ([f"Scaling to analysis size: {lines.scaling}"] if lines.scaling else [])
+                    + ([f"Detection: {lines.detection}"] if lines.detection else [])
                 )
                 if lines is not None
                 else ""
             )
             self.camera_decoding.setText(decoding)
             self.camera_decoding.setVisible(bool(decoding))
+            note = binding_note(view) if lines is not None else ""
+            self.camera_note.setText(note)
+            self.camera_note.setVisible(bool(note))
             details = []
             if view is not None and view.format:
                 stream = {"sub": "sub stream", "main": "main stream"}.get(view.stream, "")

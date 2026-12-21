@@ -539,12 +539,12 @@ fn launch(
         Box::pin(async move {
             let (hwaccel, reported_ids, storage_path, stream_connections, cleanup) = {
                 let st = state.read().await;
-                let root = app_state::expand_user_path(&st.config.recording.storage_path);
-                // How full the recording drive is kept (cleanup deletes the
-                // oldest above it), and whether cleanup is stuck there.
+                let pool = st.pool_roots();
+                // How full each recording drive is kept (cleanup deletes the
+                // oldest above it), and whether cleanup is stuck on one.
                 let cleanup = (
                     st.config.recording.disk_threshold_percent,
-                    st.cleanup_stuck.contains(&root),
+                    pool.iter().any(|root| st.cleanup_stuck.contains(root)),
                 );
                 let mut streams = st.streams.diagnostics(&st.config.cameras);
                 // Plugin names, paths and decoders per stream, as the desktop shows them.

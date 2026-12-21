@@ -506,7 +506,12 @@ impl RecordingHandler {
             let storage_dir = local_recording_output_dir_for(&global, &cam);
             // Through mount protection: never a folder on an unmounted drive's
             // empty mount point.
-            st.prepare_recording_dir(&root, &storage_dir).map_err(|e| {
+            let prepared = if crate::app_state::own_folder(&cam).is_some() {
+                st.prepare_recording_dir(&root, &storage_dir)
+            } else {
+                st.prepare_pool_dir(&cam)
+            };
+            prepared.map_err(|e| {
                 RpcError::internal(format!("Cannot prepare local recording storage: {e}"))
             })?;
         }

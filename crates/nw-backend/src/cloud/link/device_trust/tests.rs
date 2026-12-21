@@ -3300,7 +3300,7 @@ fn the_role_map_has_no_duplicates() {
     let unique: BTreeSet<&str> = all.iter().copied().collect();
     assert_eq!(all.len(), unique.len());
     assert_eq!(VIEWER_METHODS.len(), 14);
-    assert_eq!(ADMIN_METHODS.len(), 50);
+    assert_eq!(ADMIN_METHODS.len(), 52);
     assert!(!unique.contains(PAIR_METHOD));
     for method in RECOVERY_METHODS {
         assert_eq!(min_role_for_method(method), Some(DeviceRole::Viewer));
@@ -3429,7 +3429,7 @@ fn every_relayed_method_has_a_role_and_every_role_entry_is_relayed() {
         .map(str::to_owned)
         .collect();
     assert_eq!(relayed, mapped);
-    assert_eq!(relayed.len(), 62);
+    assert_eq!(relayed.len(), 64);
 }
 
 // The parameters and results of the `devices.*` methods.

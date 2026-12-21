@@ -406,10 +406,52 @@ pub async fn use_location(
     Ok(())
 }
 
+/// A recording drive can be used that could not (`crate::recording::pool`):
+/// restart the cameras waiting for one (not recording, or recording in the
+/// failover folder), except those that restart for `roots` anyway.
+fn restart_waiting(st: &mut crate::app_state::AppState, roots: &[PathBuf]) {
+    let pool = st.pool_roots();
+    if roots.iter().any(|root| pool.contains(root)) {
+        return;
+    }
+    let failover = st.failover_root();
+    for cam in st.config.cameras.clone() {
+        let on_failover = failover.as_ref().is_some_and(|failover| {
+            st.recording
+                .recording_storage_path(&cam.id)
+                .is_some_and(|path| path.starts_with(failover))
+        });
+        if st.records_to_pool(&cam) && (st.storage_blocked(&cam.id).is_some() || on_failover) {
+            st.restart_ingest(&cam);
+        }
+    }
+}
+
 /// Restart the ingest of every camera that records under one of `roots`, so
 /// recording there stops or resumes.
 fn restart_cameras_at(st: &mut crate::app_state::AppState, roots: &[PathBuf]) {
+    let pool = st.pool_roots();
+    let failover = st.failover_root();
     for cam in st.config.cameras.clone() {
+        // With several recording drives a pool camera restarts only when the
+        // drive it writes to changed, or when it could not record (or
+        // records in the failover folder) and a drive of the pool changed:
+        // cameras on the other drives keep recording.
+        if pool.len() > 1 && st.records_to_pool(&cam) {
+            let writing_there = st
+                .writing_root(&cam)
+                .is_some_and(|root| roots.contains(&root));
+            let on_failover = failover.as_ref().is_some_and(|failover| {
+                st.recording
+                    .recording_storage_path(&cam.id)
+                    .is_some_and(|path| path.starts_with(failover))
+            });
+            let waiting = st.storage_blocked(&cam.id).is_some() || on_failover;
+            if writing_there || (waiting && roots.iter().any(|root| pool.contains(root))) {
+                st.restart_ingest(&cam);
+            }
+            continue;
+        }
         let own = [st.camera_storage_root(&cam), st.global_storage_root()];
         // Also those recording there now (the failover folder).
         let current = st
@@ -422,13 +464,20 @@ fn restart_cameras_at(st: &mut crate::app_state::AppState, roots: &[PathBuf]) {
     }
 }
 
+/// [`restart_cameras_at`] for the pool tests.
+#[cfg(test)]
+pub(crate) fn restart_cameras_at_for_tests(st: &mut crate::app_state::AppState, roots: &[PathBuf]) {
+    restart_cameras_at(st, roots);
+}
+
 /// How often every recording location is checked again.
 pub const RECHECK: Duration = Duration::from_secs(30);
 
 /// The recording locations in use: the global one, cameras' own folders and
 /// the archive, each with the id its marker should hold.
 pub fn locations(st: &crate::app_state::AppState) -> Vec<(PathBuf, Option<String>)> {
-    let mut roots = vec![st.global_storage_root()];
+    // Every recording drive (`recording::pool`), the recording folder first.
+    let mut roots = st.pool_roots();
     for cam in &st.config.cameras {
         let root = st.camera_storage_root(cam);
         if !roots.contains(&root) {
@@ -476,17 +525,18 @@ pub async fn watch(
             _ = tick.tick() => {}
             _ = shutdown.recv() => return,
         }
-        let (roots, guard, plan) = {
+        let (roots, guard, plan, pool_check) = {
             let st = state.read().await;
             (
                 locations(&st),
                 std::sync::Arc::clone(&st.storage),
                 crate::recording::failover::plan(&st),
+                st.pool_check(),
             )
         };
         let failover_on = plan.is_some();
         let checker = std::sync::Arc::clone(&guard);
-        let Ok((results, judged)) = tokio::task::spawn_blocking(move || {
+        let Ok((results, judged, pooled)) = tokio::task::spawn_blocking(move || {
             let results = roots
                 .into_iter()
                 .map(|(root, id)| {
@@ -507,7 +557,18 @@ pub async fn watch(
                 .collect::<Vec<_>>();
             // With a failover folder: can each location be written to now?
             let judged = plan.map(|plan| plan.judge(&results, &checker));
-            (results, judged)
+            // With several recording drives: how full each is, and where
+            // cameras record when a new plan is due.
+            let pooled = pool_check.map(|check| {
+                let ready = |root: &Path| {
+                    results
+                        .iter()
+                        .find(|(path, _)| path == root)
+                        .is_none_or(|(_, readiness)| readiness.is_ready())
+                };
+                check.run(ready, &checker)
+            });
+            (results, judged, pooled)
         })
         .await
         else {
@@ -539,15 +600,24 @@ pub async fn watch(
             .collect();
         let mut st = match held {
             Some(st) => st,
-            None if changed.is_empty() => continue,
+            None if changed.is_empty() && pooled.is_none() => continue,
             None => state.write().await,
         };
+        let mut waiting_may_record = false;
+        if let Some(pooled) = pooled {
+            let (lost, found) = st.apply_pool_check(pooled);
+            waiting_may_record = found;
+            changed.extend(lost);
+        }
         if failover_any {
             for root in st.apply_failover_check(judged.as_ref()) {
                 if !changed.contains(&root) {
                     changed.push(root);
                 }
             }
+        }
+        if waiting_may_record {
+            restart_waiting(&mut st, &changed);
         }
         if !changed.is_empty() {
             restart_cameras_at(&mut st, &changed);

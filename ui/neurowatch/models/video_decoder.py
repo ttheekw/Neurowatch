@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 AUTO = "auto"
@@ -129,6 +131,72 @@ def acceleration_notice(info: object) -> AccelerationNotice | None:
     )
 
 
+@lru_cache(maxsize=1)
+def board_name() -> str:
+    """This ARM board's name (``Raspberry Pi 5 Model B Rev 1.0``); "" elsewhere."""
+    try:
+        raw = Path("/proc/device-tree/model").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return raw.strip("\0 \n")
+
+
+def _pi_with_h265(board: str) -> bool:
+    """A Raspberry Pi that has an H.265 decoder: 4 and 5, their keyboard and
+    Compute Module versions (as the plugins' ``decoding.rs`` tells them)."""
+    model = board.removeprefix("Raspberry Pi ")
+    return model != board and model.removeprefix("Compute Module ").startswith(("4", "5"))
+
+
+def h265_limit(info: object, board: str = "") -> str:
+    """Why H.265 is decoded on the CPU although this ARM board has a hardware
+    decoder, or "": NeuroWatch uses V4L2 for H.264 only, and a Raspberry Pi 5
+    has a decoder for nothing but H.265. ``info``: ``video_acceleration``."""
+    if not isinstance(info, Mapping):
+        return ""
+    kind = info.get("kind")
+    if kind == "v4l2_m2m":
+        return "NeuroWatch can use this board's hardware decoder for H.264 only"
+    if (
+        kind == "software"
+        and info.get("decoder_preference") != SOFTWARE
+        and not info.get("reason_code")
+        and _pi_with_h265(board)
+    ):
+        return "this Raspberry Pi's H.265 decoder is not supported yet"
+    return ""
+
+
+def h265_notice(
+    info: object, streams: object, names: Mapping[str, str], board: str | None = None
+) -> str:
+    """The message for H.265 streams decoded on the CPU of such a board, with
+    the cameras' names; "" when there are none (``streams``: the snapshot's
+    ``stream_connections``)."""
+    limit = h265_limit(info, board_name() if board is None else board)
+    if not limit or not isinstance(streams, list):
+        return ""
+    cameras: list[str] = []
+    for row in streams:
+        if not isinstance(row, Mapping) or row.get("codec") != "h265":
+            continue
+        roles = row.get("roles")
+        desktop = roles.get("desktop") if isinstance(roles, Mapping) else 0
+        if desktop or row.get("always_decoded") is True:
+            ident = str(row.get("camera_id", ""))
+            cameras.append(names.get(ident, ident))
+    cameras = sorted(set(cameras))
+    if not cameras:
+        return ""
+    listed = ", ".join(cameras[:4])
+    if len(cameras) > 4:
+        listed += f" and {len(cameras) - 4} more"
+    return (
+        f"H.265 is decoded on the CPU: {limit}. Cameras: {listed}. If the picture stutters "
+        "or the processor is busy, set these cameras' streams to H.264."
+    )
+
+
 def decoder_from_config(config: object) -> str:
     """The configured choice (the config's ``video.decoder``); ``auto`` when
     missing or unknown."""
@@ -172,6 +240,9 @@ class DecoderStatus:
         notice = acceleration_notice(info)
         if notice is not None:
             warnings.append(notice.text)  # the graphics card's driver is missing
+        limit = h265_limit(info, board_name())
+        if limit:
+            warnings.append(f"H.265 cameras are decoded on the CPU: {limit}.")
         return cls(
             available=tuple(available),
             active=active,

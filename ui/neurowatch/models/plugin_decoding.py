@@ -5,16 +5,23 @@ with a binding (``shared_pictures``, ``shared_fps``) and, since 2026-11-22,
 which of its decoders made them and on what (``shared_source {by, decoder}``).
 The plugin reports its own ``decoder`` text, which may end
 ``" · scaled down on the GPU"`` (or ``CPU``): who scales the pictures down to
-the analysis size. Older recorders and plugins send less; what is not said is
-not shown.
+the analysis size. Before that a plugin may say where its model runs and how
+fast: ``" · CPU detection 40 ms/picture (CUDA failed)"``. Older recorders and
+plugins send less; what is not said is not shown.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 #: The plugin's decoder text ends ``<decoder> · scaled down on the GPU``.
 SCALING_MARK = " · scaled down on the "
+#: Where a plugin's model runs, how long a picture takes and why it is not
+#: where it was asked to run, at the end of its decoder words.
+DETECTION_WORDS = re.compile(
+    r"(?:^| · )([^·]+?) detection(?: (\d+ ms/picture))?(?: \(([^()·]+)\))?$"
+)
 #: Decoder words a plugin reports while it decodes nothing itself.
 SHARED_WORDS = ("neurowatch's pictures", "video wall pictures", "desktop (shared)")
 #: The recorder's decoders that share pictures (``shared_source.by``).
@@ -31,6 +38,8 @@ class PluginDecoderText:
 
     decoder: str
     scaling: str
+    #: Where its model runs (``CPU · 40 ms/picture · CUDA failed``), if it says.
+    detection: str = ""
 
     @property
     def shares(self) -> bool:
@@ -60,6 +69,8 @@ class DecodingLines:
     scaling: str
     decoded_by: str
     scaled: str
+    #: Where the plugin's model runs and how fast; empty when it does not say.
+    detection: str = ""
 
 
 def parse_plugin_decoder(text: object) -> PluginDecoderText:
@@ -68,11 +79,21 @@ def parse_plugin_decoder(text: object) -> PluginDecoderText:
     words = text.strip() if isinstance(text, str) else ""
     head, mark, tail = words.rpartition(SCALING_MARK)
     if mark and tail.strip():
-        return PluginDecoderText(head.strip(), tail.strip())
+        return _with_detection(head.strip(), tail.strip())
     lead = SCALING_MARK.removeprefix(" · ")
     if words.startswith(lead) and words[len(lead) :].strip():
         return PluginDecoderText("", words[len(lead) :].strip())
-    return PluginDecoderText(words, "")
+    return _with_detection(words, "")
+
+
+def _with_detection(decoder: str, scaling: str) -> PluginDecoderText:
+    """Take the model's words off the end of ``decoder``: they change with
+    every status and name no decoder."""
+    found = DETECTION_WORDS.search(decoder)
+    if found is None:
+        return PluginDecoderText(decoder, scaling)
+    detection = " · ".join(part.strip() for part in found.groups() if part)
+    return PluginDecoderText(decoder[: found.start()].strip(), scaling, detection)
 
 
 def parse_shared_source(raw: object) -> SharedSource | None:
@@ -115,6 +136,7 @@ def decoding_lines(
             scaling=scaling,
             decoded_by="decoded by NeuroWatch" + (f" ({hardware})" if hardware else ""),
             scaled=scaled,
+            detection=text.detection,
         )
     return DecodingLines(
         shared=False,
@@ -122,4 +144,5 @@ def decoding_lines(
         scaling=scaling,
         decoded_by="decoded in the plugin" + (f" with {text.decoder}" if text.decoder else ""),
         scaled=scaled,
+        detection=text.detection,
     )

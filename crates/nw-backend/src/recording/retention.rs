@@ -68,7 +68,10 @@ impl Retention {
             // gone, only out of reach (an unmounted share), and cleanup would
             // drop them from the index or measure the wrong disk.
             let ready = |root: &std::path::Path| st.storage.is_ready(root);
-            let mut roots = vec![expand_user_path(&st.config.recording.storage_path)];
+            // Every recording drive (`recording::pool`) is kept under the
+            // threshold on its own.
+            let pool = st.pool_roots();
+            let mut roots = pool.clone();
             let mut quotas = Vec::new();
             let mut event_policies = Vec::new();
             // Recordings made while their location could not be used
@@ -82,9 +85,18 @@ impl Retention {
                         .as_deref()
                         .unwrap_or(&st.config.recording.storage_path),
                 );
-                let mut cleaned: Vec<PathBuf> = Some(root.clone())
+                // A camera recording to the recording folder records on any
+                // drive of the pool.
+                let on_pool = crate::app_state::own_folder(cam).is_none();
+                let own: Vec<PathBuf> = if on_pool {
+                    pool.clone()
+                } else {
+                    vec![root.clone()]
+                };
+                let mut cleaned: Vec<PathBuf> = own
+                    .iter()
                     .filter(|root| ready(root))
-                    .into_iter()
+                    .cloned()
                     .chain(failover.clone())
                     .collect();
                 cleaned.dedup();
@@ -97,7 +109,7 @@ impl Retention {
                     cleaned,
                     st.event_retention_since(&cam.id),
                 ));
-                if !ready(&root) {
+                if !own.iter().any(|root| ready(root)) {
                     continue;
                 }
                 if let Some(path) = cam.recording.local.storage_path.as_deref() {

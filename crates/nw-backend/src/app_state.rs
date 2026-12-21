@@ -94,6 +94,18 @@ pub struct AppState {
     /// Recording locations whose cameras record to the failover folder
     /// (`recording::failover`); empty unless one is configured.
     pub failover: crate::recording::failover::Failover,
+    /// Where cameras recording to the recording folder record when there
+    /// are several recording drives (`recording::pool`); shared with the
+    /// segment writers.
+    pub placement: Arc<crate::recording::pool::Placement>,
+    /// The recording drives as the last periodic check found them.
+    pub pool_drives: Vec<crate::recording::pool::Drive>,
+    /// When the placement was last made: the local date and the drives
+    /// cameras could be placed on.
+    pool_planned: Option<(String, Vec<PathBuf>)>,
+    /// Recording drives that could not be used, with since when each has
+    /// worked again (`None`: it still does not).
+    pool_returning: HashMap<PathBuf, Option<Instant>>,
     /// Registry of per-camera renderer/decoder health counters, shared with
     /// active supervisors and read by the stats aggregator.
     pub stream_health: Arc<StreamHealthRegistry>,
@@ -173,7 +185,7 @@ impl AppState {
         )));
         crate::camera_tls::sync_all(config.cameras.iter().chain(&config.cameras_over_limit));
         let signing_key = crate::export::signing::key_path(&config_path);
-        Self {
+        let mut state = Self {
             config,
             config_path,
             hwaccel,
@@ -205,6 +217,10 @@ impl AppState {
             manual_recordings: None,
             archive: Arc::default(),
             failover: crate::recording::failover::Failover::default(),
+            placement: Arc::default(),
+            pool_drives: Vec::new(),
+            pool_planned: None,
+            pool_returning: HashMap::new(),
             stream_health: Arc::new(StreamHealthRegistry::new()),
             streams,
             headless: false,
@@ -228,7 +244,9 @@ impl AppState {
             snapshots,
             backup: Arc::default(),
             identities: Arc::default(),
-        }
+        };
+        state.sync_pool();
+        state
     }
 
     /// Install a consumer of decoded frames, before the cameras start.
@@ -271,9 +289,13 @@ impl AppState {
     /// folder, only while that location is really there. The camera's ingest
     /// is not restarted here.
     pub fn start_manual_recording(&mut self, cam: &CameraConfig) -> Result<PathBuf, String> {
-        let storage_dir = self.local_recording_output_dir(cam);
-        let root = self.camera_storage_root(cam);
-        let storage_dir = self.prepare_recording_dir(&root, &storage_dir)?;
+        let storage_dir = if own_folder(cam).is_some() {
+            let storage_dir = self.local_recording_output_dir(cam);
+            let root = self.camera_storage_root(cam);
+            self.prepare_recording_dir(&root, &storage_dir)?
+        } else {
+            self.prepare_pool_dir(cam)?
+        };
         self.recording.start(cam.id.clone(), storage_dir.clone());
         if let Some(path) = &self.manual_recordings {
             crate::recording::manual::remember(path, &cam.id);
@@ -325,6 +347,9 @@ impl AppState {
     pub fn restart_ingest(&mut self, cam: &CameraConfig) {
         // Its connections check `rtsps://` certificates as its settings say now.
         crate::camera_tls::sync(cam);
+        if !self.records_to_pool(cam) {
+            self.placement.forget(&cam.id);
+        }
         self.recording_intervals.observe(&cam.id, "", false, 0);
         if let Some(old) = self.ingest.remove(&cam.id) {
             let _ = old.stop_tx.send(true);
@@ -337,9 +362,7 @@ impl AppState {
         // Global setting: automatically enable local recording for every camera.
         // Manual recording sessions take precedence and are preserved.
         if self.config.recording.local_all_cameras && !self.recording.wants_recording(&cam.id) {
-            let storage_dir = self.global_recording_output_dir(cam);
-            let root = self.global_storage_root();
-            match self.prepare_recording_dir(&root, &storage_dir) {
+            match self.prepare_pool_dir(cam) {
                 Ok(storage_dir) => self
                     .recording
                     .start_global_all_local(cam.id.clone(), storage_dir),
@@ -415,6 +438,8 @@ impl AppState {
         {
             self.spawn_view(cam);
         }
+        self.placement.started(&cam.id, recording_path.as_deref());
+        ingest = ingest.with_placement(Arc::clone(&self.placement));
         if let Some(storage_path) = recording_path {
             if crate::pipeline::builder::recording_supported(&cam.url)
                 || self.streams.encodes_capture(cam)
@@ -1230,8 +1255,10 @@ impl AppState {
             }
         }
         let failover = self.failover_change(value, archive.as_ref())?;
+        let extra_drives = self.extra_drives_change(value, archive.as_ref())?;
         let local_all_before = self.config.recording.local_all_cameras;
         let storage_before = self.config.recording.storage_path.clone();
+        let pool_before = self.pool_roots();
         if let Some(s) = value.at("site_name").as_str() {
             self.config.site_name = s.to_owned();
         }
@@ -1305,6 +1332,9 @@ impl AppState {
             if let Some(s) = rec.at("storage_path").as_str() {
                 self.config.recording.storage_path = s.to_owned();
             }
+            if let Some(extra) = extra_drives {
+                self.config.recording.extra_storage_paths = extra;
+            }
             if let Some(v) = rec.at("segment_minutes").as_u64() {
                 self.config.recording.segment_minutes = v as u32;
             }
@@ -1356,8 +1386,37 @@ impl AppState {
         if let Some(failover) = failover {
             restart.extend(self.set_failover(failover));
         }
+        let pool_after = self.pool_roots();
+        if pool_after != pool_before {
+            // Cameras whose files go to a drive no longer in use.
+            for cam in &cams {
+                if self
+                    .placement
+                    .writing(&cam.id)
+                    .is_some_and(|root| !pool_after.contains(&root))
+                {
+                    restart.insert(cam.id.clone());
+                }
+            }
+            self.sync_pool();
+            for root in pool_before.iter().filter(|root| !pool_after.contains(root)) {
+                tracing::info!(storage = %root.display(), "Recording drive no longer used; its recordings stay where they are");
+            }
+        }
+        // Recordings on a drive no longer in use continue on the others.
+        let mut left: Vec<PathBuf> = pool_before
+            .iter()
+            .filter(|root| !pool_after.contains(root))
+            .cloned()
+            .collect();
         if storage_before != self.config.recording.storage_path {
-            restart.extend(self.move_recordings(&expand_user_path(&storage_before)));
+            let old = expand_user_path(&storage_before);
+            if !left.contains(&old) && !pool_after.contains(&old) {
+                left.push(old);
+            }
+        }
+        for root in left {
+            restart.extend(self.move_recordings(&root));
         }
         if local_all_before != local_all_after {
             if !local_all_after {
@@ -1372,6 +1431,92 @@ impl AppState {
         }
 
         self.save_config()
+    }
+
+    /// The extra recording drives a `config.set` asks for
+    /// (`recording.extra_storage_paths`, `recording::pool`): `None` when it
+    /// does not change them. Each must be a full path, and none may overlap
+    /// the recording folder, another drive, the failover folder or the
+    /// archive, and one that is new must be there and writable.
+    fn extra_drives_change(
+        &mut self,
+        value: &serde_json::Value,
+        archive: Option<&crate::config::ArchiveConfig>,
+    ) -> anyhow::Result<Option<Vec<String>>> {
+        let Some(list) = value.at("recording").get("extra_storage_paths") else {
+            return Ok(None);
+        };
+        let Some(items) = list.as_array() else {
+            anyhow::bail!("the extra recording drives must be a list of folders");
+        };
+        let storage_path = value
+            .at("recording")
+            .at("storage_path")
+            .as_str()
+            .unwrap_or(&self.config.recording.storage_path);
+        let mut roots = vec![expand_user_path(storage_path)];
+        let mut extra = Vec::new();
+        for item in items {
+            let Some(raw) = item.as_str().map(str::trim).filter(|raw| !raw.is_empty()) else {
+                anyhow::bail!("each extra recording drive must be a folder");
+            };
+            let root = expand_user_path(raw);
+            if !root.is_absolute() {
+                anyhow::bail!("the recording drive {raw} must be a full path");
+            }
+            if let Some(known) = roots
+                .iter()
+                .find(|known| crate::recording::failover::overlaps(known, &root))
+            {
+                anyhow::bail!(
+                    "the recording drive {} overlaps the recording folder {}",
+                    root.display(),
+                    known.display()
+                );
+            }
+            roots.push(root);
+            extra.push(raw.to_owned());
+        }
+        if extra == self.config.recording.extra_storage_paths
+            && storage_path == self.config.recording.storage_path
+        {
+            return Ok(None);
+        }
+        let archive = archive.unwrap_or(&self.config.recording.archive);
+        if archive.enabled && !archive.path.trim().is_empty() {
+            if let Some(reason) =
+                crate::recording::archive::overlap(&expand_user_path(&archive.path), &roots)
+            {
+                anyhow::bail!("{reason}");
+            }
+        }
+        let failover = value
+            .at("recording")
+            .get("failover_path")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| self.config.recording.failover_path.clone())
+            .filter(|path| !path.trim().is_empty());
+        if let Some(failover) = failover {
+            let failover = expand_user_path(&failover);
+            if let Some(root) = roots
+                .iter()
+                .find(|root| crate::recording::failover::overlaps(&failover, root))
+            {
+                anyhow::bail!(
+                    "the failover folder must be outside the recording drive {}",
+                    root.display()
+                );
+            }
+        }
+        // A drive added now must be usable now: it gets its marker, so an
+        // empty mount point is never taken for it later.
+        let known = self.pool_roots();
+        for root in roots.iter().skip(1).filter(|root| !known.contains(root)) {
+            self.check_storage_now(root)
+                .map_err(|reason| anyhow::anyhow!("cannot use the recording drive: {reason}"))?;
+        }
+        Ok(Some(extra))
     }
 
     /// The failover folder a `config.set` asks for (`recording.failover_path`;
@@ -1446,9 +1591,14 @@ impl AppState {
                     .is_some_and(|path| path.starts_with(old))
             });
             if in_old {
-                let main = self.main_root_of(&cam);
-                let dir = main.join(&cam.id).join(current_local_date_stamp());
-                match self.prepare_recording_dir(&main, &dir) {
+                let prepared = if self.records_to_pool(&cam) {
+                    self.prepare_pool_dir(&cam)
+                } else {
+                    let main = self.main_root_of(&cam);
+                    let dir = main.join(&cam.id).join(current_local_date_stamp());
+                    self.prepare_recording_dir(&main, &dir)
+                };
+                match prepared {
                     Ok(to) => {
                         if let Some(old) = &old {
                             self.recording.relocate(&cam.id, old, to);
@@ -1484,9 +1634,7 @@ impl AppState {
             if cam.recording.local.storage_path.is_some() || !in_old_base {
                 continue;
             }
-            let to = self.global_recording_output_dir(&cam);
-            let root = self.global_storage_root();
-            let to = match self.prepare_recording_dir(&root, &to) {
+            let to = match self.prepare_pool_dir(&cam) {
                 Ok(to) => to,
                 Err(reason) => {
                     tracing::warn!(
@@ -1545,14 +1693,303 @@ impl AppState {
     /// The recording location a recording folder of `cam` lies in (the
     /// failover folder for one in it).
     pub(crate) fn storage_root_of(&self, cam: &CameraConfig, path: &Path) -> PathBuf {
-        let own = self.camera_storage_root(cam);
-        if path.starts_with(&own) {
-            return own;
+        if let Some(own) = own_folder(cam).map(expand_user_path) {
+            if path.starts_with(&own) {
+                return own;
+            }
+        }
+        if let Some(root) = crate::recording::pool::root_of(&self.pool_roots(), path) {
+            return root.clone();
         }
         match self.failover_root() {
             Some(failover) if path.starts_with(&failover) => failover,
             _ => self.global_storage_root(),
         }
+    }
+
+    /// The recording drives (`recording::pool`): the recording folder first,
+    /// then `recording.extra_storage_paths` (blank ones, repeats and ones
+    /// inside another left out). One entry: a single drive, as before.
+    pub fn pool_roots(&self) -> Vec<PathBuf> {
+        pool_roots_of(&self.config.recording)
+    }
+
+    /// Tell the segment writers about the recording drives (they changed).
+    pub fn sync_pool(&mut self) {
+        let pool = self.pool_roots();
+        self.pool_drives.retain(|drive| pool.contains(&drive.root));
+        self.pool_returning.retain(|root, _| pool.contains(root));
+        self.placement.set_pool(pool);
+        self.pool_planned = None;
+    }
+
+    /// Whether `cam` records to the recording folder, and so to the pool:
+    /// it has no folder of its own, or records as one of all cameras.
+    pub fn records_to_pool(&self, cam: &CameraConfig) -> bool {
+        own_folder(cam).is_none() || self.recording.records_as_one_of_all(&cam.id)
+    }
+
+    /// Whether the pool drive `root` can be recorded to now (cached results
+    /// only): its marker is there, it can be written and it is not full.
+    pub fn pool_drive_usable(&self, root: &Path) -> bool {
+        self.storage.is_ready(root)
+            && !self
+                .pool_drives
+                .iter()
+                .any(|drive| drive.root == root && (drive.full() || drive.problem.is_some()))
+    }
+
+    /// Whether a recording drive other than `root` can be recorded to.
+    pub fn other_drive_usable(&self, root: &Path) -> bool {
+        let pool = self.pool_roots();
+        pool.len() > 1
+            && pool
+                .iter()
+                .any(|other| other != root && self.pool_drive_usable(other))
+    }
+
+    /// Recording drives that are there but cannot be written, with why (one
+    /// that is missing is the storage guard's to report).
+    pub fn pool_problems(&self) -> Vec<(PathBuf, String)> {
+        self.pool_drives
+            .iter()
+            .filter(|drive| self.storage.is_ready(&drive.root))
+            .filter_map(|drive| Some((drive.root.clone(), drive.problem.clone()?)))
+            .collect()
+    }
+
+    /// The drives beside the recording folder without a remembered marker
+    /// (written into the config file by hand): not recorded to until the
+    /// periodic check has found and marked them.
+    fn unclaimed_drives(&self) -> HashSet<PathBuf> {
+        let ids = &self.config.recording.storage_ids;
+        self.pool_roots()
+            .into_iter()
+            .skip(1)
+            .filter(|root| !ids.contains_key(root.to_string_lossy().as_ref()))
+            .collect()
+    }
+
+    /// The pool drives to try for `cam`, best first: its place, then the
+    /// others that are usable, emptiest (relative to its size) first.
+    fn pool_order(&self, cam: &CameraConfig) -> Vec<PathBuf> {
+        let pool = self.pool_roots();
+        let mut order: Vec<PathBuf> = self
+            .placement
+            .assigned(&cam.id)
+            .filter(|root| pool.contains(root))
+            .into_iter()
+            .collect();
+        let used = |root: &Path| {
+            self.pool_drives
+                .iter()
+                .find(|drive| drive.root == root)
+                .and_then(|drive| drive.space)
+                .map_or(0, |(total, available)| {
+                    total.saturating_sub(available).saturating_mul(1000) / total.max(1)
+                })
+        };
+        let mut rest: Vec<PathBuf> = pool
+            .into_iter()
+            .filter(|root| !order.contains(root))
+            .collect();
+        // One that just came back is the last choice.
+        rest.sort_by_key(|root| (self.pool_returning.contains_key(root), used(root)));
+        order.extend(rest);
+        let unclaimed = self.unclaimed_drives();
+        order.retain(|root| self.pool_drive_usable(root) && !unclaimed.contains(root));
+        order
+    }
+
+    /// Create today's recording folder for `cam` on the pool and return it:
+    /// on its place, else another usable drive; with none (or one drive),
+    /// the recording folder with its failover, as with one drive.
+    pub fn prepare_pool_dir(&mut self, cam: &CameraConfig) -> Result<PathBuf, String> {
+        let pool = self.pool_roots();
+        let day = current_local_date_stamp();
+        if pool.len() > 1 {
+            for root in self.pool_order(cam) {
+                let dir = root.join(&cam.id).join(&day);
+                match self.prepare_dir_in(&root, &dir) {
+                    Ok(()) => {
+                        self.placement.assign(&cam.id, &root);
+                        return Ok(dir);
+                    }
+                    Err(reason) => {
+                        tracing::debug!(cam_id = %cam.id, storage = %root.display(), reason = %reason, "Recording drive not used");
+                    }
+                }
+            }
+        }
+        let primary = self.global_storage_root();
+        let dir = primary.join(&cam.id).join(&day);
+        self.prepare_recording_dir(&primary, &dir)
+    }
+
+    /// A pool recording under way on a drive it should leave (missing, full,
+    /// or placed elsewhere), or in the failover folder while a drive can be
+    /// used, is pointed at its drive. Its writer follows at its next
+    /// segment anyway; this is for a recording that (re)starts.
+    fn route_pool_recording(&mut self, cam: &CameraConfig, path: &Path) {
+        let pool = self.pool_roots();
+        let from = match crate::recording::pool::root_of(&pool, path) {
+            Some(root) => root.clone(),
+            None => match self.failover_root() {
+                Some(failover) if path.starts_with(&failover) => failover,
+                // A folder outside the pool (a camera's own folder) stays.
+                _ => return,
+            },
+        };
+        let assigned = self.placement.assigned(&cam.id);
+        let stays = pool.contains(&from)
+            && self.pool_drive_usable(&from)
+            && assigned
+                .as_ref()
+                .is_none_or(|to| *to == from || !self.pool_drive_usable(to));
+        if stays {
+            return;
+        }
+        match self.prepare_pool_dir(cam) {
+            Ok(target) if !target.starts_with(&from) => {
+                if self.recording.relocate(&cam.id, &from, target.clone()) {
+                    tracing::info!(cam_id = %cam.id, to = %target.display(), "Recording continues on another recording drive");
+                }
+            }
+            Ok(_) => {}
+            Err(reason) => {
+                tracing::debug!(cam_id = %cam.id, reason = %reason, "Recording not moved");
+            }
+        }
+    }
+
+    /// Whether `cam` can record automatically now (cached results): its own
+    /// location, or for a pool camera any usable pool drive or the
+    /// recording folder (with its failover).
+    fn automatic_location_ready(&self, cam: &CameraConfig) -> bool {
+        let root = self.automatic_storage_root(cam);
+        if root == self.global_storage_root() {
+            let pool = self.pool_roots();
+            if pool.len() > 1 && pool.iter().any(|root| self.pool_drive_usable(root)) {
+                return true;
+            }
+        }
+        self.location_ready(&root)
+    }
+
+    /// The location `cam` writes to now: the pool drive its segment writer
+    /// last used, else the location of its recording folder.
+    pub fn writing_root(&self, cam: &CameraConfig) -> Option<PathBuf> {
+        let path = self.recording.recording_storage_path(&cam.id)?;
+        Some(
+            self.placement
+                .writing(&cam.id)
+                .unwrap_or_else(|| self.storage_root_of(cam, path)),
+        )
+    }
+
+    /// What the periodic pool check needs (`storage_guard::watch`): the
+    /// drives, the pool cameras, the threshold, whether a new plan is due
+    /// whatever the drives say, and the drives usable at the last plan.
+    pub fn pool_check(&self) -> Option<PoolCheck> {
+        let pool = self.pool_roots();
+        if pool.len() < 2 {
+            return None;
+        }
+        let cameras: Vec<String> = self
+            .config
+            .cameras
+            .iter()
+            .filter(|cam| self.records_to_pool(cam))
+            .map(|cam| cam.id.clone())
+            .collect();
+        let assigned = self.placement.assignments();
+        let today = current_local_date_stamp();
+        let (due, usable_before) = match &self.pool_planned {
+            Some((day, usable)) => (
+                *day != today || cameras.iter().any(|id| !assigned.contains_key(id)),
+                usable.clone(),
+            ),
+            None => (true, Vec::new()),
+        };
+        Some(PoolCheck {
+            pool,
+            cameras,
+            threshold_percent: self.config.recording.disk_threshold_percent,
+            due,
+            usable_before,
+            current: assigned,
+            returning: self.pool_returning.keys().cloned().collect(),
+            unclaimed: self.unclaimed_drives(),
+            today,
+            db: Arc::clone(&self.db),
+        })
+    }
+
+    /// Apply a pool check's result: the drives as found, and a new plan
+    /// when one was made. Returns the drives that can no longer be written
+    /// although they are there (cameras recording to them must restart; a
+    /// missing one is the storage guard's), and whether a drive can be used
+    /// that could not (cameras waiting for one may record).
+    pub fn apply_pool_check(&mut self, result: PoolCheckResult) -> (Vec<PathBuf>, bool) {
+        // The drives changed meanwhile: the next check starts again.
+        if result.pool != self.pool_roots() {
+            return (Vec::new(), false);
+        }
+        if !result.claimed.is_empty() {
+            for (root, id) in result.claimed {
+                tracing::info!(storage = %root.display(), "Recording location marked");
+                self.config
+                    .recording
+                    .storage_ids
+                    .entry(root.to_string_lossy().into_owned())
+                    .or_insert(id);
+            }
+            if let Err(error) = self.save_config() {
+                tracing::warn!(%error, "Cannot save the recording drives' ids");
+            }
+        }
+        let now = Instant::now();
+        let (mut lost, mut found) = (Vec::new(), false);
+        for drive in &result.drives {
+            let root = &drive.root;
+            let before = self.pool_drives.iter().find(|known| known.root == *root);
+            let failed = !drive.ready || drive.problem.is_some();
+            if let Some(reason) = &drive.problem {
+                if before.is_none_or(|known| known.problem.is_none()) {
+                    tracing::warn!(storage = %root.display(), reason = %reason, "Recording drive cannot be written; its cameras record on the others");
+                    lost.push(root.clone());
+                }
+            }
+            if before.is_none_or(|known| !known.usable()) && drive.usable() {
+                found = true;
+            }
+            if failed {
+                self.pool_returning.insert(root.clone(), None);
+            } else if let Some(since) = self.pool_returning.get_mut(root) {
+                let since = *since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= crate::recording::failover::RETURN_AFTER
+                {
+                    self.pool_returning.remove(root);
+                }
+            }
+        }
+        self.pool_drives = result.drives;
+        if let Some(plan) = result.plan {
+            let before = self.placement.assignments();
+            let moved = plan
+                .iter()
+                .filter(|(id, root)| before.get(*id) != Some(*root))
+                .count();
+            self.placement.set_plan(plan);
+            if moved > 0 {
+                tracing::info!(
+                    cameras = moved,
+                    "Recording drives: cameras placed anew (each moves at its next segment)"
+                );
+            }
+            self.pool_planned = Some((result.today, result.usable));
+        }
+        (lost, found)
     }
 
     /// The failover folder (`recording.failover_path`, `crate::recording::failover`),
@@ -1582,6 +2019,7 @@ impl AppState {
     ) -> Option<String> {
         let mut roots =
             vec![storage_path.map_or_else(|| self.global_storage_root(), expand_user_path)];
+        roots.extend(self.pool_roots().into_iter().skip(1));
         roots.extend(self.config.cameras.iter().filter_map(|cam| {
             cam.recording
                 .local
@@ -1637,6 +2075,12 @@ impl AppState {
     /// location's failover (it failed over, or came back since it started)
     /// is pointed at the right folder. Nothing when failover is off.
     fn route_recording(&mut self, cam: &CameraConfig) {
+        if self.records_to_pool(cam) && self.pool_roots().len() > 1 {
+            if let Some(path) = self.recording.recording_storage_path(&cam.id).cloned() {
+                self.route_pool_recording(cam, &path);
+            }
+            return;
+        }
         let Some(failover) = self.failover_root() else {
             return;
         };
@@ -1841,7 +2285,7 @@ impl AppState {
             // recorded to: no restart loop while it stays missing.
             let wanted = enabled
                 && mode != nw_core::camera::RecordingMode::Off
-                && self.location_ready(&self.automatic_storage_root(&cam));
+                && self.automatic_location_ready(&cam);
             if wanted != self.recording.wants_recording(&cam.id) {
                 if !wanted {
                     self.recording.pause_automatic(&cam.id);
@@ -1914,9 +2358,7 @@ impl AppState {
         if !cam.recording.local.enabled {
             self.recording.stop_configured_local(&cam.id);
             if self.config.recording.local_all_cameras && !self.recording.wants_recording(&cam.id) {
-                let storage_dir = self.global_recording_output_dir(cam);
-                let root = self.global_storage_root();
-                match self.prepare_recording_dir(&root, &storage_dir) {
+                match self.prepare_pool_dir(cam) {
                     Ok(storage_dir) => self
                         .recording
                         .start_global_all_local(cam.id.clone(), storage_dir),
@@ -1929,9 +2371,14 @@ impl AppState {
             return;
         }
 
-        let storage_dir = self.local_recording_output_dir(cam);
-        let root = self.camera_storage_root(cam);
-        match self.prepare_recording_dir(&root, &storage_dir) {
+        let prepared = if own_folder(cam).is_some() {
+            let storage_dir = self.local_recording_output_dir(cam);
+            let root = self.camera_storage_root(cam);
+            self.prepare_recording_dir(&root, &storage_dir)
+        } else {
+            self.prepare_pool_dir(cam)
+        };
+        match prepared {
             Ok(storage_dir) => self
                 .recording
                 .start_configured_local(cam.id.clone(), storage_dir),
@@ -2050,6 +2497,232 @@ fn install_local_assignment(
             Err(error) => return Err(error),
         }
     }
+}
+
+/// A camera's own recording folder (`recording.local.storage_path`), when set.
+pub(crate) fn own_folder(cam: &CameraConfig) -> Option<&str> {
+    cam.recording
+        .local
+        .storage_path
+        .as_deref()
+        .filter(|path| !path.trim().is_empty())
+}
+
+/// The recording drives of a recording configuration (`AppState::pool_roots`).
+pub fn pool_roots_of(recording: &crate::config::RecordingGlobalConfig) -> Vec<PathBuf> {
+    let mut roots = vec![expand_user_path(&recording.storage_path)];
+    for raw in &recording.extra_storage_paths {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let root = expand_user_path(raw);
+        if roots
+            .iter()
+            .any(|known| crate::recording::failover::overlaps(known, &root))
+        {
+            continue;
+        }
+        roots.push(root);
+    }
+    roots
+}
+
+/// The input of a periodic pool check (`AppState::pool_check`).
+pub struct PoolCheck {
+    pub pool: Vec<PathBuf>,
+    pub cameras: Vec<String>,
+    pub threshold_percent: u8,
+    pub due: bool,
+    pub usable_before: Vec<PathBuf>,
+    pub current: HashMap<String, PathBuf>,
+    /// Drives that could not be used and are not back for good yet.
+    pub returning: HashSet<PathBuf>,
+    /// Drives without a remembered marker: written into the config file by
+    /// hand, never recorded to. They get one here (else no segment writer
+    /// would go there), the folder existing.
+    pub unclaimed: HashSet<PathBuf>,
+    pub today: String,
+    pub db: Arc<Mutex<rusqlite::Connection>>,
+}
+
+/// What a pool check found (`AppState::apply_pool_check`).
+pub struct PoolCheckResult {
+    pub pool: Vec<PathBuf>,
+    pub drives: Vec<crate::recording::pool::Drive>,
+    /// Drives that got (or had) their marker in this check, with its id.
+    pub claimed: Vec<(PathBuf, String)>,
+    pub usable: Vec<PathBuf>,
+    pub plan: Option<std::collections::BTreeMap<String, PathBuf>>,
+    pub today: String,
+}
+
+/// A recording drive's space, and why it cannot be written if so. One with
+/// no room for a test file is full, not broken.
+type Measured = (Option<(u64, u64)>, Option<String>);
+
+fn measure_drive(root: &Path) -> Result<Measured, String> {
+    use crate::recording::failover::{free_floor, write_test};
+    Ok(match write_test(root) {
+        Ok(space) => (space, None),
+        Err(reason) => match crate::storage_drives::space(&root.to_string_lossy()) {
+            Some((total, available)) if available < free_floor(total) => {
+                (Some((total, available)), None)
+            }
+            _ => (None, Some(reason)),
+        },
+    })
+}
+
+/// Give a drive named in the config file its marker. Unlike the recording
+/// folder's first use this never creates the folder: one that is not there
+/// is more likely an unplugged drive, and recording to a new folder in its
+/// place would fill the computer's own disk.
+fn claim_existing(root: &Path) -> Result<String, String> {
+    if !root.is_dir() {
+        return Err(format!("{} does not exist", root.display()));
+    }
+    crate::storage_guard::claim(root)
+}
+
+impl PoolCheck {
+    /// Measure the drives (blocking: each at most
+    /// `storage_guard::CHECK_TIMEOUT`) given whether each is ready, and plan
+    /// when due or when the usable drives changed.
+    pub fn run(
+        self,
+        ready: impl Fn(&Path) -> bool,
+        guard: &crate::storage_guard::StorageGuard,
+    ) -> PoolCheckResult {
+        use crate::recording::pool::Drive;
+        let mut claimed = Vec::new();
+        let mut drives: Vec<Drive> = self
+            .pool
+            .iter()
+            .map(|root| {
+                let ready = ready(root);
+                // Being there is not enough: a failing drive often turns
+                // read-only, with its marker still readable.
+                let (space, problem) = if ready {
+                    // Everything that touches the drive has the time limit:
+                    // one that hangs must not stop the check of the others.
+                    let unclaimed = self.unclaimed.contains(root);
+                    let measured = crate::storage_guard::bounded_run(root, guard, move |root| {
+                        let id = unclaimed.then(|| claim_existing(root)).transpose()?;
+                        Ok((id, measure_drive(root)?))
+                    });
+                    match measured {
+                        Ok((id, measured)) => {
+                            claimed.extend(id.map(|id| (root.clone(), id)));
+                            measured
+                        }
+                        Err(reason) => (None, Some(reason)),
+                    }
+                } else {
+                    (None, None)
+                };
+                Drive {
+                    root: root.clone(),
+                    ready,
+                    problem,
+                    settling: self.returning.contains(root),
+                    space,
+                    recorded_bytes: 0,
+                    recent_bytes: 0,
+                }
+            })
+            .collect();
+        let usable: Vec<PathBuf> = crate::recording::pool::candidates(&drives)
+            .into_iter()
+            .map(|drive| drive.root.clone())
+            .collect();
+        let plan = (self.due || usable != self.usable_before).then(|| {
+            let now_ms = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+            let recent_since = now_ms - crate::recording::pool::RECENT_DAYS * 86_400_000;
+            let rates = match self.db.lock() {
+                Ok(conn) => {
+                    for drive in &mut drives {
+                        let (recorded, recent) =
+                            indexed_bytes_under(&conn, &drive.root, recent_since);
+                        drive.recorded_bytes = recorded;
+                        drive.recent_bytes = recent;
+                    }
+                    camera_bytes_per_day(&conn, now_ms)
+                }
+                Err(_) => HashMap::new(),
+            };
+            let cameras: Vec<(String, Option<u64>)> = self
+                .cameras
+                .iter()
+                .map(|id| (id.clone(), rates.get(id).copied()))
+                .collect();
+            crate::recording::pool::plan(&drives, self.threshold_percent, &cameras, &self.current)
+        });
+        PoolCheckResult {
+            pool: self.pool,
+            drives,
+            claimed,
+            usable,
+            plan,
+            today: self.today,
+        }
+    }
+}
+
+/// Bytes of indexed recordings under `root`: all, and those started since
+/// `since_ms`. Reads the path index (a range of paths, not a scan).
+fn indexed_bytes_under(conn: &rusqlite::Connection, root: &Path, since_ms: i64) -> (u64, u64) {
+    let separator = std::path::MAIN_SEPARATOR;
+    let base = root.to_string_lossy();
+    let base = base.trim_end_matches(separator);
+    let low = format!("{base}{separator}");
+    let high = format!("{base}{}", char::from(separator as u8 + 1));
+    conn.query_row(
+        "SELECT COALESCE(SUM(size_bytes), 0), \
+                COALESCE(SUM(CASE WHEN start_ts >= ?3 THEN size_bytes ELSE 0 END), 0) \
+         FROM segments WHERE path >= ?1 AND path < ?2 AND local_deleted = 0",
+        rusqlite::params![low, high, since_ms],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    )
+    .map(|(all, recent)| (all.max(0) as u64, recent.max(0) as u64))
+    .unwrap_or((0, 0))
+}
+
+/// The bytes each camera records a day, from its last day of footage. A
+/// camera that started less than a day ago is scaled up to a whole one:
+/// counted as it is, one that has recorded for a minute would look idle and
+/// the drives would be shared out wrongly until the next plan at midnight.
+fn camera_bytes_per_day(conn: &rusqlite::Connection, now_ms: i64) -> HashMap<String, u64> {
+    const DAY_MS: i64 = 86_400_000;
+    // One short clip is no measure of a day of a camera recording events.
+    const LEAST_MS: i64 = 600_000;
+    let Ok(mut statement) = conn.prepare(
+        "SELECT camera_id, COALESCE(SUM(size_bytes), 0), \
+                (SELECT MIN(first.start_ts) FROM segments first \
+                 WHERE first.camera_id = segments.camera_id) \
+         FROM segments \
+         WHERE start_ts >= ?1 AND local_deleted = 0 GROUP BY camera_id",
+    ) else {
+        return HashMap::new();
+    };
+    statement
+        .query_map(rusqlite::params![now_ms - DAY_MS], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?.max(0),
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .map(|rows| {
+            rows.filter_map(Result::ok)
+                .map(|(id, bytes, first)| {
+                    let seen = now_ms.saturating_sub(first).clamp(LEAST_MS, DAY_MS);
+                    let day = i128::from(bytes) * i128::from(DAY_MS) / i128::from(seen);
+                    (id, u64::try_from(day).unwrap_or(u64::MAX))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn expand_user_path(path: &str) -> PathBuf {
@@ -3091,3 +3764,7 @@ mod recording_qualification;
 #[cfg(test)]
 #[path = "recording/failover_tests.rs"]
 mod failover_tests;
+
+#[cfg(test)]
+#[path = "recording/pool_tests.rs"]
+mod pool_tests;

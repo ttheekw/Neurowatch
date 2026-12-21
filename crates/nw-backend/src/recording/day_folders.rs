@@ -18,7 +18,8 @@ const LEFT_ALONE_DAYS: i64 = 2;
 /// recordings fall back to included.
 fn locations(state: &AppState) -> Vec<PathBuf> {
     let recording = &state.config.recording;
-    let mut roots = vec![expand_user_path(&recording.storage_path)];
+    // Every recording drive (`recording::pool`).
+    let mut roots = state.pool_roots();
     roots.extend(
         state
             .config

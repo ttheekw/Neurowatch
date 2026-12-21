@@ -734,6 +734,14 @@ impl PlaybackHandler {
                 // dormant custom setting cannot hide global recordings.
                 camera_roots
                     .push(expand_user_path(&st.config.recording.storage_path).join(camera_id));
+                // The other recording drives (`recording::pool`), while there.
+                camera_roots.extend(
+                    st.pool_roots()
+                        .into_iter()
+                        .skip(1)
+                        .filter(|root| st.storage.is_ready(root))
+                        .map(|root| root.join(camera_id)),
+                );
                 if let Some(raw_path) = cam.recording.local.storage_path.as_deref() {
                     let custom_root = expand_user_path(raw_path).join(camera_id);
                     if !camera_roots.contains(&custom_root) {

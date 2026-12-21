@@ -71,6 +71,8 @@ sequenceDiagram
 
 Settings → Video Wall chooses a family or Automatic. Automatic tries VA-API, then NVDEC, then Direct3D 11, then V4L2, and uses the first that works. A change of family restarts the service, because the choice applies to the whole process.
 
+> **Not done or not measured: H.265 on a Raspberry Pi.** On a Raspberry Pi 4 or 5, H.265 is decoded on the CPU: the release packages do not carry GStreamer's stateless V4L2 decoders (`v4l2slh265dec`) yet. Diagnostics says so and names the cameras while the recorder decodes any. An H.264 stream for the video wall avoids most of that work, and recording never decodes.
+
 <a id="ranking"></a>
 ## Choosing by rank, not by pipeline string
 

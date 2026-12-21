@@ -8,6 +8,7 @@ is saved). Drives smaller than the recommended size are hidden unless asked.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -30,6 +31,7 @@ from neurowatch.models.storage import (
     format_bytes,
     kind_label,
     normalized_path,
+    same_folder,
 )
 from neurowatch.theme import (
     apply_dialog_theme,
@@ -115,22 +117,37 @@ class _DriveRow(QFrame):
 
 
 class DrivePickerDialog(QDialog):
-    """Pick the drive recordings go to, from a ``storage.list`` scan."""
+    """Pick the drive recordings go to, from a ``storage.list`` scan. With
+    ``adding_to`` (the recording drives so far), pick another one to add."""
 
-    def __init__(self, scan: StorageScan, pending_path: str, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        scan: StorageScan,
+        pending_path: str,
+        parent: QWidget | None = None,
+        *,
+        adding_to: Sequence[str] | None = None,
+    ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Recording Drive")
+        self._adding_to = adding_to
+        self.setWindowTitle("Recording Drive" if adding_to is None else "Add Recording Drive")
         self.setMinimumWidth(520)
         apply_dialog_theme(self)
         self._scan = scan
         self._pending_path = pending_path
         self._chosen: Drive | None = None
 
-        layout = install_dialog_chrome(self, "Recording drive")
+        layout = install_dialog_chrome(
+            self, "Recording drive" if adding_to is None else "Add recording drive"
+        )
         intro = QLabel(
             f"Now recording to {scan.storage_path}. Each drive shows the folder it "
             "records to; a choice applies when you save Settings, and recordings made "
             "so far stay where they are."
+            if adding_to is None
+            else "Cameras are spread over your recording drives so they fill evenly. The "
+            "drive is added when you save Settings; recordings made so far stay where "
+            "they are."
         )
         intro.setObjectName("dialogSubtitle")
         intro.setWordWrap(True)
@@ -179,12 +196,21 @@ class DrivePickerDialog(QDialog):
         pending = normalized_path(self._pending_path)
         drives = self.visible_drives()
         for drive in drives:
-            row = _DriveRow(
-                drive,
-                in_use=drive.selected,
-                pending=normalized_path(self._scan.folder_on(drive)) == pending,
-                folder=self._scan.folder_on(drive),
-            )
+            folder = self._scan.folder_on(drive)
+            if self._adding_to is None:
+                row = _DriveRow(
+                    drive,
+                    in_use=drive.selected,
+                    pending=normalized_path(folder) == pending,
+                    folder=folder,
+                )
+            else:
+                # A drive already recorded to (in whatever folder) adds no space.
+                used = same_folder(folder, self._adding_to) or any(
+                    self._scan.drive_of(path) == drive for path in self._adding_to
+                )
+                row = _DriveRow(drive, in_use=used, pending=used, folder=folder)
+                row.button.setText("Added" if used else "Add this drive")
             row.chosen.connect(self._choose)
             self._rows.addWidget(row)
         hidden = len(self._scan.drives) - len(drives)

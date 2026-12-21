@@ -34,6 +34,15 @@ The checks run on their own thread with a 3-second limit, one at a time per loca
 
 > **Why.** An unmounted network share or USB drive leaves an empty folder on the computer's own disk. Recording into it would fill the system disk without anyone noticing. A hung NFS mount must not hang the recorder either, hence the time limit.
 
+<a id="recording-drives"></a>
+## Several recording drives
+
+Beside the recording folder, a recorder can record to more drives (`recording.extra_storage_paths`, empty by default). Cameras are spread over all of them so they fill evenly: the busiest camera is placed first, each on the drive with the lowest share of its own space used, counting what the recording index says is there and what the camera is expected to add that day. Two equal drives fill at the same pace, a drive twice the size takes twice as much, a new empty drive catches up, and a drive that also holds other files gets less. The plan is made when the recorder starts, at midnight, and when a drive is added, removed, lost or back. A camera with its own recording folder is left out.
+
+A camera changes drive when its next file starts, so nothing is cut. If a drive goes missing or can no longer be written, the recorder notices within 30 seconds, moves its cameras to the other drives and reports one storage-missing event that says recording continues there; the few seconds that were being written are lost. The drive gets cameras again once it has worked for two minutes. Cleanup runs on each drive by itself. Taking a drive off the list leaves its recordings in place: they still play, but they are no longer cleaned up. Nothing is copied between the drives, so this adds space, not a second copy.
+
+The failover folder below is used only when none of the recording drives can be.
+
 <a id="failover"></a>
 ## The failover folder
 

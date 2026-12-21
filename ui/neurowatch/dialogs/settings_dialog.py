@@ -58,6 +58,7 @@ from neurowatch.models.recording_failover import (
     failover_path,
     supports_failover,
 )
+from neurowatch.models.storage import extra_drives, same_folder, supports_drives
 from neurowatch.models.video_decoder import (
     DecoderStatus,
     decoder_choices,
@@ -500,6 +501,7 @@ class SettingsDialog(QDialog):
         rec_form.addRow("Drive:", drive_row)
         rec_form.setRowVisible(drive_row, self._endpoint is not None)
         self._rec_storage.textChanged.connect(self._update_drive_label)
+        self._build_drives(rec_form)
         self._build_failover(rec_form)
 
         # Segment length and pre-buffer are not offered (2026-11-15): the defaults suit everyone,
@@ -1223,6 +1225,117 @@ class SettingsDialog(QDialog):
         return box
 
     # ------------------------------------------------------------------
+    # More recording drives
+    # ------------------------------------------------------------------
+
+    def _build_drives(self, form: QFormLayout) -> None:
+        """More drives beside the storage path: cameras are spread over all of
+        them. Left out for a recorder that records to one drive only."""
+        self._has_drives_setting = supports_drives(self._config)
+        self._extra_drives = extra_drives(self._config)
+        box = QWidget()
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        self._drives_rows = QVBoxLayout()
+        self._drives_rows.setSpacing(6)
+        layout.addLayout(self._drives_rows)
+        buttons = QHBoxLayout()
+        buttons.setSpacing(6)
+        self._add_drive_btn = QPushButton("Add Drive…")
+        self._add_drive_btn.setAccessibleName("Add another recording drive")
+        self._add_drive_btn.setEnabled(False)
+        set_button_variant(self._add_drive_btn, "secondary")
+        self._add_drive_btn.clicked.connect(self._add_drive)
+        buttons.addWidget(self._add_drive_btn)
+        self._add_folder_btn = QPushButton("Add Folder…")
+        self._add_folder_btn.setAccessibleName("Add a folder on another drive")
+        set_button_variant(self._add_folder_btn, "secondary")
+        self._add_folder_btn.clicked.connect(self._add_drive_folder)
+        buttons.addWidget(self._add_folder_btn)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+        hint = QLabel(
+            "Cameras are spread over the storage path and these drives so they fill evenly,"
+            " a bigger drive taking more. If one cannot be used, its cameras record on the"
+            " others and an event says so. Recordings on a drive you remove stay there and"
+            " are no longer cleaned up."
+        )
+        hint.setWordWrap(True)
+        set_label_role(hint, "hint")
+        layout.addWidget(hint)
+        form.addRow("More Drives:", box)
+        form.setRowVisible(box, self._has_drives_setting)
+        self._fill_drives()
+
+    def _fill_drives(self) -> None:
+        while self._drives_rows.count():
+            item = self._drives_rows.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+        for path in self._extra_drives:
+            self._drives_rows.addWidget(self._drive_row(path))
+
+    def _drive_row(self, path: str) -> QWidget:
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        text = QVBoxLayout()
+        text.setSpacing(2)
+        name = QLabel(path)
+        name.setWordWrap(True)
+        name.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        text.addWidget(name)
+        in_use = self._scan.pool_drive(path) if self._scan is not None else None
+        if in_use is not None:
+            state = QLabel(in_use.describe())
+            tones = {"missing": "error", "full": "warning"}
+            set_status_tone(state, tones.get(in_use.state, "muted"))
+        else:
+            state = QLabel("Added when you save" if self._scan is not None else "")
+            set_label_role(state, "hint")
+        state.setWordWrap(True)
+        text.addWidget(state)
+        layout.addLayout(text, stretch=1)
+        remove = QPushButton("Remove")
+        remove.setAccessibleName(f"Stop recording to {path}")
+        set_button_variant(remove, "secondary")
+        remove.clicked.connect(lambda: self._remove_drive(path))
+        layout.addWidget(remove)
+        return row
+
+    def _recording_folders(self) -> list[str]:
+        """The storage path and the other drives, as edited so far."""
+        return [self._rec_storage.text().strip(), *self._extra_drives]
+
+    def _add_drive(self) -> None:
+        if self._scan is None:
+            return
+        picker = DrivePickerDialog(self._scan, "", self, adding_to=self._recording_folders())
+        if run_dialog(picker) != QDialog.DialogCode.Accepted:
+            return
+        drive = picker.chosen_drive()
+        if drive is not None:
+            self._use_drive_too(self._scan.folder_on(drive))
+
+    def _add_drive_folder(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, "Select a Folder on Another Drive")
+        if path:
+            self._use_drive_too(path)
+
+    def _use_drive_too(self, path: str) -> None:
+        if not same_folder(path, self._recording_folders()):
+            self._extra_drives.append(path)
+            self._fill_drives()
+
+    def _remove_drive(self, path: str) -> None:
+        self._extra_drives = [other for other in self._extra_drives if other != path]
+        self._fill_drives()
+
+    # ------------------------------------------------------------------
     # Failover folder
     # ------------------------------------------------------------------
 
@@ -1511,6 +1624,8 @@ class SettingsDialog(QDialog):
         if isinstance(result, StorageScan):
             self._scan = result
             self._choose_drive_btn.setEnabled(bool(result.drives))
+            self._add_drive_btn.setEnabled(bool(result.drives))
+            self._fill_drives()
             self._update_drive_label()
             return
         reason = result.message if isinstance(result, IpcError) else str(result)
@@ -1651,6 +1766,12 @@ class SettingsDialog(QDialog):
             int(self._rec_threshold.value()) if self._rec_cleanup.isChecked() else 0
         )
         cfg["recording"]["archive"] = self.archive_settings().to_json()
+        if self._has_drives_setting:
+            # The storage path is a drive already (it was picked from them).
+            storage = [cfg["recording"]["storage_path"]]
+            cfg["recording"]["extra_storage_paths"] = [
+                path for path in self._extra_drives if not same_folder(path, storage)
+            ]
         if self._has_failover_setting:
             cfg["recording"]["failover_path"] = self._failover_path.text().strip()
         cfg.setdefault("debug", {})
