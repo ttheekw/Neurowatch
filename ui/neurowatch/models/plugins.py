@@ -596,6 +596,8 @@ def binding_text(
             text += f" · {lines.decoded_by}"
             if lines.scaled:
                 text += f" · {lines.scaled}"
+            if lines.detection:
+                text += f" · detection on {lines.detection}"
         if status.dropped:
             text += f" · {status.dropped} frames dropped"
         return (text, "success")

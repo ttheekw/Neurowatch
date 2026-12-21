@@ -260,3 +260,47 @@ def test_older_shared_pictures_with_scaling_words_still_mean_no_decoder() -> Non
     parsed = parse_plugin_decoder("Video wall pictures (no decoding here) · scaled down on the CPU")
     assert parsed.scaling == "CPU" and parsed.shares
     assert parse_plugin_decoder(_status_line(OLD_SHARED, False)).shares
+
+
+@pytest.mark.parametrize(
+    ("text", "decoder", "scaling", "detection"),
+    [
+        (
+            "VA-API (Intel, AMD) · CPU detection 40 ms/picture · scaled down on the GPU",
+            "VA-API (Intel, AMD)",
+            "GPU",
+            "CPU · 40 ms/picture",
+        ),
+        (
+            "NeuroWatch's pictures · CPU detection 72 ms/picture (CUDA failed)"
+            " · scaled down on the CPU",
+            "NeuroWatch's pictures",
+            "CPU",
+            "CPU · 72 ms/picture · CUDA failed",
+        ),
+        # Before the first picture, and without the scaling words.
+        ("NVIDIA NVDEC · TensorRT detection", "NVIDIA NVDEC", "", "TensorRT"),
+        ("CPU (software) · yolo", "CPU (software) · yolo", "", ""),
+    ],
+)
+def test_where_the_model_runs_is_not_part_of_the_decoder(
+    text: str, decoder: str, scaling: str, detection: str
+) -> None:
+    assert parse_plugin_decoder(text) == PluginDecoderText(decoder, scaling, detection)
+
+
+def test_the_status_says_where_the_model_runs_with_shared_pictures_too() -> None:
+    status = BindingStatus(
+        state="active",
+        plugin_state="running",
+        fps=5.0,
+        shared_pictures=True,
+        shared_fps=5.0,
+        shared_source=SharedSource("always_on", "VA-API"),
+        decoder="NeuroWatch's pictures · CPU detection 40 ms/picture · scaled down on the CPU",
+    )
+    lines = binding_decoding(status, "Detect")
+    assert lines is not None and lines.shared
+    assert lines.detection == "CPU · 40 ms/picture"
+    text, _tone = binding_text(PluginBinding("detect", "cam"), status, True)
+    assert text.endswith("scaled on the CPU · detection on CPU · 40 ms/picture")

@@ -1555,6 +1555,7 @@ class PluginsView(QWidget):
                 "\n".join(
                     [f"Decoding: {lines.decoding}"]
                     + ([f"Scaling to analysis size: {lines.scaling}"] if lines.scaling else [])
+                    + ([f"Detection: {lines.detection}"] if lines.detection else [])
                 )
                 if lines is not None
                 else ""
