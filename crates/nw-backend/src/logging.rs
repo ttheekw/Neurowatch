@@ -662,6 +662,64 @@ impl<'a> MakeWriter<'a> for DebugWriter {
     }
 }
 
+/// For tests that read what they log.
+#[cfg(test)]
+pub(crate) mod test_capture {
+    use std::sync::OnceLock;
+
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::subscriber::{DefaultGuard, Interest};
+    use tracing::{Dispatch, Event, Metadata, Subscriber};
+
+    /// Sets `subscriber` as this thread's default, like
+    /// [`tracing::subscriber::set_default`], and makes sure it sees every
+    /// line logged on this thread while the guard lives.
+    ///
+    /// tracing caches, for the whole process, whether a log call site is
+    /// wanted at all. While only one subscriber exists, a call site reached
+    /// for the first time is asked about on whichever thread reaches it; a
+    /// parallel test's thread has no subscriber, so the site is cached as
+    /// never wanted, and its lines are then dropped even on the thread that
+    /// captures them. A second subscriber that lives for the rest of the test
+    /// run and leaves every call site to each thread's own subscriber keeps
+    /// the cache from deciding ("sometimes"), whichever thread comes first.
+    pub(crate) fn set_default<S>(subscriber: S) -> DefaultGuard
+    where
+        S: Subscriber + Send + Sync + 'static,
+    {
+        static UNDECIDED: OnceLock<Dispatch> = OnceLock::new();
+        UNDECIDED.get_or_init(|| Dispatch::new(Undecided));
+        tracing::subscriber::set_default(subscriber)
+    }
+
+    /// Logs nothing and never caches a decision.
+    struct Undecided;
+
+    impl Subscriber for Undecided {
+        fn register_callsite(&self, _: &'static Metadata<'static>) -> Interest {
+            Interest::sometimes()
+        }
+
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            false
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, _: &Event<'_>) {}
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1046,5 +1104,42 @@ mod tests {
         apply(&DebugConfig::default()); // repeat while off
         assert!(read().contains("Extended debug logging is off"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Regression (2026-12-19): a test capturing its log lost lines whose call
+    /// site a parallel test, on a thread without a subscriber, reached first;
+    /// tracing had cached the site as never wanted.
+    #[test]
+    fn a_captured_log_keeps_lines_another_thread_without_a_subscriber_reached_first() {
+        fn log_line() {
+            tracing::debug!(target: "nw_backend::logging::capture", "reached on both threads");
+        }
+        let output = Captured::default();
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_env_filter("nw_backend=debug")
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = test_capture::set_default(subscriber);
+        std::thread::spawn(log_line).join().unwrap();
+        log_line();
+        let logs = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("reached on both threads"), "{logs:?}");
     }
 }
