@@ -636,6 +636,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn time_zone_changes_are_audited_like_other_settings() {
+        let _zone = crate::local_time::testing::change().await;
+        let recorder = Recorder::new("timezone", AppConfig::default());
+        recorder
+            .call("config.set", json!({"timezone": "Asia/Tokyo"}), None, None)
+            .await;
+        let refused = recorder
+            .call("config.set", json!({"timezone": "+09:00"}), None, None)
+            .await;
+        recorder
+            .call("config.set", json!({"timezone": ""}), None, None)
+            .await;
+        assert!(refused["error"].is_object());
+        let entries = recorder.entries().await;
+        recorder.done().await;
+        assert_eq!(
+            summary(&entries),
+            [
+                row("unknown", "setting_changed", "timezone", "ok"),
+                row("unknown", "setting_changed", "config.set", "failed"),
+                row("unknown", "setting_changed", "timezone", "ok"),
+            ]
+        );
+        assert_eq!(entries[0].details, r#"{"new":"Asia/Tokyo","old":null}"#);
+        assert_eq!(entries[2].details, r#"{"new":null,"old":"Asia/Tokyo"}"#);
+    }
+
+    #[tokio::test]
     async fn changing_audit_retention_is_audited() {
         let recorder = Recorder::new("retention", AppConfig::default());
         recorder

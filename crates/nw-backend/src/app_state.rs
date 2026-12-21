@@ -1178,10 +1178,13 @@ impl AppState {
         self.live_stream.remove(cam_id);
     }
 
-    /// Merge top-level config keys (site_name, wall, ui, debug, video, recording)
-    /// from a JSON value. Does NOT touch cameras. Saves to disk after updating.
+    /// Merge top-level config keys (site_name, timezone, wall, ui, debug, video,
+    /// recording) from a JSON value. Does NOT touch cameras. Saves to disk
+    /// after updating.
     pub fn update_config_settings(&mut self, value: &serde_json::Value) -> anyhow::Result<()> {
-        // Checked before anything changes: a bad layout leaves all settings as they were.
+        // Checked before anything changes: a bad time zone or layout leaves
+        // all settings as they were.
+        let timezone = timezone_change(value)?;
         let desktop = value
             .get("desktop")
             .filter(|v| v.is_object())
@@ -1338,6 +1341,13 @@ impl AppState {
         if let Some(audit) = audit {
             // Applies on the next pruning of the audit log.
             self.config.audit = audit;
+        }
+        if let Some(timezone) = timezone {
+            // Live: the next schedule tick, alert, export name and recording
+            // segment use it. A segment being written stays in the day
+            // folder it started in.
+            crate::local_time::set_zone(timezone.as_deref())?;
+            self.config.timezone = timezone;
         }
 
         let local_all_after = self.config.recording.local_all_cameras;
@@ -2052,7 +2062,24 @@ pub fn expand_user_path(path: &str) -> PathBuf {
     }
 }
 
-/// Today's local date, `YYYY-MM-DD` (a recording folder's name). Read
+/// The time zone a `config.set` asks for: `None` when it leaves it out,
+/// `Some(None)` for `""` or `null` (the system time zone), else the zone's
+/// canonical name. A name that is not a valid time zone fails.
+fn timezone_change(value: &serde_json::Value) -> anyhow::Result<Option<Option<String>>> {
+    match value.get("timezone") {
+        None => Ok(None),
+        Some(serde_json::Value::Null) => Ok(Some(None)),
+        Some(serde_json::Value::String(name)) => crate::local_time::validate(name)
+            .map(Some)
+            .map_err(|error| anyhow::anyhow!("{error}")),
+        Some(_) => anyhow::bail!(
+            "the time zone must be a name such as Asia/Tokyo, or empty for the system time zone"
+        ),
+    }
+}
+
+/// Today's local date, `YYYY-MM-DD` (a recording folder's name), in the
+/// recorder's time zone (the setting, else the system's). Read
 /// thread-safely (`local_time`): `now_local` fails once the process has
 /// threads, and the folder was then named by the UTC date (2026-11-26).
 pub(crate) fn current_local_date_stamp() -> String {

@@ -66,6 +66,27 @@ fn config_path() -> PathBuf {
     }))
 }
 
+/// The time zone setting from the config, in force before anything reads a
+/// local time (recording folders, schedules). A stored name that was not
+/// valid was read as no setting; said here, now that the log is open.
+fn apply_timezone(cfg: &crate::config::AppConfig) {
+    if let Some(problem) = crate::config::take_refused_timezone() {
+        tracing::warn!(%problem, "The time zone in the settings file is not valid; using the system time zone");
+    }
+    if let Err(error) = crate::local_time::set_zone(cfg.timezone.as_deref()) {
+        // Checked when the config was read; never expected.
+        tracing::warn!(%error, "The time zone setting could not be applied; using the system time zone");
+    }
+    let zone = crate::local_time::effective();
+    tracing::info!(
+        timezone = zone.name.as_deref().unwrap_or("(unnamed)"),
+        source = ?zone.source,
+        utc_offset_minutes = zone.utc_offset_minutes,
+        abbreviation = %zone.abbreviation,
+        "Local times follow this time zone"
+    );
+}
+
 async fn run() -> anyhow::Result<()> {
     let config_path = config_path();
 
@@ -105,6 +126,7 @@ async fn run() -> anyhow::Result<()> {
         );
     }
     resource_limits::configure();
+    apply_timezone(&cfg);
 
     // Initialize GStreamer — must happen before any gst:: calls
     gstreamer::init().context("Failed to initialize GStreamer")?;
@@ -641,4 +663,42 @@ async fn wait_for_shutdown_signal() {
         }
     }
     tokio::signal::ctrl_c().await.ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The setting read from the config is in force once the recorder has
+    /// started, before anything names a recording folder.
+    #[test]
+    fn startup_applies_the_stored_time_zone() {
+        let _zone = crate::local_time::testing::change_blocking();
+        let path =
+            std::env::temp_dir().join(format!("nw-runtime-timezone-{}.json", uuid::Uuid::new_v4()));
+        let stored = crate::config::AppConfig {
+            timezone: Some("America/New_York".into()),
+            ..crate::config::AppConfig::default()
+        };
+        stored.save(&path).unwrap();
+        let cfg = crate::config::AppConfig::load_or_default(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        apply_timezone(&cfg);
+        assert_eq!(
+            crate::local_time::zone_setting().as_deref(),
+            Some("America/New_York")
+        );
+        let zone = crate::local_time::effective();
+        assert_eq!(zone.source, crate::local_time::ZoneSource::Setting);
+        assert!([-300, -240].contains(&zone.utc_offset_minutes));
+
+        // No setting: the system zone, as before the setting existed.
+        apply_timezone(&crate::config::AppConfig::default());
+        assert_eq!(crate::local_time::zone_setting(), None);
+        assert_ne!(
+            crate::local_time::effective().source,
+            crate::local_time::ZoneSource::Setting
+        );
+    }
 }

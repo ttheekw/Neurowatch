@@ -56,11 +56,14 @@ pub use exports::{
 };
 #[cfg(test)]
 pub use inventory::camera_inventory;
+// The system zone's name and the shape of a zone name, shared with the
+// recorder's time zone setting (`crate::local_time`).
 pub use inventory::{
     camera_coverage, camera_inventory_with_live, mark_held, report_event_sources, report_transcode,
     reported_camera_ids, CameraCoverage, CameraSnapshot, StreamVideo, TranscodeSupport,
     MAX_COVERAGE_RANGES,
 };
+pub(crate) use inventory::{is_timezone_name, system_timezone};
 
 /// Supplies the current allowlisted camera inventory to the scheduler.
 pub type InventorySource = Arc<

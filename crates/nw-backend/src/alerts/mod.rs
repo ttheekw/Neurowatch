@@ -248,7 +248,8 @@ pub fn local_time(ms: i64) -> String {
     )
 }
 
-/// The local time zone's offset at `at` (`crate::local_time`).
+/// The recorder's offset from UTC at `at`: the time zone setting, else the
+/// system zone (`crate::local_time`).
 fn local_offset(at: time::OffsetDateTime) -> Option<time::UtcOffset> {
     crate::local_time::offset_at(at)
 }
@@ -774,6 +775,23 @@ mod tests {
     use super::*;
     use nw_core::event::EventSource;
     use serde_json::json;
+
+    /// Alert texts give the time in the recorder's time zone setting.
+    #[test]
+    fn alert_times_follow_the_time_zone_setting() {
+        let _zone = crate::local_time::testing::change_blocking();
+        // 2026-10-17 02:07:32 UTC.
+        let ms = 1_792_202_852_000;
+        crate::local_time::set_zone(Some("Asia/Tokyo")).unwrap();
+        assert_eq!(local_time(ms), "17 Oct 11:07:32");
+        let mut motion = event(EventKind::Motion, Some("cam-1"));
+        motion.start_ms = ms;
+        let alert = alert_for(&motion, Some("Gate"), None);
+        crate::local_time::set_zone(Some("America/New_York")).unwrap();
+        // The day before, in daylight saving time (UTC-4).
+        assert_eq!(local_time(ms), "16 Oct 22:07:32");
+        assert!(alert.message.contains(" at 17 Oct 11:07:32"), "{alert:?}");
+    }
 
     fn event(kind: EventKind, camera: Option<&str>) -> EventRecord {
         EventRecord {

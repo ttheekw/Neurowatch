@@ -95,47 +95,19 @@ pub fn validate_settings(
     Ok(())
 }
 
-/// Native local calendar, reevaluated each tick (including DST). No process
-/// timezone/environment changes and no fixed UTC-offset approximation.
-#[cfg(unix)]
+/// The recorder's local calendar now (weekday Monday=0, minute of the day),
+/// reevaluated each tick (including DST): in the time zone setting when one
+/// is chosen, else natively in the system zone (`crate::local_time`). No
+/// process timezone/environment changes and no fixed UTC-offset
+/// approximation.
 pub fn local_calendar() -> Option<(u8, usize)> {
-    local_calendar_at(time::OffsetDateTime::now_utc().unix_timestamp())
+    crate::local_time::calendar_now()
 }
 
-#[cfg(unix)]
+/// [`local_calendar`] at `timestamp` (seconds since the epoch).
+#[cfg(all(test, unix))]
 fn local_calendar_at(timestamp: i64) -> Option<(u8, usize)> {
-    // time_t is 32-bit on some supported Unix targets.
-    #[allow(clippy::useless_conversion)]
-    let now: libc::time_t = timestamp.try_into().ok()?;
-    let mut calendar = std::mem::MaybeUninit::<libc::tm>::uninit();
-    // SAFETY: valid time_t and writable tm storage; localtime_r initializes
-    // tm on success and does not share a caller-visible static buffer.
-    if unsafe { libc::localtime_r(&now, calendar.as_mut_ptr()) }.is_null() {
-        return None;
-    }
-    let calendar = unsafe { calendar.assume_init() };
-    Some((
-        ((calendar.tm_wday + 6) % 7) as u8,
-        (calendar.tm_hour * 60 + calendar.tm_min) as usize,
-    ))
-}
-#[cfg(windows)]
-pub fn local_calendar() -> Option<(u8, usize)> {
-    let mut calendar =
-        std::mem::MaybeUninit::<windows_sys::Win32::Foundation::SYSTEMTIME>::uninit();
-    // SAFETY: GetLocalTime fills the supplied SYSTEMTIME.
-    unsafe {
-        windows_sys::Win32::System::SystemInformation::GetLocalTime(calendar.as_mut_ptr());
-    }
-    let calendar = unsafe { calendar.assume_init() };
-    Some((
-        ((calendar.wDayOfWeek + 6) % 7) as u8,
-        usize::from(calendar.wHour) * 60 + usize::from(calendar.wMinute),
-    ))
-}
-#[cfg(not(any(unix, windows)))]
-pub fn local_calendar() -> Option<(u8, usize)> {
-    None
+    crate::local_time::calendar_at(timestamp)
 }
 
 pub fn current_mode(camera: &nw_core::camera::CameraConfig) -> RecordingMode {
@@ -317,6 +289,62 @@ mod tests {
             mode_at(RecordingMode::Off, &[overnight], day, minute),
             RecordingMode::Off
         );
+    }
+
+    /// The same DST cases as the POSIX rule above, through the time zone
+    /// setting in this process: no child process and no `TZ`.
+    #[test]
+    fn schedules_follow_the_time_zone_setting_across_dst() {
+        let _zone = crate::local_time::testing::change_blocking();
+        crate::local_time::set_zone(Some("America/New_York")).unwrap();
+        let calendar = |utc: &str| {
+            crate::local_time::calendar_at(
+                time::OffsetDateTime::parse(utc, &time::format_description::well_known::Rfc3339)
+                    .unwrap()
+                    .unix_timestamp(),
+            )
+            .unwrap()
+        };
+        let rule = ScheduleRule {
+            days: vec![6],
+            start: "01:30".into(),
+            end: "02:30".into(),
+            mode: RecordingMode::Events,
+        };
+        let mode = |utc: &str| {
+            let (day, minute) = calendar(utc);
+            mode_at(RecordingMode::Off, std::slice::from_ref(&rule), day, minute)
+        };
+        // The skipped hour: 01:59 is followed by 03:00.
+        assert_eq!(mode("2026-03-08T06:59:00Z"), RecordingMode::Events);
+        assert_eq!(mode("2026-03-08T07:00:00Z"), RecordingMode::Off);
+        // The repeated hour: 01:30 both times.
+        for utc in ["2026-11-01T05:30:00Z", "2026-11-01T06:30:00Z"] {
+            assert_eq!(mode(utc), RecordingMode::Events);
+        }
+        assert_eq!(mode("2026-11-01T07:30:00Z"), RecordingMode::Off);
+
+        // Changed live: the same instant is Monday morning in Tokyo.
+        crate::local_time::set_zone(Some("Asia/Tokyo")).unwrap();
+        let weekday_mornings = ScheduleRule {
+            days: vec![0, 1, 2, 3, 4],
+            start: "08:00".into(),
+            end: "09:00".into(),
+            mode: RecordingMode::Continuous,
+        };
+        let (day, minute) = calendar("2026-12-20T23:30:00Z");
+        assert_eq!((day, minute), (0, 8 * 60 + 30));
+        assert_eq!(
+            mode_at(RecordingMode::Off, &[weekday_mornings], day, minute),
+            RecordingMode::Continuous
+        );
+        // `local_calendar` (schedules, alert hours, the archive window)
+        // reads the same zone now.
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let before = crate::local_time::calendar_at(now).unwrap();
+        let read = local_calendar().unwrap();
+        let after = crate::local_time::calendar_at(now + 2).unwrap();
+        assert!(read == before || read == after, "{read:?}");
     }
 
     #[test]
