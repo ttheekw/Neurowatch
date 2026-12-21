@@ -59,6 +59,7 @@ from neurowatch.cloud.cloud_link import (
     role_label,
 )
 from neurowatch.cloud.local_assistant import AssistantStore
+from neurowatch.cloud.web_permissions import WebPermissionsPanel
 from neurowatch.dialogs.message import ask
 from neurowatch.ipc.sync_client import SyncIpcClient
 from neurowatch.theme import mono_font, set_button_variant, set_label_role, set_status_tone
@@ -282,6 +283,9 @@ class CloudLinkPanel(QWidget):
         self.assistant_panel.setVisible(False)
         self.assistant_panel.changed.connect(self.refresh_devices)
         layout.addWidget(self.assistant_panel)
+        # What the web portal may do here beyond its usual requests.
+        self.permissions_panel = WebPermissionsPanel(self._rpc)
+        layout.addWidget(self.permissions_panel)
         layout.addStretch(1)
 
         self.link_button.clicked.connect(self._on_link)
@@ -688,6 +692,10 @@ class CloudLinkPanel(QWidget):
         linked = self._status.phase == "linked" and self._status.cloud_configured
         self.devices_card.setVisible(linked)
         self.assistant_panel.setVisible(linked)
+        if linked:
+            self.permissions_panel.refresh()
+        else:
+            self.permissions_panel.setVisible(False)
         if not linked:
             self._show_pairing(None)
             self._show_devices(DeviceList(fingerprint=fingerprint))

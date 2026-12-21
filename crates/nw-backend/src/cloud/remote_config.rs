@@ -23,8 +23,15 @@
 //! * stored camera passwords are never sent back (`has_password` instead), and
 //!   an update that leaves the password out keeps it;
 //! * cloud, playback, viewer and debug settings are not reachable;
-//! * camera searches (`camera.discovery.*`) stay inside private networks, and
-//!   their answers carry no stream URLs or interface addresses;
+//! * camera searches (`camera.discovery.*`) and finding one camera's streams
+//!   (`camera.discovery.detect*`, with its limit on refused passwords) stay
+//!   inside private networks, and their answers carry no stream URLs or
+//!   interface addresses;
+//! * this computer's USB cameras are listed and added (`camera.usb.*`) only
+//!   while the recorder's own setting allows it (`web_portal.add_usb_cameras`,
+//!   off by default, which no portal request can change), only by an owner
+//!   or admin on a browser or phone, and by name and an id made up here: a
+//!   request never names a device, and an answer never carries its path;
 //! * PTZ (`ptz.*`) takes only each command's own fields and a `web-…` owner
 //!   id, so it shares the desktop's leases and can never force another
 //!   viewer's control to stop;
@@ -80,7 +87,18 @@ pub struct RemoteConfig {
     /// one thing the portal cannot read; its page filters them as well).
     /// `None`: not known, nothing hidden.
     served: crate::cloud::link::ServedCameras,
+    /// Goes into the ids USB cameras are listed under ([`usb_id`]), so they
+    /// say nothing about the device and end with this run of the recorder.
+    usb_salt: uuid::Uuid,
+    /// One USB camera is added at a time: two requests for the same device
+    /// would otherwise both find it unused.
+    usb_adding: tokio::sync::Mutex<()>,
 }
+
+/// Why USB cameras are neither listed nor added.
+const USB_OFF: &str = "Adding USB cameras from the web is turned off on this recorder. Turn it on in the NeuroWatch app on that computer: Settings → Cloud.";
+/// Only the recorder's own listing offers devices.
+const USB_GONE: &str = "That USB camera is no longer plugged in. Look for USB cameras again.";
 
 /// The most kinds `events.activity` lists as going on at one camera.
 const GOING_ON_PER_CAMERA: usize = 8;
@@ -157,6 +175,8 @@ impl RemoteConfig {
             rpc,
             state,
             served: crate::cloud::link::ServedCameras::default(),
+            usb_salt: uuid::Uuid::new_v4(),
+            usb_adding: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -687,6 +707,8 @@ impl RemoteConfig {
                     .await
             }
             m if m.starts_with("camera.discovery.") => self.discovery(m, params, actor).await,
+            "camera.usb.list" => self.usb_list(actor).await,
+            "camera.usb.add" => self.usb_add(params, actor).await,
             "storage.list" => {
                 let all = params.get("all").and_then(Value::as_bool).unwrap_or(false);
                 self.call("storage.list", json!({ "all": all }), actor).await
@@ -926,6 +948,8 @@ impl RemoteConfig {
                 "name",
                 "record",
             ],
+            "camera.discovery.detect" => &["address", "port", "username", "password_b64"],
+            "camera.discovery.detect_status" | "camera.discovery.detect_cancel" => &["detect_id"],
             _ => return Err("this request is not allowed from the web portal".to_owned()),
         };
         let mut request: Map<String, Value> = params
@@ -948,7 +972,13 @@ impl RemoteConfig {
                     }
                 }
             }
-            "camera.discovery.profiles" => {
+            "camera.discovery.profiles"
+            | "camera.discovery.detect"
+            | "camera.discovery.detect_status" => {
+                if let Some(fields) = answer.as_object_mut() {
+                    fields.remove("onvif_device_url");
+                    fields.remove("open_ports");
+                }
                 for stream in answer
                     .get_mut("streams")
                     .and_then(Value::as_array_mut)
@@ -966,6 +996,80 @@ impl RemoteConfig {
         Ok(answer)
     }
 
+    /// The USB cameras plugged into this computer, as the recorder lists
+    /// them now, or why they are not for the portal: the recorder's own
+    /// setting is off, or who asks is not an owner or admin.
+    async fn usb_devices(&self, actor: &PortalActor) -> Result<Vec<Value>, String> {
+        if !is_manager(actor) {
+            return Err(ROLE_NOT_ALLOWED.to_owned());
+        }
+        if !self.state.read().await.config.web_portal.add_usb_cameras {
+            return Err(USB_OFF.to_owned());
+        }
+        let mut listed = self.call("camera.local_devices", json!({}), actor).await?;
+        Ok(listed
+            .get_mut("devices")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .unwrap_or_default())
+    }
+
+    /// The id a USB camera is listed under: the same device keeps it while
+    /// the recorder runs, and it says nothing about the device.
+    fn usb_id(&self, device: &Value) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(self.usb_salt.as_bytes());
+        hash.update(device.at("url").as_str().unwrap_or_default());
+        hash.finalize()
+            .iter()
+            .take(16)
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// `camera.usb.list`: each USB camera's name, its id here, and whether a
+    /// camera already uses it. Never its path.
+    async fn usb_list(&self, actor: &PortalActor) -> Outcome {
+        let devices: Vec<Value> = self
+            .usb_devices(actor)
+            .await?
+            .iter()
+            .map(|device| {
+                json!({
+                    "device_id": self.usb_id(device),
+                    "name": device.at("name"),
+                    "added": !device.at("camera_id").is_null(),
+                })
+            })
+            .collect();
+        Ok(json!({ "devices": devices }))
+    }
+
+    /// `camera.usb.add {device_id, name, record}`: one of the USB cameras
+    /// listed right now. The address comes from that listing, never from the
+    /// request.
+    async fn usb_add(&self, params: &Map<String, Value>, actor: &PortalActor) -> Outcome {
+        let _one_at_a_time = self.usb_adding.lock().await;
+        let wanted = params
+            .get("device_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let devices = self.usb_devices(actor).await?;
+        let device = devices
+            .iter()
+            .find(|device| self.usb_id(device) == wanted)
+            .ok_or(USB_GONE)?;
+        if !device.at("camera_id").is_null() {
+            return Err("That USB camera is already on this recorder.".to_owned());
+        }
+        // The audit log names the portal user and device that asked.
+        Ok(redact(
+            self.call("camera.add", usb_camera(device, params), actor)
+                .await?,
+        ))
+    }
+
     async fn config_get(&self, actor: &PortalActor) -> Outcome {
         let config = self.call("config.get", json!({}), actor).await?;
         // Desktop or headless: the portal offers desktop notifications only
@@ -976,6 +1080,12 @@ impl RemoteConfig {
             "recording": config.at("recording"),
             "events": config.at("events"),
             "headless": headless,
+            // What adding a camera offers here; a recorder without it has
+            // neither. The USB choice is made on the recorder only.
+            "camera_adding": {
+                "find_streams": true,
+                "usb": config.at("web_portal").at("add_usb_cameras") == &Value::Bool(true),
+            },
         }))
     }
 
@@ -1077,6 +1187,15 @@ impl RemoteConfig {
         // Who asked comes from the recorder's own device list, never from a
         // field of the request, and is never stored with a camera.
         changes.remove("_portal_viewer");
+        // The portal is never told a USB camera's address (`redact`), so one
+        // sent back empty changes nothing.
+        if is_usb(&current) {
+            for key in ["url", "sub_url", "streams"] {
+                if changes.get(key).is_some_and(is_blank) {
+                    changes.remove(key);
+                }
+            }
+        }
         let mut changes = Value::Object(changes);
         crate::camera_credentials::preserve_url_credentials(&current, &mut changes);
         let changes = changes
@@ -1494,7 +1613,81 @@ fn local_storage_path(camera: &Map<String, Value>) -> Option<&Value> {
 /// Never send a stored camera password to the portal.
 fn redact(mut camera: Value) -> Value {
     crate::camera_credentials::redact_camera(&mut camera);
+    // A USB camera is named as one (`usb`), never by its device path, which
+    // on Windows carries the device's serial number.
+    if is_usb(&camera) {
+        camera.set("usb", Value::Bool(true));
+        hide_device_paths(&mut camera);
+    }
     camera
+}
+
+/// Whether `camera`'s main stream is a USB camera of this computer.
+fn is_usb(camera: &Value) -> bool {
+    camera
+        .at("url")
+        .as_str()
+        .is_some_and(|url| crate::pipeline::capture::capture_device(url).is_some())
+}
+
+/// The camera to add for a listed USB camera: `params` gives its name and
+/// whether it records (it does unless told otherwise), nothing else.
+fn usb_camera(device: &Value, params: &Map<String, Value>) -> Value {
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| device.at("name").as_str())
+        .unwrap_or("USB camera");
+    let record = params
+        .get("record")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    json!({
+        "id": uuid::Uuid::new_v4().to_string(),
+        "name": name.chars().take(64).collect::<String>(),
+        "url": device.at("url"),
+        "sub_url": null,
+        "username": null,
+        "password_b64": null,
+        "transport": "tcp",
+        "notes": "",
+        "wall_position": null,
+        "recording": { "local": { "enabled": record } },
+    })
+}
+
+/// Nothing chosen: null, an empty text or an empty list.
+fn is_blank(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.trim().is_empty(),
+        Value::Array(items) => items.is_empty(),
+        _ => false,
+    }
+}
+
+/// Empty every address in `value` (a `url` or `*_url` field) that names a
+/// USB camera of this computer.
+fn hide_device_paths(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(hide_device_paths),
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                match value {
+                    Value::String(url)
+                        if (key == "url" || key.ends_with("_url"))
+                            && crate::pipeline::capture::capture_device(url).is_some() =>
+                    {
+                        url.clear();
+                    }
+                    other => hide_device_paths(other),
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn redact_all(cameras: Value) -> Value {
@@ -2971,31 +3164,44 @@ mod tests {
         assert!(unknown.is_err());
     }
 
+    /// Finding a camera's streams from the portal: owners and admins only,
+    /// inside private networks, and never with a saved camera's login.
     #[tokio::test]
-    async fn portal_cannot_detect_a_cameras_streams() {
+    async fn portal_finds_streams_only_for_managers_and_in_private_networks() {
         let (remote, state, path) = remote("discovery-detect");
         let mut refused = Vec::new();
-        for method in [
-            "camera.discovery.detect",
-            "camera.discovery.detect_status",
-            "camera.discovery.detect_cancel",
+        for (method, address, who) in [
+            (
+                "camera.discovery.detect",
+                "192.168.1.64",
+                actor(DeviceRole::Viewer),
+            ),
+            ("camera.discovery.detect", "8.8.8.8", owner()),
+            ("camera.discovery.detect", "127.0.0.1", owner()),
+            ("camera.discovery.detect", "", owner()),
+            ("camera.discovery.detect_status", "", owner()),
+            ("camera.discovery.detect_cancel", "", owner()),
+            (
+                "camera.discovery.detect",
+                "192.168.1.64",
+                device(DeviceKind::Mcp, Some(DeviceRole::Owner)),
+            ),
         ] {
             refused.push(
                 remote
                     .execute_from_portal(
                         method,
-                        &json!({"address": "192.168.1.64", "username": "admin", "password_b64": "cHc=", "detect_id": "x"}),
-                        &owner(),
+                        &json!({"address": address, "username": "admin", "password_b64": "c2VjcmV0",
+                            "detect_id": "x", "_portal": false}),
+                        &who,
                     )
                     .await,
             );
         }
         done(&state, &path).await;
         for answer in refused {
-            assert_eq!(
-                answer.unwrap_err(),
-                "this request is not allowed from the web portal"
-            );
+            let error = answer.unwrap_err();
+            assert!(!error.contains("secret") && !error.contains("c2VjcmV0"));
         }
     }
 
@@ -3667,16 +3873,181 @@ mod tests {
         assert_eq!(cameras, 1, "only the network camera was added");
     }
 
-    /// The node's USB cameras are listed for its own desktop only: the
-    /// portal can neither list nor add them.
+    /// The desktop's own listing, with its device paths, is never the
+    /// portal's; and until the recorder's setting allows it, the portal's
+    /// listing and adding are refused, whoever asks and whatever it sends.
     #[tokio::test]
-    async fn security_portal_cannot_list_the_nodes_usb_cameras() {
-        let (remote, state, path) = remote("local-devices");
-        let listed = remote
-            .execute_from_portal("camera.local_devices", &json!({}), &owner())
+    async fn security_portal_cannot_list_or_add_usb_cameras_until_the_recorder_allows_it() {
+        let (remote, state, path) = usb_remote("usb-off");
+        let listing = remote.as_owner("camera.local_devices", &json!({})).await;
+        let listed = remote.as_owner("camera.usb.list", &json!({})).await;
+        let added = remote
+            .as_owner(
+                "camera.usb.add",
+                &json!({"device_id": "x", "url": "/dev/video98", "add_usb_cameras": true}),
+            )
             .await;
+        // The setting is the recorder's: no portal request changes it.
+        let switched = remote
+            .as_owner(
+                "config.set",
+                &json!({"web_portal": {"add_usb_cameras": true}}),
+            )
+            .await;
+        let offered = remote.as_owner("config.get", &json!({})).await.unwrap();
+        let (allowed, cameras) = {
+            let st = state.read().await;
+            (
+                st.config.web_portal.add_usb_cameras,
+                st.config.cameras.len(),
+            )
+        };
         done(&state, &path).await;
-        assert!(listed.unwrap_err().contains("not allowed"));
+        assert!(listing.unwrap_err().contains("not allowed"));
+        assert_eq!(listed.unwrap_err(), USB_OFF);
+        assert_eq!(added.unwrap_err(), USB_OFF);
+        assert!(switched
+            .unwrap_err()
+            .contains("cannot be changed from the web portal"));
+        assert_eq!(
+            offered["camera_adding"],
+            json!({"find_streams": true, "usb": false})
+        );
+        assert!(!allowed);
+        assert_eq!(cameras, 0);
+    }
+
+    /// A recorder with two USB cameras plugged in (no real device).
+    fn usb_remote(name: &str) -> (RemoteConfig, Arc<RwLock<AppState>>, std::path::PathBuf) {
+        use crate::pipeline::local_cameras::LocalCamera;
+        remote_with(name, |rpc, _| {
+            rpc.with_local_cameras(vec![
+                LocalCamera {
+                    name: "Desk Webcam".into(),
+                    url: "/dev/video98".into(),
+                    api: "v4l2",
+                },
+                LocalCamera {
+                    name: "Bench".into(),
+                    url: "/dev/video99".into(),
+                    api: "v4l2",
+                },
+            ])
+        })
+    }
+
+    /// Allowed on the recorder: an owner or admin sees names and ids, adds
+    /// one listed device once, and no answer holds a device path. A viewer,
+    /// an assistant and the recovery key get nothing.
+    #[tokio::test]
+    async fn an_owner_adds_a_listed_usb_camera_once_and_never_sees_its_path() {
+        let (remote, state, path) = usb_remote("usb-on");
+        state.write().await.config.web_portal.add_usb_cameras = true;
+        let mut refused = Vec::new();
+        for who in [
+            actor(DeviceRole::Viewer),
+            device(DeviceKind::Mcp, Some(DeviceRole::Owner)),
+            recovery_key(),
+        ] {
+            for method in ["camera.usb.list", "camera.usb.add"] {
+                refused.push(remote.execute_from_portal(method, &json!({}), &who).await);
+            }
+        }
+        let offered = remote.as_owner("config.get", &json!({})).await.unwrap();
+        let listed = remote
+            .execute_from_portal("camera.usb.list", &json!({}), &actor(DeviceRole::Admin))
+            .await
+            .expect("listed");
+        let id = listed["devices"][0]["device_id"].clone();
+        let mut odd = Vec::new();
+        for request in [
+            json!({}),
+            json!({"device_id": "/dev/video98"}),
+            json!({"device_id": "Desk Webcam"}),
+            json!({"device_id": "0".repeat(32), "url": "/dev/video98"}),
+        ] {
+            odd.push(remote.as_owner("camera.usb.add", &request).await);
+        }
+        let request = json!({"device_id": id, "name": " Reception ", "record": false,
+            "url": "/etc/passwd", "local_storage_path": "/tmp"});
+        // Both at once: one camera, not two on one device.
+        let (one, two) = tokio::join!(
+            remote.as_owner("camera.usb.add", &request),
+            remote.as_owner("camera.usb.add", &request)
+        );
+        let after = remote
+            .as_owner("camera.usb.list", &json!({}))
+            .await
+            .unwrap();
+        let shown = remote.as_owner("camera.list", &json!({})).await.unwrap();
+        // Renamed from the portal, its address sent back as it was shown.
+        let renamed = remote
+            .as_owner(
+                "camera.update",
+                &json!({"id": shown[0]["id"], "name": "Front desk", "url": "", "sub_url": null}),
+            )
+            .await;
+        let saved = state.read().await.config.cameras.clone();
+        done(&state, &path).await;
+
+        for answer in refused {
+            assert!(answer.is_err(), "{answer:?}");
+        }
+        assert_eq!(offered["camera_adding"]["usb"], true);
+        for answer in odd {
+            assert_eq!(answer.unwrap_err(), USB_GONE);
+        }
+        let mut added = [one, two];
+        added.sort_by_key(Result::is_err);
+        let [added, again] = added;
+        let added = added.expect("added");
+        assert_eq!(
+            again.unwrap_err(),
+            "That USB camera is already on this recorder."
+        );
+        assert_eq!(added["name"], "Reception");
+        assert_eq!(added["usb"], true);
+        assert_eq!(after["devices"][0]["added"], true);
+        assert_eq!(after["devices"][0]["device_id"], id, "the same id again");
+        assert_eq!(after["devices"][1]["added"], false);
+        assert!(renamed.is_ok(), "{renamed:?}");
+        for answer in [&listed, &added, &after, &shown, &renamed.unwrap()] {
+            assert!(!answer.to_string().contains("/dev/"), "{answer}");
+        }
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].name, "Front desk");
+        assert_eq!(saved[0].url, "/dev/video98", "still the same device");
+        assert!(!saved[0].recording.local.enabled);
+    }
+
+    #[test]
+    fn a_usb_camera_added_from_the_portal_records_unless_told_otherwise() {
+        let device = json!({"name": "Desk Webcam", "url": "/dev/video98", "camera_id": null});
+        let made = |params: Value| usb_camera(&device, params.as_object().unwrap());
+        let plain = made(json!({}));
+        assert_eq!(plain["name"], "Desk Webcam");
+        assert_eq!(plain["recording"]["local"]["enabled"], true);
+        let long = made(json!({"name": "x".repeat(90), "record": false}));
+        assert_eq!(long["name"].as_str().unwrap().len(), 64);
+        assert_eq!(long["recording"]["local"]["enabled"], false);
+    }
+
+    /// A USB camera's address goes out empty wherever it is kept, on Windows
+    /// too; network cameras and a name that looks like a path stay.
+    #[test]
+    fn device_paths_are_hidden_and_network_addresses_are_not() {
+        let windows = crate::pipeline::capture::tests::mf_address();
+        let shown = redact(
+            json!({"name": "/dev/video1 desk", "url": windows, "sub_url": null,
+            "streams": [{"id": "1", "url": windows}]}),
+        );
+        assert_eq!(shown["url"], "");
+        assert_eq!(shown["streams"][0]["url"], "");
+        assert_eq!(shown["name"], "/dev/video1 desk");
+        assert_eq!(shown["usb"], true);
+        let network = redact(json!({"name": "Gate", "url": "rtsp://cam.invalid/main"}));
+        assert_eq!(network["url"], "rtsp://cam.invalid/main");
+        assert!(network.get("usb").is_none());
     }
 
     #[tokio::test]

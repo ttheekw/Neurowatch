@@ -1057,6 +1057,10 @@ QListWidget::item:selected {{
     background-color: {c.accent};
     color: {c.on_accent};
 }}
+QListWidget::item:disabled {{
+    background-color: transparent;
+    color: {c.text_muted};
+}}
 QScrollArea {{
     background: transparent;
     border: none;
