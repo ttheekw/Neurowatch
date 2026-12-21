@@ -15,6 +15,15 @@ When the recorder has directory sign-in on (LDAP or Active Directory; its
 directory account by default and offers "Use a local account" beside it:
 local accounts always work, also when the directory cannot be reached. With
 directory sign-in off the card is unchanged.
+
+When the recorder has single sign-on on (OpenID Connect; ``auth.status``
+says ``oidc.enabled``), the card also offers "Sign in with <provider>": the
+recorder starts the sign-in (``auth.oidc_begin``), the system browser opens
+the provider's page, and the card waits, asking the recorder now and then how
+it went (``auth.oidc_poll``) until the browser comes back, a two-step code is
+needed, or the user cancels (``auth.oidc_cancel``; also on closing the card
+or choosing another way to sign in). The password never passes through this
+app, and local accounts stay beside it.
 """
 
 from __future__ import annotations
@@ -22,8 +31,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QFormLayout, QLabel, QLineEdit, QPushButton, QWidget
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import QFormLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
 
 from neurowatch.ipc import auth
 from neurowatch.service import probe
@@ -32,6 +42,8 @@ from neurowatch.utils.threads import Worker
 from neurowatch.widgets.centered_prompt import CenteredPrompt
 
 Ask = Callable[[str, dict[str, Any]], Any]
+#: Opens an address in the system browser; False when it could not.
+OpenUrl = Callable[[str], bool]
 
 PASSWORD_NOTE = "This recorder asks who is using it. Your account decides what you can do."
 CODE_NOTE = (
@@ -50,6 +62,19 @@ LOCAL_NAME_MAX = 32
 DIRECTORY_NAME_MAX = 256
 #: The longest directory name shown on the card.
 LABEL_MAX = 64
+#: Single sign-on's name when the admin gave the provider none.
+SSO_DEFAULT_LABEL = "Single sign-on"
+SSO_WAITING_NOTE = (
+    "Finish signing in to {label} in your browser. This card goes on by itself when you are done."
+)
+SSO_NO_BROWSER = (
+    "The browser could not be opened. Open this address in a browser on this computer:\n{url}"
+)
+SSO_EXPIRED = "The sign-in took too long. Start it again."
+#: How often the card asks the recorder how a browser sign-in is going.
+SSO_POLL_MS = 1000
+#: Unanswered polls in a row after which the card stops waiting.
+SSO_POLL_FAILURES = 5
 
 
 def directory_of(status: object) -> dict[str, Any] | None:
@@ -59,6 +84,28 @@ def directory_of(status: object) -> dict[str, Any] | None:
     if isinstance(directory, dict) and directory.get("enabled") is True:
         return directory
     return None
+
+
+def oidc_of(status: object) -> dict[str, Any] | None:
+    """The single sign-on an ``auth.status`` answer offers, or None when it
+    is off or the recorder is older."""
+    oidc = status.get("oidc") if isinstance(status, dict) else None
+    if isinstance(oidc, dict) and oidc.get("enabled") is True:
+        return oidc
+    return None
+
+
+def sso_button_text(oidc: dict[str, Any] | None) -> str:
+    """ "Sign in with <provider>" for the card's button."""
+    label = oidc.get("label") if isinstance(oidc, dict) else None
+    text = label.strip()[:LABEL_MAX] if isinstance(label, str) else ""
+    if not text or text.lower() == SSO_DEFAULT_LABEL.lower():
+        return "Sign in with single sign-on"
+    return f"Sign in with {text}"
+
+
+def _open_in_browser(url: str) -> bool:
+    return QDesktopServices.openUrl(QUrl(url))
 
 
 def _ask(endpoint: str | None) -> Ask:
@@ -141,6 +188,8 @@ class SignInPrompt(CenteredPrompt):
         ask: Ask | None = None,
         note: str = "",
         directory: dict[str, Any] | None = None,
+        oidc: dict[str, Any] | None = None,
+        open_url: OpenUrl | None = None,
     ) -> None:
         super().__init__("Sign in", "Sign in to NeuroWatch", note or PASSWORD_NOTE)
         self._given_note = note
@@ -153,6 +202,24 @@ class SignInPrompt(CenteredPrompt):
         self._directory: dict[str, Any] | None = None
         #: "directory" or "local" while directory sign-in is offered.
         self._source = "local"
+        #: Single sign-on the recorder offers (``auth.status``), or None.
+        self._oidc: dict[str, Any] | None = None
+        self._open_url = open_url or _open_in_browser
+        #: The browser sign-in being waited for, if any.
+        self._flow_id: str | None = None
+        self._poll_worker: _Call | None = None
+        self._poll_failures = 0
+        self._cancel_workers: list[_Call] = []
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(SSO_POLL_MS)
+        self._poll_timer.timeout.connect(self._poll_sso)
+
+        self.sso_button = QPushButton(sso_button_text(None))
+        self.sso_button.setAccessibleName("Sign in with single sign-on in the browser")
+        self.sso_button.setAutoDefault(False)
+        self.sso_button.clicked.connect(self._begin_sso)
+        self.sso_button.hide()
+        self.add_content(self.sso_button)
 
         self.fields = QWidget(self)
         form = QFormLayout(self.fields)
@@ -190,6 +257,23 @@ class SignInPrompt(CenteredPrompt):
         self.add_content(self.code_fields)
         self.code_fields.hide()
 
+        # Waiting for the browser.
+        self.sso_waiting = QWidget(self)
+        waiting = QVBoxLayout(self.sso_waiting)
+        waiting.setContentsMargins(0, 6, 0, 0)
+        self.sso_address = QLabel()
+        self.sso_address.setWordWrap(True)
+        self.sso_address.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.sso_address.hide()
+        waiting.addWidget(self.sso_address)
+        self.sso_cancel = QPushButton("Cancel")
+        self.sso_cancel.setAccessibleName("Cancel the single sign-on")
+        self.sso_cancel.setAutoDefault(False)
+        self.sso_cancel.clicked.connect(lambda: self.cancel_sso())
+        waiting.addWidget(self.sso_cancel)
+        self.add_content(self.sso_waiting)
+        self.sso_waiting.hide()
+
         self.error = QLabel()
         self.error.setWordWrap(True)
         set_status_tone(self.error, "error")
@@ -205,6 +289,8 @@ class SignInPrompt(CenteredPrompt):
         self.sign_in.setDefault(True)
         self.username.setFocus()
 
+        if oidc is not None:
+            self.set_oidc(oidc)
         if directory is not None:
             self.set_directory(directory)
         elif ask is None:
@@ -220,6 +306,7 @@ class SignInPrompt(CenteredPrompt):
 
     def _status_read(self, status: object) -> None:
         self._status_worker = None
+        self.set_oidc(oidc_of(status))
         self.set_directory(directory_of(status))
 
     def set_directory(self, directory: dict[str, Any] | None) -> None:
@@ -246,6 +333,8 @@ class SignInPrompt(CenteredPrompt):
     def _toggle_source(self) -> None:
         if self._worker is not None or self.in_code_step():
             return
+        # Choosing another way to sign in ends a browser sign-in under way.
+        self.cancel_sso()
         self._use_source("local" if self._source == "directory" else "directory")
         self.error.hide()
         self.username.setFocus()
@@ -270,6 +359,148 @@ class SignInPrompt(CenteredPrompt):
             self._set_texts("Sign in to NeuroWatch", self._note)
             self.adjustSize()
 
+    # --- single sign-on ----------------------------------------------------
+
+    def set_oidc(self, oidc: dict[str, Any] | None) -> None:
+        """Offer single sign-on (``auth.status``'s ``oidc``) or not."""
+        if not (isinstance(oidc, dict) and oidc.get("enabled") is True):
+            self.cancel_sso()
+            self._oidc = None
+            self.sso_button.hide()
+            return
+        self._oidc = oidc
+        self.sso_button.setText(sso_button_text(oidc))
+        if not self.in_code_step() and self._flow_id is None:
+            self.sso_button.show()
+        self.adjustSize()
+
+    def oidc_label(self) -> str:
+        label = self._oidc.get("label") if self._oidc else None
+        text = label.strip() if isinstance(label, str) else ""
+        return text[:LABEL_MAX] or SSO_DEFAULT_LABEL
+
+    def waiting_for_browser(self) -> bool:
+        return self._flow_id is not None
+
+    def _begin_sso(self) -> None:
+        if self._worker is not None or self._oidc is None or self.in_code_step():
+            return
+        self.error.hide()
+        self.sso_button.setEnabled(False)
+        self.sign_in.setEnabled(False)
+        self.sso_button.setText("Starting…")
+        self._run("auth.oidc_begin", {}, self._sso_begun)
+
+    def _sso_begun(self, result: object) -> None:
+        self._worker = None
+        self.sso_button.setEnabled(True)
+        self.sign_in.setEnabled(True)
+        self.sso_button.setText(sso_button_text(self._oidc))
+        flow_id = result.get("flow_id") if isinstance(result, dict) else None
+        url = result.get("authorize_url") if isinstance(result, dict) else None
+        if not isinstance(flow_id, str) or not isinstance(url, str):
+            self._show_error(_sentence(result))
+            return
+        if not url.startswith("https://"):
+            # Only the provider's HTTPS page is opened.
+            self._flow_id = flow_id
+            self.cancel_sso()
+            self._show_error("The recorder gave an address that is not HTTPS; it was not opened.")
+            return
+        self._flow_id = flow_id
+        self._poll_failures = 0
+        self._show_waiting_step(url)
+        self._poll_timer.start()
+
+    def _show_waiting_step(self, url: str) -> None:
+        self.error.hide()
+        self._set_texts(
+            f"Signing in with {self.oidc_label()}",
+            SSO_WAITING_NOTE.format(label=self.oidc_label()),
+        )
+        self.fields.hide()
+        self.sso_button.hide()
+        self.sign_in.hide()
+        self.sso_waiting.show()
+        if self._open_url(url):
+            self.sso_address.hide()
+        else:
+            self.sso_address.setText(SSO_NO_BROWSER.format(url=url))
+            self.sso_address.show()
+        self.sso_cancel.setFocus()
+        self.adjustSize()
+
+    def _leave_waiting_step(self) -> None:
+        self._poll_timer.stop()
+        self._flow_id = None
+        self.sso_waiting.hide()
+        self.sso_address.clear()
+        self.sso_address.hide()
+
+    def _poll_sso(self) -> None:
+        if self._flow_id is None or self._poll_worker is not None:
+            return
+        worker = _Call(self._ask, "auth.oidc_poll", {"flow_id": self._flow_id})
+        self._poll_worker = worker
+        flow_id = self._flow_id
+        worker.done.connect(lambda result: self._sso_polled(flow_id, result))
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _sso_polled(self, flow_id: str, result: object) -> None:
+        self._poll_worker = None
+        if flow_id != self._flow_id:
+            return  # cancelled meanwhile
+        status = result.get("status") if isinstance(result, dict) else None
+        if status == "pending":
+            self._poll_failures = 0
+            return
+        if status is None:
+            # The recorder did not answer: try again a few times.
+            self._poll_failures += 1
+            if self._poll_failures < SSO_POLL_FAILURES:
+                return
+            self.cancel_sso()
+            self._show_error(_sentence(result))
+            return
+        self._leave_waiting_step()
+        if status == "complete" and isinstance(result, dict):
+            if isinstance(result.get("token"), str):
+                self._accept_session(result)
+                return
+            step = result.get("two_step")
+            if isinstance(step, dict) and isinstance(step.get("challenge"), str):
+                self._show_code_step(step["challenge"])
+                return
+        if status == "failed" and isinstance(result, dict):
+            error = result.get("error")
+            message = error if isinstance(error, str) and error else "The sign-in failed."
+        elif status == "expired":
+            message = SSO_EXPIRED
+        elif status == "cancelled":
+            message = ""
+        else:
+            message = "The recorder gave an answer this app does not know."
+        self._show_password_step(message)
+
+    def cancel_sso(self) -> None:
+        """Stop waiting for the browser, and tell the recorder so its
+        listener stops at once."""
+        flow_id = self._flow_id
+        if flow_id is None:
+            return
+        self._leave_waiting_step()
+        worker = _Call(self._ask, "auth.oidc_cancel", {"flow_id": flow_id})
+        self._cancel_workers.append(worker)
+        worker.done.connect(lambda _result: self._forget_cancel(worker))
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+        self._show_password_step()
+
+    def _forget_cancel(self, worker: _Call) -> None:
+        if worker in self._cancel_workers:
+            self._cancel_workers.remove(worker)
+
     # --- steps -------------------------------------------------------------
 
     def _set_texts(self, text: str, detail: str) -> None:
@@ -290,6 +521,7 @@ class SignInPrompt(CenteredPrompt):
         self.error.hide()
         self._set_texts("Two-step sign-in", CODE_NOTE)
         self.fields.hide()
+        self.sso_button.hide()
         self.code_fields.show()
         self.button("quit").hide()
         self.sign_in.hide()
@@ -306,7 +538,10 @@ class SignInPrompt(CenteredPrompt):
         self.password.clear()
         self._set_texts("Sign in to NeuroWatch", self._note)
         self.code_fields.hide()
+        self.sso_waiting.hide()
         self.fields.show()
+        if self._oidc is not None:
+            self.sso_button.show()
         self.back.hide()
         self.verify.hide()
         self.button("quit").show()
@@ -324,9 +559,10 @@ class SignInPrompt(CenteredPrompt):
 
     def _choose(self, key: str) -> None:
         if key not in ("sign_in", "verify", "back"):
+            self.cancel_sso()
             super()._choose(key)
             return
-        if self._worker is not None:
+        if self._worker is not None or self.waiting_for_browser():
             return
         if key == "back":
             self._show_password_step()
@@ -419,6 +655,10 @@ class SignInPrompt(CenteredPrompt):
         self._show_error(_sentence(result))
 
     def reject(self) -> None:
+        # Escape while waiting for the browser cancels that sign-in only.
+        if self.waiting_for_browser():
+            self.cancel_sso()
+            return
         # Escape (or the window's close button) in the code step goes back to
         # the password, as Back does: Quit is not offered there.
         if self.in_code_step():
@@ -428,7 +668,9 @@ class SignInPrompt(CenteredPrompt):
         super().reject()
 
     def done(self, result: int) -> None:
-        for worker in (self._worker, self._status_worker):
+        # Closing the card ends a browser sign-in under way.
+        self.cancel_sso()
+        for worker in (self._worker, self._status_worker, self._poll_worker, *self._cancel_workers):
             if worker is not None and worker.isRunning():
                 worker.wait(10_000)
         self._challenge = None

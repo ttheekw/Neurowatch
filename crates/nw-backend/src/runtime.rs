@@ -358,6 +358,11 @@ async fn run() -> anyhow::Result<()> {
             Arc::clone(&state),
             shutdown_tx.subscribe(),
         ));
+        // Signed-in single sign-on users are checked with their provider.
+        tokio::spawn(crate::accounts::oidc::recheck::run(
+            Arc::clone(&state),
+            shutdown_tx.subscribe(),
+        ));
     }
     // Spawn a pipeline supervisor for each configured camera
     {

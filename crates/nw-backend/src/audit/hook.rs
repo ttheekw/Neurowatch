@@ -258,7 +258,8 @@ fn failure(method: &str, params: &Value, st: &AppState) -> (Action, String) {
         }
         "accounts.remove_user" => {
             let name = text(params, "username").map(str::trim).unwrap_or_default();
-            let directory = crate::accounts::directory::is_directory_name(name)
+            let directory = (crate::accounts::directory::is_directory_name(name)
+                || crate::accounts::oidc::is_oidc_name(name))
                 && crate::accounts::directory::valid_typed_name(name);
             let target = if directory {
                 scrub_text(name)

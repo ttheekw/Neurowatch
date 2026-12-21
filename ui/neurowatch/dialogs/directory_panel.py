@@ -96,7 +96,132 @@ class _CameraPicker(QToolButton):
         self.setText(", ".join(self._names.get(c, c) for c in chosen) if chosen else "Every camera")
 
 
-class DirectoryPanel(QWidget):
+class MappingRows:
+    """The group mappings table of a sign-in source's settings page: a
+    group, its role and its cameras per row, in order."""
+
+    _cameras: list[tuple[str, str]]
+    mappings: QTableWidget
+    add_mapping: QPushButton
+    remove_mapping: QPushButton
+    move_up: QPushButton
+    move_down: QPushButton
+
+    def _build_mappings(self, layout: QVBoxLayout, hint_text: str) -> None:
+        heading = QLabel("Groups and roles")
+        set_label_role(heading, "sectionLabel")
+        layout.addWidget(heading)
+        hint = QLabel(hint_text)
+        hint.setWordWrap(True)
+        set_label_role(hint, "hint")
+        layout.addWidget(hint)
+        self.mappings = QTableWidget(0, 3)
+        self.mappings.setAccessibleName("Group mappings")
+        self.mappings.setHorizontalHeaderLabels(["Group", "Role", "Cameras"])
+        header = self.mappings.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.mappings.verticalHeader().hide()
+        self.mappings.setMinimumHeight(140)
+        layout.addWidget(self.mappings)
+        rows = QHBoxLayout()
+        self.add_mapping = QPushButton("Add Group")
+        self.add_mapping.clicked.connect(lambda: self._add_row("", "viewer", []))
+        self.remove_mapping = QPushButton("Remove")
+        self.remove_mapping.clicked.connect(self._remove_row)
+        self.move_up = QPushButton("Move Up")
+        self.move_up.clicked.connect(lambda: self._move(-1))
+        self.move_down = QPushButton("Move Down")
+        self.move_down.clicked.connect(lambda: self._move(1))
+        for button in (self.add_mapping, self.remove_mapping, self.move_up, self.move_down):
+            rows.addWidget(button)
+        rows.addStretch(1)
+        layout.addLayout(rows)
+        self.mappings.itemSelectionChanged.connect(self._sync)
+
+    def mapping_rows(self) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for row in range(self.mappings.rowCount()):
+            item = self.mappings.item(row, 0)
+            role = self.mappings.cellWidget(row, 1)
+            picker = self.mappings.cellWidget(row, 2)
+            role_key = role.currentData() if isinstance(role, QComboBox) else "viewer"
+            cameras = picker.chosen() if isinstance(picker, _CameraPicker) else []
+            rows.append(
+                {
+                    "group": item.text().strip() if item is not None else "",
+                    "role": role_key,
+                    "cameras": [] if role_key == "admin" else cameras,
+                }
+            )
+        return rows
+
+    def _add_row(self, group: str, role: str, cameras: list[str]) -> None:
+        row = self.mappings.rowCount()
+        self.mappings.insertRow(row)
+        self.mappings.setItem(row, 0, QTableWidgetItem(group))
+        self._set_widgets(row, role, cameras)
+        self.mappings.setCurrentCell(row, 0)
+        self._sync()
+
+    def _set_widgets(self, row: int, role: str, cameras: list[str]) -> None:
+        combo = QComboBox()
+        combo.setAccessibleName("Role of this group")
+        for key, name in ROLES:
+            combo.addItem(name, key)
+        combo.setCurrentIndex(max(0, combo.findData(role)))
+        picker = _CameraPicker(self._cameras, cameras)
+        # Admins have every camera.
+        picker.setEnabled(role != "admin")
+        combo.currentIndexChanged.connect(
+            lambda _i, c=combo, p=picker: p.setEnabled(c.currentData() != "admin")
+        )
+        self.mappings.setCellWidget(row, 1, combo)
+        self.mappings.setCellWidget(row, 2, picker)
+
+    def _remove_row(self) -> None:
+        row = self.mappings.currentRow()
+        if 0 <= row < self.mappings.rowCount():
+            self.mappings.removeRow(row)
+        self._sync()
+
+    def _move(self, step: int) -> None:
+        row = self.mappings.currentRow()
+        target = row + step
+        if not (0 <= row < self.mappings.rowCount() and 0 <= target < self.mappings.rowCount()):
+            return
+        rows = self.mapping_rows()
+        rows[row], rows[target] = rows[target], rows[row]
+        for index in (row, target):
+            mapping = rows[index]
+            self.mappings.setItem(index, 0, QTableWidgetItem(mapping["group"]))
+            self._set_widgets(index, mapping["role"], mapping["cameras"])
+        self.mappings.setCurrentCell(target, 0)
+        self._sync()
+
+    def _sync(self) -> None:
+        row = self.mappings.currentRow()
+        count = self.mappings.rowCount()
+        has = 0 <= row < count
+        self.remove_mapping.setEnabled(has)
+        self.move_up.setEnabled(has and row > 0)
+        self.move_down.setEnabled(has and row < count - 1)
+
+    def load_mappings(self, mappings: object) -> None:
+        self.mappings.setRowCount(0)
+        for mapping in mappings if isinstance(mappings, list) else []:
+            if isinstance(mapping, dict):
+                cameras = mapping.get("cameras")
+                self._add_row(
+                    _text(mapping.get("group")),
+                    _text(mapping.get("role")) or "viewer",
+                    [c for c in cameras if isinstance(c, str)] if isinstance(cameras, list) else [],
+                )
+        self._sync()
+
+
+class DirectoryPanel(MappingRows, QWidget):
     """Every directory setting, the group mappings, and a connection test."""
 
     def __init__(self, cameras: list[tuple[str, str]], run: Run) -> None:
@@ -188,40 +313,12 @@ class DirectoryPanel(QWidget):
         server.addRow("", self.nested_groups)
         layout.addLayout(server)
 
-        heading = QLabel("Groups and roles")
-        set_label_role(heading, "sectionLabel")
-        layout.addWidget(heading)
-        hint = QLabel(
+        self._build_mappings(
+            layout,
             "A group's DN, or its name. Of a user's groups listed here, the highest role "
             "wins; groups with that role add up their cameras. Without a listed group, "
-            "nobody signs in."
+            "nobody signs in.",
         )
-        hint.setWordWrap(True)
-        set_label_role(hint, "hint")
-        layout.addWidget(hint)
-        self.mappings = QTableWidget(0, 3)
-        self.mappings.setAccessibleName("Group mappings")
-        self.mappings.setHorizontalHeaderLabels(["Group", "Role", "Cameras"])
-        header = self.mappings.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.mappings.verticalHeader().hide()
-        self.mappings.setMinimumHeight(140)
-        layout.addWidget(self.mappings)
-        rows = QHBoxLayout()
-        self.add_mapping = QPushButton("Add Group")
-        self.add_mapping.clicked.connect(lambda: self._add_row("", "viewer", []))
-        self.remove_mapping = QPushButton("Remove")
-        self.remove_mapping.clicked.connect(self._remove_row)
-        self.move_up = QPushButton("Move Up")
-        self.move_up.clicked.connect(lambda: self._move(-1))
-        self.move_down = QPushButton("Move Down")
-        self.move_down.clicked.connect(lambda: self._move(1))
-        for button in (self.add_mapping, self.remove_mapping, self.move_up, self.move_down):
-            rows.addWidget(button)
-        rows.addStretch(1)
-        layout.addLayout(rows)
 
         more = QFormLayout()
         self.trust_mfa = QCheckBox("Trust the directory's own MFA")
@@ -262,7 +359,6 @@ class DirectoryPanel(QWidget):
         layout.addStretch(1)
 
         self.allow_insecure.toggled.connect(self.insecure_warning.setVisible)
-        self.mappings.itemSelectionChanged.connect(self._sync)
         self._sync()
 
     # --- loading and reading ----------------------------------------------
@@ -296,33 +392,7 @@ class DirectoryPanel(QWidget):
         self.bind_password.setPlaceholderText(
             STORED_PASSWORD if self._has_password else "the service account's password"
         )
-        self.mappings.setRowCount(0)
-        for mapping in directory.get("mappings") or []:
-            if isinstance(mapping, dict):
-                cameras = mapping.get("cameras")
-                self._add_row(
-                    _text(mapping.get("group")),
-                    _text(mapping.get("role")) or "viewer",
-                    [c for c in cameras if isinstance(c, str)] if isinstance(cameras, list) else [],
-                )
-        self._sync()
-
-    def mapping_rows(self) -> list[dict[str, Any]]:
-        rows: list[dict[str, Any]] = []
-        for row in range(self.mappings.rowCount()):
-            item = self.mappings.item(row, 0)
-            role = self.mappings.cellWidget(row, 1)
-            picker = self.mappings.cellWidget(row, 2)
-            role_key = role.currentData() if isinstance(role, QComboBox) else "viewer"
-            cameras = picker.chosen() if isinstance(picker, _CameraPicker) else []
-            rows.append(
-                {
-                    "group": item.text().strip() if item is not None else "",
-                    "role": role_key,
-                    "cameras": [] if role_key == "admin" else cameras,
-                }
-            )
-        return rows
+        self.load_mappings(directory.get("mappings"))
 
     def changes(self) -> dict[str, Any] | str:
         """``accounts.set_directory``'s ``directory``, or what is wrong. The
@@ -352,59 +422,6 @@ class DirectoryPanel(QWidget):
         if self.bind_password.text():
             changes["bind_password"] = self.bind_password.text()
         return changes
-
-    # --- mappings ---------------------------------------------------------
-
-    def _add_row(self, group: str, role: str, cameras: list[str]) -> None:
-        row = self.mappings.rowCount()
-        self.mappings.insertRow(row)
-        self.mappings.setItem(row, 0, QTableWidgetItem(group))
-        self._set_widgets(row, role, cameras)
-        self.mappings.setCurrentCell(row, 0)
-        self._sync()
-
-    def _set_widgets(self, row: int, role: str, cameras: list[str]) -> None:
-        combo = QComboBox()
-        combo.setAccessibleName("Role of this group")
-        for key, name in ROLES:
-            combo.addItem(name, key)
-        combo.setCurrentIndex(max(0, combo.findData(role)))
-        picker = _CameraPicker(self._cameras, cameras)
-        # Admins have every camera.
-        picker.setEnabled(role != "admin")
-        combo.currentIndexChanged.connect(
-            lambda _i, c=combo, p=picker: p.setEnabled(c.currentData() != "admin")
-        )
-        self.mappings.setCellWidget(row, 1, combo)
-        self.mappings.setCellWidget(row, 2, picker)
-
-    def _remove_row(self) -> None:
-        row = self.mappings.currentRow()
-        if 0 <= row < self.mappings.rowCount():
-            self.mappings.removeRow(row)
-        self._sync()
-
-    def _move(self, step: int) -> None:
-        row = self.mappings.currentRow()
-        target = row + step
-        if not (0 <= row < self.mappings.rowCount() and 0 <= target < self.mappings.rowCount()):
-            return
-        rows = self.mapping_rows()
-        rows[row], rows[target] = rows[target], rows[row]
-        for index in (row, target):
-            mapping = rows[index]
-            self.mappings.setItem(index, 0, QTableWidgetItem(mapping["group"]))
-            self._set_widgets(index, mapping["role"], mapping["cameras"])
-        self.mappings.setCurrentCell(target, 0)
-        self._sync()
-
-    def _sync(self) -> None:
-        row = self.mappings.currentRow()
-        count = self.mappings.rowCount()
-        has = 0 <= row < count
-        self.remove_mapping.setEnabled(has)
-        self.move_up.setEnabled(has and row > 0)
-        self.move_down.setEnabled(has and row < count - 1)
 
     # --- actions ----------------------------------------------------------
 

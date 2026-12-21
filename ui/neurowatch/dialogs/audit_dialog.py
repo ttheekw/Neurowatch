@@ -77,6 +77,8 @@ ACTION_LABELS = {
     "assistant_request": "Assistant request",
     "directory_settings_changed": "Directory settings changed",
     "directory_session_revoked": "Directory session ended",
+    "oidc_settings_changed": "Single sign-on settings changed",
+    "oidc_session_revoked": "Single sign-on session ended",
 }
 
 

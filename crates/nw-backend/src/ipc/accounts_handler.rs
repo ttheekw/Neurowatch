@@ -30,6 +30,22 @@
 //!   accounts.test_directory: {directory?: {fields…, bind_password?}, username?} →
 //!     {ok, error?, user?: {dn, login, groups, disabled, role, cameras}} (no session)
 //!
+//! Single sign-on (OpenID Connect; [`crate::accounts::oidc`]):
+//!   auth.status also says {oidc: {enabled, label?}}: never an address, client or secret
+//!   auth.oidc_begin: {} → {flow_id, authorize_url, expires_in_secs, label}: starts the
+//!     loopback listener; the app opens `authorize_url` in the system browser
+//!   auth.oidc_poll: {flow_id} → {status: pending | complete | failed | cancelled | expired,
+//!     token?, user?, two_step?: {challenge, expires_in}, error?}; a finished answer is
+//!     given once
+//!   auth.oidc_cancel: {flow_id} → {cancelled} (its listener stops at once)
+//!   accounts.get also returns {oidc: {settings, has_client_secret}, oidc_users}
+//!   accounts.oidc.get: {} → {oidc}
+//!   accounts.oidc.set: {oidc: {fields…, client_secret?, clear_client_secret?}} → {oidc}
+//!   accounts.oidc.test: {oidc?: {fields…}} → {ok, error?, issuer?, endpoints…, jwks_keys?,
+//!     warnings?} (no secret sent, nothing saved)
+//!   auth.two_step_begin / auth.two_step_disable take no password from a single sign-on
+//!     user, whose session must then be at most 10 minutes old
+//!
 //! The IPC server's gate ([`super::handler::RpcHandler::dispatch_gated`])
 //! decides who may call which: sign-in itself is open, a user's own
 //! `auth.two_step_*` needs their session, `accounts.*` needs an admin once
@@ -58,6 +74,8 @@ use crate::audit::Caller;
 
 #[path = "accounts_directory.rs"]
 mod directory;
+#[path = "accounts_oidc.rs"]
+mod oidc_methods;
 
 /// Seconds since 1970, for the code's time step.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -77,16 +95,20 @@ pub struct AccountsHandler {
     state: Arc<RwLock<AppState>>,
     clock: Clock,
     directory: Arc<dyn DirectoryClient>,
+    oidc_client: Arc<crate::accounts::oidc::provider::OidcClient>,
+    oidc_flows: Arc<crate::accounts::oidc::flow::Flows>,
 }
 
-/// Whose two-step sign-in a request is about: a local or a directory user.
+/// Whose two-step sign-in a request is about: a local, directory or single
+/// sign-on user.
 #[derive(Clone)]
 struct Owner {
     username: String,
     two_step: Option<TwoStep>,
     /// A local user's password; none for a directory user (the directory
-    /// checks theirs).
+    /// checks theirs) or a single sign-on user (who has none here).
     password: Option<PasswordHash>,
+    oidc: bool,
 }
 
 impl Owner {
@@ -99,18 +121,30 @@ impl Owner {
                     username: u.username.clone(),
                     two_step: u.two_step.clone(),
                     password: None,
+                    oidc: false,
+                })
+        } else if crate::accounts::oidc::is_oidc_name(name) {
+            accounts
+                .oidc_user(name)
+                .filter(|_| accounts.oidc_active())
+                .map(|u| Self {
+                    username: u.username.clone(),
+                    two_step: u.two_step.clone(),
+                    password: None,
+                    oidc: true,
                 })
         } else {
             accounts.user(name).map(|u| Self {
                 username: u.username.clone(),
                 two_step: u.two_step.clone(),
                 password: Some(u.password.clone()),
+                oidc: false,
             })
         }
     }
 
     fn is_directory(&self) -> bool {
-        self.password.is_none()
+        self.password.is_none() && !self.oidc
     }
 }
 
@@ -220,6 +254,8 @@ impl AccountsHandler {
             state,
             clock: Arc::new(system_clock),
             directory: Arc::new(dir::ldap::LdapDirectory),
+            oidc_client: Arc::default(),
+            oidc_flows: Arc::default(),
         }
     }
 
@@ -261,6 +297,7 @@ impl AccountsHandler {
                     "enabled": st.config.accounts.enabled,
                     "user": user,
                     "directory": directory::status(&st.config.accounts),
+                    "oidc": oidc_methods::status(&st.config.accounts),
                 }))
             }
             "auth.login" => {
@@ -279,6 +316,9 @@ impl AccountsHandler {
                 }
             }
             "auth.login_code" => self.login_code(params).await,
+            "auth.oidc_begin" => self.oidc_begin(caller).await,
+            "auth.oidc_poll" => self.oidc_poll(params),
+            "auth.oidc_cancel" => self.oidc_cancel(params),
             "auth.logout" => {
                 if let Some(token) = params["token"].as_str() {
                     Arc::clone(&self.state.read().await.sessions).logout(token);
@@ -297,6 +337,9 @@ impl AccountsHandler {
             "accounts.set_user" => self.set_user(params).await,
             "accounts.set_directory" => self.set_directory(params, caller).await,
             "accounts.test_directory" => self.test_directory(params).await,
+            "accounts.oidc.get" => Ok(self.oidc_get().await),
+            "accounts.oidc.set" => self.oidc_set(params, caller).await,
+            "accounts.oidc.test" => self.oidc_test(params).await,
             "accounts.remove_user" => {
                 let username = text(params, "username")?.to_owned();
                 self.change(|accounts| {
@@ -308,6 +351,17 @@ impl AccountsHandler {
                             .directory_users
                             .retain(|u| !u.username.eq_ignore_ascii_case(&username));
                         if accounts.directory_users.len() == before {
+                            return Err("user not found".into());
+                        }
+                        return Ok(());
+                    }
+                    // A single sign-on user's record, likewise.
+                    if crate::accounts::oidc::is_oidc_name(&username) {
+                        let before = accounts.oidc_users.len();
+                        accounts
+                            .oidc_users
+                            .retain(|u| !u.username.eq_ignore_ascii_case(&username));
+                        if accounts.oidc_users.len() == before {
                             return Err("user not found".into());
                         }
                         return Ok(());
@@ -359,11 +413,18 @@ impl AccountsHandler {
             .iter()
             .map(dir::DirectoryUser::view)
             .collect();
+        let oidc_users: Vec<Value> = accounts
+            .oidc_users
+            .iter()
+            .map(crate::accounts::oidc::OidcUser::view)
+            .collect();
         json!({
             "enabled": accounts.enabled,
             "users": users,
             "directory": accounts.directory.view(),
             "directory_users": directory_users,
+            "oidc": accounts.oidc.view(),
+            "oidc_users": oidc_users,
         })
     }
 
@@ -372,16 +433,18 @@ impl AccountsHandler {
         &self,
         edit: impl FnOnce(&mut AccountsConfig) -> Result<(), String>,
     ) -> Result<(), RpcError> {
-        let mut st = self.state.write().await;
-        let mut next = st.config.accounts.clone();
-        edit(&mut next).map_err(RpcError::invalid_params)?;
-        next.validate().map_err(RpcError::invalid_params)?;
-        let previous = std::mem::replace(&mut st.config.accounts, next);
-        if let Err(error) = st.save_config() {
-            st.config.accounts = previous;
-            return Err(RpcError::internal(error.to_string()));
+        oidc_methods::change_accounts(&self.state, edit).await
+    }
+
+    /// For a single sign-on user (no password here): `Err` unless the
+    /// session in `params` began within [`oidc_methods::REAUTH_WINDOW`].
+    async fn recently_signed_in(&self, params: &Value) -> Result<(), RpcError> {
+        let token = text(params, "token")?;
+        let sessions = Arc::clone(&self.state.read().await.sessions);
+        match sessions.session_age(token) {
+            Some(age) if age <= oidc_methods::REAUTH_WINDOW => Ok(()),
+            _ => Err(RpcError::invalid_params(oidc_methods::SIGN_IN_AGAIN)),
         }
-        Ok(())
     }
 
     /// The user behind `params.token`, the sessions and the key file's path.
@@ -586,7 +649,15 @@ impl AccountsHandler {
         drop(attempt);
         sessions.clear_failures(&key);
         let st = self.state.read().await;
-        let (token, session) = if user.is_directory() {
+        let (token, session) = if user.oidc {
+            let current = st
+                .config
+                .accounts
+                .oidc_user(&user.username)
+                .filter(|_| st.config.accounts.oidc_active())
+                .ok_or_else(|| start_again(START_AGAIN))?;
+            sessions.start_oidc_session(current)
+        } else if user.is_directory() {
             let current = st
                 .config
                 .accounts
@@ -609,7 +680,14 @@ impl AccountsHandler {
 
     async fn two_step_begin(&self, params: &Value) -> Result<Value, RpcError> {
         let (user, sessions, _) = self.signed_in(params).await?;
-        let password = text(params, "password")?.to_owned();
+        // A single sign-on user has no password here: a recent sign-in
+        // with the provider stands for it.
+        let password = if user.oidc {
+            self.recently_signed_in(params).await?;
+            None
+        } else {
+            Some(text(params, "password")?.to_owned())
+        };
         if user.two_step.is_some() {
             return Err(RpcError::invalid_params(
                 "Two-step sign-in is already on for your account",
@@ -629,11 +707,14 @@ impl AccountsHandler {
         }
         let key = user.username.to_lowercase();
         let attempt = sessions.attempt(&key).map_err(RpcError::invalid_params)?;
-        if !self.password_is_right(&user, password).await? {
-            attempt.failed();
-            tracing::warn!(username = %user.username, "Wrong password for two-step sign-in setup");
-            return Err(RpcError::invalid_params("The password is wrong"));
+        if let Some(password) = password {
+            if !self.password_is_right(&user, password).await? {
+                attempt.failed();
+                tracing::warn!(username = %user.username, "Wrong password for two-step sign-in setup");
+                return Err(RpcError::invalid_params("The password is wrong"));
+            }
         }
+        drop(attempt);
         let secret = two_step::new_secret()
             .ok_or_else(|| RpcError::internal("No random numbers from the system"))?;
         let base32 = two_step::secret_base32(&secret);
@@ -746,17 +827,24 @@ impl AccountsHandler {
 
     async fn two_step_disable(&self, params: &Value) -> Result<Value, RpcError> {
         let (user, sessions, key_path) = self.signed_in(params).await?;
-        let password = text(params, "password")?.to_owned();
+        let password = if user.oidc {
+            self.recently_signed_in(params).await?;
+            None
+        } else {
+            Some(text(params, "password")?.to_owned())
+        };
         let code = text(params, "code")?;
         if user.two_step.is_none() {
             return Err(RpcError::invalid_params(IS_OFF));
         }
         let key = user.username.to_lowercase();
         let attempt = sessions.attempt(&key).map_err(RpcError::invalid_params)?;
-        if !self.password_is_right(&user, password).await? {
-            attempt.failed();
-            tracing::warn!(username = %user.username, "Wrong password turning two-step sign-in off");
-            return Err(RpcError::invalid_params("The password is wrong"));
+        if let Some(password) = password {
+            if !self.password_is_right(&user, password).await? {
+                attempt.failed();
+                tracing::warn!(username = %user.username, "Wrong password turning two-step sign-in off");
+                return Err(RpcError::invalid_params("The password is wrong"));
+            }
         }
         let Some(proof) = self.check_code(&key_path, &user, code, true).await? else {
             attempt.failed();
@@ -790,6 +878,9 @@ impl AccountsHandler {
                 .ok_or_else(|| RpcError::invalid_params("Sign in again first"))?;
             if session.source() == Source::Directory {
                 return Err(RpcError::invalid_params(directory::CHANGE_IN_DIRECTORY));
+            }
+            if session.source() == Source::Oidc {
+                return Err(RpcError::invalid_params(oidc_methods::CHANGE_WITH_PROVIDER));
             }
             let stored = st
                 .config

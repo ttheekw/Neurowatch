@@ -450,6 +450,13 @@ pub fn resolve(mappings: &[GroupMapping], groups: &[String]) -> Option<Grant> {
         .iter()
         .filter(|m| groups.iter().any(|g| filter::group_matches(&m.group, g)))
         .collect();
+    grant_of(&matching)
+}
+
+/// What the mappings that match a user give (see [`resolve`]): the highest
+/// role, with the cameras of the mappings giving it. Single sign-on
+/// (`crate::accounts::oidc`) matches its groups its own way and shares this.
+pub fn grant_of(matching: &[&GroupMapping]) -> Option<Grant> {
     let role = matching.iter().map(|m| m.role).max()?;
     if role == Role::Admin {
         return Some(Grant {
