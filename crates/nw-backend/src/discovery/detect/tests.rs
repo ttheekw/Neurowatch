@@ -1848,7 +1848,7 @@ async fn no_password_reaches_logs_statuses_or_errors() {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = crate::logging::test_capture::set_default(subscriber);
 
     let wrong = "Wr0ng-pw!";
     let digest = mock_rtsp(hikvision()).await;
