@@ -16,8 +16,9 @@
 //!   from the relay; what a request changes is audited as that portal user
 //!   and device;
 //! * a recording location is only ever one of this node's drives
-//!   (`storage.select`), never a path from the request (`storage.use_folder`
-//!   is refused);
+//!   (`storage.select`, `storage.add`), never a path from the request
+//!   (`storage.use_folder` and `storage.add_folder` are refused);
+//!   `storage.remove` takes only a recording drive already in use;
 //! * a camera address is a network address (`rtsp`, `rtsps`, `rtmp`, `http`,
 //!   `https` with a host), never a local file, capture device or other scheme;
 //! * stored camera passwords are never sent back (`has_password` instead), and
@@ -695,6 +696,19 @@ impl RemoteConfig {
             "storage.select" => {
                 let mount_point = params.get("mount_point").cloned().unwrap_or(Value::Null);
                 self.call("storage.select", json!({ "mount_point": mount_point }), actor)
+                    .await
+            }
+            // Another recording drive: one from the node's own scan, never a path.
+            "storage.add" => {
+                let mount_point = params.get("mount_point").cloned().unwrap_or(Value::Null);
+                self.call("storage.add", json!({ "mount_point": mount_point }), actor)
+                    .await
+            }
+            // Stop recording to one of the recording drives in use (it is
+            // only ever taken off the list; nothing is deleted).
+            "storage.remove" => {
+                let path = params.get("path").cloned().unwrap_or(Value::Null);
+                self.call("storage.remove", json!({ "path": path }), actor)
                     .await
             }
             _ => Err("this request is not allowed from the web portal".to_owned()),
@@ -3789,6 +3803,46 @@ mod tests {
             .contains("not allowed from the web portal"));
         assert_ne!(config.recording.storage_path, "/etc");
         assert_eq!(config.debug.gst_log, "warn");
+    }
+
+    /// More recording drives (`recording::pool`): the portal adds one from
+    /// the recorder's own scan and takes one in use off the list; it never
+    /// sends a folder.
+    #[tokio::test]
+    async fn recording_drives_are_never_added_by_path_from_the_portal() {
+        let (remote, state, path) = remote("drives");
+        let folder = std::env::temp_dir();
+        let folder = folder.to_string_lossy();
+        let by_setting = remote
+            .as_owner(
+                "config.set",
+                &json!({"recording": {"extra_storage_paths": [folder]}}),
+            )
+            .await;
+        let by_folder = remote
+            .as_owner("storage.add_folder", &json!({"path": folder}))
+            .await;
+        // A path beside the drive is dropped; one that is no drive is refused.
+        let by_mount = remote
+            .as_owner(
+                "storage.add",
+                &json!({"mount_point": "/no/such/drive", "path": folder}),
+            )
+            .await;
+        let unknown = remote
+            .as_owner("storage.remove", &json!({"path": folder}))
+            .await;
+        let config = state.read().await.config.clone();
+        done(&state, &path).await;
+        assert!(by_setting
+            .unwrap_err()
+            .contains("cannot be changed from the web portal"));
+        assert!(by_folder
+            .unwrap_err()
+            .contains("not allowed from the web portal"));
+        assert!(by_mount.unwrap_err().contains("not available"));
+        assert!(unknown.unwrap_err().contains("is not a recording drive"));
+        assert!(config.recording.extra_storage_paths.is_empty());
     }
 
     /// The failover folder (`recording::failover`) is a path on the recorder:

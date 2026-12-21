@@ -726,6 +726,7 @@ impl RpcHandler {
         st.clear_live_stream(&id);
         st.stream_health.forget(&id);
         st.forget_manual_recording(&id);
+        st.placement.forget(&id);
         st.config.cameras.remove(idx);
         st.config
             .plugins
@@ -1272,6 +1273,7 @@ impl RpcHandler {
                 "disk_threshold_percent": cfg.recording.disk_threshold_percent,
                 "archive": cfg.recording.archive,
                 "failover_path": cfg.recording.failover_path.clone().unwrap_or_default(),
+                "extra_storage_paths": cfg.recording.extra_storage_paths,
             },
             "debug": {
                 "gst_log": cfg.debug.gst_log,

@@ -66,7 +66,7 @@ pub fn judge(
 /// Write and remove [`WRITE_TEST_FILE`] in `root`; its drive's space. A
 /// folder that does not exist yet is not tested: the guard has passed it, so
 /// it was never recorded to and its first recording creates it.
-fn write_test(root: &Path) -> Result<Option<(u64, u64)>, String> {
+pub(crate) fn write_test(root: &Path) -> Result<Option<(u64, u64)>, String> {
     if !root.is_dir() {
         return Ok(None);
     }
@@ -113,8 +113,18 @@ pub struct Judged {
 /// folder and every recording location (the recording folder, cameras' own).
 pub fn plan(st: &crate::app_state::AppState) -> Option<Plan> {
     let failover = st.failover_root()?;
-    let mut roots = vec![st.global_storage_root()];
+    // With several recording drives (`recording::pool`) the failover folder
+    // is for when none of them can be used: while another one can, the
+    // recording folder has not failed over.
+    let mut roots = if st.other_drive_usable(&st.global_storage_root()) {
+        Vec::new()
+    } else {
+        vec![st.global_storage_root()]
+    };
     for cam in &st.config.cameras {
+        if crate::app_state::own_folder(cam).is_none() {
+            continue;
+        }
         let root = st.camera_storage_root(cam);
         if !roots.contains(&root) {
             roots.push(root);

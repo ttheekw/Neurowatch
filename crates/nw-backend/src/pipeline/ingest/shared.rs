@@ -459,7 +459,7 @@ impl IngestSupervisor {
             Err(error) => return failed(error.to_string()),
         };
         // Each segment into the folder of the day it is written (a run can last days).
-        builder::file_segments_by_day(&pipeline);
+        builder::file_segments_by_day(&pipeline, self.segment_placement());
         let input = |name: &str| {
             pipeline
                 .by_name(name)

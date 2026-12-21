@@ -8,6 +8,7 @@ pub mod failover;
 pub mod manual;
 pub mod mkv_timing;
 pub mod policy;
+pub mod pool;
 pub mod progress;
 pub mod quota;
 pub mod retention;

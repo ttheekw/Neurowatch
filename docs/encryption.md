@@ -499,7 +499,7 @@ NeuroWatch keeps its files in a few folders. On Linux, `~/.config/neurowatch`
 
 | What | Where | Encrypted by NeuroWatch | Protection |
 |---|---|---|---|
-| Recordings | The recording folder (by default `~/Videos/neurowatch`), and each camera's own folder if set | No | The operating system's file permissions for the folder. |
+| Recordings | The recording folder (by default `~/Videos/neurowatch`), each other recording drive (**Settings → Recording → More Drives**), and each camera's own folder if set | No | The operating system's file permissions for the folder. |
 | Recordings in the failover folder | **Settings → Recording → Failover Folder** (`recording.failover_path`) | No | As above. |
 | Archived recordings | **Settings → Archive** folder, for example on a NAS | No | As above, and the share's own settings. |
 | Exported clips (MP4, manifest, signature, drawings file) | Where you save them; portal exports in the local data folder's `exports` until uploaded | No | As above. Signed exports show whether the files changed; they do not hide the video. See [Signed exports](signed-exports.md). |

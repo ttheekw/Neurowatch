@@ -248,7 +248,8 @@ class _SettingsSaveWorker(Worker):
 
     A recording drive picked in Settings is prepared first (``storage.select``
     creates and checks its folder); if that fails, the other settings are
-    still saved and the recording location stays as it was.
+    still saved and the recording location stays as it was. The same goes for
+    more recording drives the recorder refuses.
     """
 
     result = Signal(object)  # refreshed config dict or Exception
@@ -272,7 +273,7 @@ class _SettingsSaveWorker(Worker):
                 except IpcError as exc:
                     recording.pop("storage_path", None)
                     self.drive_failed.emit(exc.message)
-            reply = client.call("config.set", self._config)
+            reply = self._save(client)
             if restart_reply(reply):
                 # The recorder restarts to apply a new video decoder choice:
                 # it saved what was sent, and is not there to ask right now.
@@ -282,6 +283,24 @@ class _SettingsSaveWorker(Worker):
             self.result.emit(client.call("config.get") or self._config)
         except Exception as exc:
             self.result.emit(exc)
+
+    def _save(self, client: SyncIpcClient) -> object:
+        """``config.set``; without the recording drives when they are why it
+        was refused (one that cannot be used), which is then reported."""
+        recording = self._config.get("recording")
+        if not isinstance(recording, dict) or "extra_storage_paths" not in recording:
+            return client.call("config.set", self._config)
+        try:
+            return client.call("config.set", self._config)
+        except IpcError as exc:
+            drives = recording.pop("extra_storage_paths")
+            try:
+                reply = client.call("config.set", self._config)
+            except IpcError:
+                recording["extra_storage_paths"] = drives
+                raise
+            self.drive_failed.emit(exc.message)
+            return reply
 
 
 class _PollWorker(Worker):

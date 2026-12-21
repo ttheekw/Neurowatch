@@ -476,6 +476,11 @@ pub struct RecordingGlobalConfig {
     /// (`crate::recording::failover`); `None` (or empty): off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failover_path: Option<String>,
+    /// More recording drives beside `storage_path`: cameras recording there
+    /// are spread over all of them (`crate::recording::pool`). Empty: one
+    /// drive, as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_storage_paths: Vec<String>,
 }
 
 /// The archive tier: finished recordings older than `after_days` move from
@@ -666,6 +671,7 @@ impl Default for RecordingGlobalConfig {
             storage_ids: std::collections::BTreeMap::new(),
             archive: ArchiveConfig::default(),
             failover_path: None,
+            extra_storage_paths: Vec::new(),
         }
     }
 }

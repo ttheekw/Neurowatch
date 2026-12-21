@@ -7,6 +7,16 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Record to several drives.** **Settings → Recording → More Drives** adds
+  drives beside the storage path, and cameras are spread over them so they fill
+  evenly instead of one after the other; a bigger drive takes more. If a drive
+  goes missing, turns read-only or is full, its cameras record on the others,
+  and a missing drive raises a **Recording storage missing** event that names
+  it. Also in the web portal's recorder settings and as `neurowatch storage add`
+  and `neurowatch storage remove`. With one drive nothing changes.
+- **The Plugins page says where a plugin's detection runs and how fast**, for
+  example "Detection: CPU · 40 ms/picture", when the plugin reports it. It also
+  shows this when the plugin uses NeuroWatch's own decoded pictures.
 - **Fixed: NeuroWatch did not open on newer Linux systems in an X11 session.**
   On Ubuntu 24.04 and 26.04, Debian 13, Fedora and Arch with the Mesa graphics
   drivers it stopped at start with "Could not initialize GLX", and in a Wayland

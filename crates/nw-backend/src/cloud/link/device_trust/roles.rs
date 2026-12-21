@@ -54,6 +54,8 @@ pub const ADMIN_METHODS: &[&str] = &[
     "recording.set_config",
     "storage.list",
     "storage.select",
+    "storage.add",
+    "storage.remove",
     "alerts.get",
     "alerts.set",
     "alerts.test",

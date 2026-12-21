@@ -11,7 +11,8 @@ before.) ``status`` prints the same once, from any terminal; ``events``
 lists recent events and, with ``--follow``, prints new ones as they happen.
 ``storage list`` shows the drives recordings can go to (disks, ZFS datasets,
 network shares) and ``storage set PATH`` records to an existing folder on one
-of them (``storage.use_folder``); ``storage failover [PATH|off]`` shows or sets
+of them (``storage.use_folder``); ``storage add PATH`` and ``storage remove
+PATH`` record to several at once; ``storage failover [PATH|off]`` shows or sets
 the folder recording continues in while the recording folder cannot be used.
 NeuroWatch Cloud (``neurowatch.cloud.headless``)
 adds its status line, ``--link CODE --name NAME`` for ``--headless`` and the
@@ -442,6 +443,18 @@ def _parser() -> argparse.ArgumentParser:
     choose.add_argument(
         "path", help="the folder; it must exist and NeuroWatch must be able to write to it"
     )
+    more = storage_actions.add_parser(
+        "add",
+        help="record to one more folder, on another drive: cameras are spread over them"
+        " so the drives fill evenly",
+    )
+    more.add_argument(
+        "path", help="the folder; it must exist and NeuroWatch must be able to write to it"
+    )
+    less = storage_actions.add_parser(
+        "remove", help="stop recording to one of several folders; its recordings stay there"
+    )
+    less.add_argument("path", help="the folder, as 'storage list' shows it")
     failover = storage_actions.add_parser(
         "failover",
         help="the failover folder recording continues in while the recording folder"
@@ -582,7 +595,12 @@ def print_drives(rpc: Rpc, say: Callable[[str], None], *, show_all: bool = False
         say(_storage_failure(exc))
         return 1
     scan = StorageScan.from_json(listed if isinstance(listed, dict) else {})
-    say(f"Recording folder: {scan.storage_path or 'the default'}")
+    if len(scan.pool) > 1:
+        say("Recording to these folders, filled evenly:")
+        for in_use in scan.pool:
+            say(f"  {in_use.path} · {in_use.describe()}")
+    else:
+        say(f"Recording folder: {scan.storage_path or 'the default'}")
     shown = [d for d in scan.drives if show_all or d.recommended or d.selected]
     for drive in shown:
         notes = [f"{kind_label(drive)} ({drive.filesystem})", describe_space(drive)]
@@ -623,6 +641,33 @@ def set_folder(rpc: Rpc, path: str, say: Callable[[str], None]) -> int:
     say(f"Recording to {now} from now on")
     if isinstance(before, str) and before:
         say(f"Recordings made so far stay in {before}; nothing was moved or deleted")
+    return 0
+
+
+def add_drive(rpc: Rpc, path: str, say: Callable[[str], None]) -> int:
+    """Record to ``path`` too (``storage.add_folder``: checked like
+    ``storage.use_folder``)."""
+    folder = os.path.abspath(os.path.expanduser(path))
+    try:
+        result = rpc("storage.add_folder", {"path": folder}, _STORAGE_TIMEOUT_S)
+    except Exception as exc:
+        say(_storage_failure(exc, f"Cannot record to {folder}"))
+        return 1
+    now = result.get("path") if isinstance(result, dict) else None
+    say(f"Recording to {now or folder} too; cameras move there as their next files start")
+    return 0
+
+
+def remove_drive(rpc: Rpc, path: str, say: Callable[[str], None]) -> int:
+    """Stop recording to ``path``, one of several folders (``storage.remove``)."""
+    folder = os.path.abspath(os.path.expanduser(path))
+    try:
+        rpc("storage.remove", {"path": folder}, _STORAGE_TIMEOUT_S)
+    except Exception as exc:
+        say(_storage_failure(exc, f"Cannot remove {folder}"))
+        return 1
+    say(f"No longer recording to {folder}")
+    say("Its recordings stay there and still play; they are no longer cleaned up")
     return 0
 
 
@@ -721,6 +766,10 @@ def main(argv: list[str] | None = None, out: TextIO = sys.stdout) -> int:
                 return print_drives(rpc, say, show_all=args.all)
             if args.storage_command == "failover":
                 return failover_command(rpc, args.path, say)
+            if args.storage_command == "add":
+                return add_drive(rpc, args.path, say)
+            if args.storage_command == "remove":
+                return remove_drive(rpc, args.path, say)
             return set_folder(rpc, args.path, say)
         result = cloud_cli.run_command(args, rpc, say)
         if result is not None:

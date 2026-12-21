@@ -435,9 +435,8 @@ async fn snapshot(state: &Arc<RwLock<AppState>>) -> HealthSnapshot {
         // Drives something records to.
         let mut roots: Vec<PathBuf> = Vec::new();
         for cam in &st.config.cameras {
-            if let Some(path) = st.recording.recording_storage_path(&cam.id) {
-                // Its own folder, the failover folder or the global one.
-                let root = st.storage_root_of(cam, path);
+            // Its own folder, the failover folder or a recording drive.
+            if let Some(root) = st.writing_root(cam) {
                 if !roots.contains(&root) {
                     roots.push(root);
                 }
@@ -476,6 +475,27 @@ async fn snapshot(state: &Arc<RwLock<AppState>>) -> HealthSnapshot {
             .filter(|(root, _)| in_use.contains(root))
             .filter(|(root, _)| !failed_over.iter().any(|(over, _)| over == root))
             .collect();
+        // A recording drive of several (`recording::pool`) that is missing or
+        // cannot be written: its cameras record on the others, which its
+        // event says.
+        missing_storage.extend(
+            st.pool_problems()
+                .into_iter()
+                .map(|(root, reason)| {
+                    let detail = format!("{}: {reason}", root.display());
+                    (root, detail)
+                })
+                .filter(|(root, _)| !failed_over.iter().any(|(over, _)| over == root)),
+        );
+        let pool = st.pool_roots();
+        if pool.len() > 1 {
+            for (root, reason) in &mut missing_storage {
+                if pool.contains(root) && st.other_drive_usable(root) {
+                    *reason =
+                        format!("{reason}; recording continues on the other recording drives");
+                }
+            }
+        }
         missing_storage.extend(failed_over);
         roots.retain(|root| st.storage.is_ready(root));
         let plugin_lagging = st.plugins.lagging(&st.config.plugins.servers);
@@ -1123,6 +1143,67 @@ mod tests {
     /// (`recording::failover`) is one "Recording storage missing" event that
     /// says recording continues, also when its drive is there but full; with
     /// the failover folder gone, the plain events as before.
+    /// One of several recording drives (`recording::pool`) that goes missing,
+    /// or can no longer be written, is an event saying where recording goes on.
+    #[tokio::test]
+    async fn a_lost_recording_drive_is_one_event_saying_recording_continues() {
+        use crate::storage_guard::Readiness;
+        let base = std::env::temp_dir().join(format!("nw-health-pool-{}", uuid::Uuid::new_v4()));
+        let (a, b) = (base.join("a"), base.join("b"));
+        let mut config = crate::config::AppConfig::default();
+        config.recording.storage_path = a.to_string_lossy().into_owned();
+        config.recording.extra_storage_paths = vec![b.to_string_lossy().into_owned()];
+        let st = AppState::new(
+            config,
+            base.join("config.json"),
+            crate::pipeline::hwaccel::HwAccelKind::Software,
+        );
+        st.storage
+            .set(&b, Readiness::Missing("b is not there".into()));
+        let state = Arc::new(RwLock::new(st));
+
+        let found = snapshot(&state).await.missing_storage;
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, b);
+        assert_eq!(
+            found[0].1,
+            "b is not there; recording continues on the other recording drives"
+        );
+
+        // There, but read-only.
+        {
+            let mut st = state.write().await;
+            st.storage.set(&b, Readiness::Ready);
+            st.pool_drives = vec![crate::recording::pool::Drive {
+                root: b.clone(),
+                ready: true,
+                problem: Some("read-only".into()),
+                settling: false,
+                space: None,
+                recorded_bytes: 0,
+                recent_bytes: 0,
+            }];
+        }
+        let found = snapshot(&state).await.missing_storage;
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].1.contains("read-only"), "{found:?}");
+        assert!(found[0].1.contains("recording continues"), "{found:?}");
+
+        // Every drive gone: nothing claims that recording continues.
+        {
+            let mut st = state.write().await;
+            st.pool_drives.clear();
+            st.storage
+                .set(&a, Readiness::Missing("a is not there".into()));
+            st.storage
+                .set(&b, Readiness::Missing("b is not there".into()));
+        }
+        let found = snapshot(&state).await.missing_storage;
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().all(|(_, why)| !why.contains("continues")));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     #[tokio::test]
     async fn a_failed_over_location_is_one_event_saying_recording_continues() {
         use crate::storage_guard::Readiness;

@@ -22,6 +22,7 @@ HERE = Path(__file__).resolve().parent
 # makes a small CI machine slow enough to disturb the seconds the scenarios measure.
 JOBS = 4
 EXPECTED_MINUTES = {
+    "R11": 7.5,
     "R5": 6.6,
     "R4": 6.2,
     "R10": 5.0,
@@ -43,6 +44,7 @@ SCENARIOS = {
     "R8": "test_r8_clock.py",
     "R9": "test_r9_keyframes_stop.py",
     "R10": "test_r10_drive_not_writable.py",
+    "R11": "test_r11_recording_drives.py",
     "fake cloud": "test_fakecloud.py",
 }
 

@@ -282,7 +282,15 @@ pub(crate) fn is_date_stamp(name: &str) -> bool {
 /// folder of the day it is written (`segment_path`, through splitmuxsink's
 /// `format-location`). The folder is made on the day's first segment; if it
 /// cannot be, the segment goes where the run started (never lost).
-pub(crate) fn file_segments_by_day(pipeline: &gstreamer::Pipeline) {
+///
+/// With several recording drives (`crate::recording::pool`), `placement`
+/// names the camera's drive: a segment goes there when it is another pool
+/// drive than the run's and its marker is there, so a recording changes
+/// drive at a segment boundary, without a restart.
+pub(crate) fn file_segments_by_day(
+    pipeline: &gstreamer::Pipeline,
+    placement: Option<(std::sync::Arc<crate::recording::pool::Placement>, String)>,
+) {
     use gstreamer::prelude::*;
     let Some(mux) = pipeline.by_name(RECORDING_MUX) else {
         return;
@@ -297,6 +305,19 @@ pub(crate) fn file_segments_by_day(pipeline: &gstreamer::Pipeline) {
             .unwrap_or(0);
         let today = crate::app_state::current_local_date_stamp();
         let mut path = segment_path(&location, fragment, &today);
+        if let Some((placement, camera)) = &placement {
+            if let Some(moved) = placement.redirect(camera, Path::new(&path)) {
+                let folder_ready = moved.parent().is_some_and(|folder| {
+                    folder.is_dir() || std::fs::create_dir_all(folder).is_ok()
+                });
+                if folder_ready {
+                    path = moved.to_string_lossy().into_owned();
+                } else {
+                    // Not there after all: the run's drive, as before.
+                    placement.started(camera, Some(Path::new(&location)));
+                }
+            }
+        }
         if let Some(folder) = Path::new(&path).parent() {
             if !folder.is_dir() && std::fs::create_dir_all(folder).is_err() {
                 path = segment_path(&location, fragment, "");
@@ -708,7 +729,7 @@ mod tests {
             tail = super::recording_tail(&location, 1, false)
         );
         let pipeline = super::build(&description).unwrap();
-        super::file_segments_by_day(&pipeline);
+        super::file_segments_by_day(&pipeline, None);
         pipeline.set_state(gstreamer::State::Playing).unwrap();
         let bus = pipeline.bus().unwrap();
         loop {
@@ -734,6 +755,63 @@ mod tests {
             "nothing in the run's first day's folder"
         );
         let _ = fs::remove_dir_all(camera.parent().unwrap());
+    }
+
+    /// With several recording drives (`recording::pool`), a running
+    /// recording placed on another drive writes its next segment there,
+    /// without a restart, and only once that drive's marker is there.
+    #[test]
+    fn a_real_recording_run_moves_to_its_new_drive_at_a_segment() {
+        gstreamer::init().unwrap();
+        let base =
+            std::env::temp_dir().join(format!("nw-rec-pool-{}", uuid::Uuid::new_v4().simple()));
+        let (a, b) = (base.join("a"), base.join("b"));
+        let today = crate::app_state::current_local_date_stamp();
+        let started = a.join("cam-1").join(&today);
+        fs::create_dir_all(&started).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(b.join(crate::storage_guard::MARKER_FILE), "id").unwrap();
+        let placement = std::sync::Arc::new(crate::recording::pool::Placement::default());
+        placement.set_pool(vec![a.clone(), b.clone()]);
+        placement.assign("cam-1", &b);
+        let location = recording_location(started.to_str().unwrap(), "cam-1");
+        let description = format!(
+            "videotestsrc name=camera_source num-buffers=30 is-live=true \
+               ! video/x-raw,width=160,height=120,framerate=30/1 \
+               ! x264enc name=camera_encoder key-int-max=15 tune=zerolatency \
+               ! h264parse ! {tail}",
+            tail = super::recording_tail(&location, 1, false)
+        );
+        let pipeline = super::build(&description).unwrap();
+        super::file_segments_by_day(
+            &pipeline,
+            Some((std::sync::Arc::clone(&placement), "cam-1".into())),
+        );
+        pipeline.set_state(gstreamer::State::Playing).unwrap();
+        let bus = pipeline.bus().unwrap();
+        loop {
+            let message = bus
+                .timed_pop(gstreamer::ClockTime::from_seconds(20))
+                .expect("finished");
+            match message.view() {
+                gstreamer::MessageView::Eos(_) => break,
+                gstreamer::MessageView::Error(error) => panic!("{}", error.error()),
+                _ => {}
+            }
+        }
+        pipeline.set_state(gstreamer::State::Null).unwrap();
+        let on_b: Vec<_> = fs::read_dir(b.join("cam-1").join(&today))
+            .expect("the new drive's folder was made")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(on_b.len(), 1, "the segment is on the new drive");
+        assert_eq!(
+            fs::read_dir(&started).unwrap().count(),
+            0,
+            "nothing on the old drive"
+        );
+        assert_eq!(placement.writing("cam-1"), Some(b.clone()));
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
