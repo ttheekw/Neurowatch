@@ -11,6 +11,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
+from neurowatch.utils import recorder_time
+
 #: Kinds stored before plugin events had their own record: they read as a
 #: plugin event, "(older event)".
 LEGACY_KINDS: dict[str, str] = {"person": "Person", "vehicle": "Vehicle", "animal": "Animal"}
@@ -315,43 +317,42 @@ def metadata_lines(event: Event, names: dict[str, str]) -> list[str]:
 
 
 def when_text(ms: int, now_ms: int | None = None) -> str:
-    """``14:03:21`` today, ``Mon 14:03`` this week, else ``2026-10-01 14:03``."""
+    """``14:03:21`` today, ``Mon 14:03`` this week, else ``2026-10-01 14:03``
+    (the recorder's time zone)."""
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
-    now = time.localtime(now_ms / 1000)
-    then = time.localtime(ms / 1000)
-    if (then.tm_year, then.tm_yday) == (now.tm_year, now.tm_yday):
-        return time.strftime("%H:%M:%S", then)
+    if recorder_time.date_of(ms) == recorder_time.date_of(now_ms):
+        return recorder_time.strftime("%H:%M:%S", ms)
     age_days = (now_ms - ms) / 86_400_000
     if 0 <= age_days < 6:
-        return time.strftime("%a %H:%M", then)
-    return time.strftime("%Y-%m-%d %H:%M", then)
+        return recorder_time.strftime("%a %H:%M", ms)
+    return recorder_time.strftime("%Y-%m-%d %H:%M", ms)
 
 
 def clock_text(ms: int) -> str:
-    """``14:03:21`` in local time."""
-    return time.strftime("%H:%M:%S", time.localtime(ms / 1000))
+    """``14:03:21`` in the recorder's time zone."""
+    return recorder_time.strftime("%H:%M:%S", ms)
 
 
 def day_text(ms: int, now_ms: int | None = None) -> str:
     """``Today``, ``Yesterday``, ``Monday 12 October``, or with the year when
-    it is not this year: the heading over a day's events."""
+    it is not this year: the heading over a day's events (the recorder's
+    calendar)."""
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
-    now = time.localtime(now_ms / 1000)
-    then = time.localtime(ms / 1000)
-    today = time.mktime((now.tm_year, now.tm_mon, now.tm_mday, 0, 0, 0, 0, 0, -1))
-    day = time.mktime((then.tm_year, then.tm_mon, then.tm_mday, 0, 0, 0, 0, 0, -1))
-    days = round((today - day) / 86400)
+    today = recorder_time.date_of(now_ms)
+    then = recorder_time.to_local(ms)
+    days = (today - then.date()).days
     if days == 0:
         return "Today"
     if days == 1:
         return "Yesterday"
-    text = f"{time.strftime('%A', then)} {then.tm_mday} {time.strftime('%B', then)}"
-    return text if then.tm_year == now.tm_year else f"{text} {then.tm_year}"
+    text = f"{then:%A} {then.day} {then:%B}"
+    return text if then.year == today.year else f"{text} {then.year}"
 
 
 def day_key(ms: int) -> tuple[int, int, int]:
-    then = time.localtime(ms / 1000)
-    return then.tm_year, then.tm_mon, then.tm_mday
+    """The recorder's calendar day of ``ms``."""
+    day = recorder_time.date_of(ms)
+    return day.year, day.month, day.day
 
 
 def span_text(milliseconds: int) -> str:
@@ -378,7 +379,8 @@ def elapsed_text(event: Event, now_ms: int | None = None) -> str:
 
 
 def full_time_text(ms: int) -> str:
-    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ms / 1000))
+    """``2026-10-01 14:03:21`` in the recorder's time zone."""
+    return recorder_time.strftime("%Y-%m-%d %H:%M:%S", ms)
 
 
 def duration_text(event: Event) -> str:

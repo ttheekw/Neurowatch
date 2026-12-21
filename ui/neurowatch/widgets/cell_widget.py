@@ -10,7 +10,6 @@ Each cell shows:
 
 from __future__ import annotations
 
-import datetime
 import time
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
@@ -42,6 +41,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QToolTip, QWidget
 from neurowatch.models.analytics import Drawing, DrawingHistory, TileInfo
 from neurowatch.models.camera import CameraConfig
 from neurowatch.theme import mono_font, themed_menu, ui_font
+from neurowatch.utils import recorder_time
 from neurowatch.widgets.analytics_paint import backup_marker_pixmap, marker_pixmap, paint_drawings
 from neurowatch.widgets.figures_legend import FiguresLegend
 from neurowatch.widgets.native_viewer_surface import NativeViewerSurface
@@ -139,6 +139,11 @@ def activity_badge_text(names: Sequence[str], room: int | None, width: Callable[
         if room is None or width(text) <= room:
             return text
     return ""
+
+
+def _wall_clock_text() -> str:
+    """Now on the recorder's clock (its time zone), for a live tile."""
+    return recorder_time.format_ms(time.time() * 1000, "%H:%M:%S", "--:--:--")
 
 
 class CellStatus:
@@ -1655,15 +1660,11 @@ class CellWidget(QWidget):
         painter.restore()
 
     def _draw_bottom_info(self, painter: QPainter, rect: QRect) -> None:
+        # The recorder's time zone, as its recordings, events and watermarks.
         if self._mode == "playback" and self._overlay_ts_ms is not None:
-            try:
-                ts = datetime.datetime.fromtimestamp(self._overlay_ts_ms / 1000.0).strftime(
-                    "%H:%M:%S"
-                )
-            except (OverflowError, OSError, ValueError):
-                ts = "--:--:--"
+            ts = recorder_time.format_ms(self._overlay_ts_ms, "%H:%M:%S", "--:--:--")
         else:
-            ts = time.strftime("%H:%M:%S")
+            ts = _wall_clock_text()
         fps_text = f"{self._fps:.1f} fps" if self._fps and self._fps > 0 else "-- fps"
         info = f"{ts}  |  {self._encoding}  |  {fps_text}"
         max_w = rect.width() - 8

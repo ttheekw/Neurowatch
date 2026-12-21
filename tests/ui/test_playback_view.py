@@ -522,38 +522,45 @@ def test_space_plays_and_pauses_and_never_reloads(qtbot, monkeypatch):
 
 
 def test_the_range_compares_whole_minutes_and_says_which_times(qtbot, monkeypatch):
-    from PySide6.QtCore import QDate, QDateTime, QTime
+    import datetime
+
+    from neurowatch.utils.recorder_time import from_wall, qdatetime_for
+
+    def at(hour: int, minute: int, second: int):
+        """A wall time on the recorder's clock, as typed into the field."""
+        return qdatetime_for(
+            from_wall(datetime.date(2026, 10, 7), datetime.time(hour, minute, second))
+        )
 
     view, _calls = _loaded_view(qtbot, monkeypatch)
     _tick_first_camera(view)
-    day = QDate(2026, 10, 7)
     # Both read 18:05; the hidden seconds used to decide.
-    view._from_dt.setDateTime(QDateTime(day, QTime(18, 5, 10)))
-    view._to_dt.setDateTime(QDateTime(day, QTime(18, 5, 50)))
+    view._from_dt.setDateTime(at(18, 5, 10))
+    view._to_dt.setDateTime(at(18, 5, 50))
     view._on_load()
     text = view._placeholder.text()
     assert "(2026-10-07 18:05) must be later than the start time (2026-10-07 18:05)" in text
 
-    view._to_dt.setDateTime(QDateTime(day, QTime(18, 6, 0)))
+    view._to_dt.setDateTime(at(18, 6, 0))
     view._on_load()
     assert "must be later" not in view._placeholder.text()
     assert view._timeline._range_start_ms % 60_000 == 0
 
 
 def test_an_unedited_range_follows_the_clock(qtbot, monkeypatch):
-    from PySide6.QtCore import QDateTime
+    from neurowatch.utils.recorder_time import ms_from_qdatetime, now_ms, qdatetime_for
 
     view, _calls = _loaded_view(qtbot, monkeypatch)
-    old = QDateTime.currentDateTime().addDays(-1)
+    old = qdatetime_for(now_ms() - 86_400_000)
     view._setting_range = True  # as if built yesterday, not edited since
     view._to_dt.setDateTime(old)
     view._from_dt.setDateTime(old.addSecs(-3600))
     view._setting_range = False
     view.show()  # the Playback tab opened
     qtbot.waitExposed(view)
-    assert abs(view._to_dt.dateTime().secsTo(QDateTime.currentDateTime())) < 120
+    assert abs(ms_from_qdatetime(view._to_dt.dateTime()) - now_ms()) < 120_000
 
-    edited = QDateTime.currentDateTime().addDays(-2)
+    edited = qdatetime_for(now_ms() - 2 * 86_400_000)
     view._from_dt.setDateTime(edited)  # by hand
     view.hide()
     view.show()

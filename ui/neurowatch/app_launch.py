@@ -44,7 +44,7 @@ _ACTIVATE = b"activate\n"
 #: Commands of ``neurowatch.headless`` the launcher passes on as they are.
 #: ``mcp`` is also started before Qt is loaded by the packaged entry point
 #: (``scripts/entrypoints/neurowatch_ui.py``): an AI app runs it as its server.
-CORE_COMMANDS = ("events", "cloud", "storage", "mcp")
+CORE_COMMANDS = ("events", "cloud", "storage", "timezone", "mcp")
 
 
 @dataclass(frozen=True)
@@ -60,7 +60,7 @@ class LaunchOptions:
 def parse_launch_args(argv: list[str]) -> LaunchOptions:
     """``neurowatch-ui [--no-autostart] | --tray | --headless ... | service ... | COMMAND ...``.
 
-    ``COMMAND`` is ``events``, ``cloud``, ``storage`` or ``mcp``; its arguments
+    ``COMMAND`` is ``events``, ``cloud``, ``storage``, ``timezone`` or ``mcp``; its arguments
     go to ``neurowatch.headless`` as they are.
     """
     args = argv[1:]

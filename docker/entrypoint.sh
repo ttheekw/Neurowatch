@@ -7,7 +7,8 @@
 #   health     exit 0 while the backend answers (the image's HEALTHCHECK)
 #   COMMAND    anything else goes to the NeuroWatch launcher, for example
 #              `cloud status`, `cloud link CODE --name NAME`, `events --follow`,
-#              `service status` (with `docker exec` into a running container)
+#              `timezone set Asia/Tokyo`, `service status` (with `docker exec`
+#              into a running container)
 set -euo pipefail
 
 BASE=/opt/neurowatch

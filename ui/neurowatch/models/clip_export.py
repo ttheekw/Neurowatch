@@ -8,11 +8,12 @@ what a job reports.
 
 from __future__ import annotations
 
-import datetime
 import os
 import re
 from dataclasses import dataclass
 from typing import Any
+
+from neurowatch.utils import recorder_time
 
 #: Longest clip the backend exports.
 MAX_CLIP_MS = 24 * 60 * 60 * 1000
@@ -133,9 +134,10 @@ def check_timelapse(start_ms: int, end_ms: int, interval_sec: int, fps: int) -> 
 
 
 def default_clip_name(camera_name: str, start_ms: int) -> str:
-    """``<camera>_<YYYY-MM-DD_HH-MM-SS>.mp4`` (local time), as the backend names it."""
+    """``<camera>_<YYYY-MM-DD_HH-MM-SS>.mp4`` in the recorder's time zone, as
+    the backend names it."""
     name = re.sub(r"[^\w-]", "_", camera_name).strip("_") or "camera"
-    at = datetime.datetime.fromtimestamp(start_ms / 1000)
+    at = recorder_time.to_local(start_ms)
     return f"{name}_{at:%Y-%m-%d_%H-%M-%S}.mp4"
 
 

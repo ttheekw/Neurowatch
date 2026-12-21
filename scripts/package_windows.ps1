@@ -86,6 +86,8 @@ Invoke-Native (Join-Path $Venv 'Scripts/pyinstaller.exe') (@(
     '--workpath', (Join-Path $WorkDir 'pyinstaller-build'),
     '--specpath', $WorkDir,
     '--collect-data', 'neurowatch',
+    # Recorder time zones (zoneinfo): Windows has no IANA zone database.
+    '--collect-data', 'tzdata',
     '--copy-metadata', 'neurowatch',
     '--collect-submodules', 'neurowatch.cloud',
     (Join-Path $Root 'scripts/entrypoints/neurowatch_ui.py')

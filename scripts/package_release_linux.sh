@@ -262,6 +262,7 @@ echo "[3/5] Packaging UI from pyproject.toml with PyInstaller"
     --workpath "$WORK_DIR/pyinstaller-build" \
     --specpath "$WORK_DIR" \
     --collect-data neurowatch \
+    --collect-data tzdata \
     --copy-metadata neurowatch \
     --collect-submodules neurowatch.cloud \
     "$ROOT/scripts/entrypoints/neurowatch_ui.py"

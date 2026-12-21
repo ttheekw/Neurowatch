@@ -125,7 +125,9 @@ def local_time(value: str | None, *, local_zone: tzinfo | None = None) -> str:
     only display converts. Anything that is not such a time is returned
     unchanged.
 
-    ``local_zone`` is for tests; the default is this computer's zone.
+    ``local_zone`` is for tests; the default is this computer's zone. Cloud
+    account and device times stay in this computer's zone on purpose; recorder
+    times (events, recordings) follow the recorder's (``recorder_time``).
     """
     if not value:
         return ""
@@ -234,8 +236,8 @@ def device_error(exc: Exception | str) -> str:
 
 
 def unix_time(value: int | None, *, local_zone: tzinfo | None = None) -> str:
-    """A recorder time in seconds since 1970 in this computer's local time,
-    e.g. ``2026-12-19 14:05 CET``; empty for none."""
+    """A cloud device time (approved, expires) in seconds since 1970 in this
+    computer's local time, e.g. ``2026-12-19 14:05 CET``; empty for none."""
     if value is None:
         return ""
     try:

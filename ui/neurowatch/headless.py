@@ -13,6 +13,11 @@ lists recent events and, with ``--follow``, prints new ones as they happen.
 network shares) and ``storage set PATH`` records to an existing folder on one
 of them (``storage.use_folder``); ``storage failover [PATH|off]`` shows or sets
 the folder recording continues in while the recording folder cannot be used.
+``timezone`` shows the recorder's time zone, ``timezone set ZONE`` sets it to
+an IANA zone (``Asia/Tokyo``) and ``timezone set system`` goes back to the
+system time zone (``config.set`` ``timezone``). Every recorder time printed
+here is in the recorder's time zone (``neurowatch.utils.recorder_time``), not
+this terminal's.
 NeuroWatch Cloud (``neurowatch.cloud.headless``)
 adds its status line, ``--link CODE --name NAME`` for ``--headless`` and the
 ``cloud`` commands (``status``, ``link``, ``unlink``, and the approved
@@ -44,6 +49,7 @@ from neurowatch.models.events import END_LABELS
 from neurowatch.models.events import label as event_label
 from neurowatch.models.recording_failover import FailoverStatus
 from neurowatch.models.storage import StorageScan, describe_space, format_bytes, kind_label
+from neurowatch.utils import recorder_time
 
 logger = logging.getLogger(__name__)
 
@@ -186,9 +192,8 @@ _FOLLOW_WAIT_MS = 20_000
 
 
 def _clock_time(ms: Any) -> str:
-    if not isinstance(ms, (int, float)):
-        return "?"
-    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ms / 1000))
+    """A recorder time in the recorder's time zone."""
+    return recorder_time.format_ms(ms, "%Y-%m-%d %H:%M:%S")
 
 
 def event_line(event: dict[str, Any], names: dict[str, str], phase: str = "start") -> str | None:
@@ -266,6 +271,12 @@ def _optional(rpc: Rpc, method: str) -> Any:
         return None
 
 
+def follow_recorder_zone(rpc: Rpc) -> None:
+    """Print recorder times in the recorder's time zone (``system.status``);
+    an unreachable or older backend leaves this process's own."""
+    recorder_time.update(_optional(rpc, "system.status"))
+
+
 def poll(rpc: Rpc, names: dict[str, str]) -> Snapshot:
     """Read one snapshot. Only ``camera.status_all`` failing counts as the backend being down."""
     statuses = rpc("camera.status_all", {}, _STATUS_TIMEOUT_S)
@@ -310,7 +321,7 @@ class _Printer:
         self._clock = clock
 
     def __call__(self, line: str) -> None:
-        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self._clock()))
+        stamp = recorder_time.format_ms(self._clock() * 1000, "%Y-%m-%d %H:%M:%S")
         print(f"{stamp}  {line}", file=self._out, flush=True)
 
 
@@ -356,6 +367,7 @@ def monitor(
             continue
         if not announced:
             system = _optional(rpc, "system.status") or {}
+            recorder_time.update(system)
             site = system.get("site_name") or "NeuroWatch"
             say(f"Backend ready: {site} · decoder {decoder_label(system)}")
             config = _optional(rpc, "config.get")
@@ -379,6 +391,7 @@ def monitor(
             if event_text:
                 say(event_text)
         if clock() - last_status >= heartbeat:
+            follow_recorder_zone(rpc)
             say(status_line(current, free_gb(recordings)))
             last_status = clock()
         previous = current
@@ -450,6 +463,21 @@ def _parser() -> argparse.ArgumentParser:
     failover.add_argument(
         "path", nargs="?", help="a folder on another drive, or 'off'; without it: the status"
     )
+    zone = commands.add_parser(
+        "timezone",
+        help="the recorder's time zone: show it, set it to an IANA zone, or back to 'system'",
+    )
+    zone_actions = zone.add_subparsers(dest="timezone_command")
+    choose_zone = zone_actions.add_parser(
+        "set", help="set the recorder's time zone; it applies at once, without a restart"
+    )
+    choose_zone.add_argument(
+        "zone",
+        help="an IANA time zone name such as Asia/Tokyo or Europe/Berlin, or 'system' for the"
+        " system time zone; UTC offsets (+09:00) and POSIX TZ rules are not taken",
+    )
+    find_zone = zone_actions.add_parser("list", help="list the time zone names to choose from")
+    find_zone.add_argument("search", nargs="?", help="only names containing this text")
     from neurowatch.cloud import headless as cloud_cli  # it imports this module
     from neurowatch.cloud import mcp_cli
 
@@ -513,6 +541,7 @@ def print_status(rpc: Rpc, say: Callable[[str], None]) -> int:
     except Exception as exc:
         say(_unreachable(exc))
         return 1
+    follow_recorder_zone(rpc)
     say(camera_summary(snapshot))
     say(f"Recording: {snapshot.recording_count()} cameras")
     for line in snapshot.extras:
@@ -549,6 +578,7 @@ def print_events(
     except Exception as exc:
         say(_unreachable(exc))
         return 1
+    follow_recorder_zone(rpc)
     stored = listed.get("events") if isinstance(listed, dict) else None
     events = [e for e in stored or [] if isinstance(e, dict)]
     if not events:
@@ -643,10 +673,96 @@ def failover_command(rpc: Rpc, path: str | None, say: Callable[[str], None]) -> 
     except Exception as exc:
         say(_storage_failure(exc))
         return 1
+    follow_recorder_zone(rpc)
     parsed = FailoverStatus.from_json(status)
     if parsed.configured and path is None:
         say(f"Failover folder: {parsed.path}")
     say(parsed.summary())
+    return 0
+
+
+#: ``timezone set system`` goes back to the system time zone.
+SYSTEM_ZONE = "system"
+
+
+def timezone_command(rpc: Rpc, zone: str | None, say: Callable[[str], None]) -> int:
+    """Show the recorder's time zone, or set it (``config.set`` ``timezone``:
+    an IANA name, or ``system`` for the system time zone). Returns an exit
+    code: 2 for a value that is not a zone name, 1 when the recorder refuses
+    it or cannot be asked."""
+    if zone is not None:
+        wanted = "" if zone.strip().lower() == SYSTEM_ZONE else zone
+        if wanted:
+            try:
+                wanted = recorder_time.check_zone_name(wanted)
+            except recorder_time.ZoneNameError as error:
+                say(f"Cannot set the time zone: {error}")
+                return 2
+        try:
+            rpc("config.set", {"timezone": wanted}, _STATUS_TIMEOUT_S)
+        except Exception as exc:
+            say(_storage_failure(exc, "Cannot set the time zone"))
+            return 1
+    try:
+        config = rpc("config.get", {}, _STATUS_TIMEOUT_S)
+    except Exception as exc:
+        say(_storage_failure(exc))
+        return 1
+    if not isinstance(config, dict) or "timezone_effective" not in config:
+        say("The running NeuroWatch backend is older than this command; update NeuroWatch")
+        return 1
+    recorder_time.update(config)
+    for line in timezone_lines(config, changed=zone is not None):
+        say(line)
+    return 0
+
+
+def timezone_lines(config: dict[str, Any], *, changed: bool = False) -> list[str]:
+    """The ``timezone`` command's report of a ``config.get`` answer."""
+    effective = recorder_time.EffectiveZone.from_json(config.get("timezone_effective"))
+    setting = config.get("timezone") if isinstance(config.get("timezone"), str) else ""
+    lines = []
+    if changed:
+        lines.append(
+            f"Time zone set to {setting}"
+            if setting
+            else "Time zone set to the system default; the recorder follows the system time zone"
+        )
+    lines.append(f"Time zone setting: {setting or 'system default'}")
+    details = [
+        part
+        for part in (
+            effective.abbreviation,
+            recorder_time.offset_text(effective.utc_offset_minutes)
+            if effective.utc_offset_minutes is not None
+            else "",
+        )
+        if part
+    ]
+    shown = effective.name or "a zone without a name"
+    if details:
+        shown += f" ({', '.join(details)})"
+    lines.append(f"Effective time zone: {shown}, from {recorder_time.source_text(effective)}")
+    lines.append(
+        "Recorder time now: " + recorder_time.format_ms(recorder_time.now_ms(), "%Y-%m-%d %H:%M:%S")
+    )
+    if not changed:
+        lines.append(
+            "Change it with: neurowatch timezone set ZONE (an IANA name such as Asia/Tokyo,"
+            " or 'system' for the system time zone)"
+        )
+    return lines
+
+
+def list_zones(search: str | None, say: Callable[[str], None]) -> int:
+    """The time zone names ``timezone set`` takes, those containing ``search``."""
+    needle = (search or "").strip().lower()
+    names = [n for n in recorder_time.available_zone_names() if needle in n.lower()]
+    for name in names:
+        say(name)
+    if not names:
+        say(f"No time zone name contains {search!r}")
+        return 1
     return 0
 
 
@@ -722,6 +838,10 @@ def main(argv: list[str] | None = None, out: TextIO = sys.stdout) -> int:
             if args.storage_command == "failover":
                 return failover_command(rpc, args.path, say)
             return set_folder(rpc, args.path, say)
+        if args.command == "timezone":
+            if args.timezone_command == "list":
+                return list_zones(args.search, say)
+            return timezone_command(rpc, args.zone if args.timezone_command == "set" else None, say)
         result = cloud_cli.run_command(args, rpc, say)
         if result is not None:
             return int(result)

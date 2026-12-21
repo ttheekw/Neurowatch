@@ -9,6 +9,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QCompleter,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -78,6 +79,7 @@ from neurowatch.theme import (
     set_status_tone,
     style_button_box,
 )
+from neurowatch.utils import recorder_time
 from neurowatch.utils.dialogs import run_dialog
 from neurowatch.utils.screens import screen_of
 from neurowatch.utils.threads import Worker, retire
@@ -320,6 +322,7 @@ class SettingsDialog(QDialog):
         )
         self._site_name = QLineEdit(self._config.get("site_name", "My Site"))
         general_form.addRow("Site Name:", self._site_name)
+        self._build_time_zone(general_form)
 
         self._theme = QComboBox()
         self._theme.addItems(["Dark", "Light"])
@@ -680,6 +683,111 @@ class SettingsDialog(QDialog):
             set_label_role(self._update_check_env_note, "hint")
             form.addRow(self._update_check_env_note)
         return card
+
+    def _build_time_zone(self, form: QFormLayout) -> None:
+        """General → Time zone: the recorder's time zone, an IANA zone picked
+        from a list that filters as you type, or the system default. Disabled
+        for a recorder without the setting."""
+        self._has_timezone_setting = "timezone_effective" in self._config
+        self._effective_zone = recorder_time.EffectiveZone.from_json(
+            self._config.get("timezone_effective")
+        )
+        saved = self._config.get("timezone")
+        self._saved_timezone = saved.strip() if isinstance(saved, str) else ""
+        combo = QComboBox()
+        combo.setObjectName("timeZone")
+        combo.setAccessibleName("Time zone")
+        combo.setToolTip(
+            "The time zone of recording folders, schedules, alerts, events, the timeline"
+            " and exports. Type part of a name (Tokyo, Berlin) to find it."
+        )
+        combo.setEditable(True)
+        combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        combo.addItem(recorder_time.system_default_label(self._effective_zone), "")
+        names = list(recorder_time.available_zone_names())
+        if self._saved_timezone and self._saved_timezone not in names:
+            names.append(self._saved_timezone)  # set elsewhere, from a newer zone list
+        for name in names:
+            combo.addItem(name, name)
+        completer = combo.completer()
+        if completer is not None:
+            completer.setFilterMode(Qt.MatchFlag.MatchContains)
+            completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+            completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        line = combo.lineEdit()
+        if line is not None:
+            line.setPlaceholderText("Type to search, e.g. Tokyo")
+        index = combo.findData(self._saved_timezone) if self._saved_timezone else 0
+        combo.setCurrentIndex(max(0, index))
+        self._timezone = combo
+        form.addRow("Time zone:", combo)
+        self._timezone_note = QLabel()
+        self._timezone_note.setObjectName("timeZoneNote")
+        self._timezone_note.setWordWrap(True)
+        form.addRow("", self._timezone_note)
+        combo.currentIndexChanged.connect(self._update_timezone_note)
+        combo.editTextChanged.connect(self._update_timezone_note)
+        if not self._has_timezone_setting:
+            combo.setEnabled(False)
+        self._update_timezone_note()
+
+    def timezone_setting(self) -> str | None:
+        """The time zone chosen: an IANA name, "" for the system default, or
+        None when the text typed is not a zone in the list."""
+        text = self._timezone.currentText().strip()
+        if text.lower() in ("system", "system default"):
+            return ""
+        index = self._timezone.findText(text, Qt.MatchFlag.MatchFixedString)
+        if index < 0:
+            return None
+        value = self._timezone.itemData(index)
+        return value if isinstance(value, str) else None
+
+    def _update_timezone_note(self) -> None:
+        if not self._has_timezone_setting:
+            self._timezone_note.setText(
+                "This recorder has no time zone setting: it uses the system time zone."
+            )
+            return
+        effective = self._effective_zone
+        now = effective.name or "a zone without a name"
+        details = [effective.abbreviation] if effective.abbreviation else []
+        if effective.utc_offset_minutes is not None:
+            details.append(recorder_time.offset_text(effective.utc_offset_minutes))
+        if details:
+            now += f" ({', '.join(details)})"
+        in_force = f"In use now: {now}, from {recorder_time.source_text(effective)}."
+        chosen = self.timezone_setting()
+        set_status_tone(self._timezone_note, "error" if chosen is None else "muted")
+        if chosen is None:
+            set_status_tone(self._timezone_note, "error")
+            self._timezone_note.setText(
+                "Choose a time zone from the list (a name such as Asia/Tokyo) or"
+                " System default. UTC offsets such as +09:00 are not time zones."
+            )
+            return
+        if chosen == self._saved_timezone:
+            self._timezone_note.setText(
+                f"{in_force} Recording folders, schedules, alerts, events, the timeline"
+                " and exports use it."
+            )
+            return
+        if not chosen:
+            self._timezone_note.setText(
+                f"{in_force} Saving goes back to the system time zone (or TZ)."
+            )
+            return
+        minutes = recorder_time.offset_minutes_in(chosen)
+        offset = f" ({recorder_time.offset_text(minutes)})" if minutes is not None else ""
+        self._timezone_note.setText(f"{in_force} Saving switches to {chosen}{offset}.")
+
+    def accept(self) -> None:
+        if self._has_timezone_setting and self.timezone_setting() is None:
+            self._nav.setCurrentRow(list(TABS).index("general"))
+            self._update_timezone_note()
+            self._timezone.setFocus()
+            return
+        super().accept()
 
     def update_check(self) -> bool | None:
         """The update check choice as edited (save it and apply it to the
@@ -1513,6 +1621,10 @@ class SettingsDialog(QDialog):
     def get_config(self) -> dict:
         cfg = deepcopy(self._config)
         cfg["site_name"] = self._site_name.text().strip() or "My Site"
+        if self._has_timezone_setting:
+            chosen = self.timezone_setting()
+            # "": back to the system time zone; nothing valid typed: unchanged.
+            cfg["timezone"] = self._saved_timezone if chosen is None else chosen
         cfg.setdefault("ui", {})
         cfg["ui"]["theme"] = self._theme.currentText().lower()
         cfg["ui"]["fullscreen"] = self._start_fullscreen.isChecked()

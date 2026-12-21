@@ -22,7 +22,7 @@ _FRAME = bytes(16 * 9 * 3)  # black 16x9 RGB frame
 
 
 def _streaming_cell(qtbot, monkeypatch) -> CellWidget:
-    monkeypatch.setattr(cell_widget_module.time, "strftime", lambda _fmt: "12:00:00")
+    monkeypatch.setattr(cell_widget_module, "_wall_clock_text", lambda: "12:00:00")
     cell = CellWidget()
     qtbot.addWidget(cell)
     cell.resize(480, 270)
@@ -68,7 +68,7 @@ def test_tile_text_is_redrawn_when_what_it_shows_changes(qtbot, monkeypatch):
     assert "_render_label_strip" in renders, "LIVE -> OFFLINE badge"
 
     renders.clear()
-    monkeypatch.setattr(cell_widget_module.time, "strftime", lambda _fmt: "12:00:01")
+    monkeypatch.setattr(cell_widget_module, "_wall_clock_text", lambda: "12:00:01")
     cell.grab()
     assert renders == ["_render_info_strip"], "the clock ticked"
 
