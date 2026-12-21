@@ -88,13 +88,20 @@ pub enum IpcTransport {
 /// why. Names and reasons only: the tray reads this without signing in.
 fn backup_summary(st: &AppState) -> Value {
     let report = st.backup.report();
-    let name = |id: &str| {
+    backup_summary_of(&report, |id: &str| {
         st.config
             .cameras
             .iter()
             .find(|camera| camera.id == id)
             .map_or_else(|| id.to_owned(), |camera| camera.name.clone())
-    };
+    })
+}
+
+/// [`backup_summary`] of a report, cameras named by `name`.
+fn backup_summary_of(
+    report: &crate::cloud::backup::StatusReport,
+    name: impl Fn(&str) -> String,
+) -> Value {
     let failing: Vec<Value> = report
         .cameras
         .iter()
@@ -110,7 +117,8 @@ fn backup_summary(st: &AppState) -> Value {
     } else {
         "ok"
     };
-    // Each camera with a plan, for its tile's symbol.
+    // Each camera with a plan, for its tile's symbol, and what of it is
+    // backed up (`continuous`, or `events` with its rolls).
     let states: serde_json::Map<String, Value> = report
         .cameras
         .iter()
@@ -122,13 +130,126 @@ fn backup_summary(st: &AppState) -> Value {
             } else {
                 "ok"
             };
-            (
-                camera.camera_id.clone(),
-                json!({"state": state, "why": camera.trouble}),
-            )
+            let mut entry = serde_json::Map::new();
+            entry.insert("state".into(), json!(state));
+            entry.insert("why".into(), json!(camera.trouble));
+            entry.insert("mode".into(), json!(camera.mode));
+            if let (Some(pre), Some(post)) = (camera.pre_roll_s, camera.post_roll_s) {
+                entry.insert("pre_roll_s".into(), json!(pre));
+                entry.insert("post_roll_s".into(), json!(post));
+            }
+            (camera.camera_id.clone(), Value::Object(entry))
         })
         .collect();
-    json!({"state": state, "cameras": report.cameras.len(), "failing": failing, "states": states})
+    let event_clips = report
+        .cameras
+        .iter()
+        .filter(|camera| !camera.mode.is_continuous())
+        .count();
+    let mut summary = serde_json::Map::new();
+    summary.insert("state".into(), json!(state));
+    summary.insert("cameras".into(), json!(report.cameras.len()));
+    summary.insert("failing".into(), json!(failing));
+    summary.insert("states".into(), Value::Object(states));
+    summary.insert("event_clips".into(), json!(event_clips));
+    // A trip going on (the one that ends last, or has no end), only when
+    // a camera's grant names one.
+    let trip = report
+        .cameras
+        .iter()
+        .filter_map(|camera| camera.trip.as_ref())
+        .max_by_key(|trip| trip.ends_at_ms.unwrap_or(i64::MAX));
+    if let Some(trip) = trip {
+        summary.insert(
+            "trip".into(),
+            json!({"name": trip.name, "ends_at_ms": trip.ends_at_ms}),
+        );
+    }
+    Value::Object(summary)
+}
+
+#[cfg(test)]
+mod backup_summary_tests {
+    use super::backup_summary_of;
+    use crate::cloud::backup::{CameraReport, StatusReport, TripReport};
+    use nw_backup_protocol::BackupMode;
+    use serde_json::json;
+
+    fn camera(id: &str) -> CameraReport {
+        CameraReport {
+            camera_id: id.into(),
+            stream: "main".into(),
+            ..CameraReport::default()
+        }
+    }
+
+    fn name(id: &str) -> String {
+        format!("Camera {id}")
+    }
+
+    #[test]
+    fn continuous_backup_reports_as_before_with_its_mode() {
+        let report = StatusReport {
+            state: "connected".into(),
+            cameras: vec![camera("c1")],
+            ..StatusReport::default()
+        };
+        let summary = backup_summary_of(&report, name);
+        assert_eq!(
+            summary,
+            json!({
+                "state": "ok", "cameras": 1, "failing": [], "event_clips": 0,
+                "states": {"c1": {"state": "ok", "why": null, "mode": "continuous"}},
+            })
+        );
+        assert!(summary.get("trip").is_none());
+    }
+
+    #[test]
+    fn event_clips_and_a_trip_are_reported() {
+        let clipped = |id: &str, ends_at_ms: Option<i64>| CameraReport {
+            mode: BackupMode::Events,
+            pre_roll_s: Some(5),
+            post_roll_s: Some(15),
+            trip: Some(TripReport {
+                name: Some(format!("Trip {id}")),
+                ends_at_ms,
+            }),
+            ..camera(id)
+        };
+        let report = StatusReport {
+            state: "connected".into(),
+            cameras: vec![
+                clipped("c1", Some(1_000)),
+                clipped("c2", Some(5_000)),
+                camera("c3"),
+            ],
+            ..StatusReport::default()
+        };
+        let summary = backup_summary_of(&report, name);
+        assert_eq!(summary["event_clips"], 2);
+        assert_eq!(
+            summary["states"]["c1"],
+            json!({"state": "ok", "why": null, "mode": "events", "pre_roll_s": 5, "post_roll_s": 15})
+        );
+        assert_eq!(summary["states"]["c3"]["mode"], "continuous");
+        assert!(summary["states"]["c3"].get("pre_roll_s").is_none());
+        // The trip that ends last.
+        assert_eq!(
+            summary["trip"],
+            json!({"name": "Trip c2", "ends_at_ms": 5_000})
+        );
+        // A trip without an end outlasts one with.
+        let mut open_ended = report.clone();
+        open_ended.cameras[0].trip = Some(TripReport {
+            name: None,
+            ends_at_ms: None,
+        });
+        assert_eq!(
+            backup_summary_of(&open_ended, name)["trip"],
+            json!({"name": null, "ends_at_ms": null})
+        );
+    }
 }
 
 /// A camera id names folders, shared-memory rings and sockets, so it is a

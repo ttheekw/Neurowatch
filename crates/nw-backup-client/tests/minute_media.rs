@@ -551,6 +551,11 @@ fn customer_key() -> CustomerSealKey {
             seal_key: Some(hex(&public)),
             priced: None,
             require_sealed: false,
+            mode: nw_backup_protocol::ticket::BackupMode::Continuous,
+            pre_roll_s: None,
+            post_roll_s: None,
+            trip_name: None,
+            trip_ends_at_ms: None,
         }],
     };
     TicketKeys {

@@ -232,6 +232,11 @@ pub enum GapReason {
     OutageFull,
     /// Older than the backup window: the cloud would delete it at once.
     Expired,
+    /// The camera is backed up as event clips
+    /// ([`BackupMode::Events`](crate::ticket::BackupMode::Events)): nothing
+    /// happened in this time, so none of it is sent. Such a gap names no unit
+    /// numbers (none were given up); a peer without it reads `Unknown`.
+    BetweenEvents,
     #[serde(other)]
     Unknown,
 }
@@ -444,6 +449,30 @@ mod tests {
 
         let codec = br#"{"codec":"av1"}"#;
         assert_eq!(decode::<TrackFormat>(codec).unwrap().codec, Codec::Unknown);
+    }
+
+    /// Time an event-clip camera left out names no unit numbers; a reason a
+    /// peer does not know reads as `Unknown`, so older ingests take it.
+    #[test]
+    fn a_gap_between_event_clips_names_only_its_time() {
+        let gap = ClientMessage::Gap(Gap {
+            track: 3,
+            seqs: None,
+            from_time_us: 1_000,
+            to_time_us: 9_000,
+            reason: GapReason::BetweenEvents,
+        });
+        assert_eq!(
+            String::from_utf8(encode(&gap)).unwrap(),
+            r#"{"type":"gap","track":3,"from_time_us":1000,"to_time_us":9000,"reason":"between_events"}"#
+        );
+        assert_eq!(decode::<ClientMessage>(&encode(&gap)).unwrap(), gap);
+        let later =
+            br#"{"type":"gap","track":3,"from_time_us":1,"to_time_us":2,"reason":"paused"}"#;
+        let ClientMessage::Gap(read) = decode::<ClientMessage>(later).unwrap() else {
+            panic!("not a gap");
+        };
+        assert_eq!((read.reason, read.seqs), (GapReason::Unknown, None));
     }
 
     #[test]

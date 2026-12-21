@@ -414,17 +414,34 @@ async fn connected_session(
                 for track in &tracks {
                     let Some(grant) = claims.camera(&track.camera_id) else { continue };
                     let is_open = open.contains_key(&track.number);
-                    let gaps = {
+                    let (gaps, left_out) = {
                         let mut outbox = lock(&track.outbox);
                         outbox.expire(now - i64::from(grant.retention_s) * 1_000_000);
                         // Kept until the track is open: an outage's gaps are
                         // reported after it.
-                        if is_open { outbox.take_given_up() } else { Vec::new() }
+                        if is_open {
+                            (outbox.take_given_up(), outbox.take_left_out())
+                        } else {
+                            (Vec::new(), Vec::new())
+                        }
                     };
                     for gap in gaps {
                         let message = ClientMessage::Gap(Gap {
                             track: track.number,
                             seqs: Some(gap.seqs),
+                            from_time_us: gap.from_time_us,
+                            to_time_us: gap.to_time_us,
+                            reason: gap.reason,
+                        });
+                        let _ = link.send(&message).await;
+                    }
+                    // Time left out on purpose names no unit numbers: an
+                    // ingest gives up nothing for it (a sealed track's
+                    // objects end where the recorder finished them).
+                    for gap in left_out {
+                        let message = ClientMessage::Gap(Gap {
+                            track: track.number,
+                            seqs: None,
                             from_time_us: gap.from_time_us,
                             to_time_us: gap.to_time_us,
                             reason: gap.reason,
