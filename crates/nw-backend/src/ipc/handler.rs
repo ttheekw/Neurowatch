@@ -3183,6 +3183,8 @@ mod tests {
             json!({"address": "127.0.0.1", "camera_id": "cam", "_portal": true}),
         )
         .await;
+        let portal_id = portal["result"]["detect_id"].as_str().unwrap().to_owned();
+        let portal_done = detect_until_done(&handler, &portal_id).await;
         teardown(&state, &cfg_path).await;
 
         assert_eq!(done["result"]["outcome"], "found", "{done}");
@@ -3191,7 +3193,12 @@ mod tests {
             elsewhere["error"]["message"],
             crate::camera_credentials::NOT_THE_SAVED_ADDRESS
         );
-        assert!(portal.get("error").is_some());
+        // The web portal never gets a saved login used for it, even naming the
+        // camera at its own address (loopback is allowed in this test only).
+        assert_eq!(
+            portal_done["result"]["outcome"], "credentials_needed",
+            "{portal_done}"
+        );
     }
 
     #[tokio::test]
