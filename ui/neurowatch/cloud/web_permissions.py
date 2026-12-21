@@ -27,7 +27,8 @@ _TIMEOUT_S = 5.0
 _HINT = (
     "Off, USB cameras can be added only in this app. On, an owner or admin with an approved "
     "browser or phone can see their names in the web portal and add them, without anyone at "
-    "this computer. AI assistants never can. Cameras already added are not affected."
+    "this computer. AI assistants never can. Cameras already added are not affected. "
+    "Saved as soon as you tick it."
 )
 
 # Workers outlive a closed Settings dialog; keep them until they finish.
