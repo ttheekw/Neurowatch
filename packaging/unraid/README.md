@@ -162,6 +162,26 @@ zone data for this. A `TZ` the data does not know (a misspelt name, for
 example) leaves the recorder on UTC. The recorder's own log (`docker logs`)
 keeps UTC times, marked with a `Z`.
 
+To give the recorder a different time zone than Unraid's, choose one in
+NeuroWatch: it overrides `TZ` and is kept in the settings folder.
+
+```bash
+docker exec --user 99:100 NeuroWatch neurowatch-docker timezone                  # the setting and the zone in use
+docker exec --user 99:100 NeuroWatch neurowatch-docker timezone set Asia/Tokyo   # use Tokyo time from now on
+docker exec --user 99:100 NeuroWatch neurowatch-docker timezone set system       # back to Unraid's time zone (TZ)
+```
+
+From NeuroWatch Cloud it is the recorder's **Settings**, **Time zone** (owners
+and admins). Only time zone names such as `Asia/Tokyo` are taken, not UTC
+offsets such as `+09:00`. A change applies at once, without restarting the
+container. Changing it near midnight moves new recordings to the day folder of
+the new zone's date; recordings already written keep their folders.
+
+The recorder reports the time zone it follows (the setting, else `TZ`) to
+NeuroWatch Cloud, for the times in email alerts and the day of the daily email
+allowance, unless the recorder has its own **Time zone for email alerts** in
+the portal.
+
 ## Submitting to Community Applications
 
 For the maintainer; the submission is done by the project owner.

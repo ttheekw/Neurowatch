@@ -5207,6 +5207,32 @@ async fn the_inventory_carries_the_recorders_timezone_only_when_known() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// Each report reads the recorder's time zone again: a time zone chosen,
+/// changed or cleared in the app is what the next report carries.
+#[tokio::test]
+async fn the_inventory_reports_the_recorders_time_zone_setting_live() {
+    let _zone = crate::local_time::testing::change().await;
+    let (endpoint, seen) = inventory_routes(|_| false);
+    let (node, dir) = linked_export_node(&endpoint, "inventory-timezone-setting");
+    let system = inventory::recorder_timezone();
+    for setting in [Some("Asia/Tokyo"), Some("America/New_York"), None] {
+        crate::local_time::set_zone(setting).expect("valid");
+        assert!(node.push_inventory(vec![]).await.unwrap());
+    }
+    let bodies = inventory_bodies(&seen);
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(bodies[0]["timezone"], "Asia/Tokyo");
+    assert_eq!(bodies[1]["timezone"], "America/New_York");
+    // Cleared: the system zone, or nothing when the recorder has no name for it.
+    assert_eq!(
+        bodies[2].get("timezone").and_then(Value::as_str),
+        system.as_deref(),
+        "{}",
+        bodies[2]
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn only_plain_iana_names_are_reported_as_the_timezone() {
     for good in [

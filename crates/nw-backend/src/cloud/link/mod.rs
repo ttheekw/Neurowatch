@@ -2287,7 +2287,7 @@ impl CloudNode {
     /// hardware), and each of them but `held` stays out for
     /// [`HARDWARE_RETRY_AFTER`].
     pub async fn push_inventory(&self, cameras: Vec<CameraSnapshot>) -> Result<bool> {
-        self.push_inventory_in(cameras, inventory::system_timezone())
+        self.push_inventory_in(cameras, inventory::recorder_timezone())
             .await
     }
 
@@ -2395,7 +2395,8 @@ impl CloudNode {
             "cameras": cameras,
             "signature": ""
         });
-        // Optional, left out when unknown: the recorder's IANA timezone, for
+        // Optional, left out when unknown: the recorder's IANA timezone (the
+        // zone its local times follow, `inventory::recorder_timezone`), for
         // the portal's quota day and the times in its emails.
         if let Some(timezone) = timezone {
             snapshot.set("timezone", Value::String(timezone.to_owned()));

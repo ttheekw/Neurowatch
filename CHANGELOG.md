@@ -232,6 +232,29 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   (as Unraid does) names new recording folders by the local date and runs its
   recording schedules on local time from this update on; recordings made so
   far stay where they are.
+- **Choose the recorder's time zone in NeuroWatch.** The recorder can now
+  have its own time zone, different from the computer's or the container's
+  `TZ`: **Settings → General → Time zone** in the desktop app,
+  `neurowatch timezone set Asia/Tokyo` on the command line (in Docker,
+  `docker exec … neurowatch-docker timezone set Asia/Tokyo`), or the
+  recorder's **Settings** in NeuroWatch Cloud (owners and admins).
+  `neurowatch timezone` shows the time zone in use and
+  `neurowatch timezone set system` (or **System default**) goes back to the
+  computer's time zone or `TZ`, which stays the default. Only time zone names
+  such as `Asia/Tokyo` are taken; UTC offsets such as `+09:00`, POSIX `TZ`
+  rules and unknown names are refused and change nothing. The change applies
+  at once, without a restart, to the dates of the recording folders,
+  recording schedules, alert rule hours and alert messages, the archive's
+  hours, exported clips' names and watermarks, and the times the desktop app
+  and the commands show. Changing it near midnight moves new recordings to
+  the day folder of the new zone's date; recordings already written keep
+  their folders. A linked recorder now reports the time zone it uses (the
+  setting, else `TZ` when it is a time zone name, as in Docker, else the
+  computer's time zone) to NeuroWatch Cloud, so the times in email alerts and
+  the day of the daily email allowance follow it, unless the recorder has its
+  own **Time zone for email alerts** in the portal. The portal keeps showing
+  times in your browser's time zone and names the recorder's. Changes are in
+  the audit log.
 - **The headless `cloud link` command** now says where to get an enrollment
   code in NeuroWatch Cloud's words: the **Recorders** page.
 - **Fixed: a Windows update could stop recording and not start it again.** With

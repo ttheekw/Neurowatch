@@ -354,6 +354,16 @@ pub fn effective_at(at: OffsetDateTime) -> EffectiveZone {
 }
 
 fn effective_in(zone: &Zone, at: OffsetDateTime) -> EffectiveZone {
+    effective_with(zone, at, system_zone_name)
+}
+
+/// [`effective_in`], the system zone named by `system_name` (given the
+/// system offset) instead of the process environment and the OS.
+fn effective_with(
+    zone: &Zone,
+    at: OffsetDateTime,
+    system_name: impl FnOnce(UtcOffset) -> (Option<String>, ZoneSource),
+) -> EffectiveZone {
     match zone {
         Zone::Chosen(chosen) => {
             let offset = chosen_offset_at(&chosen.zone, at).unwrap_or(UtcOffset::UTC);
@@ -376,7 +386,7 @@ fn effective_in(zone: &Zone, at: OffsetDateTime) -> EffectiveZone {
         }
         Zone::System => {
             let offset = system_offset_at(at).unwrap_or(UtcOffset::UTC);
-            let (name, source) = system_zone_name(offset);
+            let (name, source) = system_name(offset);
             let abbreviation = system_abbreviation(at, name.as_deref(), offset);
             EffectiveZone {
                 name,
@@ -400,13 +410,44 @@ fn known_name(name: &str) -> Option<String> {
 /// `TZ` before the system's zone, so a set `TZ` is what local times follow.
 fn system_zone_name(offset: UtcOffset) -> (Option<String>, ZoneSource) {
     #[cfg(unix)]
-    if let Some(tz) = std::env::var_os("TZ") {
-        return tz_zone_name(&tz.to_string_lossy(), offset);
+    let tz = std::env::var_os("TZ").map(|tz| tz.to_string_lossy().into_owned());
+    // Windows' clock follows Windows' zone, never `TZ`.
+    #[cfg(not(unix))]
+    let tz: Option<String> = None;
+    named_system_zone(tz.as_deref(), crate::cloud::link::system_timezone, offset)
+}
+
+/// [`system_zone_name`] from a `TZ` value (`tz`, Unix only) and the
+/// system's own zone (`system`, read only when `TZ` is not set).
+fn named_system_zone(
+    tz: Option<&str>,
+    system: impl FnOnce() -> Option<String>,
+    offset: UtcOffset,
+) -> (Option<String>, ZoneSource) {
+    #[cfg(unix)]
+    if let Some(tz) = tz {
+        return tz_zone_name(tz, offset);
     }
-    match crate::cloud::link::system_timezone() {
+    #[cfg(not(unix))]
+    let _ = tz;
+    match system() {
         Some(name) => (known_name(&name).or(Some(name)), ZoneSource::System),
         None => utc_fallback(offset),
     }
+}
+
+/// [`effective_at`] with the system zone read from a `TZ` value (`tz`) and
+/// the system's own zone (`system`) instead of the process environment and
+/// the OS. The setting in force and the system offset are the real ones.
+#[cfg(test)]
+pub(crate) fn effective_at_with(
+    at: OffsetDateTime,
+    tz: Option<&str>,
+    system: Option<&str>,
+) -> EffectiveZone {
+    effective_with(&current(), at, |offset| {
+        named_system_zone(tz, || system.map(str::to_owned), offset)
+    })
 }
 
 /// The zone a `TZ` value names: an IANA name (`Asia/Tokyo`, `:Asia/Tokyo`,

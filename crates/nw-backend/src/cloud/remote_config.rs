@@ -971,12 +971,22 @@ impl RemoteConfig {
         // Desktop or headless: the portal offers desktop notifications only
         // where there is a desktop to show them on.
         let headless = self.state.read().await.headless();
-        Ok(json!({
+        let mut settings = json!({
             "site_name": config.at("site_name"),
             "recording": config.at("recording"),
             "events": config.at("events"),
             "headless": headless,
-        }))
+        });
+        // The recorder's time zone setting ("": the system time zone) and the
+        // zone its local times follow now, as the core says them. Passed on
+        // only when the core has them, so the portal offers the setting only
+        // where the recorder takes it.
+        for key in ["timezone", "timezone_effective"] {
+            if let Some(value) = config.get(key) {
+                settings.set(key, value.clone());
+            }
+        }
+        Ok(settings)
     }
 
     async fn config_set(&self, params: &Map<String, Value>, actor: &PortalActor) -> Outcome {
@@ -1001,6 +1011,7 @@ impl RemoteConfig {
                         return Err(not_remote(other));
                     }
                 }
+                "timezone" => check_timezone(value)?,
                 other => return Err(not_remote(other)),
             }
         }
@@ -1444,6 +1455,23 @@ fn check_camera_id(id: &Value) -> Result<(), String> {
         Ok(())
     } else {
         Err("camera id must be 1 to 64 letters, digits, '-' or '_'".to_owned())
+    }
+}
+
+/// A time zone setting from the portal: an IANA name ("Asia/Tokyo"), or
+/// `""`/`null` for the system time zone, checked by the recorder's own rules
+/// (`local_time::validate`) so the portal gets the recorder's own message.
+/// The core checks it again before anything changes.
+fn check_timezone(value: &Value) -> Result<(), String> {
+    match value {
+        Value::Null => Ok(()),
+        Value::String(name) => crate::local_time::validate(name)
+            .map(drop)
+            .map_err(|error| error.to_string()),
+        _ => Err(
+            "the time zone must be a name such as Asia/Tokyo, or empty for the system time zone"
+                .to_owned(),
+        ),
     }
 }
 
@@ -3978,6 +4006,262 @@ mod tests {
         assert!(changed.is_ok(), "{changed:?}");
         assert!(hidden.is_err() && low_port.is_err());
         assert_eq!((events.retention_days, events.push_port), (14, 0));
+    }
+
+    /// The settings the portal reads, as the portal owner's browser.
+    async fn portal_settings(remote: &RemoteConfig) -> Value {
+        remote
+            .execute_from_portal("config.get", &json!({}), &owner())
+            .await
+            .expect("config.get from the portal")
+    }
+
+    /// A time zone change from the portal owner's browser.
+    async fn portal_timezone(remote: &RemoteConfig, timezone: Value) -> Outcome {
+        remote
+            .execute_from_portal("config.set", &json!({ "timezone": timezone }), &owner())
+            .await
+    }
+
+    #[tokio::test]
+    async fn the_portal_reads_the_recorders_time_zone_as_the_core_reports_it() {
+        let _zone = crate::local_time::testing::change().await;
+        let (remote, state, path) = remote("timezone-read");
+        let unset = portal_settings(&remote).await;
+        let set = portal_timezone(&remote, json!("Asia/Tokyo")).await;
+        let chosen = portal_settings(&remote).await;
+        let core = remote
+            .call("config.get", json!({}), &owner())
+            .await
+            .expect("core config.get");
+        done(&state, &path).await;
+
+        assert_eq!(unset["timezone"], "", "not set: {unset}");
+        let system = unset["timezone_effective"]
+            .as_object()
+            .expect("timezone_effective is an object");
+        let mut keys: Vec<_> = system.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["abbreviation", "name", "source", "utc_offset_minutes"],
+            "{unset}"
+        );
+        assert!(system["name"].is_string() || system["name"].is_null());
+        assert!(["system", "tz", "utc"].contains(&system["source"].as_str().unwrap_or_default()));
+        assert!(system["utc_offset_minutes"].is_i64());
+        assert!(system["abbreviation"].is_string());
+
+        assert!(set.is_ok(), "{set:?}");
+        assert_eq!(chosen["timezone"], "Asia/Tokyo");
+        assert_eq!(
+            chosen["timezone_effective"],
+            json!({
+                "name": "Asia/Tokyo",
+                "source": "setting",
+                "utc_offset_minutes": 540,
+                "abbreviation": "JST",
+            })
+        );
+        // Exactly what the core says, beside the settings the portal had.
+        assert_eq!(chosen["timezone"], core["timezone"]);
+        assert_eq!(chosen["timezone_effective"], core["timezone_effective"]);
+        for key in ["site_name", "recording", "events", "headless"] {
+            assert!(chosen.get(key).is_some(), "{key}: {chosen}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_portal_sets_and_clears_the_recorders_time_zone() {
+        let _zone = crate::local_time::testing::change().await;
+        let (remote, state, path) = remote("timezone-set");
+        let logged_before = audit_entries(&state).await.len();
+        let mut seen = Vec::new();
+        for (sent, kept) in [
+            (json!("Asia/Tokyo"), "Asia/Tokyo"),
+            // The core keeps the canonical name.
+            (json!("  america/new_york "), "America/New_York"),
+            (json!(""), ""),
+            (json!("Europe/Berlin"), "Europe/Berlin"),
+            (json!(null), ""),
+        ] {
+            let outcome = portal_timezone(&remote, sent.clone()).await;
+            let settings = portal_settings(&remote).await;
+            let stored = state.read().await.config.timezone.clone();
+            seen.push((sent, kept, outcome, settings, stored));
+        }
+        // Leaving the key out leaves the zone alone.
+        portal_timezone(&remote, json!("Asia/Kolkata"))
+            .await
+            .expect("set");
+        let other = remote
+            .execute_from_portal("config.set", &json!({"site_name": "Depot"}), &owner())
+            .await;
+        let after_other = state.read().await.config.clone();
+        let setting_after_other = crate::local_time::zone_setting();
+        let entries = audit_entries(&state).await;
+        done(&state, &path).await;
+
+        for (sent, kept, outcome, settings, stored) in seen {
+            assert!(outcome.is_ok(), "{sent}: {outcome:?}");
+            assert_eq!(settings["timezone"], kept, "{sent}");
+            if kept.is_empty() {
+                assert_ne!(
+                    settings["timezone_effective"]["source"], "setting",
+                    "{sent}"
+                );
+                assert_eq!(stored, None, "{sent}");
+            } else {
+                assert_eq!(settings["timezone_effective"]["name"], kept, "{sent}");
+                assert_eq!(settings["timezone_effective"]["source"], "setting");
+                assert_eq!(stored.as_deref(), Some(kept), "{sent}");
+            }
+        }
+        assert!(other.is_ok(), "{other:?}");
+        assert_eq!(after_other.site_name, "Depot");
+        assert_eq!(after_other.timezone.as_deref(), Some("Asia/Kolkata"));
+        assert_eq!(setting_after_other.as_deref(), Some("Asia/Kolkata"));
+        // Each change is audited as the portal user and device.
+        let changes: Vec<_> = entries[logged_before..]
+            .iter()
+            .filter(|entry| entry.action == "setting_changed" && entry.target == "timezone")
+            .collect();
+        assert_eq!(changes.len(), 6, "{changes:?}");
+        let named = format!("portal:{PORTAL_USER_ID}");
+        let from = format!("cloud:{PORTAL_DEVICE_ID}");
+        assert!(changes
+            .iter()
+            .all(|entry| entry.result == "ok" && entry.actor == named && entry.source == from));
+        assert_eq!(changes[0].details, r#"{"new":"Asia/Tokyo","old":null}"#);
+    }
+
+    #[tokio::test]
+    async fn the_portal_cannot_set_a_time_zone_the_recorder_refuses() {
+        let _zone = crate::local_time::testing::change().await;
+        let (remote, state, path) = remote("timezone-refused");
+        portal_timezone(&remote, json!("Asia/Tokyo"))
+            .await
+            .expect("set");
+        let before = state.read().await.config.clone();
+        let saved = std::fs::read_to_string(&path).unwrap_or_default();
+        let logged_before = audit_entries(&state).await.len();
+        let too_long = format!("Europe/{}", "x".repeat(70));
+        let mut refused = Vec::new();
+        for (bad, says) in [
+            (json!("Mars/Base"), "not a known time zone"),
+            (json!("+09:00"), "UTC offset"),
+            (json!("UTC+9"), "UTC offset"),
+            (json!("EST5EDT"), "POSIX TZ rule"),
+            (json!("   "), "blank"),
+            (json!(too_long), "longer than 64"),
+            (json!(9), "must be a name"),
+            (json!(true), "must be a name"),
+            (json!(["Asia/Tokyo"]), "must be a name"),
+            (json!({"name": "Asia/Tokyo"}), "must be a name"),
+        ] {
+            // Alone, and beside a valid change that must not happen either.
+            for params in [
+                json!({ "timezone": bad.clone() }),
+                json!({ "site_name": "Changed", "timezone": bad.clone() }),
+                json!({ "timezone": bad.clone(), "recording": {"segment_minutes": 7} }),
+            ] {
+                let outcome = remote
+                    .execute_from_portal("config.set", &params, &owner())
+                    .await;
+                refused.push((params, says, outcome));
+            }
+        }
+        let after = state.read().await.config.clone();
+        let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
+        let setting = crate::local_time::zone_setting();
+        let logged_after = audit_entries(&state).await.len();
+        done(&state, &path).await;
+
+        for (params, says, outcome) in refused {
+            let message = outcome.expect_err("refused");
+            assert!(message.contains(says), "{params}: {message}");
+        }
+        // The core's own message, word for word.
+        assert_eq!(
+            check_timezone(&json!("+09:00")).unwrap_err(),
+            crate::local_time::validate("+09:00")
+                .unwrap_err()
+                .to_string()
+        );
+        assert_eq!(after.timezone.as_deref(), Some("Asia/Tokyo"));
+        assert_eq!(after.site_name, before.site_name);
+        assert_eq!(
+            after.recording.segment_minutes,
+            before.recording.segment_minutes
+        );
+        assert_eq!(setting.as_deref(), Some("Asia/Tokyo"));
+        assert_eq!(on_disk, saved, "nothing saved");
+        assert_eq!(logged_after, logged_before, "refused before the core");
+    }
+
+    #[tokio::test]
+    async fn a_portal_viewer_can_neither_read_nor_set_the_time_zone() {
+        let _zone = crate::local_time::testing::change().await;
+        let (remote, state, path) = remote("timezone-viewer");
+        let logged_before = audit_entries(&state).await.len();
+        let viewer = actor(DeviceRole::Viewer);
+        let read = remote
+            .execute_from_portal("config.get", &json!({}), &viewer)
+            .await;
+        let mut set = Vec::new();
+        for timezone in [json!("Asia/Tokyo"), json!(""), json!(null)] {
+            set.push(
+                remote
+                    .execute_from_portal("config.set", &json!({ "timezone": timezone }), &viewer)
+                    .await,
+            );
+        }
+        let stored = state.read().await.config.timezone.clone();
+        let setting = crate::local_time::zone_setting();
+        let logged_after = audit_entries(&state).await.len();
+        done(&state, &path).await;
+
+        assert_eq!(read.err().as_deref(), Some(ROLE_NOT_ALLOWED));
+        for outcome in set {
+            assert_eq!(outcome.err().as_deref(), Some(ROLE_NOT_ALLOWED));
+        }
+        assert_eq!(stored, None);
+        assert_eq!(setting, None);
+        assert_eq!(logged_after, logged_before, "nothing logged as changed");
+    }
+
+    #[tokio::test]
+    async fn other_unknown_settings_are_still_refused_beside_the_time_zone() {
+        let _zone = crate::local_time::testing::change().await;
+        let (remote, state, path) = remote("timezone-unknown-keys");
+        let mut refused = Vec::new();
+        for params in [
+            json!({"timezone_effective": {"name": "Asia/Tokyo"}}),
+            json!({"timezone": "Asia/Tokyo", "debug": {"gst_log": "trace"}}),
+            json!({"tz": "Asia/Tokyo"}),
+            json!({"timezone": "Asia/Tokyo", "wall": {"rows": 3}}),
+        ] {
+            refused.push((
+                params.clone(),
+                remote
+                    .execute_from_portal("config.set", &params, &owner())
+                    .await,
+            ));
+        }
+        let config = state.read().await.config.clone();
+        let setting = crate::local_time::zone_setting();
+        done(&state, &path).await;
+
+        for (params, outcome) in refused {
+            let message = outcome.expect_err("refused");
+            assert!(
+                message.contains("cannot be changed from the web portal"),
+                "{params}: {message}"
+            );
+        }
+        assert_eq!(config.timezone, None);
+        assert_eq!(setting, None);
+        assert_eq!(config.debug.gst_log, "warn");
     }
 
     #[test]
