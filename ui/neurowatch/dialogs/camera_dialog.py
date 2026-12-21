@@ -1611,7 +1611,7 @@ class AddEditCameraDialog(QDialog):
         self._usb_list = QListWidget()
         self._usb_list.setAccessibleName("USB cameras")
         self._usb_list.setMinimumHeight(110)
-        self._usb_list.currentItemChanged.connect(lambda _now, _before: self._on_usb_chosen())
+        self._usb_list.itemSelectionChanged.connect(self._on_usb_chosen)
         vl.addWidget(self._usb_list, stretch=1)
         self._usb_status = QLabel()
         self._usb_status.setWordWrap(True)
