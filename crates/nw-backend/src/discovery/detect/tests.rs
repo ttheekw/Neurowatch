@@ -1798,8 +1798,10 @@ async fn expired_detect_ids_are_refused() {
     let service = service(config(vec![closed_port()]));
     assert!(service.detect_status("nope", &[]).is_err());
     assert!(service.detect_cancel("nope").is_err());
+    // From the portal only private networks: checked before anything is sent.
     let mut portal = request(Some(PASS));
     portal.from_portal = true;
+    portal.address = "8.8.8.8".into();
     assert!(service.detect_start(portal, &[]).await.is_err());
     let mut bad = request(Some(PASS));
     bad.address = "user:pw@127.0.0.1".into();

@@ -30,6 +30,8 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMenu,
     QPlainTextEdit,
     QPushButton,
@@ -224,6 +226,7 @@ def _password_b64(password: str) -> str:
 
 
 #: The camera dialog's tabs that are named in code.
+USB_TAB = "USB Camera"
 DETECTION_TAB = "Detection"
 DECODING_TAB = "Decoding"
 PRIVACY_TAB = "Privacy"
@@ -625,6 +628,8 @@ class AddEditCameraDialog(QDialog):
     """Modal dialog for creating or editing a CameraConfig.
 
     Search tab  — search the recorder's network for ONVIF cameras (adding only).
+    USB Camera tab — the cameras plugged into this computer, by name, with
+                  a picture of the one chosen (adding only).
     Camera tab  — name and credentials, then the streams: found over ONVIF
                   (address → Load Streams → main and grid stream) or entered
                   as URLs. The chosen method is what Save uses, whichever tab
@@ -680,6 +685,9 @@ class AddEditCameraDialog(QDialog):
         # The address chosen from that menu: while it is the main URL, the
         # camera is that USB camera and keeps no network identity.
         self._usb_address: str | None = None
+        # The USB Camera tab's list, and the address its picture is of.
+        self._usb_list_worker: _RpcWorker | None = None
+        self._usb_tested: str | None = None
         # Search tab: the ticked cameras, their progress, and those added.
         self._batch_worker: _BatchWorker | None = None
         self._ticked: dict[str, bool] = {}
@@ -736,7 +744,8 @@ class AddEditCameraDialog(QDialog):
             "Change how NeuroWatch connects to this camera, how it records, what it detects, "
             "and how it is decoded."
             if self._is_edit
-            else "Search the network for cameras, look one up over ONVIF, or enter stream URLs."
+            else "Search the network for cameras, use one plugged into this computer, or enter "
+            "a camera's address."
         )
         subtitle.setObjectName("dialogSubtitle")
         layout.addWidget(subtitle)
@@ -744,9 +753,12 @@ class AddEditCameraDialog(QDialog):
         # ── Tab widget ──────────────────────────────────────────────────────
         self._tabs = QTabWidget()
         self._search_tab: QWidget | None = None
+        self._usb_tab: QWidget | None = None
         if not self._is_edit:
             self._search_tab = self._build_search_tab()
             self._tabs.addTab(self._search_tab, "Search Network")
+            self._usb_tab = self._build_usb_tab()
+            self._tabs.addTab(self._usb_tab, USB_TAB)
         self._camera_tab = self._build_camera_tab()
         self._tabs.addTab(self._camera_tab, "Camera")
         self._tabs.addTab(self._build_recording_tab(), "Recording")
@@ -755,6 +767,9 @@ class AddEditCameraDialog(QDialog):
         # plugins that analyse it; decoding for plugins is a tab of its own.
         self._tabs.addTab(self._build_motion_tab(), DETECTION_TAB)
         self._tabs.addTab(self._build_decoding_tab(), DECODING_TAB)
+        # Every tab stays in sight beside the connection test: the dialog is as
+        # wide as they need rather than hiding some behind scroll arrows.
+        self._tabs.setUsesScrollButtons(False)
 
         # ── Connection test: below the tabs, or beside them on a short screen ──
         self._test_panel = QWidget()
@@ -876,7 +891,15 @@ class AddEditCameraDialog(QDialog):
         )
         hint.setWordWrap(True)
         set_label_role(hint, "hint")
-        vl.addWidget(hint)
+        top = QHBoxLayout()
+        top.setSpacing(12)
+        top.addWidget(hint, stretch=1)
+        self._add_usb_btn = QPushButton("Add a USB Camera")
+        self._add_usb_btn.setToolTip("Use a camera plugged into this computer")
+        set_button_variant(self._add_usb_btn, "secondary")
+        self._add_usb_btn.clicked.connect(self._show_usb_tab)
+        top.addWidget(self._add_usb_btn, alignment=Qt.AlignmentFlag.AlignTop)
+        vl.addLayout(top)
 
         row = QHBoxLayout()
         self._net_combo = QComboBox()
@@ -1319,6 +1342,9 @@ class AddEditCameraDialog(QDialog):
             # The camera's picture to draw on, taken the first time it shows.
             self._privacy_picture_asked = True
             self._privacy.load_snapshot()
+        if self._on_usb_tab() and self.isVisible():
+            self._usb_name.setText(self._name.text() if self._chosen_usb() else "")
+            self._load_usb_list()
         self._sync_add_button()
         on_motion = self._tabs.tabText(self._tabs.currentIndex()) == DETECTION_TAB
         if on_motion and self.isVisible():
@@ -1342,14 +1368,18 @@ class AddEditCameraDialog(QDialog):
             self.move(frame.topLeft())
 
     def _sync_add_button(self) -> None:
-        """On the Search tab the dialog's button adds the ticked cameras."""
+        """On the Search tab the dialog's button adds the ticked cameras; on
+        the USB Camera tab it needs one chosen, with a name."""
         if self._is_edit:
             return
         busy = self._batch_worker is not None
         on_search = self._search_tab is not None and self._tabs.currentWidget() is self._search_tab
         if not on_search:
             self._ok_btn.setText("Add Camera")
-            self._ok_btn.setEnabled(True)
+            self._ok_btn.setEnabled(
+                not self._on_usb_tab()
+                or (self._chosen_usb() is not None and bool(self._usb_name.text().strip()))
+            )
             return
         count = len(self._ticked_candidates())
         if busy:
@@ -1555,6 +1585,160 @@ class AddEditCameraDialog(QDialog):
         )
         self._a_url.setFocus()
         self._a_url.end(False)
+
+    # ------------------------------------------------------------------
+    # USB Camera tab: pick a camera plugged into this computer
+    # ------------------------------------------------------------------
+
+    def _build_usb_tab(self) -> QWidget:
+        w = QWidget()
+        vl = QVBoxLayout(w)
+        vl.setSpacing(8)
+        top = QHBoxLayout()
+        hint = QLabel(
+            "The cameras plugged into this computer, its own webcam included. Choose one, "
+            "check its picture, then Add Camera."
+        )
+        hint.setWordWrap(True)
+        set_label_role(hint, "hint")
+        top.addWidget(hint, stretch=1)
+        self._usb_refresh_btn = QPushButton("Look Again")
+        set_button_variant(self._usb_refresh_btn, "secondary")
+        self._usb_refresh_btn.clicked.connect(self._load_usb_list)
+        top.addWidget(self._usb_refresh_btn, alignment=Qt.AlignmentFlag.AlignTop)
+        vl.addLayout(top)
+
+        self._usb_list = QListWidget()
+        self._usb_list.setAccessibleName("USB cameras")
+        self._usb_list.setMinimumHeight(110)
+        self._usb_list.currentItemChanged.connect(lambda _now, _before: self._on_usb_chosen())
+        vl.addWidget(self._usb_list, stretch=1)
+        self._usb_status = QLabel()
+        self._usb_status.setWordWrap(True)
+        vl.addWidget(self._usb_status)
+
+        form = QFormLayout()
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        self._usb_name = QLineEdit()
+        self._usb_name.setPlaceholderText("Front Desk")
+        self._usb_name.setMaxLength(64)
+        self._usb_name.setEnabled(False)
+        self._usb_name.textEdited.connect(self._name_usb_camera)
+        form.addRow("Name:", self._usb_name)
+        self._usb_record = QCheckBox("Record this camera")
+        self._usb_record.setToolTip(
+            "A USB camera can be watched in the web portal only while recorded"
+        )
+        self._usb_record.setEnabled(False)
+        self._usb_record.toggled.connect(self._record_usb_camera)
+        form.addRow("", self._usb_record)
+        vl.addLayout(form)
+        return w
+
+    def _show_usb_tab(self) -> None:
+        if self._usb_tab is not None:
+            self._tabs.setCurrentWidget(self._usb_tab)
+
+    def _on_usb_tab(self) -> bool:
+        return self._usb_tab is not None and self._tabs.currentWidget() is self._usb_tab
+
+    def _load_usb_list(self) -> None:
+        """List the plugged-in cameras again (off the main thread)."""
+        if self._usb_list_worker is not None:
+            return
+        self._usb_refresh_btn.setEnabled(False)
+        set_status_tone(self._usb_status, "info")
+        self._usb_status.setText("Looking for USB cameras…")
+        worker = _RpcWorker(self._endpoint, "camera.local_devices")
+        worker.done.connect(self._on_usb_list)
+        worker.finished.connect(worker.deleteLater)
+        self._usb_list_worker = worker
+        worker.start()
+
+    def _on_usb_list(self, result: object) -> None:
+        self._usb_list_worker = None
+        self._usb_refresh_btn.setEnabled(True)
+        chosen = self._chosen_usb()
+        self._usb_list.blockSignals(True)
+        self._usb_list.clear()
+        self._usb_list.blockSignals(False)
+        problem = ""
+        if isinstance(result, BackendOfflineError):
+            problem = "The recorder's backend is offline."
+        elif isinstance(result, IpcError) and result.code == _METHOD_NOT_FOUND:
+            problem = "This recorder's version cannot list USB cameras. Update NeuroWatch."
+        elif isinstance(result, Exception):
+            message = result.message if isinstance(result, IpcError) else str(result)
+            problem = message or "Could not look for USB cameras."
+        devices = result.get("devices", []) if isinstance(result, dict) else []
+        for device in devices:
+            if not isinstance(device, dict) or not device.get("url"):
+                continue
+            name = str(device.get("name") or "USB camera")
+            used = bool(device.get("camera_id"))
+            item = QListWidgetItem(f"{name} (already added)" if used else name)
+            item.setData(Qt.ItemDataRole.UserRole, (name, str(device["url"])))
+            if used:
+                item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self._usb_list.addItem(item)
+        free = [
+            self._usb_list.item(row)
+            for row in range(self._usb_list.count())
+            if self._usb_list.item(row).flags() & Qt.ItemFlag.ItemIsSelectable
+        ]
+        if problem:
+            set_status_tone(self._usb_status, "error")
+        elif not self._usb_list.count():
+            problem = "No USB camera found. Plug it in, then Look Again."
+            set_status_tone(self._usb_status, "warning")
+        elif not free:
+            problem = "Every USB camera here is already added."
+            set_status_tone(self._usb_status, "info")
+        self._usb_status.setText(problem)
+        self._usb_status.setVisible(bool(problem))
+        # The one chosen before stays chosen; a camera is never turned on
+        # (for its picture) before it is picked.
+        for item in free:
+            if chosen is not None and item.data(Qt.ItemDataRole.UserRole)[1] == chosen[1]:
+                self._usb_list.setCurrentItem(item)
+        self._on_usb_chosen()
+
+    def _chosen_usb(self) -> tuple[str, str] | None:
+        """The name and address of the camera chosen in the list."""
+        item = self._usb_list.currentItem()
+        if item is None or not item.flags() & Qt.ItemFlag.ItemIsSelectable:
+            return None
+        name, url = item.data(Qt.ItemDataRole.UserRole)
+        return name, url
+
+    def _on_usb_chosen(self) -> None:
+        """Set the camera up as the one chosen, and show its picture."""
+        chosen = self._chosen_usb()
+        self._usb_name.setEnabled(chosen is not None)
+        self._usb_record.setEnabled(chosen is not None and not self._records_all)
+        self._usb_record.setChecked(self._local_enabled.isChecked())
+        self._sync_add_button()
+        if chosen is None:
+            return
+        name, url = chosen
+        if self._usb_address != url:
+            # A name typed for another camera is not this one's.
+            self._name.clear()
+            self._set_mode("urls")
+            self._use_usb_camera(name, url)
+        self._usb_name.setText(self._name.text())
+        self._sync_add_button()
+        if self._usb_tested != url:
+            self._usb_tested = url
+            self._on_test()
+
+    def _name_usb_camera(self, text: str) -> None:
+        self._name.setText(text)
+        self._sync_add_button()
+
+    def _record_usb_camera(self, on: bool) -> None:
+        if self._local_enabled.isEnabled():
+            self._local_enabled.setChecked(on)
 
     def _show_camera_tab(self, mode: str) -> None:
         self._set_mode(mode)
@@ -2864,6 +3048,14 @@ class AddEditCameraDialog(QDialog):
                 pass
             retire(motion)
             self._motion_worker = None
+        listing = self._usb_list_worker
+        if listing is not None:
+            try:
+                listing.done.disconnect(self._on_usb_list)
+            except Exception:
+                pass
+            retire(listing)
+            self._usb_list_worker = None
         usb = self._usb_worker
         if usb is not None:
             try:
@@ -3014,6 +3206,16 @@ class AddEditCameraDialog(QDialog):
         if self._search_tab is not None and self._tabs.currentWidget() is self._search_tab:
             self._run_batch(add=True)
             return
+        # Shown on its own tab, a USB camera is what is added, even after the
+        # Camera tab was tried with another address.
+        chosen = self._chosen_usb() if self._on_usb_tab() else None
+        if chosen is not None and (
+            self._mode() != "urls" or self._a_url.text().strip() != chosen[1]
+        ):
+            name = self._usb_name.text()
+            self._set_mode("urls")
+            self._use_usb_camera(*chosen)
+            self._name.setText(name)
         # What is checked is how the camera connects, whichever tab is showing.
         problem = self._connection_problem()
         if problem is not None:

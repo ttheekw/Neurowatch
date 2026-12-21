@@ -32,8 +32,11 @@ class _FakeBackend:
         return dict(self.result)
 
     def link_calls(self) -> list[tuple[str, dict, float]]:
-        """The calls of linking itself (a linked panel also reads its devices)."""
-        return [call for call in self.calls if not call[0].startswith("cloud.devices.")]
+        """The calls of linking itself (a linked panel also reads its devices
+        and what the web portal may do)."""
+        return [
+            call for call in self.calls if not call[0].startswith(("cloud.devices.", "config."))
+        ]
 
 
 def test_link_button_links_in_one_step_and_says_success(app, qtbot):

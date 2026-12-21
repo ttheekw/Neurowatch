@@ -244,12 +244,7 @@ impl DiscoveryService {
         request: DetectRequest,
         cameras: &[CameraConfig],
     ) -> Result<DetectStatus> {
-        if request.from_portal {
-            return Err(DiscoveryError(
-                "Finding a camera's streams is not available from the web portal.".into(),
-            ));
-        }
-        let ip = resolve(&request.address, false, self.allow_loopback).await?;
+        let ip = resolve(&request.address, request.from_portal, self.allow_loopback).await?;
         let credentials = request.credentials.filter(|c| !c.username.is_empty());
         let detect_id = opaque_id();
         let cancel = CancellationToken::new();

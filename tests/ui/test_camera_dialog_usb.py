@@ -257,3 +257,98 @@ def test_repeated_clicks_leave_at_most_one_menu(qtbot, monkeypatch, online) -> N
     _choose(dlg._usb_btn.findChildren(QMenu)[0])
     assert dlg._a_url.text() == WINDOWS_ADDRESS
     qtbot.waitUntil(lambda: len(dlg._usb_btn.findChildren(QMenu)) == 0, timeout=5000)
+
+
+# The USB Camera tab: a camera is picked from a list, with its picture.
+
+
+def _open_tab(qtbot, monkeypatch, answer: object):
+    backend = FakeBackend(answer)
+    monkeypatch.setattr(camera_dialog, "SyncIpcClient", backend.client)
+    dlg = camera_dialog.AddEditCameraDialog(ipc_endpoint=ENDPOINT)
+    qtbot.addWidget(dlg)
+    tested: list[str] = []
+    monkeypatch.setattr(dlg, "_on_test", lambda: tested.append(dlg._main_url()))
+    dlg.show()
+    assert "camera.local_devices" not in backend.calls, "asked for only when wanted"
+    dlg._add_usb_btn.click()
+    assert dlg._tabs.tabText(dlg._tabs.currentIndex()) == "USB Camera"
+    qtbot.waitUntil(lambda: dlg._usb_list_worker is None, timeout=5000)
+    return dlg, backend, tested
+
+
+def test_a_usb_camera_is_added_from_the_first_screen(qtbot, monkeypatch, online) -> None:
+    dlg, _, tested = _open_tab(qtbot, monkeypatch, _devices(DESK, BENCH))
+    rows = [dlg._usb_list.item(i).text() for i in range(dlg._usb_list.count())]
+    assert rows == ["Desk Webcam", "Bench (already added)"]
+    assert not dlg._ok_btn.isEnabled(), "nothing to add until one is chosen"
+    assert tested == [], "no camera is turned on before it is chosen"
+
+    dlg._usb_list.setCurrentRow(0)
+    assert tested == [WINDOWS_ADDRESS], "its picture is taken once chosen"
+    assert dlg._usb_name.text() == "Desk Webcam"
+    assert dlg._ok_btn.isEnabled()
+    dlg._usb_name.clear()
+    dlg._name_usb_camera("")
+    assert not dlg._ok_btn.isEnabled(), "it needs a name"
+    QTest.keyClicks(dlg._usb_name, "Reception")
+    dlg._ok_btn.click()
+    assert dlg.result() == camera_dialog.QDialog.DialogCode.Accepted
+    cfg = dlg.get_config()
+    assert (cfg.name, cfg.url, cfg.username) == ("Reception", WINDOWS_ADDRESS, "")
+    assert cfg.recording.local.enabled, "it records unless unticked"
+
+
+def test_unticking_record_and_another_address_typed_before(qtbot, monkeypatch, online) -> None:
+    dlg, _, _ = _open_tab(qtbot, monkeypatch, _devices(DESK))
+    dlg._usb_list.setCurrentRow(0)
+    dlg._usb_record.click()
+    dlg._usb_name.setText("Reception")
+    dlg._name_usb_camera("Reception")
+    # The Camera tab is tried in between; the USB tab adds what it shows.
+    dlg._show_camera_tab("urls")
+    dlg._a_url.setText("rtsp://192.0.2.7/main")
+    dlg._show_usb_tab()
+    qtbot.waitUntil(lambda: dlg._usb_list_worker is None, timeout=5000)
+    dlg._ok_btn.click()
+    cfg = dlg.get_config()
+    assert (cfg.name, cfg.url) == ("Reception", WINDOWS_ADDRESS)
+    assert not cfg.recording.local.enabled
+
+
+@pytest.mark.parametrize(
+    ("answer", "shown"),
+    [
+        (_devices(), "No USB camera found"),
+        (_devices(BENCH), "already added"),
+        (BackendOfflineError("offline"), "offline"),
+        (IpcError(-32601, "Method not found"), "Update NeuroWatch"),
+        (IpcError(-32603, "Looking for USB cameras took too long"), "took too long"),
+    ],
+)
+def test_the_usb_tab_says_why_nothing_can_be_added(
+    qtbot, monkeypatch, online, answer: object, shown: str
+) -> None:
+    dlg, _, tested = _open_tab(qtbot, monkeypatch, answer)
+    assert shown in dlg._usb_status.text()
+    assert not dlg._ok_btn.isEnabled()
+    assert dlg._usb_refresh_btn.isEnabled()
+    assert tested == []
+
+
+def test_editing_a_camera_has_no_usb_tab(qtbot) -> None:
+    dlg = camera_dialog.AddEditCameraDialog(camera=CameraConfig(name="Gate", url="rtsp://c/1"))
+    qtbot.addWidget(dlg)
+    assert dlg._usb_tab is None
+    assert "USB Camera" not in [dlg._tabs.tabText(i) for i in range(dlg._tabs.count())]
+
+
+def test_every_tab_is_in_sight_beside_the_connection_test(qtbot, monkeypatch, online) -> None:
+    monkeypatch.setattr(
+        camera_dialog.AddEditCameraDialog, "_available_height", lambda self: 700
+    )  # a short screen: the connection test moves beside the tabs
+    dlg, _, _ = _open_tab(qtbot, monkeypatch, _devices(DESK))
+    assert dlg.property("columns") == 2
+    bar = dlg._tabs.tabBar()
+    last = bar.tabRect(bar.count() - 1)
+    assert last.right() <= dlg._tabs.width()

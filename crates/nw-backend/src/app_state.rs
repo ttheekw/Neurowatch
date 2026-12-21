@@ -1225,6 +1225,13 @@ impl AppState {
             .filter(|v| v.is_object())
             .map(|exports| crate::config::ExportsConfig::changed(&self.config.exports, exports))
             .transpose()?;
+        let web_portal = value
+            .get("web_portal")
+            .filter(|v| v.is_object())
+            .map(|changes| {
+                crate::config::WebPortalConfig::changed(&self.config.web_portal, changes)
+            })
+            .transpose()?;
         let audit = value
             .get("audit")
             .filter(|v| v.is_object())
@@ -1363,6 +1370,9 @@ impl AppState {
             // Retention applies on the next cleanup pass; a new push port
             // when the camera-event listener next starts (recorder restart).
             self.config.events = events;
+        }
+        if let Some(web_portal) = web_portal {
+            self.config.web_portal = web_portal;
         }
         if let Some(exports) = exports {
             // Applies on the next cleanup of the exports folder.

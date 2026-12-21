@@ -43,6 +43,9 @@ pub struct AppConfig {
     /// Exported clips (`crate::export`).
     #[serde(default, skip_serializing_if = "is_default_exports")]
     pub exports: ExportsConfig,
+    /// What the web portal may do beyond its usual requests.
+    #[serde(default, skip_serializing_if = "is_default_web_portal")]
+    pub web_portal: WebPortalConfig,
     /// The audit log's retention (`crate::audit`). Always written, so
     /// clients can tell a recorder that has the audit log.
     #[serde(default)]
@@ -784,6 +787,35 @@ impl ExportsConfig {
     }
 }
 
+/// Choices made on the recorder about the web portal. The portal reads them
+/// and can never change them (`crate::cloud::remote_config`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebPortalConfig {
+    /// Owners and admins may add this computer's USB cameras from the web
+    /// portal. Off by default: a USB camera may be a laptop's own webcam,
+    /// and whoever got into a portal account could otherwise turn it on.
+    #[serde(default)]
+    pub add_usb_cameras: bool,
+}
+
+impl WebPortalConfig {
+    /// `current` with the fields of `changes` applied (a `config.set`
+    /// `web_portal` object), or why they cannot be.
+    pub fn changed(current: &Self, changes: &serde_json::Value) -> anyhow::Result<Self> {
+        let mut next = current.clone();
+        if let Some(value) = changes.get("add_usb_cameras") {
+            next.add_usb_cameras = value
+                .as_bool()
+                .ok_or_else(|| anyhow::anyhow!("add_usb_cameras must be true or false"))?;
+        }
+        Ok(next)
+    }
+}
+
+fn is_default_web_portal(settings: &WebPortalConfig) -> bool {
+    *settings == WebPortalConfig::default()
+}
+
 fn is_default_exports(exports: &ExportsConfig) -> bool {
     *exports == ExportsConfig::default()
 }
@@ -966,6 +998,7 @@ impl Default for AppConfig {
             motion: MotionGlobalConfig::default(),
             events: EventsConfig::default(),
             exports: ExportsConfig::default(),
+            web_portal: WebPortalConfig::default(),
             audit: crate::audit::AuditConfig::default(),
             alerts: crate::alerts::AlertsConfig::default(),
             mqtt: crate::mqtt::MqttConfig::default(),

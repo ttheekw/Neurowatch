@@ -59,6 +59,9 @@ pub struct RpcHandler {
     /// Stops the whole backend (`system.shutdown`); None in tests.
     shutdown: Option<tokio::sync::broadcast::Sender<()>>,
     started: std::time::Instant,
+    /// The USB cameras plugged in, in a test: never this computer's own.
+    #[cfg(test)]
+    local_cameras: Option<Vec<pipeline::local_cameras::LocalCamera>>,
 }
 
 /// JSON-RPC error codes of the accounts gate.
@@ -300,7 +303,19 @@ impl RpcHandler {
             discovery: Arc::new(DiscoveryService::new()),
             shutdown: None,
             started: std::time::Instant::now(),
+            #[cfg(test)]
+            local_cameras: None,
         }
+    }
+
+    /// With `cameras` as the USB cameras plugged into this computer.
+    #[cfg(test)]
+    pub(crate) fn with_local_cameras(
+        mut self,
+        cameras: Vec<pipeline::local_cameras::LocalCamera>,
+    ) -> Self {
+        self.local_cameras = Some(cameras);
+        self
     }
 
     /// Let `system.shutdown` stop the backend through its shutdown channel
@@ -996,8 +1011,14 @@ impl RpcHandler {
 
     /// The USB cameras plugged into this computer, for the Camera dialog.
     /// Not under `camera.discovery.`, which the web portal may call: the
-    /// portal never lists or adds the node's own devices.
+    /// portal reaches the node's own devices only through `camera.usb.*`
+    /// (`crate::cloud::remote_config`), while the recorder allows it.
     async fn camera_local_devices(&self) -> Result<Value, RpcError> {
+        #[cfg(test)]
+        if let Some(devices) = &self.local_cameras {
+            let st = self.state.read().await;
+            return Ok(local_devices_json(devices, &st.config.cameras));
+        }
         let devices = pipeline::local_cameras::list_local_cameras()
             .await
             .map_err(|e| RpcError::internal(e.to_string()))?;
@@ -1418,6 +1439,9 @@ impl RpcHandler {
                 "keep_days": cfg.exports.keep_days,
                 "watermark": cfg.exports.watermark,
             },
+            "web_portal": {
+                "add_usb_cameras": cfg.web_portal.add_usb_cameras,
+            },
             "audit": {
                 "retention_days": cfg.audit.retention_days,
             },
@@ -1639,17 +1663,9 @@ impl RpcHandler {
                 self.test_stream(&url, username.as_deref(), password_b64.as_deref(), false)
                     .await
             }
-            // Finding a typed-in camera's streams: desktop only (the job
-            // keeps the credentials; replies never carry them).
-            "camera.discovery.detect"
-            | "camera.discovery.detect_status"
-            | "camera.discovery.detect_cancel"
-                if from_portal =>
-            {
-                Err(RpcError::invalid_params(
-                    "This request is not allowed from the web portal.",
-                ))
-            }
+            // Finding a typed-in camera's streams (the job keeps the
+            // credentials; replies never carry them). From the web portal,
+            // only at an address inside a private network.
             "camera.discovery.detect" => {
                 let port = optional_port(params)?;
                 let address = required("address")?;
@@ -2686,30 +2702,32 @@ mod tests {
             .contains("expired"));
     }
 
+    /// From the portal, a camera's streams are looked for only inside a
+    /// private network, however the address is written.
     #[tokio::test]
-    async fn detect_methods_are_refused_for_the_portal() {
+    async fn detect_from_the_portal_stays_inside_private_networks() {
         let (state, handler, cfg_path) = handler_with_config("detect-portal", AppConfig::default());
-        let mut answers = Vec::new();
-        for method in [
-            "camera.discovery.detect",
-            "camera.discovery.detect_status",
-            "camera.discovery.detect_cancel",
+        let mut refused = Vec::new();
+        for address in [
+            "8.8.8.8",
+            "127.0.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "a@192.0.2.1",
         ] {
-            answers.push(
+            refused.push(
                 dispatch(
                     &handler,
-                    method,
-                    json!({"address": "127.0.0.1", "detect_id": "x", "_portal": true}),
+                    "camera.discovery.detect",
+                    json!({"address": address, "_portal": true}),
                 )
                 .await,
             );
         }
         teardown(&state, &cfg_path).await;
-        for answer in answers {
-            assert_eq!(
-                answer["error"]["message"], "This request is not allowed from the web portal.",
-                "{answer}"
-            );
+        for answer in refused {
+            assert!(answer["error"]["message"].is_string(), "{answer}");
+            assert!(answer.get("result").is_none_or(Value::is_null), "{answer}");
         }
     }
 
