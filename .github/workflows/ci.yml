@@ -199,7 +199,7 @@ jobs:
         run: cargo build -p nw-backend -p nw-analytics-sdk
       - name: Install dependencies
         run: uv sync --locked
-      # R4 needs a small filesystem: a tmpfs mounted with the runner's passwordless sudo.
+      # R4 and R11 need small filesystems: tmpfs mounted with the runner's passwordless sudo.
       - name: Core scenarios R1-R11
         run: uv run python tests/core/run_parallel.py --reports reports/core
         env:

@@ -67,10 +67,20 @@ def _userns_ok() -> bool:
     return probe.returncode == 0
 
 
-def make(path: Path, size_mb: int) -> SmallFs | None:
+def available() -> str | None:
+    """How a filesystem can be mounted here: ``sudo``, ``userns`` or not at all."""
     forced = os.environ.get("NW_CORE_SMALL_FS")
-    path.mkdir(parents=True, exist_ok=True)
     if forced in (None, "", "sudo") and _sudo_ok():
+        return "sudo"
+    if forced in (None, "", "userns") and _userns_ok():
+        return "userns"
+    return None
+
+
+def make(path: Path, size_mb: int) -> SmallFs | None:
+    mode = available()
+    path.mkdir(parents=True, exist_ok=True)
+    if mode == "sudo":
         prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
         subprocess.run(
             [
@@ -86,7 +96,7 @@ def make(path: Path, size_mb: int) -> SmallFs | None:
             check=True,
         )
         return SmallFs("sudo", path, size_mb, [])
-    if forced in (None, "", "userns") and _userns_ok():
+    if mode == "userns":
         script = (
             f'mkdir -p "$0" && mount -t tmpfs -o size={size_mb}m,mode=755 tmpfs "$0" && exec "$@"'
         )

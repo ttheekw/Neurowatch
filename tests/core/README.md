@@ -32,8 +32,8 @@ are removed.
 | `NW_CORE_BRIDGE` | use this `nw-analytics-bridge` (R6) |
 | `NW_CORE_KEEP=1` | keep each sandbox (config, logs, footage) and print where |
 | `NW_CORE_LOGS=dir` | on failure copy the recorder's logs into `dir/<test>/` (CI uploads them) |
-| `NW_CORE_REQUIRE_SMALL_FS=1` | R4 fails instead of skipping when no small filesystem can be made |
-| `NW_CORE_SMALL_FS=sudo\|userns` | force how R4 makes its filesystem |
+| `NW_CORE_REQUIRE_SMALL_FS=1` | R4 and R11 fail instead of skipping when no small filesystem can be made |
+| `NW_CORE_SMALL_FS=sudo\|userns` | force how R4 and R11 make their filesystems |
 | `NW_CORE_GI_RUNTIME` | an unpacked `.../usr/lib` holding `*/girepository-1.0` with `GstRtspServer` |
 
 ## The scenarios
@@ -52,7 +52,7 @@ Segments are one minute long, the shortest the recorder allows (`recording.segme
 | R8 | `test_r8_clock.py` | the recorder's clock stepped +3 min, -3 min and back (LD_PRELOAD shim, Linux): recording continues, the cloud clock offset is learnt, the link is back <= 60 s without reconnecting repeatedly; local time jumping an hour across midnight (a DST rule) while recording: the new day's folder is indexed |
 | R9 | `test_r9_keyframes_stop.py` | a camera goes on sending video but no keyframe (the mock drops them on `SIGUSR1`, `MockCamera.stop_keyframes()`): within 90 s it no longer reads `recording` and the log says why; over three minutes the recorder's memory grows by less than 30 MB; recording is again under way within 60 s of the keyframes returning; no empty or unplayable file; the other camera gapless |
 | R10 | `test_r10_drive_not_writable.py` | the camera's recording folder becomes read-only while the camera is fine: within 3 min its recording reads `failed` while the camera does not read offline, a **Recording failed** event says the drive cannot be written, no camera-offline event is raised; recording is again under way within 60 s of the folder being writable; the other camera gapless |
-| R11 | `test_r11_recording_drives.py` | four cameras, two recording drives (mounts in the recorder's own namespace): equal cameras are split evenly over two empty drives; with one unmounted under the recorder, all cameras record to the other one within 60 s, one **Recording storage missing** event says recording continues, nothing is written into its empty folder; mounted again it is used after two minutes; no camera has a gap over 2 s and every file plays |
+| R11 | `test_r11_recording_drives.py` | four cameras, two recording drives (small filesystems mounted as R4's is): equal cameras are split evenly over two empty drives; with one unmounted under the recorder, all cameras record to the other one within 60 s, one **Recording storage missing** event says recording continues, nothing is written into its empty folder; mounted again it is used after two minutes; no camera has a gap over 2 s and every file plays |
 
 `test_fakecloud.py` (seconds, no recorder) holds the fake cloud to the shared fixtures.
 
