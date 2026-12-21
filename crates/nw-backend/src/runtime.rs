@@ -363,6 +363,11 @@ async fn run() -> anyhow::Result<()> {
             Arc::clone(&state),
             shutdown_tx.subscribe(),
         ));
+        // SAML sessions end on time, in the audit log.
+        tokio::spawn(crate::accounts::saml::expiry::run(
+            Arc::clone(&state),
+            shutdown_tx.subscribe(),
+        ));
     }
     // Spawn a pipeline supervisor for each configured camera
     {

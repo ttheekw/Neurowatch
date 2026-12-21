@@ -1820,6 +1820,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saml_methods_are_not_allowed_from_the_portal() {
+        let (remote, state, path) = remote("saml");
+        let mut answers = Vec::new();
+        for (method, params) in [
+            ("auth.saml_begin", json!({})),
+            ("auth.saml_poll", json!({"flow_id": "x"})),
+            ("auth.saml_cancel", json!({"flow_id": "x"})),
+            ("accounts.saml.get", json!({})),
+            (
+                "accounts.saml.set",
+                json!({"saml": {"enabled": true, "idp_entity_id": "https://idp.example.com",
+                    "sso_url": "https://idp.example.com/sso"}}),
+            ),
+            (
+                "accounts.saml.test",
+                json!({"saml": {"metadata_url": "https://idp.example.com/metadata"}}),
+            ),
+            (
+                "accounts.saml.import_metadata",
+                json!({"url": "https://idp.example.com/metadata"}),
+            ),
+            ("accounts.saml.sp_metadata", json!({})),
+            ("accounts.remove_user", json!({"username": "saml:ann"})),
+            (
+                "config.set",
+                json!({"accounts": {"saml": {"enabled": true}}}),
+            ),
+        ] {
+            let outcome = remote.execute_from_portal(method, &params, &owner()).await;
+            answers.push((method, outcome));
+        }
+        let unchanged = state.read().await.config.accounts.saml.is_default();
+        done(&state, &path).await;
+        assert!(unchanged, "the SAML settings were not touched");
+        for (method, outcome) in answers {
+            let error = outcome.err().unwrap_or_default();
+            let refused = if method == "config.set" {
+                "accounts cannot be changed from the web portal"
+            } else {
+                "not allowed from the web portal"
+            };
+            assert!(error.contains(refused), "{method}: {error:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn pictures_come_several_at_a_time_and_plugin_status_only_for_managers() {
         use crate::events::NewEvent;
         use nw_core::event::{EventKind, EventSource};

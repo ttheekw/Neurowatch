@@ -10,7 +10,8 @@ Single sign-on works in the desktop app (on this computer, or connecting to a
 recorder over the network). The NeuroWatch Cloud web portal keeps its own
 sign-in and cannot read or change these settings. It can be used beside
 [directory sign-in (LDAP and Active Directory)](directory-sign-in.md) and local
-accounts.
+accounts. For an identity provider that offers SAML 2.0 only, see
+[Single sign-on (SAML 2.0)](saml-sign-in.md).
 
 ## How it works
 

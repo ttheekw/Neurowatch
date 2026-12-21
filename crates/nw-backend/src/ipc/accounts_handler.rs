@@ -46,6 +46,23 @@
 //!   auth.two_step_begin / auth.two_step_disable take no password from a single sign-on
 //!     user, whose session must then be at most 10 minutes old
 //!
+//! SAML 2.0 single sign-on ([`crate::accounts::saml`]):
+//!   auth.status also says {saml: {enabled, label?}}: never an address or certificate
+//!   auth.saml_begin: {} → {flow_id, authorize_url, expires_in_secs, label}: starts the
+//!     loopback ACS listener; the app opens `authorize_url` (with the AuthnRequest) in the
+//!     system browser
+//!   auth.saml_poll: {flow_id} → as auth.oidc_poll
+//!   auth.saml_cancel: {flow_id} → {cancelled}
+//!   accounts.get also returns {saml, saml_users}
+//!   accounts.saml.get: {} → {saml}
+//!   accounts.saml.set: {saml: {fields…}} → {saml}
+//!   accounts.saml.test: {saml?: {fields…}} → {ok, errors, warnings, certificates, metadata,
+//!     sp_entity_id, acs_url} (nothing saved)
+//!   accounts.saml.import_metadata: {xml} or {url, ca_file?, fingerprint?} → {ok, error?,
+//!     entity_id?, sso_url?, idp_certificates?, certificates?, warnings?} (nothing saved)
+//!   accounts.saml.sp_metadata: {saml?: {fields…}} → {xml, sp_entity_id, acs_url}
+//!   two-step sign-in and passwords work for a SAML user as for an OpenID Connect one
+//!
 //! The IPC server's gate ([`super::handler::RpcHandler::dispatch_gated`])
 //! decides who may call which: sign-in itself is open, a user's own
 //! `auth.two_step_*` needs their session, `accounts.*` needs an admin once
@@ -76,6 +93,8 @@ use crate::audit::Caller;
 mod directory;
 #[path = "accounts_oidc.rs"]
 mod oidc_methods;
+#[path = "accounts_saml.rs"]
+mod saml_methods;
 
 /// Seconds since 1970, for the code's time step.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -97,6 +116,8 @@ pub struct AccountsHandler {
     directory: Arc<dyn DirectoryClient>,
     oidc_client: Arc<crate::accounts::oidc::provider::OidcClient>,
     oidc_flows: Arc<crate::accounts::oidc::flow::Flows>,
+    saml_flows: Arc<crate::accounts::oidc::flow::Flows>,
+    saml_replay: Arc<crate::accounts::saml::replay::ReplayCache>,
 }
 
 /// Whose two-step sign-in a request is about: a local, directory or single
@@ -109,6 +130,7 @@ struct Owner {
     /// checks theirs) or a single sign-on user (who has none here).
     password: Option<PasswordHash>,
     oidc: bool,
+    saml: bool,
 }
 
 impl Owner {
@@ -122,6 +144,18 @@ impl Owner {
                     two_step: u.two_step.clone(),
                     password: None,
                     oidc: false,
+                    saml: false,
+                })
+        } else if crate::accounts::saml::is_saml_name(name) {
+            accounts
+                .saml_user(name)
+                .filter(|_| accounts.saml_active())
+                .map(|u| Self {
+                    username: u.username.clone(),
+                    two_step: u.two_step.clone(),
+                    password: None,
+                    oidc: false,
+                    saml: true,
                 })
         } else if crate::accounts::oidc::is_oidc_name(name) {
             accounts
@@ -132,6 +166,7 @@ impl Owner {
                     two_step: u.two_step.clone(),
                     password: None,
                     oidc: true,
+                    saml: false,
                 })
         } else {
             accounts.user(name).map(|u| Self {
@@ -139,12 +174,18 @@ impl Owner {
                 two_step: u.two_step.clone(),
                 password: Some(u.password.clone()),
                 oidc: false,
+                saml: false,
             })
         }
     }
 
     fn is_directory(&self) -> bool {
-        self.password.is_none() && !self.oidc
+        self.password.is_none() && !self.sso()
+    }
+
+    /// A single sign-on user (OpenID Connect or SAML): no password here.
+    fn sso(&self) -> bool {
+        self.oidc || self.saml
     }
 }
 
@@ -256,6 +297,8 @@ impl AccountsHandler {
             directory: Arc::new(dir::ldap::LdapDirectory),
             oidc_client: Arc::default(),
             oidc_flows: Arc::default(),
+            saml_flows: Arc::default(),
+            saml_replay: Arc::default(),
         }
     }
 
@@ -298,6 +341,7 @@ impl AccountsHandler {
                     "user": user,
                     "directory": directory::status(&st.config.accounts),
                     "oidc": oidc_methods::status(&st.config.accounts),
+                    "saml": saml_methods::status(&st.config.accounts),
                 }))
             }
             "auth.login" => {
@@ -319,6 +363,9 @@ impl AccountsHandler {
             "auth.oidc_begin" => self.oidc_begin(caller).await,
             "auth.oidc_poll" => self.oidc_poll(params),
             "auth.oidc_cancel" => self.oidc_cancel(params),
+            "auth.saml_begin" => self.saml_begin(caller).await,
+            "auth.saml_poll" => self.saml_poll(params),
+            "auth.saml_cancel" => self.saml_cancel(params),
             "auth.logout" => {
                 if let Some(token) = params["token"].as_str() {
                     Arc::clone(&self.state.read().await.sessions).logout(token);
@@ -340,6 +387,11 @@ impl AccountsHandler {
             "accounts.oidc.get" => Ok(self.oidc_get().await),
             "accounts.oidc.set" => self.oidc_set(params, caller).await,
             "accounts.oidc.test" => self.oidc_test(params).await,
+            "accounts.saml.get" => Ok(self.saml_get().await),
+            "accounts.saml.set" => self.saml_set(params, caller).await,
+            "accounts.saml.test" => self.saml_test(params).await,
+            "accounts.saml.import_metadata" => self.saml_import_metadata(params).await,
+            "accounts.saml.sp_metadata" => self.saml_sp_metadata(params).await,
             "accounts.remove_user" => {
                 let username = text(params, "username")?.to_owned();
                 self.change(|accounts| {
@@ -351,6 +403,17 @@ impl AccountsHandler {
                             .directory_users
                             .retain(|u| !u.username.eq_ignore_ascii_case(&username));
                         if accounts.directory_users.len() == before {
+                            return Err("user not found".into());
+                        }
+                        return Ok(());
+                    }
+                    // A SAML user's record, likewise.
+                    if crate::accounts::saml::is_saml_name(&username) {
+                        let before = accounts.saml_users.len();
+                        accounts
+                            .saml_users
+                            .retain(|u| !u.username.eq_ignore_ascii_case(&username));
+                        if accounts.saml_users.len() == before {
                             return Err("user not found".into());
                         }
                         return Ok(());
@@ -418,6 +481,11 @@ impl AccountsHandler {
             .iter()
             .map(crate::accounts::oidc::OidcUser::view)
             .collect();
+        let saml_users: Vec<Value> = accounts
+            .saml_users
+            .iter()
+            .map(crate::accounts::saml::SamlUser::view)
+            .collect();
         json!({
             "enabled": accounts.enabled,
             "users": users,
@@ -425,6 +493,8 @@ impl AccountsHandler {
             "directory_users": directory_users,
             "oidc": accounts.oidc.view(),
             "oidc_users": oidc_users,
+            "saml": accounts.saml.view(),
+            "saml_users": saml_users,
         })
     }
 
@@ -657,6 +727,14 @@ impl AccountsHandler {
                 .filter(|_| st.config.accounts.oidc_active())
                 .ok_or_else(|| start_again(START_AGAIN))?;
             sessions.start_oidc_session(current)
+        } else if user.saml {
+            let current = st
+                .config
+                .accounts
+                .saml_user(&user.username)
+                .filter(|_| st.config.accounts.saml_active())
+                .ok_or_else(|| start_again(START_AGAIN))?;
+            sessions.start_saml_session(current)
         } else if user.is_directory() {
             let current = st
                 .config
@@ -682,7 +760,7 @@ impl AccountsHandler {
         let (user, sessions, _) = self.signed_in(params).await?;
         // A single sign-on user has no password here: a recent sign-in
         // with the provider stands for it.
-        let password = if user.oidc {
+        let password = if user.sso() {
             self.recently_signed_in(params).await?;
             None
         } else {
@@ -827,7 +905,7 @@ impl AccountsHandler {
 
     async fn two_step_disable(&self, params: &Value) -> Result<Value, RpcError> {
         let (user, sessions, key_path) = self.signed_in(params).await?;
-        let password = if user.oidc {
+        let password = if user.sso() {
             self.recently_signed_in(params).await?;
             None
         } else {
@@ -881,6 +959,9 @@ impl AccountsHandler {
             }
             if session.source() == Source::Oidc {
                 return Err(RpcError::invalid_params(oidc_methods::CHANGE_WITH_PROVIDER));
+            }
+            if session.source() == Source::Saml {
+                return Err(RpcError::invalid_params(saml_methods::CHANGE_WITH_IDP));
             }
             let stored = st
                 .config

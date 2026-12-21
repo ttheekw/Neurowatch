@@ -19,6 +19,29 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   checklist there too.
 - Packages for Chocolatey, the Snap Store, Flathub and the TrueNAS apps catalog
   are ready in `packaging/`. They are not in those stores yet.
+- **Single sign-on with SAML 2.0.** People can sign in to the desktop app in
+  their web browser with their organization's SAML 2.0 identity provider,
+  such as Microsoft Entra ID, Okta, Keycloak, AD FS or Shibboleth: **Sign in
+  with** the IdP on the sign-in card opens its page, and the card goes on by
+  itself when they are done (or **Cancel** stops it). Their groups (a
+  configurable attribute, for example Entra ID's groups claim) decide their
+  role and cameras, the highest role winning; users in no mapped group are
+  refused. Set it up on the new **SAML 2.0** page of **≡ → Users &
+  Permissions…**: import the IdP's metadata from its address or paste it,
+  copy this recorder's entity ID, ACS address or SP metadata for the IdP, and
+  use **Test Settings** to check the certificates and the metadata. It is off
+  by default. NeuroWatch sends an `AuthnRequest` and receives the answer on a
+  `127.0.0.1` address (with an optional fixed port); every response's XML
+  signature is checked against the configured IdP certificates only (RSA or
+  ECDSA with SHA-256 or stronger; SHA-1 is refused), as are its issuer,
+  audience, recipient, request ID and times, with document types and
+  signature wrapping refused and each assertion accepted once. When the
+  assertion shows the IdP's own MFA, NeuroWatch's two-step code is not asked
+  (unless you choose otherwise). Sessions end at the IdP's session end or
+  after a longest session you set. Local accounts keep working beside it, and
+  at least one local admin is required. Sign-ins, settings changes (with what
+  changed) and ended sessions are in the audit log. See
+  [Single sign-on (SAML 2.0)](docs/saml-sign-in.md).
 - **Single sign-on with OpenID Connect.** People can sign in to the desktop
   app in their web browser with their organization's identity provider, such
   as Microsoft Entra ID, Okta, Keycloak or Google: **Sign in with** the

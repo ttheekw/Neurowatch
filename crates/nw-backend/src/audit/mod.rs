@@ -185,6 +185,11 @@ pub enum Action {
     OidcSettingsChanged,
     /// A single sign-on user's sessions were ended by a re-check.
     OidcSessionRevoked,
+    /// SAML single sign-on settings were changed (with what changed).
+    SamlSettingsChanged,
+    /// A SAML user's session ended (the IdP's session end, the longest
+    /// session, or the settings changed).
+    SamlSessionEnded,
 }
 
 impl Action {
@@ -216,6 +221,8 @@ impl Action {
         Self::DirectorySessionRevoked,
         Self::OidcSettingsChanged,
         Self::OidcSessionRevoked,
+        Self::SamlSettingsChanged,
+        Self::SamlSessionEnded,
     ];
 
     /// The stable code stored and shown for this action.
@@ -248,6 +255,8 @@ impl Action {
             Self::DirectorySessionRevoked => "directory_session_revoked",
             Self::OidcSettingsChanged => "oidc_settings_changed",
             Self::OidcSessionRevoked => "oidc_session_revoked",
+            Self::SamlSettingsChanged => "saml_settings_changed",
+            Self::SamlSessionEnded => "saml_session_ended",
         }
     }
 
@@ -488,6 +497,8 @@ mod tests {
                 "directory_session_revoked",
                 "oidc_settings_changed",
                 "oidc_session_revoked",
+                "saml_settings_changed",
+                "saml_session_ended",
             ]
         );
         for action in Action::ALL {

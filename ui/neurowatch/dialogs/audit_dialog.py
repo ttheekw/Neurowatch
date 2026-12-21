@@ -79,6 +79,8 @@ ACTION_LABELS = {
     "directory_session_revoked": "Directory session ended",
     "oidc_settings_changed": "Single sign-on settings changed",
     "oidc_session_revoked": "Single sign-on session ended",
+    "saml_settings_changed": "SAML settings changed",
+    "saml_session_ended": "SAML session ended",
 }
 
 

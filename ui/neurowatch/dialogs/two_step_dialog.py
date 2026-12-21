@@ -162,7 +162,7 @@ class TwoStepDialog(QDialog):
         self._username = str(user.get("username", ""))
         self._codes_left = user.get("recovery_codes_left")
         #: Single sign-on: no password here to give.
-        self._no_password = user.get("source") == "oidc"
+        self._no_password = user.get("source") in ("oidc", "saml")
         self.setWindowTitle("Two-Step Sign-In")
         self.setMinimumWidth(520)
         apply_dialog_theme(self)

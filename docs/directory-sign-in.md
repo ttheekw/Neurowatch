@@ -11,7 +11,8 @@ sign-in and cannot read or change these settings.
 
 To sign in through your organization's identity provider in the browser
 instead (Microsoft Entra ID, Okta, Keycloak, Google), see
-[Single sign-on (OpenID Connect)](oidc-sign-in.md). Both can be on together.
+[Single sign-on (OpenID Connect)](oidc-sign-in.md) or
+[Single sign-on (SAML 2.0)](saml-sign-in.md). They can all be on together.
 
 ## Before you start
 
