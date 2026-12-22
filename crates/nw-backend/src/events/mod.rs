@@ -12,6 +12,7 @@
 //! last-seen time on the next start.
 
 pub mod health;
+pub mod review;
 pub mod store;
 
 use std::collections::{HashMap, VecDeque};

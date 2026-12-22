@@ -79,6 +79,28 @@ fn multipart(boundary: &str, fields: &[(&str, &str)], file: (&str, &str, &[u8]))
     body
 }
 
+/// A webhook's `events`: each event of the review item an alert is about
+/// (none for an alert about one event).
+pub(super) fn review_events(alert: &Alert) -> Option<serde_json::Value> {
+    if alert.together.is_empty() {
+        return None;
+    }
+    let events: Vec<_> = alert
+        .together
+        .iter()
+        .map(|event| {
+            json!({
+                "id": event.id,
+                "kind": event.kind.as_str(),
+                "label": super::review::event_label(event),
+                "start_ms": event.start_ms,
+                "detail": event.detail,
+            })
+        })
+        .collect();
+    Some(json!(events))
+}
+
 pub async fn deliver(
     client: &reqwest::Client,
     target: &ChannelTarget,
@@ -105,6 +127,9 @@ pub async fn deliver(
             });
             if !alert.cameras.is_empty() {
                 body.set("cameras", json!(alert.cameras));
+            }
+            if let Some(events) = review_events(alert) {
+                body.set("events", events);
             }
             if let Some(picture) = picture {
                 use base64::Engine as _;

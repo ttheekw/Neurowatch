@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib
 import sys
 from importlib.metadata import distributions
 from pathlib import Path
@@ -81,6 +82,9 @@ def test_a_portable_copy_removes_what_the_old_version_left(tmp_path: Path) -> No
 
     assert leftovers.clean_portable_copy(root) == 3
 
+    # importlib.metadata caches a folder's listing by its modification time,
+    # which a quick deletion may not change (coarse file times): read afresh.
+    importlib.invalidate_caches()
     found = [d.version for d in distributions(name="neurowatch", path=[str(internal)])]
     assert found == ["0.1.4"]
     assert not (internal / "neurowatch-0.1.2.dist-info").exists()  # its emptied folder too

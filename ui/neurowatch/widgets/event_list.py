@@ -48,6 +48,7 @@ from PySide6.QtWidgets import (
 )
 
 from neurowatch.ipc.sync_client import SyncIpcClient
+from neurowatch.models.event_groups import ReviewItem
 from neurowatch.models.event_images import decode_saved_image
 from neurowatch.models.events import (
     ACTIVITY_KINDS,
@@ -724,6 +725,8 @@ class EventDelegate(QStyledItemDelegate):
         painter.setPen(QColor(c.text_muted))
         left = thumb.right() + 12
         parts = [camera]
+        if isinstance(event, ReviewItem):
+            parts.append(f"{len(event.members)} events")
         lasted = elapsed_text(event)
         if lasted:
             parts.append(f"for {lasted}" if event.going_on else lasted)
