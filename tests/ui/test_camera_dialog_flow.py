@@ -6,7 +6,11 @@ from __future__ import annotations
 
 import base64
 
-from neurowatch.dialogs.camera_dialog import AddEditCameraDialog
+from neurowatch.dialogs.camera_dialog import (
+    AddEditCameraDialog,
+    _split_credentials,
+    _url_host_port,
+)
 from neurowatch.models.camera import CameraConfig
 
 SECRET_B64 = base64.b64encode(b"secret").decode()
@@ -254,9 +258,28 @@ def test_test_connection_on_a_saved_camera_sends_its_id_not_a_password(qtbot, mo
                 "preview": True,
                 "username": "admin",
                 "password_b64": base64.b64encode(b"changed").decode(),
+                # Still named: hidden values in its address (``?token=REDACTED``)
+                # are tested with the saved ones.
+                "camera_id": "c1",
             },
         ),
     ]
+
+
+def test_an_at_sign_in_the_query_is_not_a_login():
+    assert _split_credentials("http://cam?user=me@example.com&pass=x") == (
+        "http://cam?user=me@example.com&pass=x",
+        "",
+        "",
+    )
+    assert _split_credentials("rtsp://u:p%40ss@cam:554/live?token=a@b#f@g") == (
+        "rtsp://cam:554/live?token=a@b#f@g",
+        "u",
+        "p@ss",
+    )
+    assert _url_host_port("http://cam:8080?user=me@example.com") == ("cam", 8080)
+    assert _url_host_port("rtsp://u:p@[fe80::1]:554#a@b") == ("fe80::1", 554)
+    assert _url_host_port("/dev/video0") == ("", None)
 
 
 def test_clearing_the_username_of_a_saved_camera_clears_its_password(qtbot):

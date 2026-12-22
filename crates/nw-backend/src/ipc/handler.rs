@@ -948,11 +948,21 @@ impl RpcHandler {
                 .await;
         }
 
+        // A saved camera tested with a new password: the address's hidden
+        // credential parameters (`?token=REDACTED`) still mean its saved ones.
+        let url = match params.at("camera_id").as_str() {
+            Some(id) => {
+                let camera = self.saved_camera(id).await?;
+                crate::camera_credentials::url_for_test(&camera, url)
+                    .map_err(RpcError::invalid_params)?
+            }
+            None => url.to_owned(),
+        };
         // Inject optional separately-supplied credentials into the URL so that
         // users who fill in the username/password fields get a real connection test.
         // Only a desktop dialog that shows the picture asks for `preview`; any
         // other test reads the stream's format without decoding.
-        self.test_stream(url, params.at("username").as_str(), password_b64, preview)
+        self.test_stream(&url, params.at("username").as_str(), password_b64, preview)
             .await
     }
 
@@ -1116,8 +1126,11 @@ impl RpcHandler {
             .get(idx)
             .ok_or_else(|| RpcError::invalid_params("Camera not found"))?;
         // Clients never see the saved password: one left out is kept, and
-        // cleared with the username (`camera_credentials::keep_stored_login`).
-        crate::camera_credentials::keep_stored_login(&mut cam, old, params);
+        // cleared with the username; an address's hidden credential
+        // parameters keep their saved values for the same address
+        // (`camera_credentials::keep_stored_login`).
+        crate::camera_credentials::keep_stored_login(&mut cam, old, params)
+            .map_err(RpcError::invalid_params)?;
         // The wall layout (`camera.set_positions`) places cameras; editing one
         // never moves it (the camera dialog sends none, which put the edited
         // camera last on the wall).
@@ -3107,6 +3120,73 @@ mod tests {
         assert_eq!(replaced.url, "rtsp://127.0.0.1/live");
         assert_eq!(replaced.username.as_deref(), Some("viewer"));
         assert_eq!(replaced.password_b64.as_deref(), Some("bmV3"));
+    }
+
+    #[tokio::test]
+    async fn security_local_replies_hide_credential_parameters_and_an_edit_keeps_them() {
+        let main = "rtsp://127.0.0.1:1/main?channel=1&subtype=0&Password=qs-secret";
+        let sub = "rtsp://127.0.0.1:1/sub?stream=main&api_key=key-secret";
+        let mut cfg = config_with_camera("qs", main);
+        cfg.cameras[0].sub_url = Some(sub.into());
+        let (state, handler, cfg_path) = handler_with_config("local-query-secret", cfg);
+        let listed = gated(&handler, "camera.list", json!({}), None).await["result"][0].clone();
+        let mut edit = listed.clone();
+        edit["name"] = json!("Renamed");
+        let updated = gated(&handler, "camera.update", edit.clone(), None).await;
+        let kept = state.read().await.config.cameras[0].clone();
+        // Another path at the same address keeps the hidden value; another
+        // host does not get it.
+        edit["url"] = json!("rtsp://127.0.0.1:1/live?Password=REDACTED&channel=2");
+        let same_host = gated(&handler, "camera.update", edit.clone(), None).await;
+        let moved_path = state.read().await.config.cameras[0].url.clone();
+        edit["url"] = json!("rtsp://127.0.0.2:1/live?Password=REDACTED");
+        let moved = gated(&handler, "camera.update", edit.clone(), None).await;
+        let after_moved = state.read().await.config.cameras[0].url.clone();
+        let tested = gated(
+            &handler,
+            "camera.test",
+            json!({"url": "rtsp://127.0.0.2:1/live?Password=REDACTED", "camera_id": "qs",
+                   "username": "admin", "password_b64": "bmV3"}),
+            None,
+        )
+        .await;
+        // A value typed in its place is saved as typed.
+        edit["url"] = json!("rtsp://127.0.0.2:1/live?Password=typed");
+        let retyped = gated(&handler, "camera.update", edit, None).await;
+        let last = state.read().await.config.cameras[0].clone();
+        teardown(&state, &cfg_path).await;
+
+        for reply in [&listed, &updated["result"]] {
+            assert!(!reply.to_string().contains("-secret"), "{reply}");
+            assert_eq!(reply["has_password"], true, "{reply}");
+            assert_eq!(
+                reply["url"],
+                "rtsp://127.0.0.1:1/main?channel=1&subtype=0&Password=REDACTED"
+            );
+            assert_eq!(
+                reply["sub_url"],
+                "rtsp://127.0.0.1:1/sub?stream=main&api_key=REDACTED"
+            );
+        }
+        assert_eq!(kept.name, "Renamed");
+        assert_eq!(kept.url, main);
+        assert_eq!(kept.sub_url.as_deref(), Some(sub));
+        assert!(same_host["result"].is_object(), "{same_host}");
+        assert_eq!(
+            moved_path,
+            "rtsp://127.0.0.1:1/live?Password=qs-secret&channel=2"
+        );
+        for refused in [&moved, &tested] {
+            assert_eq!(
+                refused["error"]["message"],
+                crate::camera_credentials::HIDDEN_VALUE_NOT_SAVED,
+                "{refused}"
+            );
+        }
+        assert_eq!(after_moved, moved_path, "nothing saved when refused");
+        assert!(retyped["result"].is_object(), "{retyped}");
+        assert_eq!(last.url, "rtsp://127.0.0.2:1/live?Password=typed");
+        assert_eq!(last.sub_url.as_deref(), Some(sub));
     }
 
     #[tokio::test]

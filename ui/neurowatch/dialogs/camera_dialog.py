@@ -165,24 +165,34 @@ def _manual_streams(
     return streams
 
 
+def _authority_end(rest: str) -> int:
+    """Where the authority of ``rest`` (a URL after ``://``) ends: at its
+    path, query or fragment, so an ``@`` in ``?user=me@example.com`` is not
+    taken for a login."""
+    ends = [index for index in (rest.find(c) for c in "/?#") if index >= 0]
+    return min(ends, default=len(rest))
+
+
 def _split_credentials(url: str) -> tuple[str, str, str]:
     """(url without ``user:password@``, user, password)."""
     if "://" not in url:
         return url, "", ""
     scheme, rest = url.split("://", 1)
-    authority, slash, path = rest.partition("/")
+    end = _authority_end(rest)
+    authority, tail = rest[:end], rest[end:]
     if "@" not in authority:
         return url, "", ""
     userinfo, host = authority.rsplit("@", 1)
     user, _, password = userinfo.partition(":")
-    return f"{scheme}://{host}{slash}{path}", url_unquote(user), url_unquote(password)
+    return f"{scheme}://{host}{tail}", url_unquote(user), url_unquote(password)
 
 
 def _url_host_port(url: str) -> tuple[str, int | None]:
     """The host of a URL (no credentials) and its port, if it names one."""
     if "://" not in url:
         return "", None
-    authority = url.split("://", 1)[1].split("/", 1)[0].rsplit("@", 1)[-1]
+    rest = url.split("://", 1)[1]
+    authority = rest[: _authority_end(rest)].rsplit("@", 1)[-1]
     if authority.startswith("["):
         host, _, rest = authority[1:].partition("]")
         port = rest[1:] if rest.startswith(":") else ""
@@ -527,8 +537,9 @@ class _TestWorker(Worker):
         self._username = username
         self._password_b64 = password_b64
         self._endpoint = endpoint
-        # A saved camera tested without a new password: the recorder adds
-        # its saved login, for the camera's own address only.
+        # A saved camera: without a new password the recorder adds its saved
+        # login, and either way the saved values of the address's hidden
+        # credential parameters, for the camera's own address only.
         self._camera_id = camera_id
 
     def run(self) -> None:
@@ -540,7 +551,7 @@ class _TestWorker(Worker):
                 params["username"] = self._username
             if self._password_b64:
                 params["password_b64"] = self._password_b64
-            elif self._camera_id:
+            if self._camera_id:
                 params["camera_id"] = self._camera_id
             self.result.emit(client.call("camera.test", params))
         except Exception as e:
@@ -3092,19 +3103,22 @@ class AddEditCameraDialog(QDialog):
         self._preview.setText("No preview")
         self._test_btn.setEnabled(False)
 
-        # Log the test start without including credentials or embedded URL passwords
-        _safe_url = url.split("@")[-1] if "@" in url else url
+        # Log the test start with the host only: the rest of an address can
+        # carry a login or a token (``?password=…``).
         logger.info(
-            "Camera test started: host/path=%s, username=%s",
-            _safe_url,
+            "Camera test started: host=%s, username=%s",
+            _url_host_port(url)[0] or "(local)",
             username or "(none)",
         )
+        # An edited camera is named even with a new password typed: an
+        # address sent back with a hidden value (``?token=REDACTED``) is
+        # tested with the saved one, at the camera's own address only.
         worker = _TestWorker(
             url,
             username,
             password_b64,
             self._endpoint,
-            None if password_b64 else self._saved_camera_id(),
+            self._camera_id if self._is_edit else None,
         )
         worker.result.connect(self._on_test_result)
         worker.finished.connect(worker.deleteLater)

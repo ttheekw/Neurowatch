@@ -73,6 +73,17 @@ it: **Load Streams** and **Test Connection** then use the saved password, but
 only at the camera's saved address. The password is never shown or sent back
 to the app. To use another address, type the password again.
 
+A password, token or key written into a stream or ONVIF address as a
+parameter (`?password=…`, `&pwd=…`, `&token=…`, `&api_key=…`, in the query or
+after `#`; names in any case, with `-` or `_`, or percent-encoded) is shown as
+`REDACTED`, in the app, the `neurowatch` commands and the web portal; the rest
+of the address, other parameters such as `channel=1` included, is shown as it
+is. Leave `REDACTED` as it is to keep the saved value: it is put back for the
+same camera address only, also when you change the path or other parameters.
+Type a value in its place to change it, or remove the parameter. An address
+of another host with `REDACTED` in it is refused. The saved address, and what
+is recorded and watched, keep the real value.
+
 #### When ONVIF is off (RTSP stream addresses)
 
 For an address you typed, if the camera's ONVIF service does not answer or

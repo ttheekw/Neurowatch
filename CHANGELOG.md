@@ -23,6 +23,13 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   session its window ran without OpenGL. The packages brought older C++ and X11
   libraries than those drivers need; NeuroWatch now uses the system's. Every
   release is now checked by opening its window on each supported system.
+- **Fixed: passwords and tokens written into a camera's address were shown.**
+  A value such as `?password=…`, `&token=…` or `&api_key=…` in a stream or
+  ONVIF address now reads `REDACTED` in the desktop app, the `neurowatch`
+  commands, the web portal and the audit log; other parameters such as
+  `channel=1` stay as they are. Leave it as it is when you edit the camera to
+  keep the saved value, or type a new one in its place. The saved address,
+  and what is recorded and watched, do not change.
 - **Fixed: the tray icon did not start with the window** on Linux systems without
   their own copies of some libraries NeuroWatch brings.
 - **Fixed: ≡ → Getting Started did nothing in fullscreen.** It now opens the

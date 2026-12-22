@@ -3850,9 +3850,8 @@ mod tests {
 
     #[tokio::test]
     async fn security_a_new_address_never_takes_the_stored_password_with_it() {
-        // Security review 2026-11-20, finding 6: pointing a camera (or its
-        // ONVIF service) at another host without entering the credentials
-        // again must not send the stored ones there.
+        // Pointing a camera (or its ONVIF service) at another host without
+        // entering the credentials again must not send the stored ones there.
         let (remote, state, path) = remote("moved-credentials");
         let id = remote
             .as_owner(
@@ -3888,8 +3887,8 @@ mod tests {
             )
             .await;
         // Naming a credential key without a new password is not entering
-        // it again (vulnerability checklist R2), nor is a page sending the
-        // listed camera back with a changed address.
+        // it again, nor is a page sending the listed camera back with a
+        // changed address.
         let mut named = Vec::new();
         for extra in [
             json!({"username": "admin"}),
@@ -4204,6 +4203,71 @@ mod tests {
         assert_eq!(stored.sub_url, camera.sub_url);
         assert_eq!(stored.streams, camera.streams);
         assert_eq!(stored.name, "Renamed gate");
+        done(&state, &path).await;
+    }
+
+    #[tokio::test]
+    async fn security_portal_hides_credential_parameters_and_keeps_them_on_round_trip_updates() {
+        use nw_core::camera::{CameraConfig, CameraStream};
+        let (remote, state, path) = remote("query-secrets");
+        let mut camera = CameraConfig::new(
+            "Gate",
+            "rtsp://cam.invalid/main?channel=1&token=main-secret",
+        );
+        camera.id = "query".into();
+        camera.sub_url = Some("rtsp://cam.invalid/sub?subtype=1&PWD=sub-secret".into());
+        camera.streams.push(CameraStream {
+            id: "1".into(),
+            name: "Main".into(),
+            url: "rtsp://cam.invalid/stream?stream=main&access_token=stream-secret".into(),
+            width: None,
+            height: None,
+        });
+        state.write().await.config.cameras.push(camera.clone());
+        let shown = remote.as_owner("camera.list", &json!({})).await.unwrap()[0].clone();
+        assert!(!shown.to_string().contains("secret"), "{shown}");
+        assert_eq!(shown["has_password"], true);
+        assert_eq!(
+            shown["url"],
+            "rtsp://cam.invalid/main?channel=1&token=REDACTED"
+        );
+        assert_eq!(
+            shown["sub_url"],
+            "rtsp://cam.invalid/sub?subtype=1&PWD=REDACTED"
+        );
+        assert_eq!(
+            shown["streams"][0]["url"],
+            "rtsp://cam.invalid/stream?stream=main&access_token=REDACTED"
+        );
+
+        let mut update = shown.clone();
+        update["name"] = json!("Renamed gate");
+        let updated = remote.as_owner("camera.update", &update).await.unwrap();
+        assert!(!updated.to_string().contains("secret"), "{updated}");
+        assert_eq!(updated["has_password"], true);
+        let stored = state.read().await.config.cameras[0].clone();
+        assert_eq!(stored.name, "Renamed gate");
+        assert_eq!(stored.url, camera.url);
+        assert_eq!(stored.sub_url, camera.sub_url);
+        assert_eq!(stored.streams, camera.streams);
+
+        // Another path of the same camera keeps the hidden value; another
+        // host never gets it.
+        update["url"] = json!("rtsp://cam.invalid/live?token=REDACTED&channel=2");
+        assert!(remote.as_owner("camera.update", &update).await.is_ok());
+        assert_eq!(
+            state.read().await.config.cameras[0].url,
+            "rtsp://cam.invalid/live?token=main-secret&channel=2"
+        );
+        update["url"] = json!("rtsp://elsewhere.invalid/live?token=REDACTED");
+        assert_eq!(
+            remote.as_owner("camera.update", &update).await,
+            Err(crate::camera_credentials::HIDDEN_VALUE_NOT_SAVED.to_owned())
+        );
+        assert_eq!(
+            state.read().await.config.cameras[0].url,
+            "rtsp://cam.invalid/live?token=main-secret&channel=2"
+        );
         done(&state, &path).await;
     }
 
