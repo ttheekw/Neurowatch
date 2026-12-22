@@ -357,6 +357,11 @@ def test_native_failure_after_success_cannot_open_wrong_fallback_clip(
     assert not tray.launched
 
     server.call("close", START_ID, 2)
+    # The call returns once the service has emitted NotificationClosed. The
+    # client receives it on its own thread later; until then the notification
+    # may still be visible, so a fallback must keep ignoring Qt clicks.
+    notifications = tray.app._native_notifications
+    qtbot.waitUntil(lambda: not notifications._alerts)
     fallback = clip(tmp_path, "after-close")
     tray.app.show_alert(fallback)
     qtbot.waitUntil(lambda: len(tray.messages) == 2)
