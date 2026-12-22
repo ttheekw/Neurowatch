@@ -1,5 +1,6 @@
 //! Bounded, on-demand comparison of saved video, independent of live analytics.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,7 +19,11 @@ use super::session::{run_of, PlaybackSegment};
 
 const WIDTH: usize = 320;
 const HEIGHT: usize = 240;
-const SAMPLE_MS: i64 = 500;
+const SAMPLE_MS: i64 = 200;
+const REFERENCE_MS: i64 = 500;
+const TILE: usize = 8;
+const TILE_CHANGE_PIXELS: u8 = 16;
+const GRAY_CHANGE: i16 = 20;
 const MAX_SAMPLE_GAP_MS: i64 = 1250;
 const MAX_RANGE_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_HITS: usize = 5000;
@@ -76,50 +81,163 @@ struct Hit {
 
 #[derive(Default)]
 struct Comparison {
-    previous: Option<(i64, Vec<u8>)>,
+    history: VecDeque<(i64, Vec<u8>)>,
     hits: Vec<Hit>,
 }
 
 impl Comparison {
     fn reset(&mut self) {
-        self.previous = None;
+        self.history.clear();
     }
 
     fn sample(&mut self, at: i64, pixels: Vec<u8>, area: &[usize]) {
-        if let Some((prev_at, prev)) = &self.previous {
+        if let Some((prev_at, _)) = self.history.back() {
             let elapsed = at - prev_at;
             if elapsed < SAMPLE_MS {
                 return;
             }
             // A discontinuity cannot tell us when any change occurred.
-            if elapsed <= MAX_SAMPLE_GAP_MS && changed(prev, &pixels, area) {
-                if let Some(hit) = self.hits.last_mut().filter(|h| h.end_ms == *prev_at) {
-                    hit.end_ms = at;
-                } else {
-                    self.hits.push(Hit {
-                        start_ms: *prev_at,
-                        end_ms: at,
-                    });
-                }
+            if elapsed > MAX_SAMPLE_GAP_MS {
+                self.reset();
             }
         }
-        self.previous = Some((at, pixels));
+        // Keep the most recent sample at least half a second old, if
+        // available, to catch gradual changes that a closer pair misses.
+        // With a 200 ms minimum spacing this retains at most four pictures.
+        while self
+            .history
+            .get(1)
+            .is_some_and(|(time, _)| at - time >= REFERENCE_MS)
+        {
+            self.history.pop_front();
+        }
+        let detected = self
+            .history
+            .back()
+            .filter(|(_, prev)| changed(prev, &pixels, area))
+            .or_else(|| {
+                self.history.front().filter(|(time, prev)| {
+                    at - time <= MAX_SAMPLE_GAP_MS
+                        && self.history.len() > 1
+                        && changed(prev, &pixels, area)
+                })
+            });
+        if let Some((start, _)) = detected {
+            // The older reference can overlap a previously reported moment.
+            if let Some(hit) = self.hits.last_mut().filter(|h| h.end_ms >= *start) {
+                hit.end_ms = at;
+            } else {
+                self.hits.push(Hit {
+                    start_ms: *start,
+                    end_ms: at,
+                });
+            }
+        }
+        self.history.push_back((at, pixels));
     }
 }
 
+// A median signed difference is robust to small moving objects. Subsample
+// the selected, unmasked pixels to keep the estimate inexpensive. Only
+// compensate when most sampled pixels agree, so a large local change does
+// not become the estimated lighting shift.
+fn brightness_shift(before: &[u8], after: &[u8], area: &[usize]) -> i16 {
+    if area.len() < 80 {
+        return 0;
+    }
+    let mut histogram = [0u32; 511];
+    let mut count = 0;
+    for &i in area.iter().step_by(5) {
+        if let Some((&a, &b)) = before.get(i).zip(after.get(i)) {
+            if let Some(bin) = histogram.get_mut((i16::from(b) - i16::from(a) + 255) as usize) {
+                *bin += 1;
+                count += 1;
+            }
+        }
+    }
+    let mut cumulative = 0;
+    for (i, frequency) in histogram.iter().enumerate() {
+        cumulative += frequency;
+        if cumulative > count / 2 {
+            // Require at least three quarters within eight gray levels of
+            // the median before treating the difference as common lighting.
+            let similar: u32 = histogram
+                .get(i.saturating_sub(8)..(i + 9).min(histogram.len()))
+                .unwrap_or_default()
+                .iter()
+                .sum();
+            return if similar >= count - count / 4 {
+                i as i16 - 255
+            } else {
+                0
+            };
+        }
+    }
+    0
+}
+
 fn changed(before: &[u8], after: &[u8], area: &[usize]) -> bool {
-    // At least 5% of the selected pixels change by 20 grey levels (of 255).
-    !area.is_empty()
-        && area
-            .iter()
-            .filter(|&&i| {
-                before
-                    .get(i)
-                    .zip(after.get(i))
-                    .is_some_and(|(a, b)| a.abs_diff(*b) >= 20)
-            })
-            .count()
-            >= area.len().div_ceil(20)
+    if area.is_empty() {
+        return false;
+    }
+    let shift = brightness_shift(before, after, area);
+    let required = area.len().div_ceil(20);
+    // The direction of each changed pixel (darker or brighter, beyond the
+    // common shift). Zero for unchanged pixels and pixels outside the area,
+    // so masked or unselected pixels never support a change.
+    let mut signs = vec![0_i8; WIDTH * HEIGHT];
+    let mut found = Vec::new();
+    for &i in area {
+        let Some((&a, &b)) = before.get(i).zip(after.get(i)) else {
+            continue;
+        };
+        let delta = i16::from(b) - i16::from(a);
+        // Preserve unchanged pixels, especially the black in historical
+        // masks, even when the rest of the selected area changes brightness.
+        if delta.abs() < GRAY_CHANGE || (delta - shift).abs() < GRAY_CHANGE {
+            continue;
+        }
+        found.push(i);
+        if found.len() >= required {
+            return true;
+        }
+        if let Some(sign) = signs.get_mut(i) {
+            *sign = if delta > shift { 1 } else { -1 };
+        }
+    }
+    // A small object in a large rectangle can be significant even if it
+    // covers far less than 5%: look for a compact patch in one 8x8 tile.
+    // Compression noise (mostly at keyframes) changes scattered pixels in
+    // both directions, so a pixel only counts here when at least two of its
+    // four neighbours changed in the same direction.
+    let mut tiles = [0_u8; (WIDTH / TILE) * (HEIGHT / TILE)];
+    for i in found {
+        let Some(&sign) = signs.get(i).filter(|&&sign| sign != 0) else {
+            continue;
+        };
+        let x = i % WIDTH;
+        let alike = [
+            i.checked_sub(1).filter(|_| x > 0),
+            (x + 1 < WIDTH).then_some(i + 1),
+            i.checked_sub(WIDTH),
+            Some(i + WIDTH),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|&n| signs.get(n) == Some(&sign))
+        .count();
+        if alike < 2 {
+            continue;
+        }
+        let tile = (i / WIDTH / TILE) * (WIDTH / TILE) + (x / TILE);
+        if let Some(count) = tiles.get_mut(tile) {
+            *count += 1;
+            if *count >= TILE_CHANGE_PIXELS {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Serialize)]
@@ -337,37 +455,45 @@ fn scan(
         if from >= to {
             continue;
         }
-        let result = read_frames(segment, from, to, job, |at, mut pixels, aspect| {
-            last_at = at;
-            job.status().sampled_frames += 1;
-            if let Some(area) = area {
-                comparison.sample(at, pixels, area);
-                if comparison.hits.len() >= MAX_HITS {
-                    job.status().message =
-                        format!("Stopped at {MAX_HITS} changes. Narrow the time range.");
-                    return false;
-                }
-            } else {
-                // Historical masks are already baked into the video. Apply the
-                // current masks as well before returning any picture to the UI.
-                for (y, row) in pixels.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
-                    for &(start, end) in masks.row(y as u32) {
-                        if let Some(span) = row.get_mut(start as usize..end as usize) {
-                            span.fill(0);
+        let result = read_frames(
+            segment,
+            from,
+            to,
+            job,
+            SAMPLE_MS,
+            |at, mut pixels, aspect| {
+                last_at = at;
+                job.status().sampled_frames += 1;
+                if let Some(area) = area {
+                    comparison.sample(at, pixels, area);
+                    if comparison.hits.len() >= MAX_HITS {
+                        job.status().message =
+                            format!("Stopped at {MAX_HITS} changes. Narrow the time range.");
+                        return false;
+                    }
+                } else {
+                    // Historical masks are already baked into the video. Apply the
+                    // current masks as well before returning any picture to the UI.
+                    for (y, row) in pixels.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
+                        for &(start, end) in masks.row(y as u32) {
+                            if let Some(span) = row.get_mut(start as usize..end as usize) {
+                                span.fill(0);
+                            }
                         }
                     }
+                    let mut pgm = format!("P5\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+                    pgm.extend_from_slice(&pixels);
+                    let mut status = job.status();
+                    status.picture_b64 =
+                        Some(base64::engine::general_purpose::STANDARD.encode(pgm));
+                    status.aspect = aspect;
+                    status.picture_at_ms = Some(at);
+                    return false;
                 }
-                let mut pgm = format!("P5\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
-                pgm.extend_from_slice(&pixels);
-                let mut status = job.status();
-                status.picture_b64 = Some(base64::engine::general_purpose::STANDARD.encode(pgm));
-                status.aspect = aspect;
-                status.picture_at_ms = Some(at);
-                return false;
-            }
-            job.progress(request, at);
-            true
-        });
+                job.progress(request, at);
+                true
+            },
+        );
         if let Err(error) = result {
             tracing::warn!(%error, "Recording area search could not read a segment");
             job.status().skipped_files += 1;
@@ -400,6 +526,7 @@ fn read_frames(
     from: i64,
     to: i64,
     job: &Job,
+    sample_ms: i64,
     mut consume: impl FnMut(i64, Vec<u8>, f64) -> bool,
 ) -> Result<(), String> {
     let path = crate::pipeline::builder::gst_quote(&segment.path);
@@ -460,7 +587,7 @@ fn read_frames(
                 if let Some(pts) = info.buffer().and_then(|buffer| buffer.pts()) {
                     if last.is_some_and(|before| {
                         pts >= before
-                            && pts - before < gst::ClockTime::from_mseconds(SAMPLE_MS as u64)
+                            && pts - before < gst::ClockTime::from_mseconds(sample_ms as u64)
                     }) {
                         return gst::PadProbeReturn::Drop;
                     }
@@ -561,7 +688,7 @@ fn read_frames(
         if !consume(at, pixels, aspect) {
             break;
         }
-        next_sample = at.saturating_add(SAMPLE_MS);
+        next_sample = at.saturating_add(sample_ms);
     }
     Ok(())
 }
@@ -569,6 +696,259 @@ fn read_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn original_changed(before: &[u8], after: &[u8], area: &[usize]) -> bool {
+        !area.is_empty()
+            && area
+                .iter()
+                .filter(|&&i| {
+                    before
+                        .get(i)
+                        .zip(after.get(i))
+                        .is_some_and(|(a, b)| a.abs_diff(*b) >= 20)
+                })
+                .count()
+                >= area.len().div_ceil(20)
+    }
+
+    fn paint(frame: &mut [u8], x: usize, y: usize, width: usize, height: usize, value: u8) {
+        for row in frame.chunks_mut(WIDTH).skip(y).take(height) {
+            row[x..x + width].fill(value);
+        }
+    }
+
+    #[test]
+    fn brief_movement_between_original_samples_is_found() {
+        let indices: Vec<_> = (0..WIDTH * HEIGHT).collect();
+        let background = vec![64; WIDTH * HEIGHT];
+        let mut moving = background.clone();
+        paint(&mut moving, 40, 40, 80, 64, 180);
+        assert!(original_changed(&background, &moving, &indices));
+        let mut comparison = Comparison::default();
+        let mut original_previous = None;
+        let mut original_hits = 0;
+        for at in (0..=1000).step_by(100) {
+            let frame = if (200..400).contains(&at) {
+                &moving
+            } else {
+                &background
+            };
+            if at % 500 == 0 {
+                if original_previous
+                    .is_some_and(|prev: &Vec<u8>| original_changed(prev, frame, &indices))
+                {
+                    original_hits += 1;
+                }
+                original_previous = Some(frame);
+            }
+            comparison.sample(at, frame.clone(), &indices);
+        }
+        assert_eq!(original_hits, 0);
+        assert_eq!(
+            comparison.hits,
+            [Hit {
+                start_ms: 0,
+                end_ms: 800
+            }]
+        );
+    }
+
+    #[test]
+    fn small_objects_count_without_finding_sparse_noise() {
+        let indices: Vec<_> = (0..WIDTH * HEIGHT).collect();
+        let background = vec![64; WIDTH * HEIGHT];
+        let mut moving = background.clone();
+        // Straddle both tile boundaries, with only 64 changed pixels.
+        paint(&mut moving, 100, 100, 8, 8, 150);
+        assert!(!original_changed(&background, &moving, &indices));
+        assert!(changed(&background, &moving, &indices));
+        // A 4x4 patch inside one tile is the smallest compact change found.
+        let mut patch = background.clone();
+        paint(&mut patch, 202, 98, 4, 4, 20);
+        assert!(changed(&background, &patch, &indices));
+        let mut noise = background.clone();
+        for y in (0..HEIGHT).step_by(TILE) {
+            for x in (0..WIDTH).step_by(TILE) {
+                noise[y * WIDTH + x] = 100;
+            }
+        }
+        assert!(!changed(&background, &noise, &indices));
+        // Compression noise at a keyframe: many changed pixels in one tile,
+        // but scattered and in both directions. Each pixel's neighbours
+        // changed the other way or not at all.
+        let mut keyframe = background.clone();
+        for (y, row) in keyframe.chunks_mut(WIDTH).enumerate().skip(96).take(16) {
+            for (x, pixel) in row.iter_mut().enumerate().skip(96).take(16) {
+                *pixel = if (x + y) % 2 == 0 { 100 } else { 30 };
+            }
+        }
+        for (y, row) in keyframe.chunks_mut(WIDTH).enumerate().skip(160).take(8) {
+            for (x, pixel) in row.iter_mut().enumerate().skip(160).take(8) {
+                if (x + y) % 2 == 0 {
+                    *pixel = 100;
+                }
+            }
+        }
+        assert!(!changed(&background, &keyframe, &indices));
+    }
+
+    #[test]
+    fn rolling_reference_retains_sensitivity_to_gradual_change() {
+        let indices: Vec<_> = (0..WIDTH * HEIGHT).collect();
+        let mut comparison = Comparison::default();
+        let mut previous = vec![64; WIDTH * HEIGHT];
+        comparison.sample(0, previous.clone(), &indices);
+        for (at, value) in [(200, 72), (400, 80), (600, 88)] {
+            let mut frame = vec![64; WIDTH * HEIGHT];
+            paint(&mut frame, 40, 40, 80, 64, value);
+            assert!(!changed(&previous, &frame, &indices));
+            comparison.sample(at, frame.clone(), &indices);
+            previous = frame;
+        }
+        assert_eq!(
+            comparison.hits,
+            [Hit {
+                start_ms: 0,
+                end_ms: 600
+            }]
+        );
+        comparison.reset();
+        comparison.sample(800, vec![64; WIDTH * HEIGHT], &indices);
+        assert_eq!(comparison.hits.len(), 1);
+        assert_eq!(comparison.hits[0].end_ms, 600);
+    }
+
+    #[test]
+    fn common_lighting_shifts_are_reduced_but_local_shadows_can_count() {
+        let indices: Vec<_> = (0..WIDTH * HEIGHT).collect();
+        let background: Vec<u8> = (0..WIDTH * HEIGHT).map(|i| 70 + (i % 90) as u8).collect();
+        let brighter: Vec<_> = background.iter().map(|&v| v + 35).collect();
+        let darker: Vec<_> = background.iter().map(|&v| v - 35).collect();
+        assert!(original_changed(&background, &brighter, &indices));
+        assert!(original_changed(&background, &darker, &indices));
+        assert!(!changed(&background, &brighter, &indices));
+        assert!(!changed(&background, &darker, &indices));
+        // Black pixels already baked into the recording must not turn into
+        // changed pixels when the estimated shift is subtracted.
+        let mut masked_before = background.clone();
+        let mut masked_after = brighter.clone();
+        paint(&mut masked_before, 0, 0, WIDTH / 4, HEIGHT, 0);
+        paint(&mut masked_after, 0, 0, WIDTH / 4, HEIGHT, 0);
+        assert!(!changed(&masked_before, &masked_after, &indices));
+        let mut moving = brighter.clone();
+        paint(&mut moving, 100, 100, 8, 8, 250);
+        assert!(changed(&background, &moving, &indices));
+        let mut shadow = background.clone();
+        for row in shadow.chunks_mut(WIDTH).take(64) {
+            for pixel in &mut row[..64] {
+                *pixel -= 35;
+            }
+        }
+        assert!(original_changed(&background, &shadow, &indices));
+        assert!(changed(&background, &shadow, &indices));
+
+        // A large object/occlusion filling more than half of the rectangle
+        // should still be found when the rest of the picture is unchanged.
+        let occluded: Vec<_> = background
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| if i % WIDTH < 200 { v + 60 } else { v })
+            .collect();
+        assert!(original_changed(&background, &occluded, &indices));
+        assert!(changed(&background, &occluded, &indices));
+    }
+
+    #[test]
+    #[ignore = "manual timing comparison using generated H.264 video"]
+    fn compare_search_timings() {
+        gst::init().unwrap();
+        let path =
+            std::env::temp_dir().join(format!("motion-search-timing-{}.mkv", Uuid::new_v4()));
+        let quoted = crate::pipeline::builder::gst_quote(path.to_str().unwrap());
+        let pipeline = Pipeline(
+            gst::parse::launch(&format!(
+                "videotestsrc num-buffers=250 pattern=ball ! \
+             video/x-raw,format=I420,width=1280,height=720,framerate=25/1 ! \
+             x264enc speed-preset=ultrafast tune=zerolatency key-int-max=25 ! \
+             h264parse ! matroskamux ! filesink location=\"{quoted}\""
+            ))
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap(),
+        );
+        pipeline.0.set_state(gst::State::Playing).unwrap();
+        let message = pipeline
+            .0
+            .bus()
+            .unwrap()
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(30),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .unwrap();
+        assert_eq!(message.type_(), gst::MessageType::Eos);
+        drop(pipeline);
+        let segment = PlaybackSegment {
+            path: path.to_str().unwrap().into(),
+            start_ts: 0,
+            end_ts: 10_000,
+        };
+        let indices: Vec<_> = (0..WIDTH * HEIGHT).collect();
+        for _ in 0..3 {
+            for (interval, compare) in [
+                (500, false),
+                (SAMPLE_MS, false),
+                (500, true),
+                (SAMPLE_MS, true),
+            ] {
+                let mut original_previous: Option<Vec<u8>> = None;
+                let mut original_hits = 0;
+                let mut comparison = Comparison::default();
+                let mut samples = 0;
+                let start = Instant::now();
+                read_frames(&segment, 0, 10_000, &job(), interval, |at, frame, _| {
+                    samples += 1;
+                    if compare && interval == 500 {
+                        if original_previous
+                            .as_ref()
+                            .is_some_and(|prev| original_changed(prev, &frame, &indices))
+                        {
+                            original_hits += 1;
+                        }
+                        original_previous = Some(frame);
+                    } else if compare {
+                        comparison.sample(at, frame, &indices);
+                    }
+                    true
+                })
+                .unwrap();
+                println!("interval={interval}ms compare={compare} samples={samples} elapsed={:?} original_changed_pairs={original_hits} moments={}", start.elapsed(), comparison.hits.len());
+            }
+        }
+        // Compare the worst case for early exit: a static full-frame selection.
+        let frame: Vec<u8> = (0..WIDTH * HEIGHT).map(|i| (i % 256) as u8).collect();
+        for (name, detector) in [
+            (
+                "original",
+                original_changed as fn(&[u8], &[u8], &[usize]) -> bool,
+            ),
+            ("new", changed),
+        ] {
+            let start = Instant::now();
+            for _ in 0..1000 {
+                assert!(!std::hint::black_box(detector(
+                    std::hint::black_box(&frame),
+                    std::hint::black_box(&frame),
+                    std::hint::black_box(&indices)
+                )));
+            }
+            println!(
+                "{name}: 1000 static full-frame comparisons {:?}",
+                start.elapsed()
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 
     fn area() -> Area {
         Area {
@@ -625,7 +1005,7 @@ mod tests {
         }
         assert!(!changed(&before, &after, &indices));
         for row in after.chunks_mut(WIDTH) {
-            row[WIDTH / 4..WIDTH / 2].fill(120);
+            row[WIDTH / 4..WIDTH / 4 + 24].fill(120);
         }
         assert!(changed(&before, &after, &indices));
     }
@@ -731,12 +1111,12 @@ mod tests {
             let mut data = vec![32; 64 * 48];
             for row in data.chunks_mut(64) {
                 if frame >= 10 {
-                    row[32..].fill(200);
+                    row[40..52].fill(200);
                 }
                 if masked {
                     row[..32].fill(0);
                 } else if frame >= 20 {
-                    row[..32].fill(200);
+                    row[..12].fill(200);
                 }
             }
             let mut buffer = gst::Buffer::from_mut_slice(data);
@@ -780,7 +1160,7 @@ mod tests {
             &raster,
         )
         .unwrap();
-        assert!(masked.status().sampled_frames >= 2);
+        assert_eq!(masked.status().sampled_frames, 20);
         assert!(masked.status().hits.is_empty());
         let visible = job();
         let indices = Area {
@@ -800,8 +1180,8 @@ mod tests {
         assert_eq!(
             visible.status().hits,
             [Hit {
-                start_ms: 16_500,
-                end_ms: 17_000
+                start_ms: 16_800,
+                end_ms: 17_400
             }]
         );
         std::fs::remove_file(path).unwrap();
@@ -829,13 +1209,20 @@ mod tests {
         let indices = area().pixels(&raster);
         let interrupted = job();
         let mut received = 0;
-        read_frames(&segments[0], 10_000, 14_000, &interrupted, |_, _, _| {
-            received += 1;
-            interrupted
-                .cancelled
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            true
-        })
+        read_frames(
+            &segments[0],
+            10_000,
+            14_000,
+            &interrupted,
+            SAMPLE_MS,
+            |_, _, _| {
+                received += 1;
+                interrupted
+                    .cancelled
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                true
+            },
+        )
         .unwrap();
         assert_eq!(received, 1);
 
@@ -848,16 +1235,17 @@ mod tests {
             &raster,
         )
         .unwrap();
+        assert_eq!(full.status().sampled_frames, 40);
         assert_eq!(
             full.status().hits,
             [
                 Hit {
-                    start_ms: 11_500,
-                    end_ms: 12_000
+                    start_ms: 11_800,
+                    end_ms: 12_400
                 },
                 Hit {
-                    start_ms: 21_500,
-                    end_ms: 22_000
+                    start_ms: 21_800,
+                    end_ms: 22_400
                 },
             ]
         );
@@ -876,6 +1264,27 @@ mod tests {
             &[PrivacyMask::rect(0.0, 0.0, 0.5, 1.0)],
             WIDTH as u32,
             HEIGHT as u32,
+        );
+        let masked_search = job();
+        let all_visible = Area {
+            right: 1.0,
+            ..area()
+        }
+        .pixels(&masked);
+        scan(
+            &masked_search,
+            &request(10_000, 14_000),
+            &segments,
+            Some(&all_visible),
+            &masked,
+        )
+        .unwrap();
+        assert_eq!(
+            masked_search.status().hits,
+            [Hit {
+                start_ms: 10_800,
+                end_ms: 11_400
+            }]
         );
         let preview = job();
         scan(&preview, &request(12_000, 13_000), &segments, None, &masked).unwrap();

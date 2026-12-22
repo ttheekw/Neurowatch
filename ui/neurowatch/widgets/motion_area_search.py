@@ -199,8 +199,10 @@ class MotionAreaSearch(QDialog):
         self.canvas.changed.connect(self._update_controls)
         layout.addWidget(self.canvas, 3)
         info = QLabel(
-            "Drag over the area to search. Compares recorded pictures about twice per second "
-            "and finds visible changes, including lighting. Up to 24 hours per search."
+            "Drag over the area to search. Compares recorded pictures up to five times "
+            "per second, including small changed patches, and reduces hits from even "
+            "lighting changes. Very brief or subtle motion may be missed. Shadows and "
+            "heavy compression can still count. Up to 24 hours per search."
         )
         info.setWordWrap(True)
         layout.addWidget(info)
