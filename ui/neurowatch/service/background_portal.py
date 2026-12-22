@@ -61,13 +61,21 @@ def has_session_bus(environ: Mapping[str, str] | None = None) -> bool:
 
 
 def response_problem(code: int, results: dict, autostart: bool) -> str | None:
-    """Why a ``Response`` means the request did not do what was asked, or None."""
+    """Why a ``Response`` means the request did not do what was asked, or None.
+
+    Turning starting at sign-in on needs the desktop to confirm it
+    (``autostart`` true in the results). Turning it off fails only when the
+    desktop says it still starts the app; an answer without ``autostart``
+    makes no such claim, so a successful answer stands."""
     if code == 1:
         return "it was refused"
     if code != 0:
         return "the desktop could not complete the request"
-    if autostart and not bool(results.get("autostart", False)):
+    agreed = bool(results.get("autostart", False))
+    if autostart and not agreed:
         return "the desktop did not allow it"
+    if not autostart and agreed:
+        return "the desktop kept it on"
     return None
 
 
