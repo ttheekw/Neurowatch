@@ -248,9 +248,16 @@ mod tests {
     #[test]
     fn the_install_folder_is_named_as_the_running_program_is() {
         use super::super::{
-            classify, InstallPlaces, InstallSource, NoReceipts, OfficialPlugin, Provenance,
-            SystemFiles, WindowsPlaces,
+            classify, InstallPlaces, InstallSource, OfficialPlugin, Provenance, Receipt,
+            ReceiptLookup, SystemFiles, WindowsPlaces, NO_RECEIPT,
         };
+        /// The receipt NeuroWatch kept for Motion, if any.
+        struct Kept(Option<Receipt>);
+        impl ReceiptLookup for Kept {
+            fn receipt(&self, plugin: OfficialPlugin, _: Option<&str>) -> Option<Receipt> {
+                self.0.clone().filter(|_| plugin == OfficialPlugin::Motion)
+            }
+        }
         // The local data folder as given, unresolved (Windows runners often
         // name the temporary folder by an 8.3 short name, `RUNNER~1`), and
         // its `Programs` folder not there yet when the places are read.
@@ -263,28 +270,37 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let program = bin.join("nw-motion.exe");
         std::fs::write(&program, b"MZ").unwrap();
-        // Named as `read_pipe_peer` names a running program.
-        let image = final_path(&File::open(&program).unwrap()).unwrap();
+        // Named and hashed as `read_pipe_peer` reads a running program.
+        let file = File::open(&program).unwrap();
+        let image = final_path(&file).unwrap();
+        let hash = sha256_limited(file, MAX_IMAGE_BYTES).unwrap().unwrap();
         let peer = PeerProcess {
             pid: 1234,
             same_user: true,
             image: Some(image),
-            image_sha256: None,
+            image_sha256: Some(hash),
             deleted: false,
             image_file: None,
         };
+        let places = InstallPlaces::Windows(places);
+        let receipt = Kept(Some(Receipt {
+            version: "0.3.2".into(),
+            binary_sha256: hash,
+        }));
         let expected = Provenance::Official {
             plugin: OfficialPlugin::Motion,
-            source: InstallSource::WindowsInstaller,
+            source: InstallSource::RecorderManaged {
+                version: "0.3.2".into(),
+            },
         };
-        let decided = classify(
-            &peer,
-            "nw.motion",
-            &InstallPlaces::Windows(places),
-            &NoReceipts,
-            &SystemFiles,
-        );
+        let decided = classify(&peer, "nw.motion", &places, &receipt, &SystemFiles);
         assert_eq!(decided, expected);
+        // The folder alone, without NeuroWatch's receipt, is not enough.
+        let unrecorded = Provenance::Manual {
+            reason: NO_RECEIPT.into(),
+        };
+        let decided = classify(&peer, "nw.motion", &places, &Kept(None), &SystemFiles);
+        assert_eq!(decided, unrecorded);
         let _ = std::fs::remove_dir_all(local);
     }
 }

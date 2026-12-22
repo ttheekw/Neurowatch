@@ -263,14 +263,18 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   account, starts it, adds it and approves it. A copy you installed yourself
   gets **Enable**, which adds and approves it. NeuroWatch approves a plugin
   automatically only when every check passes: the plugin answers at its usual
-  address on this computer, is a copy installed here and run by your account, is
-  at least the first version with signed releases, and asks for nothing more
-  than it needs. Otherwise it is added and waits for you to approve it, with the
-  reason. For a copy NeuroWatch installed, **Check for Update**, **Update**,
-  **Reinstall** and **Uninstall…** are on its card too. Once you have plugins,
-  the two show as a compact row at the top of the list. NeuroWatch goes online
-  for this only when you click. Linux needs a systemd user session. Installing a
-  plugin yourself and adding it with **Add Plugin…** works as before.
+  address on this computer, is run by your account from the Linux package's copy
+  or the copy NeuroWatch installed (unchanged since), is at least the first
+  version with signed releases, and asks for nothing more than it needs.
+  Otherwise it is added and waits for you to approve it, with the reason. On
+  Windows, a copy installed with the plugin's own installer always waits for
+  you: its folder belongs to your account, so NeuroWatch cannot tell that the
+  program in it is the official one. For a copy NeuroWatch installed, **Check
+  for Update**, **Update**, **Reinstall** and **Uninstall…** are on its card
+  too. Once you have plugins, the two show as a compact row at the top of the
+  list. NeuroWatch goes online for this only when you click. Linux needs a
+  systemd user session. Installing a plugin yourself and adding it with **Add
+  Plugin…** works as before.
 - **Unraid template.** `packaging/unraid/neurowatch.xml` runs the headless
   recorder on Unraid as `nobody:users`, with no Linux capabilities, host
   networking and two folders (settings and recordings); its WebUI link opens

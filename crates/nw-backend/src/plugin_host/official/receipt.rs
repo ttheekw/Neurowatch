@@ -400,7 +400,8 @@ mod tests {
             }
         );
 
-        // Windows: the installer's folder, a receipt whose hash matches.
+        // Windows: the install folder, official only with a receipt whose
+        // hash matches the running program.
         let programs = dir.0.join("Programs");
         let windows_places = InstallPlaces::Windows(WindowsPlaces {
             programs: Some(programs.to_string_lossy().into_owned()),
@@ -426,13 +427,22 @@ mod tests {
         };
         assert_eq!(
             check(),
-            Provenance::Official {
-                plugin: OfficialPlugin::Motion,
-                source: InstallSource::WindowsInstaller
+            Provenance::Manual {
+                reason: provenance::NO_RECEIPT.into()
             }
         );
         let path = windows_store.path(OfficialPlugin::Motion, None).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // A receipt for another program (the installer ran over the copy).
+        receipt(OfficialPlugin::Motion, "0.3.1", [5; 32])
+            .write(&path)
+            .unwrap();
+        assert_eq!(
+            check(),
+            Provenance::Manual {
+                reason: provenance::NOT_THE_COPY_INSTALLED.into()
+            }
+        );
         receipt(OfficialPlugin::Motion, "0.3.2", [6; 32])
             .write(&path)
             .unwrap();
@@ -443,6 +453,14 @@ mod tests {
                 source: InstallSource::RecorderManaged {
                     version: "0.3.2".into()
                 }
+            }
+        );
+        // An unreadable receipt is none.
+        std::fs::write(&path, b"{not json").unwrap();
+        assert_eq!(
+            check(),
+            Provenance::Manual {
+                reason: provenance::NO_RECEIPT.into()
             }
         );
     }

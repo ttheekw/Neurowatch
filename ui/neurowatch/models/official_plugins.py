@@ -451,19 +451,36 @@ def _detail(plugin: OfficialPlugin) -> str:
     if copy and version:
         copy += f" (version {version})"
     upkeep = ""
+    # A copy in the Windows install folder that NeuroWatch did not install
+    # (or that changed since) is never approved automatically: that folder is
+    # the user's own, so only NeuroWatch's receipt vouches for its program.
+    approve_yourself = False
     if plugin.managed is None and plugin.installed is not None:
         if plugin.installed.source == "linux_package":
             upkeep = " Updates come from your package manager."
         elif plugin.installed.source == "windows_installer":
             upkeep = " Update it with its own installer."
+            approve_yourself = True
     if plugin.state == "not_installed":
         return plugin.summary
     if plugin.state == "installed":
         lead = f"{copy}. " if copy else ""
+        if approve_yourself:
+            return (
+                f"{lead}Enable adds it to this recorder. NeuroWatch cannot confirm this is "
+                "the copy it installed, so approve it yourself on its page if you trust "
+                f"it.{upkeep}"
+            )
         return (
             f"{lead}Enable adds it to this recorder and approves it once its checks pass.{upkeep}"
         )
     if plugin.state == "added_pending":
+        if approve_yourself:
+            return (
+                "Added to this recorder and waiting for approval. NeuroWatch cannot "
+                "confirm this is the copy it installed, so approve it yourself on its page "
+                f"if you trust it.{upkeep}"
+            )
         return (
             "Added to this recorder and waiting for approval. Enable checks it and "
             f"approves it.{upkeep}"

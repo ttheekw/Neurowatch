@@ -60,9 +60,13 @@ id, keeping its bindings) and approves its key **only when every check passes**,
    later, the first releases whose checksums are signed;
 3. the program behind that connection is an installed copy of that plugin run by the recorder's own
    user: the Linux package's `/opt/nw-motion|nw-detect/bin/…` (root-owned, not writable by others),
-   NeuroWatch's own copy while its program still matches the SHA-256 NeuroWatch recorded when it
-   installed it, or the plugin's own Windows installer's copy under
-   `%LOCALAPPDATA%\Programs\NeuroWatch Motion|NeuroWatch Detect`;
+   or NeuroWatch's own copy while its program still matches the SHA-256 NeuroWatch recorded when it
+   installed it (Linux under `~/.local/share/neurowatch/plugins`, Windows under
+   `%LOCALAPPDATA%\Programs\NeuroWatch Motion|NeuroWatch Detect`). A copy the plugin's own Windows
+   installer put in that folder, or one changed since NeuroWatch installed it, is not approved
+   automatically: the folder is writable by the user, so its place says nothing about the program
+   in it. It is added and waits for an administrator, with the reason (NeuroWatch has no record of
+   installing it, or the program is not the copy NeuroWatch installed);
 4. it asks for no permission beyond the ones that plugin needs (`video`, `events`, `overlays`,
    `decoded_frames`, and for Motion `web_ui`).
 
@@ -114,7 +118,7 @@ Where NeuroWatch installs them:
   refusing to run it (antivirus, Smart App Control, policy) is reported as such. NeuroWatch keeps a
   receipt with the installed program's SHA-256 in `%LOCALAPPDATA%\NeuroWatch\plugins\<program>\`; a
   copy installed outside NeuroWatch (no matching receipt) is updated and removed with its own
-  installer.
+  installer, and an administrator approves it on its page.
 
 **Uninstall** removes only NeuroWatch's own copy (Linux: stops and disables its unit, removes the
 unit and the plugin's folder; Windows: runs the installer's own uninstaller silently), then removes
