@@ -127,6 +127,9 @@ pub struct AlertChannel {
     /// Send the event's saved picture too (webhook, ntfy, Telegram).
     #[serde(default)]
     pub attach_picture: bool,
+    /// Export and send a short event clip (also send the picture when available).
+    #[serde(default)]
+    pub attach_clip: bool,
     #[serde(flatten)]
     pub target: ChannelTarget,
 }

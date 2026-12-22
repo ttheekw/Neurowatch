@@ -13,6 +13,7 @@
 //! numbered list the desktop app reads (`alerts.desktop`); a headless
 //! recorder has no desktop and keeps none.
 
+mod clip;
 pub mod config;
 mod deliver;
 
@@ -32,6 +33,8 @@ pub use config::{AlertChannel, AlertRule, AlertsConfig, ChannelTarget, KEPT_SECR
 /// Deliveries per channel per minute; more are skipped (and listed).
 pub const CHANNEL_RATE: usize = 20;
 const QUEUE: usize = 64;
+/// At most this many events wait for a clip at once.
+const CLIP_QUEUE: usize = 16;
 /// How long a problem with one camera waits for the same one on others, from
 /// the last camera that had it. Longer than the 20 s without video after
 /// which a silent connection counts as lost (`NO_FRAME_TIMEOUT`): where some
@@ -59,6 +62,7 @@ pub struct Alert {
     pub test: bool,
     /// The cameras of an alert about several; empty for one.
     pub cameras: Vec<NamedCamera>,
+    pub clip_path: Option<String>,
 }
 
 /// A camera an alert about several is about.
@@ -99,6 +103,8 @@ pub struct DesktopAlert {
     pub cameras: Vec<NamedCamera>,
     /// When the event started.
     pub start_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_path: Option<String>,
 }
 
 /// A desktop alert (as JSON) for a user who may see only the cameras `sees`
@@ -282,6 +288,7 @@ pub fn alert_for(event: &EventRecord, camera_name: Option<&str>, rule: Option<&s
         rule_name: rule.map(str::to_owned),
         test: false,
         cameras: Vec::new(),
+        clip_path: None,
     }
 }
 
@@ -371,6 +378,7 @@ fn combined(mut alerts: Vec<Alert>) -> Option<Alert> {
         rule_name: first.rule_name,
         test: false,
         cameras,
+        clip_path: None,
     })
 }
 
@@ -389,7 +397,7 @@ impl AlertService {
             .client
             .as_ref()
             .ok_or("HTTP alert client is unavailable")?;
-        deliver::deliver(client, target, alert, picture).await
+        deliver::deliver_with_clip(client, target, alert, picture).await
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -428,12 +436,17 @@ impl AlertService {
             seq: inner.desktop_seq,
             at_ms: now_ms(),
             title: alert.title.clone(),
-            message: alert.message.clone(),
+            message: if alert.clip_path.is_some() {
+                format!("{}\nClick to open the event clip.", alert.message)
+            } else {
+                alert.message.clone()
+            },
             camera_id: alert.event.camera_id.clone(),
             event_id: alert.event.id,
             kind: alert.event.kind.as_str(),
             cameras: alert.cameras.clone(),
             start_ms: alert.event.start_ms,
+            clip_path: alert.clip_path.clone(),
         };
         inner.desktop.push_back(entry);
         while inner.desktop.len() > DESKTOP {
@@ -600,6 +613,7 @@ impl AlertService {
             rule_name: None,
             test: true,
             cameras: Vec::new(),
+            clip_path: None,
         };
         let result = match &channel.target {
             ChannelTarget::Desktop if headless => {
@@ -637,10 +651,26 @@ impl AlertService {
         let mut notices = hub.subscribe();
         let mut detections = DetectionWatch::default();
         let mut grouped = Grouped::default();
+        let mut clips = tokio::task::JoinSet::<Vec<(AlertChannel, Alert)>>::new();
         loop {
             let due = grouped.due;
             tokio::select! {
                 _ = shutdown.recv() => break,
+                Some(result) = clips.join_next(), if !clips.is_empty() => {
+                    if let Ok(routes) = result {
+                        let (headless, current_channels) = {
+                            let st = state.read().await;
+                            (st.headless(), st.config.alerts.channels.clone())
+                        };
+                        for (channel, alert) in routes {
+                            // A destination may have been changed or disabled during the wait.
+                            if !current_channels.contains(&channel) {
+                                continue;
+                            }
+                            self.dispatch(channel, alert, headless);
+                        }
+                    }
+                }
                 () = async {
                     match due {
                         Some(at) => tokio::time::sleep_until(at.into()).await,
@@ -663,12 +693,29 @@ impl AlertService {
                             continue;
                         }
                         let local = crate::recording::policy::local_calendar();
+                        let mut delayed = Vec::new();
                         for (channel, alert) in self.route(&config, &names, &notice.event, local, Instant::now()) {
                             if is_shared_problem(&notice.event) {
                                 grouped.add(channel, alert, Instant::now());
+                            } else if channel.attach_clip && clip::eligible(&alert.event)
+                                && !(headless && matches!(channel.target, ChannelTarget::Desktop))
+                                && clips.len() < CLIP_QUEUE
+                            {
+                                delayed.push((channel, alert));
                             } else {
                                 self.dispatch(channel, alert, headless);
                             }
+                        }
+                        if let Some((_, alert)) = delayed.first() {
+                            let alert = alert.clone();
+                            let state = Arc::clone(&state);
+                            clips.spawn(async move {
+                                let path = clip::make(&state, &alert).await;
+                                for (_, alert) in &mut delayed {
+                                    alert.clip_path = path.clone();
+                                }
+                                delayed
+                            });
                         }
                     }
                     Ok(_) => {}
@@ -679,6 +726,7 @@ impl AlertService {
                 },
             }
         }
+        clips.abort_all();
         worker.abort();
     }
 
@@ -691,7 +739,9 @@ impl AlertService {
             ));
             return;
         }
-        let picture = if job.channel.attach_picture && job.alert.event.camera_id.is_some() {
+        let picture = if (job.channel.attach_picture || job.channel.attach_clip)
+            && job.alert.event.camera_id.is_some()
+        {
             picture(state, job.alert.event.id).await
         } else {
             None
@@ -755,7 +805,7 @@ pub(crate) async fn picture(state: &Arc<RwLock<AppState>>, event_id: i64) -> Opt
         .ok()
         .flatten();
         if let Some(name) = thumbnail {
-            let path = crate::events::events_dir().join(name);
+            let path = crate::snapshot::thumbnail_path(&name).ok()?;
             let size = tokio::fs::metadata(&path).await.ok()?.len();
             if size == 0 || size > MAX_PICTURE_BYTES {
                 return None;
@@ -793,7 +843,7 @@ mod tests {
         assert!(alert.message.contains(" at 17 Oct 11:07:32"), "{alert:?}");
     }
 
-    fn event(kind: EventKind, camera: Option<&str>) -> EventRecord {
+    pub(super) fn event(kind: EventKind, camera: Option<&str>) -> EventRecord {
         EventRecord {
             id: 7,
             camera_id: camera.map(str::to_owned),
@@ -1003,6 +1053,62 @@ mod tests {
         running.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn only_clip_channels_wait_and_an_unavailable_clip_still_alerts() {
+        let mut config = crate::config::AppConfig::default();
+        let mut camera = nw_core::camera::CameraConfig::new("Gate", "rtsp://cam.invalid/1");
+        camera.id = "cam-1".into();
+        // This padded range is too large for an automatic clip.
+        camera.recording.event_pre_sec = 121;
+        config.cameras.push(camera);
+        config.alerts = serde_json::from_value(json!({
+            "channels": [
+                {"id": "desk", "name": "Desktop", "kind": "desktop"},
+                {"id": "clip", "name": "Clip", "kind": "desktop", "attach_clip": true}
+            ],
+            "rules": [{"id": "r", "name": "Motion", "kinds": ["motion"], "channels": ["desk", "clip"]}]
+        })).unwrap();
+        let state = Arc::new(RwLock::new(AppState::with_database(
+            config,
+            std::env::temp_dir().join(format!("alert-{}.json", uuid::Uuid::new_v4())),
+            crate::pipeline::hwaccel::HwAccelKind::Software,
+            crate::db::connection::open_in_memory().unwrap(),
+        )));
+        let (hub, service) = {
+            let st = state.read().await;
+            (Arc::clone(&st.events), Arc::clone(&st.alerts))
+        };
+        let (stop, stopped) = broadcast::channel(1);
+        let running = tokio::spawn(Arc::clone(&service).run(state, Arc::clone(&hub), stopped));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let event = hub.start(crate::events::NewEvent::new(
+            Some("cam-1".into()),
+            EventKind::Motion,
+            EventSource::Builtin,
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while service.history(1).is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(service.desktop_since(Some(0)).1.len(), 1);
+        assert_eq!(service.history(1)[0].channel_id, "desk");
+        hub.end(event.id).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while service.history(2).len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(service.history(1)[0].channel_id, "clip");
+        assert!(service.desktop_since(Some(1)).1[0].clip_path.is_none());
+        let _ = stop.send(());
+        running.await.unwrap();
+    }
+
     /// A switch that fails takes its cameras down together: one alert a
     /// channel, not one a camera (2026-12-15: past 20 a minute the rest were
     /// skipped).
@@ -1112,6 +1218,19 @@ mod tests {
     }
 
     #[test]
+    fn desktop_clip_links_follow_the_camera_access_filter() {
+        let service = AlertService::default();
+        let mut alert = alert_for(&event(EventKind::Motion, Some("cam-1")), Some("Gate"), None);
+        alert.clip_path = Some("event.mp4".into());
+        service.push_desktop(&alert);
+        let entry = json!(service.desktop_since(Some(0)).1.remove(0));
+        assert_eq!(entry["clip_path"], "event.mp4");
+        assert!(entry["message"].as_str().unwrap().contains("Click to open"));
+        assert!(seen_by(entry.clone(), |id| id == "cam-1").is_some());
+        assert!(seen_by(entry, |_| false).is_none());
+    }
+
+    #[test]
     fn a_channel_sends_at_most_its_rate_a_minute() {
         let service = AlertService::default();
         let now = Instant::now();
@@ -1184,7 +1303,7 @@ mod tests {
             Some("Gate"),
             Some("Gate motion"),
         );
-        deliver::deliver(
+        deliver::deliver_with_clip(
             AlertService::default().client.as_ref().unwrap(),
             &channel.target,
             &alert,

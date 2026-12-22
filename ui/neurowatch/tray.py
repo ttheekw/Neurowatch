@@ -29,7 +29,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from neurowatch.cloud.key_handover import KeyHandoverPoll
 from neurowatch.cloud.tray import tray_status as cloud_tray_status
-from neurowatch.ipc.alert_feed import AlertFeedWorker
+from neurowatch.ipc.alert_feed import AlertFeedWorker, open_alert_clip
 from neurowatch.models.backup_status import backup_problems, backup_summary
 from neurowatch.models.camera import connection_status
 from neurowatch.models.plugins import offline_plugin_names
@@ -422,7 +422,8 @@ class TrayApp(QObject):
         # Alerts for "This computer": shown as system notifications.
         self._alerts = alerts or AlertFeedWorker()
         self._alerts.alert.connect(self.show_alert)
-        self.icon.messageClicked.connect(self._launch_ui)
+        self._last_alert: dict = {}
+        self.icon.messageClicked.connect(self._open_alert)
         self.show_status(self._status, checking=True)
         if ensure_service:
             self.run_action("start")
@@ -452,12 +453,18 @@ class TrayApp(QObject):
 
     def show_alert(self, alert: dict) -> None:
         """A desktop alert from the recorder, as a system notification."""
+        self._last_alert = alert
         self.icon.showMessage(
             str(alert.get("title") or "NeuroWatch alert"),
             notification_body(str(alert.get("message") or "")),
             QSystemTrayIcon.MessageIcon.Information,
             10_000,
         )
+
+    def _open_alert(self) -> None:
+        alert, self._last_alert = self._last_alert, {}
+        if not open_alert_clip(alert):
+            self._launch_ui()
 
     # -- status --------------------------------------------------------
 
@@ -546,6 +553,7 @@ class TrayApp(QObject):
             self._action = None
         if not ok:
             logger.warning("Service %s did not complete", action)
+            self._last_alert = {}
             self.icon.showMessage(
                 "NeuroWatch",
                 with_reason(f"The service did not {action}. Log: {log_path('service')}"),

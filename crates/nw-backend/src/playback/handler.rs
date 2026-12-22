@@ -678,6 +678,49 @@ impl PlaybackHandler {
         .await
     }
 
+    /// Finalized recordings for an automatic alert clip. Pending files may
+    /// have an estimated end time even when their final frames are unwritten.
+    pub(crate) async fn completed_segments_between(
+        &self,
+        camera_id: &str,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<Vec<PlaybackSegment>, String> {
+        // Alert clips are recent. Use the same roots and date-folder scanner
+        // as playback without walking the entire recording history each poll.
+        let day = time::OffsetDateTime::from_unix_timestamp(start_ms / 1000)
+            .map(|at| crate::local_time::date_stamp(at - time::Duration::days(1)))
+            .map_err(|error| error.to_string())?;
+        self.scan_segments(camera_id, Some(&day)).await;
+        let camera_id = camera_id.to_owned();
+        self.read_db(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT start_ts, end_ts, path FROM segments
+                 WHERE camera_id = ?1 AND end_ts > ?2 AND start_ts < ?3
+                   AND local_deleted = 0 AND timing_exact > 0
+                 ORDER BY start_ts",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(rusqlite::params![camera_id, start_ms, end_ms], |row| {
+                    Ok(PlaybackSegment {
+                        start_ts: row.get(0)?,
+                        end_ts: row.get(1)?,
+                        path: row.get(2)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            let mut segments = rows
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            let mut seen = std::collections::HashSet::new();
+            segments.retain(|segment| seen.insert(segment.path.clone()));
+            Ok(segments)
+        })
+        .await
+    }
+
     async fn read_db<T: Send + 'static>(
         &self,
         work: impl FnOnce(&rusqlite::Connection) -> Result<T, String> + Send + 'static,
