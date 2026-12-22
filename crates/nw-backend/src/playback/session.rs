@@ -69,7 +69,7 @@ const FINALIZED_MS: u128 = 2_000;
 /// `{camera}_{run_epoch_ms}_{sequence}` of a recording segment's file name
 /// (`{camera}_{run_epoch_ms}_{sequence}_{fragment}.mkv`), with its folder;
 /// None for other names.
-fn run_of(path: &str) -> Option<(std::path::PathBuf, String)> {
+pub(super) fn run_of(path: &str) -> Option<(std::path::PathBuf, String)> {
     let path = std::path::Path::new(path);
     let stem = path.file_name()?.to_str()?.strip_suffix(".mkv")?;
     let mut parts = stem.rsplitn(4, '_');

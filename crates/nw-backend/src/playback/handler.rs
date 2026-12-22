@@ -65,6 +65,7 @@ pub struct PlaybackHandler {
     /// When [`Self::catch_up`] last read a camera's whole tree (ms).
     caught_up: std::sync::Mutex<std::collections::HashMap<String, i64>>,
     state: Arc<RwLock<AppState>>,
+    motion_search: super::motion_search::MotionSearch,
 }
 
 /// How far a recording camera's newest indexed footage may lag before
@@ -108,6 +109,7 @@ impl PlaybackHandler {
             archive_indexed: std::sync::Mutex::new(std::collections::HashSet::new()),
             caught_up: std::sync::Mutex::new(std::collections::HashMap::new()),
             state,
+            motion_search: Default::default(),
         }
     }
 
@@ -119,6 +121,36 @@ impl PlaybackHandler {
             }
         }
         match method {
+            "playback.motion_search_start"
+            | "playback.motion_search_status"
+            | "playback.motion_search_cancel" => {
+                let camera_id = params["camera_id"]
+                    .as_str()
+                    .ok_or_else(|| RpcError::invalid_params("Missing camera_id"))?;
+                let (masks, db, segment_ms) = {
+                    let state = self.state.read().await;
+                    let camera = state
+                        .config
+                        .cameras
+                        .iter()
+                        .find(|cam| cam.id == camera_id)
+                        .ok_or_else(|| RpcError::invalid_params("Unknown camera"))?;
+                    (
+                        camera.privacy_masks.clone(),
+                        Arc::clone(&state.db),
+                        i64::from(state.config.recording.segment_minutes) * 60_000,
+                    )
+                };
+                if method == "playback.motion_search_start" {
+                    self.motion_search.start(params, masks, db, segment_ms)
+                } else {
+                    self.motion_search.poll(
+                        params,
+                        &masks,
+                        method == "playback.motion_search_cancel",
+                    )
+                }
+            }
             "playback.get_timeline" => self.get_timeline(params).await,
             "playback.open" => self.open(params).await,
             "playback.seek" => self.seek(params).await,
@@ -673,6 +705,7 @@ impl PlaybackHandler {
                 start_ms,
                 end_ms,
                 segment_duration_ms,
+                usize::MAX,
             ))
         })
         .await
@@ -879,13 +912,14 @@ fn expand_user_path(path: &str) -> std::path::PathBuf {
 
 /// Undeleted segments of `camera_id` overlapping `start_ms`..`end_ms`, oldest
 /// first, one per file; an open segment ends `segment_duration_ms` after its
-/// start.
+/// start. A caller may bound how many distinct files are collected.
 pub(crate) fn segments_in_range(
     conn: &rusqlite::Connection,
     camera_id: &str,
     start_ms: i64,
     end_ms: i64,
     segment_duration_ms: i64,
+    limit: usize,
 ) -> Vec<PlaybackSegment> {
     let Ok(mut stmt) = conn.prepare(GET_TIMELINE_SQL) else {
         return Vec::new();
@@ -913,6 +947,7 @@ pub(crate) fn segments_in_range(
                 },
             )
         })
+        .take(limit)
         .collect()
 }
 
@@ -2061,14 +2096,14 @@ mod tests {
             ],
         );
         let paths = |start, end| -> Vec<String> {
-            segments_in_range(&conn, "cam", start, end, 60_000)
+            segments_in_range(&conn, "cam", start, end, 60_000, usize::MAX)
                 .into_iter()
                 .map(|s| s.path)
                 .collect()
         };
         assert_eq!(paths(500, 3_500), vec!["/a.mkv", "/b.mkv", "/d.mkv"]);
         assert_eq!(paths(1_000, 1_500), vec!["/b.mkv"]);
-        let open = segments_in_range(&conn, "cam", 3_000, 4_000, 60_000);
+        let open = segments_in_range(&conn, "cam", 3_000, 4_000, 60_000, usize::MAX);
         assert_eq!(
             open[0].end_ts, 63_000,
             "open segment gets the configured length"

@@ -70,6 +70,11 @@ pictures. A masked area is constant black, so nothing moving there is detected
 or drawn. A plugin's own watch and ignore zones still apply to the rest of the
 picture.
 
+Desktop Playback's **Search Motion in Area…** compares the saved pictures, so
+the masks baked into a recording stay in effect. It also blacks out the
+camera's current masks in the drawing picture and excludes those pixels from
+the comparison, including when searching older recordings.
+
 Motion that the camera detects itself (ONVIF camera events) comes from the
 camera and is not affected by masks.
 
