@@ -110,10 +110,23 @@ def test_events_match_objects_zones_a_lowest_score_and_a_time_of_day():
     # 0.7 as stored (a 32-bit number) is at least 0.7.
     stored = _parsed(_event(4, score=0.699999988079071))
     assert matches_list_filters(stored, min_score=0.7)
+    below = _parsed(_event(5, score=0.6999999))
+    assert not matches_list_filters(below, min_score=0.7)
     assert not matches_list_filters(motion, min_score=0.5)
     assert not matches_list_filters(older, min_score=0.0), "no score: left out"
     assert matches_list_filters(car)
     assert percent_text(0.875) == "87.5%" and percent_text(0.9) == "90%"
+
+
+def test_old_and_invalid_event_metadata_and_full_local_zone_lists():
+    assert _parsed(_event(1)).score is None
+    for score in (None, float("nan"), float("inf"), -0.1, 1.1):
+        event = _parsed(_event(1, score=score, zones=None))
+        assert event.score is None and event.zones == ()
+        assert not matches_list_filters(event, min_score=0)
+    zones = [str(index) for index in range(12)]
+    event = _parsed(_event(1, score=0, zones=zones))
+    assert matches_list_filters(event, zones=[zones[-1]], min_score=0)
 
 
 def test_a_time_of_day_is_read_on_the_recorders_clock_and_may_wrap():

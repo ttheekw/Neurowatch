@@ -523,32 +523,26 @@ impl RemoteConfig {
                     .await?;
                 if let Some(events) = answer.get_mut("events").and_then(Value::as_array_mut) {
                     for event in events {
-                        trim_event(event);
+                        trim_event_for_zones(event, params.get("zones"));
                     }
                 }
                 answer.set("boot", cursor.at("boot").clone());
                 answer.set("seq", cursor.at("seq").clone());
+                bound_event_list(&mut answer);
                 Ok(answer)
             }
             "events.wait" => {
                 let mut answer = self.call("events.wait", json!({"boot":params.get("boot"), "after":params.get("after"), "timeout_ms":0}), actor).await?;
-                if let Some(notices) = answer.get_mut("notices").and_then(Value::as_array_mut) {
-                    notices.truncate(200);
-                    for notice in notices.iter_mut() {
-                        if let Some(event) = notice.get_mut("event") {
-                            trim_event(event);
-                        }
-                    }
-                    if let Some(last) = notices.last() {
-                        let seq = last.at("seq").clone();
-                        answer.set("seq", seq);
-                    }
-                }
+                bound_event_notices(&mut answer, params.get("zones"));
                 Ok(answer)
             }
             // What a rule or a filter can name (the camera's own kinds, the
             // plugins bound to each camera, the recorder's and cloud's kinds).
-            "events.sources" => self.call("events.sources", json!({}), actor).await,
+            "events.sources" => {
+                let mut answer = self.call("events.sources", json!({}), actor).await?;
+                bound_event_sources(&mut answer);
+                Ok(answer)
+            }
             "events.get" => {
                 let mut answer = self
                     .call("events.get", json!({"id":params.get("id")}), actor)
@@ -1292,10 +1286,17 @@ impl RemoteConfig {
 /// Most zone ids one listed event carries to the portal (the answer of 200
 /// events must stay well inside what one result may hold).
 const MAX_LISTED_ZONES: usize = 8;
+/// Leave room for the signed reply head, encryption and base64 expansion
+/// within the existing 256 KiB relay limit.
+const EVENT_REPLY_BYTES: usize = 180_000;
 
 /// Bulk history stays small; analysis metadata (the box, zone names) is
 /// fetched for a selection only.
 fn trim_event(event: &mut Value) {
+    trim_event_for_zones(event, None);
+}
+
+fn trim_event_for_zones(event: &mut Value, wanted: Option<&Value>) {
     if let Some(fields) = event.as_object_mut() {
         // Whether a picture was saved, never its file name.
         let has_image = fields
@@ -1303,16 +1304,21 @@ fn trim_event(event: &mut Value) {
             .and_then(Value::as_str)
             .is_some_and(|name| !name.is_empty());
         let score = fields.get("score").and_then(Value::as_f64);
-        let zones: Vec<Value> = fields
+        let mut zones: Vec<&str> = fields
             .get("zones")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
             .filter(|zone| !zone.is_empty() && zone.len() <= 64)
-            .take(MAX_LISTED_ZONES)
-            .map(|zone| Value::String(zone.to_owned()))
             .collect();
+        // A zone-filtered view must see a matching id even when an event
+        // has more zones than can travel in a bulk notice.
+        if let Some(wanted) = wanted.and_then(Value::as_array) {
+            zones.sort_by_key(|zone| !wanted.iter().any(|id| id.as_str() == Some(*zone)));
+        }
+        zones.truncate(MAX_LISTED_ZONES);
+        let zones = json!(zones);
         fields.retain(|key, _| {
             [
                 "id",
@@ -1339,23 +1345,116 @@ fn trim_event(event: &mut Value) {
         if let Some(score) = score.filter(|score| (0.0..=1.0).contains(score)) {
             fields.insert("score".into(), score.into());
         }
-        if !zones.is_empty() {
-            fields.insert("zones".into(), zones.into());
+        if zones.as_array().is_some_and(|zones| !zones.is_empty()) {
+            fields.insert("zones".into(), zones);
         }
         for key in ["detail", "topic"] {
             if let Some(Value::String(text)) = fields.get_mut(key) {
-                let mut encoded_bytes = 0;
-                *text = text
-                    .chars()
-                    .take_while(|ch| {
-                        encoded_bytes += match ch {
-                            '\u{0}'..='\u{1f}' => 6,
-                            '"' | '\\' => 2,
-                            _ => ch.len_utf8(),
-                        };
-                        encoded_bytes <= 256
-                    })
-                    .collect();
+                clip_event_text(text, 256);
+            }
+        }
+    }
+}
+
+/// A JSON string's content can require more bytes on the wire than in UTF-8.
+fn clip_event_text(text: &mut String, max: usize) {
+    let mut encoded_bytes = 0;
+    *text = text
+        .chars()
+        .take_while(|ch| {
+            encoded_bytes += match ch {
+                '\u{0}'..='\u{1f}' => 6,
+                '"' | '\\' => 2,
+                _ => ch.len_utf8(),
+            };
+            encoded_bytes <= max
+        })
+        .collect();
+}
+
+/// Older clients use a full page to decide whether more history exists.
+/// Keep the rows and their score cursors, reducing optional metadata only
+/// when their combined serialized size would exceed the relay budget.
+fn bound_event_list(answer: &mut Value) {
+    for max_zones in (0..MAX_LISTED_ZONES).rev() {
+        if answer.to_string().len() <= EVENT_REPLY_BYTES {
+            return;
+        }
+        if let Some(events) = answer.get_mut("events").and_then(Value::as_array_mut) {
+            for event in events {
+                if max_zones == 0 {
+                    if let Some(fields) = event.as_object_mut() {
+                        fields.remove("zones");
+                    }
+                } else if let Some(zones) = event.get_mut("zones").and_then(Value::as_array_mut) {
+                    zones.truncate(max_zones);
+                }
+            }
+        }
+    }
+    // In a densely populated page the existing text fields may also need
+    // a smaller budget. Keep identities and all paging fields intact.
+    for max in [128, 64] {
+        if answer.to_string().len() <= EVENT_REPLY_BYTES {
+            return;
+        }
+        if let Some(events) = answer.get_mut("events").and_then(Value::as_array_mut) {
+            for event in events {
+                for key in ["detail", "topic"] {
+                    if let Some(Value::String(text)) = event.get_mut(key) {
+                        clip_event_text(text, max);
+                    }
+                }
+                if let Some(Value::String(name)) = event
+                    .get_mut("plugin")
+                    .and_then(|plugin| plugin.get_mut("name"))
+                {
+                    clip_event_text(name, max);
+                }
+            }
+        }
+    }
+}
+
+/// Return a prefix of the notices that fits inside the relay budget. The next
+/// poll starts just after that prefix, including when fewer than 200 fit.
+fn bound_event_notices(answer: &mut Value, wanted: Option<&Value>) {
+    if let Some(notices) = answer.get_mut("notices").and_then(Value::as_array_mut) {
+        notices.truncate(200);
+        let mut bytes = 256;
+        let mut count = 0;
+        for notice in notices.iter_mut() {
+            if let Some(event) = notice.get_mut("event") {
+                trim_event_for_zones(event, wanted);
+            }
+            bytes += notice.to_string().len() + 1;
+            if bytes > EVENT_REPLY_BYTES {
+                break;
+            }
+            count += 1;
+        }
+        notices.truncate(count);
+        if let Some(last) = notices.last() {
+            let seq = last.at("seq").clone();
+            answer.set("seq", seq);
+        }
+    }
+}
+
+/// The new source choices share the same relay budget as event pages. Keep
+/// the existing kind/plugin capabilities and reduce only the added lists.
+fn bound_event_sources(answer: &mut Value) {
+    for max in [32, 16, 8, 4, 2, 1, 0] {
+        if answer.to_string().len() <= EVENT_REPLY_BYTES {
+            return;
+        }
+        if let Some(cameras) = answer.get_mut("cameras").and_then(Value::as_object_mut) {
+            for camera in cameras.values_mut() {
+                for key in ["objects", "zones"] {
+                    if let Some(items) = camera.get_mut(key).and_then(Value::as_array_mut) {
+                        items.truncate(max);
+                    }
+                }
             }
         }
     }
@@ -4595,6 +4694,91 @@ mod tests {
         )
         .unwrap();
         assert!(step.get("lease_ms").is_none());
+    }
+
+    #[test]
+    fn dense_history_keeps_full_pages_and_score_cursors_within_the_relay_limit() {
+        let zones: Vec<String> = (0..12)
+            .map(|i| format!("{i}{}", "\u{1}".repeat(60)))
+            .collect();
+        let events: Vec<Value> = (0..200).map(|id| {
+            let mut event = json!({"id": id, "camera_id": "c".repeat(36), "kind": "object", "source": "plugin",
+                "start_ms": id, "end_ms": null, "score": 0.7, "acknowledged": false,
+                "plugin": {"id": "p".repeat(64), "name": "界".repeat(64)},
+                "topic": "p".repeat(64), "detail": "\u{1}".repeat(100), "zones": zones});
+            trim_event(&mut event);
+            event
+        }).collect();
+        assert!(json!(events).to_string().len() > EVENT_REPLY_BYTES);
+        let mut answer = json!({"events": events, "boot": "b", "seq": 42});
+        bound_event_list(&mut answer);
+        assert!(answer.to_string().len() <= EVENT_REPLY_BYTES);
+        assert_eq!(answer["events"].as_array().unwrap().len(), 200);
+        assert_eq!(answer["events"][199]["id"], 199);
+        assert_eq!(answer["events"][199]["score"], 0.7);
+        // A ninth (or later) zone must still make it into a matching notice.
+        let wanted = json!([zones[11]]);
+        let mut notice = json!({"id": 1, "zones": zones, "score": 0.0});
+        trim_event_for_zones(&mut notice, Some(&wanted));
+        assert_eq!(notice["zones"][0], wanted[0]);
+        assert_eq!(notice["zones"].as_array().unwrap().len(), 8);
+        assert_eq!(notice["score"], 0.0);
+        for score in [
+            json!(null),
+            json!(f64::NAN),
+            json!(f64::INFINITY),
+            json!(-0.1),
+            json!(1.1),
+        ] {
+            let mut row = json!({"score": score, "zones": null});
+            trim_event(&mut row);
+            assert!(row.get("score").is_none() && row.get("zones").is_none());
+        }
+    }
+
+    #[test]
+    fn dense_live_notices_keep_the_matching_zone_and_resume_at_the_last_sent_cursor() {
+        let zones: Vec<String> = (0..12)
+            .map(|i| format!("{i}{}", "\u{1}".repeat(60)))
+            .collect();
+        let notices: Vec<Value> = (1..=200)
+            .map(|seq| {
+                json!({"seq": seq, "phase": "update",
+            "event": {"id": seq, "kind": "motion", "zones": zones, "score": 0.8}})
+            })
+            .collect();
+        let wanted = json!([zones[11]]);
+        let mut answer = json!({"boot": "b", "seq": 200, "reset": false, "notices": notices});
+        bound_event_notices(&mut answer, Some(&wanted));
+        assert!(answer.to_string().len() <= EVENT_REPLY_BYTES);
+        let notices = answer["notices"].as_array().unwrap();
+        assert!(!notices.is_empty() && notices.len() < 200);
+        assert_eq!(answer["seq"], notices.last().unwrap()["seq"]);
+        assert!(notices
+            .iter()
+            .all(|notice| notice["event"]["zones"][0] == wanted[0]));
+    }
+
+    #[test]
+    fn large_source_catalogues_keep_existing_capabilities_within_the_relay_limit() {
+        let mut cameras = Map::new();
+        for id in 0..16 {
+            cameras.insert(
+                id.to_string(),
+                json!({
+                    "onvif": ["motion"], "plugins": [{"id": "motion", "name": "Motion"}],
+                    "objects": vec!["\u{1}".repeat(64); 64],
+                    "zones": vec![json!({"id": "z", "name": "界".repeat(128)}); 64]
+                }),
+            );
+        }
+        let mut answer = json!({"cameras": cameras, "list_filters": ["zones", "objects"]});
+        assert!(answer.to_string().len() > EVENT_REPLY_BYTES);
+        bound_event_sources(&mut answer);
+        assert!(answer.to_string().len() <= EVENT_REPLY_BYTES);
+        assert_eq!(answer["cameras"].as_object().unwrap().len(), 16);
+        assert_eq!(answer["cameras"]["0"]["plugins"][0]["id"], "motion");
+        assert_eq!(answer["list_filters"], json!(["zones", "objects"]));
     }
 
     #[test]

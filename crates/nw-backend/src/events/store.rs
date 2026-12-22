@@ -24,7 +24,7 @@ pub fn insert(conn: &Connection, record: &EventRecord, seen_ms: i64) -> rusqlite
             record.kind.as_str(),
             record.source.as_str(),
             record.topic,
-            record.score,
+            record.score.filter(|score| (0.0..=1.0).contains(score)),
             zones_json(record),
             bbox_json(record),
             record.thumbnail,
@@ -46,7 +46,7 @@ pub fn update(conn: &Connection, record: &EventRecord, seen_ms: i64) -> rusqlite
             record.id,
             record.end_ms,
             seen_ms,
-            record.score,
+            record.score.filter(|score| (0.0..=1.0).contains(score)),
             zones_json(record),
             bbox_json(record),
             record.thumbnail,
@@ -224,6 +224,10 @@ impl TimeOfDay {
         Some(hours * 60 + minutes)
     }
 }
+
+// Historical or manually imported rows may have a score outside the unit
+// interval. Treat them like an absent score for both paging and display.
+const VALID_SCORE: &str = "(CASE WHEN score BETWEEN 0 AND 1 THEN score END)";
 
 /// A score as the recorder stores it: every score is an `f32`, so a value a
 /// client sends (0.7, read back from JSON) is compared as the same `f32`.
@@ -426,9 +430,9 @@ pub fn list_in(
             // and every event without a score.
             (Order::Score, Some(score)) => {
                 let score = bind(stored_score(score).into());
-                format!("(score IS NULL OR score < {score} OR (score = {score} AND {older}))")
+                format!("({VALID_SCORE} IS NULL OR {VALID_SCORE} < {score} OR ({VALID_SCORE} = {score} AND {older}))")
             }
-            (Order::Score, None) => format!("(score IS NULL AND {older})"),
+            (Order::Score, None) => format!("({VALID_SCORE} IS NULL AND {older})"),
         });
     }
     if filter.unacknowledged_only {
@@ -521,7 +525,7 @@ pub fn list_in(
     }
     if let Some(min) = filter.min_score {
         let mark = bind(stored_score(min).into());
-        clauses.push(format!("score >= {mark}"));
+        clauses.push(format!("{VALID_SCORE} >= {mark}"));
     }
     if let Some(window) = filter.time_of_day {
         // The span of history the offsets must cover.
@@ -544,8 +548,8 @@ pub fn list_in(
         format!("WHERE {}", clauses.join(" AND "))
     };
     let order = match filter.order {
-        Order::Time => "ts DESC, id DESC",
-        Order::Score => "score IS NULL, score DESC, ts DESC, id DESC",
+        Order::Time => "ts DESC, id DESC".to_owned(),
+        Order::Score => format!("{VALID_SCORE} IS NULL, {VALID_SCORE} DESC, ts DESC, id DESC"),
     };
     let mut statement = conn.prepare(&format!(
         "SELECT {COLUMNS} FROM events {condition} ORDER BY {order} LIMIT {limit}"
@@ -724,7 +728,10 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<EventRecord> {
         kind,
         source: EventSource::parse(&source).unwrap_or(EventSource::System),
         topic: row.get(6)?,
-        score: row.get::<_, Option<f64>>(7)?.map(|s| s as f32),
+        score: row
+            .get::<_, Option<f64>>(7)?
+            .filter(|score| (0.0..=1.0).contains(score))
+            .map(|s| s as f32),
         zones: zones
             .and_then(|z| serde_json::from_str(&z).ok())
             .unwrap_or_default(),
@@ -1308,6 +1315,70 @@ mod tests {
         assert_eq!(listed(&conn, at_least(0.7)), [4, 1]);
         assert_eq!(listed(&conn, at_least(0.0)), [4, 2, 1]);
         assert_eq!(listed(&conn, at_least(1.0)), [4]);
+    }
+
+    #[test]
+    fn invalid_scores_are_unscored_in_history_and_paging() {
+        let records: Vec<_> = [
+            Some(0.5),
+            None,
+            Some(f32::NAN),
+            Some(f32::INFINITY),
+            Some(-0.1),
+            Some(1.1),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, score)| {
+            let id = i as i64 + 1;
+            let mut event = record(id, Some("a"), EventKind::Motion, id, Some(id));
+            event.score = score;
+            event
+        })
+        .collect();
+        let conn = db_with(&records);
+        // Older databases may contain values that predate validation.
+        conn.execute("UPDATE events SET score = 1.5 WHERE id = 6", [])
+            .unwrap();
+        conn.execute("UPDATE events SET score = ?1 WHERE id = 4", [f64::INFINITY])
+            .unwrap();
+        conn.execute("UPDATE events SET score = -1 WHERE id = 5", [])
+            .unwrap();
+        let filter = Filter {
+            order: Order::Score,
+            limit: 2,
+            ..Default::default()
+        };
+        let first = list_in(&conn, &filter, &|_| 0).unwrap();
+        assert_eq!(
+            first.iter().map(|event| event.id).collect::<Vec<_>>(),
+            [1, 6]
+        );
+        assert_eq!(first[1].score, None);
+        let next = list_in(
+            &conn,
+            &Filter {
+                before: Some((6, 6)),
+                ..filter.clone()
+            },
+            &|_| 0,
+        )
+        .unwrap();
+        assert_eq!(
+            next.iter().map(|event| event.id).collect::<Vec<_>>(),
+            [5, 4]
+        );
+        assert!(next.iter().all(|event| event.score.is_none()));
+        assert_eq!(
+            listed(
+                &conn,
+                Filter {
+                    min_score: Some(0.0),
+                    ..filter
+                }
+            ),
+            [1]
+        );
     }
 
     #[test]

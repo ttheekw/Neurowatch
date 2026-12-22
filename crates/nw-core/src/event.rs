@@ -334,6 +334,26 @@ mod tests {
     }
 
     #[test]
+    fn event_records_read_both_older_and_extended_relay_payloads() {
+        let mut payload = serde_json::json!({
+            "id": 1, "camera_id": "camera", "kind": "motion", "source": "builtin",
+            "start_ms": 10, "end_ms": null, "acknowledged": false
+        });
+        let old: EventRecord = serde_json::from_value(payload.clone()).unwrap();
+        assert!(old.score.is_none() && old.zones.is_empty());
+        payload["score"] = serde_json::Value::Null;
+        let unscored: EventRecord = serde_json::from_value(payload.clone()).unwrap();
+        assert!(unscored.score.is_none());
+        payload["score"] = serde_json::json!(0.75);
+        payload["zones"] = serde_json::json!(["1", "2", "3", "4", "5", "6", "7", "8"]);
+        payload["has_image"] = serde_json::json!(true);
+        let extended: EventRecord = serde_json::from_value(payload).unwrap();
+        assert_eq!(extended.id, old.id);
+        assert_eq!(extended.score, Some(0.75));
+        assert_eq!(extended.zones.len(), 8);
+    }
+
+    #[test]
     fn sources_round_trip_through_their_names() {
         for source in [
             EventSource::Builtin,

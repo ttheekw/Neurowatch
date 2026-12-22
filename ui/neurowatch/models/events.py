@@ -6,6 +6,7 @@ No Qt: the desktop Events tab, tile badges and the headless commands use it.
 from __future__ import annotations
 
 import math
+import struct
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -313,9 +314,13 @@ def matches_list_filters(
     wanted = set(zones)
     if wanted and not wanted.intersection(event.zones):
         return False
-    # Scores are stored as 32-bit numbers: 0.7 comes back as 0.69999998.
-    if min_score is not None and (event.score is None or event.score < min_score - 1e-6):
-        return False
+    # The recorder compares the threshold as a 32-bit score.
+    if min_score is not None:
+        if event.score is None:
+            return False
+        score, threshold = struct.unpack("ff", struct.pack("ff", event.score, min_score))
+        if score < threshold:
+            return False
     return time_of_day is None or in_time_of_day(event.start_ms, time_of_day)
 
 
