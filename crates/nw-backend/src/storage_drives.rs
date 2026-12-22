@@ -614,12 +614,138 @@ pub(crate) fn prepare_on(drives: &[Drive], mount_point: &str) -> Result<PathBuf,
     Ok(folder)
 }
 
+/// The start of the test file's name when a drive or folder is chosen.
+const WRITE_TEST_PREFIX: &str = ".nw-write-test";
+
 /// Write and remove a small file in `folder`.
 fn write_test(folder: &Path) -> std::io::Result<()> {
-    let probe = folder.join(".nw-write-test");
-    std::fs::write(&probe, b"ok")?;
-    let _ = std::fs::remove_file(&probe);
-    Ok(())
+    write_probe(folder, WRITE_TEST_PREFIX)
+}
+
+/// How many names a write probe tries. A random name that is taken means
+/// something put an entry there on purpose; the probe then gives up rather
+/// than touch any of them.
+const PROBE_ATTEMPTS: usize = 8;
+
+/// Write a small new file, `<prefix>-<random>`, in `folder` and remove it.
+///
+/// The file is created exclusively and never through a link: an entry already
+/// at the name (a file, a folder or a link, even a dangling one) is neither
+/// opened, truncated nor removed, and another name is tried. Only the file
+/// this probe created is removed, even if something else is put at its name
+/// meanwhile. When it cannot be removed it is left, and the probe still
+/// passes: the folder could be written.
+pub(crate) fn write_probe(folder: &Path, prefix: &str) -> std::io::Result<()> {
+    write_probe_named(folder, || {
+        format!("{prefix}-{}", uuid::Uuid::new_v4().simple())
+    })
+}
+
+/// [`write_probe`] with the names to try.
+fn write_probe_named(folder: &Path, mut name: impl FnMut() -> String) -> std::io::Result<()> {
+    use std::io::Write as _;
+    for _ in 0..PROBE_ATTEMPTS {
+        let path = folder.join(name());
+        let mut file = match create_probe(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let written = file.write_all(b"ok\n");
+        remove_probe(&path, file);
+        return written;
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "every test file name tried was already taken",
+    ))
+}
+
+/// A new file at `path`, opened for writing only, as a plain file creation
+/// would be. `create_new` is `O_CREAT | O_EXCL` on Unix, which fails on any
+/// existing entry and never follows a link (`O_NOFOLLOW` says so again), and
+/// `CREATE_NEW` on Windows, which fails on any existing entry, links and
+/// other reparse points included.
+fn create_probe(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+/// Remove `path` only if it is still the file `file` created. The file stays
+/// open while its name is checked, so no other file can have its device and
+/// inode numbers by then.
+#[cfg(unix)]
+fn remove_probe(path: &Path, file: std::fs::File) {
+    use std::os::unix::fs::MetadataExt;
+    let at_path = match std::fs::symlink_metadata(path) {
+        Ok(found) => found,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "write test file left in place: cannot check it");
+            return;
+        }
+    };
+    let ours = file
+        .metadata()
+        .is_ok_and(|ours| ours.dev() == at_path.dev() && ours.ino() == at_path.ino());
+    if !ours {
+        tracing::warn!(path = %path.display(), "write test file was replaced; the new entry is left in place");
+        return;
+    }
+    if let Err(error) = std::fs::remove_file(path) {
+        tracing::warn!(path = %path.display(), %error, "cannot remove a write test file");
+    }
+    drop(file);
+}
+
+/// Delete the file `file` created, through its own handle: `ReOpenFile` asks
+/// for delete access to that same open file (not to whatever has its name
+/// now), and the reopened handle marks it for deletion, done when both
+/// handles are closed. Where the file may not be deleted it is left in place.
+#[cfg(windows)]
+fn remove_probe(path: &Path, file: std::fs::File) {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, ReOpenFile, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    // The probe's handle has write access, so the new one must share writing.
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    // SAFETY: `file` is an open handle for the whole call; ReOpenFile only
+    // opens the file it refers to again.
+    let raw = unsafe { ReOpenFile(file.as_raw_handle(), DELETE, share, 0) };
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(path = %path.display(), %error, "cannot remove a write test file");
+        return;
+    }
+    // SAFETY: `raw` is a new, valid handle that nothing else owns.
+    let deleting = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let size = u32::try_from(std::mem::size_of::<FILE_DISPOSITION_INFO>()).unwrap_or(u32::MAX);
+    // SAFETY: `deleting` is open with delete access, and `info` outlives the
+    // call and is `size` bytes long.
+    let marked = unsafe {
+        SetFileInformationByHandle(
+            deleting.as_raw_handle(),
+            FileDispositionInfo,
+            std::ptr::from_ref(&info).cast(),
+            size,
+        )
+    };
+    if marked == 0 {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(path = %path.display(), %error, "cannot remove a write test file");
+    }
+    drop(deleting);
+    drop(file);
 }
 
 /// Record straight into `path`, a folder that already exists on a disk
@@ -884,7 +1010,6 @@ overlay /var/lib/docker/overlay2/x/merged overlay rw 0 0
         }
     }
 
-    #[cfg(unix)]
     fn temp_folder(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("nw-folder-{name}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -999,6 +1124,136 @@ overlay /var/lib/docker/overlay2/x/merged overlay rw 0 0
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn the_write_test_leaves_a_file_with_the_old_test_name_alone() {
+        let dir = temp_folder("write-existing");
+        std::fs::write(dir.join(WRITE_TEST_PREFIX), b"someone's file").unwrap();
+        for _ in 0..3 {
+            write_test(&dir).unwrap();
+        }
+        assert_eq!(
+            std::fs::read(dir.join(WRITE_TEST_PREFIX)).unwrap(),
+            b"someone's file"
+        );
+        assert_eq!(names_in(&dir), [WRITE_TEST_PREFIX]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_write_test_never_writes_through_or_removes_a_link() {
+        let dir = temp_folder("write-link");
+        let elsewhere = temp_folder("write-link-target");
+        let target = elsewhere.join("important");
+        std::fs::write(&target, b"keep me").unwrap();
+        let link = dir.join(WRITE_TEST_PREFIX);
+
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_test(&dir).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep me");
+        assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        assert_eq!(names_in(&dir), [WRITE_TEST_PREFIX]);
+
+        // A dangling link is not created through either.
+        std::fs::remove_file(&link).unwrap();
+        let nowhere = elsewhere.join("not-there");
+        std::os::unix::fs::symlink(&nowhere, &link).unwrap();
+        write_test(&dir).unwrap();
+        assert!(!nowhere.exists());
+        assert_eq!(std::fs::read_link(&link).unwrap(), nowhere);
+        assert_eq!(names_in(&dir), [WRITE_TEST_PREFIX]);
+        assert_eq!(names_in(&elsewhere), ["important"]);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(elsewhere);
+    }
+
+    #[test]
+    fn a_taken_probe_name_is_left_alone_and_another_is_tried() {
+        let dir = temp_folder("write-collide");
+        // The first names tried are taken: by a file and (on Unix) a link.
+        let taken: &[&str] = if cfg!(unix) {
+            &["link", "taken"]
+        } else {
+            &["taken"]
+        };
+        std::fs::write(dir.join("taken"), b"someone's file").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("taken"), dir.join("link")).unwrap();
+        let mut names = taken.iter().map(|name| (*name).to_owned());
+        let mut tried = 0;
+        write_probe_named(&dir, || {
+            tried += 1;
+            names.next().unwrap_or_else(|| "free".to_owned())
+        })
+        .unwrap();
+        assert_eq!(tried, taken.len() + 1, "one more name after each taken one");
+        assert_eq!(std::fs::read(dir.join("taken")).unwrap(), b"someone's file");
+        assert_eq!(names_in(&dir), taken, "the probe's own file is gone");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_write_test_gives_up_when_every_name_is_taken() {
+        let dir = temp_folder("write-all-taken");
+        std::fs::write(dir.join("taken"), b"someone's file").unwrap();
+        let mut tried = 0;
+        let error = write_probe_named(&dir, || {
+            tried += 1;
+            "taken".to_owned()
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(tried, PROBE_ATTEMPTS);
+        assert_eq!(std::fs::read(dir.join("taken")).unwrap(), b"someone's file");
+        assert_eq!(names_in(&dir), ["taken"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_probes_own_file_is_removed() {
+        let dir = temp_folder("write-swapped");
+        let path = dir.join("probe");
+        let file = create_probe(&path).unwrap();
+        // Something moves the probe's file away and puts its own there.
+        std::fs::rename(&path, dir.join("moved")).unwrap();
+        std::fs::write(&path, b"someone's file").unwrap();
+        remove_probe(&path, file);
+        assert_eq!(std::fs::read(&path).unwrap(), b"someone's file");
+        assert_eq!(names_in(&dir), ["moved", "probe"]);
+
+        // Its own file at the name is removed.
+        let path = dir.join("own");
+        remove_probe(&path, create_probe(&path).unwrap());
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn probes_at_the_same_time_all_pass_and_leave_nothing() {
+        let dir = temp_folder("write-parallel");
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..25 {
+                        write_test(&dir).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(names_in(&dir), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn the_current_drive_is_the_longest_matching_mount() {
         let drives = drives_from(
@@ -1034,7 +1289,11 @@ overlay /var/lib/docker/overlay2/x/merged overlay rw 0 0
         let folder = prepare_on(&drives, &mount).unwrap();
         assert_eq!(folder, dir.join(STORAGE_FOLDER));
         assert!(folder.is_dir());
-        assert!(!folder.join(".nw-write-test").exists());
+        assert_eq!(
+            std::fs::read_dir(&folder).unwrap().count(),
+            0,
+            "nothing left"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
