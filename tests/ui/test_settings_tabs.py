@@ -246,3 +246,29 @@ def test_record_from_boot_on_windows_says_what_it_needs() -> None:
     assert "administrator's permission" in text
     assert "own drives" in text, "S4U: no network credentials"
     assert "Linux only" not in settings_dialog.boot_hint_text("linux")
+
+
+def test_event_pictures_can_have_the_box_drawn_and_be_cropped(qtbot, monkeypatch) -> None:
+    events = {"retention_days": 30, "push_port": 7681, "draw_box": False, "crop_to_object": False}
+    dlg = _dialog(qtbot, monkeypatch, {"events": events})
+    draw, crop = dlg._event_draw_box, dlg._event_crop
+    assert draw is not None and crop is not None
+    assert dlg._stack.widget(2).isAncestorOf(draw) and dlg._stack.widget(2).isAncestorOf(crop)
+    assert not draw.isChecked() and not crop.isChecked(), "the whole picture, as before"
+    assert dlg.get_config()["events"] == events
+    draw.setChecked(True)
+    crop.setChecked(True)
+    assert dlg.get_config()["events"] == {**events, "draw_box": True, "crop_to_object": True}
+    texts = " ".join(label.text() for label in dlg.findChildren(QLabel))
+    assert "Privacy masks stay blacked out." in texts
+    # Opened again with what was saved.
+    saved = _dialog(qtbot, monkeypatch, {"events": {**events, "draw_box": True}})
+    assert saved._event_draw_box is not None and saved._event_draw_box.isChecked()
+    assert saved._event_crop is not None and not saved._event_crop.isChecked()
+
+
+def test_an_older_recorder_without_event_picture_choices_is_sent_none(qtbot, monkeypatch) -> None:
+    dlg = _dialog(qtbot, monkeypatch, {"events": {"retention_days": 30, "push_port": 7681}})
+    assert dlg._event_draw_box is None and dlg._event_crop is None
+    assert dlg.get_config()["events"] == {"retention_days": 30, "push_port": 7681}
+    assert "events" not in _dialog(qtbot, monkeypatch, {}).get_config()

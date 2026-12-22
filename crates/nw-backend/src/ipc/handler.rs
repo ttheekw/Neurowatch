@@ -1434,6 +1434,8 @@ impl RpcHandler {
             "events": {
                 "retention_days": cfg.events.retention_days,
                 "push_port": cfg.events.push_port,
+                "draw_box": cfg.events.draw_box,
+                "crop_to_object": cfg.events.crop_to_object,
             },
             "exports": {
                 "keep_days": cfg.exports.keep_days,
@@ -4445,6 +4447,9 @@ mod tests {
             .is_some_and(|path| path.ends_with("backend-debug.log")));
         assert_eq!(result["events"]["retention_days"], 30);
         assert_eq!(result["events"]["push_port"], 7681);
+        // Event pictures: whole and unmarked unless chosen.
+        assert_eq!(result["events"]["draw_box"], false);
+        assert_eq!(result["events"]["crop_to_object"], false);
         assert_eq!(result["exports"]["keep_days"], 0, "exported clips are kept");
         assert!(result.get("cameras").is_none());
         assert!(!response.to_string().contains("secret"));

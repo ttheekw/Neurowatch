@@ -14,6 +14,14 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   and a missing drive raises a **Recording storage missing** event that names
   it. Also in the web portal's recorder settings and as `neurowatch storage add`
   and `neurowatch storage remove`. With one drive nothing changes.
+- **Event pictures can show the object's box, or be cropped to the object.**
+  **Settings → Recording → Event pictures** draws the box a plugin such as
+  NeuroWatch Detect found on the saved picture, and can crop the picture to
+  the object with some space around it, so alerts, Home Assistant and the web
+  portal show it too. Both are off by default; privacy masks stay blacked out.
+  A plugin that says which picture each score was measured on now gets the
+  picture of the event's highest score instead of its first moment (the
+  analytics protocol's `event.update` takes the picture's `seq`).
 - **The Plugins page says where a plugin's detection runs and how fast**, for
   example "Detection: CPU · 40 ms/picture", when the plugin reports it. It also
   shows this when the plugin uses NeuroWatch's own decoded pictures.

@@ -196,11 +196,13 @@ fn a_plugin_receives_the_cameras_video_and_its_events_reach_the_hub() {
     assert!(first.keyframe() && first.discontinuity());
     assert_eq!(&first.data[..4], &[0, 0, 0, 1], "Annex-B");
     let mut last_seq = first.seq;
+    let mut last_time = first.time_us;
     for _ in 0..20 {
         let unit = plugin.media();
         assert!(unit.seq > last_seq);
         assert!(!unit.discontinuity());
         last_seq = unit.seq;
+        last_time = unit.time_us;
     }
     // The shared connection names its codec for diagnostics.
     let rows = hubs.diagnostics(std::slice::from_ref(&fixture.camera));
@@ -219,7 +221,17 @@ fn a_plugin_receives_the_cameras_video_and_its_events_reach_the_hub() {
         method::EVENT_START,
         json!({"binding": binding, "event": 3, "kind": "motion", "seq": u64::MAX}),
     ));
-    plugin.send(event(method::EVENT_UPDATE, json!({"binding": binding, "event": 1, "score": 0.6, "bbox": [0.1, 0.2, 0.3, 0.4], "zones": ["door"]})));
+    // Measured on a later frame: the event's best picture so far.
+    plugin.send(event(method::EVENT_UPDATE, json!({"binding": binding, "event": 1, "score": 0.6, "bbox": [0.1, 0.2, 0.3, 0.4], "zones": ["door"], "seq": last_seq})));
+    // A lower score, or one on a frame never sent, does not replace it.
+    plugin.send(event(
+        method::EVENT_UPDATE,
+        json!({"binding": binding, "event": 1, "score": 0.5, "seq": first.seq}),
+    ));
+    plugin.send(event(
+        method::EVENT_UPDATE,
+        json!({"binding": binding, "event": 1, "score": 0.6, "seq": u64::MAX}),
+    ));
     plugin.send(event(
         method::STATUS,
         json!({"bindings": [{"binding": binding, "state": "running", "fps": 5.0, "frames": 10,
@@ -287,6 +299,15 @@ fn a_plugin_receives_the_cameras_video_and_its_events_reach_the_hub() {
     assert_eq!(ended.camera_id.as_deref(), Some(fixture.camera.id.as_str()));
     assert_eq!(ended.score, Some(0.6));
     assert_eq!(ended.bbox, Some([0.1, 0.2, 0.3, 0.4]));
+    assert_eq!(
+        events.scored_picture(ended.id),
+        Some(crate::events::ScoredPicture {
+            time_us: last_time,
+            score: 0.6,
+            bbox: Some([0.1, 0.2, 0.3, 0.4]),
+        }),
+        "the picture of the highest score, from its frame"
+    );
     assert_eq!(ended.zones, vec!["door".to_owned()]);
     assert_eq!(phases.first(), Some(&EventPhase::Start));
     // The undeclared kind was ignored: three events (one alert, two detections).

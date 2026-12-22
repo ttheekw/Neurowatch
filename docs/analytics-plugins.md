@@ -203,7 +203,12 @@ Events must use declared known kinds. `event.start` and `event.update` may carry
 `alert` boolean: `false` on a start makes the event a detection (recorded and listed, never fires
 alert rules); `true` or absent is an alert, as before. `alert: true` on an update upgrades a
 detection to an alert, which then fires the alert rules once; an alert never goes back to a
-detection. Plugins that never send it keep every event an alert, and older recorders ignore it. The host validates finite coordinates, confidence, rate,
+detection. Plugins that never send it keep every event an alert, and older recorders ignore it.
+`event.update` may also carry `seq`, the frame its `score` and `bbox` were measured on (a frame
+the recorder sent). The recorder then keeps the event's picture near its best-scored frame: when a
+later frame scores at least 0.05 more while the event goes on, the picture is taken again from the
+nearest keyframe, with the plugin's drawing of that picture as its box. Without `seq` the event
+keeps the picture of its start; older recorders ignore it. The host validates finite coordinates, confidence, rate,
 open-event count and frame references. Drawings are limited to 256 items, 64 points, eight text
 lines and 64 characters per line, with a 25/s per-binding/layer limit and 0.1–10 second TTL.
 Plugins choose style tokens, never arbitrary host colours: `accent`, `success`, `warning`, `danger`,

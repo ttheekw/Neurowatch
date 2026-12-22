@@ -761,3 +761,25 @@ def test_a_moment_between_recordings_opens_at_the_next_one():
     assert _recorded_moment(segments, 50) == 50
     assert _recorded_moment(segments, 150) == 200
     assert _recorded_moment(segments, 350) is None
+
+
+def test_a_replaced_event_picture_is_asked_for_again(qtbot, monkeypatch):
+    from neurowatch.widgets.event_list import EventImageLoader
+
+    refreshed: list[int] = []
+    monkeypatch.setattr(
+        EventImageLoader, "refresh", lambda self, event_id: refreshed.append(event_id)
+    )
+    view = _view(qtbot)
+    view._on_loaded({"events": [_event(2, thumbnail="2.jpg"), _event(1, thumbnail="1.jpg")]})
+    # A new score: the same picture.
+    view.add_notices([_notice("update", _event(1, thumbnail="1.jpg", score=0.9))])
+    assert refreshed == []
+    # A better picture, with the box drawn on it there.
+    view.add_notices(
+        [_notice("update", _event(1, thumbnail="1.jpg", score=0.9, bbox=[0.1, 0.1, 0.2, 0.2]))]
+    )
+    assert refreshed == [1]
+    # Its last picture as it ends.
+    view.add_notices([_notice("end", {**_event(2, thumbnail="2.jpg"), "end_ms": 4000})])
+    assert refreshed == [1, 2]

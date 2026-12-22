@@ -386,6 +386,11 @@ pub struct EventUpdate {
     /// back to a detection. `Some(false)` and absent change nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alert: Option<bool>,
+    /// The frame `score` and `bbox` were measured on. With it the recorder
+    /// keeps the picture of the event's highest score as its picture;
+    /// without it the event keeps the picture of its start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
 }
 
 /// `event.end` (plugin → node).
@@ -506,6 +511,23 @@ mod tests {
             assert_eq!(update.alert, Some(flag));
             assert_eq!(serde_json::to_value(&update).unwrap()["alert"], json!(flag));
         }
+    }
+
+    #[test]
+    fn an_update_may_name_the_frame_of_its_score() {
+        // Old plugins send no frame: absent stays absent, both ways.
+        let update: EventUpdate =
+            serde_json::from_value(json!({"binding": 1, "event": 2, "score": 0.5})).unwrap();
+        assert_eq!(update.seq, None);
+        assert!(serde_json::to_value(&update).unwrap().get("seq").is_none());
+        let update: EventUpdate = serde_json::from_value(
+            json!({"binding": 1, "event": 2, "score": 0.9, "seq": 4_000_000_000_u64}),
+        )
+        .unwrap();
+        assert_eq!(update.seq, Some(4_000_000_000));
+        let again: EventUpdate =
+            serde_json::from_value(serde_json::to_value(&update).unwrap()).unwrap();
+        assert_eq!(again, update);
     }
 
     #[test]

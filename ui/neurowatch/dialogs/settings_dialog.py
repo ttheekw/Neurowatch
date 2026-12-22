@@ -547,6 +547,9 @@ class SettingsDialog(QDialog):
         self._pages["recording"].addWidget(recording)
         self._pages["archive"].addWidget(self._build_archive(rec_cfg.get("archive")))
         self._pages["recording"].addWidget(self._build_exports())
+        event_pictures = self._build_event_pictures()
+        if event_pictures is not None:
+            self._pages["recording"].addWidget(event_pictures)
         audit = self._build_audit()
         if audit is not None:
             self._pages["recording"].addWidget(audit)
@@ -1434,6 +1437,36 @@ class SettingsDialog(QDialog):
         form.addRow("", hint)
         return card
 
+    def _build_event_pictures(self) -> QFrame | None:
+        """How the recorder saves event pictures: with the object's box drawn,
+        cropped to it. None for an older recorder without the choice (nothing
+        is shown or sent)."""
+        events = self._config.get("events")
+        self._event_draw_box: QCheckBox | None = None
+        self._event_crop: QCheckBox | None = None
+        if not isinstance(events, dict) or "draw_box" not in events:
+            return None
+        card, form = self._card(
+            "Event pictures",
+            "The picture saved with each event, shown in Events, alerts and Home Assistant.",
+        )
+        self._event_draw_box = QCheckBox("Draw the object's box on the picture")
+        self._event_draw_box.setChecked(events.get("draw_box") is True)
+        form.addRow("", self._event_draw_box)
+        self._event_crop = QCheckBox("Crop the picture to the object")
+        self._event_crop.setToolTip("Shows the object larger, with some space around it")
+        self._event_crop.setChecked(events.get("crop_to_object") is True)
+        form.addRow("", self._event_crop)
+        hint = QLabel(
+            "For events from plugins that say where the object is, such as NeuroWatch"
+            " Detect; other events keep the whole picture. Privacy masks stay blacked out."
+            " Applies to new events."
+        )
+        hint.setWordWrap(True)
+        set_label_role(hint, "hint")
+        form.addRow("", hint)
+        return card
+
     def _build_audit(self) -> QFrame | None:
         """How long the recorder keeps its audit log; None for an older
         recorder without one (nothing is shown or sent)."""
@@ -1786,6 +1819,11 @@ class SettingsDialog(QDialog):
             exports = cfg.get("exports")
             cfg["exports"] = dict(exports) if isinstance(exports, dict) else {}
             cfg["exports"]["keep_days"] = keep_days
+        if self._event_draw_box is not None and self._event_crop is not None:
+            events = cfg.get("events")
+            cfg["events"] = dict(events) if isinstance(events, dict) else {}
+            cfg["events"]["draw_box"] = self._event_draw_box.isChecked()
+            cfg["events"]["crop_to_object"] = self._event_crop.isChecked()
         if self._audit_retention_days is not None:
             audit = cfg.get("audit")
             cfg["audit"] = dict(audit) if isinstance(audit, dict) else {}

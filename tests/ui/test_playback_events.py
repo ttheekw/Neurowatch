@@ -222,3 +222,23 @@ def test_window_event_export_uses_existing_dialog_lifecycle(monkeypatch):
         "review",
         "shutdown",
     ]
+
+
+def test_a_replaced_event_picture_is_asked_for_again_in_playback(qtbot, monkeypatch):
+    from neurowatch.widgets.event_list import EventImageLoader
+    from neurowatch.widgets.playback_events import PlaybackEventsPane
+
+    refreshed: list[int] = []
+    monkeypatch.setattr(
+        EventImageLoader, "refresh", lambda self, event_id: refreshed.append(event_id)
+    )
+    pane = PlaybackEventsPane("unix:/tmp/no-requests.sock")
+    qtbot.addWidget(pane)
+    event = Event(1, "object", "a", 1000, None, has_image=True)
+    pane.set_events([event])
+    pane.update_event(Event(1, "object", "a", 1000, None, score=0.9, has_image=True))
+    assert refreshed == []
+    pane.update_event(
+        Event(1, "object", "a", 1000, None, bbox=(0.1, 0.1, 0.2, 0.2), has_image=True)
+    )
+    assert refreshed == [1]
