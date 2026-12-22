@@ -27,6 +27,11 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   their own copies of some libraries NeuroWatch brings.
 - **Fixed: ≡ → Getting Started did nothing in fullscreen.** It now opens the
   checklist there too.
+- **Fixed: looking for USB cameras could leave stuck work behind** when a
+  camera driver did not answer: each new look, for example each time the
+  camera dialog opened, left one more behind, and stopping NeuroWatch waited
+  for them. Now only one look runs at a time, the next one starts once it
+  ends, and stopping NeuroWatch no longer waits for it.
 - Packages for Chocolatey, the Snap Store, Flathub and the TrueNAS apps catalog
   are ready in `packaging/`. They are not in those stores yet.
 - **Single sign-on with SAML 2.0.** People can sign in to the desktop app in

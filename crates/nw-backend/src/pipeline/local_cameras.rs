@@ -10,9 +10,11 @@
 //! - Anywhere else: none.
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use gstreamer::prelude::*;
+use tokio::sync::watch;
 
 use super::capture::{capture_device, media_foundation_address};
 
@@ -162,21 +164,126 @@ fn monitor_entries() -> anyhow::Result<Vec<DeviceEntry>> {
 /// The USB cameras plugged into this computer; none on a system without a
 /// capture API NeuroWatch reads.
 pub async fn list_local_cameras() -> anyhow::Result<Vec<LocalCamera>> {
+    static LISTING: OnceLock<Listing> = OnceLock::new();
     let Some(api) = platform_api() else {
         return Ok(Vec::new());
     };
-    let listing = tokio::task::spawn_blocking(move || {
+    let probe = move || {
         let entries = monitor_entries()?;
         Ok(local_cameras(
             &entries,
             api,
             &super::hwaccel::v4l2_decoders(),
         ))
-    });
-    match tokio::time::timeout(LIST_TIMEOUT, listing).await {
-        Ok(joined) => joined.map_err(|_| anyhow::anyhow!("Could not look for USB cameras"))?,
-        Err(_) => Err(anyhow::anyhow!("Looking for USB cameras took too long")),
+    };
+    LISTING
+        .get_or_init(Listing::default)
+        .list(probe, LIST_TIMEOUT)
+        .await
+}
+
+/// What a finished probe found, shared by every call that waited for it.
+type Outcome = Result<Vec<LocalCamera>, String>;
+
+/// The running probe's result to come; `None` when no probe runs.
+type Running = Arc<Mutex<Option<watch::Receiver<Option<Outcome>>>>>;
+
+/// At most one listing at a time. A device monitor can hang (a camera driver
+/// that does not answer) and a running thread cannot be stopped, so a call
+/// that comes while one runs waits for that one instead of starting another;
+/// once it ends, however late, the next call starts a fresh one.
+///
+/// The probe runs on a thread of its own, not on Tokio's blocking pool: the
+/// runtime waits for its blocking threads when it shuts down, and a hung
+/// probe would hold up the exit. A plain thread ends with the process.
+#[derive(Default)]
+struct Listing {
+    running: Running,
+}
+
+impl Listing {
+    /// The running probe's result, or a new probe's, if it comes within
+    /// `timeout`. `probe` runs only if no probe is running.
+    async fn list<F>(&self, probe: F, timeout: Duration) -> anyhow::Result<Vec<LocalCamera>>
+    where
+        F: FnOnce() -> anyhow::Result<Vec<LocalCamera>> + Send + 'static,
+    {
+        let mut result = {
+            let mut running = lock(&self.running);
+            match running.as_ref() {
+                Some(result) => result.clone(),
+                None => {
+                    let result = start(probe, Arc::clone(&self.running))?;
+                    *running = Some(result.clone());
+                    result
+                }
+            }
+        };
+        let outcome = match tokio::time::timeout(timeout, result.wait_for(Option::is_some)).await {
+            Ok(Ok(outcome)) => outcome.clone(),
+            // The probe ended without a result (it panicked).
+            Ok(Err(_)) => None,
+            Err(_) => return Err(anyhow::anyhow!("Looking for USB cameras took too long")),
+        };
+        match outcome {
+            Some(Ok(cameras)) => Ok(cameras),
+            Some(Err(problem)) => Err(anyhow::anyhow!("{problem}")),
+            None => Err(anyhow::anyhow!("Could not look for USB cameras")),
+        }
     }
+
+    #[cfg(test)]
+    fn is_running(&self) -> bool {
+        lock(&self.running).is_some()
+    }
+}
+
+/// Start `probe` on its own thread; its result arrives on the receiver.
+/// `running` is the caller's slot, locked by the caller now: the probe
+/// clears it when it ends.
+fn start<F>(probe: F, running: Running) -> anyhow::Result<watch::Receiver<Option<Outcome>>>
+where
+    F: FnOnce() -> anyhow::Result<Vec<LocalCamera>> + Send + 'static,
+{
+    let (sender, result) = watch::channel(None);
+    std::thread::Builder::new()
+        .name("usb-camera-list".into())
+        .spawn(move || {
+            // Made on the thread: if the thread cannot start, nothing here
+            // touches the slot the caller holds locked.
+            let mut finished = Finished {
+                running,
+                sender,
+                outcome: None,
+            };
+            finished.outcome = Some(probe().map_err(|error| error.to_string()));
+        })
+        .map_err(|_| anyhow::anyhow!("Could not look for USB cameras"))?;
+    Ok(result)
+}
+
+/// Ends a probe, also when it panicked: no probe runs any more, and the
+/// calls waiting for it get its result (none after a panic).
+struct Finished {
+    running: Running,
+    sender: watch::Sender<Option<Outcome>>,
+    outcome: Option<Outcome>,
+}
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        // Cleared and sent under the lock: a call that saw this result and
+        // asks again starts a new probe.
+        let mut running = lock(&self.running);
+        *running = None;
+        if let Some(outcome) = self.outcome.take() {
+            self.sender.send_replace(Some(outcome));
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -274,6 +381,193 @@ mod tests {
             local_cameras(&entries[1..], CaptureApi::MediaFoundation, &[]),
             Vec::<LocalCamera>::new()
         );
+    }
+
+    mod single_probe {
+        use super::super::{Listing, LocalCamera};
+        use super::camera;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+
+        /// A call's limit in these tests.
+        const SHORT: Duration = Duration::from_millis(100);
+        /// Long enough for any probe here that is not held.
+        const LONG: Duration = Duration::from_secs(10);
+        const TOO_LONG: &str = "Looking for USB cameras took too long";
+
+        type Probe = Box<dyn FnOnce() -> anyhow::Result<Vec<LocalCamera>> + Send>;
+
+        fn found() -> Vec<LocalCamera> {
+            vec![camera("HD Webcam", "/dev/video0", "v4l2")]
+        }
+
+        /// `then`, counted in `starts` when it runs.
+        fn counted(
+            starts: &Arc<AtomicUsize>,
+            then: impl FnOnce() -> anyhow::Result<Vec<LocalCamera>> + Send + 'static,
+        ) -> Probe {
+            let starts = Arc::clone(starts);
+            Box::new(move || {
+                starts.fetch_add(1, Ordering::SeqCst);
+                then()
+            })
+        }
+
+        /// A probe that hangs until the returned sender sends or is dropped,
+        /// then lists `found()`.
+        fn held(starts: &Arc<AtomicUsize>) -> (mpsc::Sender<()>, Probe) {
+            let (release, gate) = mpsc::channel::<()>();
+            let probe = counted(starts, move || {
+                let _ = gate.recv();
+                Ok(found())
+            });
+            (release, probe)
+        }
+
+        /// A probe that must never run.
+        fn unused(starts: &Arc<AtomicUsize>) -> Probe {
+            counted(starts, || {
+                Ok(vec![camera("Second probe", "/dev/video7", "v4l2")])
+            })
+        }
+
+        async fn until_ended(listing: &Listing) {
+            let deadline = Instant::now() + LONG;
+            while listing.is_running() {
+                assert!(Instant::now() < deadline, "the probe did not end");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        fn problem(result: anyhow::Result<Vec<LocalCamera>>) -> String {
+            match result {
+                Ok(cameras) => panic!("expected an error, got {cameras:?}"),
+                Err(error) => error.to_string(),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_hung_probe_takes_too_long() {
+            let listing = Listing::default();
+            let starts = Arc::new(AtomicUsize::new(0));
+            let (release, probe) = held(&starts);
+            let began = Instant::now();
+            assert_eq!(problem(listing.list(probe, SHORT).await), TOO_LONG);
+            assert!(began.elapsed() >= SHORT);
+            assert!(listing.is_running());
+            drop(release);
+            until_ended(&listing).await;
+        }
+
+        #[tokio::test]
+        async fn calls_while_a_probe_hangs_start_no_other_probe() {
+            let listing = Listing::default();
+            let starts = Arc::new(AtomicUsize::new(0));
+            let (release, probe) = held(&starts);
+            assert_eq!(problem(listing.list(probe, SHORT).await), TOO_LONG);
+            // One after the other, each after the last one gave up.
+            for _ in 0..3 {
+                assert_eq!(
+                    problem(listing.list(unused(&starts), SHORT).await),
+                    TOO_LONG
+                );
+            }
+            // At the same time.
+            let (a, b, c) = tokio::join!(
+                listing.list(unused(&starts), SHORT),
+                listing.list(unused(&starts), SHORT),
+                listing.list(unused(&starts), SHORT),
+            );
+            for result in [a, b, c] {
+                assert_eq!(problem(result), TOO_LONG);
+            }
+            assert_eq!(starts.load(Ordering::SeqCst), 1);
+            assert!(listing.is_running());
+
+            // Once it ends, the next call probes again.
+            drop(release);
+            until_ended(&listing).await;
+            let fresh = counted(&starts, || {
+                Ok(vec![camera("Plugged in", "/dev/video2", "v4l2")])
+            });
+            assert_eq!(
+                listing.list(fresh, SHORT).await.unwrap(),
+                [camera("Plugged in", "/dev/video2", "v4l2")]
+            );
+            assert_eq!(starts.load(Ordering::SeqCst), 2);
+            assert!(!listing.is_running());
+        }
+
+        #[tokio::test]
+        async fn a_call_while_a_late_probe_runs_gets_its_result() {
+            let listing = Listing::default();
+            let starts = Arc::new(AtomicUsize::new(0));
+            let (release, probe) = held(&starts);
+            assert_eq!(problem(listing.list(probe, SHORT).await), TOO_LONG);
+            let (late, ()) = tokio::join!(listing.list(unused(&starts), LONG), async {
+                tokio::time::sleep(SHORT).await;
+                release.send(()).unwrap();
+            });
+            assert_eq!(late.unwrap(), found());
+            assert_eq!(starts.load(Ordering::SeqCst), 1);
+        }
+
+        #[tokio::test]
+        async fn calls_at_the_same_time_share_one_probe() {
+            let listing = Listing::default();
+            let starts = Arc::new(AtomicUsize::new(0));
+            let (release, probe) = held(&starts);
+            let (a, b, c, ()) = tokio::join!(
+                listing.list(probe, LONG),
+                listing.list(unused(&starts), LONG),
+                listing.list(unused(&starts), LONG),
+                async {
+                    tokio::time::sleep(SHORT).await;
+                    release.send(()).unwrap();
+                },
+            );
+            for result in [a, b, c] {
+                assert_eq!(result.unwrap(), found());
+            }
+            assert_eq!(starts.load(Ordering::SeqCst), 1);
+            assert!(!listing.is_running());
+        }
+
+        #[tokio::test]
+        async fn a_probe_lists_and_a_failed_one_is_tried_again() {
+            let listing = Listing::default();
+            let starts = Arc::new(AtomicUsize::new(0));
+            let ok = counted(&starts, || Ok(found()));
+            assert_eq!(listing.list(ok, LONG).await.unwrap(), found());
+
+            let failing = counted(&starts, || {
+                Err(anyhow::anyhow!("Could not look for USB cameras"))
+            });
+            assert_eq!(
+                problem(listing.list(failing, LONG).await),
+                "Could not look for USB cameras"
+            );
+
+            let again = counted(&starts, || Ok(found()));
+            assert_eq!(listing.list(again, LONG).await.unwrap(), found());
+            assert_eq!(starts.load(Ordering::SeqCst), 3);
+        }
+
+        #[tokio::test]
+        async fn a_probe_that_panics_is_an_error_and_is_tried_again() {
+            let listing = Listing::default();
+            let starts = Arc::new(AtomicUsize::new(0));
+            let panics = counted(&starts, || panic!("the device monitor panicked"));
+            assert_eq!(
+                problem(listing.list(panics, LONG).await),
+                "Could not look for USB cameras"
+            );
+            until_ended(&listing).await;
+            let again = counted(&starts, || Ok(found()));
+            assert_eq!(listing.list(again, LONG).await.unwrap(), found());
+            assert_eq!(starts.load(Ordering::SeqCst), 2);
+        }
     }
 
     /// The real monitor, on whatever this machine has: a list (often empty
