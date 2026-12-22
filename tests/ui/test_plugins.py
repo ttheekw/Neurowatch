@@ -851,7 +851,6 @@ def test_zone_object_fields_support_integers_and_booleans(qtbot) -> None:
 
 
 def test_zone_editor_adds_edits_and_removes_size_limits(qtbot) -> None:
-    from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QDoubleSpinBox
 
     from neurowatch.dialogs.plugin_dialogs import BindingEditor
@@ -903,7 +902,7 @@ def test_zone_editor_adds_edits_and_removes_size_limits(qtbot) -> None:
 
     limits.choice.setCurrentIndex(limits.choice.findData("person"))
     with qtbot.waitSignal(zones.changed, timeout=1000):
-        qtbot.mouseClick(limits.add, Qt.MouseButton.LeftButton)
+        limits.add.click()
     person = limits.rows["person"]
     smallest = person.inputs["min_size"]
     largest = person.inputs["max_size"]
@@ -917,7 +916,7 @@ def test_zone_editor_adds_edits_and_removes_size_limits(qtbot) -> None:
     smallest.setValue(1.25)
     largest.setValue(18.5)
     limits.choice.setCurrentIndex(limits.choice.findData("car"))
-    qtbot.mouseClick(limits.add, Qt.MouseButton.LeftButton)
+    limits.add.click()
     assert not limits.choice.isEnabled() and not limits.add.isEnabled()
     limits.rows["car"].inputs["max_size"].setValue(42)
     expected = [
@@ -941,7 +940,7 @@ def test_zone_editor_adds_edits_and_removes_size_limits(qtbot) -> None:
     assert zones.zones()[2] == ignored
     assert zones.zones()[3] == ignored_with_limits
 
-    qtbot.mouseClick(limits.rows["car"].remove, Qt.MouseButton.LeftButton)
+    limits.rows["car"].remove.click()
     assert limits.choice.findData("car") >= 0
     assert zones.zones()[0]["size_limits"] == expected[:1]
     saved = editor.config()
