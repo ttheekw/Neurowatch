@@ -38,7 +38,9 @@
 //!   viewer's control to stop;
 //! * `talk.probe` only asks whether a camera has a speaker; the sound itself
 //!   arrives over the live view room, never through this relay;
-//! * event lists say whether a picture was saved (`has_image`), never its file;
+//! * event lists say whether a picture was saved (`has_image`), never its file,
+//!   and carry each event's score and at most eight of its zone ids (for the
+//!   portal's filters and sorting), never zone names or the box;
 //! * analytics plugins (`plugins.*`: their addresses are local) are managed
 //!   as on the desktop's Plugins tab, only by an owner or admin, as the
 //!   device list says (`plugins.get|set|status|cameras|discover|inspect|add|
@@ -1287,7 +1289,12 @@ impl RemoteConfig {
     }
 }
 
-/// Bulk history stays small; analysis metadata is fetched for a selection only.
+/// Most zone ids one listed event carries to the portal (the answer of 200
+/// events must stay well inside what one result may hold).
+const MAX_LISTED_ZONES: usize = 8;
+
+/// Bulk history stays small; analysis metadata (the box, zone names) is
+/// fetched for a selection only.
 fn trim_event(event: &mut Value) {
     if let Some(fields) = event.as_object_mut() {
         // Whether a picture was saved, never its file name.
@@ -1295,6 +1302,17 @@ fn trim_event(event: &mut Value) {
             .get("thumbnail")
             .and_then(Value::as_str)
             .is_some_and(|name| !name.is_empty());
+        let score = fields.get("score").and_then(Value::as_f64);
+        let zones: Vec<Value> = fields
+            .get("zones")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|zone| !zone.is_empty() && zone.len() <= 64)
+            .take(MAX_LISTED_ZONES)
+            .map(|zone| Value::String(zone.to_owned()))
+            .collect();
         fields.retain(|key, _| {
             [
                 "id",
@@ -1315,6 +1333,14 @@ fn trim_event(event: &mut Value) {
         });
         if has_image {
             fields.insert("has_image".into(), Value::Bool(true));
+        }
+        // The score and a few zone ids (2026-12-22), so the portal shows and
+        // sorts by the score and keeps new events to its zone filter.
+        if let Some(score) = score.filter(|score| (0.0..=1.0).contains(score)) {
+            fields.insert("score".into(), score.into());
+        }
+        if !zones.is_empty() {
+            fields.insert("zones".into(), zones.into());
         }
         for key in ["detail", "topic"] {
             if let Some(Value::String(text)) = fields.get_mut(key) {
@@ -2318,6 +2344,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_portal_filters_events_by_object_zone_and_score_and_sorts_by_score() {
+        use crate::events::NewEvent;
+        use nw_core::event::{EventKind, EventSource};
+        let (remote, state, path) = remote("portal-event-filters");
+        let hub = {
+            let mut state = state.write().await;
+            let mut camera = nw_core::camera::CameraConfig::new("A", "rtsp://127.0.0.1:9/a");
+            camera.id = "a".into();
+            state.config.cameras.push(camera);
+            Arc::clone(&state.events)
+        };
+        let detected = |label: &str, at: i64, score: Option<f32>, zones: &[&str]| {
+            let started = hub.start_at(
+                NewEvent::new(Some("a".into()), EventKind::Object, EventSource::Plugin)
+                    .topic("nw.detect".to_owned())
+                    .detail(label.to_owned()),
+                at,
+            );
+            hub.update(started.id, |event| {
+                event.score = score;
+                event.zones = zones.iter().map(|z| (*z).to_owned()).collect();
+            });
+            hub.end_at(started.id, at).unwrap()
+        };
+        let car = detected("Car", 5, Some(0.9), &["drive"]);
+        let person = detected("Person", 6, Some(0.4), &[]);
+        let quiet = detected("Car", 7, None, &[]);
+        let ids = |answer: &Value| -> Vec<i64> {
+            answer["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["id"].as_i64().unwrap())
+                .collect()
+        };
+        let list = |params: Value| {
+            let remote = &remote;
+            async move {
+                remote
+                    .execute_from_portal("events.list", &params, &actor(DeviceRole::Viewer))
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            ids(&list(json!({"objects": ["car"]})).await),
+            [quiet.id, car.id]
+        );
+        assert_eq!(ids(&list(json!({"zones": ["drive"]})).await), [car.id]);
+        assert_eq!(ids(&list(json!({"min_score": 0.5})).await), [car.id]);
+        let by_score = list(json!({"sort": "score"})).await;
+        assert_eq!(ids(&by_score), [car.id, person.id, quiet.id]);
+        // The list carries what the portal sorts and filters by.
+        assert_eq!(
+            by_score["events"][0]["score"]
+                .as_f64()
+                .map(|s| (s * 100.0).round()),
+            Some(90.0)
+        );
+        assert_eq!(by_score["events"][0]["zones"], json!(["drive"]));
+        // Paging by score passes through.
+        let next = list(json!({"sort": "score", "limit": 1, "before_score": 0.9,
+                              "before_ms": 5, "before_id": car.id}))
+        .await;
+        assert_eq!(ids(&next), [person.id]);
+        // What the filters can offer, and that the recorder has them.
+        let sources = remote
+            .execute_from_portal("events.sources", &json!({}), &actor(DeviceRole::Viewer))
+            .await
+            .unwrap();
+        assert_eq!(sources["cameras"]["a"]["objects"], json!(["Car", "Person"]));
+        assert_eq!(sources["cameras"]["a"]["zones"], json!([{"id": "drive"}]));
+        assert!(sources["list_filters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "time_of_day"));
+        done(&state, &path).await;
+    }
+
+    #[tokio::test]
     async fn event_reads_are_relayed_and_event_history_cannot_be_deleted() {
         use crate::events::NewEvent;
         use nw_core::event::{EventKind, EventSource};
@@ -3240,9 +3347,25 @@ mod tests {
         assert_eq!(event["zone_names"], json!({"gate":"Front gate"}));
         assert!(event.get("thumbnail").is_none());
         assert!(event.get("password").is_none());
+        // A listed event keeps its score and a few zone ids (for the portal's
+        // filters and sorting), never the names or the box.
         let mut bulk = event.clone();
         trim_event(&mut bulk);
-        assert!(bulk.get("zones").is_none());
+        assert_eq!(bulk["score"], 0.25);
+        assert_eq!(bulk["zones"], json!(["gate"]));
+        assert!(bulk.get("zone_names").is_none() && bulk.get("bbox").is_none());
+        let many: Vec<String> = (0..20).map(|i| format!("zone-{i}")).collect();
+        let mut crowded = json!({"id": 2, "score": 1.5, "zones": many, "kind": "motion"});
+        crowded["zones"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("x".repeat(65)));
+        trim_event(&mut crowded);
+        assert_eq!(crowded["zones"].as_array().unwrap().len(), MAX_LISTED_ZONES);
+        assert!(crowded.get("score").is_none(), "only scores from 0 to 1");
+        let mut bare = json!({"id": 3, "kind": "disk_low", "zones": []});
+        trim_event(&mut bare);
+        assert!(bare.get("zones").is_none() && bare.get("score").is_none());
     }
 
     #[test]

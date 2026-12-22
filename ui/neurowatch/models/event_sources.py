@@ -66,10 +66,49 @@ class SourceKind:
 
 
 @dataclass(frozen=True)
+class Zone:
+    """A zone a filter can name: its id, and its name when the camera has it."""
+
+    id: str
+    name: str = ""
+
+
+@dataclass(frozen=True)
 class CameraSources:
     onvif: tuple[str, ...] = ()
     onvif_assumed: bool = False
     plugins: tuple[Plugin, ...] = ()
+    #: What plugins detected in the camera's events ("Car", "Person").
+    objects: tuple[str, ...] = ()
+    #: The camera's own zones, then the other zones its events named.
+    zones: tuple[Zone, ...] = ()
+
+
+#: The ``events.list`` filters a recorder may have past the first ones
+#: (``list_filters`` in ``events.sources``): an older one ignores them.
+LIST_FILTERS = frozenset({"objects", "zones", "min_score", "time_of_day", "sort"})
+
+
+def _names(raw: object, limit: int = 64) -> tuple[str, ...]:
+    """Up to ``limit`` distinct 1-to-64-character names from a list."""
+    if not isinstance(raw, list):
+        return ()
+    names = (item.strip() for item in raw if isinstance(item, str))
+    return tuple(dict.fromkeys(name for name in names if 0 < len(name) <= 64))[:limit]
+
+
+def _zones(raw: object) -> tuple[Zone, ...]:
+    if not isinstance(raw, list):
+        return ()
+    found: dict[str, Zone] = {}
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            continue
+        zone_id = item["id"]
+        name = item.get("name")
+        if 0 < len(zone_id) <= 64 and zone_id not in found:
+            found[zone_id] = Zone(zone_id, name.strip() if isinstance(name, str) else "")
+    return tuple(found.values())[:64]
 
 
 @dataclass(frozen=True)
@@ -79,6 +118,8 @@ class EventSources:
     cameras: dict[str, CameraSources] = field(default_factory=dict)
     #: False for the fallback: the backend cannot match plugins by name.
     knows_plugins: bool = True
+    #: The ``events.list`` filters the recorder has past the first ones.
+    list_filters: frozenset[str] = frozenset()
 
     @classmethod
     def parse(cls, raw: object) -> EventSources | None:
@@ -113,8 +154,13 @@ class EventSources:
                     for p in entry.get("plugins") or []
                     if isinstance(p, dict) and isinstance(p.get("id"), str)
                 ),
+                objects=_names(entry.get("objects")),
+                zones=_zones(entry.get("zones")),
             )
-        return cls(groups, kinds, cameras)
+        list_filters = frozenset(
+            name for name in raw.get("list_filters") or [] if name in LIST_FILTERS
+        )
+        return cls(groups, kinds, cameras, list_filters=list_filters)
 
     @classmethod
     def fallback(cls) -> EventSources:
@@ -149,6 +195,25 @@ class EventSources:
             for plugin in cam.plugins:
                 found.setdefault(plugin.id, plugin)
         return sorted(found.values(), key=lambda p: p.name.lower())
+
+    def objects_on(self, camera_ids: Iterable[str]) -> list[str]:
+        """What plugins detected on the cameras, each name once whatever its
+        case, alphabetically."""
+        found: dict[str, str] = {}
+        for cam in self._selected(camera_ids):
+            for name in cam.objects:
+                found.setdefault(name.casefold(), name)
+        return sorted(found.values(), key=str.casefold)
+
+    def zones_on(self, camera_ids: Iterable[str]) -> list[tuple[str, Zone]]:
+        """``(camera id, zone)`` for each zone of the cameras, camera by camera."""
+        ids = list(camera_ids)
+        return [
+            (camera_id, zone)
+            for camera_id in (ids or self.cameras)
+            if camera_id in self.cameras
+            for zone in self.cameras[camera_id].zones
+        ]
 
     def plugin_name(self, plugin_id: str) -> str:
         if plugin_id == ANY_PLUGIN:

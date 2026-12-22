@@ -266,6 +266,59 @@ def matches_choices(event: Event, choices: Iterable[str]) -> bool:
     return False
 
 
+def time_key(event: Event) -> tuple[int, int]:
+    """Newest first, reversed: how ``events.list`` orders by default."""
+    return event.start_ms, event.id
+
+
+def score_key(event: Event) -> tuple[bool, float, int, int]:
+    """Highest score first, reversed (``events.list`` with ``sort: score``):
+    then the newest; events without a score last."""
+    return event.score is not None, event.score or 0.0, event.start_ms, event.id
+
+
+def percent_text(score: float) -> str:
+    """``87%``, ``87.5%``: a score as event details show it."""
+    return f"{score * 100:.1f}%".replace(".0%", "%")
+
+
+def clock_minute(ms: int) -> int:
+    """Minutes since midnight on the recorder's clock."""
+    local = recorder_time.to_local(ms)
+    return local.hour * 60 + local.minute
+
+
+def in_time_of_day(ms: int, window: tuple[int, int]) -> bool:
+    """Whether ``ms`` is in ``(from, to)`` (minutes of the day, both whole
+    minutes included) on the recorder's clock, wrapping past midnight when
+    ``from`` is later than ``to``: as ``events.list`` filters."""
+    start, end = window
+    minute = clock_minute(ms)
+    return start <= minute <= end if start <= end else minute >= start or minute <= end
+
+
+def matches_list_filters(
+    event: Event,
+    *,
+    objects: Iterable[str] = (),
+    zones: Iterable[str] = (),
+    min_score: float | None = None,
+    time_of_day: tuple[int, int] | None = None,
+) -> bool:
+    """The recorder's ``objects``, ``zones``, ``min_score`` and
+    ``time_from``/``time_to`` filters, for events that arrive while listed."""
+    names = {name.strip().casefold() for name in objects}
+    if names and (event.kind != "object" or (event.detail or "").strip().casefold() not in names):
+        return False
+    wanted = set(zones)
+    if wanted and not wanted.intersection(event.zones):
+        return False
+    # Scores are stored as 32-bit numbers: 0.7 comes back as 0.69999998.
+    if min_score is not None and (event.score is None or event.score < min_score - 1e-6):
+        return False
+    return time_of_day is None or in_time_of_day(event.start_ms, time_of_day)
+
+
 def _fraction(value: Any) -> float | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if 0 <= value <= 1 and math.isfinite(value):
@@ -304,7 +357,7 @@ def metadata_lines(event: Event, names: dict[str, str]) -> list[str]:
     lines = []
     if event.score is not None:
         kind = "motion" if event.kind == "motion" else "analytics"
-        lines.append(f"Peak {kind} score: {event.score * 100:.1f}%".replace(".0%", "%"))
+        lines.append(f"Peak {kind} score: {percent_text(event.score)}")
     if event.zones:
         lines.append("Zones: " + ", ".join(names.get(zone, zone) for zone in event.zones))
     if event.bbox is not None:

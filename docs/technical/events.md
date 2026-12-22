@@ -21,6 +21,17 @@ Every event has a start and, once over, an end. Open events are touched every mi
 - **From the recorder:** camera offline, recording failing, disk low, recording storage missing, plugin offline, recorder started.
 - **From people:** bookmarks, which can keep the footage they cover from being cleaned up.
 
+<a id="finding"></a>
+## Finding events
+
+The desktop Events tab and the portal's Events page ask the recorder with `events.list`, so every filter is applied in its database and loading older events goes on from the last one shown. Besides camera, event type, status, date and search, a recorder lists the newer filters in its `events.sources` answer (`list_filters`), with each camera's objects and zones; the apps offer only the filters a recorder names, because an older one would ignore them.
+
+- **Object:** what a plugin detected, by the plugin's own label in any case ("Person", "Car"); the choices are the labels already seen on that camera.
+- **Zone:** events in any of the chosen zones, by the zone's id. The choices are the camera's motion zones (zones to ignore excluded) and the zone ids seen in its events.
+- **Lowest score:** events scored at least that much, shown in percent as scores are elsewhere; unscored events are left out.
+- **Time of day:** from and to clock times, applied to every day by when events started, on the recorder's own clock (its time zone setting, or the computer's). A window such as 22:00 to 06:00 runs past midnight. The recorder works out where its UTC offset changes, so a daylight saving change moves the window with the clock.
+- **Order:** newest first, or highest score first, with unscored events last. By score, the next page goes on from the last score, then time.
+
 <a id="onvif"></a>
 ## Camera events over ONVIF
 
