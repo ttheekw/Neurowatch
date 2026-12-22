@@ -75,14 +75,16 @@ to the app. To use another address, type the password again.
 
 A password, token or key written into a stream or ONVIF address as a
 parameter (`?password=…`, `&pwd=…`, `&token=…`, `&api_key=…`, in the query or
-after `#`; names in any case, with `-` or `_`, or percent-encoded) is shown as
-`REDACTED`, in the app, the `neurowatch` commands and the web portal; the rest
-of the address, other parameters such as `channel=1` included, is shown as it
-is. Leave `REDACTED` as it is to keep the saved value: it is put back for the
-same camera address only, also when you change the path or other parameters.
+after `#`, separated by `&` or `;`) is shown as `REDACTED` in the app, the
+`neurowatch` commands and the web portal. Parameter names may use any case,
+`-` or `_`, or percent escapes. The rest of the address stays as entered,
+including other parameters such as `channel=1`. Leave `REDACTED` as it is to
+keep the saved value for the same camera address, even when you change the
+path or other parameters.
 Type a value in its place to change it, or remove the parameter. An address
-of another host with `REDACTED` in it is refused. The saved address, and what
-is recorded and watched, keep the real value.
+of another host with `REDACTED` in it is refused, as is a new camera with a
+hidden value copied into its address. The saved address, and what is recorded
+and watched, keep the real value.
 
 #### When ONVIF is off (RTSP stream addresses)
 

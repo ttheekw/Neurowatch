@@ -146,6 +146,32 @@ def test_import_config_uses_nw_config_env_when_set(monkeypatch, qtbot, tmp_path)
         win.close()
 
 
+def test_import_config_refuses_hidden_credential_values(monkeypatch, qtbot, tmp_path):
+    import neurowatch.main as main_mod
+
+    active_config = tmp_path / "active.json"
+    active_config.write_text('{"site_name":"Old"}')
+    src_path = tmp_path / "imported.json"
+    monkeypatch.setenv("NW_CONFIG", str(active_config))
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(src_path), "JSON"))
+    messages = []
+    monkeypatch.setattr(
+        main_mod, "show_message", lambda parent, title, message, **kw: messages.append(message)
+    )
+    win = _make_main_window(monkeypatch, qtbot, "/nonexistent/nw-test-import-env-")
+    try:
+        for key in ("cameras", "cameras_over_limit"):
+            src_path.write_text('{"' + key + '":[{"url":"rtsp://cam/live?x=1;token=REDACTED"}]}')
+            win._on_import_config()
+            assert active_config.read_text() == '{"site_name":"Old"}'
+            assert messages[-1] == main_mod.HIDDEN_VALUE_NOT_SAVED
+        src_path.write_text('{"cameras":[{"url":"rtsp://cam/live?x=1;token=actual"}]}')
+        win._on_import_config()
+        assert active_config.read_text() == src_path.read_text()
+    finally:
+        win.close()
+
+
 def test_settings_save_worker_uses_active_endpoint_and_refreshes_config(monkeypatch):
     import neurowatch.main as main_mod
 

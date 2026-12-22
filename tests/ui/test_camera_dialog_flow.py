@@ -12,8 +12,43 @@ from neurowatch.dialogs.camera_dialog import (
     _url_host_port,
 )
 from neurowatch.models.camera import CameraConfig
+from neurowatch.models.camera_credentials import HIDDEN_VALUE_NOT_SAVED, has_hidden_address
 
 SECRET_B64 = base64.b64encode(b"secret").decode()
+
+
+def test_new_camera_with_a_hidden_value_stays_open_for_correction(qtbot):
+    dlg = AddEditCameraDialog()
+    qtbot.addWidget(dlg)
+    dlg._show_camera_tab("urls")
+    dlg._a_url.setText("rtsp://cam/main?channel=1;token=REDACTED")
+    dlg._on_accept()
+    assert dlg.result() != dlg.DialogCode.Accepted
+    assert dlg._status_label.text() == HIDDEN_VALUE_NOT_SAVED
+    dlg._a_url.setText("rtsp://cam/main?channel=1;token=typed")
+    dlg._on_accept()
+    assert dlg.result() == dlg.DialogCode.Accepted
+
+
+def test_hidden_addresses_are_allowed_on_edit_and_local_paths_are_unchanged(qtbot):
+    url = "rtsp://cam/main?channel=1;token=REDACTED"
+    dlg = AddEditCameraDialog(camera=CameraConfig(url=url, has_password=True))
+    qtbot.addWidget(dlg)
+    dlg._on_accept()
+    assert dlg.result() == dlg.DialogCode.Accepted
+    assert dlg.get_config().url == url
+    for local in (
+        "/srv/clip?token=REDACTED",
+        "file://localhost/clip?token=REDACTED",
+        r"mfvideo:\\?\usb#token=REDACTED;auth=REDACTED",
+        "rtsp://cam/main?bypass=REDACTED;token=typed",
+    ):
+        assert not has_hidden_address({"url": local})
+    for field in ("device_url", "events_url", "ptz_url"):
+        assert has_hidden_address({"onvif": {field: "http://cam/#x=1;API%2DKEY=REDACTED"}})
+    assert has_hidden_address({"streams": [{"url": url}]})
+    assert has_hidden_address({"sub_url": url})
+
 
 STREAMS = {
     "streams": [

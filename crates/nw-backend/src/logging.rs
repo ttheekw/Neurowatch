@@ -423,6 +423,9 @@ pub(crate) fn sanitize_gstreamer_text(text: &str) -> std::borrow::Cow<'_, str> {
         "pwd=",
         "secret",
         "token=",
+        "apikey=",
+        "auth=",
+        "pass=",
     ]
     .iter()
     .any(|marker| lower.contains(marker));
@@ -437,7 +440,20 @@ pub(crate) fn sanitize_gstreamer_text(text: &str) -> std::borrow::Cow<'_, str> {
         let url = rest_lower.find("://");
         let field = SECRET_FIELDS
             .iter()
-            .filter_map(|field| rest_lower.find(field).map(|index| (index, field.len())))
+            .filter_map(|field| {
+                rest_lower
+                    .match_indices(field)
+                    .find(|(index, _)| {
+                        // The new short field names are whole names. Keep the
+                        // existing suffix matches for fields like access_token.
+                        !matches!(*field, "apikey=" | "auth=" | "pass=")
+                            || lower[..at + index]
+                                .chars()
+                                .next_back()
+                                .is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '_' | '-'))
+                    })
+                    .map(|(index, _)| (index, field.len()))
+            })
             .min();
         match (url, field) {
             (Some(scheme), field) if field.is_none_or(|(index, _)| scheme < index) => {
@@ -488,6 +504,9 @@ const SECRET_FIELDS: &[&str] = &[
     "pwd=",
     "user-pw=",
     "token=",
+    "apikey=",
+    "auth=",
+    "pass=",
     "\"password\":\"",
     "password:",
 ];
@@ -890,6 +909,21 @@ mod tests {
             sanitize_gstreamer_text("plain line"),
             std::borrow::Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn gstreamer_messages_hide_new_credential_fields_but_keep_unrelated_names() {
+        for (input, expected) in [
+            ("APIKEY=key", "APIKEY=<hidden>"),
+            ("Auth=secret", "Auth=<hidden>"),
+            ("Pass=pw", "Pass=<hidden>"),
+            ("bypass=1 passport=2 author=3 myapikey=4", "bypass=1 passport=2 author=3 myapikey=4"),
+            ("bypass=1 preauth=2 x-pass=3 pass=real", "bypass=1 preauth=2 x-pass=3 pass=<hidden>"),
+            ("rtsp://cam/live?channel=1;apiKey=k&auth=a;pass=p&access_token=t", "rtsp://cam/live?channel=1;apiKey=<hidden>&auth=<hidden>;pass=<hidden>&access_token=<hidden>"),
+            ("password=p passwd=q pwd=r token=t", "password=<hidden> passwd=<hidden> pwd=<hidden> token=<hidden>"),
+        ] {
+            assert_eq!(sanitize_gstreamer_text(input), expected);
+        }
     }
 
     #[cfg(unix)]

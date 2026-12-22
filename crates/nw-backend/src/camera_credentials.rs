@@ -52,12 +52,21 @@ pub(crate) const HIDDEN_VALUE_NOT_SAVED: &str =
 /// `name=value` pairs may carry credentials. Local paths, `file:` URLs and
 /// USB camera addresses (whose device paths hold `?`, `#` and `&`) have none.
 fn parameter_parts(url: &str) -> Vec<Range<usize>> {
+    let Some((scheme, _)) = url.split_once("://") else {
+        return Vec::new();
+    };
+    if scheme.eq_ignore_ascii_case("file")
+        || !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    {
+        return Vec::new();
+    }
     if authority(url).is_none() {
         return Vec::new();
     }
-    let Some(start) = url.find("://").map(|scheme| scheme + 3) else {
-        return Vec::new();
-    };
+    let start = scheme.len() + 3;
     let Some(after_authority) = url[start..]
         .find(['/', '?', '#'])
         .map(|index| start + index)
@@ -137,12 +146,12 @@ fn is_secret_parameter(name: &str) -> bool {
 
 /// Each credential parameter of `url`'s query and fragment, in order: its
 /// matched name and the byte range of its value (maybe empty). A part is a
-/// list of `name=value` pairs split at `&`.
+/// list of `name=value` pairs split at `&` or `;`.
 fn secret_parameters(url: &str) -> Vec<(String, Range<usize>)> {
     let mut found = Vec::new();
     for part in parameter_parts(url) {
         let mut at = part.start;
-        for pair in url[part.clone()].split('&') {
+        for pair in url[part.clone()].split(['&', ';']) {
             if let Some((name, value)) = pair.split_once('=') {
                 let name = parameter_name(name);
                 if is_secret_parameter(&name) {
@@ -425,6 +434,24 @@ fn saved_addresses(camera: &CameraConfig) -> Vec<&str> {
         .chain(camera.streams.iter().map(|stream| stream.url.as_str()))
         .chain(onvif)
         .collect()
+}
+
+/// A new address has no stored credential values to put back.
+pub(crate) fn validate_new_address(url: &str) -> Result<(), String> {
+    if secret_parameters(url)
+        .iter()
+        .any(|(_, value)| &url[value.clone()] == HIDDEN_VALUE)
+    {
+        return Err(HIDDEN_VALUE_NOT_SAVED.into());
+    }
+    Ok(())
+}
+
+/// Check every address before saving a new camera.
+pub(crate) fn validate_new_camera(camera: &CameraConfig) -> Result<(), String> {
+    saved_addresses(camera)
+        .into_iter()
+        .try_for_each(validate_new_address)
 }
 
 /// Put the saved value back into each of `camera`'s addresses whose
@@ -829,6 +856,10 @@ mod tests {
                 "http://cam/a?x=1#access_token=a=b?c@d&state=1",
                 "http://cam/a?x=1#access_token=REDACTED&state=1",
             ),
+            (
+                "rtsp://cam/a?channel=1;token=a%3Bb&&token=c;flag;#pwd=d;state=1&auth=e",
+                "rtsp://cam/a?channel=1;token=REDACTED&&token=REDACTED;flag;#pwd=REDACTED;state=1&auth=REDACTED",
+            ),
             // Nothing to hide: empty values, names alone, other parameters.
             (
                 "rtsp://cam/a?password=&token&bypass=1&keyframe=2&passive=3&user=admin",
@@ -898,8 +929,10 @@ mod tests {
     }
 
     fn query_camera() -> CameraConfig {
-        let mut camera =
-            CameraConfig::new("Gate", "rtsp://cam:554/main?channel=1&token=t1&token=t2");
+        let mut camera = CameraConfig::new(
+            "Gate",
+            "rtsp://cam:554/main?channel=1;token=t1&token=t2#token=t3;state=1",
+        );
         camera.sub_url = Some("rtsp://cam/sub?channel=1&subtype=1&pwd=s%26b".into());
         camera.streams = vec![
             nw_core::camera::CameraStream {
@@ -933,7 +966,7 @@ mod tests {
         let shown = as_answered(&stored);
         assert_eq!(
             shown.url,
-            "rtsp://cam:554/main?channel=1&token=REDACTED&token=REDACTED"
+            "rtsp://cam:554/main?channel=1;token=REDACTED&token=REDACTED#token=REDACTED;state=1"
         );
         let keep = |mut camera: CameraConfig, request: Value| {
             keep_stored_login(&mut camera, &stored, &request).map(|()| camera)
@@ -955,10 +988,14 @@ mod tests {
         // Another path or parameters on the same host (its scheme's port
         // written or not): the hidden values are kept, the rest as sent.
         let mut changed = shown.clone();
-        changed.url = "rtsp://CAM/live?token=REDACTED&stream=main&token=typed".into();
+        changed.url =
+            "rtsp://CAM/live?token=REDACTED;stream=main&token=typed#token=REDACTED".into();
         changed.sub_url = Some("rtsp://cam/sub?subtype=1".into());
         let kept = keep(changed, json!({})).unwrap();
-        assert_eq!(kept.url, "rtsp://CAM/live?token=t1&stream=main&token=typed");
+        assert_eq!(
+            kept.url,
+            "rtsp://CAM/live?token=t1;stream=main&token=typed#token=t3"
+        );
         assert_eq!(kept.sub_url.as_deref(), Some("rtsp://cam/sub?subtype=1"));
 
         // A new login typed in, or the username cleared, changes nothing
@@ -978,7 +1015,7 @@ mod tests {
             "rtsp://elsewhere/main?channel=1&token=REDACTED",
             "rtsp://cam:8554/main?token=REDACTED",
             "rtsp://cam/main?apikey=REDACTED",
-            "rtsp://cam/main?token=a&token=b&token=REDACTED",
+            "rtsp://cam/main?token=a;token=b&token=c;token=REDACTED",
         ] {
             let mut moved = shown.clone();
             moved.url = url.into();
@@ -998,6 +1035,13 @@ mod tests {
             Ok(("rtsp://cam/main?token=t1".into(), None, None))
         );
         assert_eq!(
+            url_for_test(
+                &stored,
+                "rtsp://cam/main?token=REDACTED;token=REDACTED#state=1&token=REDACTED"
+            ),
+            Ok("rtsp://cam/main?token=t1;token=t2#state=1&token=t3".into())
+        );
+        assert_eq!(
             url_for_test(&stored, "rtsp://cam/b?password=REDACTED&pwd=REDACTED"),
             Ok("rtsp://cam/b?password=first&pwd=s%26b".into())
         );
@@ -1012,6 +1056,33 @@ mod tests {
         // Parameters are never sent to ask a device for its streams, so a
         // camera whose only secret is one may be checked anywhere.
         assert_eq!(login_for_device(&stored, "10.0.0.20", None), Ok(None));
+    }
+
+    #[test]
+    fn new_addresses_require_real_credential_values() {
+        for url in [
+            "rtsp://cam/a?channel=1;token=REDACTED",
+            "http://cam/a#x=1&API%2DKEY=REDACTED;state=1",
+            "rtsp://cam/a?pass=typed;pass=REDACTED",
+        ] {
+            assert_eq!(
+                validate_new_address(url),
+                Err(HIDDEN_VALUE_NOT_SAVED.into())
+            );
+        }
+        for url in [
+            "rtsp://cam/a?token=real;channel=REDACTED&bypass=REDACTED",
+            "rtsp://cam/a?token=REDACTED-extra",
+            "rtsp://cam/a?token=",
+            "rtsp://cam/token=REDACTED",
+            "/srv/clip?token=REDACTED",
+            "/srv/clip://dir?token=REDACTED",
+            "file://localhost/clip?token=REDACTED",
+            "/dev/video0",
+            r"mfvideo:\\?\usb#token=REDACTED;auth=REDACTED",
+        ] {
+            assert_eq!(validate_new_address(url), Ok(()), "{url}");
+        }
     }
 
     #[test]

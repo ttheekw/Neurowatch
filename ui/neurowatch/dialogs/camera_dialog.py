@@ -57,6 +57,7 @@ from neurowatch.models.camera import (
     DiscoveryIdentity,
     LocalRecordingDest,
 )
+from neurowatch.models.camera_credentials import HIDDEN_VALUE_NOT_SAVED, has_hidden_address
 from neurowatch.models.certificate import (
     SKIP_CHECK_DETAIL,
     SKIP_CHECK_TEXT,
@@ -3232,6 +3233,12 @@ class AddEditCameraDialog(QDialog):
             self._name.setText(name)
         # What is checked is how the camera connects, whichever tab is showing.
         problem = self._connection_problem()
+        if (
+            problem is None
+            and not self._is_edit
+            and has_hidden_address(self.get_config().to_dict())
+        ):
+            problem = HIDDEN_VALUE_NOT_SAVED
         if problem is not None:
             self._show_camera_tab(self._mode())
             label = self._discover_status if self._mode() == "onvif" else self._status_label

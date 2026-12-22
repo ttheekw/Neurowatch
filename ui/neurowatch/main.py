@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import signal
@@ -12,6 +13,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, replace
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import (
@@ -75,6 +77,7 @@ from neurowatch.models.analytics import (
 )
 from neurowatch.models.backup_status import backup_tile_marks
 from neurowatch.models.camera import CameraConfig, WallPosition
+from neurowatch.models.camera_credentials import HIDDEN_VALUE_NOT_SAVED, has_hidden_address
 from neurowatch.models.edition import CAMERA_LIMIT_REACHED, Edition, limit_message
 from neurowatch.models.events import ACTIVITY_KINDS, SYSTEM_KINDS, ActivityTracker, Event
 from neurowatch.models.plugins import offline_plugin_names
@@ -3042,9 +3045,15 @@ class MainWindow(QMainWindow):
             return
         config_path = _active_config_path()
         try:
+            document = json.loads(Path(path).read_bytes())
+            if isinstance(document, dict) and any(
+                has_hidden_address(document.get(key)) for key in ("cameras", "cameras_over_limit")
+            ):
+                show_message(self, "Import Failed", HIDDEN_VALUE_NOT_SAVED, kind="warning")
+                return
             os.makedirs(os.path.dirname(config_path), exist_ok=True)
             copy_private(path, config_path)
-        except OSError as e:
+        except (OSError, ValueError) as e:
             show_message(self, "Import Failed", str(e), kind="warning")
             return
         self._load_from_backend()

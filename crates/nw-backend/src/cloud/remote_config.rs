@@ -4212,7 +4212,7 @@ mod tests {
         let (remote, state, path) = remote("query-secrets");
         let mut camera = CameraConfig::new(
             "Gate",
-            "rtsp://cam.invalid/main?channel=1&token=main-secret",
+            "rtsp://cam.invalid/main?channel=1;token=main-secret&token=second-secret",
         );
         camera.id = "query".into();
         camera.sub_url = Some("rtsp://cam.invalid/sub?subtype=1&PWD=sub-secret".into());
@@ -4229,7 +4229,7 @@ mod tests {
         assert_eq!(shown["has_password"], true);
         assert_eq!(
             shown["url"],
-            "rtsp://cam.invalid/main?channel=1&token=REDACTED"
+            "rtsp://cam.invalid/main?channel=1;token=REDACTED&token=REDACTED"
         );
         assert_eq!(
             shown["sub_url"],
@@ -4251,13 +4251,21 @@ mod tests {
         assert_eq!(stored.sub_url, camera.sub_url);
         assert_eq!(stored.streams, camera.streams);
 
+        // A new camera copied from the reply has no saved values of its own.
+        let copied = json!({"name":"Copy", "url":shown["url"]});
+        assert_eq!(
+            remote.as_owner("camera.add", &copied).await,
+            Err(crate::camera_credentials::HIDDEN_VALUE_NOT_SAVED.to_owned())
+        );
+        assert_eq!(state.read().await.config.cameras.len(), 1);
+
         // Another path of the same camera keeps the hidden value; another
         // host never gets it.
-        update["url"] = json!("rtsp://cam.invalid/live?token=REDACTED&channel=2");
+        update["url"] = json!("rtsp://cam.invalid/live?token=REDACTED;channel=2&token=REDACTED");
         assert!(remote.as_owner("camera.update", &update).await.is_ok());
         assert_eq!(
             state.read().await.config.cameras[0].url,
-            "rtsp://cam.invalid/live?token=main-secret&channel=2"
+            "rtsp://cam.invalid/live?token=main-secret;channel=2&token=second-secret"
         );
         update["url"] = json!("rtsp://elsewhere.invalid/live?token=REDACTED");
         assert_eq!(
@@ -4266,7 +4274,7 @@ mod tests {
         );
         assert_eq!(
             state.read().await.config.cameras[0].url,
-            "rtsp://cam.invalid/live?token=main-secret&channel=2"
+            "rtsp://cam.invalid/live?token=main-secret;channel=2&token=second-secret"
         );
         done(&state, &path).await;
     }
