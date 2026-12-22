@@ -8,9 +8,10 @@
 //! at most [`CHANNEL_RATE`] per channel a minute, with a short timeout; a
 //! slow or failing channel never holds up events or recording. Problems that
 //! reach many cameras at once (a failed switch) wait [`GROUP_WAIT`] and go
-//! out as one alert naming the cameras ([`Grouped`]). Alerts about a
-//! camera's activity wait a few seconds so the events of one review item
-//! (two people and a car) send one alert naming them all ([`review`]). The
+//! out as one alert naming the cameras ([`Grouped`]). An alert about a
+//! camera's activity goes out at once; what else that camera's review item
+//! fires in the next few seconds (two people and a car) follows as one
+//! alert naming them all ([`review`]). The
 //! last deliveries are kept for `alerts.history`. Desktop alerts wait in a short
 //! numbered list the desktop app reads (`alerts.desktop`); a headless
 //! recorder has no desktop and keeps none.
@@ -516,7 +517,7 @@ impl AlertService {
     }
 
     /// [`Self::route`], asking `turn` first whether each matching rule fires
-    /// as usual (its cooldown), joins an alert it holds, or stays quiet; also
+    /// as usual (its cooldown), joins the camera's follow-up, or stays quiet; also
     /// the ids of the rules that fired.
     pub fn route_by(
         &self,
@@ -680,7 +681,7 @@ impl AlertService {
             };
             tokio::select! {
                 _ = shutdown.recv() => {
-                    // Alerts held for a review item are not lost on the way out.
+                    // Follow-ups held for a review item are not lost on the way out.
                     let headless = state.read().await.headless();
                     for (channel, alert) in reviews.take_all() {
                         self.dispatch(channel, alert, headless);
@@ -722,8 +723,8 @@ impl AlertService {
                         let event = &notice.event;
                         let now = Instant::now();
                         if crate::events::review::grouped(event) {
-                            // One alert for a camera's review item.
-                            let (routed, rules) = self.route_by(&config, &names, event, local, now, |rule| reviews.turn(event, rule));
+                            // The first alert at once; the rest of the camera's review item follows as one.
+                            let (routed, rules) = self.route_by(&config, &names, event, local, now, |rule| reviews.turn(event, rule, now));
                             for (channel, alert) in reviews.hold(event, &rules, routed, now) {
                                 self.dispatch(channel, alert, headless);
                             }
@@ -1055,8 +1056,8 @@ mod tests {
             EventSource::Builtin,
         ));
         let mut alerts = Vec::new();
-        // Motion is a camera's activity: its alert waits for others to join.
-        for _ in 0..(50 + review::HOLD.as_millis() / 20) {
+        // Motion is a camera's activity: its first alert still goes at once.
+        for _ in 0..50 {
             alerts = service.desktop_since(Some(0)).1;
             if !alerts.is_empty() {
                 break;

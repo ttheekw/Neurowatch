@@ -6,7 +6,7 @@ Events tab groups what it lists into review items when it reads them, so the
 stored events stay as they were and can still be filtered one by one.
 
 The rule is the recorder's (``crates/nw-backend/src/events/review.rs``),
-which its alerts follow to send one alert per item: a camera's activity
+which its alerts follow so an item does not send one alert an event: a camera's activity
 (motion, a watched area entered, a line crossed, what a plugin found) whose
 events overlap, or start at most :data:`JOIN_GAP_MS` after the item's last
 one ended, is one item, taking no new events :data:`MAX_SPAN_MS` after its
