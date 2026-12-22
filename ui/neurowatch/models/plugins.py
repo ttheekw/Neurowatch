@@ -10,6 +10,7 @@ import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from math import isfinite
 from typing import Any
 
 from neurowatch.models.plugin_decoding import (
@@ -674,8 +675,9 @@ class ExtraField:
     the ones NeuroWatch itself draws, as the item schema describes it.
 
     ``kind``: ``int``, ``float``, ``bool``, ``many`` (a multi-choice list,
-    empty meaning the field's own "all") or ``numbers`` (``length`` number
-    inputs in a row)."""
+    empty meaning the field's own "all"), ``numbers`` (``length`` number
+    inputs in a row) or ``objects`` (one entry per chosen id, with its own
+    ``item_fields``)."""
 
     key: str
     kind: str
@@ -689,12 +691,15 @@ class ExtraField:
     length: int = 0
     #: ``x-nw-zone-kinds``: the area kinds that show it (empty: all of them).
     zone_kinds: tuple[str, ...] = ()
+    item_fields: list[ExtraField] = field(default_factory=list)
 
     def applies_to(self, zone_kind: str) -> bool:
         return not self.zone_kinds or zone_kind in self.zone_kinds
 
     def initial(self) -> Any:
         """What a missing value shows and saves."""
+        if self.kind == "objects":
+            return []
         if self.default is not None:
             return self.default
         if self.kind == "bool":
@@ -707,6 +712,8 @@ class ExtraField:
 
     def value_of(self, value: object) -> Any:
         """``value`` when it fits the field, else the default."""
+        if self.kind == "objects":
+            return self._object_values(value)
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
         if self.kind in ("int", "float"):
             return value if number else self.initial()
@@ -720,6 +727,36 @@ class ExtraField:
             if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in value):
                 return list(value)
         return list(self.initial())
+
+    def _object_values(self, value: object) -> list[dict[str, Any]]:
+        """Keep the first entry for each known id, filling its scalar fields."""
+        entries: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for raw in value if isinstance(value, list) else []:
+            ident = raw.get("id") if isinstance(raw, dict) else None
+            if not isinstance(ident, str) or ident not in self.choices or ident in seen:
+                continue
+            seen.add(ident)
+            entry: dict[str, Any] = {"id": ident}
+            for item in self.item_fields:
+                shown = item.value_of(raw.get(item.key))
+                if item.kind in ("int", "float"):
+                    if (
+                        (isinstance(shown, float) and not isfinite(shown))
+                        or (item.minimum is not None and shown < item.minimum)
+                        or (item.maximum is not None and shown > item.maximum)
+                        or (
+                            item.kind == "int"
+                            and isinstance(shown, float)
+                            and not shown.is_integer()
+                        )
+                    ):
+                        shown = item.initial()
+                    if item.kind == "int":
+                        shown = int(shown)
+                entry[item.key] = shown
+            entries.append(entry)
+        return entries
 
 
 _FIXED_KEYS_ZONE = frozenset({"id", "name", "kind", "points"})
@@ -764,6 +801,28 @@ def extra_fields(item_schema: object, fixed: frozenset[str]) -> list[ExtraField]
                 entry.choice_labels = {
                     str(k): str(v) for k, v in labels.items() if isinstance(v, str)
                 }
+        elif (
+            kind == "array"
+            and isinstance(sub, dict)
+            and sub.get("type") == "object"
+            and sub.get("required") == ["id"]
+            and isinstance(_dict_at(sub, "properties", "id").get("enum"), list)
+        ):
+            ident = _dict_at(sub, "properties", "id")
+            entry.choices = list(dict.fromkeys(c for c in ident["enum"] if isinstance(c, str)))
+            labels = ident.get("x-nw-labels")
+            if isinstance(labels, dict):
+                entry.choice_labels = {
+                    k: labels[k] for k in entry.choices if isinstance(labels.get(k), str)
+                }
+            entry.item_fields = [
+                f
+                for f in extra_fields(sub, frozenset({"id"}))
+                if f.kind in ("int", "float", "bool")
+            ]
+            if not entry.choices or not entry.item_fields:
+                continue
+            entry.kind = "objects"
         elif (
             kind == "array"
             and isinstance(sub, dict)

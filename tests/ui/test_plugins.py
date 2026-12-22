@@ -720,6 +720,248 @@ def test_zone_editor_edits_and_round_trips(qtbot) -> None:
     assert "unavailable" in editor.status.text()
 
 
+def _size_limits_schema() -> dict[str, Any]:
+    include = {"x-nw-zone-kinds": ["include"]}
+    return {
+        "properties": {
+            "zones": {
+                "type": "array",
+                "x-nw-widget": "nw:zones",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "size_limits": {
+                            **include,
+                            "type": "array",
+                            "uniqueItems": True,
+                            "title": "Box sizes",
+                            "description": "Kinds without limits here use the camera's limits.",
+                            "default": [],
+                            "items": {
+                                "type": "object",
+                                "required": ["id"],
+                                "x-nw-order": ["min_size", "max_size"],
+                                "properties": {
+                                    "id": {
+                                        "enum": ["person", "car"],
+                                        "x-nw-labels": {"person": "Person", "car": "Car"},
+                                    },
+                                    "max_size": {
+                                        "type": "number",
+                                        "minimum": 0,
+                                        "maximum": 100,
+                                        "default": 100,
+                                        "title": "Largest (% of picture)",
+                                    },
+                                    "min_size": {
+                                        "type": "number",
+                                        "minimum": 0,
+                                        "maximum": 100,
+                                        "default": 0,
+                                        "title": "Smallest (% of picture)",
+                                        "description": "Boxes smaller than this do not count.",
+                                    },
+                                },
+                            },
+                        },
+                        "classes": {
+                            **include,
+                            "type": "array",
+                            "items": {"enum": ["person", "car"]},
+                        },
+                        "frames": {**include, "type": "integer", "default": 3},
+                        "loiter_sec": {**include, "type": "number", "default": 0},
+                        "min_speed_kmh": {**include, "type": "number", "default": 0},
+                        "sides_m": {
+                            **include,
+                            "type": "array",
+                            "minItems": 4,
+                            "maxItems": 4,
+                            "items": {"type": "number", "minimum": 0},
+                        },
+                        "events": {**include, "type": "boolean", "default": True},
+                        "alerts": {**include, "type": "boolean", "default": True},
+                    },
+                },
+            },
+        },
+    }
+
+
+def test_zone_size_limits_schema_and_normalization() -> None:
+    (zones,) = form_fields(_size_limits_schema())
+    limits = next(f for f in zones.area_fields if f.key == "size_limits")
+    assert limits.kind == "objects" and limits.title == "Box sizes"
+    assert limits.choices == ["person", "car"]
+    assert limits.choice_labels == {"person": "Person", "car": "Car"}
+    assert limits.applies_to("include") and not limits.applies_to("exclude")
+    assert limits.initial() == []
+    assert [f.key for f in limits.item_fields] == ["min_size", "max_size"]
+    smallest, largest = limits.item_fields
+    assert smallest.kind == largest.kind == "float"
+    assert smallest.title == "Smallest (% of picture)"
+    assert smallest.description == "Boxes smaller than this do not count."
+    assert (smallest.minimum, smallest.maximum, smallest.default) == (0, 100, 0)
+    assert (largest.minimum, largest.maximum, largest.default) == (0, 100, 100)
+    for invalid in (None, {}, "person", True, [], [None, {}, "car", {"id": ["car"]}]):
+        assert limits.value_of(invalid) == []
+    raw = [
+        {"id": "unknown", "min_size": 1},
+        {"id": "car", "min_size": 2.75},
+        {"id": "person", "min_size": True, "max_size": "large"},
+        {"id": "car", "min_size": 9, "max_size": 20},
+        {"id": 1},
+    ]
+    original = copy.deepcopy(raw)
+    assert limits.value_of(raw) == [
+        {"id": "car", "min_size": 2.75, "max_size": 100},
+        {"id": "person", "min_size": 0, "max_size": 100},
+    ]
+    assert raw == original
+    for invalid in (-1, 101, float("nan"), float("inf"), 10**400):
+        assert limits.value_of([{"id": "person", "min_size": invalid, "max_size": invalid}]) == [
+            {"id": "person", "min_size": 0, "max_size": 100}
+        ]
+
+
+def test_zone_object_fields_support_integers_and_booleans(qtbot) -> None:
+    from neurowatch.widgets.extra_fields import get_value, make_input, set_value
+
+    schema = _size_limits_schema()
+    items = schema["properties"]["zones"]["items"]["properties"]["size_limits"]["items"]
+    items["properties"].update(
+        frames={"type": "integer", "minimum": 1, "maximum": 5, "default": 3},
+        enabled={"type": "boolean", "default": True},
+    )
+    items["x-nw-order"] = ["enabled", "frames", "min_size"]
+    limits = form_fields(schema)[0].area_fields[0]
+    assert [f.key for f in limits.item_fields] == ["enabled", "frames", "min_size", "max_size"]
+    widget = make_input(limits)
+    qtbot.addWidget(widget)
+    set_value(widget, limits, [{"id": "car", "frames": 2.5, "enabled": 1}])
+    assert get_value(widget) == [
+        {"id": "car", "frames": 3, "enabled": True, "min_size": 0, "max_size": 100}
+    ]
+    row = widget.rows["car"]
+    row.inputs["frames"].setValue(4)
+    row.inputs["enabled"].setChecked(False)
+    assert get_value(widget) == [
+        {"id": "car", "frames": 4, "enabled": False, "min_size": 0, "max_size": 100}
+    ]
+
+
+def test_zone_editor_adds_edits_and_removes_size_limits(qtbot) -> None:
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QDoubleSpinBox
+
+    from neurowatch.dialogs.plugin_dialogs import BindingEditor
+    from neurowatch.models.plugins import Manifest
+
+    square = [[0, 0], [1, 0], [1, 1], [0, 1]]
+    other_fields = {
+        "classes": ["person"],
+        "frames": 6,
+        "loiter_sec": 12.5,
+        "min_speed_kmh": 3.75,
+        "sides_m": [4, 3, 4, 3],
+        "events": False,
+        "alerts": True,
+    }
+    first = {"id": "gate", "name": "Gate", "kind": "include", "points": square, **other_fields}
+    second = {
+        "id": "yard",
+        "kind": "include",
+        "points": square,
+        "size_limits": [{"id": "person", "min_size": 4, "max_size": 12}],
+    }
+    ignored = {"id": "wall", "kind": "exclude", "points": square}
+    ignored_with_limits = {
+        "id": "shed",
+        "kind": "exclude",
+        "points": square,
+        "size_limits": [{"id": "car", "min_size": 4, "max_size": 18}],
+    }
+    camera_classes = [{"id": "person", "min_size": 1, "max_size": 30}]
+    original = {"zones": [first, second, ignored, ignored_with_limits], "classes": camera_classes}
+    before = copy.deepcopy(original)
+    manifest = Manifest.from_dict({"id": "nw.detect", "config_schema": _size_limits_schema()})
+    binding = PluginBinding("detect", "camera", config=original)
+    editor = BindingEditor(manifest, [], binding)
+    qtbot.addWidget(editor)
+    editor.show()
+    zones = editor.zones
+    assert zones is not None
+    limits = zones._area_inputs["size_limits"]
+    assert zones.area_field_shown("size_limits") and limits.isVisible()
+    assert zones.zones()[0]["size_limits"] == []
+    assert limits.rows == {} and not limits.add.isEnabled()
+    assert [limits.choice.itemText(i) for i in range(limits.choice.count())] == [
+        "Choose an object kind",
+        "Person",
+        "Car",
+    ]
+
+    limits.choice.setCurrentIndex(limits.choice.findData("person"))
+    with qtbot.waitSignal(zones.changed, timeout=1000):
+        qtbot.mouseClick(limits.add, Qt.MouseButton.LeftButton)
+    person = limits.rows["person"]
+    smallest = person.inputs["min_size"]
+    largest = person.inputs["max_size"]
+    assert isinstance(smallest, QDoubleSpinBox) and isinstance(largest, QDoubleSpinBox)
+    qtbot.waitUntil(lambda: smallest.isVisible() and largest.isVisible())
+    assert smallest.accessibleName() == "Smallest (% of picture) for Person"
+    assert smallest.toolTip() == "Boxes smaller than this do not count."
+    assert (smallest.minimum(), smallest.maximum(), smallest.value()) == (0, 100, 0)
+    assert largest.value() == 100
+    assert limits.choice.findData("person") == -1
+    smallest.setValue(1.25)
+    largest.setValue(18.5)
+    limits.choice.setCurrentIndex(limits.choice.findData("car"))
+    qtbot.mouseClick(limits.add, Qt.MouseButton.LeftButton)
+    assert not limits.choice.isEnabled() and not limits.add.isEnabled()
+    limits.rows["car"].inputs["max_size"].setValue(42)
+    expected = [
+        {"id": "person", "min_size": 1.25, "max_size": 18.5},
+        {"id": "car", "min_size": 0, "max_size": 42},
+    ]
+    assert zones.zones()[0]["size_limits"] == expected
+
+    with qtbot.assertNotEmitted(zones.changed):
+        zones.picker.setCurrentRow(1)
+        assert limits.rows["person"].inputs["min_size"].value() == 4
+        zones.picker.setCurrentRow(2)
+        assert not zones.area_field_shown("size_limits") and not limits.isVisible()
+        zones.picker.setCurrentRow(3)
+        assert not zones.area_field_shown("size_limits") and not limits.isVisible()
+        zones.picker.setCurrentRow(0)
+        assert limits.rows["person"].inputs["min_size"].value() == 1.25
+        assert limits.rows["car"].inputs["max_size"].value() == 42
+    assert zones.area_field_shown("size_limits")
+    assert zones.zones()[1]["size_limits"] == second["size_limits"]
+    assert zones.zones()[2] == ignored
+    assert zones.zones()[3] == ignored_with_limits
+
+    qtbot.mouseClick(limits.rows["car"].remove, Qt.MouseButton.LeftButton)
+    assert limits.choice.findData("car") >= 0
+    assert zones.zones()[0]["size_limits"] == expected[:1]
+    saved = editor.config()
+    assert saved["classes"] == camera_classes
+    assert {key: saved["zones"][0][key] for key in other_fields} == other_fields
+    assert saved["zones"][0]["size_limits"] == expected[:1]
+    assert original == before
+
+    reopened = BindingEditor(manifest, [], PluginBinding("detect", "camera", config=saved))
+    qtbot.addWidget(reopened)
+    assert reopened.config() == saved
+    reopened_limits = reopened.zones._area_inputs["size_limits"]
+    assert reopened_limits.rows["person"].inputs["max_size"].value() == 18.5
+    reopened_limits.rows["person"].remove.click()
+    assert reopened.config()["zones"][0]["size_limits"] == []
+    assert reopened.config()["classes"] == camera_classes
+    reopened.zones.add_zone("include")
+    assert reopened.config()["zones"][-1]["size_limits"] == []
+
+
 def test_the_wall_shows_no_drawings_each_cameras_choice_or_everything() -> None:
     from neurowatch.models.analytics import CameraPlugin, Drawing, Layer, on_wall
 

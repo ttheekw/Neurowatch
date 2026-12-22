@@ -260,7 +260,7 @@ class ZoneEditor(QWidget):
             field_input = make_input(item)
             if item.description:
                 field_input.setToolTip(item.description)
-            connect_changed(field_input, self._extra_edited)
+            connect_changed(field_input, lambda item=item: self._extra_edited(item))
             self._inputs_made[item.key] = field_input
             block = setting_block(
                 item.title, field_input, item.description, with_title=item.kind != "bool"
@@ -409,7 +409,7 @@ class ZoneEditor(QWidget):
         finally:
             self._loading = False
 
-    def _extra_edited(self) -> None:
+    def _extra_edited(self, item: ExtraField) -> None:
         if self._loading:
             return
         zones = self.canvas.zones()
@@ -417,9 +417,9 @@ class ZoneEditor(QWidget):
             return
         zone = zones[self.canvas.selected]
         kind = str(zone.get("kind") or "include")
-        for item in self._area_fields:
-            if item.applies_to(kind):
-                zone[item.key] = get_value(self._inputs_made[item.key])
+        if not item.applies_to(kind):
+            return
+        zone[item.key] = get_value(self._inputs_made[item.key])
         self.canvas.set_zones(zones)
         self.changed.emit()
 
