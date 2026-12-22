@@ -1123,14 +1123,16 @@ impl RemoteConfig {
                     }
                 }
                 "recording" => check_recording_settings(value)?,
-                // The core bounds the values; only these two are reachable.
+                // The core bounds the values; only these are reachable: event
+                // history, the camera event port and how event pictures are
+                // made. The core changes only the fields sent.
                 "events" => {
                     let fields = value
                         .as_object()
                         .ok_or_else(|| "event settings must be an object".to_owned())?;
                     if let Some(other) = fields
                         .keys()
-                        .find(|key| !["retention_days", "push_port"].contains(&key.as_str()))
+                        .find(|key| !PORTAL_EVENT_SETTINGS.contains(&key.as_str()))
                     {
                         return Err(not_remote(other));
                     }
@@ -1563,6 +1565,12 @@ const WATERMARK_MANAGERS_ONLY: &str = "Only an owner or admin of this recorder i
 /// check) is set on the recorder's own desktop only: a portal request turning
 /// the check off would let anyone on the camera's network path read the video.
 const CERTIFICATE_TRUST: &str = "A camera's certificate settings";
+
+/// The `events` settings the portal may change: event history, the camera
+/// event port, and the event picture choices (the box drawn, cropped to the
+/// object). `config.get` passes the core's `events` through as it is.
+const PORTAL_EVENT_SETTINGS: [&str; 4] =
+    ["retention_days", "push_port", "draw_box", "crop_to_object"];
 
 fn not_remote(what: &str) -> String {
     format!("{what} cannot be changed from the web portal")
@@ -4527,6 +4535,96 @@ mod tests {
         remote
             .execute_from_portal("config.set", &json!({ "timezone": timezone }), &owner())
             .await
+    }
+
+    /// A change to `events` from the portal owner's browser.
+    async fn portal_events(remote: &RemoteConfig, events: Value, by: &PortalActor) -> Outcome {
+        remote
+            .execute_from_portal("config.set", &json!({ "events": events }), by)
+            .await
+    }
+
+    /// The event picture choices are read and saved from the portal like
+    /// event history and the port: each save changes only what it sends, a
+    /// viewer cannot change them, and no other event field is reachable.
+    #[tokio::test]
+    async fn the_portal_reads_and_saves_the_event_picture_choices_on_their_own() {
+        let (remote, state, path) = remote("event-pictures");
+        let events = || async { state.read().await.config.events.clone() };
+        let before = portal_settings(&remote).await;
+        let pictures = portal_events(
+            &remote,
+            json!({"draw_box": true, "crop_to_object": true}),
+            &owner(),
+        )
+        .await;
+        let after_pictures = events().await;
+        let read_back = portal_settings(&remote).await;
+        // What the event settings form sends: retention and the port alone.
+        let retention = portal_events(
+            &remote,
+            json!({"retention_days": 90, "push_port": 0}),
+            &owner(),
+        )
+        .await;
+        let after_retention = events().await;
+        let crop_off = portal_events(&remote, json!({"crop_to_object": false}), &owner()).await;
+        let after_crop = events().await;
+        let viewer = portal_events(
+            &remote,
+            json!({"draw_box": false}),
+            &actor(DeviceRole::Viewer),
+        )
+        .await;
+        let unknown = portal_events(
+            &remote,
+            json!({"draw_box": false, "picture_quality": 90}),
+            &owner(),
+        )
+        .await;
+        let malformed = portal_events(&remote, json!({"draw_box": "yes"}), &owner()).await;
+        let after_refusals = events().await;
+        done(&state, &path).await;
+
+        assert_eq!(before["events"]["draw_box"], false, "{before}");
+        assert_eq!(before["events"]["crop_to_object"], false, "{before}");
+        assert!(pictures.is_ok(), "{pictures:?}");
+        assert!(after_pictures.draw_box && after_pictures.crop_to_object);
+        assert_eq!(
+            (after_pictures.retention_days, after_pictures.push_port),
+            (30, 7681),
+            "event history and the port stay"
+        );
+        assert_eq!(read_back["events"]["draw_box"], true, "{read_back}");
+        assert_eq!(read_back["events"]["crop_to_object"], true, "{read_back}");
+        assert!(retention.is_ok(), "{retention:?}");
+        assert_eq!(
+            (after_retention.retention_days, after_retention.push_port),
+            (90, 0)
+        );
+        assert!(
+            after_retention.draw_box && after_retention.crop_to_object,
+            "saving retention and the port keeps the picture choices"
+        );
+        assert!(crop_off.is_ok(), "{crop_off:?}");
+        assert!(after_crop.draw_box && !after_crop.crop_to_object);
+        assert_eq!(after_crop.retention_days, 90);
+        assert!(viewer.is_err(), "{viewer:?}");
+        let unknown = unknown.unwrap_err();
+        assert!(
+            unknown.contains("picture_quality cannot be changed from the web portal"),
+            "{unknown}"
+        );
+        let malformed = malformed.unwrap_err();
+        assert!(malformed.contains("true or false"), "{malformed}");
+        assert!(
+            after_refusals.draw_box && !after_refusals.crop_to_object,
+            "nothing changed by a refused request"
+        );
+        assert_eq!(
+            (after_refusals.retention_days, after_refusals.push_port),
+            (90, 0)
+        );
     }
 
     #[tokio::test]

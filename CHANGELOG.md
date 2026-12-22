@@ -21,7 +21,8 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   portal show it too. Both are off by default; privacy masks stay blacked out.
   A plugin that says which picture each score was measured on now gets the
   picture of the event's highest score instead of its first moment (the
-  analytics protocol's `event.update` takes the picture's `seq`).
+  analytics protocol's `event.update` takes the picture's `seq`). Also in the
+  web portal's recorder settings.
 - **The Plugins page says where a plugin's detection runs and how fast**, for
   example "Detection: CPU · 40 ms/picture", when the plugin reports it. It also
   shows this when the plugin uses NeuroWatch's own decoded pictures.
