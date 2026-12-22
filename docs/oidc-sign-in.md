@@ -225,6 +225,11 @@ whether the provider's MFA was used; **Single sign-on settings changed**
 changed** when a re-check changes someone's role; and **Single sign-on
 session ended** with its reason.
 
+When NeuroWatch asks a two-step code after the browser, the sign-in is
+recorded when the code is checked: **Sign-in** with `"second_step": true`, or
+**Sign-in failed** with the reason (`wrong_code`, `challenge_invalid`,
+`locked_out`…). A sign-in left without its code leaves no **Sign-in** entry.
+
 ## Troubleshooting
 
 - **The browser shows a `redirect_uri` error at the provider:** register

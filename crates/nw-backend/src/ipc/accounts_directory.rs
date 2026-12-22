@@ -278,17 +278,13 @@ impl AccountsHandler {
                     data: Some(json!({"two_step": true})),
                 });
             }
+            // Not signed in yet, so no entry: `auth.login_code` records the
+            // outcome, with these details.
             let challenge = st
                 .sessions
-                .start_directory_challenge(user)
+                .start_directory_challenge(user, json!({"method": "ldap"}))
                 .ok_or_else(|| RpcError::internal("Could not start the sign-in"))?;
             tracing::info!(username = %name, "Directory password right; waiting for the two-step code");
-            audit_sign_in(
-                &audit,
-                caller,
-                &name,
-                Ok(json!({"method": "ldap", "second_step": true})),
-            );
             return Ok(json!({"two_step": {
                 "challenge": challenge,
                 "expires_in": accounts::CHALLENGE_TTL.as_secs(),

@@ -297,6 +297,11 @@ pub async fn after(
             well_formed,
             username,
         } => match result {
+            // A right password of a two-step user gives a challenge, not a
+            // session: not signed in yet. `auth.login_code` records the
+            // outcome (the accounts handler), and an abandoned challenge
+            // leaves no entry.
+            Ok(answer) if answer.get("token").is_none() => {}
             Ok(answer) => {
                 let name = answer
                     .pointer("/user/username")
@@ -324,6 +329,10 @@ pub async fn after(
                     .starts_with(crate::accounts::LOCKED_OUT_PREFIX)
                 {
                     "locked_out"
+                } else if error.code == crate::ipc::accounts_handler::TWO_STEP_REQUIRED {
+                    // The right password, from a client that cannot ask for
+                    // the code: no session (as for a directory user).
+                    "second_step_not_supported"
                 } else if !well_formed {
                     "invalid_request"
                 } else if known {

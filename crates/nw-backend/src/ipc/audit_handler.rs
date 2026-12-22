@@ -174,13 +174,32 @@ mod tests {
         state: Arc<RwLock<AppState>>,
         handler: RpcHandler,
         path: std::path::PathBuf,
+        /// Its own folder, when it has one (removed when done).
+        dir: Option<std::path::PathBuf>,
     }
 
     impl Recorder {
         fn new(name: &str, config: AppConfig) -> Self {
-            let _ = gstreamer::init();
             let path =
                 std::env::temp_dir().join(format!("nw-audit-{name}-{}.json", uuid::Uuid::new_v4()));
+            Self::at(path, None, config)
+        }
+
+        /// With its configuration in a folder of its own, for files kept
+        /// next to it (the two-step sign-in key).
+        fn in_own_dir(name: &str, config: AppConfig) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("nw-audit-{name}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self::at(dir.join("config.json"), Some(dir), config)
+        }
+
+        fn at(
+            path: std::path::PathBuf,
+            dir: Option<std::path::PathBuf>,
+            config: AppConfig,
+        ) -> Self {
+            let _ = gstreamer::init();
             let state = Arc::new(RwLock::new(AppState::new(
                 config,
                 path.clone(),
@@ -209,6 +228,7 @@ mod tests {
                 state,
                 handler,
                 path,
+                dir,
             }
         }
 
@@ -282,7 +302,74 @@ mod tests {
         async fn done(&self) {
             self.state.write().await.stop_all();
             let _ = std::fs::remove_file(&self.path);
+            if let Some(dir) = &self.dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
         }
+
+        /// Turn two-step sign-in on for the user signed in as `token`, as
+        /// the app does: their secret (base32) and recovery codes.
+        async fn enrol(&self, token: &str, password: &str) -> (String, Vec<String>) {
+            let begun = self
+                .call(
+                    "auth.two_step_begin",
+                    json!({"token": token, "password": password}),
+                    Some(token),
+                    None,
+                )
+                .await;
+            let base32 = begun["result"]["secret"]
+                .as_str()
+                .unwrap_or_else(|| panic!("begun: {begun}"))
+                .to_owned();
+            let secret =
+                base32::decode(base32::Alphabet::Rfc4648 { padding: false }, &base32).unwrap();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let code = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 0, 30, secret)
+                .unwrap()
+                .generate(now);
+            let confirmed = self
+                .call(
+                    "auth.two_step_confirm",
+                    json!({"token": token, "code": code}),
+                    Some(token),
+                    None,
+                )
+                .await;
+            let codes = confirmed["result"]["recovery_codes"]
+                .as_array()
+                .unwrap_or_else(|| panic!("confirmed: {confirmed}"))
+                .iter()
+                .map(|c| c.as_str().unwrap().to_owned())
+                .collect();
+            (base32, codes)
+        }
+
+        /// `auth.login` with the right password from a client that asks
+        /// for the code: the challenge.
+        async fn challenge(&self, username: &str, password: &str, peer: Option<&str>) -> String {
+            let answer = self
+                .call(
+                    "auth.login",
+                    json!({"username": username, "password": password, "two_step": true}),
+                    None,
+                    peer,
+                )
+                .await;
+            assert!(answer["result"]["token"].is_null(), "{answer}");
+            answer["result"]["two_step"]["challenge"]
+                .as_str()
+                .unwrap_or_else(|| panic!("challenge: {answer}"))
+                .to_owned()
+        }
+    }
+
+    /// An entry's details, as JSON (null when it has none).
+    fn details_of(entry: &AuditRecord) -> Value {
+        serde_json::from_str(&entry.details).unwrap_or(Value::Null)
     }
 
     fn summary(entries: &[AuditRecord]) -> Vec<(String, String, String, &'static str)> {
@@ -422,6 +509,194 @@ mod tests {
                 !dump.contains(password),
                 "{password} in the audit log: {dump}"
             );
+        }
+    }
+
+    /// A two-step sign-in is one entry, written when its code is checked:
+    /// the right password alone (a challenge) writes none, and the entry
+    /// never holds the code, the challenge, the secret or a token.
+    #[tokio::test]
+    async fn a_two_step_sign_in_is_audited_once_when_its_code_is_checked() {
+        let recorder = Recorder::in_own_dir("two-step", accounts_on());
+        let peer = Some("192.0.2.10:5000");
+        let token = recorder.sign_in("guard", "guard-password-1").await;
+        let (base32, codes) = recorder.enrol(&token, "guard-password-1").await;
+        let before = recorder.entries().await.len();
+
+        // Without two-step sign-in nothing changes: signed in, at once.
+        let root = recorder.sign_in("root", "root-password-1").await;
+        // The right password gives a challenge: not signed in yet.
+        let challenge = recorder.challenge("guard", "guard-password-1", peer).await;
+        let at_challenge = recorder.entries().await.len();
+        // The code finishes it.
+        let signed_in = recorder
+            .call(
+                "auth.login_code",
+                json!({"challenge": challenge, "code": codes[0]}),
+                None,
+                peer,
+            )
+            .await;
+        let session = signed_in["result"]["token"]
+            .as_str()
+            .unwrap_or_else(|| panic!("signed in: {signed_in}"))
+            .to_owned();
+        assert_eq!(signed_in["result"]["user"]["username"], "guard");
+        let entries = recorder.entries().await;
+        let dump = recorder.dump().await;
+        recorder.done().await;
+
+        assert_eq!(at_challenge, before + 1, "nothing at the challenge");
+        let new = &entries[before..];
+        assert_eq!(
+            summary(new),
+            [
+                row("root", "sign_in_ok", "root", "ok"),
+                row("guard", "sign_in_ok", "guard", "ok"),
+            ]
+        );
+        assert_eq!(new[0].details, "");
+        assert_eq!(details_of(&new[1]), json!({"second_step": true}));
+        assert_eq!(new[1].source, "192.0.2.10");
+        for secret in [
+            challenge.as_str(),
+            codes[0].as_str(),
+            codes[0].replace('-', "").as_str(),
+            base32.as_str(),
+            session.as_str(),
+            token.as_str(),
+            root.as_str(),
+            "guard-password-1",
+        ] {
+            assert!(!dump.contains(secret), "{secret} in the audit log: {dump}");
+        }
+    }
+
+    /// A refused code is a failed sign-in of the user the challenge was
+    /// for, with the reason; a challenge given up on is no sign-in at all.
+    #[tokio::test]
+    async fn a_refused_or_abandoned_code_step_is_no_sign_in() {
+        let recorder = Recorder::in_own_dir("two-step-refused", accounts_on());
+        let token = recorder.sign_in("guard", "guard-password-1").await;
+        let (_, codes) = recorder.enrol(&token, "guard-password-1").await;
+        let before = recorder.entries().await.len();
+        // A recovery code that was never given.
+        let wrong = "AAAAAAAAAAAAAAAA";
+        let code_step = |challenge: &str, code: &str| {
+            recorder.call(
+                "auth.login_code",
+                json!({"challenge": challenge, "code": code}),
+                None,
+                None,
+            )
+        };
+
+        // A client that cannot ask for the code: the right password, but
+        // no session.
+        let old = recorder
+            .call(
+                "auth.login",
+                json!({"username": "guard", "password": "guard-password-1"}),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(
+            old["error"]["code"],
+            crate::ipc::accounts_handler::TWO_STEP_REQUIRED
+        );
+        // Abandoned after the password: nothing.
+        recorder.challenge("guard", "guard-password-1", None).await;
+        // Three wrong codes end a challenge; the right one is then too late.
+        let first = recorder.challenge("guard", "guard-password-1", None).await;
+        for _ in 0..3 {
+            let refused = code_step(&first, wrong).await;
+            assert!(refused["error"].is_object(), "{refused}");
+        }
+        let late = code_step(&first, &codes[0]).await;
+        assert!(late["error"].is_object(), "{late}");
+        // Five wrong passwords or codes lock the name out, right code or not.
+        let second = recorder.challenge("guard", "guard-password-1", None).await;
+        for _ in 0..2 {
+            code_step(&second, wrong).await;
+        }
+        let locked = code_step(&second, &codes[0]).await;
+        assert!(
+            locked["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with(crate::accounts::LOCKED_OUT_PREFIX),
+            "{locked}"
+        );
+        code_step("not-a-challenge", "123456").await;
+        let missing = recorder
+            .call("auth.login_code", json!({"challenge": second}), None, None)
+            .await;
+        assert!(missing["error"].is_object(), "{missing}");
+        let entries = recorder.entries().await;
+
+        // With sign-in off there is nothing to sign in to: not recorded.
+        let root = recorder.sign_in("root", "root-password-1").await;
+        recorder
+            .call(
+                "accounts.set_enabled",
+                json!({"enabled": false}),
+                Some(&root),
+                None,
+            )
+            .await;
+        let off = recorder.entries().await.len();
+        let answer = code_step(&second, &codes[1]).await;
+        assert!(answer["error"].is_object(), "{answer}");
+        let still = recorder.entries().await.len();
+        let dump = recorder.dump().await;
+        recorder.done().await;
+
+        let new = &entries[before..];
+        let failed = |target: &str| row("unknown", "sign_in_failed", target, "failed");
+        assert_eq!(
+            summary(new),
+            [
+                failed("guard"),
+                failed("guard"),
+                failed("guard"),
+                failed("guard"),
+                failed("[unknown]"),
+                failed("guard"),
+                failed("guard"),
+                failed("guard"),
+                failed("[unknown]"),
+                failed("guard"),
+            ]
+        );
+        let reasons: Vec<Value> = new.iter().map(details_of).collect();
+        let code_step_failed = |reason: &str| json!({"reason": reason, "second_step": true});
+        assert_eq!(
+            reasons,
+            [
+                json!({"reason": "second_step_not_supported"}),
+                code_step_failed("wrong_code"),
+                code_step_failed("wrong_code"),
+                code_step_failed("wrong_code"),
+                code_step_failed("challenge_invalid"),
+                code_step_failed("wrong_code"),
+                code_step_failed("wrong_code"),
+                code_step_failed("locked_out"),
+                code_step_failed("challenge_invalid"),
+                code_step_failed("invalid_request"),
+            ]
+        );
+        assert_eq!(still, off, "nothing recorded with sign-in off");
+        for secret in [
+            first.as_str(),
+            second.as_str(),
+            wrong,
+            codes[0].as_str(),
+            codes[0].replace('-', "").as_str(),
+            codes[1].as_str(),
+            "guard-password-1",
+        ] {
+            assert!(!dump.contains(secret), "{secret} in the audit log: {dump}");
         }
     }
 

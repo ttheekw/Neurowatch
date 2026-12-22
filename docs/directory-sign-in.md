@@ -163,6 +163,13 @@ with `"method": "ldap"` and the reason, for example `wrong_password`,
 settings changed, never their values or the password), **User changed** when a
 re-check changes someone's role, and **Directory session ended**.
 
+For a user with two-step sign-in, the sign-in is recorded when the code is
+checked, not at the password: **Signed in** with `"second_step": true`, or
+**Sign-in failed** with the reason (`wrong_code`, `challenge_invalid` for a
+code that came too late or after the sign-in ended, `locked_out`…). A password
+whose code never comes leaves no entry. An older app that cannot ask for the
+code is refused with `second_step_not_supported`.
+
 ## Troubleshooting
 
 - **"…is not signed by a trusted certificate authority"**: choose the

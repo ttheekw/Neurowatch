@@ -433,19 +433,17 @@ impl Sso {
             .ok_or_else(|| "Could not start the sign-in".to_owned())?;
         let trusted = st.config.accounts.oidc.trust_provider_mfa && provider_mfa;
         // NeuroWatch's own second step, unless the provider's is trusted
-        // and the ID token shows one.
+        // and the ID token shows one. Not signed in yet, so no entry:
+        // `auth.login_code` records the outcome, with these details.
         if user.two_step.is_some() && !trusted {
             let challenge = st
                 .sessions
-                .start_oidc_challenge(user)
+                .start_oidc_challenge(
+                    user,
+                    json!({"method": "oidc", "provider_mfa": provider_mfa}),
+                )
                 .ok_or_else(|| "Could not start the sign-in".to_owned())?;
             tracing::info!(username = %name, "Single sign-on passed; waiting for the two-step code");
-            audit_ok(
-                &audit,
-                caller,
-                &name,
-                json!({"method": "oidc", "second_step": true, "provider_mfa": provider_mfa}),
-            );
             return Ok(json!({"two_step": {
                 "challenge": challenge,
                 "expires_in": accounts::CHALLENGE_TTL.as_secs(),
