@@ -51,6 +51,7 @@ from neurowatch.ipc.sync_client import SyncIpcClient
 from neurowatch.models import detection_tuning as tuning
 from neurowatch.models.camera import CameraConfig
 from neurowatch.models.detection_tuning import KindChoice, Limits, Sample
+from neurowatch.models.event_images import box_on_picture
 from neurowatch.models.events import Event, full_time_text, when_text
 from neurowatch.theme import (
     active_colors,
@@ -207,12 +208,18 @@ class TuningDelegate(QStyledItemDelegate):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(c.surface_sunken))
             painter.drawRoundedRect(frame, 6, 6)
-            # The whole picture, so the box lands where it was.
+            # Unclipped, so the box lands where it was.
             scale = min(frame.width() / pixmap.width(), frame.height() / pixmap.height())
             shown = QRectF(0, 0, pixmap.width() * scale, pixmap.height() * scale)
             shown.moveCenter(frame.center())
             painter.drawPixmap(shown, pixmap, QRectF(pixmap.rect()))
-            bbox = sample.event.bbox
+            # Where the box is on this picture, which may be cropped to the
+            # object or have the box drawn on it already.
+            bbox = box_on_picture(
+                sample.event.bbox,
+                self._loader.note(sample.event.id),
+                (pixmap.width(), pixmap.height()),
+            )
             if bbox is not None:
                 box = QRectF(
                     shown.left() + bbox[0] * shown.width(),

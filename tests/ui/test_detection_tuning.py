@@ -9,10 +9,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from PySide6.QtCore import QRect, QRectF, Qt
+from PySide6.QtGui import QPainter, QPixmap
+from PySide6.QtWidgets import QStyleOptionViewItem
 
+from neurowatch.dialogs.detection_tuning_dialog import PICTURE, TILE
 from neurowatch.models import detection_tuning as tuning
 from neurowatch.models.camera import CameraConfig
 from neurowatch.models.detection_tuning import Limits, Sample
+from neurowatch.models.event_images import PictureNote
 from neurowatch.models.events import Event
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -578,3 +583,49 @@ def test_the_events_tab_opens_the_helper_and_plays_the_chosen_event(qtbot, monke
     assert len(opened) == 1 and opened[0].camera.currentData() == "usb-1"
     start = _raw(7)["start_ms"]
     assert played == [("usb-1", start - events_view.PLAY_LEAD_MS)]
+
+
+@pytest.mark.parametrize(
+    ("note", "drawn"),
+    [
+        # Cropped to the right half: the box is where the object is in the crop.
+        (PictureNote(region=(0.5, 0.0, 0.5, 1.0)), (0.5, 0.2, 0.4, 0.4)),
+        # Drawn in the picture already: not a second time.
+        (PictureNote(boxed=True), None),
+        # An older recorder's picture: the whole camera picture.
+        (None, (0.75, 0.2, 0.2, 0.4)),
+    ],
+)
+def test_a_tiles_box_fits_a_cropped_or_already_boxed_picture(qtbot, monkeypatch, note, drawn):
+    dialog, started, _requested = _dialog(qtbot, monkeypatch)
+    _load(dialog, started, [_raw(1, 0.8, [0.75, 0.2, 0.2, 0.4])])
+    picture = QPixmap(640, 360)
+    picture.fill(Qt.GlobalColor.black)
+    monkeypatch.setattr(dialog._images, "thumbnail", lambda *_a, **_k: picture)
+    monkeypatch.setattr(dialog._images, "note", lambda _id: note)
+    boxes: list[QRectF] = []
+
+    class Painter(QPainter):
+        def drawRect(self, rect):  # noqa: N802
+            boxes.append(QRectF(rect))
+
+    option = QStyleOptionViewItem()
+    option.rect = QRect(0, 0, TILE.width(), TILE.height())
+    canvas = QPixmap(TILE)
+    painter = Painter(canvas)
+    dialog.delegate.paint(painter, option, dialog.model.index(0))
+    painter.end()
+    if drawn is None:
+        assert boxes == []
+        return
+    frame = QRectF(8, 8, PICTURE.width(), PICTURE.height())
+    scale = min(frame.width() / 640, frame.height() / 360)
+    shown = QRectF(0, 0, 640 * scale, 360 * scale)
+    shown.moveCenter(frame.center())
+    (box,) = boxes
+    assert (
+        (box.left() - shown.left()) / shown.width(),
+        (box.top() - shown.top()) / shown.height(),
+        box.width() / shown.width(),
+        box.height() / shown.height(),
+    ) == pytest.approx(drawn)
