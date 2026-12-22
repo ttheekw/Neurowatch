@@ -23,7 +23,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QThread, Signal
+from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QThread, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
@@ -35,6 +35,7 @@ from neurowatch.models.camera import connection_status
 from neurowatch.models.plugins import offline_plugin_names
 from neurowatch.models.video_decoder import DRIVER_MISSING_TITLE, acceleration_notice
 from neurowatch.service import probe
+from neurowatch.service.background_portal import has_session_bus
 from neurowatch.service.failure import start_failure, with_reason
 from neurowatch.service.lock import InstanceLock
 from neurowatch.service.manager import ServiceController, process_alive
@@ -374,6 +375,8 @@ class _ServiceAction(Worker):
 class TrayApp(QObject):
     """The tray icon, its menu, and the status it shows."""
 
+    _notify_native = Signal(object)
+
     def __init__(
         self,
         controller: ServiceController | None = None,
@@ -423,6 +426,9 @@ class TrayApp(QObject):
         self._alerts = alerts or AlertFeedWorker()
         self._alerts.alert.connect(self.show_alert)
         self._last_alert: dict = {}
+        self._native_clicks = False
+        self._notification_thread: QThread | None = None
+        self._native_notifications: QObject | None = None
         self.icon.messageClicked.connect(self._open_alert)
         self.show_status(self._status, checking=True)
         if ensure_service:
@@ -449,20 +455,72 @@ class TrayApp(QObject):
         self._alerts.wait(3000)
         if self._action is not None:
             self._action.wait(5000)
+        if self._notification_thread is not None:
+            self._notification_thread.quit()
+            self._notification_thread.wait()
         self.icon.hide()
 
     def show_alert(self, alert: dict) -> None:
         """A desktop alert from the recorder, as a system notification."""
+        if self._notification_thread is None:
+            self._start_native_notifications()
+        if self._notification_thread is not None:
+            self._notify_native.emit(alert)
+        else:
+            self._show_tray_alert(alert)
+
+    def _start_native_notifications(self) -> None:
+        if not sys.platform.startswith("linux") or not has_session_bus():
+            return
+        try:
+            from neurowatch.desktop_notifications import LinuxNotifications
+        except (ImportError, OSError):
+            return  # QtDBus is optional on desktops without a notification bus.
+        thread = QThread(self)
+        notifications = LinuxNotifications()
+        notifications.moveToThread(thread)
+        self._notify_native.connect(notifications.show_alert)
+        notifications.opened.connect(self._open_notification)
+        notifications.sending.connect(self._native_notification_sending)
+        notifications.unavailable.connect(self._native_notification_failed)
+        thread.finished.connect(notifications.deleteLater)
+        self._native_notifications = notifications
+        self._notification_thread = thread
+        thread.start()
+
+    @Slot()
+    def _native_notification_sending(self) -> None:
+        self._native_clicks = True
+        self._last_alert = {}
+
+    @Slot(object, bool)
+    def _native_notification_failed(self, alert: dict, qt_clicks: bool) -> None:
+        self._native_clicks = not qt_clicks
+        self._show_tray_alert(alert)
+
+    @Slot(object)
+    def _show_tray_alert(self, alert: dict) -> None:
         self._last_alert = alert
+        icon = (
+            QSystemTrayIcon.MessageIcon.Warning
+            if alert.get("warning")
+            else QSystemTrayIcon.MessageIcon.Information
+        )
         self.icon.showMessage(
             str(alert.get("title") or "NeuroWatch alert"),
             notification_body(str(alert.get("message") or "")),
-            QSystemTrayIcon.MessageIcon.Information,
+            icon,
             10_000,
         )
 
     def _open_alert(self) -> None:
+        if self._native_clicks:
+            return
         alert, self._last_alert = self._last_alert, {}
+        self._open_notification(alert)
+
+    @Slot(object)
+    def _open_notification(self, alert: dict) -> None:
         if not open_alert_clip(alert):
             self._launch_ui()
 
@@ -553,11 +611,14 @@ class TrayApp(QObject):
             self._action = None
         if not ok:
             logger.warning("Service %s did not complete", action)
-            self._last_alert = {}
-            self.icon.showMessage(
-                "NeuroWatch",
-                with_reason(f"The service did not {action}. Log: {log_path('service')}"),
-                QSystemTrayIcon.MessageIcon.Warning,
+            self.show_alert(
+                {
+                    "title": "NeuroWatch",
+                    "message": with_reason(
+                        f"The service did not {action}. Log: {log_path('service')}"
+                    ),
+                    "warning": True,
+                }
             )
         self.show_status(self._status)
         self._worker.refresh_now()

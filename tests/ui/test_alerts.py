@@ -100,6 +100,9 @@ def test_toasts_stack_three_newest_first_and_open_on_click(qtbot):
         qtbot.mouseClick(first, Qt.MouseButton.LeftButton, pos=QPoint(20, 40))
     assert opened.args[0]["title"] == "Alert 3"
     assert len(toasts.shown) == 2
+    with qtbot.waitSignal(toasts.opened) as opened:
+        qtbot.mouseClick(toasts.shown[-1], Qt.MouseButton.LeftButton, pos=QPoint(20, 40))
+    assert opened.args[0]["title"] == "Alert 1"
 
 
 def test_rule_editor_reads_cameras_hours_channels_and_quiet_time(qtbot):
@@ -216,4 +219,11 @@ def test_notification_opens_only_a_local_mp4(tmp_path, monkeypatch):
     assert opened[0].toLocalFile() == str(clip)
     assert not open_alert_clip({"clip_path": "https://example.com/event.mp4"})
     assert not open_alert_clip({"clip_path": str(tmp_path / "missing.mp4")})
+    monkeypatch.chdir(tmp_path)
+    assert not open_alert_clip({"clip_path": "event.mp4"})
+    other = tmp_path / "event.txt"
+    other.write_bytes(b"not a clip")
+    assert not open_alert_clip({"clip_path": str(other)})
+    assert not open_alert_clip({"clip_path": 123})
     assert not open_alert_clip({})
+    assert len(opened) == 1

@@ -27,6 +27,38 @@ also result in the normal alert. Up to 16 events can wait for clips at once.
 | Telegram | A second message with the MP4 as a document | 49 MB |
 | Webhook | Base64 MP4 in the optional `clip_mp4_b64` JSON field, beside `picture_jpeg_b64` | 8 MB before base64 encoding |
 
+On Linux desktops that provide the freedesktop notification service with
+action support, clicking a system notification opens the clip for that
+particular alert, even when several notifications are still visible. The
+tray requests the default action and associates the service's notification
+ID with the alert until the notification is clicked or closed. It keeps up
+to 128 such associations in memory while running. Older or expired
+notifications with no matching association are ignored.
+
+On Windows, or on Linux when the notification service does not support
+actions, is inaccessible (for example in some sandboxes), or fails, the
+tray uses Qt's system-tray notifications. Qt's `messageClicked()` signal
+carries no notification ID. A click therefore opens the clip of the most
+recent alert shown through this fallback, if it has one. Windows tray
+balloon callbacks (`NIN_BALLOONUSERCLICK`) identify only the tray icon.
+Native Windows app notifications can carry activation arguments. Using
+them would require a WinRT or Windows App SDK notification integration,
+including application identity and activation handling for the installed
+and portable apps. The installer's shortcut application ID alone does
+not provide these callbacks. The existing tray uses Qt in both builds.
+
+Some Linux services broadcast click signals to all listeners, including
+Qt's tray backend. While native notifications may still be visible, Qt
+clicks are ignored to avoid opening an unrelated clip when native and
+fallback notifications coexist. The fallback messages are still displayed,
+and individually tracked clicks still work. Subsequent fallback messages
+can use Qt clicks once the native notifications have all closed and none
+were evicted from the tracking limit, or the notification service restarts.
+
+In-app alert cards also open the clip for the particular card clicked. If
+the associated clip is missing or cannot be opened, a tray click opens
+NeuroWatch and an in-app click opens the Events tab.
+
 ntfy's [default attachment limit](https://docs.ntfy.sh/publish/#attachments)
 is 15 MB, and the [Telegram Bot API](https://core.telegram.org/bots/api#senddocument)
 accepts 50 MB files. The recorder uses decimal MB and leaves room for Telegram's
