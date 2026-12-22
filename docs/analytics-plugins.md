@@ -38,8 +38,9 @@ The desktop Plugins page (administrators only) shows NeuroWatch Motion (`nw.moti
 cards above **Add Plugin…** while the recorder has no plugins, else as a compact row, one line per
 plugin, at the top of the list. The buttons are **Install and Enable** (nothing installed),
 **Enable** (a copy installed but not added or not approved), and for a copy NeuroWatch installed
-**Check for Update** / **Update to X**, **Reinstall** (its program no longer matches what NeuroWatch
-installed) and **Uninstall…**. Admin RPC: `plugins.official.list`, `plugins.official.run {plugin,
+**Check for Update** / **Update to X** and **Uninstall…** (on Windows, while its program matches
+NeuroWatch's receipt). On Linux, **Reinstall** appears if its program no longer matches what
+NeuroWatch installed. Admin RPC: `plugins.official.list`, `plugins.official.run {plugin,
 action: enable|install|update|uninstall}` → `{job}`, `plugins.official.job`, `plugins.official.cancel`
 and `plugins.official.check_update`. The recorder runs one such job at a time; each install, update
 and uninstall is written to the audit log as the user who started it. Through NeuroWatch Cloud the
@@ -62,11 +63,11 @@ id, keeping its bindings) and approves its key **only when every check passes**,
    user: the Linux package's `/opt/nw-motion|nw-detect/bin/…` (root-owned, not writable by others),
    or NeuroWatch's own copy while its program still matches the SHA-256 NeuroWatch recorded when it
    installed it (Linux under `~/.local/share/neurowatch/plugins`, Windows under
-   `%LOCALAPPDATA%\Programs\NeuroWatch Motion|NeuroWatch Detect`). A copy the plugin's own Windows
-   installer put in that folder, or one changed since NeuroWatch installed it, is not approved
-   automatically: the folder is writable by the user, so its place says nothing about the program
-   in it. It is added and waits for an administrator, with the reason (NeuroWatch has no record of
-   installing it, or the program is not the copy NeuroWatch installed);
+   `%LOCALAPPDATA%\Programs\NeuroWatch Motion|NeuroWatch Detect`). A copy you installed separately
+   with the plugin's own Windows installer, or one changed since NeuroWatch installed it, is not
+   approved automatically: the folder is writable by the user, so its place says nothing about the
+   program in it. It is added and waits for an administrator, with the reason (NeuroWatch has no
+   record of installing it, or the program is not the copy NeuroWatch installed);
 4. it asks for no permission beyond the ones that plugin needs (`video`, `events`, `overlays`,
    `decoded_frames`, and for Motion `web_ui`).
 
@@ -117,8 +118,8 @@ Where NeuroWatch installs them:
   apps. The file is hashed again through a handle that stops it being changed until it runs; Windows
   refusing to run it (antivirus, Smart App Control, policy) is reported as such. NeuroWatch keeps a
   receipt with the installed program's SHA-256 in `%LOCALAPPDATA%\NeuroWatch\plugins\<program>\`; a
-  copy installed outside NeuroWatch (no matching receipt) is updated and removed with its own
-  installer, and an administrator approves it on its page.
+  copy NeuroWatch cannot confirm as the one it installed (no matching receipt) is updated and
+  removed with the plugin's own installer, and an administrator approves it on its page.
 
 **Uninstall** removes only NeuroWatch's own copy (Linux: stops and disables its unit, removes the
 unit and the plugin's folder; Windows: runs the installer's own uninstaller silently), then removes

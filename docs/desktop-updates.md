@@ -81,9 +81,10 @@ and the portal cannot start any of them.
   a program run by the same user that is the Linux package's copy or the copy
   NeuroWatch installed, unchanged since, and no permission beyond what that
   plugin needs). Otherwise it is added and waits for an administrator to approve
-  it, with the reason. On Windows that includes a copy installed with the
-  plugin's own installer: its folder belongs to the user, so only NeuroWatch's
-  record of its own install vouches for the program in it.
+  it, with the reason. On Windows that includes a copy you installed with the
+  plugin's own installer or one changed since NeuroWatch installed it. Its
+  folder belongs to the user, so only NeuroWatch's record of its own install
+  vouches for the program in it.
 - **Uninstalling NeuroWatch** leaves plugins installed and running. Choose
   **Uninstall…** on the Plugins page first, or remove them afterwards (Windows:
   installed apps; Linux: see [Analytics plugins](analytics-plugins.md#one-click-setup-of-neurowatch-motion-and-neurowatch-detect)).

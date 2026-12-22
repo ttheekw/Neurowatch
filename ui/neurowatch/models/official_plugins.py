@@ -113,17 +113,17 @@ ERROR_TEXT = {
 }
 GENERIC_ERROR = "Something went wrong. Try again."
 
-#: Where an installed copy came from.
+#: Where an installed copy is or came from.
 SOURCE_TEXT = {
     "linux_package": "Installed by its Linux package",
-    "windows_installer": "Installed with its own installer",
+    "windows_installer": "In the Windows install folder",
     "recorder_managed": "Installed by NeuroWatch",
 }
 
-#: Where an installed copy came from, in a few words (the compact row).
+#: Where an installed copy is or came from, in a few words (the compact row).
 SOURCE_BRIEF = {
     "linux_package": "Linux package",
-    "windows_installer": "Windows installer",
+    "windows_installer": "Windows install folder",
     "recorder_managed": "Installed by NeuroWatch",
 }
 
@@ -497,7 +497,7 @@ def _detail(plugin: OfficialPlugin) -> str:
 
 
 def _brief(plugin: OfficialPlugin) -> str:
-    """The copy's version and where it came from, for the compact row."""
+    """The copy's version and installation label, for the compact row."""
     if plugin.state == "other_computer":
         return "Managed on another computer"
     parts: list[str] = []

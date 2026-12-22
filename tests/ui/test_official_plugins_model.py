@@ -105,7 +105,7 @@ def test_not_installed_offers_install_and_enable() -> None:
     ("source", "words", "upkeep"),
     [
         ("linux_package", "Installed by its Linux package", "package manager"),
-        ("windows_installer", "Installed with its own installer", "its own installer"),
+        ("windows_installer", "In the Windows install folder", "its own installer"),
     ],
 )
 def test_an_installed_copy_offers_enable_and_says_who_updates_it(
@@ -135,6 +135,8 @@ def test_only_the_package_copy_is_said_to_be_approved_once_its_checks_pass() -> 
     assert "cannot confirm this is the copy it installed" in windows.detail
     assert "approve it yourself on its page" in windows.detail
     assert "did not install" not in windows.detail
+    assert windows.detail.startswith("In the Windows install folder.")
+    assert "Installed with its own installer" not in windows.detail
     assert keys(windows) == [("enable", "Enable")]
 
 
@@ -162,7 +164,7 @@ def test_a_windows_installer_copy_waiting_for_approval_asks_for_it() -> None:
     assert "cannot confirm this is the copy it installed" in card.detail
     assert "approve it yourself on its page" in card.detail
     assert "did not install" not in card.detail
-    assert "its own installer" in card.detail
+    assert "Update it with its own installer." in card.detail
     assert keys(card) == [("enable", "Enable")]
     # NeuroWatch's own copy in that folder is listed as NeuroWatch's.
     managed = card_for(
@@ -310,7 +312,7 @@ def test_an_unsupported_computer_says_why_and_offers_nothing() -> None:
         ),
         (
             {"state": "installed", "installed": {"source": "windows_installer", "path": "C:/x"}},
-            "Windows installer",
+            "Windows install folder",
         ),
         ({"state": "added_pending", "running": True}, ""),
         ({"state": "other_computer", "managed": MANAGED}, "Managed on another computer"),
