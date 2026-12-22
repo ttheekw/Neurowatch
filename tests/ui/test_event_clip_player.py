@@ -265,6 +265,37 @@ def test_hiding_the_player_closes_its_session(qtbot):
     )
 
 
+def test_a_player_hidden_while_loading_opens_nothing_until_play(qtbot):
+    recorder = _Recorder([{"start_ms": T0 - 600_000, "end_ms": T0 + 600_000}])
+    player = _player(qtbot, recorder)
+    player.show()
+    player.set_event(Event(1, "motion", "gate", T0, T0 + 5000))
+    player.hide()
+    qtbot.waitUntil(lambda: player.clip is not None)
+    assert recorder.methods() == ["playback.get_timeline"]
+    player.show()
+    player.toggle()
+    assert recorder.methods() == ["playback.get_timeline", "playback.open"]
+
+
+def test_footage_that_runs_out_just_before_the_end_ends_the_clip(qtbot, monkeypatch):
+    monkeypatch.setattr("neurowatch.widgets.event_clip_player.LAST_PICTURE_MS", 300)
+    recorder = _Recorder([{"start_ms": T0 - 600_000, "end_ms": T0 + 45_000}])
+    player = _player(qtbot, recorder)
+    player.set_event(Event(1, "motion", "gate", T0, T0 + 5000))
+    _load(qtbot, player)
+    # A stall in the middle of the clip is not its end.
+    recorder.frames[0].picture(T0 + 10_000)
+    qtbot.wait(900)
+    assert player.playing and not player.ended
+    # The last picture comes 40 ms before the end, and no other follows.
+    recorder.frames[0].picture(T0 + 44_960)
+    qtbot.waitUntil(lambda: player.ended)
+    assert not player.playing
+    player.toggle()
+    assert ("playback.seek", {"session_id": "s1", "ts_ms": T0 - 3000}) in recorder.calls
+
+
 def test_event_rows_show_the_length_of_their_clip(qtbot):
     from neurowatch.widgets.event_list import EventListModel
 

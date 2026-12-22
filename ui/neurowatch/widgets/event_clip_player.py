@@ -64,6 +64,11 @@ SELECT_DELAY_MS = 250
 PLAYER_FPS = 12.0
 #: How often the shown position is updated.
 TICK_MS = 250
+#: Footage can run out a little before the clip's end (its last picture, or a
+#: recording still being written): with no new picture for this long, this
+#: close to the end, the clip has ended.
+LAST_PICTURE_MS = 3000
+NEAR_END_MS = 10_000
 #: Status polls that may fail in a row before a download is given up on.
 MAX_POLL_FAILURES = 5
 
@@ -177,6 +182,7 @@ class EventClipPlayer(QWidget):
         self._seeking = False
         self._since = QElapsedTimer()
         self._since_position = 0
+        self._pictured = QElapsedTimer()
         self._job: clip_export.ExportJob | None = None
         self._starting_job = False
         self._polling = False
@@ -384,7 +390,9 @@ class EventClipPlayer(QWidget):
         self._set_status(". ".join(notes) + "." if notes else "", "warning" if notes else "muted")
         self._play.setEnabled(True)
         self._download.setEnabled(not self.download_running())
-        self._open(clip.bounds[0])
+        # Hidden meanwhile (another tab): nothing decodes; Play opens it later.
+        if self.isVisible():
+            self._open(clip.bounds[0])
 
     # ------------------------------------------------------------------
     # Playing
@@ -478,6 +486,8 @@ class EventClipPlayer(QWidget):
             if clip is not None and at_ms >= clip.bounds[1]:
                 return
             self._seeking = False
+        if not self._framed or at_ms != self._position:
+            self._pictured.restart()
         self._framed = True
         self._position = at_ms
         self._check_end()
@@ -486,7 +496,18 @@ class EventClipPlayer(QWidget):
         if self._playing and not self._framed:
             self._position = self._since_position + self._since.elapsed()
             self._check_end()
+        elif self._playing and self._ran_out():
+            self._pause(ended=True)
         self._show_position()
+
+    def _ran_out(self) -> bool:
+        clip = self._clip
+        return (
+            clip is not None
+            and self._position is not None
+            and clip.bounds[1] - self._position <= NEAR_END_MS
+            and self._pictured.elapsed() >= LAST_PICTURE_MS
+        )
 
     def _check_end(self) -> None:
         clip = self._clip
