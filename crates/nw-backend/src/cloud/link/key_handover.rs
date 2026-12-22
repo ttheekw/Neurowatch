@@ -17,11 +17,34 @@
 //!    token that only this user (and administrators) can read. The recorder
 //!    reads and deletes it and answers with an HMAC of it, so the app knows it
 //!    talks to a process of its own account before it decrypts anything.
+//!    A recorder that cannot check a key yet (no saved public key, see
+//!    below) refuses here, so the app decrypts nothing for it, unless the
+//!    app adds `"saves_public_key": true` (see below).
 //! 3. `{"step": "key", "id", "node_id", "key_file_sha256", "seed", "proof"}`:
 //!    the client's HMAC over every field shows the same; the recorder then
 //!    checks that its link is still saved under that node id (empty when no
-//!    link is saved, on both sides) and that the key file on disk is the one
-//!    the app decrypted, and opens the node with the key, in memory only.
+//!    link is saved, on both sides), that the key file on disk is the one
+//!    the app decrypted, and that the key's public half is the one saved in
+//!    `node.pub` ([`super::identity`]), and opens the node with the key, in
+//!    memory only.
+//!
+//! The proofs only show that the caller runs as this user, as any program of
+//! theirs does; the public key shows that the key is this recorder's own.
+//! It was saved by a recorder that opened `node.key` itself, or by the app
+//! from the key it decrypted from `node.key` itself (never from a key
+//! handed to the recorder), so a wrong key is refused before anything
+//! starts, and the recorder goes on waiting for the right one.
+//!
+//! A key file only ever opened by an older version has no saved public key.
+//! With Record from boot every start of the recorder runs the startup task,
+//! so such a recorder may never open its key file itself. The app of this
+//! version then saves it: when `node.pub` does not exist, it says so at
+//! `prove` (`"saves_public_key": true`), and once the recorder's proof is
+//! verified and it has decrypted the key, it creates `node.pub` from that
+//! key's public half (never replacing a file that is there) before it sends
+//! the key. The recorder takes nothing on trust: `key` checks the key
+//! against `node.pub` as always, and refuses when it is still missing or
+//! cannot be read. An older app does not say so and is refused at `prove`.
 //!
 //! The handover writes the key nowhere and logs no secret. A recorder that
 //! has its key (or got it) ignores it. It only opens the recorder's own key:
@@ -35,14 +58,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use hmac::{Hmac, Mac};
 use nw_core::ipc::RpcError;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use super::{saved_link, validate_private_file};
+use super::{identity, saved_link, validate_private_file};
 
 /// The IPC method (served only on the protected transport).
 pub const METHOD: &str = "cloud.key_handover";
@@ -71,7 +94,14 @@ struct State {
     pending: VecDeque<Challenge>,
     /// The key was accepted, or the recorder is stopping: nothing more.
     done: bool,
+    /// Why no key can be checked (no saved public key) was logged; the app
+    /// asks every half minute, so it is said once.
+    told_unchecked: bool,
 }
+
+/// Why a recorder without a saved public key takes no key.
+const UNCHECKED: &str = "this recorder cannot check a handed-over key yet: no public half of \
+     its key is saved";
 
 /// The waiting cloud's side of the handover (see the module docs).
 pub struct KeyHandover {
@@ -114,6 +144,35 @@ impl KeyHandover {
         !state.done && saved_link(&self.cloud_dir).is_some()
     }
 
+    /// The public key this recorder's own key has, read from disk now: a
+    /// handed-over key must have it. Without one, no key is taken.
+    fn trusted_key(&self, state: &mut State) -> Result<VerifyingKey, RpcError> {
+        match identity::read(&self.cloud_dir) {
+            Ok(Some(key)) => Ok(key),
+            Ok(None) => {
+                if !std::mem::replace(&mut state.told_unchecked, true) {
+                    tracing::warn!(
+                        "NeuroWatch Cloud waits for its key, but its key's public half is not \
+                         saved, so a key the app hands over cannot be checked. The app of this \
+                         version saves it when it hands the key over; the recorder saves it \
+                         when it opens its key file itself (started after sign-in with Record \
+                         from boot off, or with \"Also connect to NeuroWatch Cloud before \
+                         sign-in\" on)"
+                    );
+                } else {
+                    tracing::debug!("Cloud key handover refused: no saved public key");
+                }
+                Err(RpcError::invalid_params(UNCHECKED))
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Cloud key handover: the saved public key could not be read");
+                Err(refused(
+                    "this recorder's saved public key could not be read",
+                ))
+            }
+        }
+    }
+
     pub fn dispatch(&self, params: &Value) -> Result<Value, RpcError> {
         let params = params
             .as_object()
@@ -126,7 +185,7 @@ impl KeyHandover {
                 Ok(json!({"needed": self.needed(&state)}))
             }
             Some("prove") => {
-                only(params, &["step", "id"])?;
+                only(params, &["step", "id", "saves_public_key"])?;
                 self.prove(params)
             }
             Some("key") => {
@@ -163,9 +222,28 @@ impl KeyHandover {
 
     fn prove(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
         let id = challenge_id(params)?;
+        let app_saves = match params.get("saves_public_key") {
+            None => false,
+            Some(Value::Bool(saves)) => *saves,
+            Some(_) => {
+                return Err(RpcError::invalid_params(
+                    "saves_public_key must be true or false",
+                ))
+            }
+        };
         let mut state = self.lock()?;
         if !self.needed(&state) {
             return Ok(json!({"needed": false}));
+        }
+        // A key that cannot be checked is not taken: refused before the app
+        // decrypts anything (the app removes its nonce file). Unless no
+        // public key is saved and the app says it saves it: from the key it
+        // decrypts from `node.key` itself, once this proof has shown it talks
+        // to its own account, and only where none is saved. `key` checks the
+        // key against what is saved then, as always.
+        let saved_by_the_app = app_saves && matches!(identity::read(&self.cloud_dir), Ok(None));
+        if !saved_by_the_app {
+            self.trusted_key(&mut state)?;
         }
         let dir = self.proof_dir.as_deref().ok_or_else(|| {
             RpcError::internal("this recorder has no private folder for the key handover")
@@ -232,10 +310,17 @@ impl KeyHandover {
                 return Err(refused("this recorder's key file could not be read"));
             }
         }
+        let trusted = self.trusted_key(&mut state)?;
         let seed = decode_hex32(&seed_hex)
             .ok_or_else(|| refused("the key must be 32 bytes in hexadecimal"))?;
         let key = SigningKey::from_bytes(&seed);
         drop(seed);
+        // The proofs and the digest only show the caller runs as this user;
+        // the public key shows the key is this recorder's own. Refused before
+        // anything starts: the cloud goes on waiting for the right key.
+        if key.verifying_key().as_bytes() != trusted.as_bytes() {
+            return Err(refused("the key is not this recorder's own key"));
+        }
         (self.launch)(Some(key)).map_err(|error| {
             tracing::warn!(%error, "Cloud key handover: NeuroWatch Cloud did not start");
             RpcError::internal(format!(
@@ -476,6 +561,9 @@ mod tests {
         // The key file as Unix stores it; on Windows it is the DPAPI blob,
         // which the digest covers just the same.
         private_write(&cloud_dir.join("node.key"), &SEED);
+        // Its public half, as the recorder saved it when it last opened the
+        // key file itself.
+        save_public_key(&cloud_dir, &SEED);
         write_state(&cloud_dir, "linked", NODE);
         let launched = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&launched);
@@ -500,6 +588,15 @@ mod tests {
         fixture_with(Ok(()))
     }
 
+    /// What a recorder that opened (or made) the key file with `seed` saves.
+    fn save_public_key(cloud_dir: &Path, seed: &[u8; 32]) {
+        identity::record(cloud_dir, &SigningKey::from_bytes(seed).verifying_key()).unwrap();
+    }
+
+    fn needed(f: &Fixture) -> bool {
+        f.handover.dispatch(&json!({"step": "query"})).unwrap()["needed"] == true
+    }
+
     fn sha256_hex(bytes: &[u8]) -> String {
         to_hex(&Sha256::digest(bytes))
     }
@@ -512,6 +609,20 @@ mod tests {
         );
         f.handover.dispatch(&json!({"step": "prove", "id": id}))
     }
+
+    /// `prove` from an app that saves the public key when none is saved.
+    fn prove_saving(f: &Fixture, id: &str, nonce: [u8; 32]) -> Result<Value, RpcError> {
+        private_write(
+            &f.proof_dir.join(format!("{FILE_PREFIX}{id}")),
+            to_hex(&nonce).as_bytes(),
+        );
+        f.handover
+            .dispatch(&json!({"step": "prove", "id": id, "saves_public_key": true}))
+    }
+
+    /// `node.pub` as the app writes it for `SEED`; the app's tests
+    /// (`tests/ui/cloud/test_key_handover.py`) check the same vector.
+    const APP_PUBLIC_KEY_FILE: &str = "GX9rI-FshTLGq8g4-s1ep4m-DHaykgM0A5v6iz02jWE\n";
 
     fn key_request(id: &str, nonce: [u8; 32], node_id: &str, digest: &str, seed: &[u8]) -> Value {
         let seed_hex = to_hex(seed);
@@ -551,17 +662,23 @@ mod tests {
 
         let key_file = fs::read(f.cloud_dir.join("node.key")).unwrap();
         let state_file = fs::read(f.cloud_dir.join("cloud-state.json")).unwrap();
+        let public_file = fs::read(f.cloud_dir.join(identity::FILE)).unwrap();
         let accepted = f
             .handover
             .dispatch(&key_request(ID, NONCE, NODE, &sha256_hex(&key_file), &SEED))
             .unwrap();
         assert_eq!(accepted, json!({"accepted": true}));
         assert_eq!(*f.launched.lock().unwrap(), vec![Some(SEED)]);
-        // Nothing on disk changed: the key stays in memory.
+        // Nothing on disk changed: the key stays in memory, and a handed-over
+        // key never saves its own public half.
         assert_eq!(fs::read(f.cloud_dir.join("node.key")).unwrap(), key_file);
         assert_eq!(
             fs::read(f.cloud_dir.join("cloud-state.json")).unwrap(),
             state_file
+        );
+        assert_eq!(
+            fs::read(f.cloud_dir.join(identity::FILE)).unwrap(),
+            public_file
         );
 
         // Has its key now: every later handover is ignored.
@@ -725,6 +842,292 @@ mod tests {
             .unwrap_err();
         assert!(message(short).contains("32 bytes"));
         assert!(f.launched.lock().unwrap().is_empty());
+    }
+
+    /// Another program of this user can read the nonce file and make valid
+    /// proofs, for this recorder's node id and key file: a key that is not
+    /// the recorder's own is still refused, before anything starts, and the
+    /// right key handed over afterwards is taken.
+    #[test]
+    fn a_key_that_is_not_the_recorders_own_is_refused_and_the_right_one_still_starts() {
+        const OTHER: [u8; 32] = [43u8; 32];
+        let digest = sha256_hex(&SEED);
+        for node_id in [NODE, ""] {
+            let f = fixture();
+            if node_id.is_empty() {
+                write_state(&f.cloud_dir, "unlinked", NODE);
+            }
+            for attempt in ["0123456789abcdef0123456789abcde0", ID] {
+                prove(&f, attempt, NONCE).unwrap();
+                let wrong = f
+                    .handover
+                    .dispatch(&key_request(attempt, NONCE, node_id, &digest, &OTHER))
+                    .unwrap_err();
+                assert!(
+                    message(wrong).contains("not this recorder's own key"),
+                    "{node_id:?}"
+                );
+                assert!(f.launched.lock().unwrap().is_empty(), "nothing started");
+                assert!(!f.handover.state.lock().unwrap().done);
+                assert!(needed(&f), "it still waits for its key");
+            }
+
+            prove(&f, ID, NONCE).unwrap();
+            let accepted = f
+                .handover
+                .dispatch(&key_request(ID, NONCE, node_id, &digest, &SEED))
+                .unwrap();
+            assert_eq!(accepted, json!({"accepted": true}), "{node_id:?}");
+            assert_eq!(*f.launched.lock().unwrap(), vec![Some(SEED)]);
+            assert!(!needed(&f));
+        }
+    }
+
+    /// A key file only ever opened by an older version has no saved public
+    /// key: no key can be checked, so none is taken, and the app is refused
+    /// before it decrypts anything. Once the recorder has opened its key file
+    /// itself (and saved the public key), a handover works.
+    #[test]
+    fn without_a_saved_public_key_no_key_is_taken() {
+        let f = fixture();
+        let digest = sha256_hex(&SEED);
+        fs::remove_file(f.cloud_dir.join(identity::FILE)).unwrap();
+        assert!(needed(&f), "it waits for its key all the same");
+        for _ in 0..2 {
+            let refused = prove(&f, ID, NONCE).unwrap_err();
+            assert!(message(refused).contains("cannot check"));
+            // Refused before the nonce was read: the app removes its file.
+            let nonce_file = f.proof_dir.join(format!("{FILE_PREFIX}{ID}"));
+            assert!(nonce_file.exists());
+            fs::remove_file(nonce_file).unwrap();
+        }
+        assert!(f.handover.state.lock().unwrap().told_unchecked);
+        let unproven = f
+            .handover
+            .dispatch(&key_request(ID, NONCE, NODE, &digest, &SEED))
+            .unwrap_err();
+        assert!(message(unproven).contains("no such key handover"));
+
+        // Saved between the proof and the key, then removed again: the key
+        // is refused all the same.
+        save_public_key(&f.cloud_dir, &SEED);
+        prove(&f, ID, NONCE).unwrap();
+        fs::remove_file(f.cloud_dir.join(identity::FILE)).unwrap();
+        let refused = f
+            .handover
+            .dispatch(&key_request(ID, NONCE, NODE, &digest, &SEED))
+            .unwrap_err();
+        assert!(message(refused).contains("cannot check"));
+        assert!(f.launched.lock().unwrap().is_empty());
+        assert!(needed(&f));
+
+        // The recorder opened its key file itself once: it is checked now.
+        save_public_key(&f.cloud_dir, &SEED);
+        prove(&f, ID, NONCE).unwrap();
+        let accepted = f
+            .handover
+            .dispatch(&key_request(ID, NONCE, NODE, &digest, &SEED))
+            .unwrap();
+        assert_eq!(accepted, json!({"accepted": true}));
+        assert_eq!(*f.launched.lock().unwrap(), vec![Some(SEED)]);
+    }
+
+    /// The app writes `node.pub` itself (from the key it decrypted) in the
+    /// recorder's format: the same bytes, checked the same way.
+    #[test]
+    fn a_public_key_saved_in_the_apps_format_is_checked_like_the_recorders_own() {
+        let f = fixture();
+        assert_eq!(
+            fs::read_to_string(f.cloud_dir.join(identity::FILE)).unwrap(),
+            APP_PUBLIC_KEY_FILE,
+            "the recorder writes what the app writes"
+        );
+        let digest = sha256_hex(&SEED);
+        for (seed, accepted) in [([43u8; 32], false), (SEED, true)] {
+            let f = fixture();
+            fs::remove_file(f.cloud_dir.join(identity::FILE)).unwrap();
+            private_write(
+                &f.cloud_dir.join(identity::FILE),
+                APP_PUBLIC_KEY_FILE.as_bytes(),
+            );
+            prove(&f, ID, NONCE).unwrap();
+            let answer = f
+                .handover
+                .dispatch(&key_request(ID, NONCE, NODE, &digest, &seed));
+            if accepted {
+                assert_eq!(answer.unwrap(), json!({"accepted": true}));
+                assert_eq!(*f.launched.lock().unwrap(), vec![Some(SEED)]);
+            } else {
+                let refused = answer.unwrap_err();
+                assert!(message(refused).contains("not this recorder's own key"));
+                assert!(f.launched.lock().unwrap().is_empty());
+                assert!(needed(&f));
+            }
+        }
+    }
+
+    /// Record from boot, key file from an older version: no public key is
+    /// saved. An older app is refused at `prove` as before; an app that says
+    /// it saves the public key gets the proof, and its key is checked
+    /// against what is saved when it arrives: nothing taken on trust.
+    #[test]
+    fn an_app_that_saves_the_public_key_gets_the_proof_and_its_key_is_still_checked() {
+        let f = fixture();
+        let digest = sha256_hex(&SEED);
+        let public_file = f.cloud_dir.join(identity::FILE);
+        fs::remove_file(&public_file).unwrap();
+
+        let older_app = prove(&f, ID, NONCE).unwrap_err();
+        assert!(message(older_app).contains("cannot check"));
+        fs::remove_file(f.proof_dir.join(format!("{FILE_PREFIX}{ID}"))).unwrap();
+
+        let proved = prove_saving(&f, ID, NONCE).unwrap();
+        assert_eq!(
+            proved["proof"].as_str(),
+            recorder_proof(&NONCE, ID).as_deref()
+        );
+        assert!(!public_file.exists(), "the recorder writes nothing");
+        // The app did not save it after all: refused, still waiting.
+        let unsaved = f
+            .handover
+            .dispatch(&key_request(ID, NONCE, NODE, &digest, &SEED))
+            .unwrap_err();
+        assert!(message(unsaved).contains("cannot check"));
+        assert!(f.launched.lock().unwrap().is_empty());
+        assert!(!f.handover.state.lock().unwrap().done);
+        assert!(needed(&f));
+
+        // Saved for another key than the one handed over: refused.
+        prove_saving(&f, ID, NONCE).unwrap();
+        save_public_key(&f.cloud_dir, &[43u8; 32]);
+        let other = f
+            .handover
+            .dispatch(&key_request(ID, NONCE, NODE, &digest, &SEED))
+            .unwrap_err();
+        assert!(message(other).contains("not this recorder's own key"));
+        assert!(f.launched.lock().unwrap().is_empty());
+        fs::remove_file(&public_file).unwrap();
+
+        // Saved by the app from the key it decrypted: taken.
+        prove_saving(&f, ID, NONCE).unwrap();
+        private_write(&public_file, APP_PUBLIC_KEY_FILE.as_bytes());
+        let accepted = f
+            .handover
+            .dispatch(&key_request(ID, NONCE, NODE, &digest, &SEED))
+            .unwrap();
+        assert_eq!(accepted, json!({"accepted": true}));
+        assert_eq!(*f.launched.lock().unwrap(), vec![Some(SEED)]);
+    }
+
+    /// Saying it saves the public key changes nothing where one is saved
+    /// (the app never replaces it), nor where it cannot be read.
+    #[test]
+    fn saving_the_public_key_is_offered_only_where_none_is_saved() {
+        let f = fixture();
+        let digest = sha256_hex(&SEED);
+        prove_saving(&f, ID, NONCE).unwrap();
+        let other = f
+            .handover
+            .dispatch(&key_request(ID, NONCE, NODE, &digest, &[43u8; 32]))
+            .unwrap_err();
+        assert!(message(other).contains("not this recorder's own key"));
+
+        private_write(&f.cloud_dir.join(identity::FILE), b"damaged");
+        let damaged = prove_saving(&f, ID, NONCE).unwrap_err();
+        assert!(message(damaged).contains("could not be read"));
+
+        fs::remove_file(f.cloud_dir.join(identity::FILE)).unwrap();
+        for (value, error) in [
+            (json!(false), "cannot check"),
+            (json!("yes"), "true or false"),
+        ] {
+            private_write(
+                &f.proof_dir.join(format!("{FILE_PREFIX}{ID}")),
+                to_hex(&NONCE).as_bytes(),
+            );
+            let refused = f
+                .handover
+                .dispatch(&json!({"step": "prove", "id": ID, "saves_public_key": value}))
+                .unwrap_err();
+            assert!(message(refused).contains(error), "{value}");
+        }
+        assert!(f.launched.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_saved_public_key_that_cannot_be_read_takes_no_key() {
+        let f = fixture();
+        let digest = sha256_hex(&SEED);
+        prove(&f, ID, NONCE).unwrap();
+        private_write(&f.cloud_dir.join(identity::FILE), b"damaged");
+        let refused = f
+            .handover
+            .dispatch(&key_request(ID, NONCE, NODE, &digest, &SEED))
+            .unwrap_err();
+        assert!(message(refused).contains("could not be read"));
+        let refused = prove(&f, ID, NONCE).unwrap_err();
+        assert!(message(refused).contains("could not be read"));
+        assert!(f.launched.lock().unwrap().is_empty());
+        assert!(needed(&f));
+    }
+
+    /// Unlinking keeps the key, and linking again (under a new node id) uses
+    /// it again: the saved public key stays right, the key is taken for the
+    /// new link and another key is still refused.
+    #[test]
+    fn the_saved_public_key_follows_the_key_across_unlinking_and_linking_again() {
+        const RELINKED: &str = "7a1d2c3b-5555-4666-8777-988899990000";
+        let digest = sha256_hex(&SEED);
+        let f = fixture();
+        write_state(&f.cloud_dir, "unlinked", NODE);
+        write_state(&f.cloud_dir, "linked", RELINKED);
+        prove(&f, ID, NONCE).unwrap();
+        let old_link = f
+            .handover
+            .dispatch(&key_request(ID, NONCE, NODE, &digest, &SEED))
+            .unwrap_err();
+        assert!(message(old_link).contains("current cloud link"));
+        prove(&f, ID, NONCE).unwrap();
+        let other = f
+            .handover
+            .dispatch(&key_request(ID, NONCE, RELINKED, &digest, &[1u8; 32]))
+            .unwrap_err();
+        assert!(message(other).contains("not this recorder's own key"));
+        prove(&f, ID, NONCE).unwrap();
+        let accepted = f
+            .handover
+            .dispatch(&key_request(ID, NONCE, RELINKED, &digest, &SEED))
+            .unwrap();
+        assert_eq!(accepted, json!({"accepted": true}));
+        assert_eq!(*f.launched.lock().unwrap(), vec![Some(SEED)]);
+    }
+
+    /// A key file made anew by something that did not save its public half
+    /// (an older version, after the file was deleted): the saved public key
+    /// names the old key, so the new one is refused until the recorder has
+    /// opened the new file itself and saved its public half.
+    #[test]
+    fn a_saved_public_key_for_an_earlier_key_file_takes_no_other_key() {
+        const NEW_SEED: [u8; 32] = [44u8; 32];
+        let f = fixture();
+        private_write(&f.cloud_dir.join("node.key"), &NEW_SEED);
+        let digest = sha256_hex(&NEW_SEED);
+        prove(&f, ID, NONCE).unwrap();
+        let refused = f
+            .handover
+            .dispatch(&key_request(ID, NONCE, NODE, &digest, &NEW_SEED))
+            .unwrap_err();
+        assert!(message(refused).contains("not this recorder's own key"));
+        assert!(f.launched.lock().unwrap().is_empty());
+
+        save_public_key(&f.cloud_dir, &NEW_SEED);
+        prove(&f, ID, NONCE).unwrap();
+        let accepted = f
+            .handover
+            .dispatch(&key_request(ID, NONCE, NODE, &digest, &NEW_SEED))
+            .unwrap();
+        assert_eq!(accepted, json!({"accepted": true}));
+        assert_eq!(*f.launched.lock().unwrap(), vec![Some(NEW_SEED)]);
     }
 
     #[test]
@@ -925,10 +1328,21 @@ mod tests {
                 .dispatch(&key_request(ID, [1u8; 32], NODE, &digest, &SEED))
                 .unwrap_err(),
         );
+        // Another key: neither it nor its public half is told.
+        let other = [43u8; 32];
+        prove(&f, ID, NONCE).unwrap();
+        errors.push(
+            f.handover
+                .dispatch(&key_request(ID, NONCE, NODE, &digest, &other))
+                .unwrap_err(),
+        );
+        let other_hex = to_hex(&other);
         for error in errors {
             let text = format!("{} {:?}", error.message, error.data);
             assert!(
-                !text.contains(&seed_hex) && !text.contains(&nonce_hex),
+                !text.contains(&seed_hex)
+                    && !text.contains(&nonce_hex)
+                    && !text.contains(&other_hex),
                 "{text}"
             );
         }

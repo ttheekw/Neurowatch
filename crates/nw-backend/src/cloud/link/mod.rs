@@ -44,6 +44,7 @@ mod diagnostics;
 mod dpapi;
 pub mod event_notices;
 mod exports;
+pub mod identity;
 mod inventory;
 pub mod key_handover;
 pub mod services;
@@ -1527,12 +1528,25 @@ impl CloudNode {
         } = options;
         prepare_private_dir(&dir)?;
         let key = ProtectedKeyStore::open(dir.join("node.key"))?.load_or_generate()?;
+        // This process opened the key file itself: save its public half, which
+        // a recorder that is handed its key checks the key against. Before the
+        // state is read, so a state that cannot be read does not stop it.
+        match identity::record(&dir, &key.verifying_key()) {
+            Ok(true) => tracing::info!("Saved the public half of the cloud key"),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                %error,
+                "Could not save the public half of the cloud key; a recorder started \
+                 before sign-in cannot take its key until it is saved"
+            ),
+        }
         Self::open_inner(dir, cloud_endpoint, policy, key)
     }
 
     /// Opens the node with `key` handed over by this user's own app
-    /// (`key_handover`) instead of loading it: `node.key` is neither read nor
-    /// written, the key stays in memory.
+    /// (`key_handover`, which checked it against [`identity`]) instead of
+    /// loading it: `node.key` is neither read nor written, the key stays in
+    /// memory, and the saved public key is left as it is.
     pub fn open_with_key(dir: PathBuf, options: CloudOptions, key: SigningKey) -> Result<Self> {
         let CloudOptions {
             endpoint: cloud_endpoint,

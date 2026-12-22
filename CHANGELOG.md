@@ -7,6 +7,17 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Windows: a recorder started before sign-in takes only its own cloud key.**
+  When you sign in, the window or tray icon hands NeuroWatch Cloud's key to a
+  recorder started by **Record from boot**. The recorder now checks that the
+  key is its own, against the key's public half that it saves
+  (`cloud-node/node.pub`) whenever it opens the key itself, and refuses any
+  other key, so it keeps waiting for the right one. A recorder started from
+  boot may never open its key itself, for example after an update that
+  turned on **Record from boot**. If that file is missing, the window or tray
+  icon creates it from the key it unlocks in your session, before handing the
+  key over, and never replaces one that is there. See
+  [Recording before sign-in on Windows](README.md#recording-before-sign-in-on-windows).
 - **Record to several drives.** **Settings → Recording → More Drives** adds
   drives beside the storage path, and cameras are spread over them so they fill
   evenly instead of one after the other; a bigger drive takes more. If a drive

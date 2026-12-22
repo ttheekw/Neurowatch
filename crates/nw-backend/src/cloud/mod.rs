@@ -971,6 +971,12 @@ mod tests {
             }
         }
         private(&cloud_dir.join("node.key"), &SEED, 0o600);
+        // Its public half, as a recorder that opened the key file saved it.
+        private(
+            &cloud_dir.join(link::identity::FILE),
+            saved_public_key(&SEED).as_bytes(),
+            0o600,
+        );
         let state = serde_json::json!({
             "status": {
                 "phase": phase,
@@ -1004,13 +1010,39 @@ mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// The app's side of the handover (`neurowatch.cloud.key_handover`).
+    /// `node.pub` as the recorder writes it for the key `seed`.
+    fn saved_public_key(seed: &[u8; 32]) -> String {
+        use base64::Engine as _;
+        let public = ed25519_dalek::SigningKey::from_bytes(seed).verifying_key();
+        format!(
+            "{}\n",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.as_bytes())
+        )
+    }
+
+    /// The app's side of the handover (`neurowatch.cloud.key_handover`), as
+    /// an app that does not save the public key.
     async fn hand_over(
         rpc: &CloudMethods,
         proof_dir: &std::path::Path,
         cloud_dir: &std::path::Path,
         id: &str,
     ) -> Result<serde_json::Value, nw_core::ipc::RpcError> {
+        hand_over_with(rpc, proof_dir, cloud_dir, id, false).await
+    }
+
+    /// The app's side; with `saves`, as this version's app: where no
+    /// `node.pub` exists it says so at `prove` and, once the proof is
+    /// verified, creates it from the key it decrypted.
+    async fn hand_over_with(
+        rpc: &CloudMethods,
+        proof_dir: &std::path::Path,
+        cloud_dir: &std::path::Path,
+        id: &str,
+        saves: bool,
+    ) -> Result<serde_json::Value, nw_core::ipc::RpcError> {
+        let public_file = cloud_dir.join(link::identity::FILE);
+        let saves = saves && !public_file.exists();
         // The link's node id as the app reads it: empty without a link.
         let node_id = link::saved_link(cloud_dir).unwrap();
         let nonce = [3u8; 32];
@@ -1019,12 +1051,11 @@ mod tests {
             hex(&nonce).as_bytes(),
             0o600,
         );
-        let proved = rpc
-            .dispatch(
-                key_handover::METHOD,
-                &serde_json::json!({"step": "prove", "id": id}),
-            )
-            .await?;
+        let mut prove = serde_json::json!({"step": "prove", "id": id});
+        if saves {
+            prove["saves_public_key"] = serde_json::json!(true);
+        }
+        let proved = rpc.dispatch(key_handover::METHOD, &prove).await?;
         if proved["needed"] != true {
             return Ok(proved);
         }
@@ -1032,6 +1063,9 @@ mod tests {
             proved["proof"].as_str(),
             key_handover::recorder_proof(&nonce, id).as_deref()
         );
+        if saves {
+            private(&public_file, saved_public_key(&SEED).as_bytes(), 0o600);
+        }
         use sha2::Digest as _;
         let digest = hex(&sha2::Sha256::digest(
             std::fs::read(cloud_dir.join("node.key")).unwrap(),
@@ -1108,10 +1142,87 @@ mod tests {
         .unwrap();
         assert_eq!(again, serde_json::json!({"needed": false}));
         assert_eq!(std::fs::read(cloud_dir.join("node.key")).unwrap(), key_file);
+        assert_eq!(
+            std::fs::read_to_string(cloud_dir.join(link::identity::FILE)).unwrap(),
+            saved_public_key(&SEED)
+        );
 
         tokio::time::timeout(std::time::Duration::from_secs(20), running.shutdown())
             .await
             .expect("shutdown stops the late-started cloud");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A key file only ever opened by an older version: no public key was
+    /// saved, so the recorder cannot check a handed-over key and takes none;
+    /// the cloud goes on waiting (it starts once the recorder has opened its
+    /// key file itself), and the app is refused before it decrypts anything.
+    /// Record from boot with a key file from an older version: the recorder
+    /// never opens its key file itself, so this version's app saves the
+    /// public key from the key it decrypted, and the handover goes through.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_app_that_saves_the_public_key_starts_a_cloud_that_had_none() {
+        let (dir, proof_dir) = linked_folder("linked");
+        let cloud_dir = dir.join("cloud-node");
+        let public_file = cloud_dir.join(link::identity::FILE);
+        std::fs::remove_file(&public_file).unwrap();
+        let (cloud, services) = cloud_services(&dir);
+        let running = start_with(cloud, services, key_unavailable, Some(proof_dir.clone()));
+        let rpc = running.rpc().expect("it waits for its key");
+        let accepted = hand_over_with(
+            &rpc,
+            &proof_dir,
+            &cloud_dir,
+            "00000000000000000000000000000007",
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(accepted, serde_json::json!({"accepted": true}));
+        assert_eq!(
+            std::fs::read_to_string(&public_file).unwrap(),
+            saved_public_key(&SEED)
+        );
+        let status = rpc
+            .dispatch("cloud.status", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(status["phase"], "linked", "{status}");
+        tokio::time::timeout(std::time::Duration::from_secs(20), running.shutdown())
+            .await
+            .expect("shutdown stops the late-started cloud");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_a_saved_public_key_the_cloud_takes_no_key_and_goes_on_waiting() {
+        let (dir, proof_dir) = linked_folder("linked");
+        let cloud_dir = dir.join("cloud-node");
+        std::fs::remove_file(cloud_dir.join(link::identity::FILE)).unwrap();
+        let (cloud, services) = cloud_services(&dir);
+        let running = start_with(cloud, services, key_unavailable, Some(proof_dir.clone()));
+        let rpc = running.rpc().expect("it waits for its key");
+        let refused = hand_over(
+            &rpc,
+            &proof_dir,
+            &cloud_dir,
+            "00000000000000000000000000000006",
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.message.contains("cannot check"), "{refused:?}");
+        assert!(rpc
+            .dispatch("cloud.status", &serde_json::json!({}))
+            .await
+            .is_err());
+        assert_eq!(
+            rpc.dispatch(key_handover::METHOD, &serde_json::json!({"step": "query"}))
+                .await
+                .unwrap(),
+            serde_json::json!({"needed": true})
+        );
+        assert!(!cloud_dir.join(link::identity::FILE).exists());
+        running.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1158,7 +1269,7 @@ mod tests {
         }
         let (dir, proof_dir) = linked_folder("unlinked");
         let cloud_dir = dir.join("cloud-node");
-        for file in ["node.key", "cloud-state.json"] {
+        for file in ["node.key", "cloud-state.json", link::identity::FILE] {
             std::fs::remove_file(cloud_dir.join(file)).unwrap();
         }
         let (cloud, services) = cloud_services(&dir);
@@ -1176,6 +1287,14 @@ mod tests {
             serde_json::json!({"needed": false})
         );
         assert!(cloud_dir.join("node.key").is_file());
+        // The key made after the sign-in has its public half saved with it.
+        let made = link::ProtectedKeyStore::open(cloud_dir.join("node.key"))
+            .and_then(|store| store.load_or_generate())
+            .unwrap();
+        assert_eq!(
+            link::identity::read(&cloud_dir).unwrap(),
+            Some(made.verifying_key())
+        );
         let status = rpc
             .dispatch("cloud.status", &serde_json::json!({}))
             .await

@@ -70,8 +70,10 @@ socket2            = { version = "0.5", features = ["all"] }
 sha1               = "0.10"
 
 # NeuroWatch Cloud (src/cloud).
-# Node signatures. Pinned to 2.1.x for the Rust 1.75 MSRV.
-ed25519-dalek      = { version = "=3.0.0", default-features = false, features = ["alloc"] }
+# Node signatures. The exact version every workspace crate pins, so the lock
+# file holds one ed25519-dalek. `zeroize`: a signing key (the node key, one
+# handed over at sign-in) wipes its secret when it is dropped.
+ed25519-dalek      = { version = "=3.0.0", default-features = false, features = ["alloc", "zeroize"] }
 rustls             = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots       = "1"
 # MQTT and Home Assistant (src/mqtt). TLS with this crate's own rustls setup.
