@@ -10,6 +10,7 @@ Each cell shows:
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
@@ -406,7 +407,9 @@ class CellWidget(QWidget):
 
     def _expire_drawings_later(self) -> None:
         now = time.monotonic()
-        pending = [until for until in self._drawing_history.until() if until > now]
+        # A recorded drawing never expires by the clock (``until`` is infinite):
+        # Playback takes it off as its own time passes.
+        pending = [until for until in self._drawing_history.until() if now < until < math.inf]
         if not pending:
             self._drawings_expiry.stop()
             return
