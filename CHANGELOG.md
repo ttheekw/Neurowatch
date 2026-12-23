@@ -9,6 +9,8 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 - **Fixed: saved detection boxes in Playback raised an error** on every
   picture, and other cameras' boxes were not updated.
+- **Fixed: the app crashed as it closed** after the Plugins page had shown a
+  camera's live picture.
 - **Detection settings are easier to use.** A camera's plugin settings start
   with what to detect and where. Only the kinds in use are listed, each with
   its confidence and an **Alert** switch on one row; search or **Show all** for

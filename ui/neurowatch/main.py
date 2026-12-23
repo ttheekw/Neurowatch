@@ -996,7 +996,7 @@ class MainWindow(QMainWindow):
         retire(self._alert_feed)
         self._analytics_feed.requestInterruption()
         retire(self._analytics_feed)
-        self._plugins_view.stop()
+        self._plugins_view.shutdown()
         self._events_view.shutdown()
         for dialog in list(self._ptz_dialogs.values()):
             dialog.close()

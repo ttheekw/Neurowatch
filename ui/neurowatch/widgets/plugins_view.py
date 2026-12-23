@@ -583,6 +583,12 @@ class PluginsView(QWidget):
         # shows it again when it opens.
         self.official.shutdown()
 
+    def shutdown(self) -> None:
+        """The window closes for good. Leaving the tab keeps the live picture's
+        reader (``stop``); one still running at exit aborts the application."""
+        self.stop()
+        self.live_wall.shutdown()
+
     def hideEvent(self, event: Any) -> None:
         super().hideEvent(event)
         self._timer.stop()
