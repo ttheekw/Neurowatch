@@ -18,6 +18,17 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   icon creates it from the key it unlocks in your session, before handing the
   key over, and never replaces one that is there. See
   [Recording before sign-in on Windows](README.md#recording-before-sign-in-on-windows).
+- **What happens together on a camera is one item, with one alert.** Two
+  people and a car on the driveway, with the motion around them, show in
+  **Events** (desktop and portal) as one item naming them all, with one
+  picture; it plays and exports as one clip from its first start to its last
+  end. Events that overlap or start within 15 seconds of each other on one
+  camera join, for up to 5 minutes. **Each event** at the top of the list shows
+  every event on its own, and each event is still stored, kept and filterable
+  as before. An alert about a camera's activity still goes out at once; what else
+  that camera sees in the next 3 seconds follows as one alert ("Person, Car ·
+  Driveway") instead of one each, and a rule does not repeat something it
+  already said while the camera's item goes on; something new still alerts.
 - **Record to several drives.** **Settings → Recording → More Drives** adds
   drives beside the storage path, and cameras are spread over them so they fill
   evenly instead of one after the other; a bigger drive takes more. If a drive

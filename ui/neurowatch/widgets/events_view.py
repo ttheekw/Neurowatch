@@ -7,6 +7,13 @@ Selecting an event of a camera plays its clip in the details pane (the
 camera's before/after padding around the event, with **Download Clip**);
 double-clicking it (or **Play Recording**) asks the window to open that
 moment in Playback.
+
+By default a camera's events that happen together (two people and a car, and
+the motion around them) show as one review item (:mod:`event_groups`): its
+picture, all its labels, one clip from its first start to its last end.
+**Each event** (beside the count) lists each stored event on its own instead;
+filters always apply to the events themselves. Highest score first always
+lists each event: an item has no score of its own.
 """
 
 from __future__ import annotations
@@ -34,6 +41,7 @@ from PySide6.QtWidgets import (
 
 from neurowatch.ipc.sync_client import SyncIpcClient
 from neurowatch.models.camera import CameraConfig
+from neurowatch.models.event_groups import JOIN_GAP_MS, ReviewItem, group_events, item_of
 from neurowatch.models.event_images import picture_replaced
 from neurowatch.models.event_sources import EventSources
 from neurowatch.models.events import (
@@ -111,6 +119,13 @@ def _as_dict(event: Event) -> dict[str, Any]:
     if event.legacy:
         raw["legacy"] = True
     return raw
+
+
+def _ids_of(event: Event) -> tuple[int, ...]:
+    """An event's id; a review item's own (its cover's) first, then its members'."""
+    if isinstance(event, ReviewItem):
+        return (event.id, *event.member_ids)
+    return (event.id,)
 
 
 class _CallWorker(Worker):
@@ -196,6 +211,18 @@ class EventsView(QWidget):
         self._count = QLabel("")
         self._count.setObjectName("eventsCount")
         bar.addWidget(self._count, 0, Qt.AlignmentFlag.AlignBottom)
+        self._shown_grouped = True
+        self._grouping = QComboBox()
+        self._grouping.setAccessibleName("Show events grouped or one by one")
+        self._grouping.addItem("Grouped", True)
+        self._grouping.addItem("Each event", False)
+        self._grouping.setToolTip(
+            "Grouped: a camera's motion and detections that overlap or follow within "
+            f"{JOIN_GAP_MS // 1000} seconds show as one item, with one clip.\n"
+            "Each event: every recorded event on its own."
+        )
+        self._grouping.currentIndexChanged.connect(self._grouping_changed)
+        bar.addWidget(self._grouping, 0, Qt.AlignmentFlag.AlignBottom)
         self._tune_btn = QPushButton("Tune Detection…")
         self._tune_btn.setToolTip(
             "See recent detections' scores and box sizes, to choose the limits that "
@@ -437,6 +464,7 @@ class EventsView(QWidget):
             self,
             *self._combos,
             *self._more_combos,
+            self._grouping,
             self._score_filter,
             self._from_date,
             self._to_date,
@@ -513,6 +541,7 @@ class EventsView(QWidget):
                 f"Each day, by when events started ({recorder_time.zone_label()})"
                 + (", past midnight" if wraps else "")
             )
+        self._grouping.setEnabled(not self._by_score())
         self._clear_btn.setEnabled(self._has_filters())
         self._older_btn.hide()
         self._search_timer.start()
@@ -940,10 +969,12 @@ class EventsView(QWidget):
             if self._loading:
                 self._live_during_load[event.id] = event
             index = next((i for i, known in enumerate(self._events) if known.id == event.id), None)
+            # Grouped, the rows are brought up to date once all are in.
+            each = shown and not self.grouped
             if not self._matches(event):
                 if index is not None:
                     self._events.pop(index)
-                    if shown:
+                    if each:
                         model.remove(event.id)
                     changed = True
                 continue
@@ -962,23 +993,35 @@ class EventsView(QWidget):
                     len(self._events),
                 )
                 self._events.insert(index, event)
-            if shown:
+            if each:
                 model.upsert(event)
             if len(self._events) > self._limit:
                 dropped = self._events.pop()
                 self._has_more = True
                 self._set_cursor(self._events[-1])
-                if shown:
+                if each:
                     model.remove(dropped.id)
         if not changed:
             return
         if shown:
-            self._update_footer()
             selected = self._preview.current_event
+            if self.grouped:
+                self._sync_rows()
+            self._update_footer()
             if selected is not None:
-                current = next((e for e in self._events if e.id == selected.id), None)
-                if current is not None and current != selected:
-                    self._show_details(current)
+                ids = _ids_of(selected)
+                rows = model.events
+                current = next(
+                    (row for event_id in ids if (row := item_of(rows, event_id)) is not None),
+                    None,
+                )
+                if current is not None:
+                    listed = self._list.selected_event()
+                    if listed is None or listed.id != current.id:
+                        # Its item got a new cover, or its row moved.
+                        self._list.select_event(current.id)
+                    if current != self._preview.current_event:
+                        self._show_details(current)
         else:
             self._dirty = True
 
@@ -1007,24 +1050,76 @@ class EventsView(QWidget):
     # List
     # ------------------------------------------------------------------
 
+    @property
+    def grouped(self) -> bool:
+        """Whether the list shows review items (else each event, as always by score)."""
+        return self._grouping.currentData() is not False and not self._by_score()
+
+    def set_grouped(self, grouped: bool) -> None:
+        self._grouping.setCurrentIndex(0 if grouped else 1)
+
+    def _grouping_changed(self) -> None:
+        if self.isVisible():
+            self._render()
+        else:
+            self._dirty = True
+
+    def _rows(self) -> list[Event]:
+        """What the list shows: the matching events, as review items when grouped."""
+        events = [e for e in self._events if self._matches(e)]
+        return group_events(events) if self.grouped else events
+
     def _render(self) -> None:
         """Redraw every row (a new list or filter, or changes made while hidden)."""
         self._dirty = False
+        grouped = self.grouped
+        rows = self._rows()
+        selected = self._preview.current_event
+        keep = None
+        if selected is not None:
+            # The row holding what was selected (an item may get a new cover).
+            ids = _ids_of(selected)
+            keep = next(
+                (row.id for event_id in ids if (row := item_of(rows, event_id)) is not None),
+                None,
+            )
         self._list.events_model.by_score = self._by_score()
-        self._list.set_events([e for e in self._events if self._matches(e)])
+        self._list.set_events(rows, keep=keep)
+        if grouped != self._shown_grouped:
+            # An item goes by its cover's id: its clip is not that event's own.
+            self._shown_grouped = grouped
+            current = self._selected()
+            if selected is not None and current is not None and current.id == selected.id:
+                self._player.set_event(None)
+                self._show_details(current)
         self._update_footer()
+
+    def _sync_rows(self) -> None:
+        """Bring the shown review items up to date, touching only rows that change."""
+        model = self._list.events_model
+        rows = self._rows()
+        shown = {row.id: row for row in model.events}
+        wanted = {row.id for row in rows}
+        for event_id in shown.keys() - wanted:
+            model.remove(event_id)
+        for row in rows:
+            if shown.get(row.id) != row:
+                model.upsert(row)
 
     def _update_footer(self) -> None:
         set_status_tone(self._status, "muted")
-        count = len(self._list.events_model.events)
+        rows = self._list.events_model.events
+        count = len(rows)
+        events = sum(len(row.members) if isinstance(row, ReviewItem) else 1 for row in rows)
         filtered = self._has_filters()
         self._clear_btn.setEnabled(filtered)
         self._stack.setCurrentIndex(0 if count else 1)
-        going_on = sum(1 for e in self._list.events_model.events if e.going_on)
-        self._count.setText(
-            (f"{count:,} event{'s' if count != 1 else ''}" if count else "")
-            + (f" · {going_on} ongoing" if going_on else "")
-        )
+        going_on = sum(1 for e in rows if e.going_on)
+        if events != count:
+            text = f"{count:,} item{'s' if count != 1 else ''} · {events:,} events"
+        else:
+            text = f"{count:,} event{'s' if count != 1 else ''}" if count else ""
+        self._count.setText(text + (f" · {going_on} ongoing" if going_on else ""))
         self._count.setVisible(bool(count))
         if not count:
             self._empty_title.setText("No matching events" if filtered else "No events yet")
@@ -1133,10 +1228,12 @@ class EventsView(QWidget):
         worker.start()
 
     def _acknowledge(self, event: Event) -> None:
-        """Mark one event as seen; the event feed brings the change back."""
-        worker = _CallWorker(
-            self._endpoint, "events.acknowledge", {"ids": [event.id]}, self._generation
-        )
+        """Mark one event (or every event of a review item) as seen; the event
+        feed brings the change back."""
+        ids = event.unseen_ids if isinstance(event, ReviewItem) else [event.id]
+        if not ids:
+            return
+        worker = _CallWorker(self._endpoint, "events.acknowledge", {"ids": ids}, self._generation)
 
         def done(_generation: int, result: object) -> None:
             if isinstance(result, Exception):

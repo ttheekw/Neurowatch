@@ -404,7 +404,10 @@ class RuleDialog(QDialog):
         quiet.addWidget(self._quiet)
         quiet.addStretch(1)
         layout.addLayout(quiet)
-        hint = QLabel("Per camera: a busy camera sends one alert, then waits this long.")
+        hint = QLabel(
+            "Per camera: a busy camera sends one alert, and one more for what"
+            " else it sees in the next 3 seconds, then waits this long."
+        )
         set_label_role(hint, "hint")
         layout.addWidget(hint)
         layout.addStretch(1)

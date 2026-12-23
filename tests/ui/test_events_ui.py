@@ -283,11 +283,15 @@ def test_pending_alerts_follow_camera_ids_across_pages_and_grid_changes(qtbot):
 # ── Events tab ─────────────────────────────────────────────────────────────
 
 
-def _view(qtbot):
+def _view(qtbot, *, grouped: bool = False):
+    """The Events tab, shown. These tests follow single events row by row, so
+    it lists each event unless ``grouped`` (review items, the tab's default:
+    test_event_groups.py)."""
     from neurowatch.widgets.events_view import EventsView
 
     view = EventsView(None, CAMERAS)
     qtbot.addWidget(view)
+    view.set_grouped(grouped)
     view.show()
     return view
 
@@ -369,6 +373,7 @@ def test_a_hidden_tab_redraws_once_when_shown_and_keeps_a_bounded_list(qtbot, mo
     monkeypatch.setattr(events_view, "MAX_ROWS", 5)
     view = events_view.EventsView(None, CAMERAS)
     qtbot.addWidget(view)
+    view.set_grouped(False)
     view._on_loaded({"events": [_event(i) for i in range(4, 0, -1)]})
     assert _ids(view) == [4, 3, 2, 1]
     view.add_notices([_notice("start", _event(i)) for i in range(5, 9)])

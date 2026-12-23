@@ -32,10 +32,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from neurowatch.models.event_groups import ReviewItem
 from neurowatch.models.event_images import PictureNote, box_on_picture
 from neurowatch.models.events import (
     ACTIVITY_KINDS,
     Event,
+    clock_text,
     duration_text,
     elapsed_text,
     full_time_text,
@@ -53,6 +55,13 @@ SOURCE_LABELS = {
     "user": "You",
     "plugin": "Analytics plugin",
 }
+
+
+def _member_line(event: Event) -> str:
+    """One event of a review item: ``14:03:21  Car (NeuroWatch Detect) · 12 s``."""
+    lasted = "ongoing" if event.going_on else duration_text(event)
+    text = f"{clock_text(event.start_ms)}  {event.describe()}"
+    return f"{text} · {lasted}" if lasted else text
 
 
 class _Picture(QWidget):
@@ -405,6 +414,18 @@ class EventPreview(QWidget):
         self._ack.setVisible(
             not self._compact and not event.acknowledged and event.kind in ACTIVITY_KINDS
         )
+        group = isinstance(event, ReviewItem)
+        self._ack.setToolTip(
+            "Clear these events' alert on the camera tile"
+            if group
+            else "Clear this event's alert on the camera tile"
+        )
+        self._export.setToolTip(
+            "Prepare one clip from the first event's start to the last one's end; "
+            "review the trim before saving"
+            if group
+            else "Prepare a clip of this event; review the trim before saving"
+        )
         self._bookmark_actions.setVisible(not self._compact and event.kind == "bookmark")
         # Also for the same event: its box, or its picture, may have changed
         # (a cached picture is not asked for again).
@@ -424,7 +445,10 @@ class EventPreview(QWidget):
                 facts.append(("Ended", full_time_text(event.end_ms)))
         else:
             facts.append(("Duration", "Instant"))
-        if not self._compact and event.source:
+        if isinstance(event, ReviewItem):
+            # Its events, each as it was recorded (filter by one to see it alone).
+            facts.append(("Events", "\n".join(_member_line(e) for e in event.members)))
+        elif not self._compact and event.source:
             source = SOURCE_LABELS.get(event.source, event.source)
             if event.source == "plugin" and event.topic:
                 # A plugin's events carry its id (e.g. nw.motion) as the topic.

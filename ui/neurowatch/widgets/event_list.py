@@ -51,6 +51,7 @@ from PySide6.QtWidgets import (
 from neurowatch.ipc.sync_client import SyncIpcClient
 from neurowatch.models.clip_export import format_length
 from neurowatch.models.event_clips import DEFAULT_POST_SEC, DEFAULT_PRE_SEC, clip_length_ms
+from neurowatch.models.event_groups import ReviewItem
 from neurowatch.models.event_images import PictureNote, decode_saved_image, picture_note
 from neurowatch.models.events import (
     ACTIVITY_KINDS,
@@ -807,6 +808,8 @@ class EventDelegate(QStyledItemDelegate):
         parts = [camera]
         if self._model.by_score and event.score is not None:
             parts.append(f"Score {percent_text(event.score)}")
+        if isinstance(event, ReviewItem):
+            parts.append(f"{len(event.members)} events")
         lasted = elapsed_text(event)
         if lasted:
             parts.append(f"for {lasted}" if event.going_on else lasted)

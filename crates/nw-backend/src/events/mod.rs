@@ -13,6 +13,7 @@
 
 pub mod health;
 pub mod picture;
+pub mod review;
 pub mod store;
 
 use std::collections::{HashMap, VecDeque};

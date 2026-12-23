@@ -8,14 +8,18 @@
 //! at most [`CHANNEL_RATE`] per channel a minute, with a short timeout; a
 //! slow or failing channel never holds up events or recording. Problems that
 //! reach many cameras at once (a failed switch) wait [`GROUP_WAIT`] and go
-//! out as one alert naming the cameras ([`Grouped`]). The last
-//! deliveries are kept for `alerts.history`. Desktop alerts wait in a short
+//! out as one alert naming the cameras ([`Grouped`]). An alert about a
+//! camera's activity goes out at once; what else that camera's review item
+//! fires in the next few seconds (two people and a car) follows as one
+//! alert naming them all ([`review`]). The
+//! last deliveries are kept for `alerts.history`. Desktop alerts wait in a short
 //! numbered list the desktop app reads (`alerts.desktop`); a headless
 //! recorder has no desktop and keeps none.
 
 mod clip;
 pub mod config;
 mod deliver;
+pub mod review;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -63,6 +67,9 @@ pub struct Alert {
     /// The cameras of an alert about several; empty for one.
     pub cameras: Vec<NamedCamera>,
     pub clip_path: Option<String>,
+    /// The events of one camera's review item it names, `event` among them;
+    /// empty for an alert about one event ([`review`]).
+    pub together: Vec<EventRecord>,
 }
 
 /// A camera an alert about several is about.
@@ -289,6 +296,7 @@ pub fn alert_for(event: &EventRecord, camera_name: Option<&str>, rule: Option<&s
         test: false,
         cameras: Vec::new(),
         clip_path: None,
+        together: Vec::new(),
     }
 }
 
@@ -379,6 +387,7 @@ fn combined(mut alerts: Vec<Alert>) -> Option<Alert> {
         test: false,
         cameras,
         clip_path: None,
+        together: Vec::new(),
     })
 }
 
@@ -516,12 +525,29 @@ impl AlertService {
         local: Option<(u8, usize)>,
         now: Instant,
     ) -> Vec<(AlertChannel, Alert)> {
+        self.route_by(config, names, event, local, now, |_| review::Turn::Take)
+            .0
+    }
+
+    /// [`Self::route`], asking `turn` first whether each matching rule fires
+    /// as usual (its cooldown), joins the camera's follow-up, or stays quiet; also
+    /// the ids of the rules that fired.
+    pub fn route_by(
+        &self,
+        config: &AlertsConfig,
+        names: &HashMap<String, String>,
+        event: &EventRecord,
+        local: Option<(u8, usize)>,
+        now: Instant,
+        mut turn: impl FnMut(&AlertRule) -> review::Turn,
+    ) -> (Vec<(AlertChannel, Alert)>, Vec<String>) {
         // A detection is recorded and listed, never alerted.
         if event.detection {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let camera = event.camera_id.as_deref();
         let mut out: Vec<(AlertChannel, Alert)> = Vec::new();
+        let mut fired = Vec::new();
         for rule in &config.rules {
             if !rule.fires_for(event) {
                 continue;
@@ -531,9 +557,18 @@ impl AlertService {
                 Some((day, minute)) => rule.active_at(day, minute),
                 None => rule.schedule.is_empty(),
             };
-            if !active || !self.take_turn(rule, camera.unwrap_or(""), now) {
+            if !active {
                 continue;
             }
+            let fires = match turn(rule) {
+                review::Turn::Skip => false,
+                review::Turn::Join => true,
+                review::Turn::Take => self.take_turn(rule, camera.unwrap_or(""), now),
+            };
+            if !fires {
+                continue;
+            }
+            fired.push(rule.id.clone());
             let name = camera.and_then(|id| names.get(id)).map(String::as_str);
             let alert = alert_for(event, name.or(camera), Some(&rule.name));
             for channel in config
@@ -548,7 +583,50 @@ impl AlertService {
                 out.push((channel.clone(), alert.clone()));
             }
         }
-        out
+        (out, fired)
+    }
+
+    /// Send alerts that are ready: at once, or, on a channel that attaches the
+    /// event's clip, once that clip is made (one clip an event, whatever the
+    /// number of channels). A follow-up carries the clip of the event it shows.
+    fn send_ready(
+        &self,
+        state: &Arc<RwLock<AppState>>,
+        clips: &mut tokio::task::JoinSet<Vec<(AlertChannel, Alert)>>,
+        ready: Vec<(AlertChannel, Alert)>,
+        headless: bool,
+    ) {
+        let mut delayed: Vec<Vec<(AlertChannel, Alert)>> = Vec::new();
+        for (channel, alert) in ready {
+            let wants_clip = channel.attach_clip
+                && clip::eligible(&alert.event)
+                && !(headless && matches!(channel.target, ChannelTarget::Desktop));
+            let same_event = delayed.iter().position(|batch| {
+                batch
+                    .first()
+                    .is_some_and(|(_, a)| a.event.id == alert.event.id)
+            });
+            match same_event {
+                Some(at) if wants_clip => delayed[at].push((channel, alert)),
+                None if wants_clip && clips.len() + delayed.len() < CLIP_QUEUE => {
+                    delayed.push(vec![(channel, alert)]);
+                }
+                _ => self.dispatch(channel, alert, headless),
+            }
+        }
+        for mut batch in delayed {
+            let state = Arc::clone(state);
+            clips.spawn(async move {
+                let path = match batch.first() {
+                    Some((_, alert)) => clip::make(&state, alert).await,
+                    None => None,
+                };
+                for (_, alert) in &mut batch {
+                    alert.clip_path = path.clone();
+                }
+                batch
+            });
+        }
     }
 
     fn dispatch(&self, channel: AlertChannel, alert: Alert, headless: bool) {
@@ -614,6 +692,7 @@ impl AlertService {
             test: true,
             cameras: Vec::new(),
             clip_path: None,
+            together: Vec::new(),
         };
         let result = match &channel.target {
             ChannelTarget::Desktop if headless => {
@@ -652,10 +731,21 @@ impl AlertService {
         let mut detections = DetectionWatch::default();
         let mut grouped = Grouped::default();
         let mut clips = tokio::task::JoinSet::<Vec<(AlertChannel, Alert)>>::new();
+        let mut reviews = review::ReviewAlerts::default();
         loop {
-            let due = grouped.due;
+            let due = match (grouped.due, reviews.due()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             tokio::select! {
-                _ = shutdown.recv() => break,
+                _ = shutdown.recv() => {
+                    // Follow-ups held for a review item are not lost on the way out.
+                    let headless = state.read().await.headless();
+                    for (channel, alert) in reviews.take_all() {
+                        self.dispatch(channel, alert, headless);
+                    }
+                    break;
+                }
                 Some(result) = clips.join_next(), if !clips.is_empty() => {
                     if let Ok(routes) = result {
                         let (headless, current_channels) = {
@@ -678,12 +768,20 @@ impl AlertService {
                     }
                 } => {
                     let headless = state.read().await.headless();
-                    for (channel, alert) in grouped.take() {
-                        self.dispatch(channel, alert, headless);
+                    let now = Instant::now();
+                    if grouped.due.is_some_and(|at| at <= now) {
+                        for (channel, alert) in grouped.take() {
+                            self.dispatch(channel, alert, headless);
+                        }
                     }
+                    self.send_ready(&state, &mut clips, reviews.take_due(now), headless);
                 }
                 notice = notices.recv() => match notice {
-                    Ok(notice) if detections.should_route(&notice) => {
+                    Ok(notice) => {
+                        reviews.follow(&notice);
+                        if !detections.should_route(&notice) {
+                            continue;
+                        }
                         let (config, names, headless) = {
                             let st = state.read().await;
                             let names = st.config.cameras.iter().map(|c| (c.id.clone(), c.name.clone())).collect();
@@ -693,32 +791,25 @@ impl AlertService {
                             continue;
                         }
                         let local = crate::recording::policy::local_calendar();
-                        let mut delayed = Vec::new();
-                        for (channel, alert) in self.route(&config, &names, &notice.event, local, Instant::now()) {
-                            if is_shared_problem(&notice.event) {
-                                grouped.add(channel, alert, Instant::now());
-                            } else if channel.attach_clip && clip::eligible(&alert.event)
-                                && !(headless && matches!(channel.target, ChannelTarget::Desktop))
-                                && clips.len() < CLIP_QUEUE
-                            {
-                                delayed.push((channel, alert));
+                        let event = &notice.event;
+                        let now = Instant::now();
+                        if crate::events::review::grouped(event) {
+                            // The first alert at once; the rest of the camera's review item follows as one.
+                            let (routed, rules) = self.route_by(&config, &names, event, local, now, |rule| reviews.turn(event, rule, now));
+                            let ready = reviews.hold(event, &rules, routed, now);
+                            self.send_ready(&state, &mut clips, ready, headless);
+                            continue;
+                        }
+                        let mut ready = Vec::new();
+                        for (channel, alert) in self.route(&config, &names, event, local, now) {
+                            if is_shared_problem(event) {
+                                grouped.add(channel, alert, now);
                             } else {
-                                self.dispatch(channel, alert, headless);
+                                ready.push((channel, alert));
                             }
                         }
-                        if let Some((_, alert)) = delayed.first() {
-                            let alert = alert.clone();
-                            let state = Arc::clone(&state);
-                            clips.spawn(async move {
-                                let path = clip::make(&state, &alert).await;
-                                for (_, alert) in &mut delayed {
-                                    alert.clip_path = path.clone();
-                                }
-                                delayed
-                            });
-                        }
+                        self.send_ready(&state, &mut clips, ready, headless);
                     }
-                    Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(skipped, "Alerts fell behind the events; some were not checked");
                     }
@@ -1040,6 +1131,7 @@ mod tests {
             EventSource::Builtin,
         ));
         let mut alerts = Vec::new();
+        // Motion is a camera's activity: its first alert still goes at once.
         for _ in 0..50 {
             alerts = service.desktop_since(Some(0)).1;
             if !alerts.is_empty() {
@@ -1321,5 +1413,6 @@ mod tests {
         assert_eq!(body["event"]["kind"], "motion");
         assert_eq!(body["event"]["camera_name"], "Gate");
         assert_eq!(body["rule"], "Gate motion");
+        assert!(body.get("events").is_none(), "one event: no list of them");
     }
 }
