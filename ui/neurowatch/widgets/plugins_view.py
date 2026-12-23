@@ -200,6 +200,7 @@ class PluginsView(QWidget):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("pluginsView")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self._endpoint = endpoint
         self._rpc = rpc or client_rpc(endpoint)
         self._snapshot: Snapshot | None = None

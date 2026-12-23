@@ -1298,13 +1298,25 @@ QWidget#pluginsView QFrame#pluginCallout[tone="muted"] {{
     background: {c.surface_raised}; border: 1px solid {c.border};
 }}
 """
+    # The main window's root paints a background that every widget without one
+    # of its own inherits: black blocks on the cards. The live wall keeps it.
+    inherited = active_colors(theme_name)
+    wall = inherited.window if inherited is LIGHT_COLORS else "#12121c"
     return (
-        scope_stylesheet(
+        f"""
+#pluginsView QWidget {{ background-color: transparent; }}
+#pluginsView VideoWallWidget, #pluginsView VideoWallWidget QWidget {{
+    background-color: {wall};
+}}
+#pluginsView QComboBoxPrivateContainer {{ background-color: {c.surface_raised}; }}
+"""
+        + scope_stylesheet(
             _container_rules(c)
             + _input_rules(c)
             + _button_rules(c)
             + _choice_rules(c)
-            + _table_rules(c),
+            + _table_rules(c)
+            + _tooltip_rules(c),
             "QWidget#pluginsView",
         )
         + f"""
@@ -1691,9 +1703,14 @@ def apply_dialog_theme(widget: QWidget, theme_name: str | None = None) -> None:
 def apply_form_theme(widget: QWidget, theme_name: str | None = None) -> None:
     """:func:`apply_dialog_theme` in the Plugins page's colours."""
     widget.setProperty("nwThemed", True)
-    # A scrolled page would otherwise show the app's black between its cards.
+    c = form_colors(theme_name)
+    # Else what has no background of its own shows the main window's black.
+    base = f"""
+QWidget {{ background-color: transparent; }}
+QComboBoxPrivateContainer {{ background-color: {c.surface_raised}; }}
+"""
     page = "QScrollArea > QWidget, QScrollArea > QWidget > QWidget { background: transparent; }"
-    widget.setStyleSheet(_dialog_stylesheet(form_colors(theme_name)) + page)
+    widget.setStyleSheet(base + _dialog_stylesheet(c) + page)
 
 
 def themed_menu(parent: QWidget | None = None, title: str = "") -> QMenu:

@@ -1986,3 +1986,44 @@ def test_the_live_wall_of_the_plugins_page_gets_all_layers_as_its_clock(qtbot) -
     assert [d.layer for d in wall._drawings_by_id["cam"]] == ["detections"]
     assert {d.layer for d in wall._clock_by_id["cam"]} == {"detections", "debug"}
     view.stop()
+
+
+def test_the_main_windows_background_never_shows_on_the_page(qtbot) -> None:
+    """The main window's root paints ``#12121c`` with no selector, so every
+    widget without a background of its own inherited it: black blocks on the
+    cards. Drawn alone, the page looked right."""
+    from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+    from neurowatch.theme import FORM_COLORS
+    from neurowatch.widgets.form_parts import Fold
+
+    root = QWidget()
+    qtbot.addWidget(root)
+    root.setStyleSheet("background-color: #12121c;")
+    layout = QVBoxLayout(root)
+    layout.setContentsMargins(0, 0, 0, 0)
+    recorder = FakeRecorder()
+    recorder.config = {
+        "servers": [{"id": "motion", "address": "unix:/tmp/m.sock", "enabled": True}],
+        "bindings": [{"server": "motion", "camera_id": "c1", "config": {"zones": ZONES}}],
+    }
+    view = _view(qtbot, recorder)
+    layout.addWidget(view)
+    root.resize(1300, 900)
+    root.show()
+    view._select(("motion", "c1"))
+    for index in range(1, view.camera_tabs.count()):  # 0 is the live wall
+        view.camera_tabs.setCurrentIndex(index)
+        for fold in view.findChildren(Fold):
+            fold.set_open(True)
+        qtbot.wait(50)
+        image = view.grab().toImage()
+        colours = [
+            image.pixelColor(x, y).name()
+            for x in range(0, image.width(), 5)
+            for y in range(0, image.height(), 5)
+        ]
+        assert FORM_COLORS.surface_raised in colours, "its cards show"
+        assert "#12121c" not in colours, view.camera_tabs.tabText(index)
+    view.stop()
+    view.setParent(None)  # qtbot closes both

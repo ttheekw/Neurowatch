@@ -43,10 +43,6 @@ from neurowatch.widgets.zone_canvas import ZoneCanvas, zone_color
 logger = logging.getLogger(__name__)
 
 
-#: The widest the selected area's settings get (the plugin settings card's width).
-AREA_SETTINGS_WIDTH = 912
-
-
 class _SnapshotWorker(Worker):
     done = Signal(object)  # snapshot.capture result, or Exception
 
@@ -233,10 +229,10 @@ class ZoneEditor(QWidget):
         self.area_title = QLabel("Area settings")
         self.area_title.setObjectName("cardTitle")
         panel.addWidget(self.area_title)
-        self.area_grid = FieldGrid(cell_width=380, max_columns=2)
+        self.area_grid = FieldGrid(cell_width=380, max_columns=4)
         panel.addWidget(self.area_grid)
         self.more = Fold("More for this area", card=False)
-        self.more_grid = FieldGrid(cell_width=380, max_columns=2)
+        self.more_grid = FieldGrid(cell_width=380, max_columns=4)
         self.more.body.addWidget(self.more_grid)
         panel.addWidget(self.more)
         self.sides_note = QLabel("Draw an area with 4 corners on the ground to measure speed.")
@@ -247,7 +243,6 @@ class ZoneEditor(QWidget):
         self.area_panel.setVisible(bool(self._area_fields))
         # As wide as the settings card above, however wide the window: long
         # description lines across a maximised window are hard to read.
-        self.area_panel.setMaximumWidth(AREA_SETTINGS_WIDTH)
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         row.addWidget(self.area_panel, 1)
