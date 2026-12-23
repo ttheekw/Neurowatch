@@ -407,14 +407,14 @@ impl SamlSso {
             })
         };
         // NeuroWatch's own second step, unless the IdP's is trusted and the
-        // assertion shows one.
+        // assertion shows one. Not signed in yet, so no entry:
+        // `auth.login_code` records the outcome, with these details.
         if user.two_step.is_some() && !trusted {
             let challenge = st
                 .sessions
-                .start_saml_challenge(user)
+                .start_saml_challenge(user, details(true))
                 .ok_or_else(|| "Could not start the sign-in".to_owned())?;
             tracing::info!(username = %name, "SAML sign-in passed; waiting for the two-step code");
-            audit_ok(&audit, caller, &name, details(true));
             return Ok(json!({"two_step": {
                 "challenge": challenge,
                 "expires_in": accounts::CHALLENGE_TTL.as_secs(),

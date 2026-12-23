@@ -78,6 +78,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nw_core::ipc::RpcError;
+use nw_core::json::ValueExt;
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
@@ -87,7 +88,7 @@ use crate::accounts::{
     self, AccountsConfig, LocalUser, Login, PasswordHash, Role, Session, Sessions, Source, UserView,
 };
 use crate::app_state::AppState;
-use crate::audit::Caller;
+use crate::audit::{Action, AuditLog, Caller, NewEntry};
 
 #[path = "accounts_directory.rs"]
 mod directory;
@@ -226,6 +227,74 @@ fn start_again(message: &str) -> RpcError {
     }
 }
 
+/// A refused `auth.login_code`: why, for the audit log (none: not recorded,
+/// as sign-in is off), and the error answered.
+type Refused = (Option<&'static str>, RpcError);
+
+/// A code step without a challenge or a code (audit reason).
+const INVALID_REQUEST: &str = "invalid_request";
+/// The challenge is unknown, ended (too late, too many wrong codes, used,
+/// or the user's password or two-step sign-in changed) or its user can no
+/// longer sign in.
+const CHALLENGE_INVALID: &str = "challenge_invalid";
+/// The audit log's target when no challenge names the user.
+const UNKNOWN_USER: &str = "[unknown]";
+
+/// The audit entry of a sign-in's code step, with `first`: whom the
+/// challenge was for and its first step's details (see
+/// [`Sessions::challenge_audit`]). A sign-in names its user as the actor; a
+/// refusal says `unknown` and why. Never the code or the challenge.
+fn audit_code_step(
+    audit: &AuditLog,
+    caller: &Caller,
+    first: Option<(String, Value)>,
+    outcome: &Result<Value, Refused>,
+) {
+    let (challenged, first_step) = first.unzip();
+    match outcome {
+        Ok(answer) => {
+            let name = answer
+                .pointer("/user/username")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or(challenged)
+                .unwrap_or_else(|| UNKNOWN_USER.to_owned());
+            // The first step's details (its method; for single sign-on,
+            // the provider's MFA), and that a code was given.
+            let mut details = match first_step {
+                Some(Value::Object(fields)) => Value::Object(fields),
+                _ => json!({}),
+            };
+            details.set("second_step", json!(true));
+            let who = Caller {
+                actor: name.clone(),
+                source: caller.source.clone(),
+                label: None,
+            };
+            audit.record(NewEntry::new(&who, Action::SignInOk, name, details, true));
+        }
+        Err((None, _)) => {}
+        Err((Some(reason), _)) => {
+            let mut details = json!({"reason": reason, "second_step": true});
+            if let Some(method) = first_step.as_ref().and_then(|d| d.get("method")) {
+                details.set("method", method.clone());
+            }
+            let who = Caller {
+                actor: "unknown".into(),
+                source: caller.source.clone(),
+                label: None,
+            };
+            audit.record(NewEntry::new(
+                &who,
+                Action::SignInFailed,
+                challenged.unwrap_or_else(|| UNKNOWN_USER.to_owned()),
+                details,
+                false,
+            ));
+        }
+    }
+}
+
 /// The signed-in user as clients see themselves.
 fn user_json(accounts: &AccountsConfig, session: &Session) -> Value {
     let two_step = accounts.two_step_of(&session.username);
@@ -320,8 +389,9 @@ impl AccountsHandler {
         self.dispatch_as(method, params, &Caller::system()).await
     }
 
-    /// `dispatch` for `caller`: directory sign-ins are audited here (the
-    /// audit hook leaves them to this handler, which knows the outcome).
+    /// `dispatch` for `caller`: directory sign-ins and the code step of
+    /// every two-step sign-in are audited here (the audit hook leaves them
+    /// to this handler, which knows the outcome).
     pub async fn dispatch_as(
         &self,
         method: &str,
@@ -359,7 +429,7 @@ impl AccountsHandler {
                     dir::Route::Directory => self.login_directory(params, caller).await,
                 }
             }
-            "auth.login_code" => self.login_code(params).await,
+            "auth.login_code" => self.login_code(params, caller).await,
             "auth.oidc_begin" => self.oidc_begin(caller).await,
             "auth.oidc_poll" => self.oidc_poll(params),
             "auth.oidc_cancel" => self.oidc_cancel(params),
@@ -665,33 +735,58 @@ impl AccountsHandler {
         }
     }
 
-    async fn login_code(&self, params: &Value) -> Result<Value, RpcError> {
-        let challenge = text(params, "challenge")?;
-        let code = text(params, "code")?;
+    /// `auth.login_code`, the code step of every two-step sign-in (local,
+    /// directory or single sign-on). Its outcome is the sign-in's one audit
+    /// entry, by `caller`; the first step wrote none. Nothing is recorded
+    /// while sign-in is off.
+    async fn login_code(&self, params: &Value, caller: &Caller) -> Result<Value, RpcError> {
+        let (sessions, audit) = {
+            let st = self.state.read().await;
+            (Arc::clone(&st.sessions), Arc::clone(&st.audit))
+        };
+        // Whom the challenge is for, read first: a wrong code can end it.
+        let first = params["challenge"]
+            .as_str()
+            .and_then(|challenge| sessions.challenge_audit(challenge));
+        let outcome = self.check_login_code(params).await;
+        audit_code_step(&audit, caller, first, &outcome);
+        outcome.map_err(|(_, error)| error)
+    }
+
+    /// `auth.login_code`'s check: a session for a right code.
+    async fn check_login_code(&self, params: &Value) -> Result<Value, Refused> {
         let (accounts, sessions, key_path) = {
             let st = self.state.read().await;
-            if !st.config.accounts.enabled {
-                return Err(RpcError::invalid_params("Sign-in is not turned on"));
-            }
             (
                 st.config.accounts.clone(),
                 Arc::clone(&st.sessions),
                 two_step::key_path(&st.config_path),
             )
         };
+        // Sign-in is off: nothing to sign in to, nothing recorded.
+        let invalid = |error: RpcError| (accounts.enabled.then_some(INVALID_REQUEST), error);
+        let challenge = text(params, "challenge").map_err(invalid)?;
+        let code = text(params, "code").map_err(invalid)?;
+        if !accounts.enabled {
+            return Err((None, RpcError::invalid_params("Sign-in is not turned on")));
+        }
+        let challenge_ended = || (Some(CHALLENGE_INVALID), start_again(START_AGAIN));
         let user = sessions
             .challenge_user(&accounts, challenge)
             .and_then(|name| Owner::of(&accounts, &name))
-            .ok_or_else(|| start_again(START_AGAIN))?;
+            .ok_or_else(challenge_ended)?;
         let key = user.username.to_lowercase();
         // Taken before the code is checked, so codes sent at once cannot get
         // past the lockout or the challenge's tries.
         let attempt = sessions
             .attempt(&key)
-            .map_err(RpcError::invalid_params)?
+            .map_err(|message| (Some("locked_out"), RpcError::invalid_params(message)))?
             .on_challenge(challenge)
-            .ok_or_else(|| start_again(START_AGAIN))?;
-        let proof = self.check_code(&key_path, &user, code, true).await?;
+            .ok_or_else(challenge_ended)?;
+        let proof = self
+            .check_code(&key_path, &user, code, true)
+            .await
+            .map_err(|error| (Some("code_not_checked"), error))?;
         let spent = match &proof {
             None => false,
             Some(proof) => {
@@ -701,20 +796,21 @@ impl AccountsHandler {
                     // Used already: as good as wrong.
                     Err(error) if error.code == -32602 => false,
                     // Not saved: no session (fail closed).
-                    Err(error) => return Err(error),
+                    Err(error) => return Err((Some("not_saved"), error)),
                 }
             }
         };
         let Some(proof) = proof.filter(|_| spent) else {
             tracing::warn!(username = %user.username, "Wrong two-step code");
-            return Err(if attempt.failed() {
+            let error = if attempt.failed() {
                 start_again(LAST_WRONG_CODE)
             } else {
                 RpcError::invalid_params(WRONG_CODE)
-            });
+            };
+            return Err((Some("wrong_code"), error));
         };
         if !sessions.finish_challenge(challenge) {
-            return Err(start_again(START_AGAIN));
+            return Err(challenge_ended());
         }
         drop(attempt);
         sessions.clear_failures(&key);
@@ -725,7 +821,7 @@ impl AccountsHandler {
                 .accounts
                 .oidc_user(&user.username)
                 .filter(|_| st.config.accounts.oidc_active())
-                .ok_or_else(|| start_again(START_AGAIN))?;
+                .ok_or_else(challenge_ended)?;
             sessions.start_oidc_session(current)
         } else if user.saml {
             let current = st
@@ -733,7 +829,7 @@ impl AccountsHandler {
                 .accounts
                 .saml_user(&user.username)
                 .filter(|_| st.config.accounts.saml_active())
-                .ok_or_else(|| start_again(START_AGAIN))?;
+                .ok_or_else(challenge_ended)?;
             sessions.start_saml_session(current)
         } else if user.is_directory() {
             let current = st
@@ -741,17 +837,17 @@ impl AccountsHandler {
                 .accounts
                 .directory_user(&user.username)
                 .filter(|_| st.config.accounts.directory_active())
-                .ok_or_else(|| start_again(START_AGAIN))?;
+                .ok_or_else(challenge_ended)?;
             sessions.start_directory_session(current)
         } else {
             let current = st
                 .config
                 .accounts
                 .user(&user.username)
-                .ok_or_else(|| start_again(START_AGAIN))?;
+                .ok_or_else(challenge_ended)?;
             sessions.start_session(current)
         }
-        .map_err(RpcError::internal)?;
+        .map_err(|error| (Some("session_not_started"), RpcError::internal(error)))?;
         tracing::info!(username = %user.username, with = proof.kind(), "Two-step sign-in passed");
         Ok(json!({"token": token, "user": user_json(&st.config.accounts, &session)}))
     }

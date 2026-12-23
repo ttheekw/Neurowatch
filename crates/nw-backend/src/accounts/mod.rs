@@ -571,6 +571,10 @@ struct Pending {
     wrong: u8,
     /// Codes for it being checked now (see [`Attempt::on_challenge`]).
     checking: u8,
+    /// What the first step says in the audit log (its method and, for
+    /// single sign-on, the provider's MFA); null for a local password. The
+    /// first step writes no entry: the code step's entry has these.
+    first_step: serde_json::Value,
 }
 
 /// A secret shown for enrolment, not yet confirmed with a code. Never used
@@ -1117,30 +1121,53 @@ impl Sessions {
     /// A new code-step challenge for `user`, replacing any earlier one of
     /// theirs (one per user, so the table holds at most [`MAX_USERS`]).
     pub fn start_challenge(&self, user: &LocalUser) -> Option<String> {
-        self.challenge_for(&user.username, user.password.salt.clone())
+        self.challenge_for(
+            &user.username,
+            user.password.salt.clone(),
+            serde_json::Value::Null,
+        )
     }
 
-    /// A code-step challenge for a directory user with two-step sign-in.
-    pub fn start_directory_challenge(&self, user: &directory::DirectoryUser) -> Option<String> {
+    /// A code-step challenge for a directory user with two-step sign-in;
+    /// `first_step`: the directory sign-in's audit details.
+    pub fn start_directory_challenge(
+        &self,
+        user: &directory::DirectoryUser,
+        first_step: serde_json::Value,
+    ) -> Option<String> {
         let binding = user.two_step.as_ref()?.secret.nonce.clone();
-        self.challenge_for(&user.username, binding)
+        self.challenge_for(&user.username, binding, first_step)
     }
 
     /// A code-step challenge for a single sign-on user with two-step
-    /// sign-in (after the provider's sign-in).
-    pub fn start_oidc_challenge(&self, user: &oidc::OidcUser) -> Option<String> {
+    /// sign-in (after the provider's sign-in, whose audit details are
+    /// `first_step`).
+    pub fn start_oidc_challenge(
+        &self,
+        user: &oidc::OidcUser,
+        first_step: serde_json::Value,
+    ) -> Option<String> {
         let binding = user.two_step.as_ref()?.secret.nonce.clone();
-        self.challenge_for(&user.username, binding)
+        self.challenge_for(&user.username, binding, first_step)
     }
 
     /// A code-step challenge for a SAML user with two-step sign-in (after
-    /// the IdP's sign-in).
-    pub fn start_saml_challenge(&self, user: &saml::SamlUser) -> Option<String> {
+    /// the IdP's sign-in, whose audit details are `first_step`).
+    pub fn start_saml_challenge(
+        &self,
+        user: &saml::SamlUser,
+        first_step: serde_json::Value,
+    ) -> Option<String> {
         let binding = user.two_step.as_ref()?.secret.nonce.clone();
-        self.challenge_for(&user.username, binding)
+        self.challenge_for(&user.username, binding, first_step)
     }
 
-    fn challenge_for(&self, username: &str, binding: String) -> Option<String> {
+    fn challenge_for(
+        &self,
+        username: &str,
+        binding: String,
+        first_step: serde_json::Value,
+    ) -> Option<String> {
         let challenge = hex(&random_bytes::<32>()?);
         let name = username.to_lowercase();
         let mut pending = locked(&self.pending);
@@ -1154,9 +1181,20 @@ impl Sessions {
                 expires: now + CHALLENGE_TTL,
                 wrong: 0,
                 checking: 0,
+                first_step,
             },
         );
         Some(challenge)
+    }
+
+    /// For the audit log: whom `challenge` was made for (name in lower case)
+    /// and its first step's details, while it is in the table, current or
+    /// not. Read before a code is checked, since a wrong one can end it.
+    /// Changes nothing.
+    pub fn challenge_audit(&self, challenge: &str) -> Option<(String, serde_json::Value)> {
+        locked(&self.pending)
+            .get(challenge)
+            .map(|p| (p.user.clone(), p.first_step.clone()))
     }
 
     /// The user (as configured) a challenge is for, if it is still current:

@@ -27,6 +27,11 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   their own copies of some libraries NeuroWatch brings.
 - **Fixed: ≡ → Getting Started did nothing in fullscreen.** It now opens the
   checklist there too.
+- **Fixed: the audit log said "Signed in" for a two-step sign-in before its
+  code was given.** A two-step sign-in is now recorded once, when its code is
+  checked, for local, directory and single sign-on users alike; a wrong or late
+  code is recorded as a failed sign-in of that user, and a sign-in left without
+  its code leaves no entry.
 - Packages for Chocolatey, the Snap Store, Flathub and the TrueNAS apps catalog
   are ready in `packaging/`. They are not in those stores yet.
 - **Single sign-on with SAML 2.0.** People can sign in to the desktop app in

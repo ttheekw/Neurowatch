@@ -837,21 +837,37 @@ async fn the_provider_mfa_stands_for_the_local_code_when_trusted() {
     rig.idp.set(|b| {
         b.claims.insert("amr".into(), json!(["pwd"]));
     });
+    let signed_in_before = rig.audit("sign_in_ok").await.len();
     let (done, page) = rig.sso().await;
     assert_eq!(done["status"], "complete");
     assert!(done.get("token").is_none());
     assert!(page.contains("two-step code"));
+    // Not signed in yet: no entry until the code is checked.
+    assert_eq!(rig.audit("sign_in_ok").await.len(), signed_in_before);
     let challenge = done["two_step"]["challenge"].as_str().unwrap();
     let now = rig.now.load(Ordering::SeqCst);
+    let code = totp(&secret, now);
     let signed_in = rig
         .call(
             "auth.login_code",
-            json!({"challenge": challenge, "code": totp(&secret, now)}),
+            json!({"challenge": challenge, "code": code}),
         )
         .await
         .unwrap();
     assert_eq!(signed_in["user"]["username"], "oidc:ann");
     assert_eq!(signed_in["user"]["two_step"], true);
+    // One sign-in, from the code step, with what the provider's step said.
+    let ok = rig.audit("sign_in_ok").await;
+    assert_eq!(ok.len(), signed_in_before + 1);
+    assert_eq!(
+        (ok[0].actor.as_str(), ok[0].target.as_str()),
+        ("oidc:ann", "oidc:ann")
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&ok[0].details).unwrap(),
+        json!({"method": "oidc", "provider_mfa": false, "second_step": true})
+    );
+    assert!(!ok[0].details.contains(challenge) && !ok[0].details.contains(&code));
     rig.now.fetch_add(30, Ordering::SeqCst);
 
     // MFA at the provider, trusted (the default): no local code.

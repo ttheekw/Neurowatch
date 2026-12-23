@@ -605,21 +605,38 @@ async fn the_idp_mfa_stands_for_the_local_code_when_trusted() {
     rig.now.fetch_add(30, Ordering::SeqCst);
 
     // A password at the IdP: the local code is asked.
+    let signed_in_before = rig.audit("sign_in_ok").await.len();
     let (done, page) = rig.sso(|_| {}).await;
     assert_eq!(done["status"], "complete");
     assert!(done.get("token").is_none());
     assert!(page.contains("two-step code"));
+    // Not signed in yet: no entry until the code is checked.
+    assert_eq!(rig.audit("sign_in_ok").await.len(), signed_in_before);
     let challenge = done["two_step"]["challenge"].as_str().unwrap();
     let now = rig.now.load(Ordering::SeqCst);
+    let code = totp(&secret, now);
     let signed_in = rig
         .call(
             "auth.login_code",
-            json!({"challenge": challenge, "code": totp(&secret, now)}),
+            json!({"challenge": challenge, "code": code}),
         )
         .await
         .unwrap();
     assert_eq!(signed_in["user"]["username"], "saml:alice@example.com");
     assert_eq!(signed_in["user"]["two_step"], true);
+    // One sign-in, from the code step, with what the IdP's step said.
+    let ok = rig.audit("sign_in_ok").await;
+    assert_eq!(ok.len(), signed_in_before + 1);
+    assert_eq!(
+        (ok[0].actor.as_str(), ok[0].target.as_str()),
+        ("saml:alice@example.com", "saml:alice@example.com")
+    );
+    let details: Value = serde_json::from_str(&ok[0].details).unwrap();
+    assert_eq!(details["method"], "saml");
+    assert_eq!(details["second_step"], true);
+    assert_eq!(details["provider_mfa"], false);
+    assert!(details["authn_context"].is_string(), "{details}");
+    assert!(!ok[0].details.contains(challenge) && !ok[0].details.contains(&code));
     rig.now.fetch_add(30, Ordering::SeqCst);
 
     // Every listed MFA context, trusted (the default): no local code.

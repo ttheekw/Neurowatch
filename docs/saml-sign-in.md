@@ -274,6 +274,11 @@ before and after (certificates by their SHA-256 fingerprint); and **SAML
 session ended** with its reason (`session_not_on_or_after`, `max_session` or
 `settings_changed`). The assertion itself is never logged or stored.
 
+When NeuroWatch asks a two-step code after the browser, the sign-in is
+recorded when the code is checked: **Sign-in** with `"second_step": true`, or
+**Sign-in failed** with the reason (`wrong_code`, `challenge_invalid`,
+`locked_out`…). A sign-in left without its code leaves no **Sign-in** entry.
+
 ## Troubleshooting
 
 - **The IdP shows an error about the reply or ACS address:** register exactly
