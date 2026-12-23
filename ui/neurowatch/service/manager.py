@@ -48,7 +48,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from neurowatch.cloud.key_lock import CloudKeyLock
 from neurowatch.service import probe
@@ -119,6 +119,9 @@ _DISPLAY_ENV = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY")
 _TRAY_DESKTOP = "neurowatch-tray.desktop"
 #: Under Flatpak: the command the desktop agreed to start at sign-in.
 _PORTAL_RECORD = "start-at-sign-in.json"
+#: Next to it: a command the desktop is being asked to start (or may have
+#: registered while its record could not be saved).
+_PORTAL_PENDING_SUFFIX = ".pending"
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _RUN_VALUE = "NeuroWatch"
 
@@ -727,6 +730,14 @@ def _system_tool_env() -> dict[str, str]:
     return env
 
 
+def _remove_quietly(path: Path) -> None:
+    """Remove a file that is no longer needed; one that stays is only logged."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as error:
+        logger.warning("Could not remove %s: %s", path, error)
+
+
 class LoginItems:
     """Start the tray at login: XDG autostart (Linux), a ``Run`` value (Windows).
 
@@ -734,7 +745,11 @@ class LoginItems:
     which the desktop session never reads: the desktop's Background portal
     adds (or removes) the entry on the host instead. The portal cannot be
     asked what it registered, so the command it agreed to is kept in the
-    state folder (``_PORTAL_RECORD``)."""
+    state folder (``_PORTAL_RECORD``). The record is written before the
+    desktop is asked and put in place once it agreed; if that fails, the
+    desktop is asked to undo the change. Removing the entry asks the desktop
+    only when something was recorded, so a user who never turned starting at
+    sign-in on is never asked."""
 
     def __init__(
         self,
@@ -788,6 +803,10 @@ class LoginItems:
     def _record_path(self) -> Path:
         return self._record or state_dir() / _PORTAL_RECORD
 
+    def _pending_path(self) -> Path:
+        record = self._record_path()
+        return record.with_name(record.name + _PORTAL_PENDING_SUFFIX)
+
     def _recorded(self) -> list[str] | None:
         try:
             value = json.loads(self._record_path().read_text())
@@ -798,19 +817,54 @@ class LoginItems:
         return None
 
     def _portal_install(self, argv: list[str]) -> None:
-        if self._recorded() == argv:
+        previous = self._recorded()
+        if previous == argv:
             return
-        self._ask_portal(autostart=True, commandline=argv)
-        path = self._record_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(argv))
+        pending = self._pending_path()
+        # Written before the desktop is asked: a folder that cannot be written
+        # to (a full disk, no permission) then leaves the desktop unchanged.
+        try:
+            pending.parent.mkdir(parents=True, exist_ok=True)
+            pending.write_text(json.dumps(argv))
+        except OSError as error:
+            _remove_quietly(pending)
+            raise StartAtSignInError(f"its record could not be saved ({error})") from error
+        try:
+            self._ask_portal(autostart=True, commandline=argv)
+        except StartAtSignInError:
+            _remove_quietly(pending)
+            raise
+        try:
+            pending.replace(self._record_path())
+        except OSError as error:
+            self._undo_portal_install(previous, error)
         logger.info("Tray starts at login (desktop background portal): %s", shlex.join(argv))
 
+    def _undo_portal_install(self, previous: list[str] | None, error: OSError) -> NoReturn:
+        """The desktop registered a command whose record could not be saved:
+        ask it to go back to what the record says (the previous command, or
+        nothing), so the two agree again."""
+        try:
+            if previous is None:
+                self._ask_portal(autostart=False)
+            else:
+                self._ask_portal(autostart=True, commandline=previous)
+        except StartAtSignInError as undo_error:
+            # The pending record stays, so uninstall() still asks the desktop.
+            raise StartAtSignInError(
+                f"its record could not be saved ({error}) and undoing it failed"
+                f" ({undo_error}), so the desktop may still start NeuroWatch at sign-in"
+            ) from error
+        _remove_quietly(self._pending_path())
+        raise StartAtSignInError(f"its record could not be saved ({error})") from error
+
     def _portal_uninstall(self) -> None:
-        if self._recorded() is None:
-            return  # nothing was registered
+        record, pending = self._record_path(), self._pending_path()
+        if not record.exists() and not pending.exists():
+            return  # never registered: the desktop is not asked
         self._ask_portal(autostart=False)
-        self._record_path().unlink(missing_ok=True)
+        record.unlink(missing_ok=True)
+        pending.unlink(missing_ok=True)
 
     def _ask_portal(self, **request: Any) -> None:
         try:

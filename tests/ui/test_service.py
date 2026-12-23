@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import socket
 import subprocess
 import sys
 import threading
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -1518,18 +1520,33 @@ def test_login_runtime_dir_is_only_the_users_own(tmp_path) -> None:
 
 
 class FakePortal:
-    """Records Background portal requests; refuses them with ``error``."""
+    """Records Background portal requests; refuses them with ``error``.
 
-    def __init__(self, error: str | None = None) -> None:
+    ``answers`` go first, one per request: None agrees, a string refuses.
+    With ``results``, the desktop answers with them and ``response_problem``
+    judges the answer, as ``request_background`` does."""
+
+    def __init__(
+        self,
+        error: str | None = None,
+        *,
+        answers: Sequence[str | None] = (),
+        results: dict[str, Any] | None = None,
+    ) -> None:
         self.calls: list[dict[str, Any]] = []
         self.error = error
+        self.answers = list(answers)
+        self.results = results
 
     def __call__(self, **request: Any) -> None:
-        self.calls.append(request)
-        if self.error is not None:
-            from neurowatch.service.background_portal import BackgroundPortalError
+        from neurowatch.service.background_portal import BackgroundPortalError, response_problem
 
-            raise BackgroundPortalError(self.error)
+        self.calls.append(request)
+        error = self.answers.pop(0) if self.answers else self.error
+        if error is None and self.results is not None:
+            error = response_problem(0, self.results, request["autostart"])
+        if error is not None:
+            raise BackgroundPortalError(error)
 
 
 def _flatpak_controller(tmp_path, portal: FakePortal, *, flatpak: bool = True):
@@ -1636,6 +1653,159 @@ def test_flatpak_turning_off_refused_keeps_it_shown_on(tmp_path, packaged) -> No
     assert controller.starts_at_login()
 
 
+def test_flatpak_turning_off_kept_on_by_the_desktop_keeps_the_record(tmp_path, packaged) -> None:
+    """A successful answer that still says ``autostart: true`` did not turn it off."""
+    from neurowatch.service.manager import shown_startup_prefs
+    from neurowatch.service.startup import StartupPrefs, load_prefs
+
+    portal = FakePortal()
+    controller, items = _flatpak_controller(tmp_path, portal)
+    assert controller.apply_startup(StartupPrefs(at_login=True)) == []
+    recorded = items._recorded()
+
+    portal.results = {"autostart": True}
+    [problem] = controller.apply_startup(StartupPrefs(at_login=False))
+
+    assert portal.calls[-1] == {"autostart": False}
+    assert problem == "Could not turn off starting at sign-in: the desktop kept it on."
+    assert items._recorded() == recorded, "the record is kept"
+    assert load_prefs().at_login and shown_startup_prefs(load_prefs(), items).at_login
+    assert controller.starts_at_login()
+
+
+def _fail_for_pending(monkeypatch, method: str) -> None:
+    """Make ``Path.<method>`` fail with a full disk for the pending record."""
+    real = getattr(Path, method)
+
+    def failing(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self.name.endswith(".pending"):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, method, failing)
+
+
+def _record_files(tmp_path) -> list[str]:
+    folder = tmp_path / "record"
+    return sorted(path.name for path in folder.iterdir()) if folder.exists() else []
+
+
+def test_flatpak_record_not_written_leaves_the_desktop_unchanged(
+    tmp_path, packaged, monkeypatch
+) -> None:
+    from neurowatch.service.manager import shown_startup_prefs
+    from neurowatch.service.startup import StartupPrefs, load_prefs
+
+    portal = FakePortal()
+    controller, items = _flatpak_controller(tmp_path, portal)
+    full = os.strerror(errno.ENOSPC)
+
+    with monkeypatch.context() as patch:
+        _fail_for_pending(patch, "write_text")
+        [problem] = controller.apply_startup(StartupPrefs(at_login=True))
+
+    assert problem == (
+        "Could not turn on starting at sign-in: its record could not be saved"
+        f" ([Errno {errno.ENOSPC}] {full})."
+    )
+    assert portal.calls == [], "the desktop is not asked"
+    assert _record_files(tmp_path) == []
+    assert not load_prefs().at_login and not shown_startup_prefs(load_prefs(), items).at_login
+
+    # Already on: a new command that cannot be saved keeps the old one.
+    assert controller.apply_startup(StartupPrefs(at_login=True)) == []
+    recorded = items._recorded()
+    with monkeypatch.context() as patch:
+        _fail_for_pending(patch, "write_text")
+        [problem] = controller.apply_startup(StartupPrefs(at_login=True, open_window=True))
+    assert "its record could not be saved" in problem
+    assert len(portal.calls) == 1, "asked only for the first command"
+    assert items._recorded() == recorded
+    assert _record_files(tmp_path) == ["start-at-sign-in.json"]
+    assert controller.starts_at_login()
+
+
+def test_flatpak_record_not_kept_undoes_the_desktop_change(tmp_path, packaged, monkeypatch) -> None:
+    from neurowatch.service.manager import shown_startup_prefs
+    from neurowatch.service.startup import StartupPrefs, load_prefs
+
+    portal = FakePortal()
+    controller, items = _flatpak_controller(tmp_path, portal)
+
+    with monkeypatch.context() as patch:
+        _fail_for_pending(patch, "replace")
+        [problem] = controller.apply_startup(StartupPrefs(at_login=True))
+
+    assert problem.startswith(
+        "Could not turn on starting at sign-in: its record could not be saved"
+    )
+    assert [call["autostart"] for call in portal.calls] == [True, False], "asked to undo it"
+    assert _record_files(tmp_path) == []
+    assert not load_prefs().at_login and not shown_startup_prefs(load_prefs(), items).at_login
+
+    # Already on: the desktop is asked to go back to the recorded command.
+    assert controller.apply_startup(StartupPrefs(at_login=True)) == []
+    recorded = items._recorded()
+    with monkeypatch.context() as patch:
+        _fail_for_pending(patch, "replace")
+        [problem] = controller.apply_startup(StartupPrefs(at_login=True, open_window=True))
+    assert "its record could not be saved" in problem
+    assert portal.calls[-1] == {"autostart": True, "commandline": recorded}
+    assert portal.calls[-2]["commandline"] != recorded
+    assert items._recorded() == recorded
+    assert _record_files(tmp_path) == ["start-at-sign-in.json"]
+    assert controller.starts_at_login()
+
+
+def test_flatpak_undo_failed_says_so_and_turning_off_still_asks_the_desktop(
+    tmp_path, packaged, monkeypatch
+) -> None:
+    from neurowatch.service.startup import StartupPrefs
+
+    portal = FakePortal(answers=[None, "the desktop did not answer"])
+    controller, _ = _flatpak_controller(tmp_path, portal)
+
+    with monkeypatch.context() as patch:
+        _fail_for_pending(patch, "replace")
+        [problem] = controller.apply_startup(StartupPrefs(at_login=True))
+
+    assert problem.startswith(
+        "Could not turn on starting at sign-in: its record could not be saved"
+    )
+    assert problem.endswith(
+        "and undoing it failed (the desktop did not answer),"
+        " so the desktop may still start NeuroWatch at sign-in."
+    )
+    assert _record_files(tmp_path) == ["start-at-sign-in.json.pending"]
+
+    # The desktop may still start it: turning it off asks the desktop.
+    assert controller.apply_startup(StartupPrefs(at_login=False, open_window=True)) == []
+    assert portal.calls[-1] == {"autostart": False}
+    assert _record_files(tmp_path) == []
+    assert not controller.starts_at_login()
+
+
+def test_flatpak_turning_off_asks_the_desktop_only_if_it_was_on(tmp_path, packaged) -> None:
+    from neurowatch.service.startup import StartupPrefs
+
+    portal = FakePortal(error="must not be asked")
+    controller, _ = _flatpak_controller(tmp_path, portal)
+
+    # Never turned on: changing another startup choice leaves the desktop alone.
+    assert controller.apply_startup(StartupPrefs(at_login=False, open_window=True)) == []
+    assert cli.main(["uninstall"], controller=controller) == 0
+    assert portal.calls == []
+
+    # A record that cannot be read still says something was registered.
+    record = tmp_path / "record" / "start-at-sign-in.json"
+    record.parent.mkdir(parents=True)
+    record.write_text("{not json")
+    portal.error = None
+    assert controller.apply_startup(StartupPrefs(at_login=False)) == []
+    assert portal.calls == [{"autostart": False}]
+    assert not record.exists()
+
+
 def test_flatpak_opening_the_app_does_not_ask_the_desktop(tmp_path, packaged) -> None:
     """Every launch registers what starts at sign-in; under Flatpak the desktop
     may ask the user, so a launch only refreshes what they already turned on."""
@@ -1695,6 +1865,11 @@ def test_background_portal_answers_in_plain_words() -> None:
     assert response_problem(0, {"autostart": True}, True) is None
     assert response_problem(0, {}, False) is None
     assert response_problem(0, {"autostart": False}, True) == "the desktop did not allow it"
+    assert response_problem(0, {}, True) == "the desktop did not allow it"
+    assert response_problem(0, {"autostart": False}, False) is None
+    # Turning it off: an answer that still starts it at sign-in did not.
+    assert response_problem(0, {"autostart": True}, False) == "the desktop kept it on"
+    assert response_problem(1, {"autostart": True}, False) == "it was refused"
     assert response_problem(1, {}, True) == "it was refused"
     assert response_problem(2, {}, True) == "the desktop could not complete the request"
 
