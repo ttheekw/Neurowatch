@@ -42,7 +42,7 @@ STEP_GATE = "env.SIGNPATH_SIGN == 'true'"
 UNSIGNED_STEPS = [
     ("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7", None, "e470010ca3a718d9"),
     ("Set up MSVC (x64)", None, "6d78c269472e76d7"),
-    ("Install GStreamer (MSVC)", None, "0cbd0d8ad743d298"),
+    ("Install GStreamer (MSVC)", None, "114e28aceb44f1c1"),
     (
         "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7",
         None,

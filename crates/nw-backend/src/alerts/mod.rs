@@ -601,14 +601,15 @@ impl AlertService {
             let wants_clip = channel.attach_clip
                 && clip::eligible(&alert.event)
                 && !(headless && matches!(channel.target, ChannelTarget::Desktop));
-            let same_event = delayed.iter().position(|batch| {
+            let queued = delayed.len();
+            let same_event = delayed.iter_mut().find(|batch| {
                 batch
                     .first()
                     .is_some_and(|(_, a)| a.event.id == alert.event.id)
             });
             match same_event {
-                Some(at) if wants_clip => delayed[at].push((channel, alert)),
-                None if wants_clip && clips.len() + delayed.len() < CLIP_QUEUE => {
+                Some(batch) if wants_clip => batch.push((channel, alert)),
+                None if wants_clip && clips.len() + queued < CLIP_QUEUE => {
                     delayed.push(vec![(channel, alert)]);
                 }
                 _ => self.dispatch(channel, alert, headless),
