@@ -7,6 +7,9 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Fixed: events without a picture.** When several detections started close
+  together, only the first two got a saved picture. The others now wait their
+  turn, and a picture that fails is tried again.
 - **Fixed: saved detection boxes in Playback raised an error** on every
   picture, and other cameras' boxes were not updated.
 - **Fixed: the app crashed as it closed** after the Plugins page had shown a

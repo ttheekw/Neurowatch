@@ -35,6 +35,18 @@ const MAX_RETAKES: u8 = 6;
 const BEST_GAP: Duration = Duration::from_secs(2);
 /// How often waiting better pictures are looked at.
 const BEST_TICK: Duration = Duration::from_millis(500);
+/// Pictures of events made at once.
+const MAX_MAKING: usize = 2;
+/// New events waiting for their first picture while [`MAX_MAKING`] others are
+/// made; past it the oldest go without.
+const MAX_WAITING: usize = 64;
+/// A first picture that could not be made is tried again this many times…
+const MAX_TRIES_AGAIN: u8 = 2;
+/// …this long after the last try.
+const TRY_AGAIN_AFTER: Duration = Duration::from_secs(2);
+/// An event waiting longer goes without: the picture would show another
+/// moment.
+const MAX_WAIT: Duration = Duration::from_secs(30);
 /// Events followed for a better picture at once.
 const MAX_FOLLOWED: usize = 128;
 
@@ -629,6 +641,69 @@ impl Followed {
     }
 }
 
+/// A new event waiting for its first picture, or having it made.
+#[derive(Debug)]
+struct Waiting {
+    event: nw_core::event::EventRecord,
+    since: Instant,
+    /// Not tried before this.
+    due: Instant,
+    tried_again: u8,
+}
+
+/// The new events waiting for their first picture, oldest first.
+#[derive(Debug, Default)]
+struct WaitingLine(std::collections::VecDeque<Waiting>);
+
+impl WaitingLine {
+    fn add(&mut self, event: nw_core::event::EventRecord, now: Instant) {
+        self.push(Waiting {
+            event,
+            since: now,
+            due: now,
+            tried_again: 0,
+        });
+    }
+
+    /// Wait again after a try that made no picture; `false` when it has had
+    /// its tries.
+    fn again(&mut self, mut waiting: Waiting, now: Instant) -> bool {
+        if waiting.tried_again >= MAX_TRIES_AGAIN {
+            return false;
+        }
+        waiting.tried_again += 1;
+        waiting.due = now + TRY_AGAIN_AFTER;
+        self.push(waiting);
+        true
+    }
+
+    fn push(&mut self, waiting: Waiting) {
+        self.0.push_back(waiting);
+        while self.0.len() > MAX_WAITING {
+            if let Some(dropped) = self.0.pop_front() {
+                tracing::debug!(id = dropped.event.id, "Event picture: too many waiting");
+            }
+        }
+    }
+
+    /// The next event to make a picture of now, if one is due.
+    fn next(&mut self, now: Instant) -> Option<Waiting> {
+        self.0.retain(|waiting| {
+            let in_time = now.saturating_duration_since(waiting.since) < MAX_WAIT;
+            if !in_time {
+                tracing::debug!(id = waiting.event.id, "Event picture: waited too long");
+            }
+            in_time
+        });
+        let at = self.0.iter().position(|waiting| waiting.due <= now)?;
+        self.0.remove(at)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// The better-scored picture event `followed` should be taken again for
 /// now, if any: one noted later than its picture, scoring at least
 /// [`BEST_GAIN`] more, while a keyframe near it can still be had, at most
@@ -897,9 +972,10 @@ impl Makers {
 }
 
 /// Event pictures. Only two image requests can be active; event producers
-/// never wait for them. A new event's picture comes first; a better one (a
-/// higher score its plugin reported on a later picture) is taken only while
-/// nothing else is being made.
+/// never wait for them. A new event's picture comes first: while two are
+/// being made it waits its turn ([`WaitingLine`]), and one that failed is
+/// tried again. A better one (a higher score its plugin reported on a later
+/// picture) is taken only while nothing else is being made or waits.
 pub async fn run(
     state: Arc<tokio::sync::RwLock<crate::app_state::AppState>>,
     mut shutdown: tokio::sync::broadcast::Receiver<()>,
@@ -909,6 +985,9 @@ pub async fn run(
     let mut notices = hub.subscribe();
     let mut tasks: tokio::task::JoinSet<Made> = tokio::task::JoinSet::new();
     let mut followed: std::collections::BTreeMap<i64, Followed> = Default::default();
+    let mut waiting = WaitingLine::default();
+    // First pictures being made now.
+    let mut making: HashMap<i64, Waiting> = HashMap::new();
     let mut tick = tokio::time::interval(BEST_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -917,7 +996,15 @@ pub async fn run(
             _ = shutdown.recv() => break,
             joined = tasks.join_next(), if !tasks.is_empty() => {
                 if let Some(Ok(made)) = joined {
-                    if let Some(entry) = followed.get_mut(&made.id) {
+                    let mut again = false;
+                    if let (Some(first), None) = (making.remove(&made.id), &made.saved) {
+                        again = waiting.again(first, Instant::now());
+                        if !again {
+                            tracing::debug!(id = made.id, "Event picture: none could be made");
+                        }
+                    }
+                    // One tried again stays busy.
+                    if let Some(entry) = followed.get_mut(&made.id).filter(|_| !again) {
                         entry.busy = false;
                         entry.last = Instant::now();
                         if let Some((picture_us, score, boxed)) = made.saved {
@@ -932,8 +1019,11 @@ pub async fn run(
                     }
                 }
                 // A task that stopped leaves its event busy: it ages out.
+                if tasks.is_empty() {
+                    making.clear();
+                }
             },
-            _ = tick.tick(), if !followed.is_empty() => {
+            _ = tick.tick(), if !followed.is_empty() || !waiting.is_empty() => {
                 look_at = followed.keys().copied().collect();
             },
             notice = notices.recv() => {
@@ -948,27 +1038,52 @@ pub async fn run(
                     }
                     // Not followed: an event of another source, or one whose
                     // first picture was not made.
-                } else if notice.event.kind.is_activity() && tasks.len() < 2 {
-                    let Some(camera_id) = notice.event.camera_id.clone() else { continue; };
-                    let (camera, makers) = {
-                        let state = state.read().await;
-                        (
-                            state.config.cameras.iter().find(|c| c.id == camera_id).cloned(),
-                            Makers::of(&state),
-                        )
-                    };
-                    let Some(camera) = camera else { continue; };
-                    if notice.event.source == nw_core::event::EventSource::Plugin {
-                        followed.insert(id, Followed::new(notice.event.clone()));
-                    }
-                    tasks.spawn(makers.first(camera, notice.event));
+                } else if notice.event.kind.is_activity() && notice.event.camera_id.is_some() {
+                    waiting.add(notice.event, Instant::now());
                 }
             }
         }
-        // Better pictures, while no other picture is being made.
+        // First pictures, as many at once as may be made.
+        while tasks.len() < MAX_MAKING {
+            let Some(next) = waiting.next(Instant::now()) else {
+                break;
+            };
+            let (camera, makers) = {
+                let state = state.read().await;
+                (
+                    state
+                        .config
+                        .cameras
+                        .iter()
+                        .find(|c| Some(c.id.as_str()) == next.event.camera_id.as_deref())
+                        .cloned(),
+                    Makers::of(&state),
+                )
+            };
+            let Some(camera) = camera else {
+                continue;
+            };
+            let id = next.event.id;
+            if next.event.source == nw_core::event::EventSource::Plugin {
+                match followed.get_mut(&id) {
+                    Some(entry) => entry.last = Instant::now(),
+                    None => {
+                        let mut entry = Followed::new(next.event.clone());
+                        // It may have ended while it waited.
+                        if hub.open_event(id).is_none() {
+                            entry.ended = Some(Instant::now());
+                        }
+                        followed.insert(id, entry);
+                    }
+                }
+            }
+            tasks.spawn(makers.first(camera, next.event.clone()));
+            making.insert(id, next);
+        }
+        // Better pictures, while no other picture is being made or waits.
         let now_us = crate::events::now_ms().saturating_mul(1000);
         for id in look_at {
-            if !tasks.is_empty() {
+            if !tasks.is_empty() || !waiting.is_empty() {
                 break;
             }
             let Some(entry) = followed.get(&id) else {
@@ -1872,6 +1987,114 @@ mod tests {
         }
         let path = thumbnail_path("42.jpg").unwrap();
         assert!(path.ends_with("events/42.jpg") || path.ends_with("events\\42.jpg"));
+    }
+
+    fn waiting_event(hub: &crate::events::EventHub) -> nw_core::event::EventRecord {
+        hub.start(crate::events::NewEvent::new(
+            Some("gate".into()),
+            nw_core::event::EventKind::Motion,
+            nw_core::event::EventSource::Onvif,
+        ))
+    }
+
+    #[test]
+    fn the_waiting_line_is_in_order_bounded_and_tries_again_a_few_times() {
+        let db = crate::db::connection::open_in_memory().unwrap();
+        let hub = crate::events::EventHub::new(Arc::new(Mutex::new(db)));
+        let events: Vec<_> = (0..MAX_WAITING + 3).map(|_| waiting_event(&hub)).collect();
+        let now = Instant::now();
+        let mut line = WaitingLine::default();
+        for event in &events {
+            line.add(event.clone(), now);
+        }
+        assert_eq!(line.0.len(), MAX_WAITING);
+        let mut first = line.next(now).unwrap();
+        assert_eq!(first.event.id, events[3].id, "the oldest went without");
+        // A failed one waits a little, and does not hold up the others.
+        for _ in 0..MAX_TRIES_AGAIN {
+            let id = first.event.id;
+            assert!(line.again(first, now));
+            assert_ne!(line.next(now).unwrap().event.id, id);
+            line.0.retain(|waiting| waiting.event.id == id);
+            first = line.next(now + TRY_AGAIN_AFTER).unwrap();
+            assert_eq!(first.event.id, id);
+            line.add(events[5].clone(), now);
+        }
+        assert!(!line.again(first, now), "it had its tries");
+        // Too late: the picture would show another moment.
+        assert!(line.next(now + MAX_WAIT).is_none());
+        assert!(line.is_empty());
+    }
+
+    /// Several objects appear at once, more than are made at once, and the
+    /// snapshot workers are busy at first: every event gets its picture.
+    #[tokio::test]
+    async fn every_event_of_a_burst_gets_its_picture_even_after_a_failed_try() {
+        use nw_core::event::{EventKind, EventSource};
+        let _env = DATA_HOME.lock().await;
+        let data = std::env::temp_dir().join(format!("nw-snapshot-burst-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data).unwrap();
+        std::env::set_var("XDG_DATA_HOME", &data);
+        let mut config = crate::config::AppConfig::default();
+        let camera = nw_core::camera::CameraConfig::new("Gate", "rtsp://127.0.0.1:9/live");
+        config.cameras.push(camera.clone());
+        let state = Arc::new(tokio::sync::RwLock::new(
+            crate::app_state::AppState::with_database(
+                config,
+                data.join("config.json"),
+                crate::pipeline::hwaccel::HwAccelKind::Software,
+                crate::db::connection::open_in_memory().unwrap(),
+            ),
+        ));
+        let (hub, pictures) = {
+            let st = state.read().await;
+            (Arc::clone(&st.events), Arc::clone(&st.snapshots))
+        };
+        let (shutdown, shutdown_rx) = tokio::sync::broadcast::channel(1);
+        let busy = Arc::clone(&pictures.slots)
+            .acquire_many_owned(2)
+            .await
+            .unwrap();
+        let task = tokio::spawn(run(Arc::clone(&state), shutdown_rx));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let ids: Vec<i64> = (0..8)
+            .map(|_| {
+                hub.start(crate::events::NewEvent::new(
+                    Some(camera.id.clone()),
+                    EventKind::Object,
+                    EventSource::Onvif,
+                ))
+                .id
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(hub.open_events().iter().all(|e| e.thumbnail.is_none()));
+        let (caps, buffer) = jpeg_sample();
+        pictures.record(&camera.id, caps, buffer);
+        drop(busy);
+        let started = Instant::now();
+        loop {
+            let open = hub.open_events();
+            let missing = ids
+                .iter()
+                .filter(|id| !open.iter().any(|e| e.id == **id && e.thumbnail.is_some()))
+                .count();
+            if missing == 0 {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(9),
+                "{missing} of {} events have no picture",
+                ids.len()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        shutdown.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(data);
     }
 
     #[tokio::test]
