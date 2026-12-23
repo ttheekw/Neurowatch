@@ -7,6 +7,8 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Fixed: the time, codec and frame rate label on the video wall** went back to
+  `-- fps` and changed size each time the wall moved to another page.
 - **Fixed: "not approved automatically" stayed on the Plugins page** after you
   reviewed and approved the plugin yourself.
 - **Fixed: plugin settings flickered** when a section was opened or closed.

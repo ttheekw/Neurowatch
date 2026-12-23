@@ -142,6 +142,16 @@ def activity_badge_text(names: Sequence[str], room: int | None, width: Callable[
     return ""
 
 
+def _steady_width(info: str, metrics: QFontMetrics) -> int:
+    """The bottom strip's text width with every digit at its widest and room
+    for a two-digit rate, so a changing clock or rate never moves the strip."""
+    head, separator, rate = info.rpartition("|")
+    if separator and rate.endswith(" fps") and len(rate) < len("  00.0 fps"):
+        info = f"{head}|  00.0 fps"
+    widest = max("0123456789", key=metrics.horizontalAdvance)
+    return metrics.horizontalAdvance("".join(widest if c.isdigit() else c for c in info))
+
+
 def _wall_clock_text() -> str:
     """Now on the recorder's clock (its time zone), for a live tile."""
     return recorder_time.format_ms(time.time() * 1000, "%H:%M:%S", "--:--:--")
@@ -1682,7 +1692,7 @@ class CellWidget(QWidget):
     def _render_info_strip(self, info: str, max_w: int, dpr: float) -> QPixmap:
         font = _overlay_fonts()["info"]
         fm = QFontMetrics(font)
-        tw = max(1, min(max_w, fm.horizontalAdvance(info) + 12))
+        tw = max(1, min(max_w, _steady_width(info, fm) + 12))
         th = fm.height() + 4
         strip = QPixmap(round(tw * dpr), round(th * dpr))
         strip.setDevicePixelRatio(dpr)

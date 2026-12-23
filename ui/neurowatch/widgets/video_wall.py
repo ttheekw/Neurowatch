@@ -369,6 +369,9 @@ class VideoWallWidget(QWidget):
         self._status_by_id: dict[str, str] = {}
         # cam_id -> (last_frame_ts, smoothed_fps, last_ui_emit_ts)
         self._fps_state: dict[str, tuple[float, float, float]] = {}
+        # The rate each camera's tile last showed, so a page shown again opens
+        # with it instead of "-- fps" until the next measurement.
+        self._shown_fps: dict[str, float] = {}
         self._encoding_by_id: dict[str, str] = {}
         # cam_id -> the camera's audio track ("AAC", …), when it has one.
         self._audio_by_id: dict[str, str] = {}
@@ -486,6 +489,7 @@ class VideoWallWidget(QWidget):
         self._cam_by_id = {cam.id: cam for cam in self._cameras}
         self._update_placements()
         self._encoding_by_id = {cam.id: self._infer_encoding(cam) for cam in self._cameras}
+        self._shown_fps = {k: v for k, v in self._shown_fps.items() if k in self._cam_by_id}
         # Prune quality state only for cameras that are gone.  Preserving entries
         # for existing cameras prevents needless pipeline restarts (and the SHM
         # race they trigger) when set_cameras() is called for an unrelated reason
@@ -896,6 +900,7 @@ class VideoWallWidget(QWidget):
             if self._quality_by_id.get(quality_cam.id) == target:
                 continue
             self._quality_by_id[quality_cam.id] = target
+            self._shown_fps.pop(quality_cam.id, None)  # the other stream's rate
             logger.info("Stream switch for cam_id=%s: %s", quality_cam.id, target)
             # Another stream: pictures held from this one are no use to its
             # results, and a tile keeps what it shows until the new one matches.
@@ -937,7 +942,9 @@ class VideoWallWidget(QWidget):
                 cell.set_status(CellStatus.NO_SUB)
                 continue
 
-            cell.set_stream_info(self._encoding_by_id.get(cam.id, "AUTO"), None)
+            cell.set_stream_info(
+                self._encoding_by_id.get(cam.id, "AUTO"), self._shown_fps.get(cam.id)
+            )
             cell.set_audio(self._audio_state(cam.id))
             cached = self._last_frame_by_id.get(cam.id)
             if cached is not None and self._shows_analysed(cam.id):
@@ -1673,6 +1680,8 @@ class VideoWallWidget(QWidget):
             return
         data, width, height, pixel_format = frame
         fps = self._update_fps(cam_id)
+        if fps is not None:
+            self._shown_fps[cam_id] = fps
         self._cells[cell_idx].set_stream_info(self._encoding_by_id.get(cam_id, "AUTO"), fps)
         if identity is None:
             identity = self._frame_identities.get(cam_id, (0, 0, 0))
@@ -1707,6 +1716,8 @@ class VideoWallWidget(QWidget):
             status = CellStatus.STREAMING
         if status != CellStatus.STREAMING:
             self._down_ids.add(cam_id)
+            if status != CellStatus.CONNECTING:  # opening again is not an outage
+                self._shown_fps.pop(cam_id, None)
         self._status_by_id[cam_id] = status
         if status == CellStatus.STREAMING:
             self._streaming_ids.add(cam_id)
