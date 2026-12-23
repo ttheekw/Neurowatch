@@ -1312,6 +1312,9 @@ impl AppState {
             if let Some(v) = ui.at("show_counts").as_bool() {
                 self.config.ui.show_counts = v;
             }
+            if let Some(v) = ui.at("show_tile_info").as_bool() {
+                self.config.ui.show_tile_info = v;
+            }
             if let Some(Ok(tiles)) = ui.get("tile_plugins").map(|v| {
                 serde_json::from_value::<
                     std::collections::BTreeMap<String, crate::config::TilePluginView>,
@@ -3063,6 +3066,24 @@ mod tests {
         let saved = std::fs::read_to_string(&st.config_path).expect("the config was written");
         let _ = std::fs::remove_file(&st.config_path);
         assert!(saved.contains("tile_plugins"), "survives a restart");
+    }
+
+    #[tokio::test]
+    async fn the_tile_info_strip_is_on_by_default_and_can_be_switched_off() {
+        let older: crate::config::UiConfig =
+            serde_json::from_value(serde_json::json!({"theme": "dark", "fullscreen": true}))
+                .expect("a config without the setting still loads");
+        assert!(older.show_tile_info);
+        let mut st = app_state(AppConfig::default());
+        st.update_config_settings(&serde_json::json!({"ui": {"show_tile_info": false}}))
+            .expect("settings should save");
+        st.update_config_settings(&serde_json::json!({"ui": {"theme": "dark"}}))
+            .expect("settings should save");
+        let saved = std::fs::read_to_string(&st.config_path).expect("the config was written");
+        let _ = std::fs::remove_file(&st.config_path);
+        assert!(!st.config.ui.show_tile_info, "kept when a save omits it");
+        let saved: AppConfig = serde_json::from_str(&saved).expect("the config reads back");
+        assert!(!saved.ui.show_tile_info, "survives a restart");
     }
 
     #[tokio::test]

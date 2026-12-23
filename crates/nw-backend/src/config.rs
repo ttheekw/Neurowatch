@@ -313,6 +313,9 @@ pub struct UiConfig {
     /// `tile_plugins`; off until asked for.
     #[serde(default)]
     pub show_counts: bool,
+    /// The time, codec and frame rate strip on each live wall tile.
+    #[serde(default = "default_true")]
+    pub show_tile_info: bool,
     /// What each camera's tile shows of its plugins (the tile's own buttons).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub tile_plugins: std::collections::BTreeMap<String, TilePluginView>,
@@ -1049,6 +1052,7 @@ impl Default for AppConfig {
                 wall_drawings: WallDrawings::default(),
                 drawings_on_analysed: true,
                 show_counts: false,
+                show_tile_info: true,
                 tile_plugins: std::collections::BTreeMap::new(),
             },
             debug: DebugConfig::default(),

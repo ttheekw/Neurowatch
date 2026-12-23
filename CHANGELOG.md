@@ -7,6 +7,9 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Hide the label on each camera.** Settings → Video Wall → **Show time, codec
+  and frame rate on each camera** (on by default) turns off the dark label at
+  the bottom of live cameras, in every window. Playback keeps its label.
 - **Fixed: the time, codec and frame rate label on the video wall** went back to
   `-- fps` and changed size each time the wall moved to another page.
 - **Fixed: "not approved automatically" stayed on the Plugins page** after you

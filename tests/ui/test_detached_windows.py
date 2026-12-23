@@ -876,6 +876,19 @@ def test_settings_turning_drawings_off_for_the_wall_removes_the_tiles_button(
     assert "drawings" in door._top_control_rects()
 
 
+def test_the_tile_label_setting_reaches_this_window_and_every_other(win) -> None:
+    window = win
+    window._config.setdefault("ui", {})["show_tile_info"] = False
+    _load(window, 10)
+    assert window._open_detached_window(1) is not None  # opened while it is off
+    assert len(window._walls()) == 2
+    window._apply_settings()
+    assert all(not cell._info_shown for wall in window._walls() for cell in wall._cells)
+    window._config["ui"]["show_tile_info"] = True
+    window._apply_settings()
+    assert all(cell._info_shown for wall in window._walls() for cell in wall._cells)
+
+
 def test_counts_stay_on_their_own_tile_and_the_plugins_page_shares_the_choice(
     win, monkeypatch
 ) -> None:

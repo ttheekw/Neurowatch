@@ -225,6 +225,7 @@ class CellWidget(QWidget):
         self._motion_alert_click_rect = QRect()
         self._motion_alert_click_at = -1.0
         self._mode: str = "live"  # "live" | "playback"
+        self._info_shown = True  # the live bottom strip: clock, codec, rate
         # Stream picked for this view from the context menu; None = Auto.
         self._stream_choice: str | None = None
         # slot -> (what it shows, rendered strip); see _cached_strip().
@@ -633,6 +634,13 @@ class CellWidget(QWidget):
         if fps is not None:
             self._fps = fps
 
+    def set_info_shown(self, shown: bool) -> None:
+        """``ui.show_tile_info``: the clock, codec and rate strip of a live
+        tile. A playback tile always shows it: its clock is the recording's."""
+        if shown != self._info_shown:
+            self._info_shown = shown
+            self.update()
+
     def set_aspect(self, mode: str) -> None:
         """Set aspect ratio lock: 'free', '16:9', or '4:3'."""
         self._aspect = mode
@@ -856,7 +864,8 @@ class CellWidget(QWidget):
             self._draw_speaker(painter, rect)
             self._draw_plugin_buttons(painter)
             self._draw_motion_alert(painter)
-            self._draw_bottom_info(painter, rect)
+            if self._info_shown or self._mode == "playback":
+                self._draw_bottom_info(painter, rect)
             if self.zoom_supported and self._zoom > 1.0:
                 self._zoom_reset_rect = self._draw_zoom_reset_btn(painter, rect)
             else:

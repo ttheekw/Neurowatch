@@ -87,3 +87,41 @@ def test_the_strip_keeps_its_width_as_the_clock_and_the_rate_change(wall) -> Non
 
 def test_the_strip_never_outgrows_a_small_tile(wall) -> None:
     assert _width(wall, "20:48:06  |  H264  |  24.8 fps", 60) == 60
+
+
+def _drawn(cell, monkeypatch) -> bool:
+    drawn: list[bool] = []
+    monkeypatch.setattr(cell, "_draw_bottom_info", lambda *_args: drawn.append(True))
+    cell.grab()
+    return bool(drawn)
+
+
+def test_the_strip_can_be_hidden_and_stays_hidden_on_a_new_grid(wall, monkeypatch) -> None:
+    assert _drawn(wall._cells[0], monkeypatch), "on by default"
+    wall.set_tile_info_shown(False)
+    assert not _drawn(wall._cells[0], monkeypatch)
+    wall.set_grid(2, 2)
+    assert not _drawn(wall._cells[0], monkeypatch), "new tiles follow the setting"
+    wall.set_tile_info_shown(True)
+    assert _drawn(wall._cells[0], monkeypatch)
+
+
+def test_a_playback_tile_keeps_the_recordings_clock(wall, monkeypatch) -> None:
+    wall.set_tile_info_shown(False)
+    wall._cells[0].set_mode("playback")
+    assert _drawn(wall._cells[0], monkeypatch)
+
+
+def test_settings_switch_the_strip(qtbot, monkeypatch) -> None:
+    from neurowatch.dialogs.settings_dialog import SettingsDialog
+
+    monkeypatch.setattr(SettingsDialog, "_scan_drives", lambda self: None)
+    monkeypatch.setattr(SettingsDialog, "_read_archive_status", lambda self: None)
+    older = SettingsDialog({"ui": {}})
+    qtbot.addWidget(older)
+    assert older.get_config()["ui"]["show_tile_info"] is True
+    off = SettingsDialog({"ui": {"show_tile_info": False}})
+    qtbot.addWidget(off)
+    assert off.get_config()["ui"]["show_tile_info"] is False
+    off._show_tile_info.setChecked(True)
+    assert off.get_config()["ui"]["show_tile_info"] is True

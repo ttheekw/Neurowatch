@@ -398,6 +398,7 @@ class VideoWallWidget(QWidget):
         # shows the pictures the plugin analysed, held here until its
         # results arrive (cameras a plugin analyses only).
         self._drawings_on_analysed = True
+        self._tile_info_shown = True  # ``ui.show_tile_info``
         self._analysed: dict[str, AnalysedPictures] = {}
         self._listening: str | None = None
         self._auto_fit: bool = True
@@ -787,6 +788,7 @@ class VideoWallWidget(QWidget):
         count = self._rows * self._cols
         for i in range(count):
             cell = CellWidget()
+            cell.set_info_shown(self._tile_info_shown)
             cell.gpu_failed.connect(self._disable_gpu)
             cell.expand_requested.connect(self.cell_expand_requested)
             cell.single_click_requested.connect(self.cell_single_click)
@@ -1843,6 +1845,12 @@ class VideoWallWidget(QWidget):
         for cam_id in camera_ids - self._plain_ids:
             self._analysed.pop(cam_id, None)
         self._plain_ids = set(camera_ids)
+
+    def set_tile_info_shown(self, shown: bool) -> None:
+        """``ui.show_tile_info``: each tile's clock, codec and rate strip."""
+        self._tile_info_shown = shown
+        for cell in self._cells:
+            cell.set_info_shown(shown)
 
     def set_drawings_on_analysed(self, enabled: bool) -> None:
         """``ui.drawings_on_analysed``: while a tile shows a plugin's

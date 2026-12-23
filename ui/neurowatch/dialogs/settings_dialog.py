@@ -403,6 +403,12 @@ class SettingsDialog(QDialog):
         rc.addWidget(self._grid)
         rc.addStretch(1)
         wall_form.addRow("Default Grid:", rc)
+        self._show_tile_info = QCheckBox("Show time, codec and frame rate on each camera")
+        self._show_tile_info.setToolTip("The dark label at the bottom of each live camera")
+        self._show_tile_info.setChecked(
+            self._config.get("ui", {}).get("show_tile_info", True) is not False
+        )
+        wall_form.addRow(self._show_tile_info)
         self._pages["wall"].addWidget(wall)
 
         # Live preview frame rates: what the desktop wall paints, per case.
@@ -1781,6 +1787,7 @@ class SettingsDialog(QDialog):
         cfg["ui"]["wall_drawings"] = str(self._wall_drawings.value() or "chosen")
         cfg["ui"]["drawings_on_analysed"] = self._drawings_on_analysed.isChecked()
         cfg["ui"]["show_counts"] = self._show_counts.isChecked()
+        cfg["ui"]["show_tile_info"] = self._show_tile_info.isChecked()
         cfg["ui"]["preview_fps"] = PreviewFps(
             single=int(self._fps_single.value()),
             wall=int(self._fps_wall.value()),

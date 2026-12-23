@@ -1428,6 +1428,7 @@ impl RpcHandler {
                 "preview_fps": cfg.ui.preview_fps,
                 "wall_drawings": cfg.ui.wall_drawings,
                 "show_counts": cfg.ui.show_counts,
+                "show_tile_info": cfg.ui.show_tile_info,
                 "tile_plugins": cfg.ui.tile_plugins,
                 "drawings_on_analysed": cfg.ui.drawings_on_analysed,
             },

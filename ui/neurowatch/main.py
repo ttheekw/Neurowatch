@@ -1784,6 +1784,10 @@ class MainWindow(QMainWindow):
     def _preview_fps(self) -> PreviewFps:
         return PreviewFps.from_config(self._config.get("ui", {}))
 
+    def _tile_info_shown(self) -> bool:
+        """``ui.show_tile_info`` (default on)."""
+        return self._config.get("ui", {}).get("show_tile_info", True) is not False
+
     def _drawings_on_analysed(self) -> bool:
         """``ui.drawings_on_analysed`` (default on)."""
         return self._config.get("ui", {}).get("drawings_on_analysed", True) is not False
@@ -1795,6 +1799,7 @@ class MainWindow(QMainWindow):
 
     def _connect_window(self, window: DetachedWallWindow) -> None:
         window.wall.set_preview_fps(self._preview_fps())
+        window.wall.set_tile_info_shown(self._tile_info_shown())
         window.wall.set_drawings_on_analysed(self._wall_on_analysed())
         window.wall.set_plain_cameras(
             {cam_id for cam_id in self._analytics_cameras if not self._tile_choice(cam_id)[0]}
@@ -2864,6 +2869,7 @@ class MainWindow(QMainWindow):
         self._wall.set_auto_fit(auto_fit)
         for wall in self._walls():
             wall.set_preview_fps(self._preview_fps())
+            wall.set_tile_info_shown(self._tile_info_shown())
         self._playback_view.set_preview_fps(self._preview_fps())
         self._plugins_view.set_preview_fps(self._preview_fps())
         # The Plugins tab shows its own drawings, whatever the walls do.
