@@ -5,6 +5,7 @@ key file holds the "protected" bytes and ``unprotect`` maps them back."""
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -25,6 +26,7 @@ from neurowatch.cloud.key_handover import (
     NO_KEY,
     NO_STATE,
     NOT_NEEDED,
+    PUBLIC_KEY_FILE,
     REFUSED,
     UNAVAILABLE,
     UNTRUSTED,
@@ -32,12 +34,17 @@ from neurowatch.cloud.key_handover import (
     KeyHandoverPoll,
     client_proof,
     hand_over,
+    public_key_line,
     recorder_proof,
+    save_public_key,
 )
 
 NODE = "6f2c1f0e-1111-4222-8333-944455556666"
 SEED = bytes([42]) * 32
 SEALED = b"dpapi blob for the seed"
+#: ``node.pub`` for ``SEED``; the recorder's tests (``key_handover.rs``)
+#: check the same vector against the line the recorder writes.
+SEED_PUBLIC_LINE = b"GX9rI-FshTLGq8g4-s1ep4m-DHaykgM0A5v6iz02jWE\n"
 ENDPOINT = "tcp:127.0.0.1:7676"
 
 
@@ -63,6 +70,8 @@ def files(tmp_path: Path) -> CloudFiles:
     cloud_dir.mkdir(parents=True)
     (cloud_dir / "node.key").write_bytes(SEALED)
     (cloud_dir / "cloud-state.json").write_text(_state(), encoding="utf-8")
+    # As the recorder saved it when it last opened the key file itself.
+    (cloud_dir / PUBLIC_KEY_FILE).write_bytes(SEED_PUBLIC_LINE)
     return CloudFiles(cloud_dir=cloud_dir, proof_dir=tmp_path / "local" / "neurowatch")
 
 
@@ -72,7 +81,9 @@ def unprotect(blob: bytes) -> bytes | None:
 
 class Recorder:
     """A recorder waiting for its key, checking a handover the way the real
-    one does; or, with ``genuine=False``, another account's program on the
+    one does (against ``node.pub``: without one it refuses at ``prove``
+    unless the app says it saves it, and refuses the key while it is still
+    missing); or, with ``genuine=False``, another account's program on the
     port, which cannot read this user's nonce file."""
 
     def __init__(self, files: CloudFiles, *, needed: bool = True, genuine: bool = True) -> None:
@@ -80,6 +91,7 @@ class Recorder:
         self.needed = needed
         self.node_id = NODE
         self.genuine = genuine
+        self.public_at_prove: list[bool] = []
         self.calls: list[dict[str, Any]] = []
         self.nonces: dict[str, bytes] = {}
         self.seen_nonces: list[bytes] = []
@@ -96,6 +108,10 @@ class Recorder:
             if not self.needed:
                 return {"needed": False}
             challenge = params["id"]
+            public = self.files.cloud_dir / PUBLIC_KEY_FILE
+            self.public_at_prove.append(public.exists())
+            if not public.exists() and params.get("saves_public_key") is not True:
+                return None  # an error answer: it cannot check a key yet
             if not self.genuine:
                 return {"needed": True, "proof": "00" * 32}
             path = self.files.proof_dir / f"{FILE_PREFIX}{challenge}"
@@ -115,12 +131,19 @@ class Recorder:
                 hmac.compare_digest(params["proof"], expected)
                 and params["node_id"] == self.node_id
                 and params["key_file_sha256"] == hashlib.sha256(stored).hexdigest()
+                and self._saved_public_line() == public_key_line(bytes.fromhex(params["seed"]))
             ):
                 self.key = bytes.fromhex(params["seed"])
                 self.needed = False
                 return {"accepted": True}
             return None  # an error answer: probe.request gives None
         raise AssertionError(step)
+
+    def _saved_public_line(self) -> bytes | None:
+        try:
+            return (self.files.cloud_dir / PUBLIC_KEY_FILE).read_bytes()
+        except OSError:
+            return None
 
     def steps(self) -> list[str]:
         return [call["step"] for call in self.calls]
@@ -141,7 +164,10 @@ def test_a_waiting_recorder_gets_the_key_decrypted_from_its_own_key_file(files) 
     assert sorted(path.name for path in files.cloud_dir.iterdir()) == [
         "cloud-state.json",
         "node.key",
+        "node.pub",
     ]
+    assert (files.cloud_dir / PUBLIC_KEY_FILE).read_bytes() == SEED_PUBLIC_LINE
+    assert "saves_public_key" not in recorder.calls[1], "one is saved already"
     # Has its key now: the next attempt stops at the question.
     assert hand_over(recorder, ENDPOINT, files, unprotect) == NOT_NEEDED
 
@@ -232,6 +258,179 @@ def test_a_refused_key_is_reported(files) -> None:
 
     assert hand_over(recorder, ENDPOINT, files, swapped) == REFUSED
     assert recorder.key is None
+
+
+def test_a_key_that_is_not_the_recorders_own_is_refused_and_the_right_one_taken_next(
+    files,
+) -> None:
+    # The key file decrypts to a key whose public half is not the one the
+    # recorder saved: it refuses and goes on waiting; the right key works.
+    recorder = Recorder(files)
+    assert hand_over(recorder, ENDPOINT, files, lambda blob: bytes([43]) * 32) == REFUSED
+    assert recorder.key is None and recorder.needed
+    assert hand_over(recorder, ENDPOINT, files, unprotect) == HANDED_OVER
+    assert recorder.key == SEED
+
+
+def test_without_a_public_key_an_older_app_is_refused_before_decrypting(files) -> None:
+    def never(_: bytes) -> bytes | None:
+        raise AssertionError("nothing is decrypted")
+
+    # An older app (no saves_public_key) and no node.pub: refused at prove.
+    (files.cloud_dir / PUBLIC_KEY_FILE).unlink()
+    recorder = Recorder(files)
+
+    def older_app(method: str, params: dict[str, Any], **kwargs: Any) -> Any:
+        return recorder(
+            method, {k: v for k, v in params.items() if k != "saves_public_key"}, **kwargs
+        )
+
+    assert hand_over(older_app, ENDPOINT, files, never) == NOT_NEEDED
+    assert recorder.steps() == ["query", "prove"]
+    assert list(files.proof_dir.iterdir()) == [], "the nonce file is removed"
+    assert not (files.cloud_dir / PUBLIC_KEY_FILE).exists()
+
+
+def test_the_app_saves_the_public_key_from_the_key_it_decrypted_when_none_is_saved(
+    files,
+) -> None:
+    # Record from boot with a key file from an older version: the recorder
+    # never opened it itself, so there is no node.pub.
+    public = files.cloud_dir / PUBLIC_KEY_FILE
+    public.unlink()
+    recorder = Recorder(files)
+    seen: list[tuple[list[str], bool]] = []
+
+    def watching(blob: bytes) -> bytes | None:
+        seen.append((recorder.steps(), public.exists()))
+        return unprotect(blob)
+
+    assert hand_over(recorder, ENDPOINT, files, watching) == HANDED_OVER
+    # Decrypted only after the recorder proved itself; saved after that.
+    assert seen == [(["query", "prove"], False)]
+    assert recorder.calls[1]["saves_public_key"] is True
+    assert recorder.public_at_prove == [False]
+    assert recorder.key == SEED
+    assert public.read_bytes() == SEED_PUBLIC_LINE
+    if os.name == "posix":
+        assert stat.S_IMODE(public.stat().st_mode) == 0o600
+        assert public.stat().st_nlink == 1
+    assert sorted(path.name for path in files.cloud_dir.iterdir()) == [
+        "cloud-state.json",
+        "node.key",
+        "node.pub",
+    ], "no temporary file is left"
+
+
+def test_an_existing_public_key_is_never_replaced(files) -> None:
+    # node.pub names another key (the key file changed since): the app
+    # leaves it, and the recorder refuses the key.
+    public = files.cloud_dir / PUBLIC_KEY_FILE
+    other = public_key_line(bytes([43]) * 32)
+    public.write_bytes(other)
+    before = public.stat()
+    recorder = Recorder(files)
+    assert hand_over(recorder, ENDPOINT, files, unprotect) == REFUSED
+    assert "saves_public_key" not in recorder.calls[1]
+    assert recorder.key is None and recorder.needed
+    assert save_public_key(files.cloud_dir, SEED) is False
+    assert public.read_bytes() == other
+    assert public.stat().st_ino == before.st_ino
+
+
+def test_a_public_key_saved_meanwhile_is_not_replaced(files) -> None:
+    # Missing when the app looked, saved by the other app (tray or window)
+    # before this one got to it: left as it is.
+    public = files.cloud_dir / PUBLIC_KEY_FILE
+    public.unlink()
+    other = public_key_line(bytes([43]) * 32)
+
+    def meanwhile(blob: bytes) -> bytes | None:
+        public.write_bytes(other)
+        return unprotect(blob)
+
+    recorder = Recorder(files)
+    assert hand_over(recorder, ENDPOINT, files, meanwhile) == REFUSED
+    assert public.read_bytes() == other
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symbolic links")
+def test_a_link_named_like_the_public_key_is_not_followed(files, tmp_path) -> None:
+    public = files.cloud_dir / PUBLIC_KEY_FILE
+    public.unlink()
+    target = tmp_path / "elsewhere"
+    public.symlink_to(target)
+    recorder = Recorder(files)
+    assert hand_over(recorder, ENDPOINT, files, unprotect) == NOT_NEEDED
+    assert "saves_public_key" not in recorder.calls[1]
+    assert save_public_key(files.cloud_dir, SEED) is False
+    assert public.is_symlink() and not target.exists()
+
+
+def test_nothing_is_saved_for_a_program_that_does_not_prove_itself(files) -> None:
+    public = files.cloud_dir / PUBLIC_KEY_FILE
+    public.unlink()
+    impostor = Recorder(files, genuine=False)
+    assert hand_over(impostor, ENDPOINT, files, unprotect) == UNTRUSTED
+    assert not public.exists()
+
+
+def test_a_public_key_that_cannot_be_saved_sends_no_key(files, monkeypatch) -> None:
+    public = files.cloud_dir / PUBLIC_KEY_FILE
+    public.unlink()
+
+    def refused_link(*_: Any) -> None:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(key_handover.os, "link", refused_link)
+    recorder = Recorder(files)
+    assert hand_over(recorder, ENDPOINT, files, unprotect) == UNAVAILABLE
+    assert "key" not in recorder.steps()
+    assert sorted(path.name for path in files.cloud_dir.iterdir()) == [
+        "cloud-state.json",
+        "node.key",
+    ], "no file is left"
+
+
+def test_the_public_key_line_is_the_recorders() -> None:
+    # The same vector as the recorder's key_handover.rs tests.
+    assert public_key_line(SEED) == SEED_PUBLIC_LINE
+    # RFC 8032, section 7.1, test 1.
+    seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    public = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    expected = base64.urlsafe_b64encode(public).rstrip(b"=") + b"\n"
+    assert public_key_line(bytearray(seed)) == expected
+
+
+@pytest.mark.parametrize("outcome", ["accepted", "refused", "failed", "short"])
+def test_the_decrypted_key_is_overwritten_once_it_is_sent(files, outcome) -> None:
+    buffers: list[bytearray] = []
+
+    def opened(blob: bytes) -> bytearray | None:
+        buffer = bytearray(SEED if outcome != "short" else SEED[:31])
+        buffers.append(buffer)
+        return buffer
+
+    recorder = Recorder(files)
+    if outcome == "refused":
+        (files.cloud_dir / PUBLIC_KEY_FILE).write_bytes(public_key_line(bytes([43]) * 32))
+    if outcome == "failed":
+        original = recorder.__call__
+
+        def request(method: str, params: dict[str, Any], **kwargs: Any) -> Any:
+            if params["step"] == "key":
+                raise OSError("connection reset")
+            return original(method, params, **kwargs)
+
+        with pytest.raises(OSError):
+            hand_over(request, ENDPOINT, files, opened)
+    else:
+        expected = {"accepted": HANDED_OVER, "refused": REFUSED, "short": UNAVAILABLE}[outcome]
+        assert hand_over(recorder, ENDPOINT, files, opened) == expected
+    assert len(buffers) == 1
+    assert buffers[0] == bytearray(len(buffers[0])), "every byte is zero"
+    if outcome == "accepted":
+        assert recorder.key == SEED
 
 
 def test_a_key_another_app_handed_over_first_is_not_reported_as_refused(files) -> None:

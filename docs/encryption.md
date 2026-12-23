@@ -155,7 +155,21 @@ connection. First the recorder proves it can read your local data folder: the
 app writes a one-time random value there, and the recorder answers with a keyed
 hash of it. The app then sends the key, with a keyed hash over the request. The
 key stays on `127.0.0.1`, protected by the token described above, and the
-recorder keeps it in memory only. See
+recorder keeps it in memory only. The keyed hashes show only that the app runs
+as your account, as any program of yours does, so the recorder also checks
+that the key is its own: its public half must be the one in
+`cloud-node/node.pub` (it is not secret). It refuses any other key and goes
+on waiting for its own. The recorder saves `node.pub` each time it opens the
+key file itself, never from a key it was handed. With **Record from boot**
+every start of the recorder runs the startup task, so a key file from an
+older version may never be opened by the recorder itself. When `node.pub` is
+missing, the app therefore creates it during the handover: after the recorder
+has proved itself, from the key the app has just decrypted from the key file
+in your session, before it sends that key. The app only creates the file; it
+never replaces or follows an existing one. The recorder then checks the key
+against the file as always, and takes no key while the file is missing or
+cannot be read. Older apps do not create it; the recorder refuses them
+before they decrypt anything. See
 [Record from boot on Windows](../README.md#recording-before-sign-in-on-windows).
 
 ### NeuroWatch Cloud
@@ -520,7 +534,7 @@ NeuroWatch keeps its files in a few folders. On Linux, `~/.config/neurowatch`
 | Single sign-on client secret (OpenID Connect) | In `config.json` | Yes: AES-256-GCM, key in `accounts/oidc.key` | See the key files below, and [Single sign-on](oidc-sign-in.md). The tokens a sign-in gets are kept in the recorder's memory only. |
 | SAML single sign-on settings (SAML 2.0) | In `config.json` | No: they hold no secret. SAML sign-in stores only the IdP's public signing certificates, and this recorder signs nothing | As `config.json`. See [Single sign-on (SAML 2.0)](saml-sign-in.md). Assertions are checked and never stored. |
 | Key files: `accounts/two-step.key`, `accounts/directory.key`, `accounts/oidc.key`, `export-signing.key`, `cloud-node/node.key`, `cloud-node/sealing.key`, plugin credentials in `plugins/` | Settings folder | Windows: yes, with DPAPI for your Windows account. Linux: no | Owner-only on Linux, where the recorder refuses a key file that others can read. |
-| Cloud link state (`cloud-node/cloud-state.json`) and the approved device list's anchor (`cloud-node/devices.anchor`) | Settings folder | No (holds no key) | Owner-only on Linux. |
+| Cloud link state (`cloud-node/cloud-state.json`), the approved device list's anchor (`cloud-node/devices.anchor`) and the cloud key's public half (`cloud-node/node.pub`) | Settings folder | No (holds no key) | Owner-only on Linux. |
 | Local connection token (Windows, or a TCP `NW_IPC_ENDPOINT`) | Local data folder, `ipc-token-…` | No | Owner-only on Linux; on Windows, an access list naming only your account. |
 | Floor plans (your site pictures, not camera pictures) | Settings folder, `floor-plans` | No | Owner-only on Linux. See [Where plans are kept](floor-plans.md#where-plans-are-kept). |
 | Logs | Linux `~/.local/state/neurowatch/logs`, Windows `%LOCALAPPDATA%\Neurowatch\logs`, and the desktop app's log in the local data folder | No | Owner-only on Linux. Logs can contain camera addresses, so check a log before you share it. |

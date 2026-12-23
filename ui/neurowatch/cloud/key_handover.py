@@ -17,15 +17,31 @@ session, where DPAPI works) hands the key over through the recorder's
 3. ``key``: the key decrypted from ``node.key``, the file's SHA-256 (so the
    recorder knows it is the key it would have read), the link's node id
    (empty when the recorder is not linked: it needs its key to be linked from
-   Settings), and an HMAC of all of them with the nonce.
+   Settings), and an HMAC of all of them with the nonce. The recorder takes
+   the key only if its public half is the one in ``cloud-node/node.pub``.
 
-The key is never written anywhere or logged. Nothing happens off Windows or
-when the recorder does not ask. No Qt: this runs
-on the tray's and the cloud light's worker threads.
+``node.pub`` is written by the recorder whenever it opens ``node.key`` itself.
+With Record from boot every start of the recorder runs the startup task, so
+a key file from an older version may never be opened by it, and without
+``node.pub`` the recorder refuses at ``prove``. So when there is no
+``node.pub``, this app says at ``prove`` that it saves it
+(``"saves_public_key": true``); once the recorder's proof is verified and the
+key decrypted, it creates ``node.pub`` from the key's public half, in the
+recorder's format, before sending the key. It never replaces a ``node.pub``
+that is there (nor follows a link of that name): a wrong one is for the
+recorder to put right. The recorder still checks the key against the file.
+
+The key is never written anywhere or logged. Its decrypted bytes are kept in
+a ``bytearray`` that is overwritten once the request is made; Python makes
+copies this module cannot reach (the hexadecimal text and the request sent),
+so this only shortens how long they stay in memory. Nothing happens off
+Windows or when the recorder does not ask. No Qt: this runs on the tray's and
+the cloud light's worker threads.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -39,6 +55,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from neurowatch.cloud.local_assistant import ed25519_public_key
 from neurowatch.ipc.auth import data_local_dir
 
 logger = logging.getLogger(__name__)
@@ -46,6 +63,8 @@ logger = logging.getLogger(__name__)
 METHOD = "cloud.key_handover"
 #: The nonce file's name before the challenge id.
 FILE_PREFIX = "key-handover-"
+#: The node key's public half, beside ``node.key`` (``cloud/link/identity.rs``).
+PUBLIC_KEY_FILE = "node.pub"
 #: Domain of the proofs, shared with the recorder.
 _LABEL = b"neurowatch key handover v1"
 #: The DPAPI entropy the recorder protects the key with (``dpapi.rs``).
@@ -65,8 +84,9 @@ HANDED_OVER = "handed_over"
 
 #: ``probe.request``: the result of one call, or None on any error.
 Request = Callable[..., Any]
-#: Decrypts the key file's contents; None when it cannot.
-Unprotect = Callable[[bytes], bytes | None]
+#: Decrypts the key file's contents; None when it cannot. A ``bytearray`` is
+#: overwritten after use (other results are copied into one first).
+Unprotect = Callable[[bytes], bytearray | bytes | None]
 
 
 def config_dir() -> Path:
@@ -128,9 +148,10 @@ def linked_node(cloud_dir: Path) -> str | None:
     return node_id if isinstance(node_id, str) else ""
 
 
-def dpapi_unprotect(blob: bytes) -> bytes | None:
-    """The key file decrypted for this Windows user; None when Windows will
-    not (another user's or a damaged file, or no DPAPI here)."""
+def dpapi_unprotect(blob: bytes) -> bytearray | None:
+    """The key file decrypted for this Windows user, in a buffer the caller
+    can overwrite; None when Windows will not (another user's or a damaged
+    file, or no DPAPI here)."""
     if sys.platform != "win32":
         return None
     import ctypes
@@ -172,10 +193,22 @@ def dpapi_unprotect(blob: bytes) -> bytes | None:
     ):
         return None
     try:
-        return ctypes.string_at(output.pbData, output.cbData)
+        # Copied straight into a mutable buffer: no immutable ``bytes`` copy.
+        secret = bytearray(output.cbData)
+        if output.cbData:
+            view = (ctypes.c_char * output.cbData).from_buffer(secret)
+            ctypes.memmove(view, output.pbData, output.cbData)
+            del view  # no ctypes view of the key outlives the copy
+        return secret
     finally:
         ctypes.memset(output.pbData, 0, output.cbData)
         kernel32.LocalFree(output.pbData)
+
+
+def _overwrite(buffer: bytearray) -> None:
+    """Sets every byte of ``buffer`` to zero, in place."""
+    for index in range(len(buffer)):
+        buffer[index] = 0
 
 
 def _write_private(path: Path, text: str) -> None:
@@ -193,6 +226,52 @@ def _remove(path: Path) -> None:
         path.unlink()
     except OSError:
         pass  # the recorder deleted it after reading it
+
+
+def public_key_line(seed: bytes | bytearray) -> bytes:
+    """``node.pub``'s contents for the key ``seed``: its Ed25519 public key in
+    base64url without padding, and a newline (as the recorder writes it)."""
+    return base64.urlsafe_b64encode(ed25519_public_key(seed)).rstrip(b"=") + b"\n"
+
+
+def save_public_key(cloud_dir: Path, seed: bytes | bytearray) -> bool:
+    """Creates ``cloud_dir/node.pub`` for the key ``seed``, decrypted by this
+    app from ``node.key``, unless something of that name exists: an existing
+    file or link is never replaced or followed. The line is written to a new
+    private (0600) file, which is then linked in under the name, so the file
+    appears whole, and only if the name is free. True when it was created."""
+    path = cloud_dir / PUBLIC_KEY_FILE
+    if os.path.lexists(path):
+        return False
+    line = public_key_line(seed)
+    temporary = cloud_dir / f".node-pub-{secrets.token_hex(8)}.tmp"
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        descriptor = os.open(temporary, flags, 0o600)
+    except OSError as error:
+        logger.warning("Could not save the cloud key's public half: %s", type(error).__name__)
+        return False
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(line)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(temporary, path)  # fails when the name exists: never replaces
+    except FileExistsError:
+        return False
+    except OSError as error:
+        logger.warning("Could not save the cloud key's public half: %s", type(error).__name__)
+        return False
+    finally:
+        _remove(temporary)
+    logger.info("Saved the public half of NeuroWatch Cloud's key for the recorder")
+    return True
 
 
 def hand_over(
@@ -215,6 +294,10 @@ def hand_over(
         stored = (files.cloud_dir / "node.key").read_bytes()
     except OSError:
         return NO_KEY
+    # No public key saved: say so, so the recorder answers the proof; it is
+    # saved only after the proof (nothing is decrypted before).
+    public_file = files.cloud_dir / PUBLIC_KEY_FILE
+    saves = not os.path.lexists(public_file)
     nonce = randbytes(32)
     challenge = randbytes(16).hex()
     nonce_file = files.proof_dir / f"{FILE_PREFIX}{challenge}"
@@ -222,8 +305,11 @@ def hand_over(
         _write_private(nonce_file, nonce.hex())
     except OSError:
         return UNAVAILABLE
+    prove: dict[str, Any] = {"step": "prove", "id": challenge}
+    if saves:
+        prove["saves_public_key"] = True
     try:
-        proved = request(METHOD, {"step": "prove", "id": challenge}, endpoint=endpoint, timeout=2.0)
+        proved = request(METHOD, prove, endpoint=endpoint, timeout=2.0)
     finally:
         _remove(nonce_file)
     if not isinstance(proved, dict) or proved.get("needed") is not True:
@@ -236,24 +322,35 @@ def hand_over(
     ):
         # Not a process of this Windows account: decrypt and send nothing.
         return UNTRUSTED
-    seed = unprotect(stored)
-    if seed is None or len(seed) != 32:
+    opened = unprotect(stored)
+    if opened is None:
         return UNAVAILABLE
-    seed_hex = seed.hex()
-    digest = hashlib.sha256(stored).hexdigest()
-    accepted = request(
-        METHOD,
-        {
-            "step": "key",
-            "id": challenge,
-            "node_id": node_id,
-            "key_file_sha256": digest,
-            "seed": seed_hex,
-            "proof": client_proof(nonce, challenge, node_id, digest, seed_hex),
-        },
-        endpoint=endpoint,
-        timeout=5.0,
-    )
+    seed = opened if isinstance(opened, bytearray) else bytearray(opened)
+    del opened
+    try:
+        if len(seed) != 32:
+            return UNAVAILABLE
+        if saves and not save_public_key(files.cloud_dir, seed) and not public_file.exists():
+            return UNAVAILABLE  # the recorder could not check the key
+        # The request needs the key as text; that copy cannot be overwritten.
+        seed_hex = seed.hex()
+        digest = hashlib.sha256(stored).hexdigest()
+        accepted = request(
+            METHOD,
+            {
+                "step": "key",
+                "id": challenge,
+                "node_id": node_id,
+                "key_file_sha256": digest,
+                "seed": seed_hex,
+                "proof": client_proof(nonce, challenge, node_id, digest, seed_hex),
+            },
+            endpoint=endpoint,
+            timeout=5.0,
+        )
+    finally:
+        # Accepted, refused or failed alike.
+        _overwrite(seed)
     if isinstance(accepted, dict) and accepted.get("accepted") is True:
         return HANDED_OVER
     if isinstance(accepted, dict) and accepted.get("needed") is False:
