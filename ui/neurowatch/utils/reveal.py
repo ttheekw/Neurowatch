@@ -1,13 +1,61 @@
-"""Scroll a part of a page that was just opened into view."""
+"""Open a part of a page in one step, and scroll it into view."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEasingCurve, QObject, QPoint, QPropertyAnimation, QTimer
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+from PySide6.QtCore import (
+    QCoreApplication,
+    QEasingCurve,
+    QEvent,
+    QObject,
+    QPoint,
+    QPropertyAnimation,
+    Qt,
+    QTimer,
+)
 from PySide6.QtWidgets import QScrollArea, QScrollBar, QWidget
 
 #: Room kept above and below what is shown, and how long the scrolling takes.
 MARGIN = 12
 DURATION_MS = 200
+#: Rounds of layouts that settle a page: what opens gets its width in one, its
+#: columns and wrapped texts their height in the next, each parent one more.
+_LAYOUT_ROUNDS = 8
+
+
+@contextmanager
+def in_one_step(widget: QWidget) -> Iterator[None]:
+    """Show or hide parts of the scrolled page ``widget`` is on: the page is
+    painted once, laid out in full. Otherwise the steps in between show (a
+    part opens too tall, then shrinks) and everything below it flickers."""
+    area: QScrollArea | None = None
+    parent = widget.parentWidget()
+    while parent is not None:
+        if isinstance(parent, QScrollArea):
+            area = parent
+        parent = parent.parentWidget()
+    if area is None or not area.isVisible() or not area.updatesEnabled():
+        yield
+        return
+    area.setUpdatesEnabled(False)
+    try:
+        yield
+        for _ in range(_LAYOUT_ROUNDS):
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest.value)
+    finally:
+        area.setUpdatesEnabled(True)
+
+
+def keep_scroll_bar_space(area: QScrollArea) -> None:
+    """The page keeps its width when it grows past ``area``: the scroll bar's
+    space is always there, and its handle shows only when it can scroll."""
+    area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+    bar = area.verticalScrollBar()
+    bar.setStyleSheet("QScrollBar::handle:vertical:disabled { background: transparent; }")
+    bar.rangeChanged.connect(lambda low, high: bar.setEnabled(high > low))
+    bar.setEnabled(bar.maximum() > bar.minimum())
 
 
 def reveal(widget: QWidget, context: QObject | None = None) -> None:

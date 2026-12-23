@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt
 from PySide6.QtWidgets import QAbstractSlider, QFrame, QLabel, QScrollArea, QVBoxLayout, QWidget
 
-from neurowatch.utils.reveal import DURATION_MS, MARGIN, reveal, scroll_target
+from neurowatch.utils.reveal import (
+    DURATION_MS,
+    MARGIN,
+    keep_scroll_bar_space,
+    reveal,
+    scroll_target,
+)
+from neurowatch.widgets.choice_list import FieldGrid
 from neurowatch.widgets.form_parts import Fold
 
 
@@ -85,3 +92,51 @@ def test_the_heading_says_what_is_inside_and_whether_it_was_changed(qtbot):
     fold.set_summary("Changed: Ends after")
     assert fold.about() == "Ends after"
     assert fold.header.accessibleName() == "Event timing. Changed: Ends after"
+
+
+def test_a_section_opens_and_closes_in_one_step(qtbot):
+    """It was painted too tall first, then at its height: all that is below
+    it jumped twice, which showed as a flicker."""
+    area, fold = _page(qtbot)
+    grid = FieldGrid(cell_width=100, max_columns=2)
+    for index in range(4):
+        text = QLabel(f"Setting {index}: " + "what it does, in a wrapped line. " * 4)
+        text.setWordWrap(True)
+        grid.add(text)
+    fold.body.addWidget(grid)
+    below = QLabel("Below")
+    area.widget().layout().addWidget(below)
+    qtbot.wait(50)
+    painted: list[tuple[int, int]] = []
+
+    class Paints(QObject):
+        def eventFilter(self, watched, event):  # noqa: N802
+            if event.type() == QEvent.Type.Paint:
+                painted.append((fold.height(), below.mapTo(area.widget(), QPoint()).y()))
+            return False
+
+    paints = Paints()
+    area.viewport().installEventFilter(paints)
+    fold.installEventFilter(paints)
+    closed = fold.height()
+    for on in (True, False):
+        painted.clear()
+        fold.set_open(on)
+        qtbot.wait(100)
+        assert len(set(painted)) == 1, painted
+        assert (fold.height() > closed) is on
+    assert area.updatesEnabled()
+
+
+def test_the_page_keeps_its_width_when_it_starts_to_scroll(qtbot):
+    area, fold = _page(qtbot)
+    keep_scroll_bar_space(area)
+    area.resize(500, 500)
+    qtbot.wait(50)
+    bar = area.verticalScrollBar()
+    width = area.widget().width()
+    assert bar.maximum() == 0 and not bar.isEnabled()
+    fold.set_open(True)
+    qtbot.wait(50)
+    assert bar.maximum() > 0 and bar.isEnabled()
+    assert area.widget().width() == width

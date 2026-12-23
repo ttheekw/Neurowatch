@@ -98,6 +98,7 @@ from neurowatch.theme import (
 )
 from neurowatch.utils import recorder_time
 from neurowatch.utils.dialogs import run_dialog
+from neurowatch.utils.reveal import keep_scroll_bar_space
 from neurowatch.widgets.analytics_paint import marker_pixmap
 from neurowatch.widgets.form_parts import settings_card
 from neurowatch.widgets.official_plugin_cards import OfficialPluginCards
@@ -521,6 +522,7 @@ class PluginsView(QWidget):
         settings_layout.setContentsMargins(0, 14, 0, 0)
         settings_layout.setSpacing(0)
         self.settings_scroll = QScrollArea()
+        keep_scroll_bar_space(self.settings_scroll)
         self.settings_scroll.setWidgetResizable(True)
         self.settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
         settings_layout.addWidget(self.settings_scroll, 1)

@@ -9,6 +9,7 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 - **Fixed: "not approved automatically" stayed on the Plugins page** after you
   reviewed and approved the plugin yourself.
+- **Fixed: plugin settings flickered** when a section was opened or closed.
 - **Fixed: events without a picture.** When several detections started close
   together, only the first two got a saved picture. The others now wait their
   turn, and a picture that fails is tried again.

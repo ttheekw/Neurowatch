@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from neurowatch.theme import active_colors, set_label_role
-from neurowatch.utils.reveal import reveal
+from neurowatch.utils.reveal import in_one_step, reveal
 
 
 def settings_card(
@@ -244,8 +244,9 @@ class Fold(QFrame):
 
     def _toggle(self, on: bool) -> None:
         self._arrow.set_open(on)
-        self._content.setVisible(on)
-        self.toggled.emit(on)
+        with in_one_step(self):
+            self._content.setVisible(on)
+            self.toggled.emit(on)
 
     def _clicked(self, on: bool) -> None:
         if on:

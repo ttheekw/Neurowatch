@@ -68,7 +68,7 @@ from neurowatch.theme import (
     set_status_tone,
     style_button_box,
 )
-from neurowatch.utils.reveal import reveal
+from neurowatch.utils.reveal import in_one_step, keep_scroll_bar_space, reveal
 from neurowatch.utils.screens import screen_of
 from neurowatch.utils.threads import Worker
 from neurowatch.widgets.choice_list import ChoiceList, FieldGrid, setting_block, show_all_button
@@ -940,10 +940,10 @@ class _ClassesPicker(QWidget):
 
     def _open_panel(self, choice: str, on: bool) -> None:
         panel = self._make_panel(choice)
-        panel.setVisible(on)
-        button = self._shape_buttons[choice]
-        button.setIcon(chevron_icon(on))
-        self._fit_height()
+        with in_one_step(self):
+            panel.setVisible(on)
+            self._shape_buttons[choice].setIcon(chevron_icon(on))
+            self._fit_height()
 
     def _reveal_panel(self, choice: str, on: bool) -> None:
         if on:
@@ -1512,6 +1512,7 @@ class BindingDialog(QDialog):
         # Scrolls: the settings can be taller than the screen, and a window held
         # smaller than its contents lays them over each other.
         self.settings_area = QScrollArea()
+        keep_scroll_bar_space(self.settings_area)
         self.settings_area.setWidgetResizable(True)
         self.settings_area.setFrameShape(QFrame.Shape.NoFrame)
         self.settings_area.setWidget(self.editor)
