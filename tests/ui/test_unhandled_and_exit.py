@@ -3,6 +3,7 @@ running at exit, and errors in Qt slots missing from the log."""
 
 from __future__ import annotations
 
+import logging
 import subprocess
 import sys
 import time
@@ -124,3 +125,26 @@ def test_the_window_shuts_the_plugins_page_down_when_it_closes(monkeypatch) -> N
     )
     with pytest.raises(ReachedError):
         MainWindow.shutdown(window)  # type: ignore[arg-type]
+
+
+def test_an_error_in_a_qt_slot_reaches_the_log(qapp, monkeypatch, caplog) -> None:
+    from PySide6.QtCore import QEventLoop, QTimer
+
+    from neurowatch.main import _log_unhandled_errors
+
+    interrupted: list[type[BaseException]] = []
+    monkeypatch.setattr(sys, "excepthook", lambda kind, *_: interrupted.append(kind))
+    _log_unhandled_errors()
+
+    def slot() -> None:
+        raise OverflowError("cannot convert float infinity to integer")
+
+    loop = QEventLoop()
+    QTimer.singleShot(0, slot)
+    QTimer.singleShot(50, loop.quit)
+    with caplog.at_level(logging.ERROR):
+        loop.exec()
+    assert "Unhandled error" in caplog.text
+    assert "OverflowError" in caplog.text
+    sys.excepthook(KeyboardInterrupt, KeyboardInterrupt(), None)
+    assert interrupted == [KeyboardInterrupt], "Ctrl+C is not an error"

@@ -14,6 +14,7 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
+from types import TracebackType
 from typing import Any
 
 from PySide6.QtCore import (
@@ -3323,6 +3324,24 @@ def _configure_logging() -> None:
     )
     root.addHandler(file_handler)
     _capture_crashes(log_dir)
+    _log_unhandled_errors()
+
+
+def _log_unhandled_errors() -> None:
+    """Write errors nothing caught to the log, those raised in Qt slots
+    included: Python only prints them, and an installed app has no terminal."""
+    printed = sys.excepthook
+
+    def to_log(
+        kind: type[BaseException], error: BaseException, trace: TracebackType | None
+    ) -> None:
+        if issubclass(kind, Exception):
+            # The stream handler shows it in a terminal too.
+            logger.error("Unhandled error", exc_info=(kind, error, trace))
+        else:
+            printed(kind, error, trace)
+
+    sys.excepthook = to_log
 
 
 #: Windows taskbar identity, shared with the installer's shortcuts (windows.iss),
