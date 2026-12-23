@@ -1,4 +1,5 @@
 """Centralized theme: tokens, contrast, focus states, button variants, menus."""
+
 from __future__ import annotations
 
 import pytest
@@ -215,8 +216,35 @@ def test_input_and_choice_indicator_borders_contrast_with_containing_surfaces():
 def test_stylesheet_icon_urls_are_quoted():
     import re
 
-    for qss in (theme.dialog_stylesheet(), theme.app_stylesheet(), theme.datetime_input_stylesheet()):
+    for qss in (
+        theme.dialog_stylesheet(),
+        theme.app_stylesheet(),
+        theme.datetime_input_stylesheet(),
+    ):
         urls = re.findall(r"url\(([^)]*)\)", qss)
         assert urls
         for url in urls:
             assert url.startswith('"') and url.endswith('"'), url
+
+
+@pytest.mark.parametrize("name", ["dark", "light"])
+def test_plugin_forms_have_readable_inputs_never_darker_than_their_card(name):
+    c = theme.form_colors(name)
+    assert theme._relative_luminance(c.surface_sunken) >= theme._relative_luminance(
+        c.surface_raised
+    )
+    for ground in (c.window, c.surface, c.surface_raised, c.surface_sunken, c.accent_subtle):
+        assert theme.contrast_ratio(c.text, ground) >= 7.0
+    for ground in (c.window, c.surface, c.surface_raised, c.surface_sunken):
+        assert theme.contrast_ratio(c.text_muted, ground) >= 4.5
+    assert theme.contrast_ratio(c.border_control, c.surface_raised) >= 3.0
+
+
+def test_the_plugins_page_and_its_dialogs_use_none_of_the_apps_black():
+    from PySide6.QtWidgets import QWidget
+
+    dialog = QWidget()
+    theme.apply_form_theme(dialog, "dark")
+    for sheet in (theme.plugins_stylesheet("dark"), dialog.styleSheet()):
+        assert theme.COLORS.surface_sunken not in sheet
+        assert theme.COLORS.window not in sheet

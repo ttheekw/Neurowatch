@@ -59,7 +59,7 @@ from neurowatch.models.plugins import (
 )
 from neurowatch.models.shapes import DRAWN_KINDS
 from neurowatch.theme import (
-    apply_dialog_theme,
+    apply_form_theme,
     as_switch,
     set_button_variant,
     set_label_role,
@@ -152,7 +152,7 @@ class CredentialDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Vendor credential")
         self.setMinimumWidth(440)
-        apply_dialog_theme(self)
+        apply_form_theme(self)
         layout = install_dialog_chrome(self, "Vendor credential")
         form = QFormLayout()
         self.credential_edit = QLineEdit()
@@ -207,7 +207,7 @@ class AddPluginDialog(QDialog):
         screen = screen_of(parent)
         available = screen.availableGeometry().width() if screen is not None else ADD_PLUGIN_WIDTH
         self.setMinimumWidth(min(ADD_PLUGIN_WIDTH, int(available * 0.9)))
-        apply_dialog_theme(self)
+        apply_form_theme(self)
         layout = install_dialog_chrome(self, "Add plugin")
         layout.setSpacing(12)
         intro = QLabel("Choose a running plugin on this recorder, or connect by URL.")
@@ -1386,7 +1386,7 @@ class BindingDialog(QDialog):
         editing = binding is not None
         title = f"{plugin_name}: camera settings" if editing else f"Bind a camera to {plugin_name}"
         self.setWindowTitle(title)
-        apply_dialog_theme(self)
+        apply_form_theme(self)
         layout = install_dialog_chrome(self, title, resizable=True)
         layout.setSpacing(12)
         self.editor = BindingEditor(manifest, cameras, binding, endpoint=endpoint)

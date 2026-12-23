@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
 from pathlib import Path
 
@@ -108,6 +108,26 @@ LIGHT_COLORS = ColorTokens(
     info="#1d4ed8",
 )
 METRICS = Metrics()
+
+#: The Plugins page and its forms: navy cards on a softer page, and inputs
+#: lighter than the card they sit on (``surface_sunken`` is their fill), so
+#: a form has no black boxes inside grey ones.
+FORM_COLORS = replace(
+    COLORS,
+    window="#101828",
+    surface="#172136",
+    surface_raised="#1b2740",
+    surface_sunken="#25344f",
+    hover="#2b3b59",
+    pressed="#344668",
+    border="#2a3853",
+    border_strong="#3d5075",
+    border_control="#6b7da0",
+    text_muted="#a9b5cb",
+    text_disabled="#7282a0",
+    accent_subtle="#23407a",
+)
+LIGHT_FORM_COLORS = replace(LIGHT_COLORS, surface_raised="#ffffff", surface_sunken="#ffffff")
 _active_theme = "dark"
 
 
@@ -119,6 +139,11 @@ def normalize_theme(name: str | None) -> str:
 def active_colors(theme_name: str | None = None) -> ColorTokens:
     name = normalize_theme(theme_name if theme_name is not None else _active_theme)
     return LIGHT_COLORS if name == "light" else COLORS
+
+
+def form_colors(theme_name: str | None = None) -> ColorTokens:
+    """The colours of the Plugins page and its forms."""
+    return LIGHT_FORM_COLORS if active_colors(theme_name) is LIGHT_COLORS else FORM_COLORS
 
 
 # ---------------------------------------------------------------------------
@@ -1009,13 +1034,18 @@ QPushButton#foldHeader QLabel#foldSummary {{
 QPushButton#foldHeader QLabel#foldSummary[changed="true"] {{
     color: {c.text}; background-color: {c.accent_subtle}; border-color: {c.accent};
 }}
-QScrollArea#kindList {{
-    background-color: {c.surface}; border: 1px solid {c.border}; border-radius: 10px;
-}}
+QScrollArea#kindList {{ background: transparent; border: none; }}
 QWidget#kindRows {{ background: transparent; }}
 QFrame#kindPanel, QFrame#kindLimits {{
-    background-color: {c.surface_sunken}; border: 1px solid {c.border}; border-radius: 8px;
+    background-color: {_tint(c.accent, c.surface_raised, 0.10)}; border: none; border-radius: 10px;
 }}
+QListWidget#zoneList {{
+    background: transparent; color: {c.text}; border: 1px solid {c.border};
+    border-radius: 10px; padding: 4px; outline: 0;
+}}
+QListWidget#zoneList::item {{ padding: 6px 8px; border-radius: 6px; }}
+QListWidget#zoneList::item:hover:!selected {{ background: {c.hover}; }}
+QListWidget#zoneList::item:selected {{ background: {c.accent_subtle}; color: {c.text}; }}
 QLabel#foldTitle {{ color: {c.text}; font-weight: 600; background: transparent; }}
 QLabel#cardTitle {{
     color: {c.text}; font-size: 14px; font-weight: 600; background: transparent;
@@ -1145,12 +1175,11 @@ QWidget#cameraRecordingPage, QWidget#cameraMotionPage, QWidget#cameraDecodingPag
 
 def dialog_stylesheet(theme_name: str | None = None) -> str:
     """Complete style sheet for a themed dialog and all of its child controls."""
-    return _dialog_stylesheet(normalize_theme(theme_name or _active_theme))
+    return _dialog_stylesheet(active_colors(theme_name or _active_theme))
 
 
 @cache
-def _dialog_stylesheet(theme_name: str) -> str:
-    c = active_colors(theme_name)
+def _dialog_stylesheet(c: ColorTokens) -> str:
     return "".join(
         (
             _container_rules(c),
@@ -1241,7 +1270,7 @@ def _tint(color: str, background: str, amount: float) -> str:
 
 def plugins_stylesheet(theme_name: str | None = None) -> str:
     """Plugins page: the plugin tree, cards, tabs and the camera settings form."""
-    c = active_colors(theme_name)
+    c = form_colors(theme_name)
     tones = {
         "success": c.success,
         "warning": c.warning,
@@ -1263,6 +1292,12 @@ QWidget#pluginsView QFrame#pluginCallout[tone="{tone}"] {{
 """
         for tone, color in tones.items()
     )
+    # A callout with nothing to say is an ordinary card, not a grey one.
+    tinted += f"""
+QWidget#pluginsView QFrame#pluginCallout[tone="muted"] {{
+    background: {c.surface_raised}; border: 1px solid {c.border};
+}}
+"""
     return (
         scope_stylesheet(
             _container_rules(c)
@@ -1274,6 +1309,8 @@ QWidget#pluginsView QFrame#pluginCallout[tone="{tone}"] {{
         )
         + f"""
 QWidget#pluginsView {{ background: {c.window}; }}
+QWidget#pluginsView QScrollArea, QWidget#pluginsView QScrollArea > QWidget,
+QWidget#pluginsView QScrollArea > QWidget > QWidget {{ background: transparent; }}
 QWidget#pluginsView QCheckBox, QWidget#pluginsView QRadioButton,
 QWidget#pluginsView QLabel, QWidget#pluginsView QWidget#shapePart {{ background: transparent; }}
 QWidget#pluginsView QLabel#pluginsTitle {{
@@ -1327,15 +1364,17 @@ QTreeWidget#pluginsTree::item:hover:!selected {{ background: {c.hover}; }}
 QTreeWidget#pluginsTree::branch,
 QTreeWidget#pluginsTree::branch:selected,
 QTreeWidget#pluginsTree::branch:hover {{ background: {c.surface}; border: none; }}
-QListWidget#pluginEvents {{
+QWidget#pluginsView QListWidget#pluginEvents {{
     background: {c.surface}; border: 1px solid {c.border}; border-radius: 10px; padding: 4px;
     outline: 0;
 }}
-QListWidget#pluginEvents::item {{
+QWidget#pluginsView QListWidget#pluginEvents::item {{
     padding: 8px 10px; border-radius: 6px; color: {c.text};
 }}
-QListWidget#pluginEvents::item:hover:!selected {{ background: {c.hover}; }}
-QListWidget#pluginEvents::item:selected {{ background: {c.accent_subtle}; color: {c.text}; }}
+QWidget#pluginsView QListWidget#pluginEvents::item:hover:!selected {{ background: {c.hover}; }}
+QWidget#pluginsView QListWidget#pluginEvents::item:selected {{
+    background: {c.accent_subtle}; color: {c.text};
+}}
 """
         + tinted
     )
@@ -1647,6 +1686,14 @@ def apply_dialog_theme(widget: QWidget, theme_name: str | None = None) -> None:
     """Apply the dialog style sheet to ``widget`` and everything it contains."""
     widget.setProperty("nwThemed", True)
     widget.setStyleSheet(dialog_stylesheet(theme_name))
+
+
+def apply_form_theme(widget: QWidget, theme_name: str | None = None) -> None:
+    """:func:`apply_dialog_theme` in the Plugins page's colours."""
+    widget.setProperty("nwThemed", True)
+    # A scrolled page would otherwise show the app's black between its cards.
+    page = "QScrollArea > QWidget, QScrollArea > QWidget > QWidget { background: transparent; }"
+    widget.setStyleSheet(_dialog_stylesheet(form_colors(theme_name)) + page)
 
 
 def themed_menu(parent: QWidget | None = None, title: str = "") -> QMenu:

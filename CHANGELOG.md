@@ -15,6 +15,9 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   keep their order.
 - **Opening a closed section scrolls it into view**, as does **Fine-tune**.
   Sections look new, say what is inside, and on/off settings are switches.
+- **New colours for the Plugins page and its settings.** Inputs are lighter than
+  the card they are on, and lists have no box of their own, in place of black
+  boxes inside grey ones.
 - **Each watched area can have its own confidence**, beside its box sizes and
   the time something must stay, all in view for the chosen area. Needs a new
   NeuroWatch Detect.

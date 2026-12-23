@@ -19,7 +19,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
-from neurowatch.theme import active_colors
+from neurowatch.theme import form_colors
 
 #: Zone colours: watched areas amber, ignored areas red.
 INCLUDE_COLOR = "#f59e0b"
@@ -72,12 +72,12 @@ class SnapshotCanvas(QWidget):
         return False
 
     def paintEvent(self, event: QPaintEvent) -> None:
-        colors = active_colors()
+        colors = form_colors()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = self.image_rect()
         path = self._frame_path(rect)
-        painter.fillPath(path, QColor(colors.surface_sunken))
+        painter.fillPath(path, QColor(colors.surface))
         painter.save()
         painter.setClipPath(path)
         has_picture = self._paint_background(painter, rect)
