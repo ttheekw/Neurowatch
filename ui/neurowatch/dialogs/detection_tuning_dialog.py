@@ -78,7 +78,8 @@ INTRO = (
     "picture's area (width × height), and shape as width ÷ height. Sort them to find the "
     "false alarms, mark them, and preview limits below. Nothing here changes the detector: "
     "set the limits you choose in the camera's NeuroWatch Detect settings, in the kind's "
-    "row under Detect (Confidence, Confirmed at, and Size and shape)."
+    "row under What to detect (Confidence; Confirmed at and the box limits under "
+    "Fine-tune)."
 )
 
 

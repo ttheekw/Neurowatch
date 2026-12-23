@@ -17,20 +17,23 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPushButton,
     QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
-from neurowatch.models.plugins import chosen_first, needs_scroll
-from neurowatch.theme import set_label_role
+from neurowatch.models.plugins import chosen_first, needs_scroll, short_list
+from neurowatch.theme import set_button_variant, set_label_role
 
 
 class _FlowBody(QWidget):
     """The check boxes of a :class:`ChoiceList`, in as many columns as fit.
     They are placed when the width is first known and again only when the
     column count changes."""
+
+    placed = Signal(int)  # the rows it now has
 
     def __init__(self, min_column: int) -> None:
         super().__init__()
@@ -62,27 +65,40 @@ class _FlowBody(QWidget):
         if columns != self._columns:
             self._place(columns)
 
+    def replace(self) -> None:
+        """Lay out again after boxes were hidden or shown (no gaps)."""
+        if self._columns:
+            self._place(self._columns)
+
     def _place(self, columns: int) -> None:
         self._columns = columns
-        for index, box in enumerate(self._boxes):
+        while self._grid.count():
+            self._grid.takeAt(0)
+        for row in range(self._grid.rowCount()):
+            self._grid.setRowStretch(row, 0)
+        shown = [box for box in self._boxes if not box.isHidden()]
+        for index, box in enumerate(shown):
             self._grid.addWidget(box, index // columns, index % columns)
         for column in range(columns):
             self._grid.setColumnStretch(column, 1)
+        rows = -(-len(shown) // columns)
         if self.empty is not None:
-            self._grid.addWidget(self.empty, len(self._boxes) // columns + 1, 0, 1, columns)
-        self._grid.setRowStretch(len(self._boxes) // columns + 2, 1)
+            self._grid.addWidget(self.empty, rows, 0, 1, columns)
+        self._grid.setRowStretch(rows + 1, 1)
+        self.placed.emit(rows)
 
 
 class ChoiceList(QWidget):
     """Any number of choices as check boxes in as many columns as fit. More
-    than a few: one line with a search box, "Chosen only" and "N of M chosen",
-    and a fixed-height scroll area, the chosen ones first. ``boxes`` is keyed
-    by choice."""
+    than a few: only the chosen ones and the ``suggested`` ones, with a search
+    box and "Show all N" for the rest, in a box that scrolls. A choice shown
+    once stays where it is while it is ticked. ``boxes`` is keyed by choice."""
 
     changed = Signal()
 
     #: Height of the scrolling list, and the least width of a column.
     LIST_HEIGHT = 200
+    ROW_HEIGHT = 26
     MIN_COLUMN = 160
 
     def __init__(
@@ -92,6 +108,7 @@ class ChoiceList(QWidget):
         chosen: Sequence[str] = (),
         *,
         noun: str = "options",
+        suggested: Sequence[str] = (),
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -102,8 +119,11 @@ class ChoiceList(QWidget):
         outer.setSpacing(6)
         self._choices = list(choices)
         self._labels = dict(labels)
+        self._suggested = list(suggested)
         self._initial = [c for c in self._choices if c in set(chosen)]
         self._boxes: dict[str, QCheckBox] | None = None
+        #: What the closed list shows: grows when something else is ticked.
+        self._shown: set[str] = set()
         self._body = _FlowBody(self.MIN_COLUMN)
         body = self._body
         if not self.scrolls:
@@ -118,9 +138,9 @@ class ChoiceList(QWidget):
         self.search.setAccessibleName(f"Search {noun}")
         self.search.textChanged.connect(self._filter)
         row.addWidget(self.search, 1)
-        self.chosen_only = QCheckBox("Chosen only")
-        self.chosen_only.toggled.connect(self._filter)
-        row.addWidget(self.chosen_only)
+        self.show_all = show_all_button(len(self._choices))
+        self.show_all.toggled.connect(self._filter)
+        row.addWidget(self.show_all)
         self.summary = QLabel()
         set_label_role(self.summary, "hint")
         row.addWidget(self.summary)
@@ -134,8 +154,11 @@ class ChoiceList(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.StyledPanel)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setFixedHeight(self.LIST_HEIGHT)
         scroll.setWidget(body)
+        scroll.setMinimumHeight(self.ROW_HEIGHT + 14)
+        scroll.setMaximumHeight(self.LIST_HEIGHT)
+        self._scroll = scroll
+        body.placed.connect(self._fit)
         outer.addWidget(scroll)
         self._summarise()
 
@@ -157,6 +180,9 @@ class ChoiceList(QWidget):
             self._boxes = boxes
             order = chosen_first(self._choices, self._initial) if self.scrolls else self._choices
             self._body.set_boxes([boxes[c] for c in order])
+            if self.scrolls:
+                self._shown = set(short_list(self._choices, self._initial, self._suggested))
+                self._filter()
         return self._boxes
 
     def showEvent(self, event: QShowEvent) -> None:
@@ -168,32 +194,61 @@ class ChoiceList(QWidget):
         picked = set(chosen)
         for choice, box in self.boxes.items():
             box.setChecked(choice in picked)
+        if self.scrolls:
+            self._shown = set(short_list(self._choices, list(chosen), self._suggested))
+            self._filter()
 
     def values(self) -> list[str]:
         if self._boxes is None:
             return list(self._initial)
         return [choice for choice, box in self._boxes.items() if box.isChecked()]
 
+    def set_suggested(self, suggested: Sequence[str]) -> None:
+        """Choices to offer beside the chosen ones (what the detector looks for)."""
+        if not self.scrolls or list(suggested) == self._suggested:
+            return
+        self._suggested = list(suggested)
+        if self._boxes is not None:
+            self._shown = set(short_list(self._choices, self.values(), self._suggested))
+            self._filter()
+
     def _toggled(self, _on: bool) -> None:
         if self.scrolls:
+            self._shown.update(self.values())
             self._summarise()
-            if self.chosen_only.isChecked():
-                self._filter()
         self.changed.emit()
 
     def _summarise(self) -> None:
-        self.summary.setText(f"{len(self.values())} of {len(self._choices)} chosen")
+        self.summary.setText(f"{len(self.values())} chosen")
 
     def _filter(self, *_args: object) -> None:
         needle = self.search.text().strip().casefold()
-        only = self.chosen_only.isChecked()
+        everything = self.show_all.isChecked()
         shown = 0
         for choice, box in self.boxes.items():
-            match = not needle or needle in box.text().casefold() or needle in choice.casefold()
-            visible = match and (box.isChecked() or not only)
+            if needle:
+                visible = needle in box.text().casefold() or needle in choice.casefold()
+            else:
+                visible = everything or choice in self._shown
             box.setVisible(visible)
             shown += visible
         self.empty.setVisible(shown == 0)
+        self._body.replace()
+
+    def _fit(self, rows: int) -> None:
+        """As tall as the rows it shows, up to ``LIST_HEIGHT``."""
+        self._scroll.setFixedHeight(
+            min(self.LIST_HEIGHT, max(1, rows) * (self.ROW_HEIGHT + 6) + 14)
+        )
+
+
+def show_all_button(count: int) -> QPushButton:
+    """Opens a long list that otherwise shows only what is in use."""
+    button = QPushButton(f"Show all {count}")
+    button.setCheckable(True)
+    set_button_variant(button, "ghost")
+    button.toggled.connect(lambda on: button.setText("Show fewer" if on else f"Show all {count}"))
+    return button
 
 
 class FieldGrid(QWidget):

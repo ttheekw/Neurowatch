@@ -25,11 +25,18 @@ from PySide6.QtWidgets import (
 
 from neurowatch.ipc.sync_client import SyncIpcClient
 from neurowatch.models.motion import valid_motion_zones
-from neurowatch.models.plugins import ExtraField
+from neurowatch.models.plugins import ExtraField, changed_text
 from neurowatch.theme import set_button_variant, set_label_role, set_status_tone
 from neurowatch.utils.threads import Worker, retire
 from neurowatch.widgets.choice_list import FieldGrid, setting_block
-from neurowatch.widgets.extra_fields import connect_changed, get_value, make_input, set_value
+from neurowatch.widgets.extra_fields import (
+    ChoicesInput,
+    connect_changed,
+    get_value,
+    make_input,
+    set_value,
+)
+from neurowatch.widgets.form_parts import Fold
 from neurowatch.widgets.zone_canvas import ZoneCanvas, zone_color
 
 logger = logging.getLogger(__name__)
@@ -142,6 +149,7 @@ class ZoneEditor(QWidget):
         self._inputs_made: dict[str, QWidget] = {}
         self._area_blocks: dict[str, QWidget] = {}
         self._area_ready = False
+        self._suggested: list[str] = []
         self._loading = False
         self._snapshots = SnapshotSource(endpoint, self)
         self._snapshots.picture.connect(self._on_picture)
@@ -158,6 +166,10 @@ class ZoneEditor(QWidget):
         self.canvas.set_zones(zones)
         self.canvas.changed.connect(self._refresh)
         picture_column.addWidget(self.canvas)
+        self.hint = QLabel()
+        self.hint.setWordWrap(True)
+        set_label_role(self.hint, "hint")
+        picture_column.addWidget(self.hint)
         self.status = QLabel("" if camera_id else "Choose a camera to see its picture here.")
         self.status.setWordWrap(True)
         set_label_role(self.status, "hint")
@@ -172,26 +184,11 @@ class ZoneEditor(QWidget):
 
         zone_column = QVBoxLayout()
         zone_column.setSpacing(8)
-        zones_label = QLabel("Zones")
-        set_label_role(zones_label, "sectionLabel")
-        zone_column.addWidget(zones_label)
-        self.picker = QListWidget()
-        self.picker.setObjectName("zoneList")
-        self.picker.setAccessibleName("Motion zones")
-        self.picker.setMinimumWidth(180)
-        self.picker.currentRowChanged.connect(self._select)
-        zone_column.addWidget(self.picker, 1)
-        self.name = QLineEdit()
-        self.name.setMaxLength(64)
-        self.name.setPlaceholderText("Zone name")
-        self.name.setAccessibleName("Zone name")
-        self.name.textEdited.connect(self._rename)
-        zone_column.addWidget(self.name)
         add_row = QHBoxLayout()
         add_row.setSpacing(6)
         for label, kind, tip in (
-            ("+ Watch", "include", "Add an area where movement counts"),
-            ("+ Ignore", "exclude", "Add an area where movement never counts"),
+            ("+ Watch Area", "include", "Draw an area where things count"),
+            ("+ Ignore Area", "exclude", "Draw an area where nothing counts"),
         ):
             button = QPushButton(label)
             button.setToolTip(tip)
@@ -199,22 +196,29 @@ class ZoneEditor(QWidget):
             button.clicked.connect(lambda _checked=False, kind=kind: self.add_zone(kind))
             add_row.addWidget(button)
         zone_column.addLayout(add_row)
-        self.remove_button = QPushButton("Remove Zone")
+        self.picker = QListWidget()
+        self.picker.setObjectName("zoneList")
+        self.picker.setAccessibleName("Areas")
+        self.picker.setMinimumWidth(180)
+        self.picker.currentRowChanged.connect(self._select)
+        zone_column.addWidget(self.picker, 1)
+        named = QHBoxLayout()
+        named.setSpacing(6)
+        self.name = QLineEdit()
+        self.name.setMaxLength(64)
+        self.name.setPlaceholderText("Area name")
+        self.name.setAccessibleName("Area name")
+        self.name.textEdited.connect(self._rename)
+        named.addWidget(self.name, 1)
+        self.remove_button = QPushButton("Remove")
+        self.remove_button.setToolTip("Remove the selected area")
         set_button_variant(self.remove_button, "ghost")
         self.remove_button.clicked.connect(self._remove)
-        zone_column.addWidget(self.remove_button)
+        named.addWidget(self.remove_button)
+        zone_column.addLayout(named)
         editor.addLayout(zone_column, 1)
         layout.addLayout(editor)
         self._build_area_panel(layout)
-        hint = QLabel(
-            "Without zones the whole picture is watched; ignored areas always win. Click "
-            "the picture to add points (three or more make a zone), drag a point to move "
-            "it, right-click a point to remove it. Check the zones again after the camera "
-            "is moved or re-aimed."
-        )
-        hint.setWordWrap(True)
-        set_label_role(hint, "hint")
-        layout.addWidget(hint)
         self._refresh()
 
     def _build_area_panel(self, layout: QVBoxLayout) -> None:
@@ -230,11 +234,15 @@ class ZoneEditor(QWidget):
         panel.addWidget(self.area_title)
         self.area_grid = FieldGrid(cell_width=380, max_columns=2)
         panel.addWidget(self.area_grid)
+        self.more = Fold("More for this area", card=False)
+        self.more_grid = FieldGrid(cell_width=380, max_columns=2)
+        self.more.body.addWidget(self.more_grid)
+        panel.addWidget(self.more)
         self.sides_note = QLabel("Draw an area with 4 corners on the ground to measure speed.")
         self.sides_note.setWordWrap(True)
         set_label_role(self.sides_note, "hint")
         self.sides_note.hide()
-        panel.addWidget(self.sides_note)
+        self.more.body.addWidget(self.sides_note)
         self.area_panel.setVisible(bool(self._area_fields))
         # As wide as the settings card above, however wide the window: long
         # description lines across a maximised window are hard to read.
@@ -266,7 +274,9 @@ class ZoneEditor(QWidget):
                 item.title, field_input, item.description, with_title=item.kind != "bool"
             )
             self._area_blocks[item.key] = block
-            self.area_grid.add(block)
+            (self.more_grid if item.advanced else self.area_grid).add(block)
+            if isinstance(field_input, ChoicesInput):
+                field_input.list.set_suggested(self._suggested)
         zones = self.canvas.zones()
         self._show_extras(zones[self.canvas.selected] if zones else None)
 
@@ -274,6 +284,13 @@ class ZoneEditor(QWidget):
         super().showEvent(event)
         if not self._area_ready and self._area_fields:
             QTimer.singleShot(0, self._ensure_area_fields)
+
+    def set_suggested(self, choices: list[str]) -> None:
+        """The kinds the camera detects: what an area's lists offer first."""
+        self._suggested = list(choices)
+        for widget in self._inputs_made.values():
+            if isinstance(widget, ChoicesInput):
+                widget.list.set_suggested(self._suggested)
 
     def area_field_shown(self, key: str) -> bool:
         """Whether the selected area shows this field (its kind uses it, and
@@ -361,7 +378,7 @@ class ZoneEditor(QWidget):
             item.setIcon(QIcon(swatch))
             self.picker.addItem(item)
         if not zones:
-            item = QListWidgetItem("Whole picture\nNo zones yet")
+            item = QListWidgetItem("Whole picture\nNo areas drawn")
             item.setFlags(Qt.ItemFlag.NoItemFlags)
             self.picker.addItem(item)
         else:
@@ -378,6 +395,14 @@ class ZoneEditor(QWidget):
         name = str(zones[index].get("name", "")) if zones else ""
         if self.name.text() != name:
             self.name.setText(name)
+        corners = len(zones[index].get("points", [])) if zones else 0
+        if not zones:
+            hint = "The whole picture is watched. Add an area to watch or ignore part of it."
+        elif corners < 3:
+            hint = "Click the picture to place the area's corners: three or more."
+        else:
+            hint = "Drag a corner to move it, click to add one, right-click to remove one."
+        self.hint.setText(hint)
         self.name.setEnabled(bool(zones))
         self.remove_button.setEnabled(bool(zones))
         self._show_extras(zones[index] if zones else None)
@@ -404,10 +429,24 @@ class ZoneEditor(QWidget):
                     set_value(widget, item, zone.get(item.key))
             self.sides_note.setVisible(note)
             self.area_grid.relayout()
+            self.more_grid.relayout()
+            self._summarise_more(zone)
             name = str(zone.get("name") or zone["id"]) if zone else ""
             self.area_title.setText(f"Settings for {name}" if name else "Area settings")
         finally:
             self._loading = False
+
+    def _summarise_more(self, zone: dict[str, Any] | None) -> None:
+        shown = [
+            item
+            for item in self._area_fields
+            if item.advanced and not self._area_blocks[item.key].isHidden()
+        ]
+        self.more.setVisible(bool(shown) and zone is not None)
+        values = zone or {}
+        self.more.set_summary(
+            changed_text([i.title for i in shown if i.value_of(values.get(i.key)) != i.initial()])
+        )
 
     def _extra_edited(self, item: ExtraField) -> None:
         if self._loading:
@@ -421,6 +460,7 @@ class ZoneEditor(QWidget):
             return
         zone[item.key] = get_value(self._inputs_made[item.key])
         self.canvas.set_zones(zones)
+        self._summarise_more(zone)
         self.changed.emit()
 
     def _rename(self, name: str) -> None:

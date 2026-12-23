@@ -7,6 +7,14 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Detection settings are easier to use.** A camera's plugin settings start
+  with what to detect and where. Only the kinds in use are listed, each with
+  its confidence and an **Alert** switch on one row; search or **Show all** for
+  the others. Everything else is in closed sections that say what you changed.
+  Needs NeuroWatch Detect and Motion versions with the new layout; older ones
+  keep their order.
+- **The clip of a chosen event is no longer tiny.** The Events tab and
+  Playback's event list give it about half the window, and it keeps its shape.
 - **Windows: a recorder started before sign-in takes only its own cloud key.**
   When you sign in, the window or tray icon hands NeuroWatch Cloud's key to a
   recorder started by **Record from boot**. The recorder now checks that the

@@ -966,6 +966,17 @@ QFrame#settingsCard {{
     border-radius: 10px;
 }}
 QFrame#settingsCard QLabel {{ background: transparent; }}
+QFrame#foldPart {{ background: transparent; border: none; }}
+QFrame#foldPart QLabel, QPushButton#foldHeader QLabel {{ background: transparent; }}
+QPushButton#foldHeader, QPushButton#foldHeader:checked {{
+    background: transparent; border: 1px solid transparent; border-radius: {m.radius}px;
+    text-align: left; padding: 0;
+}}
+QPushButton#foldHeader:hover, QPushButton#foldHeader:checked:hover {{
+    background-color: {c.hover};
+}}
+QPushButton#foldHeader:focus {{ border: 2px solid {c.focus_ring}; }}
+QLabel#foldTitle {{ color: {c.text}; font-weight: 600; background: transparent; }}
 QLabel#cardTitle {{
     color: {c.text}; font-size: 14px; font-weight: 600; background: transparent;
 }}

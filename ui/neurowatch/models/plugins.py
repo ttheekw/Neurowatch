@@ -691,6 +691,8 @@ class ExtraField:
     length: int = 0
     #: ``x-nw-zone-kinds``: the area kinds that show it (empty: all of them).
     zone_kinds: tuple[str, ...] = ()
+    #: ``x-nw-advanced``: folded away with the other fine-tuning fields.
+    advanced: bool = False
     item_fields: list[ExtraField] = field(default_factory=list)
 
     def applies_to(self, zone_kind: str) -> bool:
@@ -849,6 +851,7 @@ def extra_fields(item_schema: object, fixed: frozenset[str]) -> list[ExtraField]
         zone_kinds = prop.get("x-nw-zone-kinds")
         if isinstance(zone_kinds, list):
             entry.zone_kinds = tuple(str(k) for k in zone_kinds)
+        entry.advanced = prop.get("x-nw-advanced") is True
         result.append(entry)
     return result
 
@@ -885,6 +888,12 @@ class FormField:
     #: ``zones``: each area's extra fields; ``classes``: each class's.
     area_fields: list[ExtraField] = field(default_factory=list)
     class_fields: list[ExtraField] = field(default_factory=list)
+    #: ``x-nw-section``: the folded section it is shown in ("": the main form).
+    section: str = ""
+    #: ``classes``: the list setting (``x-nw-alerts``) shown as a switch on each
+    #: class's row, and what the ends of the confidence slider mean.
+    alerts_key: str = ""
+    confidence_ends: tuple[str, str] | None = None
 
 
 def _dict_at(value: dict[str, Any], *keys: str) -> dict[str, Any]:
@@ -1000,9 +1009,57 @@ def form_fields(schema: object) -> list[FormField]:
                 ]
                 if shown == "classes"
                 else [],
+                section=str(prop.get("x-nw-section") or ""),
+                alerts_key=str(prop.get("x-nw-alerts") or "") if shown == "classes" else "",
+                confidence_ends=_ends(confidence.get("x-nw-ends")) if shown == "classes" else None,
             )
         )
+    lists = {f.key: set(f.choices) for f in fields if f.kind == "many"}
+    for item in fields:
+        # Only a list of these same classes can be a column of their table.
+        if item.alerts_key and not lists.get(item.alerts_key, {""}) <= set(item.choices):
+            item.alerts_key = ""
     return fields
+
+
+def _ends(value: object) -> tuple[str, str] | None:
+    """``x-nw-ends``: what a slider's low and high ends mean, in a few words."""
+    if isinstance(value, list) and len(value) == 2 and all(isinstance(v, str) for v in value):
+        return value[0], value[1]
+    return None
+
+
+def form_sections(fields: Sequence[FormField]) -> list[tuple[str, list[FormField]]]:
+    """The folded sections (``x-nw-section``) in the order they first appear.
+    What is drawn on the picture is never folded."""
+    sections: dict[str, list[FormField]] = {}
+    for item in fields:
+        if item.section and item.kind not in ("zones", "lanes", "lines", "areas"):
+            sections.setdefault(item.section, []).append(item)
+    return list(sections.items())
+
+
+def short_title(title: str) -> str:
+    """A setting's title without its unit: "Ends after (seconds)" -> "Ends after"."""
+    return title.split(" (")[0].split(", %")[0]
+
+
+def changed_text(titles: Sequence[str]) -> str:
+    """A folded section's line: what in it is not at its default."""
+    if not titles:
+        return "Defaults"
+    names = [short_title(t) for t in titles]
+    if len(names) <= 2:
+        return "Changed: " + ", ".join(names)
+    return f"{len(names)} changed"
+
+
+def short_list(choices: Sequence[str], *wanted: Sequence[str]) -> list[str]:
+    """What a long list shows before it is searched or opened: the ``wanted``
+    choices (chosen, then suggested), or its first few when there are none."""
+    order = list(dict.fromkeys(c for group in wanted for c in group))
+    known = set(choices)
+    return [c for c in order if c in known] or list(choices[:SCROLL_THRESHOLD])
 
 
 def _whole(value: object) -> int | None:

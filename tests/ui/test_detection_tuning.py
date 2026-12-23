@@ -311,7 +311,7 @@ def test_an_ignore_area_is_suggested_where_the_false_alarms_stood():
 
 def _detect_row() -> str:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    match = re.search(r"^\| Detect \|.*$", readme, re.MULTILINE)
+    match = re.search(r"^\| What to detect \|.*$", readme, re.MULTILINE)
     assert match is not None
     return match.group(0)
 
@@ -320,7 +320,7 @@ def test_the_readme_lists_every_per_kind_detection_filter():
     row = _detect_row()
     for label in ("Confidence", "Confirmed at", "Smallest", "Largest", "Narrowest", "Widest"):
         assert f"**{label}**" in row, label
-    assert "**Size and shape**" in row
+    assert "**Fine-tune**" in row
 
 
 def test_the_readme_and_the_helper_use_the_settings_labels():
@@ -340,7 +340,7 @@ def test_the_readme_and_the_helper_use_the_settings_labels():
 def test_the_helpers_text_and_fields_use_the_settings_labels():
     from neurowatch.dialogs.detection_tuning_dialog import INTRO
 
-    for label in ("Confidence", "Confirmed at", "Size and shape"):
+    for label in ("What to detect", "Confidence", "Confirmed at", "Fine-tune"):
         assert label in INTRO, label
     # NeuroWatch Detect's own setting titles.
     assert (

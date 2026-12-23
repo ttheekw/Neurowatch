@@ -83,7 +83,7 @@ def test_without_per_class_confidence_only_ids_are_saved(qtbot) -> None:
     assert picker.values() == [{"id": "person"}]
 
 
-def test_search_and_chosen_only_filter_the_rows(qtbot) -> None:
+def test_search_and_show_all_reach_the_kinds_not_in_use(qtbot) -> None:
     (field,) = form_fields(_schema())
     picker = _ClassesPicker(field, [{"id": "person"}])
     qtbot.addWidget(picker)
@@ -91,8 +91,9 @@ def test_search_and_chosen_only_filter_the_rows(qtbot) -> None:
     picker.search.setText("fork")
     assert [c for c, b in picker.boxes.items() if b.isVisible()] == ["forklift"]
     picker.search.setText("")
-    picker.chosen_only.setChecked(True)
     assert [c for c, b in picker.boxes.items() if b.isVisible()] == ["person"]
+    picker.show_all.setChecked(True)
+    assert all(b.isVisible() for b in picker.boxes.values())
 
 
 def test_object_events_read_as_their_class() -> None:

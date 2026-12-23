@@ -49,6 +49,72 @@ def settings_card(
     return card, layout, heading
 
 
+class Fold(QFrame):
+    """A section that opens from its heading. Closed, its heading still says
+    what is inside: ``set_summary`` ("Defaults", "Changed: Ends after").
+    ``card`` draws it as a settings card, else as a plain part of one."""
+
+    toggled = Signal(bool)
+
+    def __init__(self, title: str, *, card: bool = True, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("settingsCard" if card else "foldPart")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(*((6, 5, 6, 5) if card else (0, 0, 0, 0)))
+        layout.setSpacing(0)
+        self.header = QPushButton()
+        self.header.setObjectName("foldHeader")
+        self.header.setCheckable(True)
+        self.header.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.header.setMinimumHeight(38 if card else 32)
+        row = QHBoxLayout(self.header)
+        row.setContentsMargins(10 if card else 2, 0, 10, 0)
+        row.setSpacing(8)
+        self._arrow = QLabel("▸")
+        self._title = QLabel(title)
+        self._title.setObjectName("cardTitle" if card else "foldTitle")
+        self._summary = QLabel()
+        set_label_role(self._summary, "hint")
+        row.addWidget(self._arrow)
+        row.addWidget(self._title)
+        row.addStretch(1)
+        row.addWidget(self._summary)
+        for label in (self._arrow, self._title, self._summary):
+            label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self.header)
+        self._content = QWidget()
+        self.body = QVBoxLayout(self._content)
+        self.body.setContentsMargins(*((10, 8, 10, 11) if card else (0, 6, 0, 0)))
+        self.body.setSpacing(12)
+        self._content.hide()
+        layout.addWidget(self._content)
+        self.header.toggled.connect(self._toggle)
+        self._name()
+
+    @property
+    def is_open(self) -> bool:
+        return self.header.isChecked()
+
+    def set_open(self, on: bool) -> None:
+        self.header.setChecked(on)
+
+    def summary(self) -> str:
+        return self._summary.text()
+
+    def set_summary(self, text: str) -> None:
+        self._summary.setText(text)
+        self._name()
+
+    def _name(self) -> None:
+        parts = (self._title.text(), self._summary.text())
+        self.header.setAccessibleName(". ".join(p for p in parts if p))
+
+    def _toggle(self, on: bool) -> None:
+        self._arrow.setText("▾" if on else "▸")
+        self._content.setVisible(on)
+        self.toggled.emit(on)
+
+
 class Segmented(QWidget):
     """One choice of a few, as joined buttons."""
 

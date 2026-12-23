@@ -47,7 +47,7 @@ def number_spin(
     return double
 
 
-class _Choices(QWidget):
+class ChoicesInput(QWidget):
     """A multi-choice field: a few check boxes, or with many options a
     searchable scrolling list (:class:`ChoiceList`)."""
 
@@ -230,7 +230,7 @@ def make_input(item: ExtraField) -> QWidget:
         box = QCheckBox(item.title)
         return box
     if item.kind == "many":
-        return _Choices(item)
+        return ChoicesInput(item)
     if item.kind == "numbers":
         return _Numbers(item)
     if item.kind == "objects":
@@ -245,9 +245,8 @@ def set_value(widget: QWidget, item: ExtraField, value: object) -> None:
     shown: Any = item.value_of(value)
     if isinstance(widget, QCheckBox):
         widget.setChecked(bool(shown))
-    elif isinstance(widget, _Choices):
-        for choice, box in widget.boxes.items():
-            box.setChecked(choice in shown)
+    elif isinstance(widget, ChoicesInput):
+        widget.list.set_values(shown)
     elif isinstance(widget, _Numbers):
         for spin, number in zip(widget.spins, shown, strict=True):
             spin.setValue(number)
@@ -262,7 +261,7 @@ def set_value(widget: QWidget, item: ExtraField, value: object) -> None:
 def get_value(widget: QWidget) -> Any:
     if isinstance(widget, QCheckBox):
         return widget.isChecked()
-    if isinstance(widget, _Choices):
+    if isinstance(widget, ChoicesInput):
         return [choice for choice, box in widget.boxes.items() if box.isChecked()]
     if isinstance(widget, _Numbers):
         return [round(spin.value(), 3) for spin in widget.spins]
@@ -279,7 +278,7 @@ def connect_changed(widget: QWidget, slot: Any) -> None:
     """Call ``slot()`` when the user changes the input."""
     if isinstance(widget, QCheckBox):
         widget.toggled.connect(lambda _on: slot())
-    elif isinstance(widget, (_Choices, _Numbers, _Objects)):
+    elif isinstance(widget, (ChoicesInput, _Numbers, _Objects)):
         widget.changed.connect(slot)
     elif isinstance(widget, (QSpinBox, QDoubleSpinBox)):
         widget.valueChanged.connect(lambda _v: slot())
