@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QTime, QTimer, Signal
 from PySide6.QtGui import QResizeEvent, QShowEvent
 from PySide6.QtWidgets import (
     QComboBox,
@@ -22,8 +22,10 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QSpinBox,
     QSplitter,
     QStackedWidget,
+    QTimeEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -31,7 +33,14 @@ from PySide6.QtWidgets import (
 from neurowatch.ipc.sync_client import SyncIpcClient
 from neurowatch.models.camera import CameraConfig
 from neurowatch.models.event_sources import EventSources
-from neurowatch.models.events import Event, matches_choices, zone_names
+from neurowatch.models.events import (
+    Event,
+    matches_choices,
+    matches_list_filters,
+    score_key,
+    time_key,
+    zone_names,
+)
 from neurowatch.theme import (
     active_colors,
     events_stylesheet,
@@ -63,6 +72,13 @@ _EXTRA_FILTERS: tuple[tuple[str, str], ...] = (
     ("bookmark", "Bookmarks"),
     ("backend_started", "NeuroWatch started"),
 )
+
+
+def zone_text(zone_id: str, name: str) -> str:
+    """A zone by its name, else by its id (shortened)."""
+    if name:
+        return name
+    return f"Zone {zone_id if len(zone_id) <= 12 else zone_id[:8] + '…'}"
 
 
 def _as_dict(event: Event) -> dict[str, Any]:
@@ -147,7 +163,10 @@ class EventsView(QWidget):
         self._live_during_load: dict[int, Event] = {}
         self._appending = False
         self._has_more = False
+        #: The last event listed (start, id), where Load Older goes on, and
+        #: its score (for the order by score).
         self._cursor: tuple[int, int] | None = None
+        self._cursor_score: float | None = None
         # Rows kept: MAX_ROWS, or more after Load Older.
         self._limit = MAX_ROWS
         # Changes arrived while the tab was hidden: redraw when it shows.
@@ -234,7 +253,47 @@ class EventsView(QWidget):
             self._state_filter,
             self._range_filter,
         )
-        for field in self._combos:
+        # What a plugin detected, zones, a lowest score, the time of day and
+        # the order: once the recorder says it has them (``list_filters``).
+        self._object_filter = QComboBox()
+        self._object_filter.setAccessibleName("Filter by detected object")
+        self._object_filter.setToolTip("What a plugin detected, such as Person or Car")
+        self._zone_filter = QComboBox()
+        self._zone_filter.setAccessibleName("Filter by zone")
+        self._zone_filter.setToolTip("Events in this zone")
+        self._score_filter = QSpinBox()
+        self._score_filter.setObjectName("eventsScore")
+        self._score_filter.setAccessibleName("Lowest score")
+        self._score_filter.setToolTip("Only events with at least this score")
+        self._score_filter.setRange(0, 100)
+        self._score_filter.setSingleStep(5)
+        self._score_filter.setPrefix("Score ≥ ")
+        self._score_filter.setSuffix("%")
+        self._score_filter.setSpecialValueText("Any score")
+        self._hours_filter = QComboBox()
+        self._hours_filter.setAccessibleName("Filter by time of day")
+        self._hours_filter.addItem("Any time of day", None)
+        self._hours_filter.addItem("Between times…", "between")
+        self._sort_filter = QComboBox()
+        self._sort_filter.setAccessibleName("Order")
+        self._sort_filter.addItem("Newest first", "time")
+        self._sort_filter.addItem("Highest score first", "score")
+        self._more_combos = (
+            self._object_filter,
+            self._zone_filter,
+            self._hours_filter,
+            self._sort_filter,
+        )
+        self._more_fields: tuple[QWidget, ...] = (
+            self._object_filter,
+            self._zone_filter,
+            self._score_filter,
+            self._hours_filter,
+            self._sort_filter,
+        )
+        self._fill_object_filter()
+        self._fill_zone_filter()
+        for field in (*self._combos, *self._more_combos):
             field.setMinimumWidth(0)
             field.setSizeAdjustPolicy(
                 QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
@@ -268,6 +327,28 @@ class EventsView(QWidget):
         custom_layout.addStretch(1)
         self._custom_range.hide()
         filter_layout.addWidget(self._custom_range)
+
+        # The time of day, each day, on the recorder's clock.
+        self._hours_range = QWidget()
+        hours_layout = QHBoxLayout(self._hours_range)
+        hours_layout.setContentsMargins(0, 0, 0, 0)
+        hours_layout.setSpacing(8)
+        self._from_time = QTimeEdit(QTime(8, 0))
+        self._to_time = QTimeEdit(QTime(18, 0))
+        for name, time_field in (("From", self._from_time), ("To", self._to_time)):
+            time_field.setDisplayFormat("HH:mm")
+            time_field.setAccessibleName(f"Time of day {name.lower()}")
+            label = QLabel(name)
+            label.setBuddy(time_field)
+            set_label_role(label, "muted")
+            hours_layout.addWidget(label)
+            hours_layout.addWidget(time_field)
+        self._hours_note = QLabel()
+        set_label_role(self._hours_note, "muted")
+        hours_layout.addWidget(self._hours_note)
+        hours_layout.addStretch(1)
+        self._hours_range.hide()
+        filter_layout.addWidget(self._hours_range)
         root.addWidget(filters)
 
         # ── List and details ─────────────────────────────────────────
@@ -338,11 +419,25 @@ class EventsView(QWidget):
         self._search_timer.timeout.connect(self.reload)
         self._search.textChanged.connect(self._filters_changed)
         self._search.returnPressed.connect(self.reload)
-        for field in self._combos:
+        for field in (*self._combos, *self._more_combos):
             field.currentIndexChanged.connect(self._filters_changed)
+        self._camera_filter.currentIndexChanged.connect(self._camera_changed)
+        self._score_filter.valueChanged.connect(self._filters_changed)
         self._from_date.dateChanged.connect(lambda: self._date_changed(True))
         self._to_date.dateChanged.connect(lambda: self._date_changed(False))
-        guard_wheel(self, *self._combos, self._from_date, self._to_date)
+        self._from_time.timeChanged.connect(self._filters_changed)
+        self._to_time.timeChanged.connect(self._filters_changed)
+        guard_wheel(
+            self,
+            *self._combos,
+            *self._more_combos,
+            self._score_filter,
+            self._from_date,
+            self._to_date,
+            self._from_time,
+            self._to_time,
+        )
+        self._show_more_filters()
         self.set_cameras(cameras)
 
     # ------------------------------------------------------------------
@@ -359,11 +454,12 @@ class EventsView(QWidget):
         self._preview.update()
 
     def _layout_filters(self, *, wide: bool) -> None:
-        """One row when wide: search, then the filters; else search above."""
+        """Wide: search and the first filters on one row, the others under
+        them; else search above, then the filters on two rows."""
         columns = 6 if wide else 5
         if columns == self._filter_columns:
             return
-        for widget in (self._search, *self._combos, self._clear_btn):
+        for widget in (self._search, *self._combos, self._clear_btn, *self._more_fields):
             self._filter_grid.removeWidget(widget)
         for column in range(6):
             self._filter_grid.setColumnStretch(column, 0)
@@ -374,12 +470,16 @@ class EventsView(QWidget):
                 self._filter_grid.addWidget(combo, 0, column)
                 self._filter_grid.setColumnStretch(column, 1)
             self._filter_grid.addWidget(self._clear_btn, 0, 5)
+            for column, field in enumerate(self._more_fields, start=1):
+                self._filter_grid.addWidget(field, 1, column)
         else:
             self._filter_grid.addWidget(self._search, 0, 0, 1, 4)
             self._filter_grid.addWidget(self._clear_btn, 0, 4)
             for column, combo in enumerate(self._combos):
                 self._filter_grid.addWidget(combo, 1, column, 1, 2 if column == 3 else 1)
                 self._filter_grid.setColumnStretch(column, 1)
+            for column, field in enumerate(self._more_fields):
+                self._filter_grid.addWidget(field, 2, column)
         self._filter_columns = columns
 
     def resizeEvent(self, event: QResizeEvent) -> None:
@@ -398,6 +498,15 @@ class EventsView(QWidget):
         self.stop()
         self._has_more = False
         self._custom_range.setVisible(self._range_filter.currentData() == "custom")
+        between = self._hours_filter.currentData() == "between"
+        self._hours_range.setVisible(between and self._has("time_of_day"))
+        if between:
+            window = self._time_of_day()
+            wraps = window is not None and window[0] > window[1]
+            self._hours_note.setText(
+                f"Each day, by when events started ({recorder_time.zone_label()})"
+                + (", past midnight" if wraps else "")
+            )
         self._clear_btn.setEnabled(self._has_filters())
         self._older_btn.hide()
         self._search_timer.start()
@@ -415,16 +524,111 @@ class EventsView(QWidget):
         self._search.blockSignals(True)
         self._search.clear()
         self._search.blockSignals(False)
-        for field in self._combos:
+        for field in (*self._combos, *self._more_combos):
             field.blockSignals(True)
             field.setCurrentIndex(0)
             field.blockSignals(False)
+        self._score_filter.blockSignals(True)
+        self._score_filter.setValue(0)
+        self._score_filter.blockSignals(False)
+        self._fill_zone_filter()
         self._filters_changed()
 
     def _has_filters(self) -> bool:
-        return bool(self._search.text().strip()) or any(
-            field.currentIndex() > 0 for field in self._combos
+        """Whether anything leaves events out (the order does not)."""
+        return (
+            bool(self._search.text().strip())
+            or any(field.currentIndex() > 0 for field in self._combos)
+            or bool(self._chosen_object() or self._chosen_zone())
+            or self._min_score() is not None
+            or self._time_of_day() is not None
         )
+
+    def _has(self, name: str) -> bool:
+        """Whether the recorder has this ``events.list`` filter."""
+        return name in self._sources.list_filters
+
+    def _show_more_filters(self) -> None:
+        """Show the filters the recorder has (an older one has none of them)."""
+        for name, field in (
+            ("objects", self._object_filter),
+            ("zones", self._zone_filter),
+            ("min_score", self._score_filter),
+            ("time_of_day", self._hours_filter),
+            ("sort", self._sort_filter),
+        ):
+            field.setVisible(self._has(name))
+        self._hours_range.setVisible(
+            self._has("time_of_day") and self._hours_filter.currentData() == "between"
+        )
+
+    def _chosen_object(self) -> str | None:
+        value = self._object_filter.currentData()
+        return value if isinstance(value, str) and self._has("objects") else None
+
+    def _chosen_zone(self) -> str | None:
+        value = self._zone_filter.currentData()
+        return value if isinstance(value, str) and self._has("zones") else None
+
+    def _min_score(self) -> float | None:
+        value = self._score_filter.value()
+        return value / 100 if value > 0 and self._has("min_score") else None
+
+    def _time_of_day(self) -> tuple[int, int] | None:
+        """(from, to) in minutes of the day, when a time of day is chosen."""
+        if self._hours_filter.currentData() != "between" or not self._has("time_of_day"):
+            return None
+        start, end = self._from_time.time(), self._to_time.time()
+        return start.hour() * 60 + start.minute(), end.hour() * 60 + end.minute()
+
+    def _by_score(self) -> bool:
+        return self._sort_filter.currentData() == "score" and self._has("sort")
+
+    def _order_key(self, event: Event) -> tuple[Any, ...]:
+        return score_key(event) if self._by_score() else time_key(event)
+
+    def _camera_changed(self) -> None:
+        """The objects and zones offered follow the chosen camera."""
+        self._fill_object_filter()
+        self._fill_zone_filter()
+
+    def _fill_object_filter(self) -> None:
+        camera = self._camera_filter.currentData()
+        names = self._sources.objects_on([camera] if isinstance(camera, str) else [])
+        chosen = self._object_filter.currentData()
+        combo = self._object_filter
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("Any object", None)
+        for name in names:
+            combo.addItem(name, name)
+        if isinstance(chosen, str) and combo.findData(chosen) < 0:
+            combo.addItem(chosen, chosen)  # still chosen, though not seen here
+        combo.setCurrentIndex(max(combo.findData(chosen), 0) if chosen else 0)
+        combo.blockSignals(False)
+
+    def _fill_zone_filter(self) -> None:
+        camera = self._camera_filter.currentData()
+        one_camera = isinstance(camera, str)
+        chosen = self._zone_filter.currentData()
+        combo = self._zone_filter
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("Any zone", None)
+        listed: set[str] = set()
+        for camera_id, zone in self._sources.zones_on([camera] if one_camera else []):
+            if zone.id in listed:
+                continue
+            listed.add(zone.id)
+            name = zone.name or self._zones.get(camera_id, {}).get(zone.id, "")
+            text = zone_text(zone.id, name)
+            if not one_camera:
+                text += f" · {self._names.get(camera_id, camera_id)}"
+            combo.addItem(text, zone.id)
+        if isinstance(chosen, str) and chosen not in listed:
+            combo.addItem(zone_text(chosen, ""), chosen)
+        combo.setCurrentIndex(max(combo.findData(chosen), 0) if chosen else 0)
+        combo.blockSignals(False)
 
     def set_cameras(self, cameras: list[CameraConfig]) -> None:
         self._cameras = list(cameras)
@@ -440,6 +644,7 @@ class EventsView(QWidget):
         index = self._camera_filter.findData(chosen) if chosen else 0
         self._camera_filter.setCurrentIndex(max(index, 0))
         self._camera_filter.blockSignals(False)
+        self._fill_zone_filter()
         self._render()
 
     def _fill_kind_filter(self) -> None:
@@ -482,8 +687,20 @@ class EventsView(QWidget):
         sources = parsed or EventSources.fallback()
         if sources == self._sources:
             return
+        had = self._sources.list_filters
         self._sources = sources
         self._fill_kind_filter()
+        self._fill_object_filter()
+        self._fill_zone_filter()
+        self._show_more_filters()
+        if sources.list_filters != had and (
+            self._chosen_object()
+            or self._chosen_zone()
+            or self._min_score() is not None
+            or self._time_of_day() is not None
+            or self._sort_filter.currentIndex() > 0
+        ):
+            self._filters_changed()  # chosen filters the recorder has now (or not)
 
     def _filter_params(self) -> dict[str, Any]:
         params: dict[str, Any] = {"limit": PAGE_SIZE}
@@ -503,6 +720,17 @@ class EventsView(QWidget):
         if isinstance(ongoing, bool):
             params["ongoing"] = ongoing
         params.update(self._range_params(self._range_filter.currentData()))
+        if (name := self._chosen_object()) is not None:
+            params["objects"] = [name]
+        if (zone := self._chosen_zone()) is not None:
+            params["zones"] = [zone]
+        if (score := self._min_score()) is not None:
+            params["min_score"] = score
+        if (window := self._time_of_day()) is not None:
+            params["time_from"] = f"{window[0] // 60:02d}:{window[0] % 60:02d}"
+            params["time_to"] = f"{window[1] // 60:02d}:{window[1] % 60:02d}"
+        if self._by_score():
+            params["sort"] = "score"
         return params
 
     def _range_params(self, range_: object, now_ms: int | None = None) -> dict[str, int]:
@@ -531,6 +759,15 @@ class EventsView(QWidget):
             return False
         ongoing = self._state_filter.currentData()
         if isinstance(ongoing, bool) and event.going_on != ongoing:
+            return False
+        name, zone = self._chosen_object(), self._chosen_zone()
+        if not matches_list_filters(
+            event,
+            objects=[name] if name else [],
+            zones=[zone] if zone else [],
+            min_score=self._min_score(),
+            time_of_day=self._time_of_day(),
+        ):
             return False
         if self._range_filter.currentIndex() > 0:
             params = self._filter_params()
@@ -571,9 +808,14 @@ class EventsView(QWidget):
             or (not self._cursor and not self._events)
         ):
             return
-        cursor = self._cursor or (self._events[-1].start_ms, self._events[-1].id)
+        cursor, score = self._cursor, self._cursor_score
+        if cursor is None:
+            last = self._events[-1]
+            cursor, score = (last.start_ms, last.id), last.score
         params = self._filter_params()
         params.update(before_ms=cursor[0], before_id=cursor[1])
+        if self._by_score():
+            params["before_score"] = score
         self._load(params, append=True)
 
     def _load(self, params: dict[str, Any], *, append: bool) -> None:
@@ -628,21 +870,23 @@ class EventsView(QWidget):
         self._live_during_load.clear()
         self._events = sorted(
             (e for e in merged.values() if self._matches(e)),
-            key=lambda e: (e.start_ms, e.id),
+            key=self._order_key,
             reverse=True,
         )
         if events:
-            last = events[-1]
-            self._cursor = (last.start_ms, last.id)
+            self._set_cursor(events[-1])
         elif not self._appending:
             self._cursor = None
         overflow = len(self._events) > self._limit
         if overflow:
             self._events = self._events[: self._limit]
-            last = self._events[-1]
-            self._cursor = (last.start_ms, last.id)
+            self._set_cursor(self._events[-1])
         self._has_more = len(events) >= PAGE_SIZE or overflow
         self._render()
+
+    def _set_cursor(self, last: Event) -> None:
+        self._cursor = (last.start_ms, last.id)
+        self._cursor_score = last.score
 
     def stop(self) -> None:
         """Let go of a list still loading (closing, or a new filter)."""
@@ -695,12 +939,14 @@ class EventsView(QWidget):
                     changed = True
                 continue
             changed = True
-            if index is not None:
+            if index is not None and self._order_key(self._events[index]) == self._order_key(event):
                 self._events[index] = event
             else:
-                key = (event.start_ms, event.id)
+                if index is not None:
+                    self._events.pop(index)  # its score changed: it moves
+                key = self._order_key(event)
                 index = next(
-                    (i for i, known in enumerate(self._events) if (known.start_ms, known.id) < key),
+                    (i for i, known in enumerate(self._events) if self._order_key(known) < key),
                     len(self._events),
                 )
                 self._events.insert(index, event)
@@ -709,8 +955,7 @@ class EventsView(QWidget):
             if len(self._events) > self._limit:
                 dropped = self._events.pop()
                 self._has_more = True
-                last = self._events[-1]
-                self._cursor = (last.start_ms, last.id)
+                self._set_cursor(self._events[-1])
                 if shown:
                     model.remove(dropped.id)
         if not changed:
@@ -732,7 +977,10 @@ class EventsView(QWidget):
 
     def recorder_zone_changed(self) -> None:
         """Group, name and filter days in the recorder's new time zone."""
-        if self._range_filter.currentData() in ("today", "custom"):
+        if (
+            self._range_filter.currentData() in ("today", "custom")
+            or self._time_of_day() is not None
+        ):
             self._filters_changed()  # the days begin at other instants: load again
             return
         if not self.isVisible():
@@ -750,6 +998,7 @@ class EventsView(QWidget):
     def _render(self) -> None:
         """Redraw every row (a new list or filter, or changes made while hidden)."""
         self._dirty = False
+        self._list.events_model.by_score = self._by_score()
         self._list.set_events([e for e in self._events if self._matches(e)])
         self._update_footer()
 
@@ -779,6 +1028,7 @@ class EventsView(QWidget):
         if self._loading:
             set_status_tone(self._status, "info")
             self._status.setText("Loading events…")
+        self._older_btn.setText("Load More" if self._by_score() else "Load Older")
         self._older_btn.setVisible(self._has_more)
         self._status.setVisible(bool(self._status.text()) and (bool(count) or self._loading))
         self._footer.setVisible(self._status.isVisibleTo(self) or self._has_more)

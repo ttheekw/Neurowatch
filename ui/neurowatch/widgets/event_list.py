@@ -12,6 +12,7 @@ from __future__ import annotations
 import time
 from collections import OrderedDict
 from collections.abc import Iterable
+from typing import Any
 
 from PySide6.QtCore import (
     QAbstractListModel,
@@ -57,6 +58,10 @@ from neurowatch.models.events import (
     day_key,
     day_text,
     elapsed_text,
+    percent_text,
+    score_key,
+    time_key,
+    when_text,
 )
 from neurowatch.theme import ColorTokens, active_colors
 from neurowatch.utils.threads import Worker, retire
@@ -277,10 +282,14 @@ class EventImageLoader(QObject):
 
 
 class EventListModel(QAbstractListModel):
-    """Events newest first, with a heading row before each day."""
+    """Events newest first, with a heading row before each day; or highest
+    score first (``by_score``, applied by :meth:`set_events`), without day
+    headings."""
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
+        #: Highest score first: no day headings, each row says its day.
+        self.by_score = False
         self._events: list[Event] = []
         self._rows: list[Event | str] = []
         self._row_of: dict[int, int] = {}
@@ -341,10 +350,13 @@ class EventListModel(QAbstractListModel):
         if self._rows:
             self.dataChanged.emit(self.index(0), self.index(len(self._rows) - 1))
 
+    def _key(self, event: Event) -> tuple[Any, ...]:
+        return score_key(event) if self.by_score else time_key(event)
+
     def set_events(self, events: Iterable[Event]) -> None:
-        """Replace the list (sorted newest first here)."""
+        """Replace the list (sorted here: newest or highest score first)."""
         self.beginResetModel()
-        self._events = sorted(events, key=lambda e: (e.start_ms, e.id), reverse=True)
+        self._events = sorted(events, key=self._key, reverse=True)
         self._now_ms = int(time.time() * 1000)
         self._rebuild()
         self.endResetModel()
@@ -363,7 +375,7 @@ class EventListModel(QAbstractListModel):
         row = self._row_of.get(event.id)
         if row is not None:
             old = self._rows[row]
-            if isinstance(old, Event) and old.start_ms == event.start_ms:
+            if isinstance(old, Event) and self._key(old) == self._key(event):
                 self._rows[row] = event
                 position = self._events.index(old)
                 self._events[position] = event
@@ -371,16 +383,19 @@ class EventListModel(QAbstractListModel):
                 self.dataChanged.emit(index, index)
                 return
             self.remove(event.id)
-        key = (event.start_ms, event.id)
+        key = self._key(event)
         position = next(
-            (i for i, known in enumerate(self._events) if (known.start_ms, known.id) < key),
+            (i for i, known in enumerate(self._events) if self._key(known) < key),
             len(self._events),
         )
         before = self._events[position - 1] if position > 0 else None
         after = self._events[position] if position < len(self._events) else None
         day = day_key(event.start_ms)
         inserted: list[Event | str] = [event]
-        if before is not None and day_key(before.start_ms) == day:
+        if self.by_score:
+            # No day headings: just after the one before.
+            row = 0 if before is None else self._row_of[before.id] + 1
+        elif before is not None and day_key(before.start_ms) == day:
             row = self._row_of[before.id] + 1
         elif after is not None and day_key(after.start_ms) == day:
             # Its day already has a heading: just above the next event.
@@ -436,7 +451,7 @@ class EventListModel(QAbstractListModel):
         last_day: tuple[int, int, int] | None = None
         for event in self._events:
             day = day_key(event.start_ms)
-            if day != last_day:
+            if day != last_day and not self.by_score:
                 self._rows.append(self._heading(event.start_ms))
                 last_day = day
             self._rows.append(event)
@@ -662,7 +677,10 @@ class EventDelegate(QStyledItemDelegate):
         right = rect.right() - 12
         time_font = QFont(painter.font())
         time_font.setPixelSize(12)
-        time_text = clock_text(event.start_ms)
+        # By score, days mix: each row says its day.
+        time_text = (
+            when_text(event.start_ms) if self._model.by_score else clock_text(event.start_ms)
+        )
         time_width = QFontMetrics(time_font).horizontalAdvance(time_text)
         top_line = QRectF(left, rect.top() + (12 if self._compact else 15), right - left, 20)
         bottom_line = QRectF(left, top_line.bottom() + 2, right - left, 18)
@@ -724,6 +742,8 @@ class EventDelegate(QStyledItemDelegate):
         painter.setPen(QColor(c.text_muted))
         left = thumb.right() + 12
         parts = [camera]
+        if self._model.by_score and event.score is not None:
+            parts.append(f"Score {percent_text(event.score)}")
         lasted = elapsed_text(event)
         if lasted:
             parts.append(f"for {lasted}" if event.going_on else lasted)

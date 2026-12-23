@@ -24,7 +24,7 @@ pub fn insert(conn: &Connection, record: &EventRecord, seen_ms: i64) -> rusqlite
             record.kind.as_str(),
             record.source.as_str(),
             record.topic,
-            record.score,
+            record.score.filter(|score| (0.0..=1.0).contains(score)),
             zones_json(record),
             bbox_json(record),
             record.thumbnail,
@@ -46,7 +46,7 @@ pub fn update(conn: &Connection, record: &EventRecord, seen_ms: i64) -> rusqlite
             record.id,
             record.end_ms,
             seen_ms,
-            record.score,
+            record.score.filter(|score| (0.0..=1.0).contains(score)),
             zones_json(record),
             bbox_json(record),
             record.thumbnail,
@@ -183,6 +183,58 @@ pub fn valid_plugin_id(id: &str) -> bool {
         })
 }
 
+/// The `events.list` filters beyond the first ones (camera, kind, status,
+/// dates, text), as `events.sources` names them (`list_filters`): a client
+/// offers them only to a recorder that says it has them, since an older one
+/// ignores parameters it does not know.
+pub const LIST_FILTERS: [&str; 5] = ["objects", "zones", "min_score", "time_of_day", "sort"];
+
+/// Most object kinds or zones one `events.list` names.
+pub const MAX_NAMED: usize = 64;
+
+/// How `events.list` orders events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Order {
+    /// Newest first.
+    #[default]
+    Time,
+    /// Highest score first, then newest first; events without a score last.
+    Score,
+}
+
+/// A clock-time window on the recorder's local clock, in minutes of the day
+/// (0..1440), both ends included to the end of their minute. It wraps past
+/// midnight when `from` is after `to` (22:00 to 06:00).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeOfDay {
+    pub from: u16,
+    pub to: u16,
+}
+
+impl TimeOfDay {
+    /// `"HH:MM"` (00:00 to 23:59) as minutes of the day.
+    pub fn parse_clock(text: &str) -> Option<u16> {
+        let (hours, minutes) = text.split_once(':')?;
+        let digits = |part: &str| part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit());
+        if !digits(hours) || !digits(minutes) {
+            return None;
+        }
+        let hours: u16 = hours.parse().ok().filter(|h| *h < 24)?;
+        let minutes: u16 = minutes.parse().ok().filter(|m| *m < 60)?;
+        Some(hours * 60 + minutes)
+    }
+}
+
+// Historical or manually imported rows may have a score outside the unit
+// interval. Treat them like an absent score for both paging and display.
+const VALID_SCORE: &str = "(CASE WHEN score BETWEEN 0 AND 1 THEN score END)";
+
+/// A score as the recorder stores it: every score is an `f32`, so a value a
+/// client sends (0.7, read back from JSON) is compared as the same `f32`.
+fn stored_score(score: f32) -> f64 {
+    f64::from(score)
+}
+
 /// Which events `events.list` returns.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Filter {
@@ -204,11 +256,122 @@ pub struct Filter {
     /// plugin's events: source `plugin`, topic its id).
     pub source: Option<EventSource>,
     pub topic: Option<String>,
+    /// Only what a plugin detected, by the plugin's name for the object
+    /// ("Person", "Car"; ASCII case does not matter). Events an older
+    /// recorder stored as person, vehicle or animal count as those names.
+    pub objects: Vec<String>,
+    /// Only events in one of these zones (zone ids).
+    pub zones: Vec<String>,
+    /// Only events with a score of at least this (0..1).
+    pub min_score: Option<f32>,
+    /// Only events that started in this window of each day.
+    pub time_of_day: Option<TimeOfDay>,
+    pub order: Order,
+    /// Paging by score (`order` [`Order::Score`], with `before`): the score
+    /// of the last event listed, `None` when it had none.
+    pub before_score: Option<f32>,
     pub limit: u32,
 }
 
-/// Newest first.
+/// The recorder's offset from UTC at `unix_s`, in seconds: its time zone
+/// setting, else the system's (`crate::local_time`); UTC when unreadable.
+pub fn recorder_offset(unix_s: i64) -> i32 {
+    time::OffsetDateTime::from_unix_timestamp(unix_s)
+        .ok()
+        .and_then(crate::local_time::offset_at)
+        .map_or(0, time::UtcOffset::whole_seconds)
+}
+
+/// Newest first, or by score (see [`Filter`]). Clock times are the
+/// recorder's.
 pub fn list(conn: &Connection, filter: &Filter) -> rusqlite::Result<Vec<EventRecord>> {
+    list_in(conn, filter, &recorder_offset)
+}
+
+/// Seconds between checks for a change of UTC offset (no time zone changes
+/// its offset twice within six hours).
+const OFFSET_STEP_S: i64 = 6 * 3600;
+/// Most spans of one offset a time-of-day filter looks at, and most checks
+/// (about 137 years of history); past them the last offset holds.
+const MAX_OFFSET_SPANS: usize = 512;
+const MAX_OFFSET_STEPS: u32 = 200_000;
+
+/// `[start, end)` spans of whole seconds over `lo_s..=hi_s`, each with the one
+/// offset (seconds east of UTC) it has; the first starts and the last ends
+/// unbounded (`None`).
+fn offset_spans(
+    lo_s: i64,
+    hi_s: i64,
+    offset: &dyn Fn(i64) -> i32,
+) -> Vec<(Option<i64>, Option<i64>, i32)> {
+    let mut spans = Vec::new();
+    let mut start = None;
+    let mut current = offset(lo_s);
+    let mut at = lo_s;
+    let mut steps = 0;
+    while at < hi_s && spans.len() < MAX_OFFSET_SPANS && steps < MAX_OFFSET_STEPS {
+        steps += 1;
+        let next = at.saturating_add(OFFSET_STEP_S).min(hi_s);
+        if offset(next) != current {
+            // The first second with the new offset.
+            let (mut low, mut high) = (at, next);
+            while high - low > 1 {
+                let middle = low + (high - low) / 2;
+                if offset(middle) == current {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            spans.push((start, Some(high), current));
+            start = Some(high);
+            current = offset(high);
+        }
+        at = next;
+    }
+    spans.push((start, None, current));
+    spans
+}
+
+/// The SQL condition "started in `window` on the local clock", exact through
+/// changes of offset (daylight saving time) between `lo_ms` and `hi_ms`.
+fn time_of_day_clause(
+    window: TimeOfDay,
+    lo_ms: i64,
+    hi_ms: i64,
+    offset: &dyn Fn(i64) -> i32,
+) -> String {
+    let (from, to) = (i64::from(window.from) * 60, i64::from(window.to) * 60 + 59);
+    let spans = offset_spans(lo_ms.div_euclid(1000), hi_ms.div_euclid(1000), offset);
+    let parts: Vec<String> = spans
+        .into_iter()
+        .map(|(start, end, offset)| {
+            // Seconds of the local day; numbers only, nothing a client sent.
+            let second = format!("(((ts / 1000 + {offset}) % 86400 + 86400) % 86400)");
+            let mut terms = vec![if window.from <= window.to {
+                format!("{second} BETWEEN {from} AND {to}")
+            } else {
+                format!("({second} >= {from} OR {second} <= {to})")
+            }];
+            if let Some(start) = start {
+                terms.push(format!("ts >= {}", start.saturating_mul(1000)));
+            }
+            if let Some(end) = end {
+                terms.push(format!("ts < {}", end.saturating_mul(1000)));
+            }
+            format!("({})", terms.join(" AND "))
+        })
+        .collect();
+    format!("({})", parts.join(" OR "))
+}
+
+/// [`list`] with the local clock's offset given (seconds east of UTC at a
+/// Unix time): tests use fixed zones.
+pub fn list_in(
+    conn: &Connection,
+    filter: &Filter,
+    offset: &dyn Fn(i64) -> i32,
+) -> rusqlite::Result<Vec<EventRecord>> {
     let mut clauses: Vec<String> = Vec::new();
     let mut values: Vec<rusqlite::types::Value> = Vec::new();
     let mut bind = |value: rusqlite::types::Value| {
@@ -260,7 +423,17 @@ pub fn list(conn: &Connection, filter: &Filter) -> rusqlite::Result<Vec<EventRec
     if let Some((ts, id)) = filter.before {
         let ts = bind(ts.into());
         let id = bind(id.into());
-        clauses.push(format!("(ts < {ts} OR (ts = {ts} AND id < {id}))"));
+        let older = format!("(ts < {ts} OR (ts = {ts} AND id < {id}))");
+        clauses.push(match (filter.order, filter.before_score) {
+            (Order::Time, _) => older,
+            // After a scored event: lower scores, the same score but older,
+            // and every event without a score.
+            (Order::Score, Some(score)) => {
+                let score = bind(stored_score(score).into());
+                format!("({VALID_SCORE} IS NULL OR {VALID_SCORE} < {score} OR ({VALID_SCORE} = {score} AND {older}))")
+            }
+            (Order::Score, None) => format!("({VALID_SCORE} IS NULL AND {older})"),
+        });
     }
     if filter.unacknowledged_only {
         clauses.push("acknowledged = 0".into());
@@ -317,17 +490,127 @@ pub fn list(conn: &Connection, filter: &Filter) -> rusqlite::Result<Vec<EventRec
         }
         clauses.push(format!("({})", alternatives.join(" OR ")));
     }
+    if !filter.objects.is_empty() {
+        let names: Vec<&str> = filter.objects.iter().map(|o| o.trim()).collect();
+        let marks: Vec<String> = names
+            .iter()
+            .map(|name| bind((*name).to_owned().into()))
+            .collect();
+        let mut alternatives = vec![format!(
+            "(event_type = 'object' AND trim(COALESCE(detail, '')) COLLATE NOCASE IN ({}))",
+            marks.join(", ")
+        )];
+        // Stored by an older recorder: read as "Person", "Vehicle", "Animal".
+        let legacy: Vec<String> = EventKind::LEGACY
+            .iter()
+            .filter(|(_, label)| names.iter().any(|n| n.eq_ignore_ascii_case(label)))
+            .map(|(stored, _)| bind((*stored).to_owned().into()))
+            .collect();
+        if !legacy.is_empty() {
+            alternatives.push(format!("event_type IN ({})", legacy.join(", ")));
+        }
+        clauses.push(format!("({})", alternatives.join(" OR ")));
+    }
+    if !filter.zones.is_empty() {
+        let marks: Vec<String> = filter
+            .zones
+            .iter()
+            .map(|zone| bind(zone.clone().into()))
+            .collect();
+        clauses.push(format!(
+            "(zones IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(events.zones) \
+             THEN events.zones ELSE '[]' END) WHERE json_each.value IN ({})))",
+            marks.join(", ")
+        ));
+    }
+    if let Some(min) = filter.min_score {
+        let mark = bind(stored_score(min).into());
+        clauses.push(format!("{VALID_SCORE} >= {mark}"));
+    }
+    if let Some(window) = filter.time_of_day {
+        // The span of history the offsets must cover.
+        let (lowest, highest): (Option<i64>, Option<i64>) =
+            conn.query_row("SELECT MIN(ts), MAX(ts) FROM events", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        if let (Some(lowest), Some(highest)) = (lowest, highest) {
+            let highest = filter
+                .to_ms
+                .map_or(highest, |to| highest.min(to))
+                .max(lowest);
+            clauses.push(time_of_day_clause(window, lowest, highest, offset));
+        }
+    }
     let limit = bind(i64::from(filter.limit.clamp(1, MAX_LIST)).into());
     let condition = if clauses.is_empty() {
         String::new()
     } else {
         format!("WHERE {}", clauses.join(" AND "))
     };
+    let order = match filter.order {
+        Order::Time => "ts DESC, id DESC".to_owned(),
+        Order::Score => format!("{VALID_SCORE} IS NULL, {VALID_SCORE} DESC, ts DESC, id DESC"),
+    };
     let mut statement = conn.prepare(&format!(
-        "SELECT {COLUMNS} FROM events {condition} ORDER BY ts DESC, id DESC LIMIT {limit}"
+        "SELECT {COLUMNS} FROM events {condition} ORDER BY {order} LIMIT {limit}"
     ))?;
     let rows = statement.query_map(rusqlite::params_from_iter(values), from_row)?;
     rows.collect()
+}
+
+/// What the stored events of each camera name: the objects plugins detected
+/// (their names, each once whatever its ASCII case, as first seen) and the
+/// zones (ids). For the filters a client offers beside the cameras' own zones.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Seen {
+    pub objects: std::collections::BTreeMap<String, Vec<String>>,
+    pub zones: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// Most distinct (camera, name) pairs [`seen`] reads of each.
+const MAX_SEEN: u32 = 4096;
+
+/// The objects and zones the stored events name, by camera.
+pub fn seen(conn: &Connection) -> rusqlite::Result<Seen> {
+    let mut seen = Seen::default();
+    let mut statement = conn.prepare(&format!(
+        "SELECT DISTINCT camera_id, event_type, trim(COALESCE(detail, '')) FROM events \
+         WHERE camera_id IS NOT NULL AND (event_type IN ('person', 'vehicle', 'animal') \
+         OR (event_type = 'object' AND trim(COALESCE(detail, '')) <> '')) LIMIT {MAX_SEEN}"
+    ))?;
+    let rows = statement.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (camera, stored, detail) = row?;
+        let name = match EventKind::parse_legacy(&stored) {
+            Some((_, label)) => label.to_owned(),
+            None => detail,
+        };
+        let names = seen.objects.entry(camera).or_default();
+        if !names.iter().any(|known| known.eq_ignore_ascii_case(&name)) {
+            names.push(name);
+        }
+    }
+    let mut statement = conn.prepare(&format!(
+        "SELECT DISTINCT events.camera_id, json_each.value FROM events, \
+         json_each(CASE WHEN json_valid(events.zones) THEN events.zones ELSE '[]' END) \
+         WHERE events.zones IS NOT NULL AND events.camera_id IS NOT NULL \
+         AND json_each.type = 'text' LIMIT {MAX_SEEN}"
+    ))?;
+    let rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (camera, zone) = row?;
+        seen.zones.entry(camera).or_default().push(zone);
+    }
+    for names in seen.objects.values_mut().chain(seen.zones.values_mut()) {
+        names.sort_by_key(|name| name.to_lowercase());
+    }
+    Ok(seen)
 }
 
 pub fn acknowledge(conn: &Connection, ids: &[i64], acknowledged: bool) -> rusqlite::Result<usize> {
@@ -445,7 +728,10 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<EventRecord> {
         kind,
         source: EventSource::parse(&source).unwrap_or(EventSource::System),
         topic: row.get(6)?,
-        score: row.get::<_, Option<f64>>(7)?.map(|s| s as f32),
+        score: row
+            .get::<_, Option<f64>>(7)?
+            .filter(|score| (0.0..=1.0).contains(score))
+            .map(|s| s as f32),
         zones: zones
             .and_then(|z| serde_json::from_str(&z).ok())
             .unwrap_or_default(),
@@ -917,6 +1203,398 @@ mod tests {
             Choice::parse("kind:person"),
             Ok(Choice::Kind(EventKind::Object))
         );
+    }
+
+    /// An object a plugin detected, as the hub stores it.
+    fn detected(id: i64, cam: &str, label: &str, at: i64) -> EventRecord {
+        let mut record = record(id, Some(cam), EventKind::Object, at, Some(at + 10));
+        record.source = EventSource::Plugin;
+        record.topic = Some("nw.detect".into());
+        record.detail = Some(label.into());
+        record.zones = Vec::new();
+        record.score = None;
+        record
+    }
+
+    fn listed(conn: &Connection, filter: Filter) -> Vec<i64> {
+        list_in(
+            conn,
+            &Filter {
+                limit: 100,
+                ..filter
+            },
+            &|_| 0,
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.id)
+        .collect()
+    }
+
+    #[test]
+    fn objects_are_found_by_the_plugins_name_for_them_in_any_case() {
+        let conn = db_with(&[
+            detected(1, "a", "Person", 100),
+            detected(2, "a", "Car", 200),
+            detected(3, "b", "car ", 300),
+            record(4, Some("a"), EventKind::Motion, 400, Some(410)),
+        ]);
+        raw(&conn, 5, "person", "plugin", Some("nw.detect"), None);
+        raw(
+            &conn,
+            6,
+            "vehicle",
+            "plugin",
+            Some("nw.detect"),
+            Some("Truck"),
+        );
+        let objects = |names: &[&str]| Filter {
+            objects: names.iter().map(|n| (*n).to_owned()).collect(),
+            ..Default::default()
+        };
+        assert_eq!(listed(&conn, objects(&["CAR"])), [3, 2]);
+        // Older rows read as Person and Vehicle are found by those names.
+        assert_eq!(listed(&conn, objects(&["person"])), [1, 5]);
+        assert_eq!(listed(&conn, objects(&["Vehicle", "Person"])), [1, 6, 5]);
+        assert!(listed(&conn, objects(&["Motion"])).is_empty());
+        assert!(listed(&conn, objects(&["' OR 1=1 --"])).is_empty());
+        // With the other filters.
+        assert_eq!(
+            listed(
+                &conn,
+                Filter {
+                    cameras: vec!["a".into()],
+                    ..objects(&["car"])
+                }
+            ),
+            [2]
+        );
+    }
+
+    #[test]
+    fn zones_find_events_in_any_of_them() {
+        let mut gate = detected(1, "a", "Person", 100);
+        gate.zones = vec!["gate".into(), "drive".into()];
+        let mut drive = record(2, Some("a"), EventKind::Motion, 200, Some(210));
+        drive.zones = vec!["drive".into()];
+        let mut none = record(3, Some("a"), EventKind::Motion, 300, Some(310));
+        none.zones = Vec::new();
+        let conn = db_with(&[gate, drive, none]);
+        // A row whose zones are not JSON is passed over, never an error.
+        conn.execute("UPDATE events SET zones = 'not json' WHERE id = 3", [])
+            .unwrap();
+        let zones = |names: &[&str]| Filter {
+            zones: names.iter().map(|n| (*n).to_owned()).collect(),
+            ..Default::default()
+        };
+        assert_eq!(listed(&conn, zones(&["gate"])), [1]);
+        assert_eq!(listed(&conn, zones(&["drive"])), [2, 1]);
+        assert_eq!(listed(&conn, zones(&["gate", "drive"])), [2, 1]);
+        assert!(listed(&conn, zones(&["dri"])).is_empty(), "whole ids only");
+        assert!(listed(&conn, zones(&["not json"])).is_empty());
+    }
+
+    #[test]
+    fn a_minimum_score_leaves_out_lower_and_unscored_events() {
+        let scored = |id, score: Option<f32>| {
+            let mut event = record(id, Some("a"), EventKind::Motion, id * 100, Some(id * 100));
+            event.score = score;
+            event
+        };
+        let conn = db_with(&[
+            scored(1, Some(0.7)),
+            scored(2, Some(0.69)),
+            scored(3, None),
+            scored(4, Some(1.0)),
+        ]);
+        let at_least = |min: f32| Filter {
+            min_score: Some(min),
+            ..Default::default()
+        };
+        // 0.7 as sent matches the 0.7 stored (both are the same f32).
+        assert_eq!(listed(&conn, at_least(0.7)), [4, 1]);
+        assert_eq!(listed(&conn, at_least(0.0)), [4, 2, 1]);
+        assert_eq!(listed(&conn, at_least(1.0)), [4]);
+    }
+
+    #[test]
+    fn invalid_scores_are_unscored_in_history_and_paging() {
+        let records: Vec<_> = [
+            Some(0.5),
+            None,
+            Some(f32::NAN),
+            Some(f32::INFINITY),
+            Some(-0.1),
+            Some(1.1),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, score)| {
+            let id = i as i64 + 1;
+            let mut event = record(id, Some("a"), EventKind::Motion, id, Some(id));
+            event.score = score;
+            event
+        })
+        .collect();
+        let conn = db_with(&records);
+        // Older databases may contain values that predate validation.
+        conn.execute("UPDATE events SET score = 1.5 WHERE id = 6", [])
+            .unwrap();
+        conn.execute("UPDATE events SET score = ?1 WHERE id = 4", [f64::INFINITY])
+            .unwrap();
+        conn.execute("UPDATE events SET score = -1 WHERE id = 5", [])
+            .unwrap();
+        let filter = Filter {
+            order: Order::Score,
+            limit: 2,
+            ..Default::default()
+        };
+        let first = list_in(&conn, &filter, &|_| 0).unwrap();
+        assert_eq!(
+            first.iter().map(|event| event.id).collect::<Vec<_>>(),
+            [1, 6]
+        );
+        assert_eq!(first[1].score, None);
+        let next = list_in(
+            &conn,
+            &Filter {
+                before: Some((6, 6)),
+                ..filter.clone()
+            },
+            &|_| 0,
+        )
+        .unwrap();
+        assert_eq!(
+            next.iter().map(|event| event.id).collect::<Vec<_>>(),
+            [5, 4]
+        );
+        assert!(next.iter().all(|event| event.score.is_none()));
+        assert_eq!(
+            listed(
+                &conn,
+                Filter {
+                    min_score: Some(0.0),
+                    ..filter
+                }
+            ),
+            [1]
+        );
+    }
+
+    #[test]
+    fn by_score_the_highest_come_first_and_unscored_last_page_by_page() {
+        let scored = |id: i64, at: i64, score: Option<f32>| {
+            let mut event = record(id, Some("a"), EventKind::Motion, at, Some(at));
+            event.score = score;
+            event
+        };
+        let conn = db_with(&[
+            scored(1, 100, Some(0.3)),
+            scored(2, 200, None),
+            scored(3, 300, Some(0.9)),
+            scored(4, 400, Some(0.3)),
+            scored(5, 500, None),
+            scored(6, 600, Some(0.1)),
+            scored(7, 400, Some(0.3)),
+        ]);
+        let by_score = Filter {
+            order: Order::Score,
+            ..Default::default()
+        };
+        // Ties: newest first, then the higher id.
+        let all = listed(&conn, by_score.clone());
+        assert_eq!(all, [3, 7, 4, 1, 6, 5, 2]);
+        // Page by page, two at a time, nothing lost or repeated.
+        let mut paged = Vec::new();
+        let mut cursor: Option<(i64, i64, Option<f32>)> = None;
+        loop {
+            let page = list_in(
+                &conn,
+                &Filter {
+                    before: cursor.map(|(ts, id, _)| (ts, id)),
+                    before_score: cursor.and_then(|(_, _, score)| score),
+                    limit: 2,
+                    ..by_score.clone()
+                },
+                &|_| 0,
+            )
+            .unwrap();
+            let Some(last) = page.last() else { break };
+            cursor = Some((last.start_ms, last.id, last.score));
+            paged.extend(page.iter().map(|r| r.id));
+        }
+        assert_eq!(paged, all);
+        // A cursor sent back as JSON: 0.3 read as f64 still finds its place.
+        let after = listed(
+            &conn,
+            Filter {
+                before: Some((400, 4)),
+                before_score: Some(serde_json::from_str::<f64>("0.3").unwrap() as f32),
+                ..by_score.clone()
+            },
+        );
+        assert_eq!(after, [1, 6, 5, 2]);
+        // Newest first stays the default, whatever the scores.
+        assert_eq!(listed(&conn, Filter::default()), [6, 5, 7, 4, 3, 2, 1]);
+        // With a minimum score.
+        assert_eq!(
+            listed(
+                &conn,
+                Filter {
+                    min_score: Some(0.3),
+                    ..by_score
+                }
+            ),
+            [3, 7, 4, 1]
+        );
+    }
+
+    #[test]
+    fn clock_times_are_hours_and_minutes() {
+        assert_eq!(TimeOfDay::parse_clock("00:00"), Some(0));
+        assert_eq!(TimeOfDay::parse_clock("23:59"), Some(1439));
+        assert_eq!(TimeOfDay::parse_clock("07:05"), Some(425));
+        for bad in ["24:00", "7:05", "07:60", "07-05", "+1:00", "07:05:00", ""] {
+            assert_eq!(TimeOfDay::parse_clock(bad), None, "{bad}");
+        }
+    }
+
+    const HOUR_MS: i64 = 3_600_000;
+    const DAY_MS: i64 = 24 * HOUR_MS;
+
+    #[test]
+    fn a_time_of_day_applies_to_every_day_on_the_local_clock() {
+        // Three days in UTC+2: events at local 01:30, 08:00, 12:59, 13:00,
+        // 22:15 each day.
+        let offset = 2 * HOUR_MS;
+        let mut records = Vec::new();
+        for day in 0..3 {
+            for (n, local) in [(1, 90), (2, 480), (3, 779), (4, 780), (5, 1335)] {
+                let at = day * DAY_MS + local * 60_000 - offset;
+                let at = at + DAY_MS;
+                records.push(record(
+                    day * 10 + n,
+                    Some("a"),
+                    EventKind::Motion,
+                    at,
+                    Some(at),
+                ));
+            }
+        }
+        let conn = db_with(&records);
+        let window = |from: u16, to: u16| -> Vec<i64> {
+            let mut ids: Vec<i64> = list_in(
+                &conn,
+                &Filter {
+                    time_of_day: Some(TimeOfDay { from, to }),
+                    limit: 100,
+                    ..Default::default()
+                },
+                &|_| 7200,
+            )
+            .unwrap()
+            .iter()
+            .map(|r| r.id % 10)
+            .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        };
+        // 08:00 to 12:59: up to the end of 12:59.
+        assert_eq!(window(480, 779), [2, 3]);
+        // Past midnight: 22:00 to 06:00.
+        assert_eq!(window(1320, 360), [1, 5]);
+        assert_eq!(window(0, 1439), [1, 2, 3, 4, 5]);
+        // Every day of a date range.
+        let ranged = list_in(
+            &conn,
+            &Filter {
+                time_of_day: Some(TimeOfDay { from: 480, to: 480 }),
+                from_ms: Some(2 * DAY_MS),
+                to_ms: Some(4 * DAY_MS),
+                limit: 100,
+                ..Default::default()
+            },
+            &|_| 7200,
+        )
+        .unwrap();
+        assert_eq!(
+            ranged.iter().map(|r| r.id).collect::<Vec<_>>(),
+            [22, 12],
+            "08:00 of the second and third days"
+        );
+    }
+
+    #[test]
+    fn a_time_of_day_follows_a_change_of_offset() {
+        // Local time is UTC+1 until a moment, UTC+2 after (daylight saving).
+        let change_ms = 10 * DAY_MS + 3_600_000;
+        let offset = move |unix_s: i64| {
+            if unix_s * 1000 < change_ms {
+                3600
+            } else {
+                7200
+            }
+        };
+        // 08:30 local before the change and after it.
+        let before = 9 * DAY_MS + 8 * HOUR_MS + 30 * 60_000 - HOUR_MS;
+        let after = 12 * DAY_MS + 8 * HOUR_MS + 30 * 60_000 - 2 * HOUR_MS;
+        // 09:30 local after the change: 08:30 if the old offset were used.
+        let later = 12 * DAY_MS + 9 * HOUR_MS + 30 * 60_000 - 2 * HOUR_MS;
+        let conn = db_with(&[
+            record(1, Some("a"), EventKind::Motion, before, None),
+            record(2, Some("a"), EventKind::Motion, after, None),
+            record(3, Some("a"), EventKind::Motion, later, None),
+        ]);
+        let found: Vec<i64> = list_in(
+            &conn,
+            &Filter {
+                time_of_day: Some(TimeOfDay { from: 510, to: 539 }),
+                limit: 100,
+                ..Default::default()
+            },
+            &offset,
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.id)
+        .collect();
+        assert_eq!(found, [2, 1]);
+        // The change is found to the second.
+        let spans = offset_spans(0, 20 * 86_400, &offset);
+        assert_eq!(
+            spans,
+            [
+                (None, Some(change_ms / 1000), 3600),
+                (Some(change_ms / 1000), None, 7200)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_objects_and_zones_seen_are_listed_by_camera() {
+        let mut gate = detected(1, "a", "Person", 100);
+        gate.zones = vec!["gate".into(), "drive".into()];
+        let conn = db_with(&[
+            gate,
+            detected(2, "a", "car", 200),
+            detected(3, "a", "CAR", 300),
+            detected(4, "b", "Dog", 400),
+            record(5, Some("b"), EventKind::Motion, 500, Some(510)),
+            record(6, None, EventKind::DiskLow, 600, Some(610)),
+        ]);
+        raw(&conn, 7, "vehicle", "plugin", Some("nw.detect"), None);
+        let seen = seen(&conn).unwrap();
+        // One name whatever its case.
+        assert_eq!(seen.objects["a"].len(), 2);
+        assert!(seen.objects["a"][0].eq_ignore_ascii_case("car"));
+        assert_eq!(seen.objects["a"][1], "Person");
+        assert_eq!(seen.objects["b"], ["Dog"]);
+        assert_eq!(seen.objects["cam"], ["Vehicle"]);
+        assert_eq!(seen.zones["a"], ["drive", "gate"]);
+        // `record` gives motion the zone z1.
+        assert_eq!(seen.zones["b"], ["z1"]);
+        assert!(!seen.zones.contains_key("cam"));
     }
 
     #[test]

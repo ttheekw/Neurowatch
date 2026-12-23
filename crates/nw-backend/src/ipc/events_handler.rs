@@ -3,14 +3,26 @@
 //!
 //! Methods:
 //!   events.list        — {camera_ids?, kinds?, choices?, from_ms?, to_ms?, before_ms?, before_id?,
-//!                         unacknowledged?, ongoing?, search?, limit?} → {events: [EventRecord]}, newest first.
+//!                         unacknowledged?, ongoing?, search?, objects?, zones?, min_score?,
+//!                         time_from?, time_to?, sort?, before_score?, limit?}
+//!                         → {events: [EventRecord]}, newest first.
 //!                         `choices` (`kind:<kind>`: events of that kind no plugin raised,
 //!                         `plugin:<id>` / `plugin:*`: a plugin's, any plugin's) replaces `kinds`.
+//!                         `objects`: what a plugin detected, by its name ("Person"); `zones`:
+//!                         zone ids; `min_score`: 0..1; `time_from`/`time_to`: "HH:MM" on the
+//!                         recorder's clock, each day (wrapping past midnight when `time_from`
+//!                         is later), by when the event started; `sort`: "time" (newest first)
+//!                         or "score" (highest first, unscored last; paging also sends the
+//!                         last event's `before_score`, null when it had none).
 //!                         An event a plugin raised carries `plugin: {id, name}` (its `detail` is
 //!                         the plugin's label); one stored by an older recorder as person, vehicle
 //!                         or animal reads as kind `object`, `legacy: true`, `detail` "Person" …
-//!   events.sources     — {} → {groups, kinds, cameras: {id: {onvif, onvif_assumed, plugins}}}
-//!                         (what a rule or a filter can name: [`crate::event_sources`])
+//!   events.sources     — {} → {groups, kinds, cameras: {id: {onvif, onvif_assumed, plugins,
+//!                         objects?, zones?: [{id, name?}]}}, list_filters}
+//!                         (what a rule or a filter can name: [`crate::event_sources`]; `objects`
+//!                         and `zones`: what the camera's events named, with its own zones,
+//!                         left out when there are none;
+//!                         `list_filters`: the `events.list` filters past the first ones)
 //!   events.get         — {id} → EventRecord + current matching zone_names
 //!   events.open        — {} → {events: [EventRecord]} still going on
 //!   events.wait        — {after?, boot?, timeout_ms?} → {boot, seq, reset, notices: [EventNotice]}
@@ -101,6 +113,57 @@ fn ids(params: &Value) -> Result<Vec<i64>, RpcError> {
         .collect()
 }
 
+/// A list of 1-to-64-character names (`objects`, `zones`), at most
+/// [`store::MAX_NAMED`], blanks dropped.
+fn names(value: &Value, name: &str) -> Result<Vec<String>, RpcError> {
+    let names: Vec<String> = strings(value, name)?
+        .into_iter()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+        .collect();
+    if names.len() > store::MAX_NAMED || names.iter().any(|text| text.chars().count() > 64) {
+        return Err(RpcError::invalid_params(format!(
+            "'{name}' takes at most {} names of at most 64 characters",
+            store::MAX_NAMED
+        )));
+    }
+    Ok(names)
+}
+
+/// A score from 0 to 1, or nothing.
+fn score(value: &Value, name: &str) -> Result<Option<f32>, RpcError> {
+    match value {
+        Value::Null => Ok(None),
+        value => value
+            .as_f64()
+            .filter(|score| (0.0..=1.0).contains(score))
+            .map(|score| Some(score as f32))
+            .ok_or_else(|| RpcError::invalid_params(format!("'{name}' must be from 0 to 1"))),
+    }
+}
+
+/// `time_from` and `time_to`, "HH:MM" each, both or neither.
+fn time_of_day(params: &Value) -> Result<Option<store::TimeOfDay>, RpcError> {
+    let clock = |name: &str| match params.at(name) {
+        Value::Null => Ok(None),
+        Value::String(text) => store::TimeOfDay::parse_clock(text)
+            .map(Some)
+            .ok_or_else(|| {
+                RpcError::invalid_params(format!("'{name}' must be a time of day, \"HH:MM\""))
+            }),
+        _ => Err(RpcError::invalid_params(format!(
+            "'{name}' must be a time of day, \"HH:MM\""
+        ))),
+    };
+    match (clock("time_from")?, clock("time_to")?) {
+        (Some(from), Some(to)) => Ok(Some(store::TimeOfDay { from, to })),
+        (None, None) => Ok(None),
+        _ => Err(RpcError::invalid_params(
+            "'time_from' and 'time_to' go together",
+        )),
+    }
+}
+
 fn strings(value: &Value, name: &str) -> Result<Vec<String>, RpcError> {
     match value {
         Value::Null => Ok(Vec::new()),
@@ -124,7 +187,7 @@ impl EventsHandler {
     pub async fn dispatch(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
         match method {
             "events.list" => self.list(params).await,
-            "events.sources" => Ok(event_sources::answer(&*self.state.read().await)),
+            "events.sources" => self.sources().await,
             "events.get" => self.get(params).await,
             "events.open" => self.open().await,
             "events.wait" => self.wait(params).await,
@@ -276,7 +339,23 @@ impl EventsHandler {
                 ))
             }
         };
+        let order = match params.at("sort") {
+            Value::Null => store::Order::Time,
+            Value::String(sort) if sort == "time" => store::Order::Time,
+            Value::String(sort) if sort == "score" => store::Order::Score,
+            _ => {
+                return Err(RpcError::invalid_params(
+                    "'sort' must be \"time\" or \"score\"",
+                ))
+            }
+        };
         let filter = store::Filter {
+            objects: names(params.at("objects"), "objects")?,
+            zones: names(params.at("zones"), "zones")?,
+            min_score: score(params.at("min_score"), "min_score")?,
+            time_of_day: time_of_day(params)?,
+            order,
+            before_score: score(params.at("before_score"), "before_score")?,
             cameras: strings(params.at("camera_ids"), "camera_ids")?,
             kinds,
             choices,
@@ -313,6 +392,76 @@ impl EventsHandler {
             name_plugin(event, &names);
         }
         Ok(json!({ "events": events }))
+    }
+
+    /// `events.sources`, with what each camera's events named (objects and
+    /// zones) beside its own zones, and the `events.list` filters there are.
+    async fn sources(&self) -> Result<Value, RpcError> {
+        let (mut answer, configured) = {
+            let state = self.state.read().await;
+            let configured: HashMap<String, Vec<(String, String)>> = state
+                .config
+                .cameras
+                .iter()
+                .chain(&state.config.cameras_over_limit)
+                .map(|camera| {
+                    let zones = camera
+                        .motion
+                        .zones
+                        .iter()
+                        .filter(|zone| zone.kind != nw_core::camera::ZoneKind::Exclude)
+                        .map(|zone| (zone.id.clone(), zone.name.trim().to_owned()))
+                        .collect();
+                    (camera.id.clone(), zones)
+                })
+                .collect();
+            (event_sources::answer(&state), configured)
+        };
+        // History that cannot be read leaves out only what it named.
+        let seen = match self.with_db(store::seen).await {
+            Ok(seen) => seen,
+            Err(error) => {
+                tracing::warn!(error = %error.message, "Events: the objects and zones seen could not be read");
+                store::Seen::default()
+            }
+        };
+        if let Some(cameras) = answer.get_mut("cameras").and_then(Value::as_object_mut) {
+            for (id, entry) in cameras.iter_mut() {
+                let objects: Vec<&String> = seen
+                    .objects
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .take(store::MAX_NAMED)
+                    .collect();
+                let mut zones: Vec<Value> = Vec::new();
+                let mut listed = std::collections::HashSet::new();
+                for (zone, name) in configured.get(id).into_iter().flatten() {
+                    if listed.insert(zone.as_str()) {
+                        zones.push(if name.is_empty() {
+                            json!({"id": zone})
+                        } else {
+                            json!({"id": zone, "name": name})
+                        });
+                    }
+                }
+                for zone in seen.zones.get(id).into_iter().flatten() {
+                    if listed.insert(zone.as_str()) {
+                        zones.push(json!({"id": zone}));
+                    }
+                }
+                zones.truncate(store::MAX_NAMED);
+                // A camera with neither keeps the answer it had before.
+                if !objects.is_empty() {
+                    entry.set("objects", json!(objects));
+                }
+                if !zones.is_empty() {
+                    entry.set("zones", Value::Array(zones));
+                }
+            }
+        }
+        answer.set("list_filters", json!(store::LIST_FILTERS));
+        Ok(answer)
     }
 
     /// Plugin id → name, for the events a plugin raised.
@@ -1414,6 +1563,132 @@ mod tests {
             .await
             .unwrap();
         assert!(answer["events"][0].get("plugin").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_list_filters_by_object_zone_score_and_time_and_sorts_by_score() {
+        let (handler, state, _dir) = handler();
+        {
+            let mut st = state.write().await;
+            st.config.cameras[0].motion.zones = serde_json::from_value(json!([
+                {"id": "gate", "name": "Front gate", "points": [[0,0],[1,0],[1,1]]},
+                {"id": "path", "name": " ", "points": [[0,0],[1,0],[1,1]]},
+                {"id": "tree", "name": "Tree", "kind": "exclude", "points": [[0,0],[1,0],[1,1]]}
+            ]))
+            .unwrap();
+        }
+        let hub = handler.hub_for_test().await;
+        let detected = |label: &str, at: i64, score: Option<f32>, zones: &[&str]| {
+            let started = hub.start_at(
+                NewEvent::new(Some("cam-1".into()), EventKind::Object, EventSource::Plugin)
+                    .topic("nw.detect".to_owned())
+                    .detail(label.to_owned()),
+                at,
+            );
+            hub.update(started.id, |event| {
+                event.score = score;
+                event.zones = zones.iter().map(|z| (*z).to_owned()).collect();
+            });
+            hub.end_at(started.id, at).unwrap().id
+        };
+        let car = detected("Car", 1_000, Some(0.8), &["gate"]);
+        let person = detected("Person", 2_000, Some(0.95), &["old-zone"]);
+        let dog = detected("Dog", 3_000, None, &[]);
+        let ids = |answer: Value| -> Vec<i64> {
+            answer["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["id"].as_i64().unwrap())
+                .collect()
+        };
+        let list = |params: Value| {
+            let handler = &handler;
+            async move { ids(handler.dispatch("events.list", &params).await.unwrap()) }
+        };
+        assert_eq!(list(json!({})).await, [dog, person, car]);
+        assert_eq!(list(json!({"objects": [" car "]})).await, [car]);
+        assert_eq!(
+            list(json!({"zones": ["gate", "old-zone"]})).await,
+            [person, car]
+        );
+        assert_eq!(list(json!({"min_score": 0.9})).await, [person]);
+        assert_eq!(list(json!({"sort": "score"})).await, [person, car, dog]);
+        assert_eq!(list(json!({"sort": "time"})).await, [dog, person, car]);
+        assert_eq!(
+            list(
+                json!({"sort": "score", "before_score": 0.95, "before_ms": 2_000,
+                        "before_id": person})
+            )
+            .await,
+            [car, dog]
+        );
+        assert_eq!(
+            list(
+                json!({"sort": "score", "before_score": null, "before_ms": 3_000,
+                        "before_id": dog})
+            )
+            .await,
+            Vec::<i64>::new()
+        );
+        // All three are in the first second of 1970 in UTC; a whole day
+        // matches whatever the recorder's zone.
+        assert_eq!(
+            list(json!({"time_from": "00:00", "time_to": "23:59"})).await,
+            [dog, person, car]
+        );
+        // Old requests are answered as before.
+        assert_eq!(
+            list(json!({"kinds": ["object"], "limit": 2})).await,
+            [dog, person]
+        );
+        for (params, needle) in [
+            (json!({"objects": "Car"}), "'objects' must be a list"),
+            (
+                json!({"objects": ["x".repeat(65)]}),
+                "'objects' takes at most",
+            ),
+            (json!({"zones": [1]}), "'zones' must be strings"),
+            (json!({"zones": vec!["z"; 65]}), "'zones' takes at most"),
+            (json!({"min_score": 1.5}), "'min_score' must be from 0 to 1"),
+            (
+                json!({"min_score": "high"}),
+                "'min_score' must be from 0 to 1",
+            ),
+            (
+                json!({"before_score": -1}),
+                "'before_score' must be from 0 to 1",
+            ),
+            (json!({"time_from": "08:00"}), "go together"),
+            (
+                json!({"time_from": "8", "time_to": "09:00"}),
+                "'time_from' must be a time",
+            ),
+            (
+                json!({"time_from": "08:00", "time_to": 9}),
+                "'time_to' must be a time",
+            ),
+            (json!({"sort": "best"}), "'sort' must be"),
+        ] {
+            let message = rejected(&handler, "events.list", params).await;
+            assert!(message.contains(needle), "{message} / {needle}");
+        }
+        // What the filters can offer: the objects seen, the camera's own
+        // zones (never an exclusion) and the zones its events named.
+        let sources = handler
+            .dispatch("events.sources", &json!({}))
+            .await
+            .unwrap();
+        let camera = &sources["cameras"]["cam-1"];
+        assert_eq!(camera["objects"], json!(["Car", "Dog", "Person"]));
+        assert_eq!(
+            camera["zones"],
+            json!([{"id": "gate", "name": "Front gate"}, {"id": "path"}, {"id": "old-zone"}])
+        );
+        assert_eq!(
+            sources["list_filters"],
+            json!(["objects", "zones", "min_score", "time_of_day", "sort"])
+        );
     }
 
     #[tokio::test]
