@@ -1201,6 +1201,64 @@ mod tests {
         running.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn a_follow_up_waits_for_its_clip_only_on_a_clip_channel() {
+        let mut config = crate::config::AppConfig::default();
+        let mut camera = nw_core::camera::CameraConfig::new("Gate", "rtsp://cam.invalid/1");
+        camera.id = "cam-1".into();
+        // This padded range is too large for an automatic clip.
+        camera.recording.event_pre_sec = 121;
+        config.cameras.push(camera);
+        config.alerts = serde_json::from_value(json!({
+            "channels": [
+                {"id": "desk", "name": "Desktop", "kind": "desktop"},
+                {"id": "clip", "name": "Clip", "kind": "desktop", "attach_clip": true}
+            ],
+            "rules": [{"id": "r", "name": "Motion", "kinds": ["motion", "line_crossing"], "channels": ["desk", "clip"]}]
+        })).unwrap();
+        let state = Arc::new(RwLock::new(AppState::with_database(
+            config,
+            std::env::temp_dir().join(format!("alert-{}.json", uuid::Uuid::new_v4())),
+            crate::pipeline::hwaccel::HwAccelKind::Software,
+            crate::db::connection::open_in_memory().unwrap(),
+        )));
+        let (hub, service) = {
+            let st = state.read().await;
+            (Arc::clone(&st.events), Arc::clone(&st.alerts))
+        };
+        let (stop, stopped) = broadcast::channel(1);
+        let running = tokio::spawn(Arc::clone(&service).run(state, Arc::clone(&hub), stopped));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut started = Vec::new();
+        for kind in [EventKind::Motion, EventKind::LineCrossing] {
+            started.push(hub.start(crate::events::NewEvent::new(
+                Some("cam-1".into()),
+                kind,
+                EventSource::Builtin,
+            )));
+        }
+        let reach = |count: usize| {
+            let service = Arc::clone(&service);
+            tokio::time::timeout(Duration::from_secs(8), async move {
+                while service.history(10).len() < count {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+        // The first alert at once, then one follow-up; the clip channel waits.
+        reach(2).await.unwrap();
+        assert!(service.history(10).iter().all(|d| d.channel_id == "desk"));
+        for event in started {
+            hub.end(event.id).unwrap();
+        }
+        reach(4).await.unwrap();
+        let sent = service.history(10);
+        assert_eq!(sent.iter().filter(|d| d.channel_id == "clip").count(), 2);
+        assert_eq!(sent.len(), 4);
+        let _ = stop.send(());
+        running.await.unwrap();
+    }
+
     /// A switch that fails takes its cameras down together: one alert a
     /// channel, not one a camera (2026-12-15: past 20 a minute the rest were
     /// skipped).

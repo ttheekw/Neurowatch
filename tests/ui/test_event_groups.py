@@ -265,3 +265,48 @@ def test_a_new_event_joins_its_item_live_without_redrawing_the_list(qtbot):
     assert _rows(view)[1].end_ms == T0 + 6000
     assert view._count.text() == "2 items · 3 events · 1 ongoing"
     assert not resets
+
+
+def test_highest_score_first_lists_each_event(qtbot):
+    view = _view(qtbot)
+    view._on_sources(
+        {
+            "groups": [{"id": "camera", "label": "On the camera"}],
+            "kinds": [{"kind": "motion", "label": "Motion", "group": "camera"}],
+            "cameras": {},
+            "list_filters": ["sort"],
+        }
+    )
+    events = [_raw(1, 0, 5, score=0.6), _raw(2, 1, 6, label="Car", score=0.9)]
+    view._on_loaded({"events": events})
+    assert [type(row) for row in _rows(view)] == [ReviewItem]
+    view._sort_filter.setCurrentIndex(view._sort_filter.findData("score"))
+    view.stop()
+    view._on_loaded({"events": events})
+    # An item has no score of its own: by score, each event has its row.
+    assert not view.grouped and not view._grouping.isEnabled()
+    assert [row.id for row in _rows(view)] == [2, 1]
+    view.add_notices([{"event": _raw(3, 2, 7, label="Dog", score=0.7)}])
+    assert [row.id for row in _rows(view)] == [2, 3, 1]
+    view._sort_filter.setCurrentIndex(view._sort_filter.findData("time"))
+    view.stop()
+    view._on_loaded({"events": events})
+    assert view._grouping.isEnabled() and [type(row) for row in _rows(view)] == [ReviewItem]
+
+
+def test_an_item_and_its_cover_event_play_their_own_clips(qtbot):
+    view = _view(qtbot)
+    view._player._clock = lambda: T0 + 600_000
+    raws = [_raw(1, 0, 40, kind="motion"), _raw(2, 10, 20, thumbnail="2.jpg")]
+    view._on_loaded({"events": raws})
+    view._list.select_event(2)
+    player = view._player
+    item_clip = player.length_text()
+    assert isinstance(player._event, ReviewItem) and item_clip
+    # The item goes by event 2's id; on its own, that event's clip is shorter.
+    view.set_grouped(False)
+    assert view._list.selected_event().id == 2
+    assert not isinstance(player._event, ReviewItem)
+    assert player._event.start_ms == T0 + 10_000 and player.length_text() != item_clip
+    view.set_grouped(True)
+    assert isinstance(player._event, ReviewItem) and player.length_text() == item_clip

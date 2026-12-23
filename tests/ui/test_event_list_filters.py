@@ -62,6 +62,7 @@ def _view(qtbot):
     view = EventsView(None, CAMERAS)
     qtbot.addWidget(view)
     view.show()
+    view.set_grouped(False)  # what the filters do to each event
     return view
 
 
