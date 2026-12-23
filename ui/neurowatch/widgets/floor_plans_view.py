@@ -39,6 +39,7 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QFontMetricsF,
+    QIcon,
     QImage,
     QImageReader,
     QMouseEvent,
@@ -1288,6 +1289,7 @@ class FloorPlansView(QWidget):
         self._unplaced_count.setObjectName("floorPlansCount")
         top.addWidget(self._unplaced_count)
         column.addLayout(top)
+        self._state_icons: dict[tuple[str, str], QIcon] = {}  # (symbol, colour)
         self._unplaced = QListWidget()
         self._unplaced.setObjectName("floorPlansCameras")
         self._unplaced.setAccessibleName("Cameras not on this plan")
@@ -1464,7 +1466,7 @@ class FloorPlansView(QWidget):
         self._canvas.set_status(camera_id, status)
         if self._canvas.state_of(camera_id) != before:
             self._update_legend()
-            self._colour_unplaced()
+            self._colour_unplaced(camera_id)
 
     def set_camera_recording(self, camera_id: str, state: str) -> None:
         self._canvas.set_recording(camera_id, state == "recording")
@@ -1638,13 +1640,23 @@ class FloorPlansView(QWidget):
         self._colour_unplaced()
         self._canvas.set_ghost(self._chosen_camera())
 
-    def _colour_unplaced(self) -> None:
-        """Each camera to place with its symbol in the colour of its state."""
+    def _colour_unplaced(self, only: str | None = None) -> None:
+        """Each camera to place with its symbol in the colour of its state;
+        ``only`` one of them when only its state changed. At startup every
+        camera changes state, and the page need not even be shown: an icon is
+        drawn once per symbol and colour, never per camera."""
         for row in range(self._unplaced.count()):
             item = self._unplaced.item(row)
-            state = self._canvas.state_of(str(item.data(Qt.ItemDataRole.UserRole)))
+            camera_id = str(item.data(Qt.ItemDataRole.UserRole))
+            if only is not None and camera_id != only:
+                continue
+            state = self._canvas.state_of(camera_id)
             symbol = "camera_off" if state == "offline" else "camera"
-            item.setIcon(plan_icon(symbol, state_colour(state, self._colors)))
+            look = (symbol, state_colour(state, self._colors))
+            icon = self._state_icons.get(look)
+            if icon is None:
+                icon = self._state_icons[look] = plan_icon(*look)
+            item.setIcon(icon)
             item.setToolTip(f"{item.text()}: {_STATE_TEXT[state]}")
 
     def _chosen_camera(self) -> str | None:

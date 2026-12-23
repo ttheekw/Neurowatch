@@ -1150,3 +1150,31 @@ def test_a_camera_outside_the_zoomed_part_leaves_no_name_at_the_edge(qtbot) -> N
     empty = canvas.grab().toImage()
     canvas.set_markers([PlanMarker("gate", 0.9, 0.5), PlanMarker("hall", 0.6, 0.9)])
     assert canvas.grab().toImage() == empty
+
+
+def test_many_cameras_changing_state_draw_each_icon_once(qtbot, monkeypatch) -> None:
+    """64 cameras connecting at startup drew 64 x 64 icons and froze the window
+    for over a second, with the page not even shown."""
+    from neurowatch.widgets import floor_plans_view
+
+    recorder = FakeRecorder()
+    recorder.add("Ground")
+    view = make_view(qtbot, recorder)
+    view.set_cameras([(f"c{i}", f"Camera {i}") for i in range(64)])
+    drawn: list[tuple[str, str]] = []
+    real = floor_plans_view.plan_icon
+
+    def counted(name: str, color: str, **kwargs: Any) -> Any:
+        drawn.append((name, color))
+        return real(name, color, **kwargs)
+
+    monkeypatch.setattr(floor_plans_view, "plan_icon", counted)
+    for status in ("connecting", "streaming", "error", "streaming"):
+        for i in range(64):
+            view.set_camera_status(f"c{i}", status)
+    assert len(drawn) == len(set(drawn)) <= 4
+    tips = {view._unplaced.item(row).toolTip() for row in range(view._unplaced.count())}
+    assert len(tips) == view._unplaced.count() == 64
+    view.set_camera_status("c3", "error")
+    changed = [view._unplaced.item(row).toolTip() for row in range(64)]
+    assert len(set(changed) - tips) == 1, "only that camera's row"

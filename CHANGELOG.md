@@ -7,6 +7,8 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Fixed: the app froze for a moment with many cameras** at startup and
+  whenever many cameras connected or disconnected together.
 - **Hide the label on each camera.** Settings → Video Wall → **Show time, codec
   and frame rate on each camera** (on by default) turns off the dark label at
   the bottom of live cameras, in every window. Playback keeps its label.
