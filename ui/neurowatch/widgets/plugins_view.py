@@ -698,6 +698,10 @@ class PluginsView(QWidget):
         result = group_status(self._snapshot.config, result)
         self._snapshot.status = result
         self._update_connection_messages()
+        if {i: s.state for i, s in previous.items()} != {i: s.state for i, s in result.items()}:
+            # An approved plugin still waits until it has connected again, so
+            # what was read right after the approval is out of date by now.
+            self.official.refresh()
         if self._selection is not None and self._selection[1] is None:
             plugin = self._selection[0]
             before, after = previous.get(plugin), result.get(plugin)

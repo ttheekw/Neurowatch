@@ -601,6 +601,49 @@ def test_the_list_page_shows_the_compact_row_while_one_is_not_approved(qtbot) ->
     view.stop()
 
 
+def test_the_warning_goes_by_itself_once_an_approved_plugin_has_connected(qtbot) -> None:
+    """Right after the approval the recorder still says the plugin waits,
+    until it has connected again: the row follows without leaving the page."""
+    recorder = _listed(FakeRecorder())
+    waiting = {"step": "done", "action": "enable", "plugin": "nw.motion", "job": "j"}
+    recorder.entry("nw.motion").update(
+        state="added_pending", server_id="counter", job={**waiting, "approved": False}
+    )
+    state = "pending_approval"
+    answer = recorder._answer
+
+    def with_state(method: str, params: dict[str, Any]) -> Any:
+        if method == "plugins.approve":
+            return {}
+        result = answer(method, params)
+        if method == "plugins.status":
+            for plugin in result["plugins"]:
+                plugin["state"] = state
+        return result
+
+    recorder._answer = with_state
+    view = _view(qtbot, recorder)
+    view._timer.stop()  # polled by hand
+    qtbot.waitUntil(lambda: "nw.motion" in view.official.cards, timeout=3000)
+    motion = view.official.cards["nw.motion"]
+    view._approve(view._snapshot.config.servers[0], "key")
+    qtbot.waitUntil(lambda: view._job is None and view.official._list_job is None, timeout=3000)
+    assert motion.outcome.text().startswith("Added, but not approved automatically")
+
+    recorder.entry("nw.motion")["state"] = "approved"
+    state = "connected"
+    view._poll()
+    qtbot.waitUntil(lambda: motion.status.text() == "On", timeout=3000)
+    assert motion.outcome.isHidden() or not motion.outcome.text()
+    # Nothing changed: not read again at every poll.
+    qtbot.waitUntil(lambda: view.official._list_job is None, timeout=3000)
+    reads = len(recorder.method_calls("plugins.official.list"))
+    view._poll()
+    qtbot.waitUntil(lambda: view._poll_job is None, timeout=3000)
+    assert len(recorder.method_calls("plugins.official.list")) == reads
+    view.stop()
+
+
 # ── The compact row at the top of the list page ──────────────────────────
 
 
