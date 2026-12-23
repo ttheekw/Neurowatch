@@ -18,7 +18,6 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QResizeEvent
 from PySide6.QtWidgets import (
     QBoxLayout,
     QFrame,
@@ -26,7 +25,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QProgressBar,
     QPushButton,
-    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -49,6 +47,7 @@ from neurowatch.models.official_plugins import (
 )
 from neurowatch.theme import set_button_variant, set_label_role, set_status_tone
 from neurowatch.utils.threads import Worker, retire
+from neurowatch.widgets.form_parts import ElidedLabel
 
 logger = logging.getLogger(__name__)
 
@@ -270,38 +269,6 @@ class PluginCard(OfficialPluginView):
         self._set(self.detail, card.detail)
 
 
-class _ElidedLabel(QLabel):
-    """One line that gives up width first: its text ends in "…" when the row
-    is narrow (``full_text`` is the whole of it)."""
-
-    def __init__(self) -> None:
-        super().__init__("")
-        self.setTextFormat(Qt.TextFormat.PlainText)
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self._full = ""
-
-    def full_text(self) -> str:
-        return self._full
-
-    def set_full_text(self, text: str) -> None:
-        # Never hidden: empty, it still takes the line's spare width, so the
-        # buttons stay at the right end.
-        if text != self._full:
-            self._full = text
-            self._elide()
-
-    def resizeEvent(self, event: QResizeEvent) -> None:
-        super().resizeEvent(event)
-        self._elide()
-
-    def _elide(self) -> None:
-        shown = self.fontMetrics().elidedText(
-            self._full, Qt.TextElideMode.ElideRight, max(0, self.width())
-        )
-        if shown != self.text():
-            self.setText(shown)
-
-
 class CompactPluginLine(OfficialPluginView):
     """One plugin in the compact row: its name, state, version and buttons on
     one line; below it, only while there is one, what happened, a warning or
@@ -320,7 +287,7 @@ class CompactPluginLine(OfficialPluginView):
         line.setSpacing(8)
         line.addWidget(self.title)
         line.addWidget(self.status, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.brief = _ElidedLabel()
+        self.brief = ElidedLabel()
         set_label_role(self.brief, "hint")
         line.addWidget(self.brief, 1)
         self.progress_bar.setFixedWidth(self.BAR_WIDTH)

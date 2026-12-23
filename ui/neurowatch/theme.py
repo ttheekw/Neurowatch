@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QAbstractButton,
     QApplication,
     QCalendarWidget,
+    QCheckBox,
     QDialogButtonBox,
     QLabel,
     QMenu,
@@ -658,6 +659,21 @@ QCheckBox::indicator:checked {{
     border-color: {c.accent};
     image: url("{_icon("check.svg")}");
 }}
+QCheckBox[switch="true"]::indicator {{
+    width: 34px;
+    height: 20px;
+    border: none;
+    border-radius: 10px;
+    background-color: {c.border_control};
+    image: url("{_icon("switch-off.svg")}");
+}}
+QCheckBox[switch="true"]::indicator:checked {{
+    background-color: {c.accent};
+    image: url("{_icon("switch-on.svg")}");
+}}
+QCheckBox[switch="true"]::indicator:disabled {{
+    background-color: {c.border_strong};
+}}
 QRadioButton::indicator:checked {{
     background-color: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
         stop:0 {c.on_accent}, stop:0.35 {c.on_accent}, stop:0.45 {c.accent}, stop:1 {c.accent});
@@ -966,16 +982,40 @@ QFrame#settingsCard {{
     border-radius: 10px;
 }}
 QFrame#settingsCard QLabel {{ background: transparent; }}
-QFrame#foldPart {{ background: transparent; border: none; }}
-QFrame#foldPart QLabel, QPushButton#foldHeader QLabel {{ background: transparent; }}
-QPushButton#foldHeader, QPushButton#foldHeader:checked {{
-    background: transparent; border: 1px solid transparent; border-radius: {m.radius}px;
-    text-align: left; padding: 0;
+QFrame#foldCard, QFrame#foldPart {{
+    background-color: {c.surface_raised}; border: 1px solid {c.border}; border-radius: 10px;
 }}
+QFrame#foldPart {{ background-color: {c.surface}; }}
+QFrame#foldCard:hover, QFrame#foldPart:hover {{ border-color: {c.border_strong}; }}
+QFrame#foldCard QLabel, QFrame#foldPart QLabel, QPushButton#foldHeader QLabel {{
+    background: transparent;
+}}
+QFrame#foldContent {{
+    background: transparent; border: none; border-top: 1px solid {c.border}; border-radius: 0;
+}}
+QPushButton#foldHeader, QPushButton#foldHeader:checked {{
+    background: transparent; border: 1px solid transparent; border-radius: 9px;
+    text-align: left; padding: 0; min-height: 44px;
+}}
+QPushButton#foldHeader[about="true"] {{ min-height: 56px; }}
 QPushButton#foldHeader:hover, QPushButton#foldHeader:checked:hover {{
     background-color: {c.hover};
 }}
 QPushButton#foldHeader:focus {{ border: 2px solid {c.focus_ring}; }}
+QPushButton#foldHeader QLabel#foldSummary {{
+    color: {c.text_muted}; font-size: 12px; padding: 2px 9px; border-radius: 10px;
+    border: 1px solid {c.border};
+}}
+QPushButton#foldHeader QLabel#foldSummary[changed="true"] {{
+    color: {c.text}; background-color: {c.accent_subtle}; border-color: {c.accent};
+}}
+QScrollArea#kindList {{
+    background-color: {c.surface}; border: 1px solid {c.border}; border-radius: 10px;
+}}
+QWidget#kindRows {{ background: transparent; }}
+QFrame#kindPanel, QFrame#kindLimits {{
+    background-color: {c.surface_sunken}; border: 1px solid {c.border}; border-radius: 8px;
+}}
 QLabel#foldTitle {{ color: {c.text}; font-weight: 600; background: transparent; }}
 QLabel#cardTitle {{
     color: {c.text}; font-size: 14px; font-weight: 600; background: transparent;
@@ -1548,6 +1588,13 @@ QMessageBox QLabel {{
 # ---------------------------------------------------------------------------
 # Application helpers
 # ---------------------------------------------------------------------------
+
+
+def as_switch(box: QCheckBox) -> QCheckBox:
+    """Draw a check box as an on/off switch: for something that is on or off,
+    not for one of several to tick."""
+    box.setProperty("switch", "true")
+    return box
 
 
 def set_button_variant(button: QAbstractButton, variant: str) -> None:

@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
-    QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -22,8 +22,9 @@ from PySide6.QtWidgets import (
 )
 
 from neurowatch.models.plugins import ExtraField
-from neurowatch.theme import set_button_variant, set_label_role
-from neurowatch.widgets.choice_list import ChoiceList
+from neurowatch.theme import as_switch, set_button_variant, set_label_role
+from neurowatch.widgets.choice_list import ChoiceList, FieldGrid, setting_block
+from neurowatch.widgets.wheel_guard import guard_wheel
 
 
 def number_spin(
@@ -38,12 +39,16 @@ def number_spin(
             int(low) if low is not None else -1_000_000,
             int(high) if high is not None else 1_000_000,
         )
+        spin.setSpecialValueText(item.zero)
+        guard_wheel(spin, spin)
         return spin
     double = QDoubleSpinBox()
     double.setDecimals(2)
     double.setRange(
         float(low) if low is not None else -1e6, float(high) if high is not None else 1e6
     )
+    double.setSpecialValueText(item.zero)
+    guard_wheel(double, double)
     return double
 
 
@@ -82,18 +87,19 @@ class _Numbers(QWidget):
         row.addStretch(1)
 
 
-class _ObjectRow(QWidget):
-    """The scalar settings for one chosen kind."""
+class _ObjectRow(QFrame):
+    """One chosen kind's settings: its name, then its values side by side."""
 
     changed = Signal()
 
     def __init__(self, item: ExtraField, ident: str) -> None:
         super().__init__()
+        self.setObjectName("kindLimits")
         self.ident = ident
         self.fields = item.item_fields
         self.inputs: dict[str, QWidget] = {}
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(12, 6, 12, 12)
         layout.setSpacing(4)
         header = QHBoxLayout()
         name = item.choice_labels.get(ident, ident)
@@ -107,25 +113,15 @@ class _ObjectRow(QWidget):
         set_button_variant(self.remove, "ghost")
         header.addWidget(self.remove)
         layout.addLayout(header)
-        form = QFormLayout()
-        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
-        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
+        grid = FieldGrid(cell_width=165, max_columns=4)
         for extra in self.fields:
             widget = make_input(extra)
             widget.setAccessibleName(f"{extra.title} for {name}")
             widget.setToolTip(extra.description)
             self.inputs[extra.key] = widget
-            if extra.kind == "bool":
-                form.addRow(widget)
-            else:
-                title = QLabel(extra.title)
-                title.setTextFormat(Qt.TextFormat.PlainText)
-                title.setWordWrap(True)
-                title.setBuddy(widget)
-                title.setToolTip(extra.description)
-                form.addRow(title, widget)
+            grid.add(setting_block(extra.title, widget, with_title=extra.kind != "bool"))
             connect_changed(widget, self.changed.emit)
-        layout.addLayout(form)
+        layout.addWidget(grid)
 
     def set_entry(self, entry: dict[str, Any]) -> None:
         for extra in self.fields:
@@ -135,14 +131,15 @@ class _ObjectRow(QWidget):
         return {"id": self.ident, **{key: get_value(widget) for key, widget in self.inputs.items()}}
 
 
-class _Objects(QWidget):
-    """Add settings for individual kinds, with each kind available only once."""
+class ObjectsInput(QWidget):
+    """Settings for kinds to add, each only once."""
 
     changed = Signal()
 
     def __init__(self, item: ExtraField) -> None:
         super().__init__()
         self._item = item
+        self._suggested: list[str] = []
         self.rows: dict[str, _ObjectRow] = {}
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -171,13 +168,21 @@ class _Objects(QWidget):
         self.add.setEnabled(self.choice.currentData() is not None)
 
     def _update_choices(self) -> None:
-        available = [ident for ident in self._item.choices if ident not in self.rows]
+        first = [ident for ident in self._item.choices if ident in self._suggested]
+        others = [ident for ident in self._item.choices if ident not in self._suggested]
+        available = [ident for ident in first + others if ident not in self.rows]
         self.choice.clear()
         self.choice.addItem("Choose an object kind" if available else "All kinds added")
         for ident in available:
             self.choice.addItem(self._item.choice_labels.get(ident, ident), ident)
         self.choice.setEnabled(bool(available))
         self._choice_changed()
+
+    def set_suggested(self, suggested: list[str]) -> None:
+        """Kinds to offer first: those the camera detects."""
+        if suggested != self._suggested:
+            self._suggested = list(suggested)
+            self._update_choices()
 
     def _append(self, entry: dict[str, Any]) -> None:
         ident = entry["id"]
@@ -227,14 +232,14 @@ class _Objects(QWidget):
 def make_input(item: ExtraField) -> QWidget:
     """The input for ``item`` (no value set yet; see :func:`set_value`)."""
     if item.kind == "bool":
-        box = QCheckBox(item.title)
+        box = as_switch(QCheckBox(item.title))
         return box
     if item.kind == "many":
         return ChoicesInput(item)
     if item.kind == "numbers":
         return _Numbers(item)
     if item.kind == "objects":
-        return _Objects(item)
+        return ObjectsInput(item)
     spin = number_spin(item)
     spin.setAccessibleName(item.title)
     return spin
@@ -250,7 +255,7 @@ def set_value(widget: QWidget, item: ExtraField, value: object) -> None:
     elif isinstance(widget, _Numbers):
         for spin, number in zip(widget.spins, shown, strict=True):
             spin.setValue(number)
-    elif isinstance(widget, _Objects):
+    elif isinstance(widget, ObjectsInput):
         widget.set_entries(shown)
     elif isinstance(widget, QSpinBox):
         widget.setValue(int(shown))
@@ -265,7 +270,7 @@ def get_value(widget: QWidget) -> Any:
         return [choice for choice, box in widget.boxes.items() if box.isChecked()]
     if isinstance(widget, _Numbers):
         return [round(spin.value(), 3) for spin in widget.spins]
-    if isinstance(widget, _Objects):
+    if isinstance(widget, ObjectsInput):
         return widget.values()
     if isinstance(widget, QSpinBox):
         return widget.value()
@@ -278,7 +283,7 @@ def connect_changed(widget: QWidget, slot: Any) -> None:
     """Call ``slot()`` when the user changes the input."""
     if isinstance(widget, QCheckBox):
         widget.toggled.connect(lambda _on: slot())
-    elif isinstance(widget, (ChoicesInput, _Numbers, _Objects)):
+    elif isinstance(widget, (ChoicesInput, _Numbers, ObjectsInput)):
         widget.changed.connect(slot)
     elif isinstance(widget, (QSpinBox, QDoubleSpinBox)):
         widget.valueChanged.connect(lambda _v: slot())

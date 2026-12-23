@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from math import isfinite
 from typing import Any
@@ -693,6 +693,8 @@ class ExtraField:
     zone_kinds: tuple[str, ...] = ()
     #: ``x-nw-advanced``: folded away with the other fine-tuning fields.
     advanced: bool = False
+    #: ``x-nw-zero``: what the lowest value means, shown instead of it.
+    zero: str = ""
     item_fields: list[ExtraField] = field(default_factory=list)
 
     def applies_to(self, zone_kind: str) -> bool:
@@ -852,6 +854,9 @@ def extra_fields(item_schema: object, fixed: frozenset[str]) -> list[ExtraField]
         if isinstance(zone_kinds, list):
             entry.zone_kinds = tuple(str(k) for k in zone_kinds)
         entry.advanced = prop.get("x-nw-advanced") is True
+        zero = prop.get("x-nw-zero")
+        if isinstance(zero, str) and entry.minimum == 0:
+            entry.zero = zero
         result.append(entry)
     return result
 
@@ -1042,6 +1047,11 @@ def form_sections(fields: Sequence[FormField]) -> list[tuple[str, list[FormField
 def short_title(title: str) -> str:
     """A setting's title without its unit: "Ends after (seconds)" -> "Ends after"."""
     return title.split(" (")[0].split(", %")[0]
+
+
+def titles_text(titles: Iterable[str]) -> str:
+    """What a closed section holds: its settings' names, without their units."""
+    return " · ".join(re.sub(r"\s*\([^)]*\)$", "", title) for title in titles)
 
 
 def changed_text(titles: Sequence[str]) -> str:

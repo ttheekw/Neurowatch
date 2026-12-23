@@ -55,20 +55,23 @@ from neurowatch.models.plugins import (
     server_id_problem,
     shape_summary,
     short_list,
+    titles_text,
 )
 from neurowatch.models.shapes import DRAWN_KINDS
 from neurowatch.theme import (
     apply_dialog_theme,
+    as_switch,
     set_button_variant,
     set_label_role,
     set_status_tone,
     style_button_box,
 )
+from neurowatch.utils.reveal import reveal
 from neurowatch.utils.screens import screen_of
 from neurowatch.utils.threads import Worker
 from neurowatch.widgets.choice_list import ChoiceList, FieldGrid, setting_block, show_all_button
 from neurowatch.widgets.extra_fields import connect_changed, get_value, make_input, set_value
-from neurowatch.widgets.form_parts import Fold, Segmented, settings_card
+from neurowatch.widgets.form_parts import Fold, Segmented, chevron_icon, settings_card
 from neurowatch.widgets.shape_editor import ShapeEditor
 from neurowatch.widgets.wheel_guard import guard_wheel
 from neurowatch.widgets.window_chrome import install_dialog_chrome, resize_window
@@ -557,7 +560,9 @@ class _ClassesPicker(QWidget):
         self._grid.addWidget(self.empty, 2 * len(item.choices) + 1, 0, 1, 5)
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
-        self._scroll.setFrameShape(QFrame.Shape.StyledPanel)
+        self._scroll.setObjectName("kindList")
+        body.setObjectName("kindRows")
+        self._scroll.viewport().setAutoFillBackground(False)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._scroll.setWidget(body)
         self._visible = len(self._short)
@@ -704,7 +709,7 @@ class _ClassesPicker(QWidget):
         if self._inline is not None:
             self._extra_input(choice, self._inline, body, self._grid, row, 2)
         if self._alerts is not None:
-            bell = QCheckBox(body)
+            bell = as_switch(QCheckBox(body))
             bell.setAccessibleName(f"Alerts for {box.text()}")
             bell.setToolTip(ALERT_TIP)
             bell.setChecked(choice in self._alerts)
@@ -717,7 +722,9 @@ class _ClassesPicker(QWidget):
             set_button_variant(button, "ghost" if self._folds_confirm else "secondary")
             button.setAccessibleName(f"Fine-tune {box.text()}")
             button.setToolTip("How long it must be seen, and the sizes and shapes that count")
+            button.setIcon(chevron_icon(False))
             button.toggled.connect(lambda on, c=choice: self._open_panel(c, on))
+            button.clicked.connect(lambda on, c=choice: self._reveal_panel(c, on))
             self._shape_buttons[choice] = button
             self._grid.addWidget(button, row, 4)
             self._update_summary(choice)
@@ -808,9 +815,10 @@ class _ClassesPicker(QWidget):
         if panel is not None:
             return panel
         body = self._grid.parentWidget()
-        panel = QWidget(body)
+        panel = QFrame(body)
+        panel.setObjectName("kindPanel")
         grid = QGridLayout(panel)
-        grid.setContentsMargins(26, 2, 0, 10)
+        grid.setContentsMargins(16, 12, 16, 14)
         grid.setHorizontalSpacing(24)
         grid.setVerticalSpacing(10)
         for index, extra in enumerate(self._panel_fields):
@@ -839,10 +847,12 @@ class _ClassesPicker(QWidget):
         panel = self._make_panel(choice)
         panel.setVisible(on)
         button = self._shape_buttons[choice]
-        button.setText(f"{'▾' if on else '▸'} {self._summary_text(choice)}")
+        button.setIcon(chevron_icon(on))
         self._fit_height()
+
+    def _reveal_panel(self, choice: str, on: bool) -> None:
         if on:
-            self._scroll.ensureWidgetVisible(panel, 0, 0)
+            reveal(self._panels[choice])
 
     def _fit_height(self) -> None:
         """As tall as the rows shown (to a limit), with room for open panels."""
@@ -876,7 +886,7 @@ class _ClassesPicker(QWidget):
     def _update_summary(self, choice: str) -> None:
         button = self._shape_buttons.get(choice)
         if button is not None:
-            button.setText(f"{'▾' if button.isChecked() else '▸'} {self._summary_text(choice)}")
+            button.setText(self._summary_text(choice))
         self.changed.emit()
 
     # -- search, summary, values -----------------------------------------
@@ -1030,13 +1040,16 @@ class BindingEditor(QWidget):
             # The page already names the camera; it cannot change here.
             self.camera.setEnabled(False)
             self.camera.hide()
-        self.enabled = QCheckBox("Analyse this camera")
+        self.enabled = as_switch(QCheckBox("Analyse this camera"))
         self.enabled.setToolTip("Off keeps these settings and stops the analysis")
         self.enabled.setChecked(binding.enabled if binding is not None else True)
         top_body.addWidget(self.enabled)
         layout.addWidget(top)
         # What the plugin receives and what the wall shows: rarely changed, last.
-        self.video = Fold("Video and live wall")
+        self.video = Fold(
+            "Video and live wall",
+            about="Which stream is analysed, who decodes it, and what is drawn on the live wall",
+        )
         general_body = self.video.body
         form = QFormLayout()
         form.setHorizontalSpacing(16)
@@ -1173,7 +1186,7 @@ class BindingEditor(QWidget):
         layout.addLayout(columns)
         self._folds: list[tuple[Fold, list[tuple[FormField, Any]]]] = []
         for title, items in folded:
-            fold = Fold(title)
+            fold = Fold(title, about=titles_text([item.title for item in items]))
             grid = FieldGrid(cell_width=360, max_columns=2)
             for item in items:
                 grid.add(self._block(item, config))
@@ -1272,7 +1285,7 @@ class BindingEditor(QWidget):
     @staticmethod
     def _input(item: FormField, value: Any) -> QWidget:
         if item.kind == "bool":
-            box = QCheckBox(item.title)
+            box = as_switch(QCheckBox(item.title))
             box.setChecked(bool(value))
             return box
         if item.kind == "many":

@@ -25,12 +25,13 @@ from PySide6.QtWidgets import (
 
 from neurowatch.ipc.sync_client import SyncIpcClient
 from neurowatch.models.motion import valid_motion_zones
-from neurowatch.models.plugins import ExtraField, changed_text
+from neurowatch.models.plugins import ExtraField, changed_text, titles_text
 from neurowatch.theme import set_button_variant, set_label_role, set_status_tone
 from neurowatch.utils.threads import Worker, retire
 from neurowatch.widgets.choice_list import FieldGrid, setting_block
 from neurowatch.widgets.extra_fields import (
     ChoicesInput,
+    ObjectsInput,
     connect_changed,
     get_value,
     make_input,
@@ -230,7 +231,7 @@ class ZoneEditor(QWidget):
         panel.setContentsMargins(0, 4, 0, 0)
         panel.setSpacing(8)
         self.area_title = QLabel("Area settings")
-        set_label_role(self.area_title, "sectionLabel")
+        self.area_title.setObjectName("cardTitle")
         panel.addWidget(self.area_title)
         self.area_grid = FieldGrid(cell_width=380, max_columns=2)
         panel.addWidget(self.area_grid)
@@ -274,9 +275,10 @@ class ZoneEditor(QWidget):
                 item.title, field_input, item.description, with_title=item.kind != "bool"
             )
             self._area_blocks[item.key] = block
-            (self.more_grid if item.advanced else self.area_grid).add(block)
-            if isinstance(field_input, ChoicesInput):
-                field_input.list.set_suggested(self._suggested)
+            (self.more_grid if item.advanced else self.area_grid).add(
+                block, wide=item.kind in ("many", "objects")
+            )
+        self._offer_suggested()
         zones = self.canvas.zones()
         self._show_extras(zones[self.canvas.selected] if zones else None)
 
@@ -288,9 +290,14 @@ class ZoneEditor(QWidget):
     def set_suggested(self, choices: list[str]) -> None:
         """The kinds the camera detects: what an area's lists offer first."""
         self._suggested = list(choices)
+        self._offer_suggested()
+
+    def _offer_suggested(self) -> None:
         for widget in self._inputs_made.values():
             if isinstance(widget, ChoicesInput):
                 widget.list.set_suggested(self._suggested)
+            elif isinstance(widget, ObjectsInput):
+                widget.set_suggested(self._suggested)
 
     def area_field_shown(self, key: str) -> bool:
         """Whether the selected area shows this field (its kind uses it, and
@@ -443,6 +450,7 @@ class ZoneEditor(QWidget):
             if item.advanced and not self._area_blocks[item.key].isHidden()
         ]
         self.more.setVisible(bool(shown) and zone is not None)
+        self.more.set_about(titles_text([item.title for item in shown]))
         values = zone or {}
         self.more.set_summary(
             changed_text([i.title for i in shown if i.value_of(values.get(i.key)) != i.initial()])

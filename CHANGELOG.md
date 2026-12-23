@@ -13,6 +13,16 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   the others. Everything else is in closed sections that say what you changed.
   Needs NeuroWatch Detect and Motion versions with the new layout; older ones
   keep their order.
+- **Opening a closed section scrolls it into view**, as does **Fine-tune**.
+  Sections look new, say what is inside, and on/off settings are switches.
+- **Each watched area can have its own confidence**, beside its box sizes and
+  the time something must stay, all in view for the chosen area. Needs a new
+  NeuroWatch Detect.
+- **Plugins have one name everywhere.** NeuroWatch Detect and Motion were
+  listed as "Object detection" and "Motion detection" in some places (their
+  new versions fix it; Home Assistant shows the new name too).
+- **The scroll wheel no longer changes an area's numbers** the pointer passes
+  over.
 - **Set up detection from the camera itself.** **Edit Camera** → **Detection**
   lists the camera's plugins with what each is doing and a **Settings…**
   button, and offers connected plugins the camera does not use yet.

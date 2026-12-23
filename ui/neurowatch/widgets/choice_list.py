@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
-    QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
@@ -152,7 +151,9 @@ class ChoiceList(QWidget):
         body.empty = self.empty
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.StyledPanel)
+        scroll.setObjectName("kindList")
+        body.setObjectName("kindRows")
+        scroll.viewport().setAutoFillBackground(False)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(body)
         scroll.setMinimumHeight(self.ROW_HEIGHT + 14)
@@ -263,14 +264,18 @@ class FieldGrid(QWidget):
         self._cell_width = cell_width
         self._max_columns = max_columns
         self._cells: list[QWidget] = []
+        self._wide: set[QWidget] = set()
         self._columns = 0
         self._grid = QGridLayout(self)
         self._grid.setContentsMargins(0, 0, 0, 0)
         self._grid.setHorizontalSpacing(16)
         self._grid.setVerticalSpacing(10)
 
-    def add(self, cell: QWidget) -> None:
+    def add(self, cell: QWidget, *, wide: bool = False) -> None:
+        """``wide``: the cell has a row of its own."""
         cell.setParent(self)  # a parentless widget counts as hidden
+        if wide:
+            self._wide.add(cell)
         self._cells.append(cell)
         self._columns = 0
         self.relayout()
@@ -283,9 +288,16 @@ class FieldGrid(QWidget):
         self._columns = columns
         while self._grid.count():
             self._grid.takeAt(0)
-        shown = [cell for cell in self._cells if not cell.isHidden()]
-        for index, cell in enumerate(shown):
-            self._grid.addWidget(cell, index // columns, index % columns, Qt.AlignmentFlag.AlignTop)
+        row = column = 0
+        for cell in self._cells:
+            if cell.isHidden():
+                continue
+            wide = cell in self._wide
+            if column and (wide or column == columns):
+                row, column = row + 1, 0
+            span = columns if wide else 1
+            self._grid.addWidget(cell, row, column, 1, span, Qt.AlignmentFlag.AlignTop)
+            column += span
         for column in range(self._max_columns):
             self._grid.setColumnStretch(column, 1 if column < columns else 0)
 

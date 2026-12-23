@@ -331,6 +331,9 @@ Layout hints (2026-12-23, optional; a NeuroWatch that does not know them ignores
 - `x-nw-advanced: true` on a class's or an area's field folds it: under the class's **Fine-tune** button, or under **More for this area**.
 - `x-nw-alerts: "<key>"` on a `nw:classes` property shows the list setting `<key>` as an **Alert** switch on each class's row instead of a second list. It applies only when every choice of that list is one of the classes. The setting is saved as before; choices of classes not chosen now are kept.
 - `x-nw-ends: ["Finds more", "Fewer mistakes"]` on a class's `confidence` names the two ends of its slider.
+- `x-nw-zero: "As the camera"` on a number of an area's per-kind entry (`minimum` 0) says what 0 means; it is shown for that value.
+
+A closed section lists its settings' titles under its heading, so give them short ones, with the unit last in brackets. Opened by the user, it scrolls into view.
 
 A list of more than 8 choices shows only the chosen and suggested ones (the schema's `default`, or for an area the classes being detected); the search box and **Show all** reach the rest.
 

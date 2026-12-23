@@ -6,8 +6,17 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtCore import QPointF, Qt, QVariantAnimation, Signal
+from PySide6.QtGui import (
+    QColor,
+    QIcon,
+    QMouseEvent,
+    QPainter,
+    QPaintEvent,
+    QPen,
+    QPixmap,
+    QResizeEvent,
+)
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -15,11 +24,13 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
-from neurowatch.theme import set_label_role
+from neurowatch.theme import active_colors, set_label_role
+from neurowatch.utils.reveal import reveal
 
 
 def settings_card(
@@ -49,47 +60,153 @@ def settings_card(
     return card, layout, heading
 
 
+class Chevron(QWidget):
+    """The arrow of something that opens: down while closed, up while open,
+    turning between them."""
+
+    TURN_MS = 160
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(16, 16)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._angle = 0.0
+        self._turn = QVariantAnimation(self)
+        self._turn.setDuration(self.TURN_MS)
+        self._turn.valueChanged.connect(self._turned)
+
+    def set_open(self, on: bool) -> None:
+        self._turn.stop()
+        target = 180.0 if on else 0.0
+        if not self.isVisible():
+            self._turned(target)
+            return
+        self._turn.setStartValue(self._angle)
+        self._turn.setEndValue(target)
+        self._turn.start()
+
+    def _turned(self, angle: object) -> None:
+        self._angle = float(angle)  # type: ignore[arg-type]
+        self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        painter = QPainter(self)
+        paint_chevron(painter, self.width(), self._angle, active_colors().text_muted)
+        painter.end()
+
+
+def paint_chevron(painter: QPainter, size: int, angle: float, color: str) -> None:
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor(color), 1.8)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.translate(size / 2, size / 2)
+    painter.rotate(angle)
+    painter.drawPolyline([QPointF(-4, -2), QPointF(0, 2), QPointF(4, -2)])
+
+
+def chevron_icon(is_open: bool) -> QIcon:
+    """The same arrow for a small button."""
+    pixmap = QPixmap(48, 48)
+    pixmap.setDevicePixelRatio(3)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    paint_chevron(painter, 16, 180 if is_open else 0, active_colors().text_muted)
+    painter.end()
+    return QIcon(pixmap)
+
+
+class ElidedLabel(QLabel):
+    """One line that gives up width first: its text ends in "…" when the row
+    is narrow (``full_text`` is the whole of it)."""
+
+    def __init__(self) -> None:
+        super().__init__("")
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._full = ""
+
+    def full_text(self) -> str:
+        return self._full
+
+    def set_full_text(self, text: str) -> None:
+        # Never hidden: empty, it still takes the line's spare width, so the
+        # buttons stay at the right end.
+        if text != self._full:
+            self._full = text
+            self._elide()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._elide()
+
+    def _elide(self) -> None:
+        shown = self.fontMetrics().elidedText(
+            self._full, Qt.TextElideMode.ElideRight, max(0, self.width())
+        )
+        if shown != self.text():
+            self.setText(shown)
+
+
 class Fold(QFrame):
     """A section that opens from its heading. Closed, its heading still says
-    what is inside: ``set_summary`` ("Defaults", "Changed: Ends after").
-    ``card`` draws it as a settings card, else as a plain part of one."""
+    what is inside (``about``: "Ends after · Minimum duration") and whether
+    any of it was changed (``set_summary``). Opened by the user, it scrolls
+    into view. ``card`` draws it as a settings card, else as a part of one."""
 
     toggled = Signal(bool)
 
-    def __init__(self, title: str, *, card: bool = True, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        title: str,
+        *,
+        card: bool = True,
+        about: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
-        self.setObjectName("settingsCard" if card else "foldPart")
+        self.setObjectName("foldCard" if card else "foldPart")
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(*((6, 5, 6, 5) if card else (0, 0, 0, 0)))
+        layout.setContentsMargins(1, 1, 1, 1)
         layout.setSpacing(0)
         self.header = QPushButton()
         self.header.setObjectName("foldHeader")
         self.header.setCheckable(True)
         self.header.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.header.setMinimumHeight(38 if card else 32)
         row = QHBoxLayout(self.header)
-        row.setContentsMargins(10 if card else 2, 0, 10, 0)
-        row.setSpacing(8)
-        self._arrow = QLabel("▸")
+        row.setContentsMargins(16, 6, 14, 6)
+        row.setSpacing(12)
+        self._arrow = Chevron()
         self._title = QLabel(title)
         self._title.setObjectName("cardTitle" if card else "foldTitle")
+        self._about = ElidedLabel()
+        set_label_role(self._about, "hint")
         self._summary = QLabel()
-        set_label_role(self._summary, "hint")
+        self._summary.setObjectName("foldSummary")
+        titles = QVBoxLayout()
+        titles.setSpacing(1)
+        titles.addStretch(1)
+        titles.addWidget(self._title)
+        titles.addWidget(self._about)
+        titles.addStretch(1)
+        self.set_about(about)
+        row.addLayout(titles, 1)
+        row.addWidget(self._summary, 0, Qt.AlignmentFlag.AlignVCenter)
         row.addWidget(self._arrow)
-        row.addWidget(self._title)
-        row.addStretch(1)
-        row.addWidget(self._summary)
-        for label in (self._arrow, self._title, self._summary):
+        for label in (self._title, self._about, self._summary):
             label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         layout.addWidget(self.header)
-        self._content = QWidget()
+        self._content = QFrame()
+        self._content.setObjectName("foldContent")
         self.body = QVBoxLayout(self._content)
-        self.body.setContentsMargins(*((10, 8, 10, 11) if card else (0, 6, 0, 0)))
+        self.body.setContentsMargins(16, 14, 16, 16)
         self.body.setSpacing(12)
         self._content.hide()
         layout.addWidget(self._content)
         self.header.toggled.connect(self._toggle)
-        self._name()
+        self.header.clicked.connect(self._clicked)
+        self.set_summary("")
 
     @property
     def is_open(self) -> bool:
@@ -98,21 +215,41 @@ class Fold(QFrame):
     def set_open(self, on: bool) -> None:
         self.header.setChecked(on)
 
+    def about(self) -> str:
+        return self._about.full_text()
+
+    def set_about(self, text: str) -> None:
+        self._about.set_full_text(text)
+        self._about.setVisible(bool(text))
+        about = "true" if text else "false"
+        if self.header.property("about") != about:
+            # The stylesheet gives the heading its height.
+            self.header.setProperty("about", about)
+            self.header.style().unpolish(self.header)
+            self.header.style().polish(self.header)
+
     def summary(self) -> str:
         return self._summary.text()
 
     def set_summary(self, text: str) -> None:
         self._summary.setText(text)
-        self._name()
-
-    def _name(self) -> None:
-        parts = (self._title.text(), self._summary.text())
+        self._summary.setVisible(bool(text))
+        changed = "true" if text.startswith("Changed") else "false"
+        if self._summary.property("changed") != changed:
+            self._summary.setProperty("changed", changed)
+            self._summary.style().unpolish(self._summary)
+            self._summary.style().polish(self._summary)
+        parts = (self._title.text(), text)
         self.header.setAccessibleName(". ".join(p for p in parts if p))
 
     def _toggle(self, on: bool) -> None:
-        self._arrow.setText("▾" if on else "▸")
+        self._arrow.set_open(on)
         self._content.setVisible(on)
         self.toggled.emit(on)
+
+    def _clicked(self, on: bool) -> None:
+        if on:
+            reveal(self)
 
 
 class Segmented(QWidget):
