@@ -44,7 +44,7 @@ Each plugin has a persistent Ed25519 key and a signed manifest: its event kinds,
 
 Over QUIC and TLS the plugin's certificate uses the same key, and the manifest's signature covers both sides' challenges and the TLS session's exporter value, so a manifest cannot be replayed on another connection. A plugin on another computer also asks for an access code. Vendor credentials are write-only, kept private on the recorder, and tied to that server and its approved key.
 
-**Adding a plugin and choosing cameras.** A plugin is a separate program. It introduces itself, you approve its key and permissions once, then you bind cameras with their own settings.
+**Adding a plugin and choosing cameras.** A plugin is a separate program. It introduces itself, you approve its key and permissions once, then you bind cameras with their own settings. For NeuroWatch Motion and Detect, Install and Enable does the installing, adding and approving in one click.
 
 ```mermaid
 sequenceDiagram
@@ -54,13 +54,18 @@ sequenceDiagram
     participant host as Plugin host<br/>plugin_host/
     participant sdk as Plugin SDK<br/>transport · identity
     participant papp as Plugin app<br/>server · workers
-    user->>page: Add plugin: name and address<br/>Local (socket), or quic:host:port on another computer
+    alt NeuroWatch Motion or Detect
+        user->>page: Install and Enable<br/>administrators only#59; Enable for a copy installed by hand
+        Note over user,page: Latest GitHub release, checked against its signed SHA256SUMS, installed and started
+    else any plugin
+        user->>page: Add plugin: name and address<br/>Local (socket), or quic:host:port on another computer
+    end
     page->>host: plugins.add
     host->>sdk: Connect<br/>unix socket, named pipe, tcp loopback, QUIC or TLS
     sdk-->>host: Who I am and what I need<br/>signed identity key, manifest: event kinds, settings form, drawing layers, permissions
     alt key or permissions not approved yet
         host->>page: Waiting for approval
-        user->>page: Approve key and permissions<br/>once#59; a new permission asks again
+        user->>page: Approve key and permissions<br/>once#59; a new permission asks again#59; Install and Enable approves when every check passes
         page->>host: plugins.approve
     end
     host->>sdk: Sign in<br/>an access code for a plugin on another computer
@@ -147,6 +152,8 @@ Every 2 seconds a worker reports its rate and its decoder as text, such as `VA-A
 
 - **NeuroWatch Motion:** Finds movement by comparing small pictures (320×180), with watched and ignored areas, a minimum duration and a keyframes-only low-CPU mode. Source: [github.com/ttheekw/Neurowatch-Motion](https://github.com/ttheekw/Neurowatch-Motion).
 - **NeuroWatch Detect:** A small built-in object detection model on the CPU, on pictures 416 pixels wide. It knows 80 everyday kinds; each kind you tick is its own event, named after it. It reports what it sees: it does not count and does not recognise faces. Source: [github.com/ttheekw/Neurowatch-Detector](https://github.com/ttheekw/Neurowatch-Detector).
+
+**One-click setup.** On the desktop Plugins page an administrator clicks Install and Enable: the recorder downloads the plugin's latest GitHub release, verifies the release's signed `SHA256SUMS` offline and checks the download against it, installs the plugin for the user's account and starts it, then adds and approves it when every check passes. A copy installed by hand gets Enable, which adds and approves it. A copy NeuroWatch installed also offers Check for Update, Update and Uninstall, and Reinstall when the installed copy has changed. Nothing is downloaded until an administrator clicks, and plugin downloads reach only GitHub. Recorder managers (owners and admins) have the same buttons on the portal's recorder Plugins page, which shows each step as the recorder works through it; recorders from before one-click setup show that page as before. Installing by hand and adding with Add Plugin → Local still work.
 
 ---
 
