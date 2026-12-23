@@ -102,6 +102,13 @@ Sound that MP4 can hold (AAC, Opus) is copied. G.711 and PCM, which MP4 players 
 
 > **Why.** Copying keeps the camera's quality and avoids decoding and encoding the whole clip again, which is why an export finishes quickly.
 
+<a id="event-clips"></a>
+## Event clips
+
+Selecting an event plays its clip, on the desktop (the Events tab and Playback's event list) and in the portal (the Events page and a camera's recording event list): from the camera's "keep before each event" seconds ahead of the event's start to its "keep after" seconds past its end, 10 and 15 by default. An instant event counts as one second, and an ongoing one ends when it was selected. Each row shows how long its clip is.
+
+The range is cut to the recordings the index has. A recording that starts after the clip's start, or stops before its end, moves that edge in, and the player says by how much; holes inside are skipped; with no recording in the range there is no clip. The player pauses at the clip's end. Download clip exports exactly that range as an MP4: the desktop into NeuroWatch's exports folder, the portal through its clip export. Each camera's padding reaches the portal with its event lists (`clip_padding`), and nothing else of the camera's settings does.
+
 ---
 
 Previous: [Desktop rendering](desktop-rendering.md) · Next: [Browser viewing](browser-viewing.md) · [All pages](README.md)

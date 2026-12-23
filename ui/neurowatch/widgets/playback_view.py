@@ -419,6 +419,7 @@ class PlaybackView(QWidget):
         self._media_splitter.addWidget(self._picture_column)
         self._events_pane = PlaybackEventsPane(self._ipc_endpoint())
         self._events_pane.seek_requested.connect(self._review_event)
+        self._events_pane.set_cameras(self._cameras)
         self._events_pane.export_requested.connect(self.export_requested)
         self._events_pane.setMinimumWidth(260)
         self._media_splitter.addWidget(self._events_pane)
@@ -544,6 +545,7 @@ class PlaybackView(QWidget):
         if self._area_search is not None and self._area_search.cameras_changed(cameras):
             self._area_search.reject()
         self._cameras = list(cameras)
+        self._events_pane.set_cameras(self._cameras)
         self._populate_camera_list()
 
     # ------------------------------------------------------------------

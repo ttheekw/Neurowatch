@@ -41,7 +41,7 @@ from neurowatch.ipc.frame_reader import FrameReaderThread
 from neurowatch.ipc.sync_client import SyncIpcClient
 from neurowatch.models import clip_export, export_verify, watermark
 from neurowatch.models.camera import CameraConfig
-from neurowatch.models.event_clips import event_clip
+from neurowatch.models.event_clips import camera_padding, clip_notes, event_clip
 from neurowatch.models.events import Event
 from neurowatch.models.playback_controls import enqueue_controls
 from neurowatch.theme import (
@@ -473,9 +473,7 @@ class ExportVideoDialog(QDialog):
         if camera is None:
             self._set_status("This event's camera is no longer configured.", "warning")
             return
-        recording = camera.recording
-        pre = recording.event_pre_sec if recording.event_pre_sec is not None else 10
-        post = recording.event_post_sec if recording.event_post_sec is not None else 15
+        pre, post = camera_padding(camera)
         cutoff = now_ms if now_ms is not None else int(time.time() * 1000)
         clip = event_clip(event, now_ms=cutoff, pre_sec=pre, post_sec=post)
         if clip is None:
@@ -583,10 +581,10 @@ class ExportVideoDialog(QDialog):
             preset_note = (
                 f"Event preset: {pre} s before / {post} s after. Review the trim, then Export."
             )
-            if event_preset.ongoing:
-                preset_note += " Ongoing event: ends at the time this preset was requested."
-            if event_preset.adjusted:
-                preset_note += " Adjusted to available recordings or the 24-hour clip limit."
+            # Where the recordings start late or end early, and why.
+            notes = clip_notes(event_preset)
+            if notes:
+                preset_note += " " + ". ".join(notes) + "."
         self._loaded = (camera_id, start, end)
         for edit in (self.start_edit, self.end_edit):
             edit.setDateTimeRange(

@@ -414,7 +414,9 @@ def test_event_preset_loads_and_trims_without_starting_export(dialog):
     assert params["end_ms"] >= event.end_ms + 15_000
     loaded([[{"start_ms": T0 + 115_000, "end_ms": T0 + 132_000}]])
     assert dialog.clip() == (T0 + 115_000, T0 + 132_000)
-    assert "adjusted" in dialog.status_label.text().lower()
+    note = dialog.status_label.text()
+    assert "Recording starts 5 s after the clip's start" in note
+    assert "Recording ends 8 s before the clip's end" in note
     assert "export.start" not in dialog.calls.methods()
     assert dialog.export_button.isEnabled()
 

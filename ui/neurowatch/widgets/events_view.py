@@ -3,8 +3,10 @@ recordings failing), newest first by day, kept current as events arrive.
 
 Lists come from ``events.list`` on a worker thread; new events arrive from
 the window's ``EventFeedWorker`` through :meth:`EventsView.add_notices`.
-Double-clicking an event of a camera (or **Play Recording**) asks the window
-to open that moment in Playback.
+Selecting an event of a camera plays its clip in the details pane (the
+camera's before/after padding around the event, with **Download Clip**);
+double-clicking it (or **Play Recording**) asks the window to open that
+moment in Playback.
 """
 
 from __future__ import annotations
@@ -52,6 +54,7 @@ from neurowatch.theme import (
 from neurowatch.utils import recorder_time
 from neurowatch.utils.dialogs import run_dialog
 from neurowatch.utils.threads import Worker, retire
+from neurowatch.widgets.event_clip_player import EventClipPlayer, padding_by_camera
 from neurowatch.widgets.event_list import EventImageLoader, EventListView
 from neurowatch.widgets.event_preview import EventPreview
 from neurowatch.widgets.wheel_guard import guard_wheel
@@ -398,7 +401,9 @@ class EventsView(QWidget):
         history_layout.addWidget(footer)
         footer.hide()
 
-        self._preview = EventPreview(self._images)
+        # Selecting an event plays its clip, with the camera's padding.
+        self._player = EventClipPlayer(endpoint)
+        self._preview = EventPreview(self._images, player=self._player)
         self._preview.play_requested.connect(lambda _event: self._play_selected())
         self._preview.export_requested.connect(lambda _event: self._export_selected())
         self._preview.acknowledge_requested.connect(self._acknowledge)
@@ -636,6 +641,8 @@ class EventsView(QWidget):
         self._names = {c.id: c.name or c.id for c in cameras}
         self._zones = {c.id: zone_names(c.motion) for c in cameras}
         self._list.events_model.set_names(self._names)
+        self._list.events_model.set_padding(dict(padding_by_camera(cameras)))
+        self._player.set_cameras(cameras)
         chosen = self._camera_filter.currentData()
         self._camera_filter.blockSignals(True)
         self._camera_filter.clear()
@@ -910,6 +917,7 @@ class EventsView(QWidget):
         self.stop()
         self._images.stop()
         self._preview.stop()
+        self._player.shutdown()
         for worker in list(self._ack_workers):
             retire(worker)
         self._ack_workers.clear()

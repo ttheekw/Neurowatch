@@ -1,5 +1,7 @@
 """Playback's event sidebar: the events of the loaded recording range,
-filtered, with the selected one's picture and details."""
+filtered, with the selected one's picture and details. Selecting an event
+plays its clip (the camera's before/after padding around it) in a small
+player, with **Download Clip**; each row says how long that clip is."""
 
 from __future__ import annotations
 
@@ -17,9 +19,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from neurowatch.models.camera import CameraConfig
 from neurowatch.models.event_images import picture_replaced
 from neurowatch.models.events import EVENT_LABELS, PLAYBACK_KINDS, Event
 from neurowatch.theme import active_colors, set_button_variant, set_label_role
+from neurowatch.widgets.event_clip_player import EventClipPlayer, padding_by_camera
 from neurowatch.widgets.event_list import EventImageLoader, EventListView
 from neurowatch.widgets.event_preview import EventPreview
 
@@ -92,6 +96,7 @@ class PlaybackEventsPane(QWidget):
 
         self._images = EventImageLoader(endpoint, self)
         self._list = EventListView(self._images, compact=True)
+        self._list.events_model.set_padding({})
         self._list.setAccessibleName("Playback events; double-click or press Enter to review")
         self._list.selection_changed.connect(self._selection_changed)
         self._list.activated_event.connect(lambda _event: self.review_selected())
@@ -113,7 +118,10 @@ class PlaybackEventsPane(QWidget):
         more_row.addWidget(self._older)
         list_layout.addLayout(more_row)
 
-        self._preview = EventPreview(self._images, compact=True, play_text="Review")
+        self._player = EventClipPlayer(endpoint, compact=True)
+        self._preview = EventPreview(
+            self._images, compact=True, play_text="Review", player=self._player
+        )
         self._preview.hide()
         self._preview.play_requested.connect(lambda _event: self.review_selected())
         self._preview.export_requested.connect(lambda _event: self.export_selected())
@@ -139,6 +147,11 @@ class PlaybackEventsPane(QWidget):
 
     def set_zone_names(self, names: dict[str, dict[str, str]]) -> None:
         self._zones = names
+
+    def set_cameras(self, cameras: list[CameraConfig]) -> None:
+        """The cameras whose padding event clips use."""
+        self._list.events_model.set_padding(dict(padding_by_camera(cameras)))
+        self._player.set_cameras(cameras)
 
     def set_events(self, events: list[Event], names: dict[str, str] | None = None) -> None:
         self._events = {event.id: event for event in events}

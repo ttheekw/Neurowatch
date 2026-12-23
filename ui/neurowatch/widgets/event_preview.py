@@ -2,7 +2,9 @@
 
 Pictures come from the page's :class:`EventImageLoader` (saved event images
 only; nothing decodes video). Used by the Events page (full) and Playback's
-event sidebar (``compact``).
+event sidebar (``compact``). With a ``player``
+(:class:`~neurowatch.widgets.event_clip_player.EventClipPlayer`), selecting
+an event plays its padded clip in place of the picture, with **Download Clip**.
 """
 
 from __future__ import annotations
@@ -40,6 +42,7 @@ from neurowatch.models.events import (
     metadata_lines,
 )
 from neurowatch.theme import active_colors, set_button_variant, set_label_role
+from neurowatch.widgets.event_clip_player import EventClipPlayer
 from neurowatch.widgets.event_icons import paint_event_icon
 from neurowatch.widgets.event_list import EventImageLoader, kind_color, paint_kind_tile
 
@@ -224,6 +227,7 @@ class EventPreview(QWidget):
         *,
         compact: bool = False,
         play_text: str = "Play Recording",
+        player: EventClipPlayer | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -231,6 +235,7 @@ class EventPreview(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._loader = loader
         self._compact = compact
+        self._player = player
         self._event: Event | None = None
         self._camera = ""
         self._zone_names: dict[str, str] = {}
@@ -270,6 +275,10 @@ class EventPreview(QWidget):
             self._picture.setMaximumHeight(150)
         self._picture.retry_requested.connect(self.retry)
         layout.addWidget(self._picture)
+        if player is not None:
+            # The clip's video takes the picture's place while it shows.
+            player.video_shown.connect(lambda shown: self._picture.setVisible(not shown))
+            layout.addWidget(player)
         chips = QHBoxLayout()
         chips.setSpacing(8)
         self._chip = _KindChip()
@@ -339,6 +348,10 @@ class EventPreview(QWidget):
         return self._event
 
     @property
+    def player(self) -> EventClipPlayer | None:
+        return self._player
+
+    @property
     def picture_message(self) -> str:
         return self._picture.message
 
@@ -356,6 +369,8 @@ class EventPreview(QWidget):
 
     def set_event(self, event: Event | None, camera_name: str = "Recorder") -> None:
         self._event, self._camera = event, camera_name
+        if self._player is not None:
+            self._player.set_event(event)
         if event is None:
             self._stack.setCurrentIndex(0)
             self._picture.show_picture(None, None)

@@ -41,6 +41,11 @@
 //! * event lists say whether a picture was saved (`has_image`), never its file,
 //!   and carry each event's score and at most eight of its zone ids (for the
 //!   portal's filters and sorting), never zone names or the box;
+//! * event lists carry each listed camera's event clip padding
+//!   (`clip_padding`: `{camera: {before_s, after_s}}`, from its recording
+//!   settings), so the portal plays and downloads an event's clip with the
+//!   same padding as the desktop; never anything else of the camera's
+//!   settings;
 //! * analytics plugins (`plugins.*`: their addresses are local) are managed
 //!   as on the desktop's Plugins tab, only by an owner or admin, as the
 //!   device list says (`plugins.get|set|status|cameras|discover|inspect|add|
@@ -456,6 +461,12 @@ impl RemoteConfig {
                 if let Some(events) = answer.get_mut("events").and_then(Value::as_array_mut) {
                     events.retain(|event| !of_hidden(event));
                 }
+                if let Some(padding) = answer
+                    .get_mut("clip_padding")
+                    .and_then(Value::as_object_mut)
+                {
+                    padding.retain(|camera, _| !hidden.contains(camera));
+                }
             }
             "events.wait" => {
                 if let Some(notices) = answer.get_mut("notices").and_then(Value::as_array_mut) {
@@ -526,6 +537,11 @@ impl RemoteConfig {
                         trim_event_for_zones(event, params.get("zones"));
                     }
                 }
+                let padding = {
+                    let state = self.state.read().await;
+                    clip_padding(&state.config.cameras, &answer, params)
+                };
+                answer.set("clip_padding", Value::Object(padding));
                 answer.set("boot", cursor.at("boot").clone());
                 answer.set("seq", cursor.at("seq").clone());
                 bound_event_list(&mut answer);
@@ -1291,6 +1307,46 @@ const MAX_LISTED_ZONES: usize = 8;
 /// Leave room for the signed reply head, encryption and base64 expansion
 /// within the existing 256 KiB relay limit.
 const EVENT_REPLY_BYTES: usize = 180_000;
+
+/// The event clip padding (`{before_s, after_s}`, the camera's recording
+/// settings) of each camera an `events.list` answer lists an event of, or its
+/// request names (`camera_ids`): an event's clip runs from `before_s` before
+/// its start to `after_s` after its end. Cameras the recorder does not have
+/// are left out (the portal then uses the defaults, 10 s and 15 s).
+fn clip_padding(
+    cameras: &[nw_core::camera::CameraConfig],
+    answer: &Value,
+    request: &Map<String, Value>,
+) -> Map<String, Value> {
+    let listed = answer
+        .at("events")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|event| event.at("camera_id").as_str());
+    let named = request
+        .get("camera_ids")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    let mut padding = Map::new();
+    for id in listed.chain(named) {
+        if padding.contains_key(id) {
+            continue;
+        }
+        if let Some(camera) = cameras.iter().find(|camera| camera.id == id) {
+            padding.insert(
+                id.to_owned(),
+                json!({
+                    "before_s": camera.recording.event_pre_sec,
+                    "after_s": camera.recording.event_post_sec,
+                }),
+            );
+        }
+    }
+    padding
+}
 
 /// Bulk history stays small; analysis metadata (the box, zone names) is
 /// fetched for a selection only.
@@ -2383,6 +2439,13 @@ mod tests {
         *served.write().unwrap() = Some([first].into_iter().collect());
         let listed = remote.as_owner("events.list", &json!({})).await.unwrap();
         assert_eq!(ids(&listed), [shown.id]);
+        // Nor is the clip padding of a camera past the plan, even one asked for.
+        let named = remote
+            .as_owner("events.list", &json!({"camera_ids": ["late", "first"]}))
+            .await
+            .unwrap();
+        assert!(named["clip_padding"].get("late").is_none(), "{named}");
+        assert!(named["clip_padding"].get("first").is_some(), "{named}");
         let activity = remote
             .as_owner("events.activity", &json!({}))
             .await
@@ -2409,6 +2472,67 @@ mod tests {
         let sources = remote.as_owner("events.sources", &json!({})).await.unwrap();
         assert!(sources["cameras"].get("late").is_none());
         assert!(sources["cameras"].get("first").is_some());
+        done(&state, &path).await;
+    }
+
+    /// Each camera an event list shows, or its request names, comes with its
+    /// event clip padding; a camera with defaults says so; one the recorder
+    /// does not have is left out.
+    #[tokio::test]
+    async fn event_lists_carry_each_cameras_clip_padding() {
+        use crate::events::NewEvent;
+        use nw_core::camera::CameraConfig;
+        use nw_core::event::{EventKind, EventSource};
+        let (remote, state, path) = remote("portal-padding");
+        {
+            let mut state = state.write().await;
+            for (id, padding) in [
+                ("gate", Some((3, 40))),
+                ("yard", None),
+                ("quiet", Some((0, 0))),
+            ] {
+                let mut camera = CameraConfig::new(id, format!("rtsp://cam.invalid/{id}"));
+                camera.id = id.into();
+                if let Some((before, after)) = padding {
+                    camera.recording.event_pre_sec = before;
+                    camera.recording.event_post_sec = after;
+                }
+                state.config.cameras.push(camera);
+            }
+        }
+        let hub = Arc::clone(&state.read().await.events);
+        for camera in ["gate", "yard", "gone"] {
+            hub.instant(
+                NewEvent::new(Some(camera.into()), EventKind::Motion, EventSource::Onvif),
+                5,
+            );
+        }
+        let listed = remote
+            .execute_from_portal("events.list", &json!({}), &actor(DeviceRole::Viewer))
+            .await
+            .unwrap();
+        assert_eq!(listed["events"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            listed["clip_padding"],
+            json!({
+                "gate": {"before_s": 3, "after_s": 40},
+                "yard": {"before_s": 10, "after_s": 15},
+            })
+        );
+        // A camera asked for by name, with no events in the answer.
+        let named = remote
+            .execute_from_portal(
+                "events.list",
+                &json!({"camera_ids": ["quiet"], "limit": 1}),
+                &actor(DeviceRole::Viewer),
+            )
+            .await
+            .unwrap();
+        assert_eq!(named["events"], json!([]));
+        assert_eq!(
+            named["clip_padding"],
+            json!({"quiet": {"before_s": 0, "after_s": 0}})
+        );
         done(&state, &path).await;
     }
 

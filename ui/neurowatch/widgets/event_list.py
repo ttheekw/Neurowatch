@@ -49,10 +49,13 @@ from PySide6.QtWidgets import (
 )
 
 from neurowatch.ipc.sync_client import SyncIpcClient
+from neurowatch.models.clip_export import format_length
+from neurowatch.models.event_clips import DEFAULT_POST_SEC, DEFAULT_PRE_SEC, clip_length_ms
 from neurowatch.models.event_images import PictureNote, decode_saved_image, picture_note
 from neurowatch.models.events import (
     ACTIVITY_KINDS,
     EVENT_COLORS,
+    PLAYBACK_KINDS,
     Event,
     clock_text,
     day_key,
@@ -327,6 +330,9 @@ class EventListModel(QAbstractListModel):
         self._rows: list[Event | str] = []
         self._row_of: dict[int, int] = {}
         self._names: dict[str, str] = {}
+        # Each camera's clip padding (before, after) in seconds; None: rows
+        # say nothing of clips (a list that cannot play them).
+        self._padding: dict[str, tuple[int, int]] | None = None
         self._now_ms = int(time.time() * 1000)
 
     # Qt model ---------------------------------------------------------
@@ -375,11 +381,35 @@ class EventListModel(QAbstractListModel):
         text = f"{event.describe(camera)} · {camera} · {clock_text(event.start_ms)}"
         if not full:
             return text
-        extra = [event.topic or "", f"Source: {event.source}" if event.source else ""]
+        clip = self.clip_text(event)
+        extra = [
+            event.topic or "",
+            f"Source: {event.source}" if event.source else "",
+            f"{clip.capitalize()} with its padding" if clip else "",
+        ]
         return "\n".join([text, *filter(None, extra)])
+
+    def clip_text(self, event: Event, now_ms: int | None = None) -> str:
+        """``clip 0:35``: how long the event's padded clip is, or empty."""
+        if self._padding is None or event.kind not in PLAYBACK_KINDS:
+            return ""
+        pre, post = self._padding.get(event.camera_id or "", (DEFAULT_PRE_SEC, DEFAULT_POST_SEC))
+        length = clip_length_ms(
+            event,
+            now_ms=int(time.time() * 1000) if now_ms is None else now_ms,
+            pre_sec=pre,
+            post_sec=post,
+        )
+        return f"clip {format_length(length)}" if length else ""
 
     def set_names(self, names: dict[str, str]) -> None:
         self._names = dict(names)
+        if self._rows:
+            self.dataChanged.emit(self.index(0), self.index(len(self._rows) - 1))
+
+    def set_padding(self, padding: dict[str, tuple[int, int]] | None) -> None:
+        """Each camera's clip padding: rows then show their clip's length."""
+        self._padding = None if padding is None else dict(padding)
         if self._rows:
             self.dataChanged.emit(self.index(0), self.index(len(self._rows) - 1))
 
@@ -780,6 +810,9 @@ class EventDelegate(QStyledItemDelegate):
         lasted = elapsed_text(event)
         if lasted:
             parts.append(f"for {lasted}" if event.going_on else lasted)
+        clip_text = self._model.clip_text(event)
+        if clip_text:
+            parts.append(clip_text)
         sub_width = badge_left - left - 8
         subtitle = QFontMetrics(sub_font).elidedText(
             " · ".join(parts), Qt.TextElideMode.ElideRight, int(max(0, sub_width))
