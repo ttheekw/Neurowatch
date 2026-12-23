@@ -198,6 +198,44 @@ mod audit_config_tests {
 }
 
 #[cfg(test)]
+mod events_config_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn event_pictures_stay_whole_and_unmarked_unless_chosen() {
+        // A config written before the settings existed: as before.
+        let mut old = serde_json::to_value(AppConfig::default()).unwrap();
+        old["events"] = json!({"retention_days": 7, "push_port": 0});
+        let config: AppConfig = serde_json::from_value(old).unwrap();
+        assert!(!config.events.draw_box && !config.events.crop_to_object);
+        assert_eq!(config.events.retention_days, 7);
+        assert!(!EventsConfig::default().draw_box && !EventsConfig::default().crop_to_object);
+        // Written out, so the apps know this recorder has them.
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["events"]["draw_box"], false);
+        assert_eq!(saved["events"]["crop_to_object"], false);
+
+        let next = EventsConfig::changed(
+            &config.events,
+            &json!({"draw_box": true, "crop_to_object": true}),
+        )
+        .unwrap();
+        assert!(next.draw_box && next.crop_to_object);
+        assert_eq!(next.retention_days, 7, "the others stay");
+        let back: EventsConfig =
+            serde_json::from_value(serde_json::to_value(&next).unwrap()).unwrap();
+        assert!(back.draw_box && back.crop_to_object);
+        let off = EventsConfig::changed(&next, &json!({"crop_to_object": false})).unwrap();
+        assert!(off.draw_box && !off.crop_to_object);
+        for bad in [json!({"draw_box": 1}), json!({"crop_to_object": "yes"})] {
+            let error = EventsConfig::changed(&next, &bad).unwrap_err().to_string();
+            assert!(error.contains("true or false"), "{error}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod video_config_tests {
     use super::*;
 
@@ -717,6 +755,15 @@ pub struct EventsConfig {
     /// the cameras for their events instead (pull).
     #[serde(default = "default_push_port")]
     pub push_port: u16,
+    /// Event pictures have the event's box drawn on them (where the box is
+    /// known for that very picture: plugin events). Off: the picture as the
+    /// camera shows it, as before (`crate::events::picture`).
+    #[serde(default)]
+    pub draw_box: bool,
+    /// Event pictures are cropped to the event's object, with a margin
+    /// around it (where its box is known). Off: the whole picture.
+    #[serde(default)]
+    pub crop_to_object: bool,
 }
 
 pub const DEFAULT_PUSH_PORT: u16 = 7681;
@@ -743,6 +790,16 @@ impl EventsConfig {
                 .ok_or_else(|| {
                     anyhow::anyhow!("camera event port must be 0 (off) or 1024 to 65535")
                 })? as u16;
+        }
+        for (key, field) in [
+            ("draw_box", &mut next.draw_box),
+            ("crop_to_object", &mut next.crop_to_object),
+        ] {
+            if let Some(value) = changes.get(key) {
+                *field = value
+                    .as_bool()
+                    .ok_or_else(|| anyhow::anyhow!("{key} must be true or false"))?;
+            }
         }
         Ok(next)
     }
@@ -843,6 +900,8 @@ impl Default for EventsConfig {
         Self {
             retention_days: DEFAULT_EVENT_RETENTION_DAYS,
             push_port: DEFAULT_PUSH_PORT,
+            draw_box: false,
+            crop_to_object: false,
         }
     }
 }

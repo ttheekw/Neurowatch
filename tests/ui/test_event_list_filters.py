@@ -282,3 +282,32 @@ def test_score_rows_say_their_day_and_score(qtbot):
     assert [model.event_at(row).id for row in range(model.rowCount())] == [2, 3, 1]
     model.upsert(_parsed(_event(1, score=0.99)))
     assert [model.event_at(row).id for row in range(model.rowCount())] == [1, 2, 3]
+
+
+def test_an_event_that_moves_by_score_gets_its_new_picture(qtbot, monkeypatch):
+    from neurowatch.widgets.event_list import EventImageLoader
+
+    refreshed: list[int] = []
+    monkeypatch.setattr(
+        EventImageLoader, "refresh", lambda self, event_id: refreshed.append(event_id)
+    )
+    view = _view(qtbot)
+    view._on_sources(SOURCES)
+    _choose(view._sort_filter, "score")
+    view.stop()
+    box = {"thumbnail": "1.jpg", "bbox": [0.1, 0.1, 0.2, 0.2]}
+    view._on_loaded(
+        {"events": [_event(2, score=0.8), _event(1, score=0.5, **box)], "boot": "b", "seq": 1}
+    )
+    assert [event.id for event in view._events] == [2, 1]
+    # A better-scored picture: the event moves up, and its picture is asked for again.
+    better = _event(1, score=0.9, **{**box, "bbox": [0.3, 0.3, 0.2, 0.2]})
+    view.add_notices([{"seq": 2, "type": "update", "event": better}])
+    assert [event.id for event in view._events] == [1, 2]
+    assert refreshed == [1]
+    # The same score with another box: it stays in place, with a new picture.
+    view.add_notices(
+        [{"seq": 3, "type": "update", "event": {**better, "bbox": [0.5, 0.5, 0.2, 0.2]}}]
+    )
+    assert [event.id for event in view._events] == [1, 2]
+    assert refreshed == [1, 1]

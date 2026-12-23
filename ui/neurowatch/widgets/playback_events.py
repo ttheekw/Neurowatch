@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from neurowatch.models.event_images import picture_replaced
 from neurowatch.models.events import EVENT_LABELS, PLAYBACK_KINDS, Event
 from neurowatch.theme import active_colors, set_button_variant, set_label_role
 from neurowatch.widgets.event_list import EventImageLoader, EventListView
@@ -155,6 +156,10 @@ class PlaybackEventsPane(QWidget):
         self._render()
 
     def update_event(self, event: Event) -> None:
+        old = self._events.get(event.id)
+        if old is not None and picture_replaced(old, event):
+            # Shown again when the list redraws (the preview asks anew).
+            self._images.refresh(event.id)
         self._events[event.id] = event
         self._live_dirty = True
         if self.isVisible() and not self._live_refresh.isActive():

@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from neurowatch.models.event_images import PictureNote, box_on_picture
 from neurowatch.models.events import (
     ACTIVITY_KINDS,
     Event,
@@ -52,7 +53,8 @@ SOURCE_LABELS = {
 
 
 class _Picture(QWidget):
-    """The saved picture at 16:9, with the changed area outlined."""
+    """The saved picture at 16:9, with the changed area outlined (unless the
+    recorder drew it on the picture already)."""
 
     retry_requested = Signal()
 
@@ -63,6 +65,7 @@ class _Picture(QWidget):
         self.setMinimumHeight(90)
         self._pixmap: QPixmap | None = None
         self._event: Event | None = None
+        self._note: PictureNote | None = None
         self._message = ""
         self._can_retry = False
 
@@ -75,8 +78,15 @@ class _Picture(QWidget):
     def sizeHint(self) -> QSize:
         return QSize(320, 180)
 
-    def show_picture(self, event: Event | None, pixmap: QPixmap | None, message: str = "") -> None:
+    def show_picture(
+        self,
+        event: Event | None,
+        pixmap: QPixmap | None,
+        message: str = "",
+        note: PictureNote | None = None,
+    ) -> None:
         self._event, self._pixmap, self._message = event, pixmap, message
+        self._note = note
         self._can_retry = message.startswith("Picture unavailable")
         self.setCursor(
             Qt.CursorShape.PointingHandCursor if self._can_retry else Qt.CursorShape.ArrowCursor
@@ -87,6 +97,14 @@ class _Picture(QWidget):
     @property
     def message(self) -> str:
         return self._message
+
+    def outlined_box(self) -> tuple[float, float, float, float] | None:
+        """Where the event's box is outlined on the picture (normalised to
+        it), or None when it is not."""
+        if self._event is None or self._pixmap is None or self._pixmap.isNull():
+            return None
+        size = (self._pixmap.width(), self._pixmap.height())
+        return box_on_picture(self._event.bbox, self._note, size)
 
     def mousePressEvent(self, event: object) -> None:
         if self._can_retry:
@@ -115,8 +133,9 @@ class _Picture(QWidget):
                 size.height(),
             )
             painter.drawPixmap(target, self._pixmap, QRectF(self._pixmap.rect()))
-            if self._event is not None and self._event.bbox is not None:
-                x, y, w, h = self._event.bbox
+            outlined = self.outlined_box()
+            if self._event is not None and outlined is not None:
+                x, y, w, h = outlined
                 box = QRectF(
                     target.left() + x * target.width(),
                     target.top() + y * target.height(),
@@ -336,7 +355,6 @@ class EventPreview(QWidget):
         self._zone_names = dict(names)
 
     def set_event(self, event: Event | None, camera_name: str = "Recorder") -> None:
-        previous = self.event_id
         self._event, self._camera = event, camera_name
         if event is None:
             self._stack.setCurrentIndex(0)
@@ -373,8 +391,9 @@ class EventPreview(QWidget):
             not self._compact and not event.acknowledged and event.kind in ACTIVITY_KINDS
         )
         self._bookmark_actions.setVisible(not self._compact and event.kind == "bookmark")
-        if previous != event.id or self._picture.message:
-            self._show_picture()
+        # Also for the same event: its box, or its picture, may have changed
+        # (a cached picture is not asked for again).
+        self._show_picture()
 
     def _set_facts(self, event: Event) -> None:
         for widget in self._fact_widgets:
@@ -435,8 +454,9 @@ class EventPreview(QWidget):
             )
             return
         pixmap = self._loader.image(event.id, request=self.isVisible())
+        note = self._loader.note(event.id)
         if pixmap is not None:
-            self._picture.show_picture(event, pixmap)
+            self._picture.show_picture(event, pixmap, note=note)
             return
         state = self._loader.state(event.id)
         if state == EventImageLoader.MISSING:
@@ -446,7 +466,7 @@ class EventPreview(QWidget):
         else:
             # Meanwhile, the row's small picture when there is one.
             thumb = self._loader.thumbnail(event.id, request=False)
-            self._picture.show_picture(event, thumb, "" if thumb else "Loading picture…")
+            self._picture.show_picture(event, thumb, "" if thumb else "Loading picture…", note=note)
 
     def _picture_ready(self, event_id: int) -> None:
         if event_id == self.event_id:

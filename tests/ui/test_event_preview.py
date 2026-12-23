@@ -297,3 +297,145 @@ def test_model_groups_days_and_updates_rows_in_place(qtbot):
     assert inserted == [(1, 1)] and model.row_of(3) == 1 and model.row_of(2) == 2
     model.remove(1)
     assert model.rowCount() == 3  # yesterday's heading went with its only event
+
+
+# ── What a saved picture shows (the recorder's note) ──────────────────────
+
+
+def _with_note(jpeg: bytes, text: str) -> bytes:
+    """``jpeg`` with ``text`` as a comment after its start, as the recorder
+    writes it."""
+    body = text.encode()
+    return jpeg[:2] + b"\xff\xfe" + (len(body) + 2).to_bytes(2, "big") + body + jpeg[2:]
+
+
+def test_the_recorders_note_says_what_a_saved_picture_shows():
+    from neurowatch.models.event_images import PictureNote, parse_note, picture_note
+
+    note = parse_note(
+        "NeuroWatch event picture; aspect=1.3333; region=0.1000,0.2000,0.3000,0.4000; box=drawn"
+    )
+    assert note is not None
+    assert note.aspect is not None and abs(note.aspect - 4 / 3) < 1e-3
+    assert note.region == (0.1, 0.2, 0.3, 0.4) and note.boxed
+    assert parse_note("NeuroWatch event picture") == PictureNote()
+    assert parse_note("Made elsewhere; box=drawn") is None
+    odd = parse_note("NeuroWatch event picture; aspect=-1; region=0.9,0.9,0.5,0.5; box=no; x")
+    assert odd == PictureNote(), "unusable parts are left out"
+
+    jpeg = _jpeg(64, 36)
+    assert picture_note(jpeg) is None, "a picture saved before: no note"
+    noted = _with_note(jpeg, "NeuroWatch event picture; aspect=1.7778; box=drawn")
+    assert picture_note(noted) == PictureNote(aspect=1.7778, boxed=True)
+    assert picture_note(_with_note(jpeg, "a camera's own comment")) is None
+    assert picture_note(b"not a jpeg") is None
+    assert picture_note(b"\xff\xd8\xff\xfe\x00") is None, "cut short"
+
+
+def test_the_event_box_is_placed_on_the_picture_as_it_was_saved():
+    from neurowatch.models.event_images import PictureNote, box_on_picture
+
+    size = (640, 360)
+    bbox = (0.25, 0.25, 0.5, 0.5)
+
+    def close(found, expected):
+        assert found is not None
+        assert all(abs(a - b) < 1e-6 for a, b in zip(found, expected, strict=True)), found
+
+    # No note (an older recorder) or a 16:9 camera: the box as it is.
+    close(box_on_picture(bbox, None, size), bbox)
+    close(box_on_picture(bbox, PictureNote(aspect=16 / 9), size), bbox)
+    # A 4:3 camera sits between bars: the box is within the middle 3/4.
+    close(
+        box_on_picture(bbox, PictureNote(aspect=4 / 3), size),
+        (0.125 + 0.25 * 0.75, 0.25, 0.5 * 0.75, 0.5),
+    )
+    # Cropped to the object: the box in the cropped part.
+    cropped = PictureNote(aspect=16 / 9, region=(0.2, 0.2, 0.6, 0.6))
+    close(box_on_picture(bbox, cropped, size), (0.05 / 0.6, 0.05 / 0.6, 0.5 / 0.6, 0.5 / 0.6))
+    # Drawn on the picture already, outside the crop, or no box: none.
+    assert box_on_picture(bbox, PictureNote(aspect=16 / 9, boxed=True), size) is None
+    assert box_on_picture((0.0, 0.0, 0.1, 0.1), cropped, size) is None
+    assert box_on_picture(None, None, size) is None
+    assert box_on_picture(bbox, None, (0, 0)) is None
+
+
+def test_a_picture_with_its_box_drawn_is_not_outlined_again(qtbot, monkeypatch):
+    from neurowatch.models.events import Event
+    from neurowatch.widgets.event_list import EventImageLoader
+    from neurowatch.widgets.event_preview import EventPreview
+
+    workers = _FakeWorkers(monkeypatch)
+    preview = EventPreview(EventImageLoader(None))
+    qtbot.addWidget(preview)
+    preview.show()
+    event = Event(4, "object", "cam", 5000, None, bbox=(0.25, 0.25, 0.5, 0.5), has_image=True)
+    preview.set_event(event, "Gate")
+    workers.answer(_with_note(_jpeg(640, 360), "NeuroWatch event picture; box=drawn"))
+    assert preview.picture_message == ""
+    assert preview._picture.outlined_box() is None
+    # Cropped, without the box drawn: outlined where it is in the crop.
+    preview.set_event(Event(5, "object", "cam", 5000, None, bbox=event.bbox, has_image=True))
+    workers.answer(
+        _with_note(_jpeg(640, 360), "NeuroWatch event picture; aspect=1.7778; region=0,0,0.5,0.5")
+    )
+    outlined = preview._picture.outlined_box()
+    assert outlined is not None
+    assert [round(v, 3) for v in outlined] == [0.5, 0.5, 0.5, 0.5]
+    # A picture saved before: the box over the whole picture, as always.
+    preview.set_event(Event(6, "object", "cam", 5000, None, bbox=event.bbox, has_image=True))
+    workers.answer(_jpeg(640, 360))
+    assert preview._picture.outlined_box() == event.bbox
+
+
+def test_a_replaced_picture_stays_shown_until_the_new_one_comes(qtbot, monkeypatch):
+    from neurowatch.models.event_images import picture_replaced
+    from neurowatch.models.events import Event
+    from neurowatch.widgets.event_list import EventImageLoader
+    from neurowatch.widgets.event_preview import EventPreview
+
+    workers = _FakeWorkers(monkeypatch)
+    loader = EventImageLoader(None)
+    preview = EventPreview(loader)
+    qtbot.addWidget(preview)
+    preview.show()
+    first = Event(7, "object", "cam", 5000, None, bbox=(0.1, 0.1, 0.2, 0.2), has_image=True)
+    preview.set_event(first, "Gate")
+    workers.answer(_jpeg(320, 180))
+    old = loader.image(7, request=False)
+    assert old is not None and len(workers.made) == 1
+    # The same event again, unchanged: nothing asked for.
+    preview.set_event(first, "Gate")
+    assert len(workers.made) == 1
+    # A better picture with its own box: asked for once, the old one shown meanwhile.
+    better = Event(7, "object", "cam", 5000, None, bbox=(0.5, 0.5, 0.2, 0.2), has_image=True)
+    assert picture_replaced(first, better)
+    loader.refresh(7)
+    preview.set_event(better, "Gate")
+    assert len(workers.made) == 2 and workers.made[-1].event_id == 7
+    assert preview.picture_message == "" and loader.image(7, request=False) is old
+    outlined = preview._picture.outlined_box()
+    assert outlined is not None
+    assert [round(v, 6) for v in outlined] == list(better.bbox), "the new box, at once"
+    workers.answer(_jpeg(640, 360))
+    new = loader.image(7, request=False)
+    assert new is not None and new.width() == 640
+    preview.set_event(better, "Gate")
+    assert len(workers.made) == 2, "not asked for again"
+
+
+def test_only_changes_that_may_bring_another_picture_ask_for_it_again():
+    from dataclasses import replace
+
+    from neurowatch.models.event_images import picture_replaced
+    from neurowatch.models.events import Event
+
+    event = Event(8, "object", "cam", 5000, None, bbox=(0.1, 0.1, 0.2, 0.2), has_image=True)
+    assert not picture_replaced(event, replace(event, score=0.9))
+    assert not picture_replaced(event, replace(event, acknowledged=True))
+    assert picture_replaced(event, replace(event, bbox=(0.2, 0.1, 0.2, 0.2)))
+    assert picture_replaced(event, replace(event, end_ms=9000)), "its last picture"
+    assert picture_replaced(replace(event, has_image=False), event), "its first picture"
+    assert not picture_replaced(event, replace(event, has_image=False, end_ms=9000))
+    ended = replace(event, end_ms=9000)
+    assert not picture_replaced(ended, replace(ended, acknowledged=True))

@@ -12,6 +12,7 @@
 //! last-seen time on the next start.
 
 pub mod health;
+pub mod picture;
 pub mod store;
 
 use std::collections::{HashMap, VecDeque};
@@ -33,6 +34,8 @@ const MAX_PICTURE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 const PICTURE_SPAN: i64 = 2000;
 /// Longest `events.wait` holds a request open.
 pub const MAX_WAIT: Duration = Duration::from_secs(25);
+/// Events whose best-scored picture is remembered; the oldest go first.
+const MAX_SCORED: usize = 512;
 
 /// Event pictures: `<local data dir>/neurowatch/events`.
 pub fn events_dir() -> std::path::PathBuf {
@@ -244,6 +247,19 @@ impl NewEvent {
     }
 }
 
+/// The picture with an event's highest score so far, as its producer
+/// reported it (a plugin's `event.start` or `event.update` naming the frame
+/// it measured): the event's picture is taken near it ([`crate::snapshot`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScoredPicture {
+    /// The picture's time, µs since the Unix epoch (the clock of
+    /// `frames::Identity::time_us`).
+    pub time_us: i64,
+    pub score: f32,
+    /// The producer's own box on that picture, if it gave one.
+    pub bbox: Option<[f32; 4]>,
+}
+
 /// `events.wait`'s answer: notices after the client's cursor, or `reset`
 /// when the cursor is from another backend run or too old to continue.
 #[derive(Debug, Clone, PartialEq)]
@@ -266,6 +282,9 @@ struct Inner {
     seq: u64,
     recent: VecDeque<EventNotice>,
     open: HashMap<i64, EventRecord>,
+    /// Kept a little past the event's end (bounded by [`MAX_SCORED`]): its
+    /// picture may still be taken just after.
+    scored: HashMap<i64, ScoredPicture>,
 }
 
 pub struct EventHub {
@@ -309,6 +328,7 @@ impl EventHub {
                 seq: 0,
                 recent: VecDeque::new(),
                 open: HashMap::new(),
+                scored: HashMap::new(),
             }),
             latest: watch::channel(0).0,
             notices: broadcast::channel(RECENT_NOTICES).0,
@@ -410,6 +430,41 @@ impl EventHub {
         self.write(Write::Update(record.clone(), now_ms()));
         self.notify(EventPhase::Update, record.clone());
         Some(record)
+    }
+
+    /// Note that open event `id` scored `picture.score` on the picture of
+    /// `picture.time_us`. Only a higher score than every earlier one (a
+    /// tie keeps the earlier picture) is kept; `true` when this one is.
+    /// Nothing for an event that is not open or a score that is not finite.
+    pub fn note_scored_picture(&self, id: i64, picture: ScoredPicture) -> bool {
+        if !picture.score.is_finite() {
+            return false;
+        }
+        let mut inner = self.lock();
+        if !inner.open.contains_key(&id) {
+            return false;
+        }
+        if inner
+            .scored
+            .get(&id)
+            .is_some_and(|best| best.score >= picture.score)
+        {
+            return false;
+        }
+        inner.scored.insert(id, picture);
+        while inner.scored.len() > MAX_SCORED {
+            let Some(oldest) = inner.scored.keys().min().copied() else {
+                break;
+            };
+            inner.scored.remove(&oldest);
+        }
+        true
+    }
+
+    /// The best-scored picture noted for event `id`
+    /// ([`Self::note_scored_picture`]), also shortly after the event ended.
+    pub fn scored_picture(&self, id: i64) -> Option<ScoredPicture> {
+        self.lock().scored.get(&id).copied()
     }
 
     /// Tell clients about a stored event changed outside the hub (a
@@ -696,6 +751,48 @@ mod tests {
         assert_eq!(stored.end_ms, Some(1_000));
         let open = store::get(&conn, second.id).unwrap().expect("stored");
         assert_eq!(open.end_ms, None);
+    }
+
+    #[test]
+    fn the_best_scored_picture_of_an_open_event_is_kept() {
+        let (hub, _db) = hub();
+        let event = hub.start_at(motion("a"), 1_000);
+        let at = |time_us: i64, score: f32| ScoredPicture {
+            time_us,
+            score,
+            bbox: None,
+        };
+        assert_eq!(hub.scored_picture(event.id), None);
+        assert!(hub.note_scored_picture(event.id, at(1_000_000, 0.5)));
+        assert!(
+            !hub.note_scored_picture(event.id, at(2_000_000, 0.5)),
+            "a tie keeps the earlier picture"
+        );
+        assert!(!hub.note_scored_picture(event.id, at(3_000_000, 0.4)));
+        assert!(!hub.note_scored_picture(event.id, at(3_000_000, f32::NAN)));
+        assert!(hub.note_scored_picture(event.id, at(4_000_000, 0.9)));
+        assert_eq!(hub.scored_picture(event.id), Some(at(4_000_000, 0.9)));
+        hub.end(event.id);
+        assert_eq!(
+            hub.scored_picture(event.id),
+            Some(at(4_000_000, 0.9)),
+            "still known just after the end, for its picture"
+        );
+        assert!(
+            !hub.note_scored_picture(event.id, at(5_000_000, 1.0)),
+            "an ended event takes no more"
+        );
+        assert!(!hub.note_scored_picture(999, at(1, 1.0)), "unknown event");
+        // Bounded: the oldest events' go first.
+        let events: Vec<i64> = (0..MAX_SCORED + 5)
+            .map(|_| hub.start_at(motion("b"), 2_000).id)
+            .collect();
+        for id in &events {
+            assert!(hub.note_scored_picture(*id, at(1, 0.5)));
+        }
+        assert_eq!(hub.scored_picture(event.id), None);
+        assert!(hub.scored_picture(events[4]).is_none());
+        assert!(hub.scored_picture(events[5]).is_some());
     }
 
     #[test]

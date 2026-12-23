@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 
 from neurowatch.ipc.sync_client import SyncIpcClient
 from neurowatch.models.camera import CameraConfig
+from neurowatch.models.event_images import picture_replaced
 from neurowatch.models.event_sources import EventSources
 from neurowatch.models.events import (
     Event,
@@ -939,6 +940,9 @@ class EventsView(QWidget):
                     changed = True
                 continue
             changed = True
+            if index is not None and picture_replaced(self._events[index], event):
+                # The preview and the row ask for it again.
+                self._images.refresh(event.id)
             if index is not None and self._order_key(self._events[index]) == self._order_key(event):
                 self._events[index] = event
             else:

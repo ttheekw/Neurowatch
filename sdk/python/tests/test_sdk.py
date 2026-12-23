@@ -90,6 +90,21 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response["error"]["data"]["code"], "LICENSE_REQUIRED")
         self.assertNotIn(b"private-token", writer.getvalue())
 
+    async def test_an_event_update_names_the_frame_its_score_is_from(self):
+        writer = io.BytesIO()
+        session = Session(Plugin(), io.BytesIO(), writer)
+        await session.event_update(1, 2, score=0.9, bbox=(0.1, 0.2, 0.3, 0.4), seq=77)
+        await session.event_update(1, 2, alert=True)
+        stream = io.BytesIO(writer.getvalue())
+        first, second = read_frame(stream), read_frame(stream)
+        self.assertEqual(first["method"], "event.update")
+        self.assertEqual(
+            first["params"],
+            {"binding": 1, "event": 2, "score": 0.9, "seq": 77, "bbox": [0.1, 0.2, 0.3, 0.4]},
+        )
+        # Nothing it was not given: an older recorder reads it as before.
+        self.assertEqual(second["params"], {"binding": 1, "event": 2, "alert": True})
+
 
 if __name__ == "__main__":
     unittest.main()

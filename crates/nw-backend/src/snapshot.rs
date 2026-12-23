@@ -18,6 +18,25 @@ const KEYFRAME_WAIT: Duration = Duration::from_secs(4);
 const DRAWING_DELAY_US: i64 = 800_000;
 const MAX_KEYFRAME_BYTES: usize = 8 * 1024 * 1024;
 const TAIL: &str = "videoconvert ! videoscale name=snapshot_scale ! video/x-raw,width=640,height=360,pixel-aspect-ratio=1/1 ! jpegenc quality=75 snapshot=true ! appsink name=snapshot_sink max-buffers=1 drop=true sync=false";
+/// A decoded picture kept as it is, in square pixels and at most 1920 × 1080
+/// (the shape kept), for an event picture to be drawn on or cropped
+/// ([`crate::events::picture`]).
+const FRAME_TAIL: &str = "videoconvert ! videoscale ! video/x-raw,format=RGB,pixel-aspect-ratio=1/1,width=[16,1920],height=[16,1080] ! appsink name=snapshot_sink max-buffers=1 drop=true sync=false";
+/// A better picture of an event (its highest score) is taken from a keyframe
+/// at most this long before the scored picture…
+const BEST_BEFORE_US: i64 = 1_000_000;
+/// …or this long after it; later, the moment has passed.
+const BEST_AFTER_US: i64 = 2_500_000;
+/// A better picture must score at least this much more than the last one.
+const BEST_GAIN: f32 = 0.05;
+/// At most this many better pictures for one event, at most one per
+/// [`BEST_GAP`].
+const MAX_RETAKES: u8 = 6;
+const BEST_GAP: Duration = Duration::from_secs(2);
+/// How often waiting better pictures are looked at.
+const BEST_TICK: Duration = Duration::from_millis(500);
+/// Events followed for a better picture at once.
+const MAX_FOLLOWED: usize = 128;
 
 /// A snapshot: a 640 × 360 JPEG, and the shape (width / height, as shown)
 /// of the camera's picture in it. A picture of another shape is centred
@@ -26,6 +45,59 @@ const TAIL: &str = "videoconvert ! videoscale name=snapshot_scale ! video/x-raw,
 pub struct Picture {
     pub jpeg: Vec<u8>,
     pub aspect: Option<f64>,
+}
+
+/// What a snapshot decodes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Output {
+    /// A finished [`Picture`] (`TAIL`).
+    Jpeg,
+    /// The decoded picture itself (`FRAME_TAIL`).
+    Frame,
+}
+
+impl Output {
+    fn tail(self) -> &'static str {
+        match self {
+            Self::Jpeg => TAIL,
+            Self::Frame => FRAME_TAIL,
+        }
+    }
+}
+
+/// A decoded snapshot: a finished JPEG, or the picture to make one from.
+#[derive(Debug)]
+pub enum Decoded {
+    Jpeg(Picture),
+    Frame(image::RgbImage),
+}
+
+impl Decoded {
+    /// The event picture to save, and what it shows: a finished JPEG as it
+    /// is (its note added), a frame made as `style` says with `rect` (the
+    /// object's box on this very picture). A frame that cannot be made so
+    /// is saved whole.
+    pub fn event_picture(
+        self,
+        rect: Option<[f32; 4]>,
+        style: crate::events::picture::Style,
+    ) -> Result<(Vec<u8>, crate::events::picture::Note), String> {
+        use crate::events::picture;
+        match self {
+            Self::Jpeg(made) => {
+                let note = picture::Note {
+                    aspect: made.aspect,
+                    ..picture::Note::default()
+                };
+                Ok((picture::with_note(made.jpeg, &note, MAX_JPEG_BYTES), note))
+            }
+            Self::Frame(frame) => {
+                picture::render(&frame, rect, style, MAX_JPEG_BYTES).or_else(|_| {
+                    picture::render(&frame, None, picture::Style::default(), MAX_JPEG_BYTES)
+                })
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -154,25 +226,75 @@ impl SnapshotService {
         camera: nw_core::camera::CameraConfig,
         shared: bool,
     ) -> Result<Picture, String> {
-        self.capture_inner(camera, shared, None)
-            .await
-            .map(|(picture, _)| picture)
+        match self
+            .capture_inner(camera, shared, None, Output::Jpeg)
+            .await?
+        {
+            (Decoded::Jpeg(picture), _) => Ok(picture),
+            (Decoded::Frame(_), _) => Err("Snapshot picture missing".into()),
+        }
     }
 
-    /// A picture of the first keyframe whose time is at or after `min_us`
-    /// (µs since the Unix epoch, the picture clock of plugin drawings), with
-    /// that time; waits a few seconds for it on an open stream. Without one
-    /// in time (or without an open stream) it gives what [`Self::capture`]
-    /// gives, with no time.
-    pub async fn capture_since(
+    /// An event's picture: with `since_us`, of the first keyframe whose
+    /// time is at or after it (µs since the Unix epoch, the picture clock of
+    /// plugin drawings), with that time; it waits a few seconds for one on an
+    /// open stream. Without one in time (or without an open stream, or
+    /// without `since_us`) it gives what [`Self::capture`] gives, with no
+    /// time. Decoded to `output`.
+    pub async fn capture_event(
         &self,
         camera: nw_core::camera::CameraConfig,
-        min_us: i64,
-    ) -> Result<(Vec<u8>, Option<i64>), String> {
+        since_us: Option<i64>,
+        output: Output,
+    ) -> Result<(Decoded, Option<i64>), String> {
         let shared = shared_capture(&self.streams, &camera)?;
-        self.capture_inner(camera, shared, Some(min_us))
-            .await
-            .map(|(picture, time)| (picture.jpeg, time))
+        self.capture_inner(camera, shared, since_us, output).await
+    }
+
+    /// A picture of the first keyframe of an open stream of `camera` whose
+    /// time is from `from_us` to `until_us`, with that time; `Ok(None)` when
+    /// there is none (the stream is not open, or no keyframe came in time).
+    /// Never opens a connection, never another picture: the better picture
+    /// of an event, near its best-scored moment.
+    pub async fn capture_between(
+        &self,
+        camera: nw_core::camera::CameraConfig,
+        from_us: i64,
+        until_us: i64,
+        output: Output,
+    ) -> Result<Option<(Decoded, i64)>, String> {
+        if !shared_capture(&self.streams, &camera)? {
+            return Ok(None);
+        }
+        let wait = until_us.saturating_sub(crate::events::now_ms().saturating_mul(1000));
+        if wait <= 0 {
+            return Ok(None);
+        }
+        let permit = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "Snapshot workers are busy; try again".to_owned())?;
+        let streams = Arc::clone(&self.streams);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let wait = Duration::from_micros(wait as u64).min(KEYFRAME_WAIT);
+            let Some((caps, buffer, time_us)) = streams.keyframe_since(&camera, from_us, wait)
+            else {
+                return Ok(None);
+            };
+            if time_us > until_us {
+                return Ok(None);
+            }
+            let picked = Keyframe {
+                caps,
+                buffer,
+                seen: Instant::now(),
+            };
+            decode_keyframe(&picked, output).map(|decoded| Some((decoded, time_us)))
+        })
+        .await
+        .map_err(|_| "Snapshot worker stopped".to_owned())?
     }
 
     async fn capture_inner(
@@ -180,7 +302,8 @@ impl SnapshotService {
         camera: nw_core::camera::CameraConfig,
         shared: bool,
         since_us: Option<i64>,
-    ) -> Result<(Picture, Option<i64>), String> {
+        output: Output,
+    ) -> Result<(Decoded, Option<i64>), String> {
         let permit = self
             .slots
             .clone()
@@ -199,23 +322,24 @@ impl SnapshotService {
                         buffer,
                         seen: Instant::now(),
                     };
-                    if let Ok(picture) = decode_keyframe(&picked) {
+                    if let Ok(picture) = decode_keyframe(&picked, output) {
                         return Ok((picture, Some(time_us)));
                     }
                 }
             }
             if let Some(frame) = frame {
-                if let Ok(picture) = decode_keyframe(&frame) {
+                if let Ok(picture) = decode_keyframe(&frame, output) {
                     return Ok((picture, None));
                 }
             }
             if shared {
-                return decode_keyframe(&shared_keyframe(&streams, &camera)?)
+                return decode_keyframe(&shared_keyframe(&streams, &camera)?, output)
                     .map(|picture| (picture, None));
             }
-            let pipeline = crate::pipeline::builder::build(&stream_snapshot_pipeline(&camera))
-                .map_err(|_| "The snapshot stream could not be opened".to_owned())?;
-            take_picture(&pipeline).map(|picture| (picture, None))
+            let pipeline =
+                crate::pipeline::builder::build(&stream_snapshot_pipeline(&camera, output))
+                    .map_err(|_| "The snapshot stream could not be opened".to_owned())?;
+            take_output(&pipeline, output).map(|picture| (picture, None))
         })
         .await
         .map_err(|_| "Snapshot worker stopped".to_owned())?
@@ -262,7 +386,7 @@ fn shared_keyframe(
 /// keyframes would otherwise decode to a grey smear (`avdec_*` outputs
 /// pictures whose reference frames it never saw): only keyframes reach the
 /// decoder, so the first picture is a whole one.
-fn stream_snapshot_pipeline(camera: &nw_core::camera::CameraConfig) -> String {
+fn stream_snapshot_pipeline(camera: &nw_core::camera::CameraConfig, output: Output) -> String {
     let source = crate::pipeline::builder::select_pipeline(
         camera,
         crate::pipeline::hwaccel::HwAccelKind::Software,
@@ -277,7 +401,7 @@ fn stream_snapshot_pipeline(camera: &nw_core::camera::CameraConfig) -> String {
             "application/x-rtp,media=video ! parsebin ! \
              identity drop-buffer-flags=delta-unit silent=true ! decodebin",
         );
-    format!("{prefix}{TAIL}")
+    format!("{prefix}{}", output.tail())
 }
 
 /// Keep the cloud's keyframes (thumbnails) and local snapshots independent, with no decoder
@@ -301,9 +425,10 @@ impl KeyframeSink for KeyframeFanout {
     }
 }
 
-fn decode_keyframe(frame: &Keyframe) -> Result<Picture, String> {
+fn decode_keyframe(frame: &Keyframe, output: Output) -> Result<Decoded, String> {
     let pipeline = crate::pipeline::builder::build(&format!(
-        "appsrc name=snapshot_source format=time ! decodebin ! {TAIL}"
+        "appsrc name=snapshot_source format=time ! decodebin ! {}",
+        output.tail()
     ))
     .map_err(|_| "Snapshot decoder unavailable".to_owned())?;
     let _guard = StopPipeline(pipeline.clone());
@@ -322,7 +447,64 @@ fn decode_keyframe(frame: &Keyframe) -> Result<Picture, String> {
     source
         .end_of_stream()
         .map_err(|_| "Snapshot input failed")?;
-    take_picture(&pipeline)
+    take_output(&pipeline, output)
+}
+
+fn take_output(pipeline: &gstreamer::Pipeline, output: Output) -> Result<Decoded, String> {
+    match output {
+        Output::Jpeg => take_picture(pipeline).map(Decoded::Jpeg),
+        Output::Frame => take_frame(pipeline).map(Decoded::Frame),
+    }
+}
+
+/// The decoded RGB picture a `FRAME_TAIL` pipeline gives.
+fn take_frame(pipeline: &gstreamer::Pipeline) -> Result<image::RgbImage, String> {
+    use gstreamer_video::prelude::VideoFrameExt;
+    let _guard = StopPipeline(pipeline.clone());
+    let sink = pipeline
+        .by_name("snapshot_sink")
+        .ok_or("Snapshot output missing")?
+        .downcast::<gstreamer_app::AppSink>()
+        .map_err(|_| "Invalid snapshot output")?;
+    crate::pipeline::hwaccel::software_only_in(pipeline.upcast_ref());
+    pipeline
+        .set_state(gstreamer::State::Playing)
+        .map_err(|_| "Snapshot stream failed")?;
+    let sample = sink
+        .try_pull_sample(gstreamer::ClockTime::from_seconds(5))
+        .ok_or("No snapshot picture arrived within five seconds")?;
+    let info = sample
+        .caps()
+        .and_then(|caps| gstreamer_video::VideoInfo::from_caps(caps).ok())
+        .filter(|info| info.format() == gstreamer_video::VideoFormat::Rgb)
+        .ok_or("Snapshot picture unreadable")?;
+    let frame = gstreamer_video::VideoFrame::from_buffer_readable(
+        sample.buffer_owned().ok_or("Snapshot picture missing")?,
+        &info,
+    )
+    .map_err(|_| "Snapshot picture unreadable")?;
+    let (width, height) = (info.width() as usize, info.height() as usize);
+    let stride = frame
+        .plane_stride()
+        .first()
+        .and_then(|stride| usize::try_from(*stride).ok())
+        .ok_or("Snapshot picture unreadable")?;
+    let data = frame
+        .plane_data(0)
+        .map_err(|_| "Snapshot picture unreadable")?;
+    if width == 0
+        || height == 0
+        || stride < width * 3
+        || data.len() < stride * (height - 1) + width * 3
+    {
+        return Err("Snapshot picture unreadable".into());
+    }
+    let mut pixels = Vec::with_capacity(width * height * 3);
+    for row in data.chunks(stride).take(height) {
+        pixels.extend_from_slice(row.get(..width * 3).ok_or("Snapshot picture unreadable")?);
+    }
+    image::RgbImage::from_raw(info.width(), info.height(), pixels)
+        .ok_or_else(|| "Snapshot picture unreadable".to_owned())
 }
 struct StopPipeline(gstreamer::Pipeline);
 impl Drop for StopPipeline {
@@ -398,84 +580,429 @@ pub fn picture_in(root: &std::path::Path, relative: &str) -> Result<PathBuf, Str
     })
 }
 
-/// Only two image requests can be active; event producers never wait for them.
+/// An event followed for its picture by [`run`].
+#[derive(Debug, Clone)]
+struct Followed {
+    event: nw_core::event::EventRecord,
+    /// A picture of it is being made now.
+    busy: bool,
+    /// It has a saved picture.
+    saved: bool,
+    /// The saved picture's own time, when known (a keyframe of an open
+    /// stream).
+    picture_us: Option<i64>,
+    /// The score the saved picture was taken for.
+    score: f32,
+    /// The saved picture has the event's box.
+    boxed: bool,
+    retakes: u8,
+    /// When a picture of it was last asked for or made.
+    last: Instant,
+    /// When it ended.
+    ended: Option<Instant>,
+}
+
+impl Followed {
+    fn new(event: nw_core::event::EventRecord) -> Self {
+        Self {
+            score: event.score.unwrap_or(0.0),
+            event,
+            busy: true,
+            saved: false,
+            picture_us: None,
+            boxed: false,
+            retakes: 0,
+            last: Instant::now(),
+            ended: None,
+        }
+    }
+
+    /// Still worth following: open (a better picture may come), just ended
+    /// (one may still be taken), or a picture of it is being made.
+    fn followed(&self) -> bool {
+        let open = self.ended.is_none() && self.retakes < MAX_RETAKES;
+        let just_ended = self
+            .ended
+            .is_some_and(|ended| ended.elapsed() < Duration::from_micros(BEST_AFTER_US as u64));
+        let making = self.busy && self.last.elapsed() < Duration::from_secs(60);
+        open || just_ended || making
+    }
+}
+
+/// The better-scored picture event `followed` should be taken again for
+/// now, if any: one noted later than its picture, scoring at least
+/// [`BEST_GAIN`] more, while a keyframe near it can still be had, at most
+/// [`MAX_RETAKES`] times and one per [`BEST_GAP`].
+fn better_picture(
+    followed: &Followed,
+    best: Option<crate::events::ScoredPicture>,
+    now_us: i64,
+) -> Option<crate::events::ScoredPicture> {
+    let best = best?;
+    let due = followed.saved
+        && !followed.busy
+        && followed.retakes < MAX_RETAKES
+        && followed.last.elapsed() >= BEST_GAP
+        && best.score >= followed.score + BEST_GAIN
+        && followed.picture_us.is_none_or(|picture| {
+            best.time_us > picture + crate::plugin_host::event_box::TOLERANCE_US
+        })
+        && now_us < best.time_us + BEST_AFTER_US;
+    due.then_some(best)
+}
+
+/// How one picture of an event turned out.
+struct Made {
+    id: i64,
+    /// Saved: its time, the score it was taken for and whether it has the
+    /// event's box. `None`: nothing new was saved.
+    saved: Option<(Option<i64>, f32, bool)>,
+}
+
+/// What making an event's picture needs.
+#[derive(Clone)]
+struct Makers {
+    pictures: Arc<SnapshotService>,
+    hub: Arc<crate::events::EventHub>,
+    db: Arc<std::sync::Mutex<rusqlite::Connection>>,
+    plugins: Arc<crate::plugin_host::PluginHost>,
+    style: crate::events::picture::Style,
+}
+
+impl Makers {
+    fn of(state: &crate::app_state::AppState) -> Self {
+        Self {
+            pictures: Arc::clone(&state.snapshots),
+            hub: Arc::clone(&state.events),
+            db: Arc::clone(&state.db),
+            plugins: Arc::clone(&state.plugins),
+            style: crate::events::picture::Style::of(&state.config.events),
+        }
+    }
+
+    /// The box on the picture of `picture_us` of a plugin's `event`: the
+    /// drawing of that very picture, once the plugin has drawn it.
+    async fn box_on(
+        &self,
+        event: &nw_core::event::EventRecord,
+        picture_us: i64,
+        reference: Option<[f32; 4]>,
+    ) -> Option<[f32; 4]> {
+        let wait = (picture_us + DRAWING_DELAY_US - crate::events::now_ms() * 1000).max(0);
+        tokio::time::sleep(Duration::from_micros(wait as u64)).await;
+        let history = self.plugins.overlays.history.clone()?;
+        let servers = event
+            .topic
+            .as_deref()
+            .map(|topic| {
+                let mut servers = self.plugins.servers_of_manifest(topic);
+                servers.push(topic.to_owned());
+                servers
+            })
+            .unwrap_or_default();
+        let camera_id = event.camera_id.clone()?;
+        let label = event.detail.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::plugin_host::event_box::lookup(
+                &history,
+                &camera_id,
+                &servers,
+                picture_us,
+                label.as_deref(),
+                reference,
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Save `jpeg` as the picture `relative` (whole or not at all).
+    async fn save(relative: &str, jpeg: Vec<u8>) -> bool {
+        let Ok(path) = thumbnail_path(relative) else {
+            return false;
+        };
+        let saved = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let temporary = path.with_extension("jpg.part");
+            std::fs::write(&temporary, jpeg)?;
+            std::fs::rename(temporary, path)
+        })
+        .await;
+        matches!(saved, Ok(Ok(())))
+    }
+
+    /// Give event `id` its picture `relative`, and `rect` as its box when
+    /// there is one: in the hub while it is open, else where it is stored
+    /// (and tell the apps it changed).
+    async fn attach(&self, id: i64, relative: String, rect: Option<[f32; 4]>) {
+        let updated = self.hub.update(id, |event| {
+            event.thumbnail = Some(relative.clone());
+            if rect.is_some() {
+                event.bbox = rect;
+            }
+        });
+        if updated.is_some() {
+            return;
+        }
+        let hub = Arc::clone(&self.hub);
+        let db = Arc::clone(&self.db);
+        let stored = tokio::task::spawn_blocking(move || {
+            hub.flush();
+            let conn = db.lock().ok()?;
+            let _ = conn.execute(
+                "UPDATE events SET thumbnail=?1 WHERE id=?2",
+                rusqlite::params![relative, id],
+            );
+            if let Some(rect) = rect {
+                if let Ok(json) = serde_json::to_string(&rect) {
+                    let _ = conn.execute(
+                        "UPDATE events SET bbox=?1 WHERE id=?2",
+                        rusqlite::params![json, id],
+                    );
+                }
+            }
+            crate::events::store::get(&conn, id).ok().flatten()
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(record) = stored {
+            self.hub.changed(record);
+        }
+    }
+
+    /// The picture of a new event. A plugin's event: the first keyframe at
+    /// or after its start, and its box the drawing of that picture.
+    async fn first(
+        self,
+        camera: nw_core::camera::CameraConfig,
+        event: nw_core::event::EventRecord,
+    ) -> Made {
+        let id = event.id;
+        let nothing = Made { id, saved: None };
+        let from_plugin = event.source == nw_core::event::EventSource::Plugin;
+        // Only a plugin's box is known on the very picture: other events'
+        // pictures are made as always.
+        let output = if from_plugin && !self.style.plain() {
+            Output::Frame
+        } else {
+            Output::Jpeg
+        };
+        let since = from_plugin.then(|| event.start_ms.saturating_mul(1000));
+        let Ok((decoded, picture_us)) = self.pictures.capture_event(camera, since, output).await
+        else {
+            return nothing;
+        };
+        // A finished JPEG is saved at once (a plugin's box is matched after).
+        let (decoded, early) = match decoded {
+            Decoded::Jpeg(_) => {
+                let Ok((jpeg, _)) = decoded.event_picture(None, self.style) else {
+                    return nothing;
+                };
+                (None, Some(jpeg))
+            }
+            frame => (Some(frame), None),
+        };
+        let relative = crate::events::picture_name(id, event.start_ms);
+        if let Some(jpeg) = early {
+            if !Self::save(&relative, jpeg).await {
+                return nothing;
+            }
+        }
+        let rect = match (picture_us, from_plugin) {
+            (Some(picture_us), true) => {
+                let reference = self.hub.open_event(id).and_then(|open| open.bbox);
+                self.box_on(&event, picture_us, reference).await
+            }
+            _ => None,
+        };
+        if let Some(frame) = decoded {
+            let made = tokio::task::spawn_blocking({
+                let style = self.style;
+                move || frame.event_picture(rect, style)
+            })
+            .await;
+            let Ok(Ok((jpeg, _))) = made else {
+                return nothing;
+            };
+            if !Self::save(&relative, jpeg).await {
+                return nothing;
+            }
+        }
+        self.attach(id, relative, rect).await;
+        Made {
+            id,
+            saved: Some((picture_us, event.score.unwrap_or(0.0), rect.is_some())),
+        }
+    }
+
+    /// A better picture of an event that has one: the keyframe nearest its
+    /// best-scored moment, `best`. Kept only when it has the event's box, or
+    /// when the picture it replaces had none either.
+    async fn better(
+        self,
+        camera: nw_core::camera::CameraConfig,
+        followed: Followed,
+        best: crate::events::ScoredPicture,
+    ) -> Made {
+        let event = followed.event;
+        let id = event.id;
+        let nothing = Made { id, saved: None };
+        let output = if self.style.plain() {
+            Output::Jpeg
+        } else {
+            Output::Frame
+        };
+        let taken = self
+            .pictures
+            .capture_between(
+                camera,
+                best.time_us - BEST_BEFORE_US,
+                best.time_us + BEST_AFTER_US,
+                output,
+            )
+            .await;
+        let Ok(Some((decoded, picture_us))) = taken else {
+            return nothing;
+        };
+        let reference = best
+            .bbox
+            .or_else(|| self.hub.open_event(id).and_then(|open| open.bbox));
+        let rect = self.box_on(&event, picture_us, reference).await;
+        if rect.is_none() && followed.boxed {
+            return nothing;
+        }
+        let made = tokio::task::spawn_blocking({
+            let style = self.style;
+            move || decoded.event_picture(rect, style)
+        })
+        .await;
+        let Ok(Ok((jpeg, _))) = made else {
+            return nothing;
+        };
+        let relative = crate::events::picture_name(id, event.start_ms);
+        if !Self::save(&relative, jpeg).await {
+            return nothing;
+        }
+        tracing::debug!(id, score = best.score, "Event picture: a better-scored one");
+        self.attach(id, relative, rect).await;
+        Made {
+            id,
+            saved: Some((Some(picture_us), best.score, rect.is_some())),
+        }
+    }
+}
+
+/// Event pictures. Only two image requests can be active; event producers
+/// never wait for them. A new event's picture comes first; a better one (a
+/// higher score its plugin reported on a later picture) is taken only while
+/// nothing else is being made.
 pub async fn run(
     state: Arc<tokio::sync::RwLock<crate::app_state::AppState>>,
     mut shutdown: tokio::sync::broadcast::Receiver<()>,
 ) {
     use nw_core::event::EventPhase;
-    let mut notices = state.read().await.events.subscribe();
-    let mut tasks = tokio::task::JoinSet::new();
+    let hub = Arc::clone(&state.read().await.events);
+    let mut notices = hub.subscribe();
+    let mut tasks: tokio::task::JoinSet<Made> = tokio::task::JoinSet::new();
+    let mut followed: std::collections::BTreeMap<i64, Followed> = Default::default();
+    let mut tick = tokio::time::interval(BEST_TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        let mut look_at: Vec<i64> = Vec::new();
         tokio::select! {
             _ = shutdown.recv() => break,
-            _ = tasks.join_next(), if !tasks.is_empty() => {},
+            joined = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(Ok(made)) = joined {
+                    if let Some(entry) = followed.get_mut(&made.id) {
+                        entry.busy = false;
+                        entry.last = Instant::now();
+                        if let Some((picture_us, score, boxed)) = made.saved {
+                            if entry.saved {
+                                entry.retakes += 1;
+                            }
+                            entry.saved = true;
+                            entry.picture_us = picture_us;
+                            entry.score = score;
+                            entry.boxed = boxed;
+                        }
+                    }
+                }
+                // A task that stopped leaves its event busy: it ages out.
+            },
+            _ = tick.tick(), if !followed.is_empty() => {
+                look_at = followed.keys().copied().collect();
+            },
             notice = notices.recv() => {
                 let notice = match notice { Ok(notice) => notice, Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue, Err(_) => break };
-                if notice.phase != EventPhase::Start || !notice.event.kind.is_activity() || tasks.len() >= 2 { continue; }
-                let Some(camera_id) = notice.event.camera_id.clone() else { continue; };
-                let (camera, pictures, hub, db, plugins) = {
-                    let state = state.read().await;
-                    (state.config.cameras.iter().find(|c| c.id == camera_id).cloned(), Arc::clone(&state.snapshots), Arc::clone(&state.events), Arc::clone(&state.db), Arc::clone(&state.plugins))
-                };
-                let Some(camera) = camera else { continue; };
-                tasks.spawn(async move {
-                    // A plugin's event: the picture is the first keyframe at or
-                    // after its start, and its box the drawing of that picture.
-                    let from_plugin = notice.event.source == nw_core::event::EventSource::Plugin;
-                    let captured = if from_plugin {
-                        pictures.capture_since(camera, notice.event.start_ms.saturating_mul(1000)).await
-                    } else {
-                        pictures.capture(camera).await.map(|jpeg| (jpeg, None))
-                    };
-                    let Ok((jpeg, picture_us)) = captured else { return; };
-                    let relative = crate::events::picture_name(notice.event.id, notice.event.start_ms);
-                    let Ok(path) = thumbnail_path(&relative) else { return; };
-                    let saved = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-                        if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
-                        let temporary = path.with_extension("jpg.part");
-                        std::fs::write(&temporary, jpeg)?; std::fs::rename(temporary, path)
-                    }).await;
-                    if !matches!(saved, Ok(Ok(()))) { return; }
-                    let event_box = match (picture_us, from_plugin) {
-                        (Some(picture_us), true) => {
-                            let wait = (picture_us + DRAWING_DELAY_US - crate::events::now_ms() * 1000).max(0);
-                            tokio::time::sleep(Duration::from_micros(wait as u64)).await;
-                            let history = plugins.overlays.history.clone();
-                            let event = notice.event.clone();
-                            let reference = hub.open_event(event.id).and_then(|open| open.bbox);
-                            let servers = event.topic.as_deref().map(|topic| {
-                                let mut servers = plugins.servers_of_manifest(topic);
-                                servers.push(topic.to_owned());
-                                servers
-                            }).unwrap_or_default();
-                            tokio::task::spawn_blocking(move || {
-                                let history = history?;
-                                let camera_id = event.camera_id.as_deref()?;
-                                                                crate::plugin_host::event_box::lookup(&history, camera_id, &servers, picture_us, event.detail.as_deref(), reference)
-                            }).await.ok().flatten()
+                let id = notice.event.id;
+                if notice.phase != EventPhase::Start {
+                    if let Some(entry) = followed.get_mut(&id) {
+                        if notice.phase == EventPhase::End {
+                            entry.ended.get_or_insert_with(Instant::now);
                         }
-                        _ => None,
-                    };
-                    let id = notice.event.id;
-                    let box_in_hub = event_box;
-                    let updated = hub.update(id, |event| {
-                        event.thumbnail = Some(relative.clone());
-                        if box_in_hub.is_some() { event.bbox = box_in_hub; }
-                    });
-                    if updated.is_none() {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            hub.flush();
-                            if let Ok(conn) = db.lock() {
-                                let _ = conn.execute("UPDATE events SET thumbnail=?1 WHERE id=?2", rusqlite::params![relative, id]);
-                                if let Some(rect) = box_in_hub {
-                                    if let Ok(json) = serde_json::to_string(&rect) { let _ = conn.execute("UPDATE events SET bbox=?1 WHERE id=?2", rusqlite::params![json, id]); }
-                                }
-                            }
-                        }).await;
+                        look_at.push(id);
                     }
-                });
+                    // Not followed: an event of another source, or one whose
+                    // first picture was not made.
+                } else if notice.event.kind.is_activity() && tasks.len() < 2 {
+                    let Some(camera_id) = notice.event.camera_id.clone() else { continue; };
+                    let (camera, makers) = {
+                        let state = state.read().await;
+                        (
+                            state.config.cameras.iter().find(|c| c.id == camera_id).cloned(),
+                            Makers::of(&state),
+                        )
+                    };
+                    let Some(camera) = camera else { continue; };
+                    if notice.event.source == nw_core::event::EventSource::Plugin {
+                        followed.insert(id, Followed::new(notice.event.clone()));
+                    }
+                    tasks.spawn(makers.first(camera, notice.event));
+                }
             }
+        }
+        // Better pictures, while no other picture is being made.
+        let now_us = crate::events::now_ms().saturating_mul(1000);
+        for id in look_at {
+            if !tasks.is_empty() {
+                break;
+            }
+            let Some(entry) = followed.get(&id) else {
+                continue;
+            };
+            let Some(best) = better_picture(entry, hub.scored_picture(id), now_us) else {
+                continue;
+            };
+            let (camera, makers) = {
+                let state = state.read().await;
+                (
+                    state
+                        .config
+                        .cameras
+                        .iter()
+                        .find(|c| Some(c.id.as_str()) == entry.event.camera_id.as_deref())
+                        .cloned(),
+                    Makers::of(&state),
+                )
+            };
+            let Some(camera) = camera else {
+                continue;
+            };
+            let entry = entry.clone();
+            if let Some(follow) = followed.get_mut(&id) {
+                follow.busy = true;
+                follow.last = Instant::now();
+            }
+            tasks.spawn(makers.better(camera, entry, best));
+        }
+        // Forget events whose moment for a better picture has passed.
+        followed.retain(|_, entry| entry.followed());
+        while followed.len() > MAX_FOLLOWED {
+            followed.pop_first();
         }
     }
     tasks.abort_all();
@@ -488,6 +1015,279 @@ mod tests {
 
     /// Tests that point event pictures at a private data directory run one at a time.
     static DATA_HOME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn followed(picture_us: Option<i64>, score: f32) -> Followed {
+        let event: nw_core::event::EventRecord = serde_json::from_value(serde_json::json!({
+            "id": 1, "camera_id": "c", "kind": "object", "source": "plugin",
+            "start_ms": 0, "end_ms": null
+        }))
+        .unwrap();
+        let mut followed = Followed::new(event);
+        followed.busy = false;
+        followed.saved = true;
+        followed.picture_us = picture_us;
+        followed.score = score;
+        followed.last = Instant::now() - BEST_GAP;
+        followed
+    }
+
+    /// A better picture is taken for a clearly higher score on a later
+    /// picture, while a keyframe near it can still be had; never for the
+    /// same picture again, nor too often.
+    #[test]
+    fn a_better_picture_is_taken_only_for_a_clearly_better_later_score() {
+        let at = |time_us: i64, score: f32| {
+            Some(crate::events::ScoredPicture {
+                time_us,
+                score,
+                bbox: None,
+            })
+        };
+        let picture = followed(Some(10_000_000), 0.5);
+        let now = 12_000_000;
+        assert_eq!(
+            better_picture(&picture, at(11_000_000, 0.8), now),
+            at(11_000_000, 0.8)
+        );
+        // No score on a named picture (a plugin that does not say): today's.
+        assert_eq!(better_picture(&picture, None, now), None);
+        // Not clearly better.
+        assert_eq!(better_picture(&picture, at(11_000_000, 0.52), now), None);
+        // The saved picture's own moment, give or take the drawings' tolerance.
+        assert_eq!(better_picture(&picture, at(10_400_000, 0.9), now), None);
+        // Its moment has passed: no keyframe near it any more.
+        assert_eq!(
+            better_picture(&picture, at(11_000_000, 0.9), 11_000_000 + BEST_AFTER_US),
+            None
+        );
+        // A picture of no known time (a cached one) can be bettered.
+        let cached = followed(None, 0.5);
+        assert!(better_picture(&cached, at(1, 0.9), 2).is_some());
+        // Not while one is being made, before the first is saved, too soon
+        // after the last one, or past the most.
+        for change in [
+            (|f: &mut Followed| f.busy = true) as fn(&mut Followed),
+            |f| f.saved = false,
+            |f| f.last = Instant::now(),
+            |f| f.retakes = MAX_RETAKES,
+        ] {
+            let mut picture = followed(Some(10_000_000), 0.5);
+            change(&mut picture);
+            assert_eq!(better_picture(&picture, at(11_000_000, 0.9), now), None);
+        }
+        // Followed while open, shortly after its end, and while being made.
+        let mut picture = followed(Some(10_000_000), 0.5);
+        assert!(picture.followed());
+        picture.ended = Some(Instant::now());
+        assert!(picture.followed());
+        picture.ended = Some(Instant::now() - Duration::from_secs(5));
+        assert!(!picture.followed());
+        picture.busy = true;
+        assert!(picture.followed());
+    }
+
+    /// Pictures to draw on keep their shape in square pixels and are at most
+    /// 1920 × 1080.
+    #[test]
+    fn frames_for_event_pictures_are_square_pixelled_and_bounded() {
+        gstreamer::init().unwrap();
+        for (caps, expected) in [
+            ("width=320,height=240", (320, 240)),
+            ("width=240,height=240,pixel-aspect-ratio=4/3", (320, 240)),
+            ("width=3840,height=2160", (1920, 1080)),
+            ("width=2560,height=1920", (1440, 1080)),
+        ] {
+            let pipeline = crate::pipeline::builder::build(&format!(
+                "videotestsrc num-buffers=1 ! video/x-raw,{caps} ! {FRAME_TAIL}"
+            ))
+            .unwrap();
+            let frame = take_frame(&pipeline).unwrap();
+            assert_eq!(frame.dimensions(), expected, "{caps}");
+        }
+        // A finished JPEG gets its note, saying its shape.
+        let pipeline = crate::pipeline::builder::build(&format!(
+            "videotestsrc num-buffers=1 ! video/x-raw,width=320,height=240 ! {TAIL}"
+        ))
+        .unwrap();
+        let picture = take_picture(&pipeline).unwrap();
+        let (jpeg, note) = Decoded::Jpeg(picture)
+            .event_picture(
+                Some([0.1, 0.1, 0.2, 0.2]),
+                crate::events::picture::Style::default(),
+            )
+            .unwrap();
+        assert!((note.aspect.unwrap() - 4.0 / 3.0).abs() < 1e-6 && !note.boxed);
+        assert_eq!(
+            crate::events::picture::note_of(&jpeg),
+            Some(crate::events::picture::Note::parse(&note.text()).unwrap())
+        );
+    }
+
+    /// A plugin's event on a masked camera, with event pictures boxed and
+    /// cropped: its picture is first the one at its start, then the one near
+    /// the higher score its plugin reported on a later picture, each with the
+    /// box drawn there. The mask stays black in both.
+    #[tokio::test]
+    async fn a_plugin_events_picture_moves_to_its_best_score_masked_boxed_and_cropped() {
+        use crate::streams::{StreamHubs, SubscriberPolicy};
+        use nw_core::event::{EventKind, EventSource};
+        // A keyframe every second, given in the chain: these software
+        // encoders do not take the hub's keyframe interval once they run
+        // (the hardware ones a masked camera uses do).
+        gstreamer::init().unwrap();
+        let encoder = if gstreamer::ElementFactory::find("x264enc").is_some() {
+            "x264enc speed-preset=ultrafast tune=zerolatency key-int-max=25 \
+             name=hub_mask_enc ! h264parse config-interval=-1"
+        } else if gstreamer::ElementFactory::find("vp8enc").is_some() {
+            "vp8enc deadline=1 keyframe-max-dist=25 name=hub_mask_enc"
+        } else {
+            eprintln!("skipping: neither x264enc nor vp8enc is installed");
+            return;
+        };
+        let _env = DATA_HOME.lock().await;
+        let data = std::env::temp_dir().join(format!("nw-snapshot-best-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data).unwrap();
+        std::env::set_var("XDG_DATA_HOME", &data);
+        let fixture = crate::streams::testing::CameraFile::white_mjpeg(1000);
+        let mut camera = fixture.camera.clone();
+        camera.privacy_masks = vec![nw_core::privacy::PrivacyMask::rect(0.0, 0.0, 0.5, 1.0)];
+        let mut config = crate::config::AppConfig::default();
+        config.cameras.push(camera.clone());
+        config.events.draw_box = true;
+        config.events.crop_to_object = true;
+        let mut app = crate::app_state::AppState::with_database(
+            config,
+            data.join("config.json"),
+            crate::pipeline::hwaccel::HwAccelKind::Software,
+            crate::db::connection::open_in_memory().unwrap(),
+        );
+        let streams = Arc::new(StreamHubs::default().with_mask_encoder(encoder));
+        app.snapshots = Arc::new(SnapshotService::new(Arc::clone(&streams)));
+        let (hub, history) = (
+            Arc::clone(&app.events),
+            app.plugins.overlays.history.clone().unwrap(),
+        );
+        let state = Arc::new(tokio::sync::RwLock::new(app));
+        // Something records it, so its (masked) connection is open.
+        let _open = streams
+            .subscribe(&camera, SubscriberPolicy::recorder(), None)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while streams.streaming_source(&camera).is_none() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (shutdown, shutdown_rx) = tokio::sync::broadcast::channel(1);
+        let task = tokio::spawn(run(Arc::clone(&state), shutdown_rx));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // The plugin drew the car at `first` until 3 s in, then at `later`;
+        // both across the mask's edge.
+        let start_us = crate::events::now_ms() * 1000;
+        let (first, later) = ([0.4, 0.4, 0.2, 0.2], [0.35, 0.3, 0.3, 0.3]);
+        for step in -10..140i64 {
+            let time_us = start_us + step * 100_000;
+            let rect = if time_us < start_us + 3_000_000 {
+                first
+            } else {
+                later
+            };
+            let offered = history.offer(crate::plugin_host::history::DrawingRecord {
+                id: 0,
+                camera_id: camera.id.clone(),
+                plugin: "nw.test".into(),
+                layer: "boxes".into(),
+                frame: None,
+                time_us,
+                ttl_ms: 1000,
+                on_wall: true,
+                items: vec![nw_analytics_protocol::messages::OverlayItem::Box {
+                    rect,
+                    label: Some("Car 80%".into()),
+                    style: Default::default(),
+                    fill: false,
+                }],
+            });
+            assert!(offered);
+            if step % 20 == 0 {
+                assert!(history.flush());
+            }
+        }
+        assert!(history.flush());
+        let mut event = crate::events::NewEvent::new(
+            Some(camera.id.clone()),
+            EventKind::Object,
+            EventSource::Plugin,
+        )
+        .topic("nw.test")
+        .detail("Car");
+        event.score = Some(0.4);
+        let started = hub.start_at(event, start_us / 1000);
+        let picture_of = |rect: [f32; 4]| {
+            let hub = Arc::clone(&hub);
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                loop {
+                    let event = hub.open_event(started.id).unwrap();
+                    if event.thumbnail.is_some() && event.bbox == Some(rect) {
+                        return event;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "no picture with {rect:?}: {event:?}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        };
+        let at_start = picture_of(first).await;
+        let path = data
+            .join("neurowatch/events")
+            .join(at_start.thumbnail.unwrap());
+        let first_jpeg = std::fs::read(&path).unwrap();
+        // Then a clearly higher score, measured on a picture 6 s in.
+        assert!(hub.note_scored_picture(
+            started.id,
+            crate::events::ScoredPicture {
+                time_us: start_us + 6_000_000,
+                score: 0.9,
+                bbox: Some(later),
+            },
+        ));
+        picture_of(later).await;
+        let better_jpeg = std::fs::read(&path).unwrap();
+        assert_ne!(first_jpeg, better_jpeg, "the picture was replaced");
+        for (jpeg, rect) in [(&first_jpeg, first), (&better_jpeg, later)] {
+            let note = crate::events::picture::note_of(jpeg).expect("a note");
+            assert!(note.boxed, "the box is drawn");
+            let region = note.region.expect("cropped to the car");
+            assert!(region[0] <= rect[0] && region[0] + region[2] >= rect[0] + rect[2]);
+            let picture = image::load_from_memory(jpeg).unwrap().to_rgb8();
+            assert_eq!(picture.dimensions(), (640, 360));
+            // Where the mask's edge (x = 0.5 of the camera picture) falls.
+            let aspect = note.aspect.unwrap() as f32;
+            let shown_width = (360.0 * aspect).min(640.0);
+            let left = (640.0 - shown_width) / 2.0;
+            let edge = left + (0.5 - region[0]) / region[2] * shown_width;
+            let (mut white_left, mut white_right) = (0, 0);
+            for (x, _, pixel) in picture.enumerate_pixels() {
+                let white = pixel.0.iter().all(|v| *v >= 200);
+                if (x as f32) < edge - 8.0 {
+                    white_left += usize::from(white);
+                } else if (x as f32) > edge + 8.0 {
+                    white_right += usize::from(white);
+                }
+            }
+            assert_eq!(white_left, 0, "nothing of the scene inside the mask");
+            assert!(white_right > 1000, "the scene outside it: {white_right}");
+        }
+        shutdown.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        streams.shutdown();
+        let _ = std::fs::remove_dir_all(&data);
+    }
 
     #[test]
     fn a_masked_camera_is_only_captured_from_its_shared_connection() {
@@ -807,9 +1607,17 @@ mod tests {
             sample.buffer().unwrap().to_owned(),
         );
         let cached = service.latest("test").unwrap();
-        let jpeg = decode_keyframe(&cached).unwrap().jpeg;
+        let Decoded::Jpeg(picture) = decode_keyframe(&cached, Output::Jpeg).unwrap() else {
+            panic!("a JPEG was asked for");
+        };
+        let jpeg = picture.jpeg;
         assert_eq!(&jpeg[..2], &[255, 216]);
         assert!(jpeg.len() < MAX_JPEG_BYTES);
+        // The same keyframe as a picture to draw on: its own size and shape.
+        let Decoded::Frame(frame) = decode_keyframe(&cached, Output::Frame).unwrap() else {
+            panic!("a frame was asked for");
+        };
+        assert_eq!(frame.dimensions(), (320, 180));
         service.forget("test");
         assert!(service.latest("test").is_none());
     }
@@ -817,13 +1625,15 @@ mod tests {
     fn stream_snapshots_decode_only_keyframes() {
         gstreamer::init().expect("gstreamer");
         let camera = nw_core::camera::CameraConfig::new("Gate", "rtsp://127.0.0.1:1/live");
-        let pipeline = stream_snapshot_pipeline(&camera);
-        assert!(
-            pipeline.contains("parsebin ! identity drop-buffer-flags=delta-unit"),
-            "{pipeline}"
-        );
-        assert!(pipeline.ends_with(TAIL));
-        crate::pipeline::builder::build(&pipeline).expect("the snapshot pipeline parses");
+        for output in [Output::Jpeg, Output::Frame] {
+            let pipeline = stream_snapshot_pipeline(&camera, output);
+            assert!(
+                pipeline.contains("parsebin ! identity drop-buffer-flags=delta-unit"),
+                "{pipeline}"
+            );
+            assert!(pipeline.ends_with(output.tail()));
+            crate::pipeline::builder::build(&pipeline).expect("the snapshot pipeline parses");
+        }
     }
 
     #[test]

@@ -49,7 +49,7 @@ from PySide6.QtWidgets import (
 )
 
 from neurowatch.ipc.sync_client import SyncIpcClient
-from neurowatch.models.event_images import decode_saved_image
+from neurowatch.models.event_images import PictureNote, decode_saved_image, picture_note
 from neurowatch.models.events import (
     ACTIVITY_KINDS,
     EVENT_COLORS,
@@ -139,6 +139,10 @@ class EventImageLoader(QObject):
         self._waiting: OrderedDict[int, None] = OrderedDict()
         self._full: OrderedDict[int, QPixmap] = OrderedDict()
         self._thumbs: OrderedDict[int, QPixmap] = OrderedDict()
+        #: What each saved picture shows (its JPEG comment), when it says.
+        self._notes: OrderedDict[int, PictureNote] = OrderedDict()
+        #: Pictures the recorder replaced: shown until the new one comes.
+        self._stale: set[int] = set()
         self._states: dict[int, str] = {}
         self._urgent: int | None = None
         self._in_flight: int | None = None
@@ -157,6 +161,8 @@ class EventImageLoader(QObject):
         pixmap = self._full.get(event_id)
         if pixmap is not None:
             self._full.move_to_end(event_id)
+            if request and event_id in self._stale:
+                self.request(event_id, urgent=True)
             return pixmap
         if request:
             self.request(event_id, urgent=True)
@@ -166,13 +172,29 @@ class EventImageLoader(QObject):
         pixmap = self._thumbs.get(event_id)
         if pixmap is not None:
             self._thumbs.move_to_end(event_id)
+            if request and event_id in self._stale:
+                self.request(event_id)
             return pixmap
         if request:
             self.request(event_id)
         return None
 
+    def note(self, event_id: int) -> PictureNote | None:
+        """What the loaded picture of ``event_id`` shows, if it says."""
+        return self._notes.get(event_id)
+
+    def refresh(self, event_id: int) -> None:
+        """The recorder may have replaced ``event_id``'s picture: the one
+        loaded stays shown until the new one comes, asked for at the next
+        look. One never loaded is asked for anew too."""
+        if event_id in self._full or event_id in self._thumbs:
+            self._stale.add(event_id)
+        else:
+            self._states.pop(event_id, None)
+
     def request(self, event_id: int, *, urgent: bool = False) -> None:
-        if event_id in self._full or (not urgent and event_id in self._thumbs):
+        stale = event_id in self._stale
+        if not stale and (event_id in self._full or (not urgent and event_id in self._thumbs)):
             return
         if self._states.get(event_id) in (self.MISSING, self.FAILED):
             return
@@ -195,6 +217,8 @@ class EventImageLoader(QObject):
         self._states.pop(event_id, None)
         self._full.pop(event_id, None)
         self._thumbs.pop(event_id, None)
+        self._notes.pop(event_id, None)
+        self._stale.discard(event_id)
         self.request(event_id, urgent=True)
 
     def _next(self) -> None:
@@ -219,20 +243,27 @@ class EventImageLoader(QObject):
     def _on_result(self, event_id: int, generation: int, result: object) -> None:
         if generation != self._generation:
             return
+        # A replaced picture is asked for once; failing, the old one stays.
+        self._stale.discard(event_id)
         if isinstance(result, bytes):
             image = decode_jpeg(result)
             if image is None:
                 self._states[event_id] = self.FAILED
             else:
                 self._states.pop(event_id, None)
-                self._remember(event_id, image)
+                self._remember(event_id, image, picture_note(result))
         elif result is None:
             self._states[event_id] = self.MISSING
         else:
             self._states[event_id] = self.FAILED
         self.ready.emit(event_id)
 
-    def _remember(self, event_id: int, image: QImage) -> None:
+    def _remember(self, event_id: int, image: QImage, note: PictureNote | None = None) -> None:
+        self._notes.pop(event_id, None)
+        if note is not None:
+            self._notes[event_id] = note
+            while len(self._notes) > THUMB_CACHE:
+                self._notes.popitem(last=False)
         full = QPixmap.fromImage(image)
         self._full[event_id] = full
         while len(self._full) > FULL_CACHE:
@@ -263,6 +294,8 @@ class EventImageLoader(QObject):
         self._states.clear()
         self._full.clear()
         self._thumbs.clear()
+        self._notes.clear()
+        self._stale.clear()
         worker, self._worker = self._worker, None
         if worker is not None:
             for signal, slot in (

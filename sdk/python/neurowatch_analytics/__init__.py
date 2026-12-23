@@ -225,6 +225,30 @@ class Session:
             params["alert"] = alert
         await self.notify("event.start", params)
 
+    async def event_update(
+        self,
+        binding: int,
+        event: int,
+        *,
+        score: float | None = None,
+        bbox: tuple[float, float, float, float] | None = None,
+        zones: list[str] | None = None,
+        seq: int | None = None,
+        alert: bool | None = None,
+    ) -> None:
+        """What the event covers so far. ``seq``: the frame ``score`` and
+        ``bbox`` were measured on; the recorder then keeps the event's picture
+        near its best-scored frame (without it, the picture of its start)."""
+        params: dict[str, Any] = {"binding": binding, "event": event}
+        for name, value in (("score", score), ("seq", seq), ("alert", alert)):
+            if value is not None:
+                params[name] = value
+        if bbox is not None:
+            params["bbox"] = list(bbox)
+        if zones:
+            params["zones"] = list(zones)
+        await self.notify("event.update", params)
+
     async def overlay(
         self,
         binding: int,

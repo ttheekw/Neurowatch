@@ -1231,10 +1231,22 @@ impl Session<'_> {
         event.detail = detail;
         event.score = start.score.and_then(unit_interval);
         event.detection = start.alert == Some(false);
+        let score = event.score;
         let record = match frame {
             Some(frame) => self.context.events.start_at(event, frame.time_us / 1000),
             None => self.context.events.start(event),
         };
+        // The start's score is of its frame: the picture to beat.
+        if let (Some(frame), Some(score)) = (frame, score) {
+            self.context.events.note_scored_picture(
+                record.id,
+                crate::events::ScoredPicture {
+                    time_us: frame.time_us,
+                    score,
+                    bbox: None,
+                },
+            );
+        }
         self.open.insert(
             start.event,
             OpenEvent {
@@ -1265,6 +1277,19 @@ impl Session<'_> {
             .take(MAX_ZONES)
             .collect();
         let upgrade = update.alert == Some(true);
+        // A score measured on a named frame: the event's picture is taken
+        // near its best one (`snapshot.rs`). An unknown frame is ignored.
+        let measured = update.seq.and_then(|seq| self.frame(open.binding, seq));
+        if let (Some(frame), Some(score)) = (measured, score) {
+            self.context.events.note_scored_picture(
+                open.id,
+                crate::events::ScoredPicture {
+                    time_us: frame.time_us,
+                    score,
+                    bbox,
+                },
+            );
+        }
         self.context.events.update(open.id, |record| {
             if upgrade {
                 record.detection = false;
