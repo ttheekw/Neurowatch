@@ -109,24 +109,10 @@ LIGHT_COLORS = ColorTokens(
 )
 METRICS = Metrics()
 
-#: The Plugins page and its forms: navy cards on a softer page, and inputs
-#: lighter than the card they sit on (``surface_sunken`` is their fill), so
-#: a form has no black boxes inside grey ones.
-FORM_COLORS = replace(
-    COLORS,
-    window="#101828",
-    surface="#172136",
-    surface_raised="#1b2740",
-    surface_sunken="#25344f",
-    hover="#2b3b59",
-    pressed="#344668",
-    border="#2a3853",
-    border_strong="#3d5075",
-    border_control="#6b7da0",
-    text_muted="#a9b5cb",
-    text_disabled="#7282a0",
-    accent_subtle="#23407a",
-)
+#: The Plugins page and its forms: the app's own colours, as on every other
+#: page, but inputs (``surface_sunken`` is their fill) are lighter than the
+#: card they sit on, so a form has no black boxes inside its cards.
+FORM_COLORS = replace(COLORS, surface_sunken=COLORS.hover, hover=COLORS.pressed)
 LIGHT_FORM_COLORS = replace(LIGHT_COLORS, surface_raised="#ffffff", surface_sunken="#ffffff")
 _active_theme = "dark"
 

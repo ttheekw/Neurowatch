@@ -240,11 +240,11 @@ def test_plugin_forms_have_readable_inputs_never_darker_than_their_card(name):
     assert theme.contrast_ratio(c.border_control, c.surface_raised) >= 3.0
 
 
-def test_the_plugins_page_and_its_dialogs_use_none_of_the_apps_black():
-    from PySide6.QtWidgets import QWidget
-
+def test_the_plugins_page_has_the_other_pages_colours_and_no_black_inputs():
+    form, app = theme.form_colors("dark"), theme.COLORS
+    for token in ("window", "surface", "surface_raised", "border", "text", "accent"):
+        assert getattr(form, token) == getattr(app, token)
     dialog = QWidget()
     theme.apply_form_theme(dialog, "dark")
     for sheet in (theme.plugins_stylesheet("dark"), dialog.styleSheet()):
-        assert theme.COLORS.surface_sunken not in sheet
-        assert theme.COLORS.window not in sheet
+        assert app.surface_sunken not in sheet
