@@ -426,6 +426,21 @@ def test_added_but_not_approved_says_why() -> None:
     assert keys(card) == [("enable", "Enable")]
 
 
+@pytest.mark.parametrize(
+    "ended",
+    [
+        job("done", "enable", approved=False, reason="This copy was not installed by NeuroWatch"),
+        job("failed", "enable", error={"code": "approve_failed", "message": "Not saved"}),
+    ],
+)
+def test_approving_it_yourself_clears_the_warning(ended: dict[str, Any]) -> None:
+    waiting = card_for(plugin(state="added_pending", job=ended))
+    assert waiting.outcome or waiting.error
+    approved = card_for(plugin(state="approved", job=ended))
+    assert (approved.outcome, approved.error) == ("", "")
+    assert approved.settled and approved.status == "On"
+
+
 def test_a_cancelled_job_says_so_and_offers_the_usual_buttons() -> None:
     card = card_for(
         plugin(job=job("cancelled", error={"code": "cancelled", "message": "Cancelled"}))

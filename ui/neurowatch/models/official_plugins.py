@@ -531,6 +531,15 @@ def _outcome(plugin: OfficialPlugin, job: JobProgress) -> tuple[str, str]:
     return f"{plugin.name}{version} is on.", "success"
 
 
+def _approved_since(plugin: OfficialPlugin, job: JobProgress) -> bool:
+    """The job ended without the approval, and the plugin has it now (an
+    administrator reviewed it): what the job said is out of date."""
+    return plugin.state == "approved" and (
+        (job.step == "done" and job.approved is False)
+        or (job.step == "failed" and job.error_code == "approve_failed")
+    )
+
+
 def card_for(
     plugin: OfficialPlugin,
     *,
@@ -543,6 +552,8 @@ def card_for(
     (the one being followed); ``check``/``check_error``: the last update check
     from this page; ``cancelling``: a cancel was asked for."""
     job = job if job is not None else plugin.job
+    if job is not None and _approved_since(plugin, job):
+        job = None
     status = STATE_TEXT.get(plugin.state, "")
     if not plugin.supported and plugin.state in ("not_installed", "installed"):
         status = "Not available here"
