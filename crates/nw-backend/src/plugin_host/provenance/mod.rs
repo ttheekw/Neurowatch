@@ -33,21 +33,20 @@
 //!   (`$XDG_DATA_HOME`, else `~/.local/share`), whose SHA-256 equals the one
 //!   NeuroWatch recorded when it installed that version (a [`Receipt`],
 //!   read from `install.json` by `official::receipt`).
-//!   Windows: the plugin's per-user install folder (below) with a receipt
-//!   whose hash matches.
+//!   Windows: `%LOCALAPPDATA%\Programs\NeuroWatch Motion\bin\nw-motion.exe`
+//!   or `%LOCALAPPDATA%\Programs\NeuroWatch Detect\bin\nw-detect.exe` (where
+//!   NeuroWatch runs the plugin's signed installer), whose SHA-256 equals the
+//!   one in the receipt NeuroWatch wrote when it installed it.
 //! - **Linux package.** `/opt/nw-motion/bin/nw-motion` or
 //!   `/opt/nw-detect/bin/nw-detect`: the running file is the file at that path,
 //!   and it and every directory above it are owned by root and writable by
 //!   neither group nor others.
-//! - **Windows installer.** `%LOCALAPPDATA%\Programs\NeuroWatch Motion\bin\nw-motion.exe`
-//!   or `%LOCALAPPDATA%\Programs\NeuroWatch Detect\bin\nw-detect.exe`. The
-//!   per-user installer leaves no receipt, so this rests on the path and on the
-//!   program running as the recorder's own user. That folder is writable by
-//!   that user: it tells where the copy is, not that its contents are those
-//!   the installer wrote.
-//! - Anything else, such as a copy run by hand from a download or a build
-//!   folder, or the other plugin's program: approval stays manual, with the
-//!   reason.
+//! - Anything else: approval stays manual, with the reason. That includes a
+//!   copy in the Windows install folder without a receipt whose hash matches
+//!   (installed with the plugin's own installer, or changed since NeuroWatch
+//!   installed it): that folder is writable by the user, so where a program
+//!   runs from there tells nothing about its contents. Also a copy run by hand
+//!   from a download or a build folder, or the other plugin's program.
 //!
 //! Not checked: the libraries a program loads, its environment (for example
 //! preloaded libraries) and command line, ACLs beyond the owner and mode bits,
@@ -88,6 +87,11 @@ pub(crate) const UNREADABLE: &str = "The recorder could not read which program r
 pub(crate) const NOT_INSTALLED: &str = "This copy was not installed by NeuroWatch or its package";
 pub(crate) const NO_RECEIPT: &str = "NeuroWatch has no record of installing this copy";
 pub(crate) const CHANGED: &str = "This copy has changed since NeuroWatch installed it";
+/// Windows: a receipt is there, but the program in the install folder is not
+/// the one it records: changed since, or installed over another way (such as
+/// the plugin's own installer).
+pub(crate) const NOT_THE_COPY_INSTALLED: &str =
+    "This program is not the copy NeuroWatch installed: it was changed or installed over since";
 pub(crate) const NOT_SYSTEM_OWNED: &str =
     "This plugin's installed files are not owned by the system (root)";
 pub(crate) const WRITABLE: &str = "Other users can change this plugin's installed files";
@@ -228,8 +232,6 @@ pub(crate) enum InstallSource {
     RecorderManaged { version: String },
     /// The Linux package's files under `/opt`, owned by root.
     LinuxPackage,
-    /// The per-user Windows installer's folder.
-    WindowsInstaller,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -579,17 +581,22 @@ fn windows_source(
     if image != installed {
         return Err(NOT_INSTALLED.to_owned());
     }
-    // The installer's folder is where NeuroWatch installs too: a receipt whose
-    // hash matches says NeuroWatch put this copy there. Without one (or after
-    // the user ran the installer over it), it is the installer's copy.
-    Ok(match (receipts.receipt(plugin, None), peer.image_sha256) {
-        (Some(receipt), Some(hash)) if receipt.binary_sha256 == hash => {
-            InstallSource::RecorderManaged {
-                version: receipt.version,
-            }
-        }
-        _ => InstallSource::WindowsInstaller,
-    })
+    // This folder is the user's own (writable by them), so where the program
+    // runs from says nothing about its contents. NeuroWatch installs into it
+    // too, and only its receipt's hash, matching the running program, shows
+    // the copy is the signed release NeuroWatch installed. A copy put there
+    // any other way (the plugin's own installer run by hand, files copied
+    // in) waits for an administrator's approval.
+    let receipt = receipts
+        .receipt(plugin, None)
+        .ok_or_else(|| NO_RECEIPT.to_owned())?;
+    match peer.image_sha256 {
+        Some(hash) if hash == receipt.binary_sha256 => Ok(InstallSource::RecorderManaged {
+            version: receipt.version,
+        }),
+        Some(_) => Err(NOT_THE_COPY_INSTALLED.to_owned()),
+        None => Err(UNREADABLE.to_owned()),
+    }
 }
 
 /// A Windows path for comparison: without the `\\?\` prefix, with

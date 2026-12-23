@@ -78,9 +78,13 @@ and the portal cannot start any of them.
 - **Approval:** after the administrator's click, NeuroWatch approves the plugin
   without asking only when every check passes (its usual local address, a
   signed greeting naming the plugin at a version with signed releases or later,
-  a program installed on this computer and run by the same user, and no
-  permission beyond what that plugin needs). Otherwise it is added and waits for
-  an administrator to approve it, with the reason.
+  a program run by the same user that is the Linux package's copy or the copy
+  NeuroWatch installed, unchanged since, and no permission beyond what that
+  plugin needs). Otherwise it is added and waits for an administrator to approve
+  it, with the reason. On Windows that includes a copy you installed with the
+  plugin's own installer or one changed since NeuroWatch installed it. Its
+  folder belongs to the user, so only NeuroWatch's record of its own install
+  vouches for the program in it.
 - **Uninstalling NeuroWatch** leaves plugins installed and running. Choose
   **Uninstall…** on the Plugins page first, or remove them afterwards (Windows:
   installed apps; Linux: see [Analytics plugins](analytics-plugins.md#one-click-setup-of-neurowatch-motion-and-neurowatch-detect)).

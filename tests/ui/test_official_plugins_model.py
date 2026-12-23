@@ -105,7 +105,7 @@ def test_not_installed_offers_install_and_enable() -> None:
     ("source", "words", "upkeep"),
     [
         ("linux_package", "Installed by its Linux package", "package manager"),
-        ("windows_installer", "Installed with its own installer", "its own installer"),
+        ("windows_installer", "In the Windows install folder", "its own installer"),
     ],
 )
 def test_an_installed_copy_offers_enable_and_says_who_updates_it(
@@ -120,12 +120,63 @@ def test_an_installed_copy_offers_enable_and_says_who_updates_it(
     assert keys(card) == [("enable", "Enable")], "no Update or Uninstall for this copy"
 
 
+def test_only_the_package_copy_is_said_to_be_approved_once_its_checks_pass() -> None:
+    package = card_for(
+        plugin(state="installed", installed={"source": "linux_package", "path": "/opt/x"})
+    )
+    assert "approves it once its checks pass" in package.detail
+    # A copy in the Windows install folder that does not match NeuroWatch's
+    # receipt (installed with its own installer, or changed since NeuroWatch
+    # installed it) is never approved automatically.
+    windows = card_for(
+        plugin(state="installed", installed={"source": "windows_installer", "path": "C:/x"})
+    )
+    assert "approves it once its checks pass" not in windows.detail
+    assert "cannot confirm this is the copy it installed" in windows.detail
+    assert "approve it yourself on its page" in windows.detail
+    assert "did not install" not in windows.detail
+    assert windows.detail.startswith("In the Windows install folder.")
+    assert "Installed with its own installer" not in windows.detail
+    assert keys(windows) == [("enable", "Enable")]
+
+
 def test_waiting_for_approval_offers_enable() -> None:
     card = card_for(plugin(state="added_pending", server_id="nw.motion", running=True))
     assert card.status == "Waiting for approval"
     assert "waiting for approval" in card.detail
+    assert "Enable checks it and approves it" in card.detail
     assert keys(card) == [("enable", "Enable")]
     assert not card.settled
+
+
+def test_a_windows_installer_copy_waiting_for_approval_asks_for_it() -> None:
+    card = card_for(
+        plugin(
+            state="added_pending",
+            server_id="nw.motion",
+            running=True,
+            installed={"source": "windows_installer", "path": "C:/x", "version": "0.2.4"},
+        )
+    )
+    assert card.status == "Waiting for approval"
+    assert "waiting for approval" in card.detail
+    assert "Enable checks it and approves it" not in card.detail
+    assert "cannot confirm this is the copy it installed" in card.detail
+    assert "approve it yourself on its page" in card.detail
+    assert "did not install" not in card.detail
+    assert "Update it with its own installer." in card.detail
+    assert keys(card) == [("enable", "Enable")]
+    # NeuroWatch's own copy in that folder is listed as NeuroWatch's.
+    managed = card_for(
+        plugin(
+            state="added_pending",
+            server_id="nw.motion",
+            running=True,
+            installed={"source": "recorder_managed", "path": "C:/x"},
+            managed=MANAGED,
+        )
+    )
+    assert "Enable checks it and approves it" in managed.detail
 
 
 def test_approved_from_a_package_is_settled_with_no_buttons() -> None:
@@ -261,7 +312,7 @@ def test_an_unsupported_computer_says_why_and_offers_nothing() -> None:
         ),
         (
             {"state": "installed", "installed": {"source": "windows_installer", "path": "C:/x"}},
-            "Windows installer",
+            "Windows install folder",
         ),
         ({"state": "added_pending", "running": True}, ""),
         ({"state": "other_computer", "managed": MANAGED}, "Managed on another computer"),

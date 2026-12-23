@@ -123,7 +123,9 @@ fn shown(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::plugin_host::provenance::{
-        CHANGED, NOT_INSTALLED, NOT_SYSTEM_OWNED, OTHER_USER, REPLACED,
+        classify, FileFacts, FileKind, Files, InstallPlaces, LinuxPlaces, NoReceipts, PeerProcess,
+        Receipt, ReceiptLookup, SystemFiles, WindowsPlaces, CHANGED, NOT_INSTALLED,
+        NOT_SYSTEM_OWNED, NOT_THE_COPY_INSTALLED, NO_RECEIPT, OTHER_USER, REPLACED, UNREADABLE,
     };
 
     const DEFAULT: &str = "unix:/run/user/1000/neurowatch/plugins/nw-motion.sock";
@@ -231,16 +233,147 @@ mod tests {
                     hello: Ok(&detect),
                     provenance: &Provenance::Official {
                         plugin: OfficialPlugin::Detect,
-                        source: InstallSource::WindowsInstaller
+                        source: InstallSource::RecorderManaged {
+                            version: "0.1.1".into()
+                        }
                     },
                 }
             ),
             TrustDecision::Official {
                 plugin: OfficialPlugin::Detect,
-                source: InstallSource::WindowsInstaller
+                source: InstallSource::RecorderManaged {
+                    version: "0.1.1".into()
+                }
             },
             "pipe names compare without case"
         );
+    }
+
+    /// Receipts NeuroWatch kept: (plugin, version, hash).
+    struct Kept(Vec<(OfficialPlugin, &'static str, [u8; 32])>);
+
+    impl ReceiptLookup for Kept {
+        fn receipt(&self, plugin: OfficialPlugin, version: Option<&str>) -> Option<Receipt> {
+            self.0
+                .iter()
+                .find(|(p, v, _)| *p == plugin && version.is_none_or(|version| version == *v))
+                .map(|(_, version, hash)| Receipt {
+                    version: (*version).to_owned(),
+                    binary_sha256: *hash,
+                })
+        }
+    }
+
+    /// What the program behind `image` is, as `adopt` asks, then the decision
+    /// with every other check passing.
+    fn decided_for(
+        image: &str,
+        hash: Option<[u8; 32]>,
+        places: &InstallPlaces,
+        receipts: &dyn ReceiptLookup,
+        files: &dyn Files,
+    ) -> TrustDecision {
+        let peer = PeerProcess {
+            pid: 1234,
+            same_user: true,
+            image: Some(image.into()),
+            image_sha256: hash,
+            deleted: false,
+            image_file: Some(FileFacts {
+                kind: FileKind::File,
+                owner: 0,
+                mode: 0o100_755,
+                device: 1,
+                inode: 42,
+            }),
+        };
+        let provenance = classify(&peer, "nw.motion", places, receipts, files);
+        decided(DEFAULT, Ok(&good()), &provenance)
+    }
+
+    #[test]
+    fn a_windows_copy_is_approved_only_when_its_program_matches_neurowatchs_receipt() {
+        let places = InstallPlaces::Windows(WindowsPlaces {
+            programs: Some(r"C:\Users\Ann\AppData\Local\Programs".into()),
+        });
+        let installed =
+            r"\\?\C:\Users\Ann\AppData\Local\Programs\NeuroWatch Motion\bin\nw-motion.exe";
+        let receipt = Kept(vec![(OfficialPlugin::Motion, "0.3.2", [3; 32])]);
+        let check = |hash: Option<[u8; 32]>, receipts: &dyn ReceiptLookup| {
+            decided_for(installed, hash, &places, receipts, &SystemFiles)
+        };
+        // Installed by NeuroWatch from a signed release and unchanged.
+        assert_eq!(
+            check(Some([3; 32]), &receipt),
+            TrustDecision::Official {
+                plugin: OfficialPlugin::Motion,
+                source: InstallSource::RecorderManaged {
+                    version: "0.3.2".into()
+                }
+            }
+        );
+        // The user can write to that folder: without a receipt whose hash
+        // matches, the copy waits for an administrator, with the reason.
+        assert_eq!(reason_of(check(Some([3; 32]), &NoReceipts)), NO_RECEIPT);
+        assert_eq!(
+            reason_of(check(Some([4; 32]), &receipt)),
+            NOT_THE_COPY_INSTALLED
+        );
+        assert_eq!(reason_of(check(None, &receipt)), UNREADABLE);
+        assert_eq!(reason_of(check(None, &NoReceipts)), NO_RECEIPT);
+    }
+
+    #[test]
+    fn linux_package_and_managed_copies_are_still_approved() {
+        let places = InstallPlaces::Linux(LinuxPlaces {
+            managed_root: Some("/home/ann/.local/share/neurowatch/plugins".into()),
+            package_root: "/".into(),
+            trusted_owner: 0,
+        });
+        let package = PackageFiles;
+        let opt = "/opt/nw-motion/bin/nw-motion";
+        assert_eq!(
+            decided_for(opt, Some([3; 32]), &places, &NoReceipts, &package),
+            TrustDecision::Official {
+                plugin: OfficialPlugin::Motion,
+                source: InstallSource::LinuxPackage
+            }
+        );
+        let managed =
+            "/home/ann/.local/share/neurowatch/plugins/nw-motion/0.3.2/nw-motion/bin/nw-motion";
+        let receipt = Kept(vec![(OfficialPlugin::Motion, "0.3.2", [3; 32])]);
+        assert_eq!(
+            decided_for(managed, Some([3; 32]), &places, &receipt, &package),
+            TrustDecision::Official {
+                plugin: OfficialPlugin::Motion,
+                source: InstallSource::RecorderManaged {
+                    version: "0.3.2".into()
+                }
+            }
+        );
+        let changed = decided_for(managed, Some([4; 32]), &places, &receipt, &package);
+        assert_eq!(reason_of(changed), CHANGED);
+    }
+
+    /// The Linux package's files as installed: plain, root's, 0755, and the
+    /// program the running one.
+    struct PackageFiles;
+
+    impl Files for PackageFiles {
+        fn facts(&self, path: &std::path::Path) -> Option<FileFacts> {
+            let file = path == std::path::Path::new("/opt/nw-motion/bin/nw-motion");
+            Some(FileFacts {
+                kind: if file {
+                    FileKind::File
+                } else {
+                    FileKind::Directory
+                },
+                owner: 0,
+                mode: if file { 0o100_755 } else { 0o40_755 },
+                device: 1,
+                inode: if file { 42 } else { 9 },
+            })
+        }
     }
 
     fn manifest_at(version: &str, permissions: &[&str]) -> Manifest {

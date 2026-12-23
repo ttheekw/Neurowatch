@@ -402,76 +402,119 @@ fn windows() -> InstallPlaces {
 #[test]
 fn windows_copies_are_told_apart_by_where_they_run_from() {
     let installed = r"\\?\C:\Users\Ann\AppData\Local\Programs\NeuroWatch Motion\bin\nw-motion.exe";
+    let detect = r"\\?\C:\Users\Ann\AppData\Local\Programs\NeuroWatch Detect\bin\nw-detect.exe";
+    let cased = r"\\?\c:\users\ann\appdata\local\programs\neurowatch motion\BIN\NW-MOTION.EXE";
     let no_receipt: &dyn ReceiptLookup = &NoReceipts;
-    let matching: &dyn ReceiptLookup = &Receipts(vec![(OfficialPlugin::Motion, "0.2.3", HASH)]);
+    let matching: &dyn ReceiptLookup = &Receipts(vec![
+        (OfficialPlugin::Motion, "0.2.3", HASH),
+        (OfficialPlugin::Detect, "0.1.1", HASH),
+    ]);
+    let motion_only: &dyn ReceiptLookup = &Receipts(vec![(OfficialPlugin::Motion, "0.2.3", HASH)]);
     let stale: &dyn ReceiptLookup = &Receipts(vec![(OfficialPlugin::Motion, "0.2.2", [1; 32])]);
+    let unhashed = PeerProcess {
+        image_sha256: None,
+        ..peer(installed)
+    };
+    let managed = |plugin, version: &str| {
+        official(
+            plugin,
+            InstallSource::RecorderManaged {
+                version: version.into(),
+            },
+        )
+    };
     let cases: Vec<(&str, PeerProcess, &str, &dyn ReceiptLookup, Provenance)> = vec![
-        (
-            "installer copy",
-            peer(installed),
-            "nw.motion",
-            no_receipt,
-            official(OfficialPlugin::Motion, InstallSource::WindowsInstaller),
-        ),
-        (
-            "installer copy, path in another case",
-            peer(r"\\?\c:\users\ann\appdata\local\programs\neurowatch motion\BIN\NW-MOTION.EXE"),
-            "nw.motion",
-            no_receipt,
-            official(OfficialPlugin::Motion, InstallSource::WindowsInstaller),
-        ),
         (
             "installed by NeuroWatch, matching its receipt",
             peer(installed),
             "nw.motion",
             matching,
-            official(
-                OfficialPlugin::Motion,
-                InstallSource::RecorderManaged {
-                    version: "0.2.3".into(),
-                },
-            ),
+            managed(OfficialPlugin::Motion, "0.2.3"),
         ),
         (
-            "receipt from before the installer ran over it",
+            "installed by NeuroWatch, path in another case",
+            peer(cased),
+            "nw.motion",
+            matching,
+            managed(OfficialPlugin::Motion, "0.2.3"),
+        ),
+        (
+            "Detect installed by NeuroWatch",
+            peer(detect),
+            "nw.detect",
+            matching,
+            managed(OfficialPlugin::Detect, "0.1.1"),
+        ),
+        // The install folder is the user's own: where the program runs from
+        // proves nothing about its contents without a matching receipt.
+        (
+            "the plugin's own installer's copy: no receipt",
+            peer(installed),
+            "nw.motion",
+            no_receipt,
+            manual_because(NO_RECEIPT),
+        ),
+        (
+            "no receipt, path in another case",
+            peer(cased),
+            "nw.motion",
+            no_receipt,
+            manual_because(NO_RECEIPT),
+        ),
+        (
+            "Detect from its own installer, only Motion's receipt",
+            peer(detect),
+            "nw.detect",
+            motion_only,
+            manual_because(NO_RECEIPT),
+        ),
+        (
+            "a receipt from before the installer ran over it",
             peer(installed),
             "nw.motion",
             stale,
-            official(OfficialPlugin::Motion, InstallSource::WindowsInstaller),
+            manual_because(NOT_THE_COPY_INSTALLED),
         ),
         (
-            "Detect installer copy",
-            peer(r"\\?\C:\Users\Ann\AppData\Local\Programs\NeuroWatch Detect\bin\nw-detect.exe"),
-            "nw.detect",
+            "a receipt, but the program could not be hashed",
+            unhashed.clone(),
+            "nw.motion",
+            matching,
+            manual_because(UNREADABLE),
+        ),
+        (
+            "no receipt, and the program could not be hashed",
+            unhashed,
+            "nw.motion",
             no_receipt,
-            official(OfficialPlugin::Detect, InstallSource::WindowsInstaller),
+            manual_because(NO_RECEIPT),
         ),
         (
             "the other plugin's program",
-            peer(r"\\?\C:\Users\Ann\AppData\Local\Programs\NeuroWatch Detect\bin\nw-detect.exe"),
+            peer(detect),
             "nw.motion",
-            no_receipt,
+            matching,
             manual_because("The program behind this plugin is not NeuroWatch Motion"),
         ),
         (
-            "portable zip run by hand",
+            "portable zip run by hand, even with the receipt's hash",
             peer(r"\\?\C:\Users\Ann\Downloads\nw-motion-windows-x86_64\nw-motion.exe"),
             "nw.motion",
-            no_receipt,
+            matching,
             manual_because(NOT_INSTALLED),
         ),
         (
             "another user's install folder",
             peer(r"\\?\C:\Users\Bob\AppData\Local\Programs\NeuroWatch Motion\bin\nw-motion.exe"),
             "nw.motion",
-            no_receipt,
+            matching,
             manual_because(NOT_INSTALLED),
         ),
         (
             "machine-wide folder",
             peer(r"\\?\C:\Program Files\NeuroWatch Motion\bin\nw-motion.exe"),
             "nw.motion",
-            no_receipt,
+            matching,
             manual_because(NOT_INSTALLED),
         ),
         (
@@ -483,7 +526,7 @@ fn windows_copies_are_told_apart_by_where_they_run_from() {
                 ..peer(installed)
             },
             "nw.motion",
-            no_receipt,
+            matching,
             manual_because(OTHER_USER),
         ),
     ];
@@ -500,7 +543,7 @@ fn windows_copies_are_told_apart_by_where_they_run_from() {
             &peer(installed),
             "nw.motion",
             &nowhere,
-            &NoReceipts,
+            matching,
             &FakeFiles::default()
         ),
         manual_because(NOT_INSTALLED)

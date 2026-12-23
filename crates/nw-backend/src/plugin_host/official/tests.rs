@@ -929,22 +929,42 @@ async fn the_windows_installers_copy_is_started_through_its_launcher() {
         FakeServices::new(false, UnitKind::Missing)
             .starting(move || FakePlugin::serve(&address, detect(), KEY)),
     );
+    // A copy its own installer put in that folder has no receipt from
+    // NeuroWatch: it is started and added, and waits for an administrator.
     let mut host = self::host(
         &dir,
-        Arc::new(Says(Provenance::Official {
-            plugin: OfficialPlugin::Detect,
-            source: InstallSource::WindowsInstaller,
+        Arc::new(Says(Provenance::Manual {
+            reason: provenance::NO_RECEIPT.into(),
         })),
         services.clone(),
     );
     windows(&mut host);
     live(&state, "nw.detect", &detect(), KEY, "pending_approval").await;
     let (result, _) = enable_now(&host, &state, OfficialPlugin::Detect).await;
-    assert!(result.unwrap().approved);
+    let outcome = result.unwrap();
+    assert!(!outcome.approved);
+    assert_eq!(outcome.reason.as_deref(), Some(provenance::NO_RECEIPT));
     assert_eq!(
         *services.launched.lock().unwrap(),
         vec![bin.join("nw-detect-launcher.exe")]
     );
+    let added = serde_json::to_value(&state.read().await.config).unwrap();
+    assert!(added["plugins"]["servers"][0]["approval"].is_null());
+
+    // NeuroWatch's own copy there, matching its receipt, is approved.
+    let mut host = self::host(
+        &dir,
+        Arc::new(Says(Provenance::Official {
+            plugin: OfficialPlugin::Detect,
+            source: InstallSource::RecorderManaged {
+                version: "0.1.1".into(),
+            },
+        })),
+        services,
+    );
+    windows(&mut host);
+    let (result, _) = enable_now(&host, &state, OfficialPlugin::Detect).await;
+    assert!(result.unwrap().approved);
 }
 
 #[tokio::test]
