@@ -83,7 +83,6 @@ from neurowatch.models.motion import (
     uses_camera_events,
     with_camera_events,
 )
-from neurowatch.models.plugins import camera_plugins_text
 from neurowatch.models.privacy import masks_problem
 from neurowatch.models.recording_policy import policy_problem
 from neurowatch.theme import (
@@ -737,7 +736,6 @@ class AddEditCameraDialog(QDialog):
         self._policy_worker: _RpcWorker | None = None
         self._record_action_worker: _RpcWorker | None = None
         self._record_action = ""
-        self._plugins_worker: _RpcWorker | None = None
         #: The Privacy tab asked for the camera's picture (once, when shown).
         self._privacy_picture_asked = False
         self._recording_policy = {
@@ -2403,6 +2401,7 @@ class AddEditCameraDialog(QDialog):
         self._copy_policy_dialog.open()
 
     def _build_motion_tab(self) -> QWidget:
+        from neurowatch.widgets.camera_plugins import CameraPlugins
         from neurowatch.widgets.form_parts import OptionCard, settings_card
 
         w = QWidget()
@@ -2410,6 +2409,16 @@ class AddEditCameraDialog(QDialog):
         vl = QVBoxLayout(w)
         vl.setContentsMargins(4, 4, 8, 4)
         vl.setSpacing(14)
+
+        # ── Analytics plugins ───────────────────────────────────────────
+        card, body, _ = settings_card(
+            "Detection plugins",
+            "Find people, vehicles, animals or motion in this camera's picture. Changes "
+            "made here are saved at once, not with the rest of this window.",
+        )
+        self._plugins = CameraPlugins(self._camera_id, self._endpoint)
+        body.addWidget(self._plugins)
+        vl.addWidget(card)
 
         # ── The camera's own detection ──────────────────────────────────
         card, body, _ = settings_card(
@@ -2430,20 +2439,6 @@ class AddEditCameraDialog(QDialog):
 
         vl.addWidget(card)
 
-        # ── Analytics plugins ───────────────────────────────────────────
-        card, body, _ = settings_card(
-            "Analytics plugins",
-            "Motion detection by NeuroWatch and other analytics (such as licence plates or "
-            "counting) run as plugins. Choose which cameras each one analyses on "
-            "the Plugins page.",
-        )
-        self._plugins_lbl = QLabel(
-            "" if self._camera_id else "Save the camera first, then bind it to a plugin."
-        )
-        self._plugins_lbl.setWordWrap(True)
-        set_label_role(self._plugins_lbl, "hint")
-        body.addWidget(self._plugins_lbl)
-        vl.addWidget(card)
         vl.addStretch()
         self._motion_scroll = _page_scroll(w)
         return self._motion_scroll
@@ -2548,12 +2543,7 @@ class AddEditCameraDialog(QDialog):
         worker.finished.connect(worker.deleteLater)
         self._motion_worker = worker
         worker.start()
-        if self._plugins_worker is None:
-            plugins = _RpcWorker(self._endpoint, "plugins.status")
-            plugins.done.connect(self._on_plugins_status)
-            plugins.finished.connect(plugins.deleteLater)
-            self._plugins_worker = plugins
-            plugins.start()
+        self._plugins.refresh()
 
     def _poll_motion_if_visible(self) -> None:
         if self.isVisible() and self._tabs.tabText(self._tabs.currentIndex()) == DETECTION_TAB:
@@ -2614,16 +2604,6 @@ class AddEditCameraDialog(QDialog):
         self._motion_status_lbl.setToolTip(
             "The camera's names for them:\n" + "\n".join(topics) if topics else ""
         )
-
-    def _on_plugins_status(self, result: object) -> None:
-        self._plugins_worker = None
-        if not self._camera_id:
-            return
-        if isinstance(result, Exception):
-            # Only administrators may read plugins; say nothing then.
-            self._plugins_lbl.setText("")
-            return
-        self._plugins_lbl.setText(camera_plugins_text(result, self._camera_id))
 
     def _camera_card_status(self, text: str, tone: str) -> None:
         from neurowatch.widgets.form_parts import OptionCard
@@ -3008,14 +2988,7 @@ class AddEditCameraDialog(QDialog):
                     pass
                 retire(worker)
                 setattr(self, attribute, None)
-        plugins = self._plugins_worker
-        if plugins is not None:
-            try:
-                plugins.done.disconnect(self._on_plugins_status)
-            except Exception:
-                pass
-            retire(plugins)
-            self._plugins_worker = None
+        self._plugins.stop()
         self._stop_streams_worker()
         self._stop_detect_worker()
         batch = self._batch_worker

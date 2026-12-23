@@ -13,6 +13,9 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   the others. Everything else is in closed sections that say what you changed.
   Needs NeuroWatch Detect and Motion versions with the new layout; older ones
   keep their order.
+- **Set up detection from the camera itself.** **Edit Camera** → **Detection**
+  lists the camera's plugins with what each is doing and a **Settings…**
+  button, and offers connected plugins the camera does not use yet.
 - **The clip of a chosen event is no longer tiny.** The Events tab and
   Playback's event list give it about half the window, and it keeps its shape.
 - **Windows: a recorder started before sign-in takes only its own cloud key.**

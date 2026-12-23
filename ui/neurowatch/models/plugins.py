@@ -1068,23 +1068,6 @@ def _whole(value: object) -> int | None:
     return None
 
 
-def camera_plugins_text(result: object, camera_id: str) -> str:
-    """Which connected plugins analyse ``camera_id`` (``plugins.status``), for
-    the camera's Motion tab."""
-    names = []
-    for status in parse_status(result).values():
-        view = status.bindings.get(camera_id)
-        if view is None:
-            continue
-        name = status.manifest.name if status.manifest and status.manifest.name else status.id
-        binding = PluginBinding(status.id, camera_id)
-        text, _tone = binding_text(binding, view, status.state == "connected")
-        names.append(f"{name} ({text[0].lower()}{text[1:]})" if text else name)
-    if not names:
-        return "No plugin analyses this camera."
-    return "Analysed by " + "; ".join(names) + "."
-
-
 # ---- Plugins that stopped answering ----------------------------------------
 
 

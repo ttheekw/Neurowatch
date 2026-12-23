@@ -147,9 +147,12 @@ def test_camera_edits_preserve_new_recording_policy_fields(qtbot):
 
 def test_motion_tab_reads_camera_events_and_plugins_once_at_a_time(qtbot, monkeypatch):
     from neurowatch.dialogs import camera_dialog
+    from neurowatch.widgets import camera_plugins
 
     calls = []
     monkeypatch.setattr(camera_dialog._RpcWorker, "start", lambda worker: calls.append(worker))
+    jobs = []
+    monkeypatch.setattr(camera_plugins.Job, "start", lambda job: jobs.append(job))
     dialog = camera_dialog.AddEditCameraDialog(
         camera=_camera(motion={"source": "onvif"}),
         ipc_endpoint="unix:/tmp/motion-test-unused.sock",
@@ -158,40 +161,15 @@ def test_motion_tab_reads_camera_events_and_plugins_once_at_a_time(qtbot, monkey
     dialog._load_motion_status()
     assert [(w._method, w._params) for w in calls] == [
         ("motion.status", {"camera_id": "c1"}),
-        ("plugins.status", {}),
     ]
+    assert len(jobs) == 1
     assert calls[0]._endpoint == "unix:/tmp/motion-test-unused.sock"
     dialog._load_motion_status()
-    assert len(calls) == 2, "one request of each kind at a time"
+    assert len(calls) == 1 and len(jobs) == 1, "one request of each kind at a time"
     for i in range(dialog._tabs.count()):
         if dialog._tabs.tabText(i) == "Detection":
             dialog._tabs.setCurrentIndex(i)
     assert dialog._test_panel.isHidden(), "connection testing must not crowd motion settings"
 
-    dialog._on_plugins_status(
-        {
-            "plugins": [
-                {
-                    "id": "motion",
-                    "state": "connected",
-                    "manifest": {"id": "nw.motion", "name": "Motion detection"},
-                    "bindings": {
-                        "c1": {
-                            "state": "active",
-                            "plugin": {"state": "running", "fps": 5.0, "decoder": "avdec_h264"},
-                        }
-                    },
-                }
-            ]
-        }
-    )
-    assert dialog._plugins_lbl.text() == (
-        "Analysed by Motion detection "
-        "(running · 5 pictures a second · decoded in the plugin with avdec_h264)."
-    )
-    dialog._on_plugins_status({"plugins": []})
-    assert dialog._plugins_lbl.text() == "No plugin analyses this camera."
-    dialog._on_plugins_status(RuntimeError("not allowed"))
-    assert dialog._plugins_lbl.text() == ""
     dialog._stop_background_work()
-    assert dialog._motion_worker is None and dialog._plugins_worker is None
+    assert dialog._motion_worker is None and dialog._plugins._job is None
