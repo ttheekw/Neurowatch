@@ -6,10 +6,49 @@ from __future__ import annotations
 
 import base64
 
-from neurowatch.dialogs.camera_dialog import AddEditCameraDialog
+from neurowatch.dialogs.camera_dialog import (
+    AddEditCameraDialog,
+    _split_credentials,
+    _url_host_port,
+)
 from neurowatch.models.camera import CameraConfig
+from neurowatch.models.camera_credentials import HIDDEN_VALUE_NOT_SAVED, has_hidden_address
 
 SECRET_B64 = base64.b64encode(b"secret").decode()
+
+
+def test_new_camera_with_a_hidden_value_stays_open_for_correction(qtbot):
+    dlg = AddEditCameraDialog()
+    qtbot.addWidget(dlg)
+    dlg._show_camera_tab("urls")
+    dlg._a_url.setText("rtsp://cam/main?channel=1;token=REDACTED")
+    dlg._on_accept()
+    assert dlg.result() != dlg.DialogCode.Accepted
+    assert dlg._status_label.text() == HIDDEN_VALUE_NOT_SAVED
+    dlg._a_url.setText("rtsp://cam/main?channel=1;token=typed")
+    dlg._on_accept()
+    assert dlg.result() == dlg.DialogCode.Accepted
+
+
+def test_hidden_addresses_are_allowed_on_edit_and_local_paths_are_unchanged(qtbot):
+    url = "rtsp://cam/main?channel=1;token=REDACTED"
+    dlg = AddEditCameraDialog(camera=CameraConfig(url=url, has_password=True))
+    qtbot.addWidget(dlg)
+    dlg._on_accept()
+    assert dlg.result() == dlg.DialogCode.Accepted
+    assert dlg.get_config().url == url
+    for local in (
+        "/srv/clip?token=REDACTED",
+        "file://localhost/clip?token=REDACTED",
+        r"mfvideo:\\?\usb#token=REDACTED;auth=REDACTED",
+        "rtsp://cam/main?bypass=REDACTED;token=typed",
+    ):
+        assert not has_hidden_address({"url": local})
+    for field in ("device_url", "events_url", "ptz_url"):
+        assert has_hidden_address({"onvif": {field: "http://cam/#x=1;API%2DKEY=REDACTED"}})
+    assert has_hidden_address({"streams": [{"url": url}]})
+    assert has_hidden_address({"sub_url": url})
+
 
 STREAMS = {
     "streams": [
@@ -254,9 +293,28 @@ def test_test_connection_on_a_saved_camera_sends_its_id_not_a_password(qtbot, mo
                 "preview": True,
                 "username": "admin",
                 "password_b64": base64.b64encode(b"changed").decode(),
+                # Still named: hidden values in its address (``?token=REDACTED``)
+                # are tested with the saved ones.
+                "camera_id": "c1",
             },
         ),
     ]
+
+
+def test_an_at_sign_in_the_query_is_not_a_login():
+    assert _split_credentials("http://cam?user=me@example.com&pass=x") == (
+        "http://cam?user=me@example.com&pass=x",
+        "",
+        "",
+    )
+    assert _split_credentials("rtsp://u:p%40ss@cam:554/live?token=a@b#f@g") == (
+        "rtsp://cam:554/live?token=a@b#f@g",
+        "u",
+        "p@ss",
+    )
+    assert _url_host_port("http://cam:8080?user=me@example.com") == ("cam", 8080)
+    assert _url_host_port("rtsp://u:p@[fe80::1]:554#a@b") == ("fe80::1", 554)
+    assert _url_host_port("/dev/video0") == ("", None)
 
 
 def test_clearing_the_username_of_a_saved_camera_clears_its_password(qtbot):

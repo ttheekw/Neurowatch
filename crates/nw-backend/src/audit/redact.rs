@@ -83,14 +83,15 @@ pub fn join(path: &str, key: &str) -> String {
     }
 }
 
-/// Free text (an error message, a name) without logins in addresses,
-/// `password=`-like values, or control characters.
+/// Free text (an error message, a name) without logins or credential
+/// parameters (`?apikey=…`) in addresses, `password=`-like values, or
+/// control characters.
 pub fn scrub_text(text: &str) -> String {
     let text = if text.contains("://") {
         text.split(' ')
             .map(|word| {
                 if word.contains("://") {
-                    crate::camera_credentials::without_userinfo(word)
+                    crate::camera_credentials::redact_url(word)
                 } else {
                     word.to_owned()
                 }
@@ -169,12 +170,12 @@ mod tests {
 
         let camera = json!({
             "name": "Gate",
-            "url": "rtsp://admin:cam-secret@192.0.2.5:554/live?password=qs-secret",
+            "url": "rtsp://admin:cam-secret@192.0.2.5:554/live?password=qs-secret&channel=1",
+            "sub_url": "rtsp://192.0.2.5/sub?apikey=key-secret&Auth=auth-secret&pass=p-secret",
             "username": "admin",
             "password_b64": "Y2FtLXNlY3JldA==",
             "streams": [{"id": "main", "url": "rtsp://u:stream-secret@192.0.2.5/1"}],
             "onvif": {"device_url": "http://admin:onvif-secret@192.0.2.5/onvif"},
-            "sub_url": null,
         });
         let shown = redact_value("cameras", &camera);
         let text = shown.to_string();
@@ -184,6 +185,9 @@ mod tests {
             "stream-secret",
             "onvif-secret",
             "qs-secret",
+            "key-secret",
+            "auth-secret",
+            "p-secret",
             "admin",
         ] {
             assert!(!text.contains(secret), "{secret} leaked: {text}");
@@ -194,8 +198,8 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("rtsp://192.0.2.5:554/live"));
+        assert!(shown["url"].as_str().unwrap().ends_with("&channel=1"));
         assert_eq!(shown["name"], "Gate");
-        assert_eq!(shown["sub_url"], Value::Null);
 
         let channels = json!([
             {"kind": "webhook", "url": "https://hooks.example/abc123", "secret": "hook-secret"},
