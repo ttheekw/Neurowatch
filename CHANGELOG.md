@@ -49,6 +49,11 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   and a link with that name was followed to the file it points to. The test
   file now always gets a new random name, nothing already in the folder is
   opened or deleted, and only NeuroWatch's own test file is removed.
+- **Fixed: looking for USB cameras could leave stuck work behind** when a
+  camera driver did not answer: each new look, for example each time the
+  camera dialog opened, left one more behind, and stopping NeuroWatch waited
+  for them. Now only one look runs at a time, the next one starts once it
+  ends, and stopping NeuroWatch no longer waits for it.
 - Packages for Chocolatey, the Snap Store, Flathub and the TrueNAS apps catalog
   are ready in `packaging/`. They are not in those stores yet.
 - **Single sign-on with SAML 2.0.** People can sign in to the desktop app in
