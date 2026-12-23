@@ -48,6 +48,7 @@ are.
 | Recordings made after the mask was saved | Yes |
 | Playback and exported clips (MP4, timelapse) of those recordings | Yes |
 | Snapshots, event pictures and web portal thumbnails | Yes |
+| [Event clips in alert notifications](alert-clips.md) of masked recordings | Yes |
 | Analytics plugins: the video they receive and the decoded pictures they share | Yes |
 | Cloud backup of the camera's video | Yes |
 | Recordings made **before** the mask was saved, and their playback and exports | **No**: existing recordings are never changed |

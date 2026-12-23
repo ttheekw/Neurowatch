@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QThread, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 
 from neurowatch.service import probe
 from neurowatch.utils.threads import Worker
@@ -28,6 +30,17 @@ Call = Callable[[str, dict[str, Any]], Any]
 def _ask(method: str, params: dict[str, Any], endpoint: str | None) -> Any:
     """One quiet call (None when the recorder does not answer)."""
     return probe.request(method, params, endpoint=endpoint)
+
+
+def open_alert_clip(alert: dict[str, Any]) -> bool:
+    """Open a completed local clip from a notification, if it is still there."""
+    value = alert.get("clip_path")
+    if not isinstance(value, str):
+        return False
+    path = Path(value)
+    if not path.is_absolute() or path.suffix.lower() != ".mp4" or not path.is_file():
+        return False
+    return QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
 
 class AlertFeedWorker(Worker):

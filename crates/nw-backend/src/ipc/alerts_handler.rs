@@ -12,6 +12,7 @@
 use std::sync::Arc;
 
 use nw_core::ipc::RpcError;
+use nw_core::json::ValueExt;
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
@@ -31,7 +32,7 @@ impl AlertsHandler {
         match method {
             "alerts.get" => {
                 let masked = self.state.read().await.config.alerts.masked();
-                serde_json::to_value(masked).map_err(|e| RpcError::internal(e.to_string()))
+                settings_reply(&masked)
             }
             "alerts.set" => self.set(params).await,
             "alerts.test" => self.test(params).await,
@@ -82,8 +83,7 @@ impl AlertsHandler {
             rules = st.config.alerts.rules.len(),
             "Alert settings changed"
         );
-        serde_json::to_value(st.config.alerts.masked())
-            .map_err(|e| RpcError::internal(e.to_string()))
+        settings_reply(&st.config.alerts.masked())
     }
 
     async fn test(&self, params: &Value) -> Result<Value, RpcError> {
@@ -127,6 +127,12 @@ impl AlertsHandler {
     }
 }
 
+fn settings_reply(config: &AlertsConfig) -> Result<Value, RpcError> {
+    let mut value = serde_json::to_value(config).map_err(|e| RpcError::internal(e.to_string()))?;
+    value.set("clip_supported", json!(true));
+    Ok(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,12 +156,15 @@ mod tests {
         let (handler, state, path) = handler();
         let settings = json!({
             "channels": [{"id": "bot", "name": "Family", "kind": "telegram",
-                          "bot_token": "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ", "chat_id": "-100"},
+                          "bot_token": "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ", "chat_id": "-100", "attach_clip": true},
                          {"id": "desk", "name": "Desktop", "kind": "desktop"}],
             "rules": [{"id": "r", "name": "Motion", "kinds": ["motion"], "channels": ["bot", "desk"]}]
         });
         let saved = handler.dispatch("alerts.set", &settings).await.unwrap();
         assert_eq!(saved["channels"][0]["bot_token"], KEPT_SECRET);
+        assert_eq!(saved["clip_supported"], true);
+        assert_eq!(saved["channels"][0]["attach_clip"], true);
+        assert_eq!(saved["channels"][1]["attach_clip"], false);
         let read = handler.dispatch("alerts.get", &json!({})).await.unwrap();
         assert_eq!(read, saved);
         // Sending the masked settings back keeps the token.
@@ -168,6 +177,10 @@ mod tests {
         // Invalid settings change nothing.
         let mut bad = read.clone();
         bad["rules"][0]["channels"] = json!(["nope"]);
+        assert!(handler.dispatch("alerts.set", &bad).await.is_err());
+        assert_eq!(state.read().await.config.alerts, stored);
+        let mut bad = read.clone();
+        bad["channels"][0]["attach_clip"] = json!("yes");
         assert!(handler.dispatch("alerts.set", &bad).await.is_err());
         assert_eq!(state.read().await.config.alerts, stored);
         // A desktop test lands in the desktop list.

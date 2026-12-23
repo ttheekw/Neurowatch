@@ -9,7 +9,8 @@ SETTINGS = {
     ],
     "rules": [
         {"id": "night", "name": "Night motion", "enabled": True, "kinds": ["motion", "tamper"],
-         "cameras": ["cam-1"], "cooldown_sec": 300, "channels": ["phone"], "plugins": ["neurowatch-detect"],
+         "cameras": ["cam-1"], "cooldown_sec": 300, "channels": ["phone"],
+         "plugins": ["neurowatch-detect"],
          "schedule": [{"days": [0, 1, 2, 3, 4, 5, 6], "start": "22:00", "end": "06:00"}]}
     ],
 }
@@ -37,7 +38,8 @@ def test_summaries_ids_and_problems_read_naturally():
     settings = AlertSettings.from_dict(SETTINGS)
     assert channel_summary(settings.channels[0]) == "ntfy push · ntfy.sh/gate · with picture"
     assert rule_summary(settings.rules[0], {"cam-1": "Gate"}, {"phone": "My phone"}) == (
-        "Motion, Camera tampering, neurowatch-detect · Gate · 22:00–06:00 daily · at most every 5 min → My phone"
+        "Motion, Camera tampering, neurowatch-detect · Gate · 22:00–06:00 daily · "
+        "at most every 5 min → My phone"
     )
     assert new_id("My Phone!", {"my-phone"}) == "my-phone-2"
     assert channel_problem(Channel("x", "", "ntfy")) == "Give the channel a name."
@@ -98,6 +100,9 @@ def test_toasts_stack_three_newest_first_and_open_on_click(qtbot):
         qtbot.mouseClick(first, Qt.MouseButton.LeftButton, pos=QPoint(20, 40))
     assert opened.args[0]["title"] == "Alert 3"
     assert len(toasts.shown) == 2
+    with qtbot.waitSignal(toasts.opened) as opened:
+        qtbot.mouseClick(toasts.shown[-1], Qt.MouseButton.LeftButton, pos=QPoint(20, 40))
+    assert opened.args[0]["title"] == "Alert 1"
 
 
 def test_rule_editor_reads_cameras_hours_channels_and_quiet_time(qtbot):
@@ -162,8 +167,9 @@ def test_alerts_dialog_loads_saves_and_lists_what_was_sent(qtbot, monkeypatch):
         def call(self, method, params):
             calls.append((method, params))
             if method == "alerts.history":
-                return {"deliveries": [{"at_ms": 0, "channel_name": "My phone", "title": "Motion · Gate",
-                                        "ok": False, "error": "timed out", "test": False}]}
+                return {"deliveries": [{"at_ms": 0, "channel_name": "My phone",
+                                        "title": "Motion · Gate", "ok": False,
+                                        "error": "timed out", "test": False}]}
             return SETTINGS if method == "alerts.get" else params
 
     monkeypatch.setattr(alerts_dialog, "SyncIpcClient", Client)
@@ -182,3 +188,42 @@ def test_alerts_dialog_loads_saves_and_lists_what_was_sent(qtbot, monkeypatch):
     assert method == "alerts.set" and params["rules"][0]["enabled"] is False
     assert params["channels"][0]["token"] == "••••••••", "the stored secret is kept"
     assert not dialog.dirty
+
+
+def test_event_clip_is_opt_in_and_round_trips(qtbot):
+    from neurowatch.dialogs.alert_editors import ChannelDialog
+    from neurowatch.models.alerts import Channel, channel_summary
+
+    channel = Channel.from_dict(SETTINGS["channels"][0])
+    assert not channel.attach_clip
+    dialog = ChannelDialog(None, channel)
+    qtbot.addWidget(dialog)
+    assert not dialog._clip.isChecked()
+    dialog._clip.setChecked(True)
+    changed = dialog._read()
+    assert changed.to_dict()["attach_clip"] is True
+    assert Channel.from_dict(changed.to_dict()).attach_clip
+    assert "with event clip" in channel_summary(changed)
+    dialog._clip.setChecked(False)
+    assert not dialog._read().attach_clip
+
+
+def test_notification_opens_only_a_local_mp4(tmp_path, monkeypatch):
+    from neurowatch.ipc.alert_feed import QDesktopServices, open_alert_clip
+
+    opened = []
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: opened.append(url) or True)
+    clip = tmp_path / "event.mp4"
+    clip.write_bytes(b"clip")
+    assert open_alert_clip({"clip_path": str(clip)})
+    assert opened[0].toLocalFile() == str(clip)
+    assert not open_alert_clip({"clip_path": "https://example.com/event.mp4"})
+    assert not open_alert_clip({"clip_path": str(tmp_path / "missing.mp4")})
+    monkeypatch.chdir(tmp_path)
+    assert not open_alert_clip({"clip_path": "event.mp4"})
+    other = tmp_path / "event.txt"
+    other.write_bytes(b"not a clip")
+    assert not open_alert_clip({"clip_path": str(other)})
+    assert not open_alert_clip({"clip_path": 123})
+    assert not open_alert_clip({})
+    assert len(opened) == 1

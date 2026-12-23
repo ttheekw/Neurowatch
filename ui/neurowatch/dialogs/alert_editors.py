@@ -157,6 +157,17 @@ class ChannelDialog(QDialog):
         self._picture.setChecked(channel.attach_picture)
         self._picture.setVisible(channel.kind != "desktop")
         layout.addWidget(self._picture)
+        self._clip = QCheckBox(
+            "Open an event clip from the notification"
+            if channel.kind == "desktop"
+            else "Send the event picture and clip"
+        )
+        self._clip.setChecked(channel.attach_clip)
+        self._clip.setToolTip(
+            "Wait for the event to end and its recording padding. If a clip is unavailable, "
+            "send the usual alert."
+        )
+        layout.addWidget(self._clip)
         self._enabled = QCheckBox("Send alerts to this channel")
         self._enabled.setChecked(channel.enabled)
         layout.addWidget(self._enabled)
@@ -184,6 +195,7 @@ class ChannelDialog(QDialog):
         channel.name = self._name.text().strip()
         channel.fields = {name: edit.text().strip() for name, edit in self._fields.items()}
         channel.attach_picture = self._picture.isChecked()
+        channel.attach_clip = self._clip.isChecked()
         channel.enabled = self._enabled.isChecked()
         return channel
 

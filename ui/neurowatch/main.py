@@ -55,7 +55,7 @@ from neurowatch.dialogs.export_video_dialog import ExportVideoDialog
 from neurowatch.dialogs.message import ask, show_message
 from neurowatch.dialogs.new_window_dialog import NewWindowDialog, PageSummary, WindowSummary
 from neurowatch.dialogs.settings_dialog import SettingsDialog
-from neurowatch.ipc.alert_feed import AlertFeedWorker
+from neurowatch.ipc.alert_feed import AlertFeedWorker, open_alert_clip
 from neurowatch.ipc.analytics_feed import AnalyticsFeedWorker
 from neurowatch.ipc.auth import may
 from neurowatch.ipc.event_feed import EventFeedWorker
@@ -738,7 +738,7 @@ class MainWindow(QMainWindow):
         # Desktop alerts: the tray shows them as system notifications; when
         # no tray runs (a source checkout), toasts in this window do.
         self._alert_toasts = AlertToasts(self.centralWidget())
-        self._alert_toasts.opened.connect(lambda _alert: self._title_bar.select_tab("events"))
+        self._alert_toasts.opened.connect(self._open_desktop_alert)
         self._alert_feed = AlertFeedWorker(endpoint or None)
         self._alert_feed.alert.connect(self._on_desktop_alert)
         self._alert_feed.start()
@@ -1133,6 +1133,10 @@ class MainWindow(QMainWindow):
         self._layouts_menu.apply_role()
         self._compact_bar.set_layouts_visible(may("operator"))
         self._load_from_backend()
+
+    def _open_desktop_alert(self, alert: dict) -> None:
+        if not open_alert_clip(alert):
+            self._title_bar.select_tab("events")
 
     def _on_desktop_alert(self, alert: dict) -> None:
         from neurowatch.ipc.auth import current_user

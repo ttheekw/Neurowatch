@@ -56,7 +56,7 @@ async fn security_webhooks_do_not_forward_tokens_or_pictures_on_redirects() {
             secret: "private-hook-token".into(),
         };
         let alert = alert_for(&event(EventKind::Motion, Some("cam-1")), Some("Gate"), None);
-        let result = deliver::deliver(
+        let result = deliver::deliver_with_clip(
             AlertService::default().client.as_ref().unwrap(),
             &target,
             &alert,

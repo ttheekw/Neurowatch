@@ -69,16 +69,18 @@ class Channel:
     attach_picture: bool = False
     #: Kind-specific fields: url/secret, server/topic/token, bot_token/chat_id.
     fields: dict[str, str] = field(default_factory=dict)
+    attach_clip: bool = False
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> Channel:
-        common = {"id", "name", "kind", "enabled", "attach_picture"}
+        common = {"id", "name", "kind", "enabled", "attach_picture", "attach_clip"}
         return cls(
             id=str(raw.get("id", "")),
             name=str(raw.get("name", "")),
             kind=str(raw.get("kind", "desktop")),
             enabled=bool(raw.get("enabled", True)),
             attach_picture=bool(raw.get("attach_picture", False)),
+            attach_clip=bool(raw.get("attach_clip", False)),
             fields={k: str(v) for k, v in raw.items() if k not in common and v is not None},
         )
 
@@ -90,6 +92,8 @@ class Channel:
             "enabled": self.enabled,
             "attach_picture": self.attach_picture,
         }
+        if self.attach_clip:
+            raw["attach_clip"] = True
         for name in FIELDS.get(self.kind, ()):
             value = self.fields.get(name, "").strip()
             if value or name in REQUIRED.get(self.kind, ()):
@@ -279,7 +283,9 @@ def channel_summary(channel: Channel) -> str:
     elif channel.kind == "webhook":
         detail = re.sub(r"^https?://", "", channel.fields.get("url", ""))[:48]
     parts = [kind] + ([detail] if detail else [])
-    if channel.attach_picture and channel.kind != "desktop":
+    if channel.attach_clip:
+        parts.append("with event clip")
+    elif channel.attach_picture and channel.kind != "desktop":
         parts.append("with picture")
     if not channel.enabled:
         parts.append("off")
