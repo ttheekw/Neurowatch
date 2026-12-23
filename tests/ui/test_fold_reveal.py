@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, Qt
-from PySide6.QtWidgets import QFrame, QLabel, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QAbstractSlider, QFrame, QLabel, QScrollArea, QVBoxLayout, QWidget
 
-from neurowatch.utils.reveal import MARGIN, scroll_target
+from neurowatch.utils.reveal import DURATION_MS, MARGIN, reveal, scroll_target
 from neurowatch.widgets.form_parts import Fold
 
 
@@ -50,6 +50,27 @@ def test_a_section_the_user_opens_is_scrolled_into_view(qtbot):
         timeout=3000,
     )
     assert fold.mapTo(area.viewport(), QPoint(0, 0)).y() >= 0
+
+
+def test_the_user_can_scroll_after_a_section_was_shown(qtbot):
+    """The scroll bar kept calling an animation Qt had deleted: every wheel
+    step after the first opened section raised RuntimeError."""
+    area, fold = _page(qtbot)
+    bar = area.verticalScrollBar()
+    fold.set_open(True)
+    with qtbot.captureExceptions() as raised:
+        for _ in range(2):  # and it still scrolls the second time
+            bar.setValue(0)
+            reveal(fold)
+            qtbot.waitUntil(lambda: bar.value() > 0, timeout=3000)
+            qtbot.wait(DURATION_MS + 100)
+            shown = bar.value()
+            bar.triggerAction(QAbstractSlider.SliderAction.SliderSingleStepSub)
+            bar.sliderPressed.emit()
+            qtbot.wait(20)
+            assert bar.value() < shown
+    assert raised == []
+    assert len(bar.children()) == 1
 
 
 def test_a_section_opened_by_the_form_moves_nothing(qtbot):

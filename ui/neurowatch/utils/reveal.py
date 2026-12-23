@@ -46,16 +46,31 @@ def scroll_target(value: int, view: int, top: int, height: int) -> int:
     return min(value, max(0, top - MARGIN))
 
 
+class _Glide(QPropertyAnimation):
+    """The one animation of a scroll bar, kept as long as the bar: the bar's
+    signals stay connected to it, so it must not go when it has run."""
+
+    def __init__(self, bar: QScrollBar) -> None:
+        super().__init__(bar, b"value", bar)
+        self.setDuration(DURATION_MS)
+        self.setEasingCurve(QEasingCurve.Type.OutCubic)
+        # The user's own scrolling wins.
+        bar.sliderPressed.connect(self.stop)
+        bar.actionTriggered.connect(self._give_way)
+
+    def _give_way(self, _action: int) -> None:
+        self.stop()
+
+
 def _glide(bar: QScrollBar, target: int) -> None:
     target = max(bar.minimum(), min(bar.maximum(), target))
+    glide = bar.findChild(_Glide)
+    if glide is not None:
+        glide.stop()
     if target == bar.value():
         return
-    glide = QPropertyAnimation(bar, b"value", bar)
-    glide.setDuration(DURATION_MS)
-    glide.setEasingCurve(QEasingCurve.Type.OutCubic)
+    if glide is None:
+        glide = _Glide(bar)
     glide.setStartValue(bar.value())
     glide.setEndValue(target)
-    # The user's own scrolling wins.
-    bar.sliderPressed.connect(glide.stop)
-    bar.actionTriggered.connect(lambda _action: glide.stop())
-    glide.start(QPropertyAnimation.DeletionPolicy.DeleteWhenStopped)
+    glide.start()
