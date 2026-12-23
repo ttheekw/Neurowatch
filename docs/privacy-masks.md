@@ -71,6 +71,16 @@ pictures. A masked area is constant black, so nothing moving there is detected
 or drawn. A plugin's own watch and ignore zones still apply to the rest of the
 picture.
 
+Desktop Playback's **Search Motion in Area…** compares the saved pictures, so
+the masks baked into a recording stay in effect. It also blacks out the
+camera's current masks in the drawing picture and excludes those pixels from
+the comparison, including when searching older recordings. The current masks
+are excluded from the brightness-shift estimate and never count as
+neighbours of a changed pixel. Black pixels that stay unchanged in the
+recorded picture do not count as motion. Masks baked into a recording do not
+change with the lighting, so when they cover much of the rectangle a lighting
+change is less likely to be discounted and can count as motion.
+
 Motion that the camera detects itself (ONVIF camera events) comes from the
 camera and is not affected by masks.
 

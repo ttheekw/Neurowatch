@@ -58,6 +58,7 @@ from neurowatch.utils.dialogs import run_dialog
 from neurowatch.utils.threads import Worker, retire
 from neurowatch.widgets.cell_widget import AUDIO_AVAILABLE, AUDIO_NONE, AUDIO_ON, CellWidget
 from neurowatch.widgets.figures_legend import FiguresLegend
+from neurowatch.widgets.motion_area_search import MotionAreaSearch
 from neurowatch.widgets.playback_events import PlaybackEventsPane
 from neurowatch.widgets.playback_timeline import PlaybackTimeline
 from neurowatch.widgets.wheel_guard import guard_wheel
@@ -206,6 +207,7 @@ class PlaybackView(QWidget):
         # session_id → (window start, frames in window): the shown frame rate.
         self._frame_counts: dict[str, tuple[float, int]] = {}
 
+        self._area_search: MotionAreaSearch | None = None
         self._worker: _IpcWorker | None = None
         self._bg_workers: set[_IpcWorker] = set()
         self._analytics = PlaybackAnalytics(self._ipc_endpoint(), self)
@@ -367,6 +369,12 @@ class PlaybackView(QWidget):
         # play/pause here instead (see the shortcut below).
         self._load_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         left_layout.addWidget(self._load_btn)
+
+        self._search_area_btn = QPushButton("Search Motion in Area…")
+        set_button_variant(self._search_area_btn, "secondary")
+        self._search_area_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self._search_area_btn.clicked.connect(self._open_area_search)
+        left_layout.addWidget(self._search_area_btn)
 
         # Stop All button
         self._stop_btn = QPushButton("■ Stop All")
@@ -533,6 +541,8 @@ class PlaybackView(QWidget):
     # ------------------------------------------------------------------
 
     def refresh_camera_list(self, cameras: list[CameraConfig]) -> None:
+        if self._area_search is not None and self._area_search.cameras_changed(cameras):
+            self._area_search.reject()
         self._cameras = list(cameras)
         self._populate_camera_list()
 
@@ -663,6 +673,50 @@ class PlaybackView(QWidget):
             self._on_timeline_loaded(result, c, s, e)
 
         self._start_worker(calls, _on_timelines_done, primary=True)
+
+    def _open_area_search(self) -> None:
+        if self._area_search is not None:
+            self._area_search.show()
+            self._area_search.raise_()
+            self._area_search.activateWindow()
+            return
+        if not self._cameras:
+            self._show_placeholder("Add a camera before searching recordings.")
+            return
+        checked = self._checked_camera_ids()
+        start, end = self._picked_range_ms()
+        dialog = MotionAreaSearch(
+            self._ipc_endpoint(),
+            self._cameras,
+            checked[0] if checked else None,
+            start,
+            end,
+            self,
+        )
+        self._area_search = dialog
+        dialog.review_requested.connect(self._review_area_hit)
+        dialog.finished.connect(self._area_search_closed)
+        dialog.show()
+
+    def _area_search_closed(self) -> None:
+        dialog, self._area_search = self._area_search, None
+        if dialog is not None:
+            dialog.deleteLater()
+
+    def _review_area_hit(self, camera_id: str, ts_ms: int) -> None:
+        if self._worker is not None:
+            if self._area_search is not None:
+                self._area_search.status.setText("Playback is loading. Try Review again shortly.")
+            return
+        if (
+            camera_id in self._sessions
+            and self._timeline._range_start_ms <= ts_ms < self._timeline._range_end_ms
+        ):
+            self._timeline.pause()
+            self._events_only.setChecked(False)
+            self._review_event(camera_id, ts_ms)
+        else:
+            self.show_moment(camera_id, ts_ms)
 
     def show_moment(self, camera_id: str, ts_ms: int) -> None:
         """Open one camera's recording at ``ts_ms`` (an event): only that
@@ -1134,6 +1188,8 @@ class PlaybackView(QWidget):
     def recorder_zone_changed(self) -> None:
         """Show the same range, the timeline and the note in the recorder's
         new time zone."""
+        if self._area_search is not None:
+            self._area_search.reject()
         self._zone_note.setText(recorder_time.shown_in_text())
         self._set_range_ms(*self._range_ms)
         self._timeline.recorder_zone_changed()
@@ -1311,12 +1367,16 @@ class PlaybackView(QWidget):
     def pause(self) -> None:
         """Pause what plays (leaving the Playback tab); the position stays."""
         self._timeline.pause()
+        if self._area_search is not None:
+            self._area_search.hide()
 
     # ------------------------------------------------------------------
     # Cleanup
     # ------------------------------------------------------------------
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self._area_search is not None:
+            self._area_search.reject()
         self._stop_all()
         for worker in list(self._bg_workers):
             if worker.isRunning():
