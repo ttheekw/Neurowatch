@@ -9,7 +9,7 @@
 //! - the storage guard says it is missing (its marker is gone or different, an
 //!   unmounted mount point, not answering): an unmounted drive's empty mount
 //!   point never counts as usable;
-//! - a small test file ([`WRITE_TEST_FILE`]) cannot be written in it;
+//! - a small test file ([`WRITE_TEST_PREFIX`]) cannot be written in it;
 //! - its drive has less free space than [`free_floor`].
 //!
 //! Its cameras then record to `<failover>/<camera>/<day>/` (when the failover
@@ -20,7 +20,6 @@
 //! the archive read both.
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -28,8 +27,10 @@ use crate::storage_guard::{Readiness, StorageGuard};
 
 /// A failed-over location goes back after passing every check this long.
 pub const RETURN_AFTER: Duration = Duration::from_secs(120);
-/// The file written (and removed) to see whether a location can be written.
-pub const WRITE_TEST_FILE: &str = ".neurowatch-write-test";
+/// The start of the name of the file written (and removed) to see whether a
+/// location can be written; a random part follows, so a file already in the
+/// folder is never overwritten or removed.
+pub const WRITE_TEST_PREFIX: &str = ".neurowatch-write-test";
 const MIB: u64 = 1024 * 1024;
 const FLOOR_MIN: u64 = 256 * MIB;
 const FLOOR_MAX: u64 = 1024 * MIB;
@@ -63,17 +64,16 @@ pub fn judge(
     Ok(())
 }
 
-/// Write and remove [`WRITE_TEST_FILE`] in `root`; its drive's space. A
-/// folder that does not exist yet is not tested: the guard has passed it, so
-/// it was never recorded to and its first recording creates it.
+/// Write and remove a new test file ([`WRITE_TEST_PREFIX`]) in `root`; its
+/// drive's space. A folder that does not exist yet is not tested: the guard
+/// has passed it, so it was never recorded to and its first recording
+/// creates it.
 pub(crate) fn write_test(root: &Path) -> Result<Option<(u64, u64)>, String> {
     if !root.is_dir() {
         return Ok(None);
     }
-    let path = root.join(WRITE_TEST_FILE);
-    let written = std::fs::File::create(&path).and_then(|mut file| file.write_all(b"ok\n"));
-    let _ = std::fs::remove_file(&path);
-    written.map_err(|error| format!("a test file cannot be written there: {error}"))?;
+    crate::storage_drives::write_probe(root, WRITE_TEST_PREFIX)
+        .map_err(|error| format!("a test file cannot be written there: {error}"))?;
     Ok(crate::storage_drives::space(&root.to_string_lossy()))
 }
 
@@ -447,7 +447,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let guard = StorageGuard::default();
         assert_eq!(probe(&dir, &Readiness::Ready, false, &guard), Ok(()));
-        assert!(!dir.join(WRITE_TEST_FILE).exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing left");
         assert_eq!(
             probe(&dir.join("not-yet"), &Readiness::Ready, false, &guard),
             Ok(()),
@@ -475,6 +475,70 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn the_probe_leaves_a_file_with_the_old_test_name_alone() {
+        let dir =
+            std::env::temp_dir().join(format!("nw-failover-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(WRITE_TEST_PREFIX), b"someone's file").unwrap();
+        let guard = StorageGuard::default();
+        for _ in 0..3 {
+            assert_eq!(probe(&dir, &Readiness::Ready, false, &guard), Ok(()));
+            assert!(write_test(&dir).unwrap().is_some(), "the drive's space");
+        }
+        assert_eq!(
+            std::fs::read(dir.join(WRITE_TEST_PREFIX)).unwrap(),
+            b"someone's file"
+        );
+        assert_eq!(names_in(&dir), [WRITE_TEST_PREFIX]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_never_writes_through_or_removes_a_link_at_the_old_test_name() {
+        let base =
+            std::env::temp_dir().join(format!("nw-failover-{}", uuid::Uuid::new_v4().simple()));
+        let (dir, elsewhere) = (base.join("rec"), base.join("elsewhere"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let target = elsewhere.join("important");
+        std::fs::write(&target, b"keep me").unwrap();
+        let guard = StorageGuard::default();
+
+        std::os::unix::fs::symlink(&target, dir.join(WRITE_TEST_PREFIX)).unwrap();
+        assert_eq!(probe(&dir, &Readiness::Ready, false, &guard), Ok(()));
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep me");
+        assert_eq!(
+            std::fs::read_link(dir.join(WRITE_TEST_PREFIX)).unwrap(),
+            target
+        );
+        assert_eq!(names_in(&dir), [WRITE_TEST_PREFIX]);
+
+        // A dangling link is not created through either.
+        std::fs::remove_file(dir.join(WRITE_TEST_PREFIX)).unwrap();
+        let nowhere = elsewhere.join("not-there");
+        std::os::unix::fs::symlink(&nowhere, dir.join(WRITE_TEST_PREFIX)).unwrap();
+        assert_eq!(probe(&dir, &Readiness::Ready, false, &guard), Ok(()));
+        assert!(!nowhere.exists());
+        assert_eq!(
+            std::fs::read_link(dir.join(WRITE_TEST_PREFIX)).unwrap(),
+            nowhere
+        );
+        assert_eq!(names_in(&dir), [WRITE_TEST_PREFIX]);
+        assert_eq!(names_in(&elsewhere), ["important"]);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

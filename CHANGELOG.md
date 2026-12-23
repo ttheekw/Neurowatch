@@ -32,6 +32,12 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   checked, for local, directory and single sign-on users alike; a wrong or late
   code is recorded as a failed sign-in of that user, and a sign-in left without
   its code leaves no entry.
+- **Fixed: checking that a recording folder can be written could overwrite a
+  file.** To check a folder, NeuroWatch wrote and deleted a test file with a
+  fixed name, so a file already there with that name was emptied and deleted,
+  and a link with that name was followed to the file it points to. The test
+  file now always gets a new random name, nothing already in the folder is
+  opened or deleted, and only NeuroWatch's own test file is removed.
 - Packages for Chocolatey, the Snap Store, Flathub and the TrueNAS apps catalog
   are ready in `packaging/`. They are not in those stores yet.
 - **Single sign-on with SAML 2.0.** People can sign in to the desktop app in
