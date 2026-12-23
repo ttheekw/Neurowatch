@@ -1,6 +1,6 @@
 """The detection tuning helper: recent events of one object kind with their
 score, box size and shape, sorting, previewed limits, suggestions from
-marked false alarms, and the dialog opened from the Events tab."""
+marked false alarms, and the dialog opened from a camera's plugin settings."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from neurowatch.models.camera import CameraConfig
 from neurowatch.models.detection_tuning import Limits, Sample
 from neurowatch.models.event_images import PictureNote
 from neurowatch.models.events import Event
+from neurowatch.models.plugins import PluginsConfig
 
 ROOT = Path(__file__).resolve().parents[2]
 DETECT = {"id": "nw.detect", "name": "NeuroWatch Detect"}
@@ -559,30 +560,68 @@ def test_no_cameras_or_no_object_events_say_so(qtbot, monkeypatch):
     assert dialog.status.text() == "Events could not be read: offline"
 
 
-def test_the_events_tab_opens_the_helper_and_plays_the_chosen_event(qtbot, monkeypatch):
-    from neurowatch.widgets import events_view
+def test_a_cameras_plugin_settings_open_the_helper_and_play_the_chosen_event(qtbot, monkeypatch):
+    from neurowatch.models.plugins import Manifest, PluginBinding, PluginServer
+    from neurowatch.widgets import plugins_view
 
-    view = events_view.EventsView("unix:/tmp/tuning.sock", CAMERAS)
+    listed = {"type": "array", "x-nw-widget": "nw:classes"}
+    detect = Manifest(id="nw.detect", config_schema={"properties": {"classes": listed}})
+    motion = Manifest(id="nw.motion", config_schema={"properties": {"areas": {"type": "array"}}})
+    server = PluginServer("detect", "unix:/x.sock")
+    view = plugins_view.PluginsView("unix:/tmp/tuning.sock", rpc=lambda *_: None)
     qtbot.addWidget(view)
-    view._camera_filter.setCurrentIndex(view._camera_filter.findData("usb-1"))
+    unbound = CameraConfig(id="cam-z", name="Yard", url="rtsp://x/z")
+    view.set_cameras([*CAMERAS, unbound])
+    view._snapshot = plugins_view.Snapshot(
+        config=PluginsConfig(
+            servers=[server],
+            bindings=[PluginBinding("detect", "cam-a"), PluginBinding("detect", "usb-1")],
+        ),
+        status={},
+        cameras=[],
+    )
+    for part in ("_fill_layer_boxes", "_fill_settings", "_refresh_status", "_load_output"):
+        monkeypatch.setattr(view, part, lambda: None)
+    view._selection = ("detect", "usb-1")
+
+    # Only for a plugin that detects kinds of object.
+    monkeypatch.setattr(view, "_manifest", lambda _server: motion)
+    view._show_camera("detect", "usb-1")
+    assert view.tune_button.isHidden()
+    monkeypatch.setattr(view, "_manifest", lambda _server: detect)
+    view._show_camera("detect", "usb-1")
+    assert not view.tune_button.isHidden()
+    assert view.tune_button.text() == "Tune Detection…"
+
     opened: list[Any] = []
 
     def run(dialog):
         opened.append(dialog)
-        dialog.chosen_event = _event(7, cam="usb-1")
+        dialog.chosen_event = _event(7, cam="usb-1") if len(opened) == 1 else None
         return 1
 
-    monkeypatch.setattr(events_view, "run_dialog", run)
+    monkeypatch.setattr(plugins_view, "run_dialog", run)
     monkeypatch.setattr(
         "neurowatch.dialogs.detection_tuning_dialog._ListWorker.start", lambda _worker: None
     )
-    played: list[tuple[str, int]] = []
-    view.play_requested.connect(lambda camera, ms: played.append((camera, ms)))
-    assert view._tune_btn.text() == "Tune Detection…"
-    view._tune_btn.click()
-    assert len(opened) == 1 and opened[0].camera.currentData() == "usb-1"
-    start = _raw(7)["start_ms"]
-    assert played == [("usb-1", start - events_view.PLAY_LEAD_MS)]
+    played: list[Event] = []
+    view.play_requested.connect(played.append)
+    view.tune_button.click()
+    view.tune_button.click()  # closed without choosing an event
+    assert [e.id for e in played] == [7]
+    camera = opened[0].camera
+    assert camera.currentData() == "usb-1"
+    assert [camera.itemData(i) for i in range(camera.count())] == ["cam-a", "usb-1"]
+
+
+def test_the_events_tab_has_no_tuning_button(qtbot):
+    from PySide6.QtWidgets import QPushButton
+
+    from neurowatch.widgets.events_view import EventsView
+
+    view = EventsView("unix:/tmp/tuning.sock", CAMERAS)
+    qtbot.addWidget(view)
+    assert not [b for b in view.findChildren(QPushButton) if "Tune" in b.text()]
 
 
 @pytest.mark.parametrize(

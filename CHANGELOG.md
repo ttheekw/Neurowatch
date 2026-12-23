@@ -33,6 +33,9 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   chooses its models in its settings. Models are added only on the computer the
   plugin runs on (there also with `nw-detect models add FILE`). Needs a new
   NeuroWatch Detect.
+- **Tune Detection… moved** from the Events page to a camera's NeuroWatch
+  Detect settings (**Plugins** → the camera → **Settings**), where the limits it
+  helps you choose are.
 - **Plugins have one name everywhere.** NeuroWatch Detect and Motion were
   listed as "Object detection" and "Motion detection" in some places (their
   new versions fix it; Home Assistant shows the new name too).

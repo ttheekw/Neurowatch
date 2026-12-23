@@ -8,7 +8,7 @@ Read-only: it never changes a detector's settings. Events come from
 (``events.thumbnail``, through :class:`EventImageLoader`), which already
 have privacy masks applied; nothing here decodes video or shows a live
 picture. Opening an event closes the dialog and leaves ``chosen_event``
-for the Events page to play.
+for the page that opened it (a camera's plugin settings) to play.
 """
 
 from __future__ import annotations
@@ -77,7 +77,7 @@ INTRO = (
     "object during the event) and its box in the saved picture: size as a percent of the "
     "picture's area (width × height), and shape as width ÷ height. Sort them to find the "
     "false alarms, mark them, and preview limits below. Nothing here changes the detector: "
-    "set the limits you choose in the camera's NeuroWatch Detect settings, in the kind's "
+    "set the limits you choose in the settings this was opened from, in the kind's "
     "row under What to detect (Confidence; Confirmed at and the box limits under "
     "Fine-tune)."
 )

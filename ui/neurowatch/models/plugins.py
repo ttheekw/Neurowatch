@@ -336,6 +336,16 @@ class Manifest:
         )
 
     @property
+    def detects_kinds(self) -> bool:
+        """Whether a camera chooses which kinds of object it detects, each
+        with its own limits: what Tune Detection helps to choose."""
+        properties = _dict_at(self.config_schema or {}, "properties")
+        return any(
+            isinstance(p, dict) and p.get("x-nw-widget") == "nw:classes"
+            for p in properties.values()
+        )
+
+    @property
     def models(self) -> list[PluginModel]:
         """The detection models it runs; none for a plugin that names none."""
         return plugin_models(self._classes().get("x-nw-models"))

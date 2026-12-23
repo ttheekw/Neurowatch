@@ -529,6 +529,15 @@ class PluginsView(QWidget):
         buttons = QHBoxLayout(bar)
         buttons.setContentsMargins(0, 12, 0, 0)
         buttons.setSpacing(8)
+        self.tune_button = QPushButton("Tune Detection…")
+        self.tune_button.setToolTip(
+            "See this camera's recent detections with their scores and box sizes, to "
+            "choose the limits that remove false alarms"
+        )
+        set_button_variant(self.tune_button, "secondary")
+        self.tune_button.clicked.connect(self.open_tuning)
+        self.tune_button.hide()  # only for a plugin that detects kinds of object
+        buttons.addWidget(self.tune_button)
         self.settings_problem = QLabel("")
         self.settings_problem.setWordWrap(True)
         set_status_tone(self.settings_problem, "error")
@@ -1209,6 +1218,7 @@ class PluginsView(QWidget):
         # Output is the plugin's events: nothing to show for a plugin with none.
         manifest = self._manifest(server.id)
         has_output = manifest is None or manifest.reports_events
+        self.tune_button.setVisible(manifest is not None and manifest.detects_kinds)
         if not has_output and self.camera_tabs.currentIndex() == self._output_tab:
             self.camera_tabs.setCurrentIndex(0)
         self.camera_tabs.setTabVisible(self._output_tab, has_output)
@@ -1345,6 +1355,26 @@ class PluginsView(QWidget):
             return
         server, _binding = selected
         self._apply(self._snapshot.config.with_binding(self._editor.binding(server.id)))
+
+    def open_tuning(self) -> None:
+        """The detection tuning helper for the selected camera, among those
+        this plugin analyses; an event opened there plays."""
+        from neurowatch.dialogs.detection_tuning_dialog import DetectionTuningDialog
+
+        selected = self._selected_binding()
+        if selected is None or self._snapshot is None:
+            return
+        server, binding = selected
+        bound = {b.camera_id for b in self._snapshot.config.bindings_of(server.id)}
+        dialog = DetectionTuningDialog(
+            self._endpoint,
+            [c for c in self._camera_configs if c.id in bound],
+            self,
+            camera_id=binding.camera_id,
+        )
+        run_dialog(dialog)
+        if dialog.chosen_event is not None:
+            self.play_requested.emit(dialog.chosen_event)
 
     def recorder_zone_changed(self) -> None:
         """Count "today" and show event times in the recorder's new time zone."""

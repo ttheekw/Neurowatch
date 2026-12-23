@@ -230,14 +230,6 @@ class EventsView(QWidget):
         )
         self._grouping.currentIndexChanged.connect(self._grouping_changed)
         bar.addWidget(self._grouping, 0, Qt.AlignmentFlag.AlignBottom)
-        self._tune_btn = QPushButton("Tune Detection…")
-        self._tune_btn.setToolTip(
-            "See recent detections' scores and box sizes, to choose the limits that "
-            "remove false alarms"
-        )
-        set_button_variant(self._tune_btn, "secondary")
-        self._tune_btn.clicked.connect(self.open_tuning)
-        bar.addWidget(self._tune_btn, 0, Qt.AlignmentFlag.AlignBottom)
         self._refresh_btn = QPushButton("Refresh")
         self._refresh_btn.setToolTip("Read the event history again")
         set_button_variant(self._refresh_btn, "secondary")
@@ -1172,23 +1164,6 @@ class EventsView(QWidget):
         event = self._selected()
         if event is not None and event.camera_id is not None:
             self.export_requested.emit(event)
-
-    def open_tuning(self) -> None:
-        """The detection tuning helper, for the camera filtered on (else the
-        first); an event opened there plays like one chosen here."""
-        from neurowatch.dialogs.detection_tuning_dialog import DetectionTuningDialog
-
-        camera = self._camera_filter.currentData()
-        dialog = DetectionTuningDialog(
-            self._endpoint,
-            self._cameras,
-            self,
-            camera_id=camera if isinstance(camera, str) else None,
-        )
-        run_dialog(dialog)
-        event = dialog.chosen_event
-        if event is not None and event.camera_id is not None:
-            self.play_requested.emit(event.camera_id, max(0, event.start_ms - PLAY_LEAD_MS))
 
     def _edit_bookmark(self, event: Event) -> None:
         from neurowatch.dialogs.bookmark_dialog import BookmarkDialog
