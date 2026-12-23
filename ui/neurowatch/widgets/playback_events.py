@@ -33,6 +33,10 @@ PAGE_ROWS = 500
 REVIEW_LEAD_MS = 3_000
 
 
+#: What the list keeps when the chosen event's clip takes its room (pixels).
+LIST_LEAST = 160
+
+
 class PlaybackEventsPane(QWidget):
     seek_requested = Signal(str, object)  # epoch milliseconds exceed Qt int32
     export_requested = Signal(object)
@@ -118,11 +122,12 @@ class PlaybackEventsPane(QWidget):
         more_row.addWidget(self._older)
         list_layout.addLayout(more_row)
 
-        self._player = EventClipPlayer(endpoint, compact=True)
+        self._player = EventClipPlayer(endpoint)
         self._preview = EventPreview(
             self._images, compact=True, play_text="Review", player=self._player
         )
         self._preview.hide()
+        self._fitted = False
         self._preview.play_requested.connect(lambda _event: self.review_selected())
         self._preview.export_requested.connect(lambda _event: self.export_selected())
         self._split = QSplitter(Qt.Orientation.Vertical)
@@ -244,6 +249,22 @@ class PlaybackEventsPane(QWidget):
         self._preview.set_event(
             event, self._names.get(event.camera_id or "", "Recorder") if event else ""
         )
+        if event is None:
+            self._fitted = False
+        elif not self._fitted:
+            # Room for the whole clip when an event is first chosen; after that
+            # the divider stays where the user puts it.
+            self._fitted = True
+            QTimer.singleShot(0, self._fit_preview)
+
+    def _fit_preview(self) -> None:
+        total = sum(self._split.sizes())
+        if total <= 0 or self._preview.isHidden():
+            self._fitted = False
+            return
+        wanted = min(self._preview.wanted_height(self._split.width()), total - LIST_LEAST)
+        if wanted > self._split.sizes()[1]:
+            self._split.setSizes([total - wanted, wanted])
 
     def review_selected(self) -> None:
         event = self.selected_event()

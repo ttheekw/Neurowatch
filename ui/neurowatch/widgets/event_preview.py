@@ -19,6 +19,7 @@ from PySide6.QtGui import (
     QPaintEvent,
     QPen,
     QPixmap,
+    QResizeEvent,
     QShowEvent,
 )
 from PySide6.QtWidgets import (
@@ -62,6 +63,10 @@ def _member_line(event: Event) -> str:
     lasted = "ongoing" if event.going_on else duration_text(event)
     text = f"{clock_text(event.start_ms)}  {event.describe()}"
     return f"{text} · {lasted}" if lasted else text
+
+
+#: The tallest picture or clip in the Playback tab's event list.
+COMPACT_PICTURE = 240
 
 
 class _Picture(QWidget):
@@ -280,8 +285,6 @@ class EventPreview(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8 if compact else 12)
         self._picture = _Picture()
-        if compact:
-            self._picture.setMaximumHeight(150)
         self._picture.retry_requested.connect(self.retry)
         layout.addWidget(self._picture)
         if player is not None:
@@ -345,6 +348,23 @@ class EventPreview(QWidget):
         self._bookmark_actions.setVisible(False)
         self._stack.addWidget(content)
         self._stack.setCurrentIndex(0)
+
+    def wanted_height(self, width: int) -> int:
+        """The height at which the picture (or clip) shows whole at ``width``."""
+        page = self._stack.currentWidget().layout()
+        margins = self.contentsMargins()
+        height = page.totalHeightForWidth(width) if page is not None else 0
+        return max(height, self.sizeHint().height()) + margins.top() + margins.bottom()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        # The picture and the clip fill the width, as far as the facts and the
+        # buttons under them stay in view. (The Playback list's preview is only
+        # as tall as it asks to be, so there the limit is a fixed one.)
+        tallest = COMPACT_PICTURE if self._compact else max(180, round(self.height() * 0.6))
+        self._picture.setMaximumHeight(tallest)
+        if self._player is not None:
+            self._player.set_video_max_height(tallest)
 
     # ------------------------------------------------------------------
 

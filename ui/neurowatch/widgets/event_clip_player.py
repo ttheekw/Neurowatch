@@ -21,7 +21,7 @@ from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
 from PySide6.QtCore import QElapsedTimer, QSize, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QHideEvent
+from PySide6.QtGui import QDesktopServices, QHideEvent, QResizeEvent
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -139,6 +139,34 @@ def coverage_of(result: object, start_ms: int, end_ms: int) -> list[tuple[int, i
     return ranges
 
 
+class _Screen(QWidget):
+    """Holds the video at 16:9 across the width it has. A bare tile has no
+    height of its own, and a layout squeezed it to a strip."""
+
+    def __init__(self, video: QWidget) -> None:
+        super().__init__()
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.setMinimumHeight(90)
+        self._video = video
+        video.setParent(self)
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802
+        return max(90, round(width * 9 / 16))
+
+    def sizeHint(self) -> QSize:
+        return QSize(320, 180)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        # Never wider than its height allows: no bars beside the picture.
+        width = min(self.width(), round(self.height() * 16 / 9))
+        height = min(self.height(), round(width * 9 / 16))
+        self._video.setGeometry((self.width() - width) // 2, 0, width, height)
+
+
 class EventClipPlayer(QWidget):
     """The selected event's clip: picture, play/pause, position, download."""
 
@@ -149,7 +177,6 @@ class EventClipPlayer(QWidget):
         self,
         endpoint: str | None,
         *,
-        compact: bool = False,
         runner: Runner | None = None,
         frames: Callable[[str], FrameSource] | None = None,
         clock: Callable[[], int] | None = None,
@@ -193,12 +220,9 @@ class EventClipPlayer(QWidget):
         layout.setSpacing(6)
         self._video = CellWidget()
         self._video.set_mode("playback")
-        self._video.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        self._video.setMinimumHeight(90)
-        if compact:
-            self._video.setMaximumHeight(150)
-        self._video.hide()
-        layout.addWidget(self._video)
+        self._screen = _Screen(self._video)
+        self._screen.hide()
+        layout.addWidget(self._screen)
 
         controls = QHBoxLayout()
         controls.setSpacing(8)
@@ -264,7 +288,12 @@ class EventClipPlayer(QWidget):
         self._show_idle()
 
     def sizeHint(self) -> QSize:
-        return QSize(320, 40)
+        layout = self.layout()
+        return QSize(320, layout.sizeHint().height() if layout is not None else 40)
+
+    def set_video_max_height(self, height: int) -> None:
+        """Keep the video at most this tall, so what is under it stays in view."""
+        self._screen.setMaximumHeight(height)
 
     # ------------------------------------------------------------------
     # What it plays
@@ -473,7 +502,7 @@ class EventClipPlayer(QWidget):
         self._video.update_frame(data, width, height, fmt)
         if not self._showing_video:
             self._showing_video = True
-            self._video.show()
+            self._screen.show()
             self.video_shown.emit(True)
 
     def picture_at(self, at_ms: int) -> None:
@@ -572,7 +601,7 @@ class EventClipPlayer(QWidget):
         self._opening = False
         if self._showing_video:
             self._showing_video = False
-            self._video.hide()
+            self._screen.hide()
             self.video_shown.emit(False)
 
     def _reset(self) -> None:

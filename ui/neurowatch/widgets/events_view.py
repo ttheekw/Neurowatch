@@ -78,6 +78,12 @@ MAX_ROWS = 1000
 PLAY_LEAD_MS = 5_000
 #: Below this width the filters wrap and the details go under the list.
 NARROW_WIDTH = 1100
+#: The list and the selected event's details: half or more for the details,
+#: whose clip is what an event is opened for.
+SPLIT_WIDE = [590, 590]
+SPLIT_STACKED = [300, 680]
+#: Below this the details go under the list; beside it, the clip is larger.
+STACKED_WIDTH = 760
 
 #: Kinds the event list offers besides the recorder's choices (``events.sources``).
 _EXTRA_FILTERS: tuple[tuple[str, str], ...] = (
@@ -191,6 +197,7 @@ class EventsView(QWidget):
         # Changes arrived while the tab was hidden: redraw when it shows.
         self._dirty = False
         self._narrow: bool | None = None
+        self._stacked: bool | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 18, 24, 18)
@@ -441,9 +448,9 @@ class EventsView(QWidget):
         self._history_splitter.setHandleWidth(12)
         self._history_splitter.addWidget(history)
         self._history_splitter.addWidget(self._preview)
-        self._history_splitter.setStretchFactor(0, 3)
-        self._history_splitter.setStretchFactor(1, 2)
-        self._history_splitter.setSizes([760, 420])
+        self._history_splitter.setStretchFactor(0, 1)
+        self._history_splitter.setStretchFactor(1, 1)
+        self._history_splitter.setSizes(SPLIT_WIDE)
         root.addWidget(self._history_splitter, 1)
 
         self._search_timer = QTimer(self)
@@ -518,15 +525,18 @@ class EventsView(QWidget):
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
+        stacked = self.width() < STACKED_WIDTH
+        if stacked != self._stacked:
+            self._stacked = stacked
+            self._history_splitter.setOrientation(
+                Qt.Orientation.Vertical if stacked else Qt.Orientation.Horizontal
+            )
+            self._history_splitter.setSizes(SPLIT_STACKED if stacked else SPLIT_WIDE)
         narrow = self.width() < NARROW_WIDTH
         if narrow == self._narrow:
             return
         self._narrow = narrow
         self._layout_filters(wide=not narrow)
-        self._history_splitter.setOrientation(
-            Qt.Orientation.Vertical if narrow else Qt.Orientation.Horizontal
-        )
-        self._history_splitter.setSizes([600, 380] if narrow else [760, 420])
 
     def _filters_changed(self) -> None:
         self.stop()
