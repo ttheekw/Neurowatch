@@ -328,6 +328,36 @@ class Manifest:
         not has no event history to show. (No list at all: assume it may.)"""
         return not self.permissions or "events" in self.permissions
 
+    def _classes(self) -> dict[str, Any]:
+        """Its first setting that lists what it detects."""
+        properties = _dict_at(self.config_schema or {}, "properties")
+        return next(
+            (p for p in properties.values() if isinstance(p, dict) and "x-nw-models" in p), {}
+        )
+
+    @property
+    def models(self) -> list[PluginModel]:
+        """The detection models it runs; none for a plugin that names none."""
+        return plugin_models(self._classes().get("x-nw-models"))
+
+    @property
+    def adds_models(self) -> bool:
+        """Whether it takes models from this app, on its own computer."""
+        return self._classes().get("x-nw-add-models") is True
+
+    def model_used(self, model: PluginModel, config: dict[str, Any]) -> bool:
+        """Whether a camera with these settings runs ``model``."""
+        models = self.models
+        for key, prop in _dict_at(self.config_schema or {}, "properties").items():
+            if isinstance(prop, dict) and "x-nw-models" in prop:
+                chosen = config.get(key, prop.get("default"))
+                return any(
+                    model_of(models, str(c.get("id"))) == model
+                    for c in (chosen if isinstance(chosen, list) else [])
+                    if isinstance(c, dict)
+                )
+        return False
+
     def wall_layers(self, binding: PluginBinding) -> list[str]:
         """The layers ``binding`` shows on the live wall."""
         if binding.wall_layers is not None:
@@ -861,6 +891,45 @@ def extra_fields(item_schema: object, fixed: frozenset[str]) -> list[ExtraField]
     return result
 
 
+@dataclass(frozen=True)
+class PluginModel:
+    """A model of a detection plugin (``x-nw-models``): whose classes begin
+    with ``prefix`` (none: the plugin's own)."""
+
+    ident: str
+    name: str
+    prefix: str = ""
+    ready: bool = True
+    kinds: int = 0
+    #: The classes a camera starts with when it chooses this model.
+    start: tuple[str, ...] = ()
+    error: str = ""
+
+
+def plugin_models(value: object) -> list[PluginModel]:
+    """``x-nw-models`` of a ``nw:classes`` setting."""
+    models = [
+        PluginModel(
+            str(m["id"]),
+            str(m.get("name") or m["id"] or "Built in"),
+            str(m.get("prefix") or ""),
+            m.get("state", "ready") == "ready",
+            _whole(m.get("kinds")) or 0,
+            tuple(str(c) for c in m["start"]) if isinstance(m.get("start"), list) else (),
+            str(m.get("error") or ""),
+        )
+        for m in (value if isinstance(value, list) else [])
+        if isinstance(m, dict) and isinstance(m.get("id"), str)
+    ]
+    return models if len({m.prefix for m in models}) == len(models) else []
+
+
+def model_of(models: Sequence[PluginModel], ident: str) -> PluginModel | None:
+    """The model a class belongs to: the longest prefix it begins with."""
+    owners = [m for m in models if ident.startswith(m.prefix)]
+    return max(owners, key=lambda m: len(m.prefix), default=None)
+
+
 @dataclass
 class FormField:
     """One setting of a plugin's configuration, as its JSON Schema describes it."""
@@ -899,6 +968,8 @@ class FormField:
     #: class's row, and what the ends of the confidence slider mean.
     alerts_key: str = ""
     confidence_ends: tuple[str, str] | None = None
+    #: ``classes``: the models that know them (``x-nw-models``).
+    models: list[PluginModel] = field(default_factory=list)
 
 
 def _dict_at(value: dict[str, Any], *keys: str) -> dict[str, Any]:
@@ -1017,6 +1088,7 @@ def form_fields(schema: object) -> list[FormField]:
                 section=str(prop.get("x-nw-section") or ""),
                 alerts_key=str(prop.get("x-nw-alerts") or "") if shown == "classes" else "",
                 confidence_ends=_ends(confidence.get("x-nw-ends")) if shown == "classes" else None,
+                models=plugin_models(prop.get("x-nw-models")) if shown == "classes" else [],
             )
         )
     lists = {f.key: set(f.choices) for f in fields if f.kind == "many"}

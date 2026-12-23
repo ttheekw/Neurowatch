@@ -26,10 +26,13 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 - **Each watched area can have its own confidence**, beside its box sizes and
   the time something must stay, all in view for the chosen area. Needs a new
   NeuroWatch Detect.
-- **Use your own detection models, several at once.** `nw-detect models add
-  FILE` checks an ONNX model (YOLOX, YOLOv5 to v12, YOLO26) and adds it beside
-  the built-in one. What it detects appears under **What to detect**; a camera
-  runs only the models it chose something of. Needs a new NeuroWatch Detect.
+- **Use your own detection models, several at once.** **Plugins** → **NeuroWatch
+  Detect** → **Models** → **Add Model…** takes an ONNX model (YOLOX, YOLOv5 to
+  v12, YOLO26). NeuroWatch Detect checks it and loads it while it runs, and the
+  list says whether each model is ready or why it can't be used. Each camera
+  chooses its models in its settings. Models are added only on the computer the
+  plugin runs on (there also with `nw-detect models add FILE`). Needs a new
+  NeuroWatch Detect.
 - **Plugins have one name everywhere.** NeuroWatch Detect and Motion were
   listed as "Object detection" and "Motion detection" in some places (their
   new versions fix it; Home Assistant shows the new name too).

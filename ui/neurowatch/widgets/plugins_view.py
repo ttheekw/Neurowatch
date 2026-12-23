@@ -70,13 +70,17 @@ from neurowatch.models.analytics import (
     markings_reported,
 )
 from neurowatch.models.camera import CameraConfig
+from neurowatch.models.detect_models import models_folder
 from neurowatch.models.events import Event, clock_text, duration_text, label
 from neurowatch.models.plugins import (
     HOSTED_BADGE,
+    Manifest,
     PluginBinding,
     PluginConnectionNotice,
+    PluginModel,
     PluginsConfig,
     PluginServer,
+    ServerStatus,
     binding_decoding,
     binding_note,
     binding_text,
@@ -97,6 +101,7 @@ from neurowatch.utils.dialogs import run_dialog
 from neurowatch.widgets.analytics_paint import marker_pixmap
 from neurowatch.widgets.form_parts import settings_card
 from neurowatch.widgets.official_plugin_cards import OfficialPluginCards
+from neurowatch.widgets.plugin_models import ModelsCard
 
 logger = logging.getLogger(__name__)
 
@@ -687,14 +692,35 @@ class PluginsView(QWidget):
         if self._selection is not None and self._selection[1] is None:
             plugin = self._selection[0]
             before, after = previous.get(plugin), result.get(plugin)
+            old = before.manifest if before else None
+            new = after.manifest if after else None
             before_key = before.manifest.public_key if before and before.manifest else ""
             after_key = after.manifest.public_key if after and after.manifest else ""
             if (before.state if before else "", before_key) != (
                 after.state if after else "",
                 after_key,
-            ):
+            ) or (new is not None and (old.models if old else []) != new.models):
                 self._show_plugin(plugin)
+        elif self._selection is not None:
+            self._follow_schema(result)
         self._refresh_status()
+
+    def _follow_schema(self, current: dict[str, ServerStatus]) -> None:
+        """The plugin's settings changed (a model was added): show the camera's
+        form anew, unless it holds changes not saved yet."""
+        selected = self._selected_binding()
+        if selected is None or self._editor is None:
+            return
+        server, _binding = selected
+        after = current.get(server.id)
+        if after is None or after.manifest is None:
+            return
+        shown = self._editor.manifest
+        if shown is not None and shown.config_schema == after.manifest.config_schema:
+            return
+        if self._editor.edited():
+            return
+        self._fill_settings()
 
     def _connection_read_failed(self, error: Exception) -> None:
         self.connection_problem.setText(
@@ -1088,6 +1114,9 @@ class PluginsView(QWidget):
         body.addLayout(rows)
         layout.addWidget(card)
 
+        if manifest is not None and manifest.models and not hosted:
+            layout.addWidget(self._models_card(server, manifest))
+
         if server.managed is None:
             address, address_body, _ = settings_card("Connection")
             where = QLabel(server.address)
@@ -1103,6 +1132,31 @@ class PluginsView(QWidget):
         self._refresh_status()
         if manifest is not None and manifest.reports_events:
             self._load_plugin_today(manifest.id, [b.camera_id for b in bindings])
+
+    def _models_card(self, server: PluginServer, manifest: Manifest) -> ModelsCard:
+        """The plugin's models. Added here only to one on this computer: its
+        address is a local socket and its folder is ours."""
+
+        def users(model: PluginModel) -> list[str]:
+            if self._snapshot is None:
+                return []
+            return [
+                self._camera_name(b.camera_id)
+                for b in self._snapshot.config.shown_bindings_of(server.id)
+                if manifest.model_used(model, b.config)
+            ]
+
+        def connected() -> bool:
+            status = self._snapshot.status.get(server.id) if self._snapshot else None
+            return server.enabled and status is not None and status.state == "connected"
+
+        local = manifest.adds_models and server.address.startswith(("unix:", "pipe:"))
+        return ModelsCard(
+            manifest.models,
+            users,
+            folder=models_folder() if local else None,
+            connected=connected,
+        )
 
     def _load_plugin_today(self, topic: str, cameras: list[str]) -> None:
         if not cameras or self._output_job is not None:

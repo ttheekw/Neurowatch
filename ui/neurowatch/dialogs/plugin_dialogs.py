@@ -42,6 +42,7 @@ from neurowatch.models.plugins import (
     FormField,
     Manifest,
     PluginBinding,
+    PluginModel,
     PluginsConfig,
     PluginServer,
     ServerStatus,
@@ -51,6 +52,7 @@ from neurowatch.models.plugins import (
     form_fields,
     form_sections,
     group_status,
+    model_of,
     parse_status,
     server_id_problem,
     shape_summary,
@@ -523,6 +525,16 @@ class _ClassesPicker(QWidget):
             about.setWordWrap(True)
             set_label_role(about, "hint")
             layout.addWidget(about)
+        #: The models this camera uses, and their check boxes: asked first when
+        #: the plugin has more than one. Only their kinds are offered below.
+        self.model_boxes: dict[str, QCheckBox] = {}
+        self._models_on = {
+            model.ident
+            for ident in (list(saved) or suggested)
+            if (model := model_of(item.models, ident)) is not None
+        }
+        if len(item.models) > 1:
+            self._models_row(layout)
         top = QHBoxLayout()
         top.setSpacing(12)
         self.search = QLineEdit()
@@ -533,6 +545,7 @@ class _ClassesPicker(QWidget):
         top.addWidget(self.search, 1)
         self.show_all = show_all_button(len(item.choices))
         self.show_all.toggled.connect(self._filter)
+        self.show_all.toggled.connect(lambda _on: self._say_models())
         top.addWidget(self.show_all)
         self.summary = QLabel()
         set_label_role(self.summary, "hint")
@@ -603,6 +616,82 @@ class _ClassesPicker(QWidget):
                 self._ensure_controls(choice)
             box.toggled.connect(lambda on, c=choice: self._chosen(c, on))
         self._filter()
+
+    # -- models ---------------------------------------------------------
+
+    def _models_row(self, layout: QVBoxLayout) -> None:
+        title = QLabel("Models")
+        set_label_role(title, "emphasis")
+        layout.addWidget(title)
+        grid = FieldGrid(cell_width=250, max_columns=3)
+        for model in self._item.models:
+            box = QCheckBox(model.name)
+            box.setChecked(model.ident in self._models_on)
+            if not model.ready:
+                box.setText(f"{model.name} (can't be used)")
+                box.setToolTip(model.error)
+                box.setEnabled(box.isChecked())  # it can be let go of
+            box.toggled.connect(lambda on, m=model: self._use_model(m, on))
+            self.model_boxes[model.ident] = box
+            grid.add(box)
+        layout.addWidget(grid)
+        self.model_note = QLabel("")
+        self.model_note.setWordWrap(True)
+        layout.addWidget(self.model_note)
+
+    def _use_model(self, model: PluginModel, on: bool) -> None:
+        """Choosing a model chooses the kinds it starts with; letting go of it
+        lets go of all of its kinds: a camera runs the models of its kinds."""
+        own = [c for c in self._item.choices if model_of(self._item.models, c) == model]
+        if on:
+            self._models_on.add(model.ident)
+            start = [c for c in model.start if c in own]
+            # With nothing to start with, some rows to choose from.
+            self._short.update(start or own[:8])
+            for choice in start:
+                self.boxes[choice].setChecked(True)
+        else:
+            self._models_on.discard(model.ident)
+            for choice in own:
+                self.boxes[choice].setChecked(False)
+        self._filter()
+        self._summarise()
+        self.changed.emit()
+
+    def _offered(self, choice: str) -> bool:
+        """Whether a model this camera uses knows it."""
+        if not self.model_boxes:
+            return True
+        model = model_of(self._item.models, choice)
+        return model is None or model.ident in self._models_on
+
+    def _say_models(self) -> None:
+        if not self.model_boxes:
+            return
+        offered = sum(self._offered(c) for c in self._item.choices)
+        self.search.setPlaceholderText(f"Find another kind ({offered} in all)")
+        self.show_all.setText("Show fewer" if self.show_all.isChecked() else f"Show all {offered}")
+        chosen = self.chosen()
+        idle = [
+            m.name
+            for m in self._item.models
+            if m.ident in self._models_on
+            and not any(model_of(self._item.models, c) == m for c in chosen)
+        ]
+        if not self._models_on:
+            text, tone = "Choose a model, or nothing is looked for.", "warning"
+        elif idle:
+            text, tone = f"Choose what {' and '.join(idle)} should look for below.", "warning"
+        elif len(self._models_on) > 1:
+            text, tone = (
+                "Each model looks at every picture, so more models take more time.",
+                "muted",
+            )
+        else:
+            text, tone = "", "muted"
+        self.model_note.setText(text)
+        self.model_note.setVisible(bool(text))
+        set_status_tone(self.model_note, tone)
 
     # -- layout ---------------------------------------------------------
 
@@ -897,7 +986,9 @@ class _ClassesPicker(QWidget):
         shown = 0
         self._filtered_out = set()
         for choice, box in self.boxes.items():
-            if needle:
+            if not self._offered(choice):
+                visible = False
+            elif needle:
                 visible = needle in box.text().casefold() or needle in choice.casefold()
             else:
                 visible = everything or choice in self._short
@@ -914,6 +1005,7 @@ class _ClassesPicker(QWidget):
 
     def _summarise(self, *_args: object) -> None:
         self.summary.setText(f"{len(self.chosen())} chosen")
+        self._say_models()
 
     def values(self) -> list[Any]:
         chosen: list[Any] = []
@@ -1022,6 +1114,9 @@ class BindingEditor(QWidget):
         self._zones: ZoneEditor | None = None
         self._zones_key = ""
         self._shapes: ShapeEditor | None = None
+        #: The settings as the form showed them, taken once it shows (reading
+        #: them makes every row).
+        self._opened_as: PluginBinding | None = None
         #: The list setting shown as the class table's Alert column.
         self._alerts_key = ""
 
@@ -1208,6 +1303,24 @@ class BindingEditor(QWidget):
 
         self.camera.currentIndexChanged.connect(self._on_camera)
         self._on_camera()
+
+    @property
+    def manifest(self) -> Manifest | None:
+        """What the form was drawn from."""
+        return self._manifest
+
+    def edited(self) -> bool:
+        """Whether it holds changes that are not saved."""
+        return self._opened_as is not None and self.binding("") != self._opened_as
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        if self._opened_as is None:
+            QTimer.singleShot(0, self, self._note_opened)
+
+    def _note_opened(self) -> None:
+        if self._opened_as is None:
+            self._opened_as = self.binding("")
 
     def _block(
         self, item: FormField, config: dict[str, Any], *, with_title: bool = True
