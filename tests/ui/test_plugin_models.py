@@ -100,9 +100,11 @@ def test_a_chosen_model_with_nothing_to_look_for_says_so(qtbot: Any) -> None:
     assert "nothing is looked for" in picker.model_note.text()
 
 
-def test_one_model_asks_nothing(qtbot: Any) -> None:
+def test_one_model_is_shown_with_where_to_add_more(qtbot: Any) -> None:
     form = editor(qtbot, models=[OWN])
-    assert form._inputs["classes"].model_boxes == {}
+    picker = form._inputs["classes"]
+    assert [b.isChecked() for b in picker.model_boxes.values()] == [True]
+    assert "Add Model" in picker.model_note.text() and not picker.model_note.isHidden()
     assert not form.edited()
 
 

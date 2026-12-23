@@ -970,6 +970,8 @@ class FormField:
     confidence_ends: tuple[str, str] | None = None
     #: ``classes``: the models that know them (``x-nw-models``).
     models: list[PluginModel] = field(default_factory=list)
+    #: ``classes``: more models can be added in the app (``x-nw-add-models``).
+    adds_models: bool = False
 
 
 def _dict_at(value: dict[str, Any], *keys: str) -> dict[str, Any]:
@@ -1089,6 +1091,7 @@ def form_fields(schema: object) -> list[FormField]:
                 alerts_key=str(prop.get("x-nw-alerts") or "") if shown == "classes" else "",
                 confidence_ends=_ends(confidence.get("x-nw-ends")) if shown == "classes" else None,
                 models=plugin_models(prop.get("x-nw-models")) if shown == "classes" else [],
+                adds_models=shown == "classes" and prop.get("x-nw-add-models") is True,
             )
         )
     lists = {f.key: set(f.choices) for f in fields if f.kind == "many"}

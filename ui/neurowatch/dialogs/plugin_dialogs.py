@@ -525,15 +525,16 @@ class _ClassesPicker(QWidget):
             about.setWordWrap(True)
             set_label_role(about, "hint")
             layout.addWidget(about)
-        #: The models this camera uses, and their check boxes: asked first when
-        #: the plugin has more than one. Only their kinds are offered below.
+        #: The models this camera uses, and their check boxes: asked first, also
+        #: with one model (hidden, nobody found where to choose).
+        #: Only their kinds are offered below.
         self.model_boxes: dict[str, QCheckBox] = {}
         self._models_on = {
             model.ident
             for ident in (list(saved) or suggested)
             if (model := model_of(item.models, ident)) is not None
         }
-        if len(item.models) > 1:
+        if item.models:
             self._models_row(layout)
         top = QHBoxLayout()
         top.setSpacing(12)
@@ -685,6 +686,11 @@ class _ClassesPicker(QWidget):
         elif len(self._models_on) > 1:
             text, tone = (
                 "Each model looks at every picture, so more models take more time.",
+                "muted",
+            )
+        elif len(self._item.models) == 1 and self._item.adds_models:
+            text, tone = (
+                "To use your own model here, add it on the plugin's page (Models → Add Model…).",
                 "muted",
             )
         else:
