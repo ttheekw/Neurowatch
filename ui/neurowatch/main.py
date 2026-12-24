@@ -127,7 +127,7 @@ from neurowatch.widgets.camera_panel import CameraPanel
 from neurowatch.widgets.compact_bar import CompactTitleBar
 from neurowatch.widgets.decoder_notice import DecoderDriverNotice
 from neurowatch.widgets.detached_wall import DEFAULT_CYCLE_INTERVAL, DetachedWallWindow
-from neurowatch.widgets.edition_notice import EditionNotice, open_unlimited
+from neurowatch.widgets.edition_notice import EditionNotice, open_pricing
 from neurowatch.widgets.events_view import EventsView
 from neurowatch.widgets.floor_plans_view import FloorPlansView
 from neurowatch.widgets.handover_pool import HandoverPool, stop_readers
@@ -948,10 +948,10 @@ class MainWindow(QMainWindow):
                 self,
                 "Camera Limit Reached",
                 limit_message(result.data),
-                yes_text="Get NeuroWatch Unlimited",
+                yes_text="See License Tiers",
                 no_text="Close",
             ):
-                open_unlimited(self._edition)
+                open_pricing(self._edition)
             return
         if isinstance(result, IpcError):
             show_message(self, "Backend Error", result.message, kind="warning")

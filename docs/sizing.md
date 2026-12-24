@@ -4,7 +4,7 @@ NeuroWatch is an open-source NVR (network video recorder) for IP cameras on Linu
 
 There is no single "how many cameras" figure. The load depends on your cameras, their codecs and bit rates, your graphics hardware and how many cameras are on screen ([why runs, not a camera count](technical/performance.md#in-short)). Plan from the runs below, then check your own machine with Diagnostics.
 
-The free download runs up to 16 cameras; NeuroWatch Unlimited has no software camera limit (see [Installing](../README.md#installing)). The 64-camera run below used a build without the limit.
+Without a license NeuroWatch runs up to 16 cameras; a license raises the limit to 32, 64, 96, 128 or 256 cameras (see [Licensing](licensing.md)). The 64-camera run below used a build without the limit.
 
 ## Contents
 

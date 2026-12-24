@@ -1,4 +1,4 @@
-"""Free (16-camera) and unlimited builds in the desktop UI."""
+"""The camera limit in the desktop UI: from the recorder's license at run time."""
 
 from __future__ import annotations
 
@@ -10,57 +10,90 @@ from neurowatch.ipc.sync_client import IpcError
 from neurowatch.models.edition import CAMERA_LIMIT_REACHED, Edition, limit_message
 from neurowatch.widgets.edition_notice import EditionNotice
 
-FREE_STATUS = {
+HELD_STATUS = {
     "edition": "free",
     "camera_limit": 16,
+    "license_status": "free",
     "cameras_over_limit": [{"id": "a", "name": "Gate"}, {"id": "b", "name": "Yard"}],
-    "downloads_url": "https://neurowatch.app/downloads",
+    "pricing_url": "https://neurowatch.app/pricing",
 }
 
 
 def test_the_status_names_the_cameras_held_back() -> None:
-    edition = Edition.from_status(FREE_STATUS)
+    edition = Edition.from_status(HELD_STATUS)
     assert edition.camera_limit == 16
     assert edition.over_limit == ("Gate", "Yard")
-    assert edition.notice == "2 cameras not running (free version: 16 cameras)"
+    assert edition.notice == "2 cameras not running (camera limit: 16)"
     assert "Gate, Yard" in edition.notice_detail
-    assert edition.unlimited_url == "https://neurowatch.app/downloads?edition=unlimited"
+    assert "Settings → License" in edition.notice_detail
+    assert edition.pricing_url == "https://neurowatch.app/pricing"
 
 
-def test_an_unlimited_or_older_recorder_shows_no_notice() -> None:
-    assert Edition.from_status({"edition": "unlimited", "camera_limit": None}).notice == ""
+def test_the_limit_follows_the_license() -> None:
+    licensed = Edition.from_status(
+        {"edition": "licensed", "camera_limit": 64, "license_status": "active", "license_tier": 64}
+    )
+    assert licensed.camera_limit == 64
+    assert licensed.license_tier == 64
+    assert licensed.notice == ""
+
+
+def test_a_license_problem_shows_a_notice_that_cameras_keep_running() -> None:
+    edition = Edition.from_status(
+        {
+            "camera_limit": 16,
+            "license_status": "invalid",
+            "license_warning": "The license signature is not valid.",
+        }
+    )
+    assert edition.notice.startswith("License problem")
+    assert "keeps running" in edition.notice_detail
+
+
+def test_an_older_recorder_or_odd_values_show_no_notice() -> None:
     assert Edition.from_status({"status": "running"}).notice == ""
     assert Edition.from_status(None).notice == ""
-    odd = Edition.from_status({**FREE_STATUS, "downloads_url": "http://evil.example"})
-    assert odd.downloads_url == "https://neurowatch.app/downloads"
+    assert Edition.from_status({"camera_limit": None}).camera_limit == 16
+    odd = Edition.from_status({**HELD_STATUS, "pricing_url": "http://evil.example"})
+    assert odd.pricing_url == "https://neurowatch.app/pricing"
 
 
-def test_the_notice_shows_only_while_cameras_are_held_and_opens_the_downloads_page(
+def test_the_notice_shows_only_while_cameras_are_held_and_opens_the_pricing_page(
     qtbot, monkeypatch
 ) -> None:
     opened: list[str] = []
-    monkeypatch.setattr(notice_mod, "open_unlimited", lambda e: opened.append(e.unlimited_url))
+    monkeypatch.setattr(notice_mod, "open_pricing", lambda e: opened.append(e.pricing_url))
     notice = EditionNotice()
     qtbot.addWidget(notice)
-    notice.set_edition(Edition.from_status(FREE_STATUS))
+    notice.set_edition(Edition.from_status(HELD_STATUS))
     assert not notice.isHidden()
     assert notice.text().startswith("2 cameras not running")
     notice.clicked.emit()
-    assert opened == ["https://neurowatch.app/downloads?edition=unlimited"]
+    assert opened == ["https://neurowatch.app/pricing"]
     notice.set_edition(Edition())
     assert notice.isHidden()
 
 
-def test_a_refused_camera_offers_neurowatch_unlimited(monkeypatch) -> None:
+def test_a_refused_camera_offers_the_license_tiers(monkeypatch) -> None:
     asked: list[str] = []
+    buttons: list[str] = []
     opened: list[Edition] = []
-    monkeypatch.setattr(main_mod, "ask", lambda _p, title, text, **_k: asked.append(text) or True)
-    monkeypatch.setattr(main_mod, "open_unlimited", opened.append)
-    window = SimpleNamespace(_edition=Edition.from_status(FREE_STATUS), _cameras=[])
-    error = IpcError(CAMERA_LIMIT_REACHED, "limit", {"camera_limit": 16})
+
+    def fake_ask(_p, title, text, **kwargs):
+        asked.append(text)
+        buttons.append(kwargs.get("yes_text", ""))
+        return True
+
+    monkeypatch.setattr(main_mod, "ask", fake_ask)
+    monkeypatch.setattr(main_mod, "open_pricing", opened.append)
+    window = SimpleNamespace(_edition=Edition.from_status(HELD_STATUS), _cameras=[])
+    error = IpcError(CAMERA_LIMIT_REACHED, "limit", {"camera_limit": 32})
 
     main_mod.MainWindow._on_add_camera_result(window, error, None)  # type: ignore[arg-type]
 
-    assert asked == [limit_message({"camera_limit": 16})]
-    assert "up to 16 cameras" in asked[0]
+    assert asked == [limit_message({"camera_limit": 32})]
+    assert "up to 32 cameras" in asked[0]
+    assert "keep running" in asked[0]
+    assert "$99" in asked[0]
+    assert buttons == ["See License Tiers"]
     assert opened == [window._edition]

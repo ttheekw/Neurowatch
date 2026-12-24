@@ -7,7 +7,7 @@
 <p align="center">
   <b>Turn the computer you already have into a security camera recorder.</b><br>
   Watch every camera live, record around the clock to your own drive, and find any moment in seconds.<br>
-  Free for up to 16 cameras; NeuroWatch Unlimited is now USD 0 (normally USD 50), with sign-up required to download. Open source. No account needed for local use.
+  Free forever for up to 16 cameras; licenses for 32 to 256 cameras. Open source. No account needed for local use.
 </p>
 
 <p align="center">
@@ -50,7 +50,7 @@
 ### Why NeuroWatch
 
 - **Record to your own drive.** Cloud access and external alert notifications are optional; local recording works without a cloud account.
-- **Free for up to 16 cameras.** NeuroWatch Unlimited removes the software camera limit; capacity depends on your computer. Both editions are open source and can be used at home or in a business.
+- **Free forever for up to 16 cameras.** A license raises the limit to 32, 64, 96, 128 or 256 cameras ([licensing](docs/licensing.md)); capacity depends on your computer. There is one download, open source, for use at home or in a business.
 - **Connect your existing cameras.** Add RTSP streams or use **Search Network** to discover ONVIF cameras. Compatibility depends on the camera's streams and ONVIF support.
 - **Keep recording in the background.** Recording carries on after you close the window, can start automatically, and reconnects cameras when they drop.
 - **Watch from anywhere, if you want to.** Optional NeuroWatch Cloud access shows your cameras in a browser. Cloud plans are separate from the desktop editions.
@@ -289,7 +289,7 @@ People, cars, animals and other objects are found by a second free plugin, **[Ne
 - **Headless mode** for a computer without a screen: NeuroWatch can run without the desktop window. On Linux with a systemd user service and boot startup enabled, recording starts even if nobody logs in. See [Running without a screen](#running-without-a-screen).
 
 ### NeuroWatch Cloud (optional)
-NeuroWatch Cloud is an optional online service for browser access. Its plans are separate from the Free and Unlimited desktop editions; see [neurowatch.app](https://neurowatch.app) for current plans. Cloud support is built into both editions and source builds.
+NeuroWatch Cloud is an optional online service for browser access. Its plans are separate from the desktop license; see [neurowatch.app](https://neurowatch.app) for current plans. Cloud support is built into every download and source build.
 - Link NeuroWatch to your NeuroWatch Cloud account with a one-time code (**Settings → Cloud**, or click **Cloud** in the status bar).
 - Then watch live video and recordings from a web browser, with camera thumbnails.
 - Manage it from the web portal, with or without a screen: add and edit cameras, turn recording on or off, and choose the recording drive. The desktop app shows changes made there at once. You can also see the same diagnostics as in the desktop app.
@@ -374,14 +374,14 @@ To plan a recorder from these runs (disk space per camera, what runs out first, 
 
 ## Installing
 
-Each link below opens the [downloads page](https://neurowatch.app/downloads) at the newest version. It offers two editions of every download:
+Each link below opens the [downloads page](https://neurowatch.app/downloads) at the newest version. There is one download for everyone:
 
-- **NeuroWatch** (free): everything described here, for up to 16 cameras.
-- **NeuroWatch Unlimited** (~~USD 50~~ USD 0): the same app with **no software camera limit**; capacity depends on your hardware. Questions: [hello@neurowatch.app](mailto:hello@neurowatch.app). Create a NeuroWatch account and sign in on the downloads page to download it. No payment is required. Install it over the free version: your cameras and recordings stay.
+- **Free tier**: everything described here, for up to 16 cameras, free forever.
+- **Licenses** for more cameras: 32 cameras $99, 64 cameras $299, 96 cameras $499, 128 cameras $699, 256 cameras $999; more than 256 cameras: [contact sales](mailto:hello@neurowatch.app). See [neurowatch.app/pricing](https://neurowatch.app/pricing). Activate a license in **Settings → License**, online with an activation key or offline with a license file; no reinstall is needed.
 
-The desktop purchase and optional NeuroWatch Cloud plans are separate.
+The desktop license and optional NeuroWatch Cloud plans are separate.
 
-If an existing configuration has more than 16 cameras, the free version runs the first 16 (in wall order); the others are kept as they are and can run again when you remove cameras or install Unlimited. Adding another camera at the free limit shows an upgrade prompt. Older versions, release notes and checksums are on the [Releases page](https://github.com/ttheekw/Neurowatch/releases). NeuroWatch is new: it works, but hasn't been tested on many computers yet, so please [report problems](https://github.com/ttheekw/Neurowatch/issues).
+A license only limits **adding** cameras: cameras already configured always keep running, even when there are more of them than the tier allows or the license file is missing or damaged. Adding another camera at the limit shows an upgrade prompt. See [Licensing](docs/licensing.md). Older versions, release notes and checksums are on the [Releases page](https://github.com/ttheekw/Neurowatch/releases). NeuroWatch is new: it works, but hasn't been tested on many computers yet, so please [report problems](https://github.com/ttheekw/Neurowatch/issues).
 
 On Ubuntu, Debian, Linux Mint and Fedora you can **double-click** the downloaded package and choose **Install**; the terminal command next to it does the same, run in the folder you downloaded it to (usually `~/Downloads`):
 
@@ -498,8 +498,6 @@ On a Linux server or a small Linux computer with no display, you can set everyth
 sudo apt install ./neurowatch_*.deb      # Ubuntu, Debian, Raspberry Pi OS (Trixie)
 sudo dnf install ./neurowatch*.rpm       # Fedora 43+
 ```
-
-NeuroWatch Unlimited is installed the same way, from the same page once you are signed in.
 
 **2. Link it to NeuroWatch Cloud and start it.** Create a one-time enrollment code on the **Recorders** page of [NeuroWatch Cloud](https://neurowatch.app) (valid five minutes), then, as the account that should own the recordings (not root):
 
@@ -650,7 +648,7 @@ This is a summary, not legal advice; the licence texts govern.
 
 **Local recording is free and Apache-licensed, and it will stay that way.**
 
-- **The NeuroWatch app is open source** under the [Apache License 2.0](LICENSE): live view, recording, playback, export and headless mode, free for any use, including business use. The free downloads run up to 16 cameras; NeuroWatch Unlimited, available for USD 0 after sign-up on the [downloads page](https://neurowatch.app/downloads), has no software camera limit. Capacity depends on your hardware.
+- **The NeuroWatch app is open source** under the [Apache License 2.0](LICENSE): live view, recording, playback, export and headless mode, free for any use, including business use. Without a license it runs up to 16 cameras, free forever; a [license](docs/licensing.md) raises the limit to 32 to 256 cameras. Capacity depends on your hardware.
 - **You may use, change and share it**, also in your own products, open or closed. When you share it, keep the [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) files and mark the files you changed. The licence includes a patent grant from contributors.
 - **NeuroWatch Cloud is an online service with its own terms.** The cloud-related code in this repository is open source under the same licence. Hosted service plans are separate from the desktop purchase; see [neurowatch.app](https://neurowatch.app) for current plans.
 - **Trademark:** "NeuroWatch" and its logo are not licensed under the Apache License (see [`NOTICE`](NOTICE)). A modified version must use another name and must not be presented as the official NeuroWatch.

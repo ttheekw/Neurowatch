@@ -1,4 +1,5 @@
-"""Status-bar notice of a free build holding cameras back (``models.edition``)."""
+"""Status-bar notice of cameras held back by the camera limit, or of a
+license file with a problem (``models.edition``)."""
 
 from __future__ import annotations
 
@@ -10,14 +11,14 @@ from neurowatch.models.edition import Edition
 from neurowatch.widgets.status_bar_widget import StatusIndicator
 
 
-def open_unlimited(edition: Edition) -> None:
-    """Open the downloads page at NeuroWatch Unlimited in the browser."""
-    QDesktopServices.openUrl(QUrl(edition.unlimited_url))
+def open_pricing(edition: Edition) -> None:
+    """Open the license tiers and prices in the browser."""
+    QDesktopServices.openUrl(QUrl(edition.pricing_url))
 
 
 class EditionNotice(StatusIndicator):
-    """Shown only while cameras are over the limit; a click opens the
-    downloads page."""
+    """Shown only while cameras are held back (or the license has a
+    problem); a click opens the license tiers."""
 
     clicked = Signal()
 
@@ -27,7 +28,7 @@ class EditionNotice(StatusIndicator):
         self.setAccessibleName("Camera limit")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._edition = Edition()
-        self.clicked.connect(lambda: open_unlimited(self._edition))
+        self.clicked.connect(lambda: open_pricing(self._edition))
         self.hide()
 
     def set_edition(self, edition: Edition) -> None:

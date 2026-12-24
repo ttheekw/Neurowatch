@@ -101,4 +101,5 @@ integration and keyboard navigation. `tests/ui/test_update_check_setting.py`
 covers the setting, the stored file, the variable and turning the check off
 and on while the window runs. UI test fixtures block real update
 requests. The web app shares the catalog with its normal downloads page;
-Unlimited is currently USD 0 (normally USD 50) after account sign-up.
+every download is the same build (the camera limit comes from the license,
+see [Licensing](licensing.md)).

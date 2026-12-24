@@ -1,7 +1,11 @@
-"""Free and unlimited builds, as the recorder reports them (``system.status``).
+"""The recorder's camera limit, as it reports it (``system.status``).
 
-A free build runs up to 16 cameras; the others stay in the configuration but
-do not run until there is room or NeuroWatch Unlimited is installed. No Qt here.
+Every NeuroWatch build is the same. The limit comes from the license at run
+time: the Free tier adds up to 16 cameras (free forever), a license 32, 64,
+96, 128 or 256 (``models.license``). Only adding cameras is limited: cameras
+already configured keep running whatever the license says. Cameras that an
+older free version held back are listed (``cameras_over_limit``) and run
+again when the limit leaves room. No Qt here.
 """
 
 from __future__ import annotations
@@ -9,24 +13,24 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from neurowatch.models.license import FREE_CAMERA_LIMIT, PRICING_SUMMARY, PRICING_URL
+
 #: JSON-RPC error code of ``camera.add`` refused by the camera limit.
 CAMERA_LIMIT_REACHED = -32010
-DOWNLOADS_URL = "https://neurowatch.app/downloads"
-UNLIMITED_OFFER = (
-    "NeuroWatch Unlimited is now USD 0 (normally USD 50), with no software camera limit. "
-    "Sign up before downloading. Capacity depends on your hardware. "
-    "Contact hello@neurowatch.app for support."
-)
 
 
 @dataclass(frozen=True)
 class Edition:
-    """The recorder's edition and the cameras its limit keeps from running."""
+    """The recorder's camera limit, its license, and the cameras an older
+    version held back."""
 
-    edition: str = "free"
-    camera_limit: int | None = None
+    edition: str = "free"  # free or licensed
+    camera_limit: int = FREE_CAMERA_LIMIT
     over_limit: tuple[str, ...] = field(default_factory=tuple)  # camera names
-    downloads_url: str = DOWNLOADS_URL
+    pricing_url: str = PRICING_URL
+    license_status: str = "free"  # free, active or invalid
+    license_tier: int | None = None
+    license_warning: str = ""
 
     @classmethod
     def from_status(cls, status: object) -> Edition:
@@ -39,40 +43,49 @@ class Edition:
             for c in (held if isinstance(held, list) else [])
             if isinstance(c, dict)
         )
-        url = status.get("downloads_url")
+        url = status.get("pricing_url")
         if not (isinstance(url, str) and url.startswith("https://")):
-            url = DOWNLOADS_URL
+            url = PRICING_URL
+        tier = status.get("license_tier")
+        warning = status.get("license_warning")
         return cls(
             edition=str(status.get("edition") or "free"),
-            camera_limit=limit if isinstance(limit, int) else None,
+            camera_limit=limit if isinstance(limit, int) and limit > 0 else FREE_CAMERA_LIMIT,
             over_limit=names,
-            downloads_url=url,
+            pricing_url=url,
+            license_status=str(status.get("license_status") or "free"),
+            license_tier=tier if isinstance(tier, int) else None,
+            license_warning=warning if isinstance(warning, str) else "",
         )
-
-    @property
-    def unlimited_url(self) -> str:
-        """The downloads page, opened at NeuroWatch Unlimited."""
-        return f"{self.downloads_url}?edition=unlimited"
 
     @property
     def notice(self) -> str:
-        """Status-bar text while cameras are held back; empty otherwise."""
+        """Status-bar text while cameras are held back or the license file
+        has a problem; empty otherwise."""
         count = len(self.over_limit)
-        if not count:
-            return ""
-        noun = "camera" if count == 1 else "cameras"
-        return f"{count} {noun} not running (free version: {self.camera_limit} cameras)"
+        if count:
+            noun = "camera" if count == 1 else "cameras"
+            return f"{count} {noun} not running (camera limit: {self.camera_limit})"
+        if self.license_status == "invalid":
+            return "License problem: see Settings → License"
+        return ""
 
     @property
     def notice_detail(self) -> str:
-        if not self.over_limit:
-            return ""
-        return (
-            f"This free version of NeuroWatch runs up to {self.camera_limit} cameras. "
-            f"Not running: {', '.join(self.over_limit)}. They are kept as they are and run "
-            "again when you remove other cameras or install NeuroWatch Unlimited.\n"
-            f"{UNLIMITED_OFFER}\nClick to get NeuroWatch Unlimited."
-        )
+        if self.over_limit:
+            return (
+                f"This recorder's license adds up to {self.camera_limit} cameras. "
+                f"Not running: {', '.join(self.over_limit)}. They are kept as they are and "
+                "run again when you remove other cameras or activate a larger license "
+                "(Settings → License).\n"
+                f"{PRICING_SUMMARY}\nClick to see the license tiers."
+            )
+        if self.license_status == "invalid":
+            return (
+                f"{self.license_warning}\nEvery camera keeps running and recording. "
+                "Open Settings → License to fix it."
+            ).strip()
+        return ""
 
 
 def limit_message(data: Any) -> str:
@@ -80,6 +93,7 @@ def limit_message(data: Any) -> str:
     limit = data.get("camera_limit") if isinstance(data, dict) else None
     limit_text = f"{limit} cameras" if isinstance(limit, int) else "its camera limit"
     return (
-        f"This free version of NeuroWatch runs up to {limit_text}. To add more, "
-        f"remove a camera or install NeuroWatch Unlimited.\n{UNLIMITED_OFFER}"
+        f"This recorder's license adds up to {limit_text}. Cameras already added keep "
+        "running. To add more, remove a camera or activate a larger license in "
+        f"Settings → License.\n{PRICING_SUMMARY}"
     )

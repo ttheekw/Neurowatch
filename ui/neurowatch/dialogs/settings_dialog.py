@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -86,6 +87,8 @@ from neurowatch.utils.screens import screen_of
 from neurowatch.utils.threads import Worker, retire
 from neurowatch.widgets.form_parts import Segmented, settings_card
 from neurowatch.widgets.window_chrome import install_dialog_chrome, resize_window
+
+logger = logging.getLogger(__name__)
 
 #: ``ui.wall_drawings`` values (``models.analytics.on_wall``).
 WALL_DRAWINGS = ("off", "chosen", "all")
@@ -218,6 +221,7 @@ TABS = {
     "startup": "Startup",
     "cloud": "Cloud",
     "home_assistant": "Home Assistant",
+    "license": "License",
     "debug": "Debug",
 }
 
@@ -237,7 +241,8 @@ class SettingsDialog(QDialog):
     """Settings pages (``TABS``), picked in a sidebar: General, Video Wall
     (with the live preview frame rates), Recording (with the storage
     calculator), Archive, Startup (what starts at sign-in and at boot,
-    fullscreen), Cloud (link to NeuroWatch Cloud) and Debug. Each page is a
+    fullscreen), Cloud (link to NeuroWatch Cloud), Home Assistant, License
+    (the camera limit's tier, activation) and Debug. Each page is a
     column of titled cards (``widgets.form_parts.settings_card``).
 
     With ``ipc_endpoint`` the recording drive can be picked from the
@@ -603,6 +608,7 @@ class SettingsDialog(QDialog):
         self._build_startup(startup or StartupPrefs(), startup_note)
         self._build_cloud()
         self._build_home_assistant()
+        self._build_license()
         for page_layout in self._pages.values():
             page_layout.addStretch(1)
         # Fields keep their own width; only text and folder fields stretch.
@@ -1080,6 +1086,29 @@ class SettingsDialog(QDialog):
             set_label_role(hint, "hint")
             self._pages["home_assistant"].addWidget(hint)
 
+    def _build_license(self) -> None:
+        """The license panel is made when the tab is first shown (it asks the
+        recorder for ``license.status`` off the UI thread); without a
+        recorder, a hint."""
+        self._license_panel: QWidget | None = None
+        if self._endpoint is None:
+            hint = QLabel("Connect to the recorder to see or change its license.")
+            hint.setWordWrap(True)
+            set_label_role(hint, "hint")
+            self._pages["license"].addWidget(hint)
+
+    def _show_license_panel(self) -> None:
+        if self._license_panel is not None or self._endpoint is None:
+            return
+        try:
+            from neurowatch.widgets.license_panel import LicensePanel
+
+            self._license_panel = LicensePanel(endpoint=self._endpoint)
+        except Exception:  # never let the license page break Settings
+            logger.exception("The license page could not be shown")
+            return
+        self._pages["license"].insertWidget(1, self._license_panel)  # under the title
+
     def current_page(self) -> str:
         """The key (``TABS``) of the page shown."""
         return list(TABS)[self._stack.currentIndex()]
@@ -1088,6 +1117,9 @@ class SettingsDialog(QDialog):
         if index < 0:
             return
         self._stack.setCurrentIndex(index)
+        if list(TABS)[index] == "license":
+            self._show_license_panel()
+            return
         if (
             list(TABS)[index] == "home_assistant"
             and self._mqtt_panel is None
