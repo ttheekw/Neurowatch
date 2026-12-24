@@ -1,11 +1,12 @@
 //! Online activation: an activation key exchanged for a signed token.
 //!
 //! `POST <portal>/v1/licenses/activate` with
-//! `{ key, machine_id, hostname, os, app_version }`; the answer carries the
-//! token (`{ "token": "NW1-..." }`), which is then verified like a pasted
-//! one. The request runs on its own task with [`ACTIVATION_TIMEOUT`] as a
-//! hard limit, and never holds the recorder's state: cameras, recording and
-//! live view carry on whatever the network does.
+//! `{ key, machine_id, install_label, os, arch, app_version }`; the answer
+//! carries the token (`{ "license_token": "NW1-..." }`, or `"token"` from
+//! older portals), which is then verified like a pasted one. The request
+//! runs on its own task with [`ACTIVATION_TIMEOUT`] as a hard limit, and
+//! never holds the recorder's state: cameras, recording and live view carry
+//! on whatever the network does.
 
 use std::time::Duration;
 
@@ -25,6 +26,12 @@ const MAX_ANSWER_BYTES: usize = 64 * 1024;
 
 /// Longest activation key accepted.
 const MAX_KEY_LEN: usize = 256;
+
+/// Longest install label the portal accepts.
+const MAX_LABEL_LEN: usize = 64;
+
+/// The install label sent when the host name leaves nothing usable.
+const FALLBACK_LABEL: &str = "NeuroWatch";
 
 /// What is sent to activate.
 #[derive(Debug, Clone)]
@@ -71,10 +78,28 @@ pub fn body(key: &str, machine_id: &str) -> Value {
     json!({
         "key": key,
         "machine_id": machine_id,
-        "hostname": hostname(),
+        "install_label": install_label(&hostname()),
         "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
         "app_version": env!("CARGO_PKG_VERSION"),
     })
+}
+
+/// `raw` (the host name) as an install label the portal accepts: only
+/// characters of `[A-Za-z0-9 ._()'#&+,-]`, trimmed, at most
+/// [`MAX_LABEL_LEN`] characters, and [`FALLBACK_LABEL`] if nothing is left.
+fn install_label(raw: &str) -> String {
+    let kept: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || " ._()'#&+,-".contains(*c))
+        .collect();
+    let label: String = kept.trim().chars().take(MAX_LABEL_LEN).collect();
+    let label = label.trim_end();
+    if label.is_empty() {
+        FALLBACK_LABEL.to_owned()
+    } else {
+        label.to_owned()
+    }
 }
 
 fn hostname() -> String {
@@ -162,11 +187,16 @@ async fn post(request: &Request) -> Result<String, String> {
             None => format!("The activation was refused (HTTP {}).", status.as_u16()),
         });
     }
-    answer
-        .get("token")
-        .and_then(Value::as_str)
+    token_of(&answer).ok_or_else(|| "The license portal's answer carries no license.".into())
+}
+
+/// The token in a successful answer: `license_token`, or `token` from older
+/// portals.
+fn token_of(answer: &Value) -> Option<String> {
+    ["license_token", "token"]
+        .iter()
+        .find_map(|name| answer.get(name).and_then(Value::as_str))
         .map(str::to_owned)
-        .ok_or_else(|| "The license portal's answer carries no license.".into())
 }
 
 #[cfg(test)]
@@ -208,7 +238,41 @@ mod tests {
         assert_eq!(body["machine_id"], "AAAA-BBBB-CCCC-DDDD");
         assert_eq!(body["os"], std::env::consts::OS);
         assert_eq!(body["app_version"], env!("CARGO_PKG_VERSION"));
-        assert!(body["hostname"].is_string());
+        assert_eq!(body["arch"], std::env::consts::ARCH);
+        let label = body["install_label"].as_str().unwrap();
+        assert!(!label.is_empty() && label.len() <= MAX_LABEL_LEN, "{label}");
+        assert!(body.get("hostname").is_none(), "{body}");
+    }
+
+    #[test]
+    fn install_labels_keep_only_what_the_portal_accepts() {
+        assert_eq!(install_label("front-desk.local"), "front-desk.local");
+        assert_eq!(
+            install_label("  Bob's PC (#2) & co+1, v_3  "),
+            "Bob's PC (#2) & co+1, v_3"
+        );
+        assert_eq!(install_label("caméra/1\t\u{0}<x>é"), "camra1x");
+        let long = install_label(&format!("{} tail", "a".repeat(70)));
+        assert_eq!(long, "a".repeat(MAX_LABEL_LEN));
+        assert_eq!(
+            install_label(&format!("{} b", "a".repeat(63))),
+            "a".repeat(63)
+        );
+        assert_eq!(install_label(""), FALLBACK_LABEL);
+        assert_eq!(install_label("   "), FALLBACK_LABEL);
+        assert_eq!(install_label("ñ!@$%^*"), FALLBACK_LABEL);
+    }
+
+    #[test]
+    fn the_token_is_read_from_license_token_or_token() {
+        let both = json!({"license_token": "NW1-new", "token": "NW1-old"});
+        assert_eq!(token_of(&both).as_deref(), Some("NW1-new"));
+        assert_eq!(
+            token_of(&json!({"token": "NW1-old"})).as_deref(),
+            Some("NW1-old")
+        );
+        assert_eq!(token_of(&json!({"license_token": 5})), None);
+        assert_eq!(token_of(&json!({"ok": true})), None);
     }
 
     /// A one-request HTTP server on 127.0.0.1 answering `status` and `body`
@@ -268,7 +332,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_token_is_fetched_from_the_portal() {
-        let (address, received) = portal(200, r#"{"token":"NW1-abc.def"}"#, Duration::ZERO).await;
+        let (address, received) = portal(
+            200,
+            r#"{"license_token":"NW1-abc.def","license_id":"L-1"}"#,
+            Duration::ZERO,
+        )
+        .await;
         let token = fetch_token(request(address), Duration::from_secs(5)).await;
         assert_eq!(token.unwrap(), "NW1-abc.def");
         let sent = received.await.unwrap();
@@ -279,6 +348,15 @@ mod tests {
             "{sent}"
         );
         assert!(sent.contains("\"app_version\""), "{sent}");
+        assert!(sent.contains("\"install_label\""), "{sent}");
+        assert!(!sent.contains("\"hostname\""), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn a_token_is_fetched_from_an_older_portals_answer() {
+        let (address, _) = portal(200, r#"{"token":"NW1-old.sig"}"#, Duration::ZERO).await;
+        let token = fetch_token(request(address), Duration::from_secs(5)).await;
+        assert_eq!(token.unwrap(), "NW1-old.sig");
     }
 
     #[tokio::test]

@@ -46,8 +46,10 @@ kept as they were and start again by themselves when a license leaves room.
 - **Current license**: the tier, cameras in use against the limit, how it
   was activated (online or offline) and its license ID.
 - **Activate online**: enter the activation key from the purchase. The
-  recorder sends the key, its machine ID, host name, operating system and
-  NeuroWatch version to the license portal
+  recorder sends the key, its machine ID, an install label (the host name
+  with only letters, digits, spaces and `._()'#&+,-` kept, at most 64
+  characters, or `NeuroWatch` if nothing is left), operating system, CPU
+  architecture and NeuroWatch version to the license portal
   (`POST https://neurowatch.app/v1/licenses/activate`) and stores the signed
   license it gets back.
 - **Activate offline**: for a recorder without internet access. Send the
