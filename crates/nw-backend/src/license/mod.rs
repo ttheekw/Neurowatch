@@ -294,6 +294,21 @@ impl LicenseState {
             .map(|license| license.payload.tier)
     }
 
+    /// The installed license's kind (`"paid"` or `"trial"`, `None` without
+    /// one), its whole days left (`None` without an end; 0 once ended) and
+    /// whether it has ended, at `now` (Unix seconds). `system.status` carries
+    /// them so the app can show a trial's days left without asking again.
+    pub fn kind_and_days_at(&self, now: i64) -> (Option<&'static str>, Option<u64>, bool) {
+        match &self.active {
+            Some(license) => (
+                Some(license.effective_kind().as_str()),
+                license.days_remaining_at(now),
+                license.is_expired_at(now),
+            ),
+            None => (None, None, false),
+        }
+    }
+
     /// Check `token` for this machine, without storing it.
     pub fn verify(&self, token: &str) -> Result<VerifiedLicense, String> {
         let machine = self
@@ -669,6 +684,7 @@ mod tests {
         assert!(status["expires_at"].is_null());
         assert!(status["days_remaining"].is_null());
         assert_eq!(status["is_expired"], false);
+        assert_eq!(state.kind_and_days_at(END), (None, None, false));
         assert!(names_in(&dir).is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -686,6 +702,10 @@ mod tests {
         assert_eq!(status["is_expired"], false);
         assert_eq!(status["max_cameras"], 64);
         assert_eq!(status["issued_at"], "2026-12-24T00:00:00Z");
+        assert_eq!(
+            state.kind_and_days_at(END + 3650 * DAY),
+            (Some("paid"), None, false)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -733,6 +753,14 @@ mod tests {
         assert_eq!(before["days_remaining"], 1);
         assert_eq!(before["is_expired"], false);
         assert_eq!(before["grandfathered"], false);
+        assert_eq!(
+            state.kind_and_days_at(END - DAY),
+            (Some("trial"), Some(1), false)
+        );
+        assert_eq!(
+            state.kind_and_days_at(END + DAY),
+            (Some("trial"), Some(0), true)
+        );
 
         // From its end: an ended trial, the Free tier for new cameras.
         assert_eq!(state.status_at(END), Status::Expired);

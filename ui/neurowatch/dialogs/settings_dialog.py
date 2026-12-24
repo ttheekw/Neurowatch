@@ -254,7 +254,14 @@ class SettingsDialog(QDialog):
     the hourly update check (``update_check`` returns the edited one);
     ``update_check_forced_off`` means NW_UPDATE_CHECK turned the check off,
     which shows the box unchecked and disabled.
+
+    ``initial_tab`` (or the older ``tab``; ``initial_tab`` wins when both
+    are given) is the page shown first, a ``TABS`` key; an unknown key shows
+    the first page. ``license_changed`` carries the ``LicenseStatus`` after
+    the License page activated, imported or removed a license.
     """
+
+    license_changed = Signal(object)  # LicenseStatus
 
     def __init__(
         self,
@@ -263,6 +270,7 @@ class SettingsDialog(QDialog):
         *,
         ipc_endpoint: str | None = None,
         tab: str | None = None,
+        initial_tab: str | None = None,
         startup: StartupPrefs | None = None,
         startup_note: str | None = None,
         update_check: bool = True,
@@ -620,7 +628,10 @@ class SettingsDialog(QDialog):
                 policy.setHorizontalPolicy(QSizePolicy.Policy.Expanding)
                 label.setSizePolicy(policy)
         self._nav.currentRowChanged.connect(self._on_tab_changed)
-        self._nav.setCurrentRow(list(TABS).index(tab) if tab in TABS else 0)
+        first = initial_tab if initial_tab in TABS else tab
+        self._nav.setCurrentRow(list(TABS).index(first) if first in TABS else 0)
+        if self.current_page() == "license":
+            self._show_license_panel()  # made once, whichever way the page was picked
 
         btns = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -1103,11 +1114,15 @@ class SettingsDialog(QDialog):
         try:
             from neurowatch.widgets.license_panel import LicensePanel
 
-            self._license_panel = LicensePanel(endpoint=self._endpoint)
+            panel = LicensePanel(endpoint=self._endpoint)
         except Exception:  # never let the license page break Settings
             logger.exception("The license page could not be shown")
             return
-        self._pages["license"].insertWidget(1, self._license_panel)  # under the title
+        self._license_panel = panel
+        self._pages["license"].insertWidget(1, panel)  # under the title
+        changed = getattr(panel, "status_changed", None)
+        if changed is not None:
+            changed.connect(self.license_changed)
 
     def current_page(self) -> str:
         """The key (``TABS``) of the page shown."""

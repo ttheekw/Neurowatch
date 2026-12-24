@@ -94,6 +94,14 @@ kept as they were and start again by themselves when a license leaves room.
 - **Remove License**: deletes the license. Every camera keeps running; only
   new cameras are limited to the Free tier again.
 
+The **≡** menu's **License** entry shows the status in one line, for example
+*Free (16 cameras)*, *64-Camera · Active*, *64-Camera Trial · 12 days left*,
+*Trial Expired · Free 16-camera limit for new adds* or *License File Invalid ·
+Free 16-camera limit*. Every account sees it; administrators also get
+**Manage License…**, which opens **Settings → License**. The line comes from
+the status the app already polls in the background, so opening the menu never
+waits on the recorder.
+
 ## The machine ID
 
 On first start NeuroWatch derives the machine ID from the operating system's
@@ -142,7 +150,9 @@ The recorder's `license.status` reports, besides the tier and cameras,
 `status` (`free`, `active`, `expired` for an ended trial, or `invalid`),
 `kind` (`paid` or `trial`, `null` without a license), `expires_at` (RFC 3339
 UTC, `null` for a paid license), `days_remaining` (whole days left, a part
-day counted as one; 0 once ended) and `is_expired`.
+day counted as one; 0 once ended) and `is_expired`. `system.status` carries
+the short form: `license_status`, `license_tier`, `license_warning`,
+`license_kind`, `license_days_remaining` and `license_is_expired`.
 
 When NeuroWatch is linked to NeuroWatch Cloud, its check-in carries the
 license ID, activation ID and the signed license, so the portal can show the

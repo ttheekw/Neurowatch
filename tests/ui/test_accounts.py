@@ -78,6 +78,7 @@ def test_menus_offer_only_what_the_account_may_do(qtbot):
     qtbot.addWidget(bar)
     labels = [a.text() for a in bar._build_file_menu().actions() if not a.isSeparator()]
     assert labels == [
+        "License",  # the status line only: managing it is for administrators
         "Diagnostics",
         "Change Password…",
         "Two-Step Sign-In…",

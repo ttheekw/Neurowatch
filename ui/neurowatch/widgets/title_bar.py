@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 
 from PySide6.QtCore import QPoint, QSize, Qt, Signal
@@ -15,8 +16,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from neurowatch.models.license import LICENSE_MENU_UNKNOWN
 from neurowatch.theme import app_icon, themed_menu
 from neurowatch.widgets.chrome_glyphs import GlyphButton
+
+logger = logging.getLogger(__name__)
 
 _HEIGHT = 38
 _BG = "#0e0e18"
@@ -89,6 +93,8 @@ class TitleBar(QWidget):
     export_video_requested = Signal()
     import_config_requested = Signal()
     settings_requested = Signal()
+    # ≡ → License → Manage License…: Settings, opened on its License page.
+    license_requested = Signal()
     alerts_requested = Signal()
     users_requested = Signal()
     audit_log_requested = Signal()
@@ -110,6 +116,9 @@ class TitleBar(QWidget):
         self._current_tab = "live"
         # Extra ≡ menu entries (text, callback, role needed or None).
         self._extra_actions: list[tuple[str, Callable[[], object], str | None]] = []
+        # The ≡ → License line: set from a status already read in the
+        # background (``set_license_status``), never asked for on opening.
+        self._license_status = LICENSE_MENU_UNKNOWN
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(12, 0, 0, 0)
@@ -327,6 +336,17 @@ class TitleBar(QWidget):
     def set_site_name(self, name: str) -> None:
         self._site_label.setText(name or "My Site")
 
+    def set_license_status(self, text: str) -> None:
+        """The license line the ≡ menu shows next time it opens. Only stores
+        the text: the menu asks the recorder nothing."""
+        if isinstance(text, str) and text.strip():
+            self._license_status = text
+        else:
+            self._license_status = LICENSE_MENU_UNKNOWN
+
+    def license_status(self) -> str:
+        return self._license_status
+
     def add_menu_action(
         self, text: str, callback: Callable[[], object], role: str | None = None
     ) -> None:
@@ -357,6 +377,7 @@ class TitleBar(QWidget):
             menu.addAction("Alert Notifications…", lambda: self.alerts_requested.emit())
             menu.addAction("Users && Permissions…", lambda: self.users_requested.emit())
             menu.addAction("Audit Log…", lambda: self.audit_log_requested.emit())
+        self._add_license_menu(menu, admin)
         menu.addAction("Diagnostics", lambda: self._activate("diagnostics"))
         for text, callback, role in self._extra_actions:
             if role is None or may(role):
@@ -371,6 +392,26 @@ class TitleBar(QWidget):
             )
         menu.addAction("About NeuroWatch", lambda: self.about_requested.emit())
         return menu
+
+    def _add_license_menu(self, menu: QMenu, admin: bool) -> None:
+        """≡ → License: the status line for everyone (like Diagnostics), and
+        Manage License… for administrators (like Settings). It reads only the
+        text kept by ``set_license_status``; any problem leaves the rest of
+        the menu as it is."""
+        try:
+            # Owned by the ≡ menu (Qt deletes it with the menu); filled
+            # before it is added, so a problem never leaves an empty entry.
+            sub = QMenu("License", menu)
+            sub.setObjectName("licenseMenu")
+            status = sub.addAction(self._license_status or LICENSE_MENU_UNKNOWN)
+            status.setObjectName("licenseStatusAction")
+            status.setEnabled(False)  # information, not a command
+            if admin:
+                sub.addSeparator()
+                sub.addAction("Manage License…", lambda: self.license_requested.emit())
+            menu.addMenu(sub)
+        except Exception:  # never let the license line break the menu
+            logger.exception("The license menu could not be shown")
 
     def apply_role(self) -> None:
         """Settings and plugins are administrative; viewers still see plugin

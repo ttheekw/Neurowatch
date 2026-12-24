@@ -13,7 +13,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from neurowatch.models.license import FREE_CAMERA_LIMIT, PRICING_SUMMARY, PRICING_URL
+from neurowatch.models.license import (
+    FREE_CAMERA_LIMIT,
+    PRICING_SUMMARY,
+    PRICING_URL,
+    license_menu_text,
+)
 
 #: JSON-RPC error code of ``camera.add`` refused by the camera limit.
 CAMERA_LIMIT_REACHED = -32010
@@ -31,6 +36,12 @@ class Edition:
     license_status: str = "free"  # free, active, expired (a trial that ended) or invalid
     license_tier: int | None = None
     license_warning: str = ""
+    # The installed license's kind (paid or trial; empty without one), a
+    # trial's whole days left and whether it has ended. Older recorders do
+    # not send them.
+    license_kind: str = ""
+    license_days_remaining: int | None = None
+    license_is_expired: bool = False
 
     @classmethod
     def from_status(cls, status: object) -> Edition:
@@ -48,6 +59,8 @@ class Edition:
             url = PRICING_URL
         tier = status.get("license_tier")
         warning = status.get("license_warning")
+        kind = status.get("license_kind")
+        days = status.get("license_days_remaining")
         return cls(
             edition=str(status.get("edition") or "free"),
             camera_limit=limit if isinstance(limit, int) and limit > 0 else FREE_CAMERA_LIMIT,
@@ -56,6 +69,22 @@ class Edition:
             license_status=str(status.get("license_status") or "free"),
             license_tier=tier if isinstance(tier, int) else None,
             license_warning=warning if isinstance(warning, str) else "",
+            license_kind=kind if kind in ("paid", "trial") else "",
+            license_days_remaining=(
+                days if isinstance(days, int) and not isinstance(days, bool) and days >= 0 else None
+            ),
+            license_is_expired=status.get("license_is_expired") is True,
+        )
+
+    @property
+    def menu_text(self) -> str:
+        """The ≡ menu's license line (``models.license.license_menu_text``)."""
+        return license_menu_text(
+            self.license_status,
+            self.license_tier,
+            self.license_kind,
+            self.license_days_remaining,
+            self.license_is_expired,
         )
 
     @property

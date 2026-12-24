@@ -261,6 +261,7 @@ def test_title_bar_file_menu_is_themed_and_accessible(qtbot):
         "Alert Notifications…",
         "Users && Permissions…",  # "&&": a single "&" underlines the next letter
         "Audit Log…",
+        "License",  # a submenu: the license status, Manage License…
         "Diagnostics",
         "Example…",
         "About NeuroWatch",

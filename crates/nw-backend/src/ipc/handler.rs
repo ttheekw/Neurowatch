@@ -719,6 +719,8 @@ impl RpcHandler {
 
     async fn system_status(&self) -> Result<Value, RpcError> {
         let st = self.state.read().await;
+        let (license_kind, license_days_remaining, license_is_expired) =
+            st.license.kind_and_days_at(crate::license::now_epoch());
         Ok(json!({
             "status": "running",
             "cameras": st.config.cameras.len(),
@@ -742,6 +744,10 @@ impl RpcHandler {
             "license_status": st.license.status().as_str(),
             "license_tier": st.license.tier(),
             "license_warning": st.license.warning(),
+            // As `license.status` reports them, for the app menu's status.
+            "license_kind": license_kind,
+            "license_days_remaining": license_days_remaining,
+            "license_is_expired": license_is_expired,
             "pricing_url": crate::license::PRICING_URL,
             "cameras_over_limit": st
                 .config
@@ -3512,6 +3518,9 @@ mod tests {
         assert_eq!(status["result"]["edition"], "free");
         assert_eq!(status["result"]["camera_limit"], limit);
         assert_eq!(status["result"]["license_status"], "free");
+        assert!(status["result"]["license_kind"].is_null());
+        assert!(status["result"]["license_days_remaining"].is_null());
+        assert_eq!(status["result"]["license_is_expired"], false);
     }
 
     /// A handler whose license lives in a temporary folder and verifies with
@@ -3597,6 +3606,7 @@ mod tests {
             crate::license::testing::trial_token(64, crate::license::now_epoch() + 30 * day);
         let imported = dispatch(&handler, "license.import_token", json!({"token": trial})).await;
         let added_in_trial = dispatch(&handler, "camera.add", new_camera_params("cam-t")).await;
+        let system_in_trial = dispatch(&handler, "system.status", json!({})).await;
         let supervised_in_trial = state.read().await.supervisor_states().len();
 
         // The trial ends (here: the recorder reads an ended trial).
@@ -3631,6 +3641,12 @@ mod tests {
         assert_eq!(result["max_cameras"], 64);
         assert!(result["expires_at"].is_string());
         assert!(added_in_trial.get("error").is_none(), "{added_in_trial}");
+        let in_trial = &system_in_trial["result"];
+        assert_eq!(in_trial["license_status"], "active", "{system_in_trial}");
+        assert_eq!(in_trial["license_tier"], 64);
+        assert_eq!(in_trial["license_kind"], "trial");
+        assert_eq!(in_trial["license_days_remaining"], 30);
+        assert_eq!(in_trial["license_is_expired"], false);
 
         assert_eq!(promoted, 0);
         assert_eq!(count_after, 21, "an ended trial stops or removes no camera");
@@ -3654,6 +3670,9 @@ mod tests {
         assert_eq!(result["grandfathered"], true);
         assert_eq!(result["camera_count"], 21);
         assert_eq!(system["result"]["license_status"], "expired");
+        assert_eq!(system["result"]["license_kind"], "trial");
+        assert_eq!(system["result"]["license_days_remaining"], 0);
+        assert_eq!(system["result"]["license_is_expired"], true);
         assert_eq!(system["result"]["camera_limit"], 16);
         assert_eq!(system["result"]["edition"], "free");
     }

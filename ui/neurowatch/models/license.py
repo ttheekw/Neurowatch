@@ -53,6 +53,41 @@ def tier_label(tier: int | None) -> str:
     return f"{tier} Cameras"
 
 
+#: The ≡ menu's license line while no status has been read (or it could not be shown).
+LICENSE_MENU_UNKNOWN = "License status unavailable"
+
+
+def license_menu_text(
+    status: str,
+    tier: int | None,
+    kind: str = "",
+    days_remaining: int | None = None,
+    is_expired: bool = False,
+) -> str:
+    """The ≡ menu's one-line license status, from values already read:
+    ``Free (16 cameras)``, ``64-Camera · Active``, ``64-Camera Trial · 12 days
+    left``, ``Trial Expired · Free 16-camera limit for new adds`` or ``License
+    File Invalid · Free 16-camera limit``. Pure: it asks the recorder nothing."""
+    if status == "invalid":
+        return f"License File Invalid · Free {FREE_CAMERA_LIMIT}-camera limit"
+    trial = kind == "trial"
+    if status == "expired" or (trial and is_expired):
+        return f"Trial Expired · Free {FREE_CAMERA_LIMIT}-camera limit for new adds"
+    if status != "active" or tier is None or isinstance(tier, bool) or tier <= 0:
+        return f"Free ({FREE_CAMERA_LIMIT} cameras)"
+    if not trial:
+        return f"{tier}-Camera · Active"
+    if days_remaining is None or isinstance(days_remaining, bool) or days_remaining < 0:
+        left = "Active"
+    elif days_remaining == 0:
+        left = "Ends today"
+    elif days_remaining == 1:
+        left = "1 day left"
+    else:
+        left = f"{days_remaining} days left"
+    return f"{tier}-Camera Trial · {left}"
+
+
 def _int(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
@@ -187,6 +222,13 @@ class LicenseStatus:
                 return f"{date} ({self.days_left_text})"
             return date or self.days_left_text
         return "—"
+
+    @property
+    def menu_text(self) -> str:
+        """The ≡ menu's license line (``license_menu_text``)."""
+        return license_menu_text(
+            self.status, self.tier, self.kind, self.days_remaining, self.is_expired
+        )
 
     @property
     def tier_text(self) -> str:

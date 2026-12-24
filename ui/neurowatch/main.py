@@ -81,6 +81,7 @@ from neurowatch.models.camera import CameraConfig, WallPosition
 from neurowatch.models.camera_credentials import HIDDEN_VALUE_NOT_SAVED, has_hidden_address
 from neurowatch.models.edition import CAMERA_LIMIT_REACHED, Edition, limit_message
 from neurowatch.models.events import ACTIVITY_KINDS, SYSTEM_KINDS, ActivityTracker, Event
+from neurowatch.models.license import LICENSE_MENU_UNKNOWN
 from neurowatch.models.plugins import offline_plugin_names
 from neurowatch.models.preview_fps import PreviewFps
 from neurowatch.models.video_decoder import DRIVER_MISSING_TITLE, restart_reply
@@ -546,6 +547,7 @@ class MainWindow(QMainWindow):
         self._title_bar.export_video_requested.connect(self._on_export_video)
         self._title_bar.import_config_requested.connect(self._on_import_config)
         self._title_bar.settings_requested.connect(self._open_settings)
+        self._title_bar.license_requested.connect(lambda: self._open_settings(tab="license"))
         self._title_bar.alerts_requested.connect(self._open_alerts)
         self._title_bar.users_requested.connect(self._open_users)
         self._title_bar.audit_log_requested.connect(self._open_audit_log)
@@ -2923,12 +2925,15 @@ class MainWindow(QMainWindow):
             self._config,
             self,
             ipc_endpoint=self._ipc_endpoint() or None,
-            tab=tab,
+            initial_tab=tab,
             startup=startup,
             startup_note=_startup_note(),
             update_check=self._update_checker.enabled,
             update_check_forced_off=update_check_forced_off(),
         )
+        # A license activated, imported or removed: the ≡ menu says so at
+        # once; the next poll (2 s) brings the camera limit.
+        dlg.license_changed.connect(self._on_license_changed)
         if run_dialog(dlg) == SettingsDialog.DialogCode.Accepted:
             wanted = dlg.startup_prefs()
             if wanted is not None and wanted != startup:
@@ -3090,6 +3095,7 @@ class MainWindow(QMainWindow):
         """Remember the recorder's edition; show the camera-limit notice
         while it holds cameras back."""
         self._edition = edition
+        self._show_license_status(edition)
         self._update_checker.notice.edition = edition.edition
         if self._edition_notice is None:
             if not edition.notice:
@@ -3098,9 +3104,42 @@ class MainWindow(QMainWindow):
             self.add_status_indicator(self._edition_notice)
         self._edition_notice.set_edition(edition)
 
+    def _show_license_status(self, source: object) -> None:
+        """Keep the ≡ → License line current from a status already in hand
+        (an ``Edition`` or a ``LicenseStatus``): opening the menu then asks
+        the recorder nothing. A problem shows the neutral line, never more."""
+        try:
+            text = str(getattr(source, "menu_text", "") or LICENSE_MENU_UNKNOWN)
+        except Exception:
+            logger.debug("The license status could not be put into words", exc_info=True)
+            text = LICENSE_MENU_UNKNOWN
+        try:
+            if text != self._title_bar.license_status():
+                self._title_bar.set_license_status(text)
+        except Exception:
+            logger.debug("The menu's license line could not be updated", exc_info=True)
+
+    def _on_license_changed(self, status: object) -> None:
+        """Settings → License changed the license (its ``LicenseStatus``)."""
+        self._show_license_status(status)
+
+    def _refresh_edition(self, status: object) -> None:
+        """The poll's ``system.status`` keeps the edition (camera limit,
+        license line, notice) current, e.g. once a trial ends or a license
+        is activated. Only a change does anything; a problem changes nothing."""
+        if not isinstance(status, dict):
+            return  # unreachable for a moment: keep what is known
+        try:
+            edition = Edition.from_status(status)
+            if edition != self._edition:
+                self._set_edition(edition)
+        except Exception:
+            logger.debug("The poll's license status could not be applied", exc_info=True)
+
     def _on_system_status(self, status: object) -> None:
         """Each poll's ``system.status``: the plugins offline (none while the
         backend is unreachable: the backend dot says that)."""
+        self._refresh_edition(status)
         self._plugin_notice.set_offline(offline_plugin_names(status), can_open=may("admin"))
         if isinstance(status, dict):
             self._decoder_notice.set_acceleration(status.get("video_acceleration"))
