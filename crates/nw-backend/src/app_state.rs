@@ -147,6 +147,9 @@ pub struct AppState {
     pub backup: Arc<crate::cloud::backup::BackupStatus>,
     /// Which physical camera is behind each configured one (`camera_identity`).
     pub identities: Arc<crate::camera_identity::CameraIdentities>,
+    /// The license: how many cameras may be added (`crate::license`). The
+    /// Free tier until startup has read it; never stops a running camera.
+    pub license: crate::license::LicenseState,
 }
 
 impl AppState {
@@ -244,6 +247,7 @@ impl AppState {
             snapshots,
             backup: Arc::default(),
             identities: Arc::default(),
+            license: crate::license::LicenseState::unloaded(),
         };
         state.sync_pool();
         state
@@ -1117,6 +1121,33 @@ impl AppState {
                 (id.clone(), info)
             })
             .collect()
+    }
+
+    /// Use `license` from now on, and let cameras held back by an older free
+    /// version run within its limit. Running cameras are never touched.
+    /// Returns how many held cameras now run.
+    pub fn set_license(&mut self, license: crate::license::LicenseState) -> usize {
+        self.license = license;
+        let promoted = self.promote_held_cameras();
+        if promoted > 0 {
+            if let Err(error) = self.save_config() {
+                tracing::warn!(%error, "The cameras that run again could not be saved");
+            }
+        }
+        promoted
+    }
+
+    /// Start cameras held back by an older free version while the license's
+    /// limit leaves room (first in wall order first). Returns how many; the
+    /// caller saves the config.
+    pub fn promote_held_cameras(&mut self) -> usize {
+        let limit = self.license.camera_limit();
+        let promoted = crate::edition::promote_held(&mut self.config, limit);
+        for camera in &promoted {
+            tracing::info!(cam_id = %camera.id, limit, "Camera runs again: within the camera limit");
+            self.spawn_supervisor(camera);
+        }
+        promoted.len()
     }
 
     /// Atomically save config to disk.

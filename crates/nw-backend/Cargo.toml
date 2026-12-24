@@ -16,8 +16,8 @@ default = ["v1"]
 v1      = []
 # In-memory metric sources for tests of crates built on this one.
 test-support = []
-# NeuroWatch Unlimited: no camera limit (`edition.rs`). Without it a build
-# runs up to 16 cameras.
+# No effect; kept so older build commands that pass it still build. The
+# camera limit comes from the license at run time (`src/license`).
 unlimited = []
 
 [dependencies]

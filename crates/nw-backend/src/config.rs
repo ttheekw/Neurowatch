@@ -24,8 +24,9 @@ pub struct AppConfig {
     pub timezone: Option<String>,
     pub wall: WallConfig,
     pub cameras: Vec<CameraConfig>,
-    /// Cameras beyond this build's camera limit, kept as they were but not
-    /// run (`crate::edition`). Empty in an unlimited build.
+    /// Cameras an older free version held back over its camera limit, kept
+    /// as they were and run again while the license leaves room
+    /// (`crate::edition::promote_held`). Loading never adds to it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cameras_over_limit: Vec<CameraConfig>,
     pub ui: UiConfig,
@@ -1140,8 +1141,8 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 impl AppConfig {
-    /// The ids of every camera of this recorder, those held over the free
-    /// edition's limit included: what a plugin binding may name (a binding on
+    /// The ids of every camera of this recorder, those held over an older
+    /// free version's limit included: what a plugin binding may name (a binding on
     /// a held camera stays, inactive, until the camera runs).
     pub fn all_camera_ids(&self) -> Vec<&str> {
         self.cameras
@@ -1195,17 +1196,11 @@ impl AppConfig {
                 tracing::warn!(camera_id=%camera.id,"Legacy cron schedule was never enforced; preserved for reference, use weekly_rules");
             }
         }
-        let held_before = config.cameras_over_limit.len();
-        crate::edition::apply(&mut config);
-        if config.cameras_over_limit.len() > held_before {
-            tracing::warn!(
-                running = config.cameras.len(),
-                held = config.cameras_over_limit.len(),
-                limit = ?crate::edition::CAMERA_LIMIT,
-                downloads = crate::edition::DOWNLOADS_URL,
-                "Camera limit of this free version reached; the other cameras are kept but not run"
-            );
-        }
+        // Every configured camera keeps running, whatever the license says
+        // (missing, damaged, for another machine, or a smaller tier): the
+        // camera limit is checked only when a camera is added
+        // (`crate::edition`). Cameras an older free version held back stay
+        // held here; startup lets them run again while the limit leaves room.
         let plugins_changed = crate::plugin_host::legacy_motion::migrate(&mut config, path);
         if old_version < 4 || plugins_changed || motion_migrated || alerts_migrated {
             config.version = 4;
@@ -1315,5 +1310,110 @@ mod timezone_tests {
             assert!(problem.is_some(), "{bad}: the refusal is kept for the log");
             assert_eq!(take_refused_timezone(), None, "said once");
         }
+    }
+}
+
+#[cfg(test)]
+mod license_grandfathering_tests {
+    use super::*;
+    use crate::license::{testing, token, Status, LICENSE_FILE};
+
+    fn cameras(count: usize) -> AppConfig {
+        let mut config = AppConfig::default();
+        for n in 0..count {
+            let id = format!("cam-{n:02}");
+            let mut camera = CameraConfig::new(&id, format!("rtsp://example.invalid/{n}"));
+            camera.id = id;
+            config.cameras.push(camera);
+        }
+        config
+    }
+
+    /// 20 cameras, over the Free tier's 16: loading the config and starting
+    /// with a license file that is missing, damaged, signed by an unknown key
+    /// or made for another machine keeps all 20 running and holds none back.
+    #[test]
+    fn twenty_cameras_keep_running_whatever_the_license_file_says() {
+        let unsigned =
+            token::testing::token(&token::testing::signing_key(9), &testing::machine(), 32);
+        let other = crate::license::machine_id::from_os_identifier("other-machine").unwrap();
+        let foreign = token::testing::token(&token::testing::signing_key(1), &other, 256);
+        let cases = [
+            ("missing", None),
+            ("empty", Some(String::new())),
+            ("corrupt", Some("\u{0}not a license at all".to_owned())),
+            ("invalid-signature", Some(unsigned)),
+            ("other-machine", Some(foreign)),
+        ];
+        for (case, file) in cases {
+            let dir = testing::temp_dir(case);
+            let path = dir.join("config.json");
+            cameras(20).save(&path).unwrap();
+            if let Some(text) = &file {
+                std::fs::write(dir.join(LICENSE_FILE), text).unwrap();
+            }
+
+            let loaded = AppConfig::load_or_default(&path).unwrap();
+            assert_eq!(loaded.cameras.len(), 20, "{case}: loading holds none back");
+            assert!(loaded.cameras_over_limit.is_empty(), "{case}");
+
+            let license = testing::state(&dir);
+            let expected = if file.is_some() {
+                Status::Invalid
+            } else {
+                Status::Free
+            };
+            assert_eq!(license.status(), expected, "{case}");
+            assert_eq!(license.camera_limit(), crate::license::FREE_CAMERA_LIMIT);
+
+            // What startup does once the license is read.
+            let mut state = crate::app_state::AppState::new(
+                loaded,
+                path.clone(),
+                crate::pipeline::hwaccel::HwAccelKind::Software,
+            );
+            assert_eq!(state.set_license(license), 0, "{case}");
+            assert_eq!(state.config.cameras.len(), 20, "{case}: all keep running");
+            assert!(state.config.cameras_over_limit.is_empty(), "{case}");
+            let status = state.license.status_json(state.config.cameras.len());
+            assert_eq!(status["grandfathered"], true, "{case}");
+
+            state.save_config().unwrap();
+            let again = AppConfig::load_or_default(&path).unwrap();
+            assert_eq!(again.cameras.len(), 20, "{case}: saved as running");
+            assert!(again.cameras_over_limit.is_empty(), "{case}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A valid license lets cameras an older free version held back run
+    /// again, up to its tier; it never holds back a running one.
+    #[test]
+    fn a_license_lets_held_cameras_run_up_to_its_tier() {
+        let dir = testing::temp_dir("held");
+        let path = dir.join("config.json");
+        let mut config = cameras(16);
+        config.cameras_over_limit = cameras(20).cameras.split_off(16);
+        for camera in &mut config.cameras_over_limit {
+            camera.id = format!("held-{}", camera.id);
+        }
+        config.save(&path).unwrap();
+        let mut license = testing::state(&dir);
+        license.install(&testing::token(32)).unwrap();
+
+        let loaded = AppConfig::load_or_default(&path).unwrap();
+        assert_eq!(loaded.cameras.len(), 16);
+        assert_eq!(loaded.cameras_over_limit.len(), 4);
+        let mut state = crate::app_state::AppState::new(
+            loaded,
+            path.clone(),
+            crate::pipeline::hwaccel::HwAccelKind::Software,
+        );
+        let promoted = crate::edition::promote_held(&mut state.config, license.camera_limit());
+        state.license = license;
+        assert_eq!(promoted.len(), 4);
+        assert_eq!(state.config.cameras.len(), 20);
+        assert!(state.config.cameras_over_limit.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

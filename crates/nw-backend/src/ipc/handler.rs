@@ -64,6 +64,20 @@ pub struct RpcHandler {
     local_cameras: Option<Vec<pipeline::local_cameras::LocalCamera>>,
 }
 
+/// JSON-RPC error code of a license that was refused (not valid, for
+/// another machine, the portal said no or could not be reached).
+pub const LICENSE_REFUSED: i32 = -32011;
+
+const LICENSE_NOT_READY: &str = "The license storage is not ready yet; try again in a moment.";
+
+fn license_refused(message: String) -> RpcError {
+    RpcError {
+        code: LICENSE_REFUSED,
+        message,
+        data: None,
+    }
+}
+
 /// JSON-RPC error codes of the accounts gate.
 pub const SIGN_IN_REQUIRED: i64 = -32001;
 pub const NOT_ALLOWED: i64 = -32003;
@@ -395,6 +409,11 @@ impl RpcHandler {
             "config.save" => self.config_save().await,
             "camera.set_positions" => self.camera_set_positions(params).await,
             "stats.get_performance" => self.stats_get_performance().await,
+            "license.status" => self.license_status().await,
+            "license.machine_id" => self.license_machine_id().await,
+            "license.activate_online" => self.license_activate_online(params).await,
+            "license.import_token" => self.license_import_token(params).await,
+            "license.remove" => self.license_remove().await,
             m if m.starts_with("camera.discovery.") => self.discovery_dispatch(m, params).await,
             m if m.starts_with("ptz.") => {
                 async {
@@ -716,8 +735,14 @@ impl RpcHandler {
             // runs): a recorder that keeps stopping says so.
             "recent_restarts": crate::self_restart::recent_restarts(),
             "headless": st.headless(),
-            "edition": crate::edition::EDITION,
-            "camera_limit": crate::edition::CAMERA_LIMIT,
+            // The camera limit comes from the license, at run time
+            // (`license.status` has the details).
+            "edition": st.license.edition(),
+            "camera_limit": st.license.camera_limit(),
+            "license_status": st.license.status().as_str(),
+            "license_tier": st.license.tier(),
+            "license_warning": st.license.warning(),
+            "pricing_url": crate::license::PRICING_URL,
             "cameras_over_limit": st
                 .config
                 .cameras_over_limit
@@ -808,14 +833,16 @@ impl RpcHandler {
         {
             return Err(RpcError::invalid_params("Camera ID already exists"));
         }
-        if let Some(limit) = crate::edition::CAMERA_LIMIT {
-            if st.config.cameras.len() >= limit {
-                tracing::info!(
-                    limit,
-                    "Camera add refused: camera limit of this free version"
-                );
-                return Err(crate::edition::limit_reached(limit));
-            }
+        // Only adding is limited: cameras already configured beyond the
+        // limit (grandfathered) keep running.
+        let limit = st.license.camera_limit();
+        if st.config.cameras.len() >= limit {
+            tracing::info!(
+                limit,
+                cameras = st.config.cameras.len(),
+                "Camera add refused: camera limit of this license"
+            );
+            return Err(crate::edition::limit_reached(limit));
         }
         if let Some(existing) = discovery::matchers::duplicate_of(&st.config.cameras, &cam) {
             tracing::info!(cam_id = %existing.id, "Camera add rejected: same stream already added");
@@ -871,10 +898,7 @@ impl RpcHandler {
             .plugins
             .camera_removed(&id, crate::plugin_host::unix_now());
         // A camera held over the limit takes the freed place.
-        for camera in crate::edition::apply(&mut st.config) {
-            tracing::info!(cam_id = %camera.id, "Camera runs again: within the camera limit");
-            st.spawn_supervisor(&camera);
-        }
+        st.promote_held_cameras();
         st.save_config()
             .map_err(|e| RpcError::internal(e.to_string()))?;
         Ok(json!({ "removed": true }))
@@ -1501,6 +1525,82 @@ impl RpcHandler {
             let _ = shutdown.send(());
         });
         Ok(json!({ "ok": true, "restarting": true }))
+    }
+
+    async fn license_status(&self) -> Result<Value, RpcError> {
+        let st = self.state.read().await;
+        Ok(st.license.status_json(st.config.cameras.len()))
+    }
+
+    async fn license_machine_id(&self) -> Result<Value, RpcError> {
+        let st = self.state.read().await;
+        let machine = st
+            .license
+            .machine_id()
+            .ok_or_else(|| license_refused(LICENSE_NOT_READY.into()))?;
+        Ok(json!({ "machine_id": machine.display(), "canonical": machine.canonical() }))
+    }
+
+    /// Exchange an activation key for a license with the license portal.
+    /// The request runs on its own task within a strict timeout, without the
+    /// recorder's state held: cameras carry on whatever the network does.
+    async fn license_activate_online(&self, params: &Value) -> Result<Value, RpcError> {
+        use crate::license::activate;
+        let key = activate::clean_key(params.at("key").as_str().unwrap_or_default())
+            .map_err(RpcError::invalid_params)?;
+        let portal_url = params
+            .at("portal_url")
+            .as_str()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .unwrap_or(activate::DEFAULT_PORTAL_URL)
+            .to_owned();
+        activate::endpoint(&portal_url).map_err(RpcError::invalid_params)?;
+        let machine_id = {
+            let st = self.state.read().await;
+            st.license.machine_id().map(|machine| machine.display())
+        }
+        .ok_or_else(|| license_refused(LICENSE_NOT_READY.into()))?;
+        let request = activate::Request {
+            key,
+            machine_id,
+            portal_url,
+        };
+        let token = activate::fetch_token(request, activate::ACTIVATION_TIMEOUT)
+            .await
+            .map_err(license_refused)?;
+        self.install_license(&token).await
+    }
+
+    /// Install a license token pasted or read from a `.nwlic` file.
+    async fn license_import_token(&self, params: &Value) -> Result<Value, RpcError> {
+        let token = params
+            .at("token")
+            .as_str()
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| RpcError::invalid_params("Paste a license, or choose a .nwlic file."))?
+            .to_owned();
+        self.install_license(&token).await
+    }
+
+    async fn install_license(&self, token: &str) -> Result<Value, RpcError> {
+        let mut st = self.state.write().await;
+        st.license.install(token).map_err(license_refused)?;
+        // Cameras an older free version held back run within the new limit.
+        if st.promote_held_cameras() > 0 {
+            st.save_config()
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+        }
+        Ok(st.license.status_json(st.config.cameras.len()))
+    }
+
+    /// Delete the license. New cameras are limited to the Free tier again;
+    /// cameras already added are never stopped or removed.
+    async fn license_remove(&self) -> Result<Value, RpcError> {
+        let mut st = self.state.write().await;
+        st.license.remove().map_err(license_refused)?;
+        Ok(st.license.status_json(st.config.cameras.len()))
     }
 
     /// Force an atomic re-save of the current in-memory config to disk.
@@ -3385,8 +3485,10 @@ mod tests {
         assert!(interfaces["result"]["interfaces"].is_array());
     }
 
+    // `camera.discovery.add` and the web portal's `camera.add` reach the
+    // same `add_camera`, so the limit below holds for them too.
     #[tokio::test]
-    async fn a_free_build_refuses_a_camera_beyond_its_limit() {
+    async fn the_free_tier_refuses_a_17th_camera() {
         let limit = crate::edition::FREE_CAMERA_LIMIT;
         let (state, handler, cfg_path) =
             handler_with_config("camera-limit", config_with_cameras(limit));
@@ -3396,25 +3498,190 @@ mod tests {
         let cameras = state.read().await.config.cameras.len();
         teardown(&state, &cfg_path).await;
 
-        if cfg!(feature = "unlimited") {
-            assert!(response.get("error").is_none(), "{response}");
-            assert_eq!(cameras, limit + 1);
-            assert_eq!(status["result"]["edition"], "unlimited");
-            assert!(status["result"]["camera_limit"].is_null());
-        } else {
-            assert_eq!(
-                response["error"]["code"],
-                crate::edition::CAMERA_LIMIT_REACHED,
-                "{response}"
-            );
-            assert_eq!(
-                response["error"]["data"]["downloads_url"],
-                crate::edition::DOWNLOADS_URL
-            );
-            assert_eq!(cameras, limit);
-            assert_eq!(status["result"]["edition"], "free");
-            assert_eq!(status["result"]["camera_limit"], limit);
-        }
+        assert_eq!(
+            response["error"]["code"],
+            crate::edition::CAMERA_LIMIT_REACHED,
+            "{response}"
+        );
+        assert_eq!(
+            response["error"]["data"]["pricing_url"],
+            crate::license::PRICING_URL
+        );
+        assert_eq!(response["error"]["data"]["camera_limit"], limit);
+        assert_eq!(cameras, limit);
+        assert_eq!(status["result"]["edition"], "free");
+        assert_eq!(status["result"]["camera_limit"], limit);
+        assert_eq!(status["result"]["license_status"], "free");
+    }
+
+    /// A handler whose license lives in a temporary folder and verifies with
+    /// the test key.
+    fn handler_with_license(
+        name: &str,
+        cfg: AppConfig,
+    ) -> (
+        Arc<RwLock<AppState>>,
+        RpcHandler,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let (state, handler, cfg_path) = handler_with_config(name, cfg);
+        let dir = crate::license::testing::temp_dir(name);
+        state.try_write().unwrap().license = crate::license::testing::state(&dir);
+        (state, handler, cfg_path, dir)
+    }
+
+    #[tokio::test]
+    async fn a_32_camera_license_allows_up_to_32_and_removing_it_keeps_every_camera() {
+        let (state, handler, cfg_path, dir) =
+            handler_with_license("license-32", config_with_cameras(31));
+
+        // Free: already over 16, so nothing more may be added.
+        let refused_free = dispatch(&handler, "camera.add", new_camera_params("cam-a")).await;
+        let imported = dispatch(
+            &handler,
+            "license.import_token",
+            json!({"token": crate::license::testing::token(32)}),
+        )
+        .await;
+        let added_32nd = dispatch(&handler, "camera.add", new_camera_params("cam-b")).await;
+        let refused_33rd = dispatch(&handler, "camera.add", new_camera_params("cam-c")).await;
+        let count_licensed = state.read().await.config.cameras.len();
+
+        let removed = dispatch(&handler, "license.remove", json!({})).await;
+        let (count_after, held_after, supervised) = {
+            let st = state.read().await;
+            (
+                st.config.cameras.len(),
+                st.config.cameras_over_limit.len(),
+                st.supervisor_states().len(),
+            )
+        };
+        let refused_after = dispatch(&handler, "camera.add", new_camera_params("cam-d")).await;
+        let status = dispatch(&handler, "license.status", json!({})).await;
+        teardown(&state, &cfg_path).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            refused_free["error"]["code"],
+            crate::edition::CAMERA_LIMIT_REACHED,
+            "{refused_free}"
+        );
+        assert_eq!(imported["result"]["status"], "active", "{imported}");
+        assert_eq!(imported["result"]["max_cameras"], 32);
+        assert!(added_32nd.get("error").is_none(), "{added_32nd}");
+        assert_eq!(
+            refused_33rd["error"]["code"],
+            crate::edition::CAMERA_LIMIT_REACHED,
+            "{refused_33rd}"
+        );
+        assert_eq!(refused_33rd["error"]["data"]["camera_limit"], 32);
+        assert_eq!(count_licensed, 32);
+
+        assert_eq!(removed["result"]["status"], "free", "{removed}");
+        assert_eq!(count_after, 32, "removing the license stops no camera");
+        assert_eq!(held_after, 0);
+        assert!(supervised >= 1, "the added camera still runs");
+        assert_eq!(refused_after["error"]["data"]["camera_limit"], 16);
+        assert_eq!(status["result"]["grandfathered"], true);
+        assert_eq!(status["result"]["camera_count"], 32);
+        assert!(!dir.join(crate::license::LICENSE_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn a_refused_license_changes_nothing_and_says_why() {
+        let (state, handler, cfg_path, dir) =
+            handler_with_license("license-refused", config_with_cameras(2));
+        let other = crate::license::machine_id::from_os_identifier("elsewhere").unwrap();
+        let foreign = crate::license::token::testing::token(
+            &crate::license::token::testing::signing_key(1),
+            &other,
+            64,
+        );
+        let refused = dispatch(&handler, "license.import_token", json!({"token": foreign})).await;
+        let garbage = dispatch(&handler, "license.import_token", json!({"token": "hello"})).await;
+        let empty = dispatch(&handler, "license.import_token", json!({})).await;
+        let machine = dispatch(&handler, "license.machine_id", json!({})).await;
+        let status = dispatch(&handler, "license.status", json!({})).await;
+        teardown(&state, &cfg_path).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            refused["error"]["code"],
+            super::LICENSE_REFUSED,
+            "{refused}"
+        );
+        assert!(refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("another machine"));
+        assert_eq!(
+            garbage["error"]["code"],
+            super::LICENSE_REFUSED,
+            "{garbage}"
+        );
+        assert!(empty.get("error").is_some(), "{empty}");
+        assert_eq!(
+            machine["result"]["machine_id"],
+            crate::license::testing::machine().display()
+        );
+        assert_eq!(status["result"]["status"], "free");
+        assert_eq!(status["result"]["max_cameras"], 16);
+        assert_eq!(status["result"]["camera_count"], 2);
+        assert_eq!(status["result"]["grandfathered"], false);
+    }
+
+    #[tokio::test]
+    async fn online_activation_fails_cleanly_and_quickly_without_a_portal() {
+        let (state, handler, cfg_path, dir) =
+            handler_with_license("license-online", config_with_cameras(1));
+        // Nothing listens on this port of this computer.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let portal = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let started = std::time::Instant::now();
+        let failed = dispatch(
+            &handler,
+            "license.activate_online",
+            json!({"key": "KEY-1", "portal_url": portal}),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        let no_key = dispatch(&handler, "license.activate_online", json!({"key": " "})).await;
+        let plain_http = dispatch(
+            &handler,
+            "license.activate_online",
+            json!({"key": "KEY-1", "portal_url": "http://example.invalid"}),
+        )
+        .await;
+        let cameras = state.read().await.config.cameras.len();
+        teardown(&state, &cfg_path).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(failed["error"]["code"], super::LICENSE_REFUSED, "{failed}");
+        assert!(elapsed < std::time::Duration::from_secs(16), "{elapsed:?}");
+        assert!(no_key.get("error").is_some(), "{no_key}");
+        assert!(plain_http.get("error").is_some(), "{plain_http}");
+        assert_eq!(cameras, 1);
+    }
+
+    #[tokio::test]
+    async fn without_a_loaded_license_the_license_methods_answer_without_failing_hard() {
+        let (state, handler, cfg_path) =
+            handler_with_config("license-unloaded", config_with_cameras(1));
+        let status = dispatch(&handler, "license.status", json!({})).await;
+        let machine = dispatch(&handler, "license.machine_id", json!({})).await;
+        let removed = dispatch(&handler, "license.remove", json!({})).await;
+        teardown(&state, &cfg_path).await;
+
+        assert_eq!(status["result"]["status"], "free", "{status}");
+        assert!(status["result"]["machine_id"].is_null());
+        assert_eq!(
+            machine["error"]["code"],
+            super::LICENSE_REFUSED,
+            "{machine}"
+        );
+        assert_eq!(removed["result"]["status"], "free", "{removed}");
     }
 
     #[tokio::test]

@@ -54,6 +54,32 @@ pub fn main() -> anyhow::Result<()> {
     result
 }
 
+/// How long reading the license file may take at startup before the Free
+/// tier is kept for new cameras.
+const LICENSE_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Read the license in `data_dir` on a blocking thread of its own, then use
+/// it. A read that fails or takes too long leaves the Free tier for new
+/// cameras; cameras that run are never affected.
+fn spawn_license_load(state: Arc<RwLock<AppState>>, data_dir: PathBuf) {
+    tokio::spawn(async move {
+        let read =
+            tokio::task::spawn_blocking(move || crate::license::LicenseState::load(&data_dir));
+        match tokio::time::timeout(LICENSE_LOAD_TIMEOUT, read).await {
+            Ok(Ok(license)) => {
+                let limit = license.camera_limit();
+                let status = license.status().as_str();
+                let promoted = state.write().await.set_license(license);
+                tracing::info!(limit, status, promoted, "Camera limit from the license");
+            }
+            Ok(Err(_)) | Err(_) => tracing::warn!(
+                "The license could not be read in time; new cameras are limited to the Free tier \
+                 until the next start. Cameras already added keep running"
+            ),
+        }
+    });
+}
+
 /// The settings file: `NW_CONFIG`, else `<config dir>/neurowatch/config.json`.
 fn config_path() -> PathBuf {
     PathBuf::from(std::env::var("NW_CONFIG").unwrap_or_else(|_| {
@@ -110,7 +136,6 @@ async fn run() -> anyhow::Result<()> {
     // the service, so the log shows when the new version took over).
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
-        edition = crate::edition::EDITION,
         pid = std::process::id(),
         os = std::env::consts::OS,
         arch = std::env::consts::ARCH,
@@ -380,6 +405,13 @@ async fn run() -> anyhow::Result<()> {
         }
     }
     tracing::info!(count = cfg.cameras.len(), "Pipeline supervisors spawned");
+    // The license, after every configured camera has started: it only
+    // decides how many cameras may be added (or held ones run again), and
+    // reading it never delays or stops a camera (`crate::license`).
+    spawn_license_load(
+        Arc::clone(&state),
+        crate::license::data_dir_for(&config_path),
+    );
 
     // Build the native viewer runtime (probes for VideoOverlay-capable sinks).
     let viewer_caps = if pipeline::hwaccel::live_view_block_reason().is_some() {
