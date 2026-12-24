@@ -5,8 +5,16 @@
 //! ```json
 //! { "v": 1, "kid": "k1", "license_id": "...", "tier": 32, "max_cameras": 32,
 //!   "machine_id": "...", "activation_id": "...", "serial": 1,
-//!   "issued_at": "...", "mode": "online" }
+//!   "issued_at": 1798070400, "mode": "online" }
 //! ```
+//!
+//! `issued_at` is Unix seconds (UTC), as the license service signs it, or an
+//! ISO-8601 / RFC 3339 text. A time-limited trial license also carries
+//! `"kind": "trial"` and `"expires_at"` (Unix seconds or RFC 3339, UTC); a
+//! paid license carries neither, or `"kind": "paid"` without `expires_at`. A
+//! trial without an end, and an end on a license that is not a trial, are
+//! refused. A trial past its end still verifies: it is an ended trial, not a
+//! damaged license ([`VerifiedLicense::is_expired_at`]).
 //!
 //! The signature is Ed25519 over the payload bytes exactly as encoded in the
 //! token (the decoded base64url, not re-serialized JSON), made with the key
@@ -53,6 +61,9 @@ pub const K2_PUBLIC_KEY: Option<[u8; 32]> = None;
 /// Longest token accepted (a payload is a few hundred bytes).
 pub const MAX_TOKEN_LEN: usize = 8 * 1024;
 
+/// Seconds in a day, for the days left of a trial.
+const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
+
 /// The signed contents of a license.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LicensePayload {
@@ -64,8 +75,138 @@ pub struct LicensePayload {
     pub machine_id: String,
     pub activation_id: String,
     pub serial: u64,
+    /// When the license was issued: RFC 3339 text as signed, or the Unix
+    /// seconds the license service signs, written as RFC 3339 (UTC).
+    #[serde(deserialize_with = "timestamp::issued_at")]
     pub issued_at: String,
     pub mode: Mode,
+    /// `paid` or `trial`; absent on a paid license ([`Self::effective_kind`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<LicenseKind>,
+    /// When a trial ends, Unix seconds (UTC); signed as seconds or RFC 3339.
+    #[serde(
+        default,
+        deserialize_with = "timestamp::expires_at",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expires_at: Option<i64>,
+}
+
+impl LicensePayload {
+    /// The license's kind: [`LicenseKind::Paid`] unless it says otherwise.
+    pub fn effective_kind(&self) -> LicenseKind {
+        self.kind.unwrap_or(LicenseKind::Paid)
+    }
+
+    pub fn is_trial(&self) -> bool {
+        self.effective_kind() == LicenseKind::Trial
+    }
+
+    /// Whether the license has ended at `now_epoch` (Unix seconds): only a
+    /// license with an end can, from that second on.
+    pub fn is_expired_at(&self, now_epoch: i64) -> bool {
+        self.expires_at.is_some_and(|end| now_epoch >= end)
+    }
+
+    /// [`Self::is_expired_at`] now.
+    pub fn is_expired(&self) -> bool {
+        self.is_expired_at(now_epoch())
+    }
+
+    /// Whole days left at `now_epoch`, a part day counted as one; `Some(0)`
+    /// once ended, `None` for a license without an end.
+    pub fn days_remaining_at(&self, now_epoch: i64) -> Option<u64> {
+        let left = self.expires_at?.saturating_sub(now_epoch);
+        if left <= 0 {
+            return Some(0);
+        }
+        let days = left / SECONDS_PER_DAY + i64::from(left % SECONDS_PER_DAY != 0);
+        Some(u64::try_from(days).unwrap_or(0))
+    }
+
+    /// The end as RFC 3339 text (UTC), `None` without one.
+    pub fn expires_at_rfc3339(&self) -> Option<String> {
+        self.expires_at.and_then(timestamp::rfc3339)
+    }
+}
+
+/// A paid (perpetual) or trial (time-limited) license.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LicenseKind {
+    Paid,
+    Trial,
+}
+
+impl LicenseKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LicenseKind::Paid => "paid",
+            LicenseKind::Trial => "trial",
+        }
+    }
+}
+
+/// The current time in Unix seconds (0 for a clock before 1970).
+pub fn now_epoch() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+        })
+}
+
+/// Times in a payload: Unix seconds or RFC 3339 text.
+mod timestamp {
+    use serde::{de, Deserialize, Deserializer};
+    use time::format_description::well_known::Rfc3339;
+    use time::OffsetDateTime;
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Seconds(i64),
+        Text(String),
+    }
+
+    /// Unix seconds as RFC 3339 text (UTC); `None` out of range.
+    pub fn rfc3339(seconds: i64) -> Option<String> {
+        OffsetDateTime::from_unix_timestamp(seconds)
+            .ok()?
+            .format(&Rfc3339)
+            .ok()
+    }
+
+    fn seconds_of(text: &str) -> Result<i64, String> {
+        OffsetDateTime::parse(text.trim(), &Rfc3339)
+            .map(OffsetDateTime::unix_timestamp)
+            .map_err(|_| format!("\"{text}\" is not an ISO-8601 (RFC 3339) time"))
+    }
+
+    /// `issued_at`: RFC 3339 text kept as signed (older tokens), or Unix
+    /// seconds written as RFC 3339.
+    pub fn issued_at<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+        match Raw::deserialize(deserializer)
+            .map_err(|_| de::Error::custom("issued_at is neither Unix seconds nor a time text"))?
+        {
+            Raw::Text(text) => Ok(text),
+            Raw::Seconds(seconds) => rfc3339(seconds)
+                .ok_or_else(|| de::Error::custom(format!("issued_at {seconds} is out of range"))),
+        }
+    }
+
+    /// `expires_at`: Unix seconds, or RFC 3339 text read as Unix seconds.
+    pub fn expires_at<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+        match Option::<Raw>::deserialize(deserializer)
+            .map_err(|_| de::Error::custom("expires_at is neither Unix seconds nor a time text"))?
+        {
+            None => Ok(None),
+            Some(Raw::Seconds(seconds)) => rfc3339(seconds)
+                .map(|_| Some(seconds))
+                .ok_or_else(|| de::Error::custom(format!("expires_at {seconds} is out of range"))),
+            Some(Raw::Text(text)) => seconds_of(&text).map(Some).map_err(de::Error::custom),
+        }
+    }
 }
 
 /// How a license was activated.
@@ -94,9 +235,29 @@ pub struct VerifiedLicense {
 }
 
 impl VerifiedLicense {
-    /// The most cameras this license runs.
+    /// The most cameras this license runs while it has not ended.
     pub fn camera_limit(&self) -> usize {
         usize::try_from(self.payload.max_cameras).unwrap_or(usize::MAX)
+    }
+
+    pub fn effective_kind(&self) -> LicenseKind {
+        self.payload.effective_kind()
+    }
+
+    pub fn is_trial(&self) -> bool {
+        self.payload.is_trial()
+    }
+
+    pub fn is_expired_at(&self, now_epoch: i64) -> bool {
+        self.payload.is_expired_at(now_epoch)
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.payload.is_expired()
+    }
+
+    pub fn days_remaining_at(&self, now_epoch: i64) -> Option<u64> {
+        self.payload.days_remaining_at(now_epoch)
     }
 }
 
@@ -117,6 +278,10 @@ pub enum TokenError {
     Tier { tier: u32, max_cameras: u32 },
     #[error("This license belongs to another machine (machine ID {0}).")]
     OtherMachine(String),
+    #[error("This trial license has no end date. Ask for a new trial license.")]
+    TrialWithoutEnd,
+    #[error("This license has an end date but is not a trial. Ask for a new license.")]
+    EndWithoutTrial,
 }
 
 /// The public keys a token may be signed with, by `kid`.
@@ -211,6 +376,14 @@ impl Verifier {
                 max_cameras: payload.max_cameras,
             });
         }
+        // A trial ends; a paid license never does (the license service signs
+        // it the same way). An ended trial still verifies: the recorder
+        // treats it as ended, not as damaged.
+        match (payload.effective_kind(), payload.expires_at) {
+            (LicenseKind::Trial, None) => return Err(TokenError::TrialWithoutEnd),
+            (LicenseKind::Paid, Some(_)) => return Err(TokenError::EndWithoutTrial),
+            _ => {}
+        }
         if !machine.matches(&payload.machine_id) {
             return Err(TokenError::OtherMachine(payload.machine_id.clone()));
         }
@@ -278,6 +451,25 @@ pub(crate) mod testing {
 
     pub fn token(key: &SigningKey, machine: &MachineId, tier: u32) -> String {
         sign(key, &payload(machine, tier))
+    }
+
+    /// A trial payload of `tier` ending at `expires_at` (Unix seconds),
+    /// with `issued_at` in Unix seconds as the license service signs it.
+    pub fn trial_payload(machine: &MachineId, tier: u32, expires_at: i64) -> serde_json::Value {
+        let mut payload = payload(machine, tier);
+        payload["issued_at"] = (expires_at - 30 * 24 * 60 * 60).into();
+        payload["kind"] = "trial".into();
+        payload["expires_at"] = expires_at.into();
+        payload
+    }
+
+    pub fn trial_token(
+        key: &SigningKey,
+        machine: &MachineId,
+        tier: u32,
+        expires_at: i64,
+    ) -> String {
+        sign(key, &trial_payload(machine, tier, expires_at))
     }
 }
 
@@ -474,6 +666,166 @@ mod tests {
             b64.encode(signature)
         );
         assert!(verifier.verify(&token, &machine()).is_ok());
+    }
+
+    /// 2027-01-23T00:00:00Z.
+    const END: i64 = 1_800_662_400;
+
+    #[test]
+    fn issued_at_is_read_as_unix_seconds_or_iso_8601_text() {
+        let key = signing_key(1);
+        let verifier = verifier(&[("k1", &key)]);
+        let as_text = verifier.verify(&token(&key, &machine(), 32), &machine());
+        assert_eq!(as_text.unwrap().payload.issued_at, "2026-12-24T00:00:00Z");
+
+        // The license service signs Unix seconds.
+        let mut seconds = payload(&machine(), 32);
+        seconds["issued_at"] = 1_798_070_400_i64.into();
+        let license = verifier.verify(&sign(&key, &seconds), &machine()).unwrap();
+        assert_eq!(license.payload.issued_at, "2026-12-24T00:00:00Z");
+
+        for bad in [
+            serde_json::json!(true),
+            serde_json::json!(1.5),
+            serde_json::json!(null),
+        ] {
+            let mut odd = payload(&machine(), 32);
+            odd["issued_at"] = bad.clone();
+            assert!(
+                matches!(
+                    verifier.verify(&sign(&key, &odd), &machine()),
+                    Err(TokenError::Damaged(_))
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn expires_at_is_read_as_unix_seconds_or_iso_8601_text() {
+        let key = signing_key(1);
+        let verifier = verifier(&[("k1", &key)]);
+        let seconds = trial_payload(&machine(), 64, END);
+        let mut text = seconds.clone();
+        text["expires_at"] = "2027-01-23T00:00:00Z".into();
+        let mut offset = seconds.clone();
+        offset["expires_at"] = "2027-01-23T02:00:00+02:00".into();
+        for payload in [seconds, text, offset] {
+            let license = verifier.verify(&sign(&key, &payload), &machine()).unwrap();
+            assert_eq!(license.payload.expires_at, Some(END), "{payload}");
+            assert_eq!(license.payload.kind, Some(LicenseKind::Trial));
+            assert_eq!(
+                license.payload.expires_at_rfc3339().as_deref(),
+                Some("2027-01-23T00:00:00Z")
+            );
+        }
+        for bad in ["next month", "2027-01-23", ""] {
+            let mut odd = trial_payload(&machine(), 64, END);
+            odd["expires_at"] = bad.into();
+            assert!(
+                matches!(
+                    verifier.verify(&sign(&key, &odd), &machine()),
+                    Err(TokenError::Damaged(_))
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_paid_license_has_no_end_and_kind_defaults_to_paid() {
+        let key = signing_key(1);
+        let verifier = verifier(&[("k1", &key)]);
+        let license = verifier
+            .verify(&token(&key, &machine(), 32), &machine())
+            .unwrap();
+        assert_eq!(license.payload.kind, None);
+        assert_eq!(license.effective_kind(), LicenseKind::Paid);
+        assert!(!license.is_trial());
+        assert!(!license.is_expired_at(i64::MAX));
+        assert!(!license.is_expired());
+        assert_eq!(license.days_remaining_at(END), None);
+        // Written back without the trial fields, as before trials existed.
+        let written = serde_json::to_value(&license.payload).unwrap();
+        assert!(written.get("kind").is_none() && written.get("expires_at").is_none());
+
+        let mut explicit = payload(&machine(), 32);
+        explicit["kind"] = "paid".into();
+        let license = verifier.verify(&sign(&key, &explicit), &machine()).unwrap();
+        assert_eq!(license.effective_kind(), LicenseKind::Paid);
+
+        let mut unknown = payload(&machine(), 32);
+        unknown["kind"] = "lifetime".into();
+        assert!(matches!(
+            verifier.verify(&sign(&key, &unknown), &machine()),
+            Err(TokenError::Damaged(_))
+        ));
+    }
+
+    #[test]
+    fn a_trial_without_an_end_or_an_end_without_a_trial_is_refused() {
+        let key = signing_key(1);
+        let verifier = verifier(&[("k1", &key)]);
+        let mut no_end = trial_payload(&machine(), 64, END);
+        no_end.as_object_mut().unwrap().remove("expires_at");
+        assert_eq!(
+            verifier.verify(&sign(&key, &no_end), &machine()),
+            Err(TokenError::TrialWithoutEnd)
+        );
+        no_end["expires_at"] = serde_json::Value::Null;
+        assert_eq!(
+            verifier.verify(&sign(&key, &no_end), &machine()),
+            Err(TokenError::TrialWithoutEnd)
+        );
+        assert!(TokenError::TrialWithoutEnd
+            .to_string()
+            .contains("no end date"));
+
+        let mut paid_with_end = payload(&machine(), 32);
+        paid_with_end["expires_at"] = END.into();
+        assert_eq!(
+            verifier.verify(&sign(&key, &paid_with_end), &machine()),
+            Err(TokenError::EndWithoutTrial)
+        );
+        paid_with_end["kind"] = "paid".into();
+        assert_eq!(
+            verifier.verify(&sign(&key, &paid_with_end), &machine()),
+            Err(TokenError::EndWithoutTrial)
+        );
+    }
+
+    #[test]
+    fn an_ended_trial_still_verifies_and_reports_that_it_ended() {
+        let key = signing_key(1);
+        let verifier = verifier(&[("k1", &key)]);
+        // Ended long ago: verified, not damaged.
+        let ended = verifier
+            .verify(&trial_token(&key, &machine(), 128, 1_000_000), &machine())
+            .unwrap();
+        assert!(ended.is_trial());
+        assert!(ended.is_expired());
+        assert_eq!(
+            ended.camera_limit(),
+            128,
+            "the tier is still what was signed"
+        );
+
+        let trial = verifier
+            .verify(&trial_token(&key, &machine(), 64, END), &machine())
+            .unwrap();
+        let day = 24 * 60 * 60;
+        assert!(!trial.is_expired_at(END - 1));
+        assert!(trial.is_expired_at(END), "ends at that second");
+        assert!(trial.is_expired_at(END + 1));
+        assert_eq!(trial.days_remaining_at(END - 30 * day), Some(30));
+        assert_eq!(trial.days_remaining_at(END - 29 * day - 1), Some(30));
+        assert_eq!(
+            trial.days_remaining_at(END - 1),
+            Some(1),
+            "a part day counts"
+        );
+        assert_eq!(trial.days_remaining_at(END), Some(0));
+        assert_eq!(trial.days_remaining_at(END + 5 * day), Some(0));
     }
 
     #[test]

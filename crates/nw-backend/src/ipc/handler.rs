@@ -3589,6 +3589,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_signed_trial_license_unlocks_its_tier_and_its_end_keeps_every_camera() {
+        let (state, handler, cfg_path, dir) =
+            handler_with_license("license-trial", config_with_cameras(20));
+        let day = 24 * 60 * 60;
+        let trial =
+            crate::license::testing::trial_token(64, crate::license::now_epoch() + 30 * day);
+        let imported = dispatch(&handler, "license.import_token", json!({"token": trial})).await;
+        let added_in_trial = dispatch(&handler, "camera.add", new_camera_params("cam-t")).await;
+        let supervised_in_trial = state.read().await.supervisor_states().len();
+
+        // The trial ends (here: the recorder reads an ended trial).
+        std::fs::write(
+            dir.join(crate::license::LICENSE_FILE),
+            crate::license::testing::trial_token(64, 1_000_000),
+        )
+        .unwrap();
+        let promoted = state
+            .write()
+            .await
+            .set_license(crate::license::testing::state(&dir));
+        let (count_after, held_after, supervised_after) = {
+            let st = state.read().await;
+            (
+                st.config.cameras.len(),
+                st.config.cameras_over_limit.len(),
+                st.supervisor_states().len(),
+            )
+        };
+        let refused_after = dispatch(&handler, "camera.add", new_camera_params("cam-u")).await;
+        let status = dispatch(&handler, "license.status", json!({})).await;
+        let system = dispatch(&handler, "system.status", json!({})).await;
+        teardown(&state, &cfg_path).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let result = &imported["result"];
+        assert_eq!(result["status"], "active", "{imported}");
+        assert_eq!(result["kind"], "trial");
+        assert_eq!(result["is_expired"], false);
+        assert_eq!(result["days_remaining"], 30);
+        assert_eq!(result["max_cameras"], 64);
+        assert!(result["expires_at"].is_string());
+        assert!(added_in_trial.get("error").is_none(), "{added_in_trial}");
+
+        assert_eq!(promoted, 0);
+        assert_eq!(count_after, 21, "an ended trial stops or removes no camera");
+        assert_eq!(held_after, 0, "and holds none back");
+        assert_eq!(
+            supervised_after, supervised_in_trial,
+            "every camera still runs"
+        );
+        assert_eq!(
+            refused_after["error"]["code"],
+            crate::edition::CAMERA_LIMIT_REACHED,
+            "{refused_after}"
+        );
+        assert_eq!(refused_after["error"]["data"]["camera_limit"], 16);
+        let result = &status["result"];
+        assert_eq!(result["status"], "expired", "{status}");
+        assert_eq!(result["kind"], "trial");
+        assert_eq!(result["is_expired"], true);
+        assert_eq!(result["days_remaining"], 0);
+        assert_eq!(result["max_cameras"], 16);
+        assert_eq!(result["grandfathered"], true);
+        assert_eq!(result["camera_count"], 21);
+        assert_eq!(system["result"]["license_status"], "expired");
+        assert_eq!(system["result"]["camera_limit"], 16);
+        assert_eq!(system["result"]["edition"], "free");
+    }
+
+    #[tokio::test]
     async fn a_refused_license_changes_nothing_and_says_why() {
         let (state, handler, cfg_path, dir) =
             handler_with_license("license-refused", config_with_cameras(2));

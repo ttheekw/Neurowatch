@@ -28,7 +28,7 @@ class Edition:
     camera_limit: int = FREE_CAMERA_LIMIT
     over_limit: tuple[str, ...] = field(default_factory=tuple)  # camera names
     pricing_url: str = PRICING_URL
-    license_status: str = "free"  # free, active or invalid
+    license_status: str = "free"  # free, active, expired (a trial that ended) or invalid
     license_tier: int | None = None
     license_warning: str = ""
 
@@ -68,6 +68,8 @@ class Edition:
             return f"{count} {noun} not running (camera limit: {self.camera_limit})"
         if self.license_status == "invalid":
             return "License problem: see Settings → License"
+        if self.license_status == "expired":
+            return "Trial ended: see Settings → License"
         return ""
 
     @property
@@ -85,6 +87,12 @@ class Edition:
                 f"{self.license_warning}\nEvery camera keeps running and recording. "
                 "Open Settings → License to fix it."
             ).strip()
+        if self.license_status == "expired":
+            return (
+                "The trial license has ended. Every camera keeps viewing and recording; "
+                f"new cameras can be added up to the Free tier ({FREE_CAMERA_LIMIT} cameras) "
+                "until a license key for your camera tier is entered in Settings → License."
+            )
         return ""
 
 

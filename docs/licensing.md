@@ -1,8 +1,9 @@
 # Licensing
 
 Every NeuroWatch download is the same build. Without a license it is the
-**Free tier**: up to 16 cameras, free forever. A license raises how many
-cameras can be added:
+**Free tier**: up to 16 cameras, free forever. An unlicensed install stays on
+the Free tier; no trial starts by itself. A license raises how many cameras
+can be added:
 
 | Tier | Cameras | Price |
 |---|---|---|
@@ -17,6 +18,38 @@ cameras can be added:
 Current prices: [neurowatch.app/pricing](https://neurowatch.app/pricing).
 NeuroWatch Cloud plans are separate.
 
+## Trial licenses
+
+A **trial license** unlocks a paid tier for 30 days. It is a signed license
+like a purchased one, issued by the license portal for this recorder's
+machine ID, and it is activated the same way:
+
+- **Online**: enter the trial activation key in **Settings → License →
+  Activate online**.
+- **Offline**: send the machine ID to get the trial license file (`.nwlic`),
+  then paste its text or import the file under **Activate offline**.
+
+While the trial runs, its tier applies exactly as a paid license's does.
+**Settings → License** shows a **Trial** badge beside the tier, the date the
+trial ends and the days left.
+
+When the trial ends (from the second in its signed `expires_at`, checked on
+the recorder's clock, without a restart):
+
+- **Every camera already added keeps viewing and recording.** Nothing is
+  stopped, paused, removed or held back, however many cameras there are;
+  cameras above 16 are grandfathered.
+- Only **new** cameras are limited: they can be added up to the Free tier's
+  16 until a license key for the recorder's camera tier is entered.
+- **Settings → License** shows a banner saying the trial has ended, that
+  existing cameras keep viewing and recording, and how to upgrade; the
+  status bar shows *Trial ended*. Neither blocks anything.
+- The ended trial is recognized as ended, not as a damaged license. It stays
+  on disk until a license replaces it or it is removed.
+
+A trial license that has already ended is refused when activated, and the
+current license stays as it was.
+
 ## What a license limits, and what it never does
 
 A license only decides whether a camera may be **added**: from the camera
@@ -26,8 +59,9 @@ reached, adding another camera is refused with an upgrade prompt.
 A license **never stops, pauses or removes a camera**:
 
 - A recorder with more cameras than its tier (for example 20 cameras on the
-  Free tier, or after a license is removed) keeps every camera running and
-  recording. They are *grandfathered*; only new cameras are refused.
+  Free tier, after a license is removed, or after a trial ends) keeps every
+  camera running and recording. They are *grandfathered*; only new cameras
+  are refused.
 - A license file that is missing, damaged, signed by an unknown key or made
   for another machine is logged and shown as a warning in **Settings →
   License**. The last license that was valid (or the Free tier) then applies
@@ -43,8 +77,10 @@ kept as they were and start again by themselves when a license leaves room.
 
 - **Machine ID**: the ID a license is bound to, shown as
   `XXXX-XXXX-XXXX-XXXX`, with a **Copy** button.
-- **Current license**: the tier, cameras in use against the limit, how it
-  was activated (online or offline) and its license ID.
+- **Current license**: the tier, cameras in use against the limit, the
+  status, when a trial ends (a **Trial** badge, the end date and the days
+  left, or *Trial ended* with an upgrade banner once it has), how it was
+  activated (online or offline) and its license ID.
 - **Activate online**: enter the activation key from the purchase. The
   recorder sends the key, its machine ID, an install label (the host name
   with only letters, digits, spaces and `._()'#&+,-` kept, at most 64
@@ -84,17 +120,31 @@ A license is one line of text:
 ```json
 { "v": 1, "kid": "k1", "license_id": "...", "tier": 32, "max_cameras": 32,
   "machine_id": "XXXX-XXXX-XXXX-XXXX", "activation_id": "...", "serial": 1,
-  "issued_at": "2026-12-24T00:00:00Z", "mode": "online" }
+  "issued_at": 1798070400, "mode": "online" }
 ```
+
+`issued_at` is Unix seconds (UTC), as the license portal signs it; an
+ISO-8601 (RFC 3339) text is accepted too. A trial license also carries
+`"kind": "trial"` and `"expires_at"`, the second it ends (Unix seconds, or
+RFC 3339 text). A paid license carries neither (or `"kind": "paid"` without
+`expires_at`) and never ends. A trial without `expires_at`, and an
+`expires_at` on a license that is not a trial, are refused.
 
 The signature is Ed25519 over the payload bytes as encoded in the token, made
 with the key named by `kid`. NeuroWatch carries the license service's public
 keys (`crates/nw-backend/src/license/token.rs`): the current one and, ahead of
 a key rotation, the next one. It checks the signature, `v` (1), the tier (32,
-64, 96, 128 or 256, equal to `max_cameras`) and that `machine_id` is this
-machine's (compared without dashes or case).
+64, 96, 128 or 256, equal to `max_cameras`), `kind` and `expires_at` as
+above, and that `machine_id` is this machine's (compared without dashes or
+case).
+
+The recorder's `license.status` reports, besides the tier and cameras,
+`status` (`free`, `active`, `expired` for an ended trial, or `invalid`),
+`kind` (`paid` or `trial`, `null` without a license), `expires_at` (RFC 3339
+UTC, `null` for a paid license), `days_remaining` (whole days left, a part
+day counted as one; 0 once ended) and `is_expired`.
 
 When NeuroWatch is linked to NeuroWatch Cloud, its check-in carries the
 license ID, activation ID and the signed license, so the portal can show the
-recorder's tier. A cloud refusal or outage has no effect on the local license
+recorder's tier (not once a trial has ended). A cloud refusal or outage has no effect on the local license
 or on recording.

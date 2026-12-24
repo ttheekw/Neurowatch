@@ -19,6 +19,7 @@ from neurowatch.models.license import (
     PRICING_URL,
     REMOVE_CONFIRMATION,
     TIERS,
+    TRIAL_ENDED_BANNER,
     LicenseStatus,
     activation_params,
     clean_token,
@@ -50,6 +51,36 @@ ACTIVE_32 = {
     "activation_id": "act-1",
     "mode": "online",
     "serial": 1,
+}
+#: A signed 30-day trial of the 64-camera tier, 12 days left.
+TRIAL_ACTIVE = {
+    **FREE,
+    "status": "active",
+    "edition": "licensed",
+    "tier": 64,
+    "max_cameras": 64,
+    "license_id": "lic-trial-1",
+    "activation_id": "act-trial-1",
+    "mode": "online",
+    "serial": 1,
+    "kind": "trial",
+    "expires_at": "2027-01-23T00:00:00Z",
+    "days_remaining": 12,
+    "is_expired": False,
+}
+#: The same trial once it has ended, with 20 cameras still running.
+TRIAL_ENDED = {
+    **TRIAL_ACTIVE,
+    "status": "expired",
+    "edition": "free",
+    "tier": None,
+    "max_cameras": 16,
+    "camera_count": 20,
+    "grandfathered": True,
+    "days_remaining": 0,
+    "is_expired": True,
+    "warning": "20 cameras are configured, more than this tier's 16. They all keep running; "
+    "new cameras can be added after upgrading or removing some.",
 }
 
 
@@ -109,6 +140,53 @@ def test_the_status_is_read_defensively() -> None:
     assert odd.status == "free" and odd.max_cameras == 16
     assert odd.pricing_url == PRICING_URL
     assert LicenseStatus().tier_text == "Free — 16 cameras"
+
+
+def test_a_signed_trial_is_read_with_its_end_and_days_left() -> None:
+    trial = LicenseStatus.from_json(TRIAL_ACTIVE)
+    assert trial.is_trial and trial.trial_active and not trial.trial_ended
+    assert trial.licensed and trial.tier_text == "64 Cameras"
+    assert trial.badge_text == "Trial"
+    assert trial.expiry_date_text == "23 Jan 2027"
+    assert trial.expiry_text == "23 Jan 2027 (12 days left)"
+    assert trial.status_text == "Trial active, 12 days left"
+    assert trial.activated_text == "Trial license activated: 64 Cameras, ends 23 Jan 2027."
+    assert trial.banner == ""
+    assert LicenseStatus.from_json({**TRIAL_ACTIVE, "days_remaining": 1}).days_left_text == (
+        "1 day left"
+    )
+
+    paid = LicenseStatus.from_json({**ACTIVE_32, "kind": "paid", "expires_at": None})
+    assert not paid.is_trial and paid.badge_text == "" and paid.expiry_text == "—"
+    assert paid.status_text == "Active"
+    assert paid.activated_text == "License activated: 32 Cameras."
+    # An older recorder sends no kind: a paid license.
+    assert LicenseStatus.from_json(ACTIVE_32).kind == ""
+    assert LicenseStatus.from_json(ACTIVE_32).badge_text == ""
+
+    odd = LicenseStatus.from_json(
+        {**TRIAL_ACTIVE, "kind": "forever", "days_remaining": -3, "is_expired": "yes"}
+    )
+    assert odd.kind == "" and odd.days_remaining is None and odd.is_expired is False
+    assert LicenseStatus.from_json({**TRIAL_ACTIVE, "expires_at": "soon"}).expiry_date_text == (
+        "soon"
+    )
+
+
+def test_an_ended_trial_is_read_as_the_free_tier_with_a_reassuring_banner() -> None:
+    ended = LicenseStatus.from_json(TRIAL_ENDED)
+    assert ended.status == "expired"
+    assert ended.trial_ended and not ended.trial_active and not ended.licensed
+    assert ended.tier_text == "Free — 16 cameras"
+    assert ended.cameras_text == "20 of 16 cameras"
+    assert ended.badge_text == "Trial ended"
+    assert ended.expiry_text == "Ended 23 Jan 2027"
+    assert ended.status_text.startswith("Trial ended")
+    assert ended.banner.startswith(TRIAL_ENDED_BANNER)
+    assert "Existing cameras keep viewing and recording" in ended.banner
+    assert "Free tier (16 cameras)" in ended.banner
+    assert "license key for your camera tier" in ended.banner
+    assert "They all keep running" in ended.banner, "the recorder's own note follows"
 
 
 def test_tokens_and_keys_are_cleaned() -> None:
@@ -255,6 +333,74 @@ def test_a_license_problem_or_grandfathered_cameras_show_a_banner(app, qtbot) ->
     assert "keep running" in panel.banner.text()
     assert panel.cameras_label.text() == "20 of 16 cameras"
     assert panel.remove_button.isEnabled(), "a bad license file can be removed"
+
+
+def test_an_active_signed_trial_shows_a_trial_badge_its_end_and_days_left(app, qtbot) -> None:
+    recorder = _FakeRecorder(TRIAL_ACTIVE)
+    panel = _panel(qtbot, recorder)
+    assert panel.tier_label.text() == "64 Cameras"
+    assert not panel.trial_badge.isHidden()
+    assert panel.trial_badge.text() == "Trial"
+    assert panel.expires_label.text() == "23 Jan 2027 (12 days left)"
+    assert panel.status_label.text() == "Trial active, 12 days left"
+    assert panel.license_id_label.text() == "lic-trial-1"
+    assert panel.banner.isHidden(), "an active trial needs no banner"
+    assert panel.remove_button.isEnabled()
+    assert threading.get_ident() not in recorder.threads
+
+
+def test_activating_a_trial_key_says_when_it_ends(app, qtbot) -> None:
+    recorder = _FakeRecorder()
+    panel = _panel(qtbot, recorder)
+    assert panel.trial_badge.isHidden() and panel.expires_label.text() == "—"
+
+    def activate(method: str, params: dict, timeout: float) -> dict:
+        recorder.calls.append((method, params, timeout))
+        recorder.threads.add(threading.get_ident())
+        return dict(TRIAL_ACTIVE if method == "license.activate_online" else recorder.status)
+
+    panel._rpc = activate
+    panel.key_edit.setText("TRIAL-KEY")
+    panel.activate_online_button.click()
+    qtbot.waitUntil(lambda: panel.trial_badge.text() == "Trial")
+    assert "ends 23 Jan 2027" in panel.message_label.text()
+    assert panel.expires_label.text() == "23 Jan 2027 (12 days left)"
+    assert threading.get_ident() not in recorder.threads
+
+
+def test_an_ended_trial_shows_a_non_blocking_upgrade_banner(app, qtbot, monkeypatch) -> None:
+    opened: list[str] = []
+    monkeypatch.setattr(
+        panel_mod.QDesktopServices, "openUrl", lambda url: opened.append(url.toString())
+    )
+    recorder = _FakeRecorder(TRIAL_ENDED)
+    panel = _panel(qtbot, recorder)
+    assert not panel.banner.isHidden()
+    assert panel.banner.property("tone") == "warning", "a notice, not an error"
+    text = panel.banner.text()
+    assert "trial has ended" in text
+    assert "Existing cameras keep viewing and recording" in text
+    assert "Free tier (16 cameras)" in text
+    assert "license key for your camera tier" in text
+    assert panel.tier_label.text() == "Free — 16 cameras"
+    assert panel.cameras_label.text() == "20 of 16 cameras"
+    assert panel.trial_badge.text() == "Trial ended" and not panel.trial_badge.isHidden()
+    assert panel.expires_label.text() == "Ended 23 Jan 2027"
+    # Nothing is blocked: every action stays available, and upgrading is one click.
+    assert panel.import_button.isEnabled()
+    assert panel.remove_button.isEnabled()
+    panel.key_edit.setText("PAID-KEY")
+    assert panel.activate_online_button.isEnabled()
+    panel.buy_button.click()
+    assert opened == [PRICING_URL]
+    assert threading.get_ident() not in recorder.threads
+
+    # A paid license entered afterwards clears the banner and the badge.
+    panel.activate_online_button.click()
+    qtbot.waitUntil(lambda: panel.tier_label.text() == "32 Cameras")
+    assert panel.banner.isHidden()
+    assert panel.trial_badge.isHidden()
+    assert panel.expires_label.text() == "—"
 
 
 def test_a_recorder_that_cannot_be_reached_leaves_the_panel_usable(app, qtbot) -> None:

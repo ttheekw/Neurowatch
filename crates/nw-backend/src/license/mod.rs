@@ -1,21 +1,28 @@
 //! Tiered licenses: how many cameras may be added.
 //!
 //! Without a license the recorder is the Free tier ([`FREE_CAMERA_LIMIT`]
-//! cameras). A license (a signed token, [`token`]) raises the limit to its
-//! tier: 32, 64, 96, 128 or 256 cameras. It is bound to this installation's
-//! machine ID ([`machine_id`]) and kept as [`LICENSE_FILE`] in the data
-//! directory (beside the configuration; under `/data` in Docker).
+//! cameras); there is no built-in trial. A license (a signed token,
+//! [`token`]) raises the limit to its tier: 32, 64, 96, 128 or 256 cameras.
+//! It is bound to this installation's machine ID ([`machine_id`]) and kept as
+//! [`LICENSE_FILE`] in the data directory (beside the configuration; under
+//! `/data` in Docker).
+//!
+//! A license is paid (it never ends) or a signed trial with an end
+//! (`expires_at`). The end is checked each time the limit is read, so a trial
+//! that ends while the recorder runs takes effect without a restart: new
+//! cameras are limited to the Free tier again ([`Status::Expired`]).
 //!
 //! # Isolation
 //!
 //! A license only decides whether a camera may be **added** (or a camera
 //! held by an older free version may run again). It never stops, removes or
 //! holds back a camera that is already configured: a recorder with more
-//! cameras than its tier keeps them all running (grandfathered). A missing,
-//! damaged or foreign license file never stops startup: it is logged, shown
-//! as a warning, and the last good copy (or the Free tier) applies to new
-//! cameras only. Online activation ([`activate`]) runs on its own task with
-//! a strict timeout and touches the recorder's state only once it is done.
+//! cameras than its tier keeps them all running (grandfathered), and so does
+//! a recorder whose trial has ended. A missing, damaged or foreign license
+//! file never stops startup: it is logged, shown as a warning, and the last
+//! good copy (or the Free tier) applies to new cameras only. Online
+//! activation ([`activate`]) runs on its own task with a strict timeout and
+//! touches the recorder's state only once it is done.
 
 pub mod activate;
 pub mod machine_id;
@@ -26,7 +33,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 pub use machine_id::MachineId;
-pub use token::{Mode, TokenError, VerifiedLicense, Verifier};
+pub use token::{now_epoch, LicenseKind, Mode, TokenError, VerifiedLicense, Verifier};
 
 /// Cameras the Free tier runs.
 pub const FREE_CAMERA_LIMIT: usize = 16;
@@ -45,8 +52,12 @@ pub const PRICING_URL: &str = "https://neurowatch.app/pricing";
 pub enum Status {
     /// No license: the Free tier.
     Free,
-    /// A license that verified for this machine.
+    /// A license that verified for this machine: paid, or a trial that has
+    /// not ended.
     Active,
+    /// A trial license that verified but has ended: new cameras are limited
+    /// to the Free tier; cameras already added keep running.
+    Expired,
     /// A license file that did not verify (and no good copy to fall back to).
     Invalid,
 }
@@ -56,6 +67,7 @@ impl Status {
         match self {
             Status::Free => "free",
             Status::Active => "active",
+            Status::Expired => "expired",
             Status::Invalid => "invalid",
         }
     }
@@ -69,7 +81,10 @@ pub struct LicenseState {
     data_dir: Option<PathBuf>,
     machine: Option<MachineId>,
     verifier: Verifier,
+    /// The license that verified, ended trials included.
     active: Option<VerifiedLicense>,
+    /// Free, Active or Invalid; Active becomes Expired once a trial ends
+    /// ([`Self::status_at`]).
     status: Status,
     /// A problem with the license file, for the UI's banner.
     warning: Option<String>,
@@ -144,12 +159,23 @@ impl LicenseState {
             Err(error) => format!("The license file could not be read ({error})."),
             Ok(text) => match self.verifier.verify(&text, machine) {
                 Ok(license) => {
-                    tracing::info!(
-                        license_id = %license.payload.license_id,
-                        tier = license.payload.tier,
-                        mode = license.payload.mode.as_str(),
-                        "License active"
-                    );
+                    if license.is_expired() {
+                        tracing::info!(
+                            license_id = %license.payload.license_id,
+                            tier = license.payload.tier,
+                            free_limit = FREE_CAMERA_LIMIT,
+                            "The trial license has ended; new cameras are limited to the Free \
+                             tier. Cameras already added keep running"
+                        );
+                    } else {
+                        tracing::info!(
+                            license_id = %license.payload.license_id,
+                            tier = license.payload.tier,
+                            kind = license.effective_kind().as_str(),
+                            mode = license.payload.mode.as_str(),
+                            "License active"
+                        );
+                    }
                     self.active = Some(license);
                     self.status = Status::Active;
                     return;
@@ -168,10 +194,19 @@ impl LicenseState {
                     license_id = %license.payload.license_id,
                     "The license file has a problem; using the last license that was valid"
                 );
-                self.warning = Some(format!(
-                    "{problem} The last valid license ({} cameras) is used until this is fixed.",
-                    license.payload.max_cameras
-                ));
+                self.warning = Some(if license.is_expired() {
+                    format!(
+                        "{problem} The last valid license is a trial that has ended: new cameras \
+                         are limited to the Free tier ({FREE_CAMERA_LIMIT}); cameras already \
+                         added keep running."
+                    )
+                } else {
+                    format!(
+                        "{problem} The last valid license ({} cameras) is used until this is \
+                         fixed.",
+                        license.payload.max_cameras
+                    )
+                });
                 self.active = Some(license);
                 self.status = Status::Active;
             }
@@ -192,17 +227,41 @@ impl LicenseState {
         }
     }
 
-    /// The most cameras that may run: the license's tier, else Free.
-    pub fn camera_limit(&self) -> usize {
+    /// The license in effect at `now` (Unix seconds): the one that
+    /// verified, unless it is a trial that has ended.
+    fn in_effect_at(&self, now: i64) -> Option<&VerifiedLicense> {
         self.active
             .as_ref()
+            .filter(|license| !license.is_expired_at(now))
+    }
+
+    /// The most cameras that may be added up to: the license's tier, else
+    /// Free (also once a trial has ended). Only adding is limited.
+    pub fn camera_limit(&self) -> usize {
+        self.camera_limit_at(now_epoch())
+    }
+
+    /// [`Self::camera_limit`] at `now` (Unix seconds).
+    pub fn camera_limit_at(&self, now: i64) -> usize {
+        self.in_effect_at(now)
             .map_or(FREE_CAMERA_LIMIT, VerifiedLicense::camera_limit)
     }
 
     pub fn status(&self) -> Status {
-        self.status
+        self.status_at(now_epoch())
     }
 
+    /// [`Self::status`] at `now` (Unix seconds).
+    pub fn status_at(&self, now: i64) -> Status {
+        match &self.active {
+            Some(license) if self.status == Status::Active && license.is_expired_at(now) => {
+                Status::Expired
+            }
+            _ => self.status,
+        }
+    }
+
+    /// The license that verified, an ended trial included.
     pub fn active(&self) -> Option<&VerifiedLicense> {
         self.active.as_ref()
     }
@@ -215,18 +274,24 @@ impl LicenseState {
         self.warning.as_deref()
     }
 
-    /// `"free"` or `"licensed"`, as `system.status` reports it.
+    /// `"free"` or `"licensed"`, as `system.status` reports it (`"free"`
+    /// once a trial has ended).
     pub fn edition(&self) -> &'static str {
-        if self.active.is_some() {
+        Self::edition_of(self.in_effect_at(now_epoch()))
+    }
+
+    fn edition_of(license: Option<&VerifiedLicense>) -> &'static str {
+        if license.is_some() {
             "licensed"
         } else {
             "free"
         }
     }
 
-    /// The license's tier (cameras), `None` for Free.
+    /// The tier (cameras) in effect, `None` for Free and an ended trial.
     pub fn tier(&self) -> Option<u32> {
-        self.active.as_ref().map(|license| license.payload.tier)
+        self.in_effect_at(now_epoch())
+            .map(|license| license.payload.tier)
     }
 
     /// Check `token` for this machine, without storing it.
@@ -240,9 +305,23 @@ impl LicenseState {
             .map_err(|error| error.to_string())
     }
 
-    /// Check, store and use `token`. On any failure nothing changes.
+    /// Check, store and use `token`. On any failure nothing changes. A trial
+    /// that has already ended is refused, so it never replaces a license.
     pub fn install(&mut self, token: &str) -> Result<&VerifiedLicense, String> {
         let license = self.verify(token)?;
+        if license.is_expired() {
+            let ended = license
+                .payload
+                .expires_at_rfc3339()
+                .map_or_else(String::new, |end| {
+                    format!(" on {}", end.get(..10).unwrap_or(&end))
+                });
+            return Err(format!(
+                "This trial license ended{ended}. Nothing was changed: new cameras stay limited \
+                 to the current tier, and cameras already added keep running. Enter a license \
+                 key for your camera tier to add more."
+            ));
+        }
         let dir = self
             .data_dir
             .as_ref()
@@ -256,6 +335,8 @@ impl LicenseState {
         tracing::info!(
             license_id = %license.payload.license_id,
             tier = license.payload.tier,
+            kind = license.effective_kind().as_str(),
+            expires_at = license.payload.expires_at,
             mode = license.payload.mode.as_str(),
             "License installed"
         );
@@ -289,7 +370,19 @@ impl LicenseState {
     /// The `license.status` answer for a recorder running `camera_count`
     /// cameras.
     pub fn status_json(&self, camera_count: usize) -> Value {
-        let limit = self.camera_limit();
+        self.status_json_at(camera_count, now_epoch())
+    }
+
+    /// [`Self::status_json`] at `now` (Unix seconds).
+    ///
+    /// Besides the tier in effect, it reports the installed license's
+    /// `kind` (`"paid"` or `"trial"`), its end (`expires_at`, RFC 3339 UTC;
+    /// `null` for a paid license), `days_remaining` (whole days, a part day
+    /// counted as one; 0 once ended; `null` without an end) and `is_expired`.
+    /// An ended trial is `"status": "expired"`, with the Free tier's limit.
+    pub fn status_json_at(&self, camera_count: usize, now: i64) -> Value {
+        let limit = self.camera_limit_at(now);
+        let in_effect = self.in_effect_at(now);
         let payload = self.active.as_ref().map(|license| &license.payload);
         let grandfathered = camera_count > limit;
         let mut warning = self.warning.clone();
@@ -304,9 +397,9 @@ impl LicenseState {
             });
         }
         json!({
-            "status": self.status.as_str(),
-            "edition": self.edition(),
-            "tier": self.tier(),
+            "status": self.status_at(now).as_str(),
+            "edition": Self::edition_of(in_effect),
+            "tier": in_effect.map(|license| license.payload.tier),
             "max_cameras": limit,
             "camera_count": camera_count,
             "grandfathered": grandfathered,
@@ -316,6 +409,10 @@ impl LicenseState {
             "mode": payload.map(|p| p.mode.as_str()),
             "serial": payload.map(|p| p.serial),
             "issued_at": payload.map(|p| p.issued_at.as_str()),
+            "kind": payload.map(|p| p.effective_kind().as_str()),
+            "expires_at": payload.and_then(token::LicensePayload::expires_at_rfc3339),
+            "days_remaining": payload.and_then(|p| p.days_remaining_at(now)),
+            "is_expired": payload.is_some_and(|p| p.is_expired_at(now)),
             "warning": warning,
             "free_camera_limit": FREE_CAMERA_LIMIT,
             "paid_tiers": token::PAID_TIERS,
@@ -325,10 +422,10 @@ impl LicenseState {
 
     /// What the cloud inventory carries as proof of the license: its ids,
     /// tier and the signed token (the portal verifies it with the same public
-    /// key). `None` on the Free tier, and for a license file that did not
-    /// verify.
+    /// key). `None` on the Free tier, for a license file that did not
+    /// verify, and for a trial that has ended.
     pub fn cloud_proof(&self) -> Option<Value> {
-        let license = self.active.as_ref()?;
+        let license = self.in_effect_at(now_epoch())?;
         Some(json!({
             "license_id": license.payload.license_id,
             "activation_id": license.payload.activation_id,
@@ -377,6 +474,12 @@ pub(crate) mod testing {
     /// A token of `tier` for [`machine`], signed with the test key.
     pub fn token(tier: u32) -> String {
         keys::token(&keys::signing_key(1), &machine(), tier)
+    }
+
+    /// A trial token of `tier` for [`machine`] ending at `expires_at` (Unix
+    /// seconds), signed with the test key.
+    pub fn trial_token(tier: u32, expires_at: i64) -> String {
+        keys::trial_token(&keys::signing_key(1), &machine(), tier, expires_at)
     }
 }
 
@@ -527,6 +630,202 @@ mod tests {
             testing::state(&dir).cloud_proof().is_none(),
             "an invalid file proves nothing"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 2027-01-23T00:00:00Z.
+    const END: i64 = 1_800_662_400;
+    const DAY: i64 = 24 * 60 * 60;
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn an_unlicensed_install_stays_free_with_no_trial_and_writes_nothing() {
+        let dir = temp_dir("no-trial");
+        let state = state(&dir);
+        assert_eq!(state.status(), Status::Free);
+        assert_eq!(state.camera_limit(), FREE_CAMERA_LIMIT);
+        assert_eq!(state.camera_limit(), 16);
+        assert_eq!(state.edition(), "free");
+        assert_eq!(state.tier(), None);
+        assert!(
+            names_in(&dir).is_empty(),
+            "no trial or license file is made"
+        );
+        assert!(!dir.join("trial.json").exists());
+        // Months later: still the Free tier, nothing started by itself.
+        assert_eq!(state.status_at(END + 365 * DAY), Status::Free);
+        assert_eq!(state.camera_limit_at(END + 365 * DAY), 16);
+        let status = state.status_json_at(3, END);
+        assert_eq!(status["status"], "free");
+        assert!(status["kind"].is_null());
+        assert!(status["expires_at"].is_null());
+        assert!(status["days_remaining"].is_null());
+        assert_eq!(status["is_expired"], false);
+        assert!(names_in(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_paid_license_reports_its_kind_and_no_end() {
+        let dir = temp_dir("paid-kind");
+        let mut state = state(&dir);
+        state.install(&token(64)).unwrap();
+        let status = state.status_json_at(10, END + 3650 * DAY);
+        assert_eq!(status["status"], "active");
+        assert_eq!(status["kind"], "paid");
+        assert!(status["expires_at"].is_null());
+        assert!(status["days_remaining"].is_null());
+        assert_eq!(status["is_expired"], false);
+        assert_eq!(status["max_cameras"], 64);
+        assert_eq!(status["issued_at"], "2026-12-24T00:00:00Z");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_active_signed_trial_unlocks_its_tier() {
+        let dir = temp_dir("trial-active");
+        let mut state = state(&dir);
+        let end = now_epoch() + 30 * DAY;
+        let license = state.install(&trial_token(64, end)).unwrap();
+        assert!(license.is_trial());
+        assert_eq!(state.status(), Status::Active);
+        assert_eq!(state.camera_limit(), 64);
+        assert_eq!(state.edition(), "licensed");
+        assert_eq!(state.tier(), Some(64));
+        assert!(state.cloud_proof().is_some());
+
+        let status = state.status_json(20);
+        assert_eq!(status["status"], "active");
+        assert_eq!(status["kind"], "trial");
+        assert_eq!(status["is_expired"], false);
+        assert_eq!(status["days_remaining"], 30);
+        assert_eq!(status["max_cameras"], 64);
+        assert_eq!(status["grandfathered"], false);
+        let expires_at = status["expires_at"].as_str().unwrap();
+        assert!(expires_at.ends_with('Z'), "{expires_at}");
+
+        // Read back from disk: the same trial, still active.
+        let again = testing::state(&dir);
+        assert_eq!(again.status(), Status::Active);
+        assert_eq!(again.camera_limit(), 64);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_ended_signed_trial_is_expired_not_invalid_and_limits_only_new_cameras() {
+        let dir = temp_dir("trial-ended");
+        let text = trial_token(128, END);
+        std::fs::write(dir.join(LICENSE_FILE), &text).unwrap();
+        let state = state(&dir);
+
+        // The day before the end: the trial's tier.
+        assert_eq!(state.status_at(END - DAY), Status::Active);
+        assert_eq!(state.camera_limit_at(END - 1), 128);
+        let before = state.status_json_at(40, END - DAY);
+        assert_eq!(before["days_remaining"], 1);
+        assert_eq!(before["is_expired"], false);
+        assert_eq!(before["grandfathered"], false);
+
+        // From its end: an ended trial, the Free tier for new cameras.
+        assert_eq!(state.status_at(END), Status::Expired);
+        assert_eq!(state.camera_limit_at(END), FREE_CAMERA_LIMIT);
+        assert!(
+            state.warning().is_none(),
+            "an ended trial is not a damaged file"
+        );
+        let status = state.status_json_at(40, END + DAY);
+        assert_eq!(status["status"], "expired");
+        assert_eq!(status["edition"], "free");
+        assert_eq!(status["kind"], "trial");
+        assert_eq!(status["is_expired"], true);
+        assert_eq!(status["days_remaining"], 0);
+        assert_eq!(status["expires_at"], "2027-01-23T00:00:00Z");
+        assert_eq!(status["max_cameras"], 16);
+        assert!(status["tier"].is_null());
+        assert_eq!(status["license_id"], "lic-test-1");
+        assert_eq!(status["camera_count"], 40);
+        assert_eq!(status["grandfathered"], true, "all 40 keep running");
+        assert!(status["warning"].as_str().unwrap().contains("keep running"));
+
+        // Nothing on disk is touched: the trial stays as it was.
+        assert_eq!(
+            std::fs::read_to_string(dir.join(LICENSE_FILE)).unwrap(),
+            text
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_ended_trial_never_drops_or_holds_back_running_cameras() {
+        let dir = temp_dir("trial-ended-cameras");
+        // Ended long ago, whatever the clock of the test machine says.
+        std::fs::write(dir.join(LICENSE_FILE), trial_token(64, 1_000_000)).unwrap();
+        let license = state(&dir);
+        assert_eq!(license.status(), Status::Expired);
+        assert_eq!(license.camera_limit(), FREE_CAMERA_LIMIT);
+        assert!(
+            license.cloud_proof().is_none(),
+            "an ended trial proves no tier"
+        );
+
+        let mut config = crate::config::AppConfig::default();
+        for n in 0..40 {
+            let id = format!("cam-{n:02}");
+            let mut camera =
+                nw_core::camera::CameraConfig::new(&id, format!("rtsp://cam.invalid/{n}"));
+            camera.id = id;
+            config.cameras.push(camera);
+        }
+        let held_before = config.cameras_over_limit.len();
+        assert!(crate::edition::promote_held(&mut config, license.camera_limit()).is_empty());
+        assert_eq!(config.cameras.len(), 40, "every camera stays configured");
+        assert_eq!(
+            config.cameras_over_limit.len(),
+            held_before,
+            "none held back"
+        );
+        assert_eq!(license.status_json(40)["grandfathered"], true);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn installing_a_trial_that_already_ended_is_refused_and_changes_nothing() {
+        let dir = temp_dir("trial-install-ended");
+        let mut state = state(&dir);
+        state.install(&token(32)).unwrap();
+        let error = state
+            .install(&trial_token(256, END - 400 * DAY))
+            .unwrap_err();
+        assert!(error.contains("ended on 2025-"), "{error}");
+        assert!(error.contains("keep running"), "{error}");
+        assert_eq!(state.status(), Status::Active);
+        assert_eq!(state.camera_limit(), 32);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(LICENSE_FILE)).unwrap(),
+            token(32)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_damaged_file_with_an_ended_trial_as_last_good_says_so() {
+        let dir = temp_dir("trial-last-good");
+        std::fs::write(dir.join(LAST_GOOD_FILE), trial_token(64, 1_000_000)).unwrap();
+        std::fs::write(dir.join(LICENSE_FILE), "NW1-damaged").unwrap();
+        let state = state(&dir);
+        assert_eq!(state.status(), Status::Expired);
+        assert_eq!(state.camera_limit(), FREE_CAMERA_LIMIT);
+        let warning = state.warning().unwrap();
+        assert!(warning.contains("trial that has ended"), "{warning}");
+        assert!(warning.contains("keep running"), "{warning}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

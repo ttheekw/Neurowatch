@@ -50,6 +50,15 @@ def test_a_license_problem_shows_a_notice_that_cameras_keep_running() -> None:
     assert "keeps running" in edition.notice_detail
 
 
+def test_an_ended_trial_shows_a_notice_that_cameras_keep_recording() -> None:
+    edition = Edition.from_status(
+        {"edition": "free", "camera_limit": 16, "license_status": "expired", "license_tier": None}
+    )
+    assert edition.notice == "Trial ended: see Settings → License"
+    assert "keeps viewing and recording" in edition.notice_detail
+    assert "Free tier (16 cameras)" in edition.notice_detail
+
+
 def test_an_older_recorder_or_odd_values_show_no_notice() -> None:
     assert Edition.from_status({"status": "running"}).notice == ""
     assert Edition.from_status(None).notice == ""

@@ -7,6 +7,11 @@ neither the Settings dialog nor the live view waits on it; an online
 activation waits on the license portal for up to 15 seconds in the recorder.
 A failed call is shown in the panel and never raised. A license never stops a
 camera, whatever happens here.
+
+A signed trial shows a **Trial** badge, its end date and the days left; once
+it has ended, a banner says so (new cameras are limited to the Free tier,
+existing cameras keep viewing and recording). Both only show what
+``license.status`` reported; nothing here blocks or waits.
 """
 
 from __future__ import annotations
@@ -149,13 +154,25 @@ class LicensePanel(QWidget):
         heading.addWidget(self.buy_button)
         form = QFormLayout()
         form.setSpacing(8)
+        tier_row = QHBoxLayout()
         self.tier_label = QLabel("Reading the license…")
         set_label_role(self.tier_label, "emphasis")
-        form.addRow("Tier:", self.tier_label)
+        tier_row.addWidget(self.tier_label)
+        self.trial_badge = QLabel()
+        self.trial_badge.setObjectName("licenseTrialBadge")
+        self.trial_badge.setAccessibleName("License kind")
+        set_status_tone(self.trial_badge, "info")
+        self.trial_badge.hide()
+        tier_row.addWidget(self.trial_badge)
+        tier_row.addStretch(1)
+        form.addRow("Tier:", tier_row)
         self.cameras_label = QLabel("—")
         form.addRow("Cameras:", self.cameras_label)
         self.status_label = QLabel("—")
         form.addRow("Status:", self.status_label)
+        self.expires_label = QLabel("—")
+        self.expires_label.setObjectName("licenseExpires")
+        form.addRow("Expires:", self.expires_label)
         self.mode_label = QLabel("—")
         form.addRow("Activation:", self.mode_label)
         self.license_id_label = QLabel("—")
@@ -254,7 +271,11 @@ class LicensePanel(QWidget):
         self.tier_label.setText(status.tier_text)
         self.cameras_label.setText(status.cameras_text)
         self.status_label.setText(status.status_text)
-        self.mode_label.setText(status.mode_text if status.licensed else "—")
+        self.trial_badge.setText(status.badge_text)
+        self.trial_badge.setVisible(bool(status.badge_text))
+        set_status_tone(self.trial_badge, "warning" if status.trial_ended else "info")
+        self.expires_label.setText(status.expiry_text)
+        self.mode_label.setText(status.mode_text if status.licensed or status.trial_ended else "—")
         self.license_id_label.setText(status.license_id or "—")
         self.machine_id_label.setText(status.machine_id or "Not available yet")
         self.banner.setText(status.banner)
@@ -359,10 +380,10 @@ class LicensePanel(QWidget):
             self._show(status)
             if method == "license.activate_online":
                 self.key_edit.clear()
-                self._say(f"License activated: {status.tier_text}.", "success")
+                self._say(status.activated_text, "success")
             elif method == "license.import_token":
                 self.token_edit.clear()
-                self._say(f"License activated: {status.tier_text}.", "success")
+                self._say(status.activated_text, "success")
             elif method == "license.remove":
                 self._say(
                     "License removed. Every camera keeps running; new cameras are limited "
