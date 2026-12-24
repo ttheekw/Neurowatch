@@ -45,8 +45,8 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::playback::session::PlaybackSegment;
-pub(crate) use remux::aac_encoder_description;
 use remux::RemuxSummary;
+pub(crate) use remux::{aac_encoder_description, installed_aac_encoder_description};
 
 /// Longest range one export covers.
 pub const MAX_RANGE_MS: i64 = 24 * 60 * 60 * 1000;

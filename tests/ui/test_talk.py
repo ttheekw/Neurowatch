@@ -4,9 +4,10 @@ import threading
 
 
 class FakeClient:
-    def __init__(self, refuse: str | None = None) -> None:
+    def __init__(self, refuse: str | None = None, codec: str = "G.711 µ-law") -> None:
         self.calls: list[tuple[str, dict]] = []
         self.refuse = refuse
+        self.codec = codec
         self.lock = threading.Lock()
 
     def call(self, method, params, timeout=None):
@@ -14,7 +15,7 @@ class FakeClient:
             self.calls.append((method, params))
         if self.refuse and method == "talk.start":
             raise RuntimeError(self.refuse)
-        return {"codec": "G.711 µ-law"} if method == "talk.start" else {}
+        return {"codec": self.codec} if method == "talk.start" else {}
 
     def methods(self):
         with self.lock:
@@ -39,6 +40,24 @@ def test_holding_starts_renews_and_releasing_stops(qtbot, monkeypatch):
     assert client.calls[0] == ("talk.start", {"client_id": "desk-1", "camera_id": "porch", "source": "tone"})
     assert client.methods()[-1] == "talk.stop"
     assert states[:2] == [("connecting", ""), ("talking", "G.711 µ-law")]
+
+
+def test_an_aac_speaker_is_shown_by_its_codec(qtbot, monkeypatch):
+    from neurowatch.ipc import talk_worker
+
+    monkeypatch.setattr(talk_worker, "RENEW_S", 0.05)
+    client = FakeClient(codec="AAC")
+    worker = talk_worker.TalkWorker(None, "doorbell", "desk-1", client=client)
+    states = []
+    worker.state.connect(lambda state, detail: states.append((state, detail)))
+    worker.start()
+    worker.press("tone")
+    qtbot.waitUntil(lambda: ("talking", "AAC") in states, timeout=3000)
+    worker.release()
+    qtbot.waitUntil(lambda: ("stopped", "") in states, timeout=3000)
+    worker.shutdown()
+    worker.wait(3000)
+    assert states[:2] == [("connecting", ""), ("talking", "AAC")]
 
 
 def test_a_refused_start_is_shown_and_not_retried(qtbot):
@@ -100,6 +119,8 @@ def test_the_dialog_talks_while_the_button_or_space_is_held(qtbot):
     assert worker.events[:3] == [("press", "microphone"), ("release",), ("press", "tone")]
     worker.state.emit("talking", "G.711 µ-law")
     assert "Talking (G.711 µ-law)" in dialog.status.text()
+    worker.state.emit("talking", "AAC")
+    assert "Talking (AAC)" in dialog.status.text()
     worker.state.emit("error", "the camera did not answer in time")
     assert "Could not talk" in dialog.status.text()
     dialog.close()
