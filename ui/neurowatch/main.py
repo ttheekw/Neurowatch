@@ -137,6 +137,7 @@ from neurowatch.widgets.performance_page import PerformancePage
 from neurowatch.widgets.playback_view import PlaybackView
 from neurowatch.widgets.plugin_notice import PluginOfflineNotice
 from neurowatch.widgets.plugins_view import PluginsView
+from neurowatch.widgets.restream_page import RestreamPage
 from neurowatch.widgets.status_bar_widget import StatusBarWidget
 from neurowatch.widgets.status_overlay import DEFAULT_OPACITY, StatusOverlay
 from neurowatch.widgets.title_bar import TitleBar
@@ -636,6 +637,8 @@ class MainWindow(QMainWindow):
         self._events_view.export_requested.connect(self._export_event)
         self._floor_plans_view = FloorPlansView(endpoint or None)
         self._floor_plans_view.camera_opened.connect(self._open_live_from_plan)
+        # Asks the recorder nothing until it is opened (≡ menu → Restreaming).
+        self._restream_page = RestreamPage(endpoint or None)
 
         self._content_stack = QStackedWidget()
         self._content_stack.addWidget(live_content)  # index 0 — live
@@ -644,6 +647,7 @@ class MainWindow(QMainWindow):
         self._content_stack.addWidget(self._events_view)  # index 3 — events
         self._content_stack.addWidget(self._plugins_view)  # index 4 — plugins
         self._content_stack.addWidget(self._floor_plans_view)  # index 5: floor plans
+        self._content_stack.addWidget(self._restream_page)  # index 6: restreaming
 
         layout.addWidget(self._content_stack, stretch=1)
 
@@ -999,6 +1003,7 @@ class MainWindow(QMainWindow):
         retire(self._analytics_feed)
         self._plugins_view.shutdown()
         self._events_view.shutdown()
+        self._restream_page.shutdown()
         for dialog in list(self._ptz_dialogs.values()):
             dialog.close()
         self._ptz_dialogs.clear()
@@ -1132,6 +1137,7 @@ class MainWindow(QMainWindow):
         self._title_bar.apply_role()
         self._toolbar.apply_role()
         self._layouts_menu.apply_role()
+        self._restream_page.apply_role()
         self._compact_bar.set_layouts_visible(may("operator"))
         self._load_from_backend()
 
@@ -2535,6 +2541,8 @@ class MainWindow(QMainWindow):
             self._playback_view.pause()
         if tab != "plugins":
             self._plugins_view.stop()
+        if tab != "restreaming":
+            self._restream_page.stop()
         if tab == "live":
             self._content_stack.setCurrentIndex(0)
             self._toolbar.show()
@@ -2566,6 +2574,11 @@ class MainWindow(QMainWindow):
             self._toolbar.hide()
             self._page_strip.hide()
             self._floor_plans_view.activate()
+        elif tab == "restreaming":
+            self._content_stack.setCurrentIndex(6)
+            self._toolbar.hide()
+            self._page_strip.hide()
+            self._restream_page.activate()
         else:
             logger.info("Tab: %s (not yet implemented)", tab)
 

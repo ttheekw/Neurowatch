@@ -73,6 +73,10 @@ pub fn required_role(method: &str) -> Role {
         // Floor plans are seen by viewers; adding and changing them is admin.
         "floor_plans.list",
         "floor_plans.image",
+        // Restreaming addresses and status are seen by viewers (to copy an
+        // address into a TV or player); `restream.update` is admin.
+        "restream.get",
+        "restream.status",
         "accounts.me",
         "auth.change_password",
         // A user's own two-step sign-in (`accounts.reset_two_step`, for
@@ -178,6 +182,28 @@ fn keep_event(session: &Session, event: &Value) -> bool {
     }
 }
 
+/// A restreaming status (`restream.status`, the `status` of `restream.get`)
+/// for a camera-limited user: only their cameras' streams, never the
+/// composite views (which show every camera), and a client total of those.
+fn limit_restream_status(session: &Session, status: &mut Value) {
+    let total = status
+        .get_mut("streams")
+        .and_then(Value::as_array_mut)
+        .map(|streams| {
+            streams.retain(|stream| {
+                stream.get("kind").and_then(Value::as_str) == Some("camera")
+                    && keep_camera(session, stream)
+            });
+            streams
+                .iter()
+                .filter_map(|stream| stream.get("clients").and_then(Value::as_u64))
+                .sum::<u64>()
+        });
+    if let (Some(total), Some(fields)) = (total, status.as_object_mut()) {
+        fields.insert("total_clients".into(), total.into());
+    }
+}
+
 /// A result with other cameras removed, or `Err` for an event of a camera
 /// the user may not see.
 pub fn filter_result(session: &Session, method: &str, mut result: Value) -> Result<Value, String> {
@@ -191,6 +217,16 @@ pub fn filter_result(session: &Session, method: &str, mut result: Value) -> Resu
                     fields.remove("username");
                 }
             }
+        }
+    }
+    // The restreaming login's user name is for administrators only (its
+    // password never leaves the recorder).
+    if method == "restream.get" && session.role != Role::Admin {
+        if let Some(access) = result
+            .pointer_mut("/config/access")
+            .and_then(Value::as_object_mut)
+        {
+            access.remove("username");
         }
     }
     if session.cameras.is_empty() {
@@ -305,6 +341,28 @@ pub fn filter_result(session: &Session, method: &str, mut result: Value) -> Resu
                         .and_then(Value::as_array)
                         .is_some_and(|markers| !markers.is_empty())
                 });
+            }
+        }
+        "restream.status" => limit_restream_status(session, &mut result),
+        // Only the user's cameras' addresses; no composite view (it shows
+        // every camera), nor which other cameras are left out of them.
+        "restream.get" => {
+            if let Some(status) = result.get_mut("status") {
+                limit_restream_status(session, status);
+            }
+            if let Some(urls) = result.get_mut("urls") {
+                if let Some(views) = urls.get_mut("views").and_then(Value::as_array_mut) {
+                    views.clear();
+                }
+                if let Some(cameras) = urls.get_mut("cameras").and_then(Value::as_array_mut) {
+                    cameras.retain(|camera| keep_camera(session, camera));
+                }
+            }
+            if let Some(excluded) = result
+                .pointer_mut("/config/composite/excluded_cameras")
+                .and_then(Value::as_array_mut)
+            {
+                excluded.retain(|id| id.as_str().is_some_and(|id| session.sees(id)));
             }
         }
         "floor_plans.image" => {
@@ -630,5 +688,115 @@ mod tests {
         }
         let no_ids = json!({"id": "p1", "data_b64": "AAAA"});
         assert!(filter_result(&session, "floor_plans.image", no_ids).is_err());
+    }
+
+    fn restream_status() -> Value {
+        json!({
+            "state": "running", "total_clients": 6,
+            "streams": [
+                {"path": "/views/stitched", "kind": "view", "camera_id": null, "clients": 2},
+                {"path": "/views/motion", "kind": "view", "camera_id": null, "clients": 0},
+                {"path": "/views/smart", "kind": "view", "camera_id": null, "clients": 0},
+                {"path": "/cameras/front", "kind": "camera", "camera_id": "cam-1", "clients": 1},
+                {"path": "/cameras/front/sub", "kind": "camera", "camera_id": "cam-1", "clients": 1},
+                {"path": "/cameras/yard", "kind": "camera", "camera_id": "cam-2", "clients": 2},
+                {"path": "/cameras/gone", "kind": "camera", "camera_id": null, "clients": 0}
+            ]
+        })
+    }
+
+    fn restream_get() -> Value {
+        json!({
+            "config": {
+                "enabled": true, "port": 8554,
+                "access": {"require_login": true, "username": "tv", "password": "__KEEP__"},
+                "composite": {"fps": 10, "excluded_cameras": ["cam-1", "cam-2"]}
+            },
+            "urls": {
+                "views": [{"key": "stitched", "url": "rtsp://h:8554/views/stitched"}],
+                "cameras": [
+                    {"camera_id": "cam-1", "main": "rtsp://h:8554/cameras/front"},
+                    {"camera_id": "cam-2", "main": "rtsp://h:8554/cameras/yard"}
+                ]
+            },
+            "lan_address": "192.168.1.20",
+            "status": restream_status()
+        })
+    }
+
+    #[test]
+    fn restreaming_is_read_by_viewers_and_changed_by_admins() {
+        for viewer in ["restream.get", "restream.status"] {
+            assert_eq!(required_role(viewer), Role::Viewer, "{viewer}");
+            assert!(!open(viewer), "{viewer}");
+        }
+        for admin in ["restream.update", "restream.set", "restream.anything"] {
+            assert_eq!(required_role(admin), Role::Admin, "{admin}");
+            assert!(!open(admin), "{admin}");
+        }
+    }
+
+    #[test]
+    fn a_camera_limited_user_sees_only_their_cameras_restreams_and_no_views() {
+        let session = Session {
+            role: Role::Viewer,
+            ..limited()
+        };
+        let shown = filter_result(&session, "restream.get", restream_get()).unwrap();
+        assert_eq!(shown["urls"]["views"], json!([]));
+        assert_eq!(
+            shown["urls"]["cameras"],
+            json!([{"camera_id": "cam-1", "main": "rtsp://h:8554/cameras/front"}])
+        );
+        let paths: Vec<&str> = shown["status"]["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, ["/cameras/front", "/cameras/front/sub"]);
+        assert_eq!(shown["status"]["total_clients"], 2);
+        assert_eq!(
+            shown["config"]["composite"]["excluded_cameras"],
+            json!(["cam-1"])
+        );
+        assert!(shown["config"]["access"].get("username").is_none());
+        assert_eq!(shown["config"]["access"]["require_login"], true);
+        assert_eq!(shown["lan_address"], "192.168.1.20");
+
+        let status = filter_result(&session, "restream.status", restream_status()).unwrap();
+        assert_eq!(status["streams"], shown["status"]["streams"]);
+        assert_eq!(status["total_clients"], 2);
+        let text = status.to_string();
+        assert!(
+            !text.contains("/views/") && !text.contains("cam-2"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn restreaming_for_users_with_every_camera_keeps_everything_but_the_login_name() {
+        let viewer = Session {
+            role: Role::Viewer,
+            cameras: vec![],
+            ..limited()
+        };
+        let shown = filter_result(&viewer, "restream.get", restream_get()).unwrap();
+        assert!(shown["config"]["access"].get("username").is_none());
+        assert_eq!(shown["urls"], restream_get()["urls"]);
+        assert_eq!(shown["status"], restream_status());
+        assert_eq!(
+            filter_result(&viewer, "restream.status", restream_status()).unwrap(),
+            restream_status()
+        );
+        let admin = Session {
+            role: Role::Admin,
+            cameras: vec![],
+            ..limited()
+        };
+        assert_eq!(
+            filter_result(&admin, "restream.get", restream_get()).unwrap(),
+            restream_get()
+        );
     }
 }

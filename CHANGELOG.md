@@ -7,6 +7,20 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Restreaming: watch your cameras in VLC, on a TV or on a dashboard.** ≡ menu →
+  **Restreaming** turns on a built-in RTSP server and lists an address to copy
+  for every camera (main and sub stream) and for three combined views:
+  **Stitched View** (every camera in one grid), **Motion View** (only cameras
+  with recent motion) and **Smart View** (recent motion or object detection).
+  Camera streams are passed on as they are, without re-encoding, and the
+  recorder never opens a second connection to a camera. The combined views run
+  only while a player watches them. Choose the port, the host name put in the
+  addresses, an optional user name and password, and the views' size, frame
+  rate, how long a camera stays after its last activity, and which cameras they
+  include. The page shows how many players watch each stream. Off until you
+  turn it on; only administrators can change it, and everyone can copy the
+  addresses. On Windows, the firewall may ask once to allow NeuroWatch on your
+  network when you turn it on.
 - **Fixed: the app froze for a moment with many cameras** at startup and
   whenever many cameras connected or disconnected together.
 - **Hide the label on each camera.** Settings → Video Wall → **Show time, codec

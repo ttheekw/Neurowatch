@@ -353,6 +353,10 @@ async fn run() -> anyhow::Result<()> {
             shutdown_tx.subscribe(),
         ));
         tokio::spawn(mqtt.run(Arc::clone(&state), hub, shutdown_tx.subscribe()));
+        // RTSP restreaming: waits for its settings to switch it on; its
+        // failures stay in its status.
+        let restream = Arc::clone(&state.read().await.restream);
+        tokio::spawn(restream.run(Arc::clone(&state), shutdown_tx.subscribe()));
         // Signed-in directory users are looked up again now and then.
         tokio::spawn(crate::accounts::directory::recheck::run(
             Arc::clone(&state),

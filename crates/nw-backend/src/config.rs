@@ -56,6 +56,12 @@ pub struct AppConfig {
     /// MQTT and Home Assistant (`crate::mqtt`).
     #[serde(default, skip_serializing_if = "crate::mqtt::MqttConfig::is_default")]
     pub mqtt: crate::mqtt::MqttConfig,
+    /// The RTSP restreaming server and its composite views (`crate::restream`).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::restream::RestreamConfig::is_default"
+    )]
+    pub restream: crate::restream::RestreamConfig,
     /// Local accounts and the sign-in requirement (`crate::accounts`).
     #[serde(default, skip_serializing_if = "is_default_accounts")]
     pub accounts: crate::accounts::AccountsConfig,
@@ -1065,6 +1071,7 @@ impl Default for AppConfig {
             audit: crate::audit::AuditConfig::default(),
             alerts: crate::alerts::AlertsConfig::default(),
             mqtt: crate::mqtt::MqttConfig::default(),
+            restream: crate::restream::RestreamConfig::default(),
             accounts: crate::accounts::AccountsConfig::default(),
             monitors: MonitorsConfig::default(),
             desktop: DesktopConfig::default(),
@@ -1237,6 +1244,45 @@ impl AppConfig {
         })?;
         tracing::debug!(path = %path.display(), "Config saved");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod restream_config_tests {
+    use super::*;
+
+    #[test]
+    fn a_config_without_restreaming_loads_the_defaults_and_does_not_write_them() {
+        let mut old = serde_json::to_value(AppConfig::default()).unwrap();
+        assert!(
+            old.get("restream").is_none(),
+            "the default section is not written"
+        );
+        old.as_object_mut().unwrap().remove("restream");
+        let config: AppConfig = serde_json::from_value(old).unwrap();
+        assert!(config.restream.is_default());
+        assert!(!config.restream.enabled);
+        assert_eq!(config.restream.port, 8554);
+        assert_eq!(config.restream.composite.inactivity_secs, 30);
+        assert_eq!(config.version, 4);
+    }
+
+    #[test]
+    fn a_changed_restreaming_section_is_saved_and_read_back() {
+        let mut config = AppConfig::default();
+        config.restream.enabled = true;
+        config.restream.port = 9554;
+        config.restream.advertise_host = Some("nvr.local".into());
+        config.restream.composite.excluded_cameras = vec!["cam-1".into()];
+        let path =
+            std::env::temp_dir().join(format!("nw-restream-config-{}.json", uuid::Uuid::new_v4()));
+        config.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let loaded = AppConfig::load_or_default(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(text.contains("\"restream\""), "{text}");
+        assert_eq!(loaded.restream, config.restream);
+        assert_eq!(loaded.version, 4, "no config version change");
     }
 }
 

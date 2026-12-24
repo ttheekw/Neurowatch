@@ -133,6 +133,8 @@ pub struct AppState {
     pub alerts: Arc<crate::alerts::AlertService>,
     /// MQTT and Home Assistant (`crate::mqtt`).
     pub mqtt: Arc<crate::mqtt::MqttService>,
+    /// The RTSP restreaming server (`crate::restream`); off unless switched on.
+    pub restream: Arc<crate::restream::RestreamService>,
     /// Signed-in local accounts (`crate::accounts`).
     pub sessions: Arc<crate::accounts::Sessions>,
     /// Who did what (`crate::audit`): written on its own thread.
@@ -237,6 +239,7 @@ impl AppState {
             ptz: Arc::new(crate::ptz::PtzService::default()),
             alerts: Arc::new(crate::alerts::AlertService::default()),
             mqtt: Arc::new(crate::mqtt::MqttService::default()),
+            restream: Arc::new(crate::restream::RestreamService::default()),
             sessions: Arc::new(crate::accounts::Sessions::default()),
             audit,
             talk: Arc::new(crate::talk::TalkService::default()),

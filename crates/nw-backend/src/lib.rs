@@ -36,6 +36,7 @@ pub mod ptz;
 pub mod recording;
 pub mod resource_guard;
 pub mod resource_limits;
+pub mod restream;
 pub mod runtime;
 pub mod self_restart;
 pub mod shm;

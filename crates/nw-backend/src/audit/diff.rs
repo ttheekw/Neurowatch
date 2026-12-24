@@ -302,7 +302,7 @@ fn cameras(caller: &Caller, before: &Value, after: &Value, out: &mut Vec<NewEntr
 /// defaults (`skip_serializing_if`), by JSON pointer, with those defaults.
 /// A parent comes before the sections inside it. A section added to the
 /// configuration with `skip_serializing_if` belongs here too.
-fn omitted_sections() -> [(&'static str, Value); 6] {
+fn omitted_sections() -> [(&'static str, Value); 7] {
     fn default_of<T: Default + serde::Serialize>() -> Value {
         serde_json::to_value(T::default()).unwrap_or_default()
     }
@@ -318,6 +318,7 @@ fn omitted_sections() -> [(&'static str, Value); 6] {
         ),
         ("/alerts", default_of::<crate::alerts::AlertsConfig>()),
         ("/mqtt", default_of::<crate::mqtt::MqttConfig>()),
+        ("/restream", default_of::<crate::restream::RestreamConfig>()),
         (
             "/plugins",
             default_of::<crate::plugin_host::PluginsConfig>(),
@@ -588,6 +589,36 @@ mod tests {
         assert_eq!(password.details, json!({"old": "", "new": "[redacted]"}));
         let host = entries.iter().find(|e| e.target == "mqtt.host").unwrap();
         assert_eq!(host.details["new"], "broker.local");
+    }
+
+    /// The restreaming section is left out while at its defaults: its first
+    /// change logs only what changed, and its login never reaches the log.
+    #[test]
+    fn the_first_restreaming_change_logs_only_what_changed_without_the_login() {
+        let before = AppConfig::default();
+        let mut after = before.clone();
+        after.restream.enabled = true;
+        after.restream.port = 9554;
+        after.restream.access.username = "tv-user".into();
+        after.restream.access.password_ha1 = crate::restream::config::password_ha1("tv-user", "pw");
+        let entries = entries(&caller(), &json_of(&before), &json_of(&after));
+        assert_eq!(
+            summary(&entries),
+            [
+                ("setting_changed", "restream.access.password_ha1".to_owned()),
+                ("setting_changed", "restream.access.username".to_owned()),
+                ("setting_changed", "restream.enabled".to_owned()),
+                ("setting_changed", "restream.port".to_owned()),
+            ]
+        );
+        let text = entries
+            .iter()
+            .map(|e| e.details.to_string())
+            .collect::<String>();
+        assert!(
+            !text.contains("tv-user") && !text.contains(&after.restream.access.password_ha1),
+            "{text}"
+        );
     }
 
     #[test]

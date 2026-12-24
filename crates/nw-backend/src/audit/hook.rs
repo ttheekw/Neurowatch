@@ -81,6 +81,7 @@ const CONFIG_METHODS: &[&str] = &[
     "recording.copy_policy",
     "recording.use_location",
     "mqtt.set",
+    "restream.update",
     "alerts.set",
     "plugins.set",
     "plugins.add",
