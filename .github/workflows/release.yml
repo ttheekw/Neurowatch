@@ -75,18 +75,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/release_ci_gate.py --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --workflow ci.yml
 
-  # Two editions of every package: free (runs up to 16 cameras; published on
-  # GitHub Releases) and unlimited (the `unlimited` feature; sold through
-  # https://neurowatch.app/downloads, uploaded only to the private bucket).
+  # One official build of every package, published on GitHub Releases. The
+  # camera limit comes from the license at run time (docs/licensing.md).
   package-linux:
-    name: Linux ${{ matrix.arch }} (${{ matrix.edition }})
+    name: Linux ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     needs: [version, ci-passed]
     timeout-minutes: 90
     strategy:
       fail-fast: true
       matrix:
-        edition: [free, unlimited]
         arch: [x86_64, arm64]
         include:
           - arch: x86_64
@@ -131,59 +129,27 @@ jobs:
             --version "$RELEASE_VERSION" \
             --arch "${{ matrix.arch }}" \
             --format "${{ matrix.formats }}" \
-            --edition "${{ matrix.edition }}" \
             --out-dir dist/release
       - name: Smoke check portable bundle
-        env:
-          NW_EXPECT_EDITION: ${{ matrix.edition }}
         run: python scripts/smoke_release.py build/release-linux-${{ matrix.arch }}/bundle/neurowatch
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: matrix.edition == 'free'
         with:
-          name: release-linux-${{ matrix.arch }}-${{ matrix.edition }}
+          name: release-linux-${{ matrix.arch }}
           path: dist/release/*
           if-no-files-found: error
-      - name: Stage Unlimited packages privately
-        if: matrix.edition == 'unlimited'
-        shell: bash
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.DOWNLOADS_S3_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.DOWNLOADS_S3_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: ${{ secrets.DOWNLOADS_S3_REGION || 'auto' }}
-          S3_ENDPOINT: ${{ secrets.DOWNLOADS_S3_ENDPOINT }}
-          S3_BUCKET: ${{ secrets.DOWNLOADS_S3_BUCKET }}
-        run: |
-          set -euo pipefail
-          if [[ -z "$S3_BUCKET" || -z "$AWS_ACCESS_KEY_ID" || -z "$AWS_SECRET_ACCESS_KEY" ]]; then
-            if [[ "$GITHUB_REPOSITORY" == "ttheekw/Neurowatch" ]]; then
-              echo '::error::Configure DOWNLOADS_S3_* secrets before building Unlimited releases'
-              exit 1
-            fi
-            echo '::warning::No private downloads storage: Unlimited artifacts will not be retained'
-            exit 0
-          fi
-          endpoint=()
-          [[ -n "$S3_ENDPOINT" ]] && endpoint=(--endpoint-url "$S3_ENDPOINT")
-          aws "${endpoint[@]}" s3 cp --recursive --no-progress dist/release/ \
-            "s3://$S3_BUCKET/staging/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/unlimited/"
 
   package-windows:
-    name: Windows x86_64 (${{ matrix.edition }})
+    name: Windows x86_64
     runs-on: windows-2022
     needs: [version, ci-passed]
     # Signing waits for up to two SignPath approvals, so a signing run may take
     # longer. The condition is SIGNPATH_SIGN's below (env is not available here).
-    timeout-minutes: ${{ (vars.SIGNPATH_ENABLED == 'true' && github.repository == 'ttheekw/Neurowatch' && !startsWith(github.event_name, 'pull_request') && (matrix.edition == 'free' || vars.SIGNPATH_SIGN_UNLIMITED == 'true')) && 360 || 90 }}
+    timeout-minutes: ${{ (vars.SIGNPATH_ENABLED == 'true' && github.repository == 'ttheekw/Neurowatch' && !startsWith(github.event_name, 'pull_request')) && 360 || 90 }}
     env:
       # Windows code signing through SignPath (docs/code-signing.md). Off
       # unless the repository variable SIGNPATH_ENABLED is 'true'; forks never
-      # sign. The Unlimited edition is signed only when SIGNPATH_SIGN_UNLIMITED
-      # is also 'true': SignPath reads the files from a workflow artifact.
-      SIGNPATH_SIGN: ${{ vars.SIGNPATH_ENABLED == 'true' && github.repository == 'ttheekw/Neurowatch' && !startsWith(github.event_name, 'pull_request') && (matrix.edition == 'free' || vars.SIGNPATH_SIGN_UNLIMITED == 'true') }}
-    strategy:
-      fail-fast: true
-      matrix:
-        edition: [free, unlimited]
+      # sign. SignPath reads the files from a workflow artifact.
+      SIGNPATH_SIGN: ${{ vars.SIGNPATH_ENABLED == 'true' && github.repository == 'ttheekw/Neurowatch' && !startsWith(github.event_name, 'pull_request') }}
     steps:
       # Before the build, so a signing run without its settings stops early.
       - name: Check the SignPath settings
@@ -272,7 +238,7 @@ jobs:
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.version.outputs.tag }}
-        run: ./scripts/package_windows.ps1 -Version "$env:RELEASE_VERSION" -Edition "${{ matrix.edition }}" -OutDir dist/release
+        run: ./scripts/package_windows.ps1 -Version "$env:RELEASE_VERSION" -OutDir dist/release
       # Signing (SIGNPATH_SIGN only): NeuroWatch's own two executables are
       # signed first, then the zip and the installer are built again from the
       # signed bundle, then the installer is signed. SignPath takes each
@@ -283,7 +249,7 @@ jobs:
         if: env.SIGNPATH_SIGN == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: signpath-program-files-${{ matrix.edition }}
+          name: signpath-program-files
           # Stored relative to the bundle: bin/... and app/neurowatch-ui/...
           path: |
             build/release-windows-x86_64/bundle/neurowatch/bin/nw-backend.exe
@@ -359,7 +325,7 @@ jobs:
         if: env.SIGNPATH_SIGN == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: signpath-installer-${{ matrix.edition }}
+          name: signpath-installer
           path: dist/release/*-setup.exe
           retention-days: 1
           if-no-files-found: error
@@ -393,40 +359,14 @@ jobs:
           if ($sig.Status -ne 'Valid') { throw "Not validly signed: $($Unsigned[0].Name) ($($sig.Status))" }
       - name: Test silent install, packaged service and uninstall
         shell: pwsh
-        env:
-          NW_EXPECT_EDITION: ${{ matrix.edition }}
         run: ./scripts/smoke_windows_installer.ps1 -OutDir dist/release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: matrix.edition == 'free'
         with:
-          name: release-windows-x86_64-${{ matrix.edition }}
+          name: release-windows-x86_64
           path: |
             dist/release/*.zip
             dist/release/*-setup.exe
           if-no-files-found: error
-      - name: Stage Unlimited packages privately
-        if: matrix.edition == 'unlimited'
-        shell: bash
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.DOWNLOADS_S3_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.DOWNLOADS_S3_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: ${{ secrets.DOWNLOADS_S3_REGION || 'auto' }}
-          S3_ENDPOINT: ${{ secrets.DOWNLOADS_S3_ENDPOINT }}
-          S3_BUCKET: ${{ secrets.DOWNLOADS_S3_BUCKET }}
-        run: |
-          set -euo pipefail
-          if [[ -z "$S3_BUCKET" || -z "$AWS_ACCESS_KEY_ID" || -z "$AWS_SECRET_ACCESS_KEY" ]]; then
-            if [[ "$GITHUB_REPOSITORY" == "ttheekw/Neurowatch" ]]; then
-              echo '::error::Configure DOWNLOADS_S3_* secrets before building Unlimited releases'
-              exit 1
-            fi
-            echo '::warning::No private downloads storage: Unlimited artifacts will not be retained'
-            exit 0
-          fi
-          endpoint=()
-          [[ -n "$S3_ENDPOINT" ]] && endpoint=(--endpoint-url "$S3_ENDPOINT")
-          aws "${endpoint[@]}" s3 cp --recursive --no-progress dist/release/ \
-            "s3://$S3_BUCKET/staging/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/unlimited/"
 
   install-linux:
     name: Install on ${{ matrix.image }} (${{ matrix.arch }})
@@ -450,7 +390,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: release-linux-${{ matrix.arch }}-free
+          name: release-linux-${{ matrix.arch }}
           path: dist/release
       - name: Install and exercise packaged application in a clean distribution
         env:
@@ -462,7 +402,7 @@ jobs:
           docker run --rm -v "$PWD:/work:ro" "$IMAGE" \
             bash /work/scripts/smoke_linux_package.sh "$FORMAT"
 
-  # Container images from the free .deb: headless (the backend alone) and gui
+  # Container images from the official .deb: headless (the backend alone) and gui
   # (backend + desktop UI on the host's display), each for x86_64 and arm64 on
   # native runners. Every image is smoke-tested (the gui one on Xvfb); tag
   # builds push them per architecture to GHCR, and publish-docker joins them
@@ -491,7 +431,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: release-linux-${{ matrix.arch }}-free
+          name: release-linux-${{ matrix.arch }}
           path: dist/release
       - name: Build the image
         run: |
@@ -508,6 +448,7 @@ jobs:
           echo "DISPLAY=:99" >> "$GITHUB_ENV"
       - name: Smoke check the image
         env:
+          # A new image has no license: the Free tier.
           NW_EXPECT_EDITION: free
         run: |
           scripts/docker_smoke.sh "neurowatch-ci:${{ matrix.variant }}" "${{ matrix.variant }}"
@@ -543,10 +484,10 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Gather the free packages
+      - name: Gather the packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: release-*-free
+          pattern: release-*
           path: dist/release
           merge-multiple: true
       # Version-free copies, for links made before the README's buttons moved
@@ -737,13 +678,12 @@ jobs:
             fi
           done
 
-  # The downloads page (https://neurowatch.app/downloads) reads the private
-  # bucket: per version a manifest of both editions (free files link to this
-  # release on GitHub) and the unlimited packages, handed only to buyers as
-  # short-lived signed links. Bucket settings are repository secrets; without
-  # them (forks) this job only warns. A release candidate's files and manifest
-  # are uploaded too, but it is never added to releases/index.json, the list
-  # the page offers (its newest entry is what `?version=latest` opens).
+  # The downloads page (https://neurowatch.app/downloads) reads the downloads
+  # bucket: per version a manifest of the packages (each links to this release
+  # on GitHub) and releases/index.json, the list the page offers (its newest
+  # entry is what `?version=latest` opens). Bucket settings are repository
+  # secrets; without them (forks) this job only warns. A release candidate's
+  # manifest is uploaded too, but it is never added to the index.
   publish-downloads:
     name: Publish to the downloads page
     needs: [version, publish]
@@ -759,30 +699,19 @@ jobs:
       S3_BUCKET: ${{ secrets.DOWNLOADS_S3_BUCKET }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Gather the free packages
+      - name: Gather the packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: release-*-free
-          path: dist/free
+          pattern: release-*
+          path: dist/packages
           merge-multiple: true
-      - name: Gather the privately staged Unlimited packages
-        run: |
-          set -euo pipefail
-          mkdir -p dist/unlimited
-          if [[ -z "$S3_BUCKET" || -z "$AWS_ACCESS_KEY_ID" || -z "$AWS_SECRET_ACCESS_KEY" ]]; then
-            exit 0
-          fi
-          endpoint=()
-          [[ -n "$S3_ENDPOINT" ]] && endpoint=(--endpoint-url "$S3_ENDPOINT")
-          aws "${endpoint[@]}" s3 cp --recursive --no-progress \
-            "s3://$S3_BUCKET/staging/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/unlimited/" dist/unlimited/
-      - name: Upload the unlimited packages, the manifest and the index
+      - name: Upload the manifest and the index
         run: |
           if [[ -z "$S3_BUCKET" || -z "$AWS_ACCESS_KEY_ID" ]]; then
             echo '::warning::DOWNLOADS_S3_* secrets are not set: nothing published to the downloads page'
             python3 scripts/release_manifest.py \
               --version "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-              --free dist/free --unlimited dist/unlimited --out dist/manifest.json
+              --packages dist/packages --out dist/manifest.json
             exit 0
           fi
           set -euo pipefail
@@ -797,9 +726,8 @@ jobs:
           fi
           python3 scripts/release_manifest.py \
             --version "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --free dist/free --unlimited dist/unlimited --out dist/manifest.json "${index[@]}"
+            --packages dist/packages --out dist/manifest.json "${index[@]}"
           cat dist/manifest.json
-          aws "${endpoint[@]}" s3 cp --recursive --no-progress dist/unlimited "$bucket/$RELEASE_TAG/unlimited/"
           aws "${endpoint[@]}" s3 cp --no-progress --content-type application/json \
             dist/manifest.json "$bucket/$RELEASE_TAG/manifest.json"
           if [[ "$PRERELEASE" == true ]]; then

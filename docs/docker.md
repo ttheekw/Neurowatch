@@ -1,7 +1,11 @@
 # NeuroWatch in Docker
 
-Two container images, built from the free release `.deb` for x86_64 and arm64
-(Linux hosts):
+Two container images, built from the official release `.deb` for x86_64 and
+arm64 (Linux hosts). The camera limit comes from the license at run time
+(16 cameras without one; [Licensing](licensing.md)): activate a license in
+**Settings → License**, or through the backend's `license.*` methods. It is
+kept with the configuration under `/data`, so it survives recreating the
+container:
 
 | Image | What runs | Use it for |
 |---|---|---|
@@ -380,7 +384,7 @@ entrypoint warns with the `--group-add` to use. GStreamer's plugin registry
 
 ```bash
 scripts/docker.sh build                     # both images from dist/release/*.deb, else the latest release
-scripts/docker.sh build gui --deb FILE      # one image from a package (e.g. NeuroWatch Unlimited)
+scripts/docker.sh build gui --deb FILE      # one image from a given .deb
 scripts/docker.sh build --release v0.1.1    # from a published version
 scripts/docker.sh headless --image neurowatch:headless
 ```
@@ -405,9 +409,9 @@ configuration and Qt aborts ("Could not initialize GLX").
 
 - `docker` (needs `package-linux`): for `headless` and `gui` on x86_64
   (`ubuntu-24.04`) and arm64 (`ubuntu-24.04-arm`) runners, builds the image from
-  the free `.deb` artifact and runs `scripts/docker_smoke.sh`: the backend comes
+  the official `.deb` artifact and runs `scripts/docker_smoke.sh`: the backend comes
   up healthy as a non-root user writing to the mounted volumes, reports the
-  mode and the free edition, the gui image opens its window on Xvfb, and
+  mode and the Free tier (no license yet), the gui image opens its window on Xvfb, and
   `docker stop` ends it with exit code 0. Tag builds push
   `ghcr.io/<owner>/neurowatch:<version>-<variant>-<amd64|arm64>`.
 - `publish` waits for these checks like the package checks.
@@ -422,9 +426,8 @@ configuration and Qt aborts ("Could not initialize GLX").
   set: [Releasing](releasing.md)) copies those tags to Docker Hub and checks that
   the digests match and that they can be pulled without a login.
 
-Manual workflow runs build and check the images without pushing. Only the free
-edition is published; NeuroWatch Unlimited buyers build their own image from
-their `.deb` (`scripts/docker.sh build --deb FILE`).
+Manual workflow runs build and check the images without pushing. There is one
+official build, so the published images serve every license tier.
 
 ### First publication: enable public pulls
 

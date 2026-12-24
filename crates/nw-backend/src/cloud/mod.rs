@@ -386,11 +386,18 @@ fn launch(
     // the node.
     let inventory_state = Arc::clone(&state);
     let inventory_codecs = Arc::clone(&stream_codecs);
+    let inventory_license = node.license_proof();
     let inventory: link::InventorySource = Arc::new(move || {
         let state = Arc::clone(&inventory_state);
         let codecs = Arc::clone(&inventory_codecs);
+        let license = Arc::clone(&inventory_license);
         Box::pin(async move {
             let st = state.read().await;
+            // The license proof this inventory carries (none on the Free
+            // tier). Only read here: the cloud never changes the license.
+            if let Ok(mut proof) = license.write() {
+                *proof = st.license.cloud_proof();
+            }
             // Held cameras (over the free edition's limit) are reported too,
             // marked `held`, after the running ones: the portal neither
             // tickets nor charges them.

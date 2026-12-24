@@ -91,3 +91,8 @@ keys (`crates/nw-backend/src/license/token.rs`): the current one and, ahead of
 a key rotation, the next one. It checks the signature, `v` (1), the tier (32,
 64, 96, 128 or 256, equal to `max_cameras`) and that `machine_id` is this
 machine's (compared without dashes or case).
+
+When NeuroWatch is linked to NeuroWatch Cloud, its check-in carries the
+license ID, activation ID and the signed license, so the portal can show the
+recorder's tier. A cloud refusal or outage has no effect on the local license
+or on recording.

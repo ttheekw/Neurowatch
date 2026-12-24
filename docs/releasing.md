@@ -8,20 +8,18 @@ The [release workflow](../.github/workflows/release.yml) produces these download
 | Linux arm64 | `.deb`, `.rpm`, portable `.tar.gz` (no Arch package: Arch Linux is x86_64 only) |
 | Windows x86_64 | Inno Setup `-setup.exe`, portable `.zip` |
 | All | `SHA256SUMS` |
-| Docker (x86_64, arm64) | `ghcr.io/<owner>/neurowatch`: headless (`:latest`, `:<version>`) and gui (`:gui`, `:<version>-gui`) images from the free `.deb` ([NeuroWatch in Docker](docker.md)); a release candidate gets only its `:<version>` tags |
+| Docker (x86_64, arm64) | `ghcr.io/<owner>/neurowatch`: headless (`:latest`, `:<version>`) and gui (`:gui`, `:<version>-gui`) images from the official `.deb` ([NeuroWatch in Docker](docker.md)); a release candidate gets only its `:<version>` tags |
 
-Every package is built twice: **free** (runs up to 16 cameras) and
-**unlimited** (the backend's `unlimited` Cargo feature; `--edition` /
-`-Edition` of the packaging scripts). Only the free packages are attached to
-the GitHub Release. The `publish-downloads` job uploads the unlimited ones to
-the private downloads bucket, under `releases/<tag>/unlimited/`, then
-`releases/<tag>/manifest.json` (`scripts/release_manifest.py`: both editions;
-free entries link to the GitHub Release), and adds a stable release to
-`releases/index.json`, the list of versions the downloads page offers. A
-release candidate is never added to that list. The downloads page
-(`https://neurowatch.app/downloads`, the web portal) reads the bucket and
-gives unlimited packages only to buyers, as short-lived signed links. The
-smoke checks assert each package's edition (`NW_EXPECT_EDITION`).
+There is one official build of every package, attached to the GitHub Release.
+The camera limit is not a build choice: it comes from the license at run time
+(Free: 16 cameras, free forever; licenses for 32, 64, 96, 128 or 256 cameras;
+see [Licensing](licensing.md)). The smoke checks assert that a new install is
+the Free tier (`camera_limit` 16, no license). The `publish-downloads` job
+uploads `releases/<tag>/manifest.json` (`scripts/release_manifest.py`: every
+package, linking to the GitHub Release) to the downloads bucket, and adds a
+stable release to `releases/index.json`, the list of versions the downloads
+page offers. A release candidate is never added to that list. The downloads
+page (`https://neurowatch.app/downloads`, the web portal) reads the bucket.
 
 ## Checking a release
 
@@ -43,21 +41,16 @@ cosign verify-blob --bundle SHA256SUMS.sigstore.json \
 
 The first command proves the downloaded file is the one listed; the second proves
 the list was produced by this repository's release workflow for a `v*` tag. Use the
-exact tag (`...@refs/tags/v1.2.3`) in the identity to pin one release. Only the free
-packages and the checksum list are covered; the unlimited packages are delivered
-through the downloads page. Windows Authenticode signing needs a purchased code-signing
+exact tag (`...@refs/tags/v1.2.3`) in the identity to pin one release. Every
+package and the checksum list are covered. Windows Authenticode signing needs a purchased code-signing
 certificate and is not done: the installer shows an "unknown publisher" warning.
 
-Unlimited packages are never uploaded as public GitHub Actions artifacts.
-The build jobs stage them in the same private bucket under
-`staging/<run id>/<run attempt>/unlimited/`; the publishing job reads them
-there after the build and install checks pass. Keep the bucket private,
-give the workflow key read/write access to both `staging/` and `releases/`,
-and set a bucket lifecycle rule to expire `staging/` objects after 7 days.
-Free packages remain available as workflow artifacts and GitHub Release assets.
+The packages are workflow artifacts and GitHub Release assets; nothing is
+staged privately. Give the workflow key read/write access to `releases/` in
+the downloads bucket.
 
 The README's download links open the downloads page
-(`?version=latest&platform=…&arch=…&kind=…`). Each free download is also
+(`?version=latest&platform=…&arch=…&kind=…`). Each download is also
 published under a version-free name (for example
 `neurowatch-windows-x86_64-setup.exe`), so older
 `https://github.com/ttheekw/Neurowatch/releases/latest/download/<name>` links
@@ -65,13 +58,12 @@ keep working.
 
 | Repository secret | Value |
 |---|---|
-| `DOWNLOADS_S3_BUCKET` | Private bucket the downloads page reads (the portal's `NEUROWATCH_DOWNLOADS_S3_BUCKET`) |
+| `DOWNLOADS_S3_BUCKET` | Bucket the downloads page reads (the portal's `NEUROWATCH_DOWNLOADS_S3_BUCKET`) |
 | `DOWNLOADS_S3_ENDPOINT` | S3-compatible endpoint, e.g. Cloudflare R2's `https://<account>.r2.cloudflarestorage.com` or Wasabi's `https://s3.<region>.wasabisys.com` (host only, no bucket in the path); empty for AWS |
 | `DOWNLOADS_S3_REGION` | Region (`auto` for R2, the default; anything else needs its real region, e.g. `ap-southeast-1`) |
 | `DOWNLOADS_S3_ACCESS_KEY_ID`, `DOWNLOADS_S3_SECRET_ACCESS_KEY` | A key that may write to the bucket |
 
-The official repository fails an Unlimited build if the bucket or key pair is
-missing. Forks warn and retain no Unlimited artifacts without private storage.
+Without these secrets (forks) the `publish-downloads` job only warns.
 
 The Docker images can also be copied to Docker Hub. The `mirror-docker-hub` job
 is skipped until `DOCKERHUB_USERNAME` is set. It then copies every tag
@@ -95,13 +87,13 @@ exists, and lists, writes, reads back and deletes a test object under
 values to copy into the secrets. It needs only bash and curl.
 
 Before offering downloads, deploy the webapp's downloads page and configure
-its read-only bucket credentials, plus the live payments.lk key and signing
-secret for paid orders (see the web portal's downloads documentation).
-Publish a release and verify that Free downloads work signed out and
-Unlimited downloads require signing in. NeuroWatch Unlimited is offered for
-USD 0 for now (normally USD 50, paid once): no software camera limit
-(capacity depends on hardware). Orders already paid through payments.lk keep working.
-Optional Cloud plans are separate.
+its read-only bucket credentials (see the web portal's downloads
+documentation). Publish a release and verify that every download works signed
+out. Licenses (32 cameras $99, 64 cameras $299, 96 cameras $499, 128 cameras
+$699, 256 cameras $999; more than 256: contact sales) are sold at
+[neurowatch.app/pricing](https://neurowatch.app/pricing) and activated in the
+app (**Settings → License**); they need no other download. Optional Cloud
+plans are separate.
 
 Ordinary branch pushes run CI. A `vMAJOR.MINOR.PATCH` tag (a stable release) or
 a `vMAJOR.MINOR.PATCH-rc.N` tag (a release candidate) runs the release build; any
@@ -144,8 +136,8 @@ Commit that, then follow each README's submitting steps.
 
 Commit and push the packaging changes. In **Actions → Release → Run workflow**,
 select the branch and enter a version such as `v0.1.0-rc.1`. A manual run uploads
-Free workflow artifacts and stages Unlimited packages privately; it never
-creates or modifies a GitHub Release.
+the packages as workflow artifacts; it never creates or modifies a GitHub
+Release.
 
 ## Official builds and NeuroWatch Cloud
 
@@ -257,9 +249,9 @@ manually publishing while its run is in progress.
   install, packaged-service/media, update, removal and residue check: the
   update reinstalls the package over planted stale files (an old
   `neurowatch-*.dist-info`, an old plugin) and requires them gone.
-- Both Docker images (headless, gui) are built from the free `.deb` on both
+- Both Docker images (headless, gui) are built from the official `.deb` on both
   architectures and run with `scripts/docker_smoke.sh`: healthy backend as a
-  non-root user on mounted volumes, the expected mode and edition, the gui
+  non-root user on mounted volumes, the expected mode and the Free tier, the gui
   window on Xvfb, and a clean `docker stop`. The release waits for them;
   `publish-docker` tags the multi-architecture images after it.
 - Windows silently installs into a path with spaces, exercises the installed

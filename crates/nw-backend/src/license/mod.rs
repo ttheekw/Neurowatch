@@ -322,6 +322,20 @@ impl LicenseState {
             "pricing_url": PRICING_URL,
         })
     }
+
+    /// What the cloud inventory carries as proof of the license: its ids,
+    /// tier and the signed token (the portal verifies it with the same public
+    /// key). `None` on the Free tier, and for a license file that did not
+    /// verify.
+    pub fn cloud_proof(&self) -> Option<Value> {
+        let license = self.active.as_ref()?;
+        Some(json!({
+            "license_id": license.payload.license_id,
+            "activation_id": license.payload.activation_id,
+            "tier": license.payload.tier,
+            "token": license.token,
+        }))
+    }
 }
 
 /// Write `bytes` to `path` through a temporary file and a rename, private
@@ -491,6 +505,29 @@ mod tests {
         assert!(state.install(&token(32)).is_err());
         assert!(state.remove().is_ok());
         assert!(state.status_json(0)["machine_id"].is_null());
+    }
+
+    #[test]
+    fn the_cloud_proof_is_there_only_with_a_valid_license() {
+        let dir = temp_dir("proof");
+        let mut state = state(&dir);
+        assert!(state.cloud_proof().is_none(), "Free: nothing to prove");
+        state.install(&token(32)).unwrap();
+        let proof = state.cloud_proof().unwrap();
+        assert_eq!(proof["license_id"], "lic-test-1");
+        assert_eq!(proof["activation_id"], "act-test-1");
+        assert_eq!(proof["tier"], 32);
+        assert_eq!(proof["token"], token(32));
+        crate::cloud::link::validate_cloud_data(&proof).unwrap();
+        state.remove().unwrap();
+        assert!(state.cloud_proof().is_none());
+
+        std::fs::write(dir.join(LICENSE_FILE), "NW1-damaged").unwrap();
+        assert!(
+            testing::state(&dir).cloud_proof().is_none(),
+            "an invalid file proves nothing"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -81,12 +81,11 @@ ARCH_OPTDEPENDS=("mesa: AMD VA-API drivers" "intel-media-driver: Intel VA-API dr
 usage() {
     cat <<'USAGE'
 Usage: scripts/package_release_linux.sh --version VERSION --arch ARCH --format FORMAT[,FORMAT...]
-                                        [--edition free|unlimited] [--out-dir DIR] [--dry-run]
+                                        [--out-dir DIR] [--dry-run]
 
   --version   release version; a leading "v" is stripped (v1.2.3 -> 1.2.3)
   --arch      x86_64 | arm64 (aliases: amd64, aarch64); must match the host
   --format    deb | rpm | arch (x86_64 only) | portable; comma separated or repeated
-  --edition   free (default; runs up to 16 cameras) | unlimited (no camera limit)
   --out-dir   output directory (default: dist/release)
   --dry-run   validate arguments and print the artifact paths without building
 USAGE
@@ -102,7 +101,6 @@ ARCH=""
 FORMATS=()
 OUT_DIR="$ROOT/dist/release"
 DRY_RUN=0
-EDITION="free"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -112,8 +110,6 @@ while [[ $# -gt 0 ]]; do
         --arch=*) ARCH="${1#*=}"; shift ;;
         --format) IFS=, read -r -a parts <<< "${2:-}"; FORMATS+=("${parts[@]}"); shift 2 ;;
         --format=*) IFS=, read -r -a parts <<< "${1#*=}"; FORMATS+=("${parts[@]}"); shift ;;
-        --edition) EDITION="${2:-}"; shift 2 ;;
-        --edition=*) EDITION="${1#*=}"; shift ;;
         --out-dir) OUT_DIR="${2:-}"; shift 2 ;;
         --out-dir=*) OUT_DIR="${1#*=}"; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
@@ -125,11 +121,6 @@ done
 [[ -n "$VERSION" ]] || { usage >&2; fail '--version is required'; }
 [[ -n "$ARCH" ]] || { usage >&2; fail '--arch is required'; }
 [[ ${#FORMATS[@]} -gt 0 ]] || { usage >&2; fail '--format is required'; }
-case "$EDITION" in
-    free) BACKEND_FEATURES=() METAINFO_EDITION=() ;;
-    unlimited) BACKEND_FEATURES=(--features nw-backend/unlimited) METAINFO_EDITION=(-e "s|<li>Free and open source</li>|<li>Open source</li>|") ;;
-    *) usage >&2; fail "--edition must be free or unlimited, not: $EDITION" ;;
-esac
 
 VERSION="${VERSION#v}"
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]] \
@@ -236,9 +227,10 @@ echo "[2/5] Building backend (release)"
 # Cargo workspace (one that adds other backend extensions to this one).
 BACKEND_MANIFEST="${NW_BACKEND_MANIFEST:-$ROOT/Cargo.toml}"
 BACKEND_TARGET="${CARGO_TARGET_DIR:-$(dirname "$BACKEND_MANIFEST")/target}"
-# --edition unlimited: no camera limit (the `unlimited` feature, edition.rs).
+# One official build: the camera limit comes from the license at run time
+# (docs/licensing.md).
 cargo build --manifest-path "$BACKEND_MANIFEST" --release --locked -p "${NW_BACKEND_PACKAGE:-nw-backend}" \
-    --message-format=json-render-diagnostics "${BACKEND_FEATURES[@]}" > "$WORK_DIR/backend-build.jsonl"
+    --message-format=json-render-diagnostics > "$WORK_DIR/backend-build.jsonl"
 install -m 0755 "$BACKEND_TARGET/release/nw-backend" "$BUNDLE_DIR/bin/nw-backend"
 # The licence and notice ship with every artifact.
 install -m 0644 "$ROOT/LICENSE" "$BUNDLE_DIR/LICENSE"
@@ -331,15 +323,13 @@ for size in 48 64 128 256; do
     install -D -m 0644 "$LINUX_FILES/icons/neurowatch-$size.png" \
         "$STAGE$ICON_DIR/${size}x${size}/apps/neurowatch.png"
 done
-# The software centre listing: the free edition's bullet says "Free and open
-# source"; the Unlimited edition's says "Open source" (METAINFO_EDITION).
+# The software centre listing, with this release's version and date.
 METAINFO="/usr/share/metainfo/$APP_ID.metainfo.xml"
 install -D -m 0644 "$LINUX_FILES/neurowatch.metainfo.xml" "$STAGE$METAINFO"
 RELEASE_DATE="$(date -u -d "@${SOURCE_DATE_EPOCH:-$(date +%s)}" +%Y-%m-%d)"
 sed -i \
     -e "s|<project_license>.*</project_license>|<project_license>$PKG_LICENSE</project_license>|" \
     -e "s|<release version=\"[^\"]*\" date=\"[^\"]*\"/>|<release version=\"$VERSION\" date=\"$RELEASE_DATE\"/>|" \
-    "${METAINFO_EDITION[@]}" \
     "$STAGE$METAINFO"
 # Licence files live in the distro's licence directory (rpm, Arch); build_deb
 # moves them to /usr/share/doc/$PKG_NAME, the Debian location.

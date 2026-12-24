@@ -30,15 +30,15 @@ BUNDLE = "build/release-windows-x86_64/bundle/neurowatch"
 # The one condition for signing, computed once in the job's env.
 GATE = (
     "vars.SIGNPATH_ENABLED == 'true' && github.repository == 'ttheekw/Neurowatch' && "
-    "!startsWith(github.event_name, 'pull_request') && "
-    "(matrix.edition == 'free' || vars.SIGNPATH_SIGN_UNLIMITED == 'true')"
+    "!startsWith(github.event_name, 'pull_request')"
 )
 STEP_GATE = "env.SIGNPATH_SIGN == 'true'"
 
 # The package-windows steps of a run without signing, in order: name or action,
 # condition, and a digest of the step's text (comment lines left out). They are
-# the steps the job ran before signing was added; change a digest only together
-# with a deliberate change to that step.
+# the steps the job ran before signing was added (since then collapsed to one
+# official build: no edition matrix, no private staging); change a digest only
+# together with a deliberate change to that step.
 UNSIGNED_STEPS = [
     ("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7", None, "e470010ca3a718d9"),
     ("Set up MSVC (x64)", None, "6d78c269472e76d7"),
@@ -53,10 +53,9 @@ UNSIGNED_STEPS = [
         None,
         "2e18e593e02e2fb0",
     ),
-    ("Build Windows installer and zip", None, "d32aaf11b382ed28"),
-    ("Test silent install, packaged service and uninstall", None, "782e586be86971e7"),
-    (f"{UPLOAD_ARTIFACT} # v7", "matrix.edition == 'free'", "161752c8a4a3bb8a"),
-    ("Stage Unlimited packages privately", "matrix.edition == 'unlimited'", "7ee523e6224539a3"),
+    ("Build Windows installer and zip", None, "8c227cdc57b36082"),
+    ("Test silent install, packaged service and uninstall", None, "8bddc993ca5ae93f"),
+    (f"{UPLOAD_ARTIFACT} # v7", None, "69ee474b7e323540"),
 ]
 
 SIGNING_STEPS = [
@@ -206,17 +205,18 @@ def test_a_run_without_signing_runs_the_same_steps_as_before(job: str, steps: li
     build = _step(steps, "Build Windows installer and zip")
     assert build.run == (
         './scripts/package_windows.ps1 -Version "$env:RELEASE_VERSION" '
-        '-Edition "${{ matrix.edition }}" -OutDir dist/release'
+        "-OutDir dist/release"
     )
     smoke = _step(steps, "Test silent install, packaged service and uninstall")
     assert smoke.run == "./scripts/smoke_windows_installer.ps1 -OutDir dist/release"
     release = _step(steps, f"{UPLOAD_ARTIFACT} # v7")
-    assert "name: release-windows-x86_64-${{ matrix.edition }}" in release.text
+    assert "name: release-windows-x86_64\n" in release.text
     assert "dist/release/*.zip\n            dist/release/*-setup.exe" in release.text
     header = _header(job)
     assert "    runs-on: windows-2022" in header
     assert "    needs: [version, ci-passed]" in header
-    assert "edition: [free, unlimited]" in header
+    # One official build: no edition matrix.
+    assert "matrix" not in header
     # The job keeps the workflow's read-only token.
     assert "permissions:" not in header
 
@@ -235,12 +235,12 @@ def test_publish_and_checksums_still_take_only_the_release_artifacts(
     workflow: str, steps: list[Step]
 ) -> None:
     jobs = _jobs(workflow)
-    assert "pattern: release-*-free" in jobs["publish"]
+    assert "pattern: release-*\n" in jobs["publish"]
     assert "xargs sha256sum > SHA256SUMS" in jobs["publish"]
     for step in steps:
         if step.condition == STEP_GATE and step.uses and step.uses.startswith(UPLOAD_ARTIFACT):
             name = re.search(r"^          name: (.+)$", step.text, re.MULTILINE).group(1)
-            assert name.startswith("signpath-") and name.endswith("-${{ matrix.edition }}")
+            assert name in ("signpath-program-files", "signpath-installer")
             assert "retention-days: 1" in step.text
             assert "if-no-files-found: error" in step.text
             # Not a release asset: the signed files reach dist/release by replacement.
@@ -416,7 +416,6 @@ def test_the_docs_name_every_setting_the_workflow_reads(job: str) -> None:
     names = set(re.findall(r"(?:vars|secrets)\.(SIGNPATH_\w+)", job))
     assert names == {
         "SIGNPATH_ENABLED",
-        "SIGNPATH_SIGN_UNLIMITED",
         "SIGNPATH_API_TOKEN",
         "SIGNPATH_ORGANIZATION_ID",
         "SIGNPATH_PROJECT_SLUG",

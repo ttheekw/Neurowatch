@@ -184,13 +184,11 @@ def smoke(bundle: Path) -> None:
             assert status["cameras"] == 0, status
             assert status["site_name"] == "Release smoke check", status
             assert status["pid"] > 0, status
-            # NW_EXPECT_EDITION (the release workflow's matrix): an unlimited
-            # package must never ship the free backend, or the other way round.
-            expected_edition = os.environ.get("NW_EXPECT_EDITION")
-            if expected_edition:
-                assert status.get("edition") == expected_edition, status
-                limit = None if expected_edition == "unlimited" else 16
-                assert status.get("camera_limit") == limit, status
+            # One official build: without a license the camera limit is the
+            # Free tier's, read at run time (docs/licensing.md).
+            assert status.get("edition") == "free", status
+            assert status.get("camera_limit") == 16, status
+            assert status.get("license_status") == "free", status
             print("Packaged backend:", json.dumps(status), flush=True)
             check_token_required(port)
             check_cloud(port, data_dirs)
