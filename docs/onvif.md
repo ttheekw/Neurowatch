@@ -52,21 +52,37 @@ NeuroWatch:
 
 1. Finds the camera's ONVIF device service: the service address the camera
    advertised in the search, or the paths `/onvif/device_service` and
-   `/onvif/device` on the port you typed, then on ports 80, 8080, 8899, 8000
-   and 5000.
+   `/onvif/device` on the port you typed, then on ports 80, 8080, 8899, 8000,
+   5000 and 2020 (TP-Link Tapo cameras answer ONVIF on 2020).
 2. Reads the camera's clock (`GetSystemDateAndTime`), so its sign-in carries a
    time the camera accepts even if the camera's clock is wrong.
 3. Asks for the camera's maker, model and firmware (`GetDeviceInformation`)
    and for its media service address (`GetCapabilities`).
 4. Lists the camera's media profiles (`GetProfiles`: name, resolution and
-   codec of each) and asks for each profile's stream address (`GetStreamUri`,
+   codec of each, its audio codec and sample rate, and whether it has a PTZ
+   configuration) and asks for each profile's stream address (`GetStreamUri`,
    unicast RTP over RTSP).
 
 You then pick the main stream (recorded) and the grid stream (shown in
 multi-camera views); the address of each stream chosen is shown under its
-list. For a camera chosen in the search, if a Hikvision or Dahua camera's
-ONVIF service does not answer, NeuroWatch offers that maker's usual stream
-addresses instead and says so.
+list, and under both the main stream's audio (for example `AAC, 16 kHz` or
+`G.711 u-law, 8 kHz`, or `No audio`) and whether the camera supports PTZ.
+Both come from replies NeuroWatch already reads (the `GetProfiles` reply, or
+for streams found over RTSP the `DESCRIBE` reply's audio section): no extra
+request is sent for them. PTZ shows as unknown when the camera did not answer
+ONVIF.
+
+For a camera chosen in the search, if a Hikvision or Dahua camera's ONVIF
+service does not answer, NeuroWatch offers that maker's usual stream
+addresses instead and says so; for other cameras it goes on to the usual RTSP
+stream addresses, as for a typed address (below). It does not when the camera
+refused the password over ONVIF, which would only spend more of the camera's
+sign-in tries.
+
+While NeuroWatch checks a camera, the dialog lists each step as it happens:
+reaching the camera, identifying its maker, asking over ONVIF, looking for
+the RTSP port and trying stream addresses, then the audio and PTZ found. Each
+step shows what it found, or what went wrong and what to do next.
 
 Editing a camera that has a saved password, leave **Password** empty to keep
 it: **Load Streams** and **Test Connection** then use the saved password, but
@@ -154,10 +170,58 @@ Safety:
 - **Desktop only.** The NeuroWatch Cloud portal cannot start this check.
 
 Only `rtsp://` addresses are looked for: a camera that streams only over
-RTSPS, RTMP or HTTP needs its stream address under **Stream URLs**. For a
-camera chosen in **Search Network**, **Load Streams** still asks over ONVIF
-only, as before; a device the search found by its RTSP port alone needs its
-stream address under **Stream URLs**.
+RTSPS, RTMP or HTTP needs its stream address under **Stream URLs**. A device
+the search found by its RTSP port alone needs its stream address under
+**Stream URLs**.
+
+#### Turning a Reolink or EZVIZ camera's RTSP on
+
+Many Reolink and EZVIZ cameras leave their local RTSP (and Reolink's ONVIF)
+turned off. When a check finds no RTSP port and the camera is a Reolink or
+EZVIZ camera (identified from its web API, its open ports or its name, or
+picked under **Brand**), the dialog offers **Enable RTSP/ONVIF on this
+Reolink camera** (or **Enable RTSP on this EZVIZ camera**). Nothing changes on
+the camera until you confirm, in a message that names the camera's address
+and says that its other settings will not be changed. Then, in the
+background, with each step shown:
+
+- **Reolink:** NeuroWatch signs in to the camera's own web API (`Login`),
+  reads its port settings (`GetNetPort`), writes them back with only RTSP and
+  ONVIF turned on (`SetNetPort`: every other setting is sent back as the
+  camera gave it) and signs out (`Logout`). It uses HTTPS first, accepting
+  the camera's own self-signed certificate for this one sign-in only; plain
+  HTTP only when you ticked **Allow sending the password unencrypted**. It
+  first checks, without the password, that the address answers like a
+  Reolink camera.
+- **EZVIZ:** NeuroWatch signs in on the camera's port 8000 with the user name
+  `admin` and the 6-letter verification code on the camera's label, reads
+  its service switches and writes them back with only RTSP turned on (UPnP
+  and every other switch stay as they were). The sign-in is answered with
+  hashes: the code itself is not sent.
+
+Then NeuroWatch waits a few seconds for the RTSP port (554) to open and loads
+the streams again by itself. The password counts in the same two-try budget
+as the stream checks (above), per camera address, so a wrong password is sent
+at most twice in total across ONVIF, RTSP and this sign-in. One camera is set
+up at a time, with short timeouts and a 45-second limit; **Stop** or closing
+the dialog ends it. The password, code and session token are never logged or
+shown. Desktop only: the NeuroWatch Cloud portal cannot start it.
+
+Reolink battery cameras (Argus, Altas), E1 models and 4G LTE cameras, and
+EZVIZ doorbells and door viewers, have no local RTSP or ONVIF to turn on.
+
+#### Brand help
+
+Under **Address**, **Brand** says which password a maker's cameras use and how
+to turn their RTSP or ONVIF on; it fills in by itself when NeuroWatch
+identifies the maker. For example: EZVIZ uses the verification code on the
+label (not the EZVIZ account password), TP-Link Tapo uses the Camera Account
+set in the Tapo app (not the TP-Link ID), Imou uses the safety code on the QR
+label, and UniFi Protect cameras are added with the RTSPS link copied from
+Protect (`rtsps://<console>:7441/<token>`) under **Stream URLs**. Makers
+whose cameras are cloud-only (TP-Link Kasa, Wyze, most Xiaomi, cloud-only Tuya
+cameras) are said so up front. When a check fails, the dialog lists that
+maker's next steps.
 
 NeuroWatch uses the older ONVIF Media service for this. It does not call the
 newer Media2 service.
@@ -386,6 +450,8 @@ as example text: that is not a test of that camera.
 | Talk: G.711 µ-law and A-law backchannels found and used; AAC and video-only cameras refused | A simulated RTSP camera | `talk.rs`: `a_probe_reports_the_speakers_codec_or_why_there_is_none`, `a_talk_session_starts_renews_and_stops_on_the_clients_say_so`, `only_a_send_only_audio_stream_is_a_backchannel_and_g711_is_encoded` |
 | Serial number, model and MAC address from a camera | A simulated camera | `camera_identity.rs`: `asking_a_device_gives_its_identity_and_survives_a_missing_interface_list`, `onvif_replies_give_the_serial_model_and_mac` |
 | Finding a typed-in camera's streams: ONVIF first, else RTSP ports and the usual stream addresses; maker order and main/grid pairing; sizes and codecs from `DESCRIBE` replies; Digest and opted-in Basic sign-in; at most two password-bearing requests the camera does not accept, across ONVIF and RTSP, re-sent ones included, remembered per address for 10 minutes; one check per address; stopping, deadlines and request limits; no password in logs or replies | Simulated ONVIF devices and RTSP servers on loopback, and sample replies | `discovery/detect/tests.rs`: `a_camera_that_answers_onvif_gets_its_onvif_streams_and_no_rtsp_probe`, `only_ports_that_answer_rtsp_get_stream_addresses_tried`, `each_brand_is_found_by_its_own_paths`, `hikvision_paths_give_main_and_grid_with_codec_and_size`, `rejected_credentials_stop_after_two_tries`, `a_wrong_password_costs_two_sign_ins_across_onvif_and_rtsp`, `re_sent_describes_count_in_the_whole_check`, `a_refused_password_is_remembered_for_the_address_until_it_changes`, `one_address_is_checked_once_at_a_time_even_after_stop`, `onvif_never_sends_the_password_in_a_soap_version_the_camera_did_not_understand`, `a_basic_only_camera_gets_no_password_without_the_opt_in`, `cancelling_stops_the_probe_promptly`, `describes_never_exceed_the_concurrency_limit`, `no_password_reaches_logs_statuses_or_errors` and others in that file; `discovery/detect/budget.rs`; `discovery/detect/sdp.rs`; `camera_auth.rs` |
+| The steps a check reports; audio codec and sample rate from `DESCRIBE` and `GetProfiles` replies; PTZ from the same `GetProfiles` reply | Sample replies | `discovery/progress.rs`; `discovery/detect/sdp.rs`: `the_first_audio_section_gives_its_codec_and_rate`; `discovery/onvif.rs`: `profiles_give_their_audio_and_whether_the_camera_has_ptz` |
+| Turning a Reolink or EZVIZ camera's RTSP on: only the RTSP and ONVIF switches change, HTTPS first and plain HTTP only when allowed, a web page that is not a camera gets no password, the shared two-try budget, stopping, one camera at a time, no password in replies; the EZVIZ sign-in frames, hashes and key exchange | A simulated Reolink web API and EZVIZ port 8000 on loopback, and FIPS-197 vectors | `discovery/setup/tests.rs`: `reolink_rtsp_and_onvif_are_turned_on_and_nothing_else_changes`, `ezviz_rtsp_is_turned_on_and_every_other_switch_is_kept`, `wrong_passwords_share_the_two_try_budget_with_stream_checks`, `a_web_page_is_not_a_reolink_camera_and_gets_no_password`, `plain_http_needs_the_operators_permission`, `stopping_ends_a_setup_promptly_and_one_camera_is_set_up_at_a_time`, `statuses_and_debug_output_never_carry_the_password` and others in that file; `discovery/setup/reolink.rs`; `discovery/setup/ezviz.rs`; `discovery/setup/crypto.rs` |
 | Snapshot address pinning; fetching the JPEG with Basic or Digest sign-in | A sample reply and a local web server | `cloud/snapshots.rs`: `snapshot_urls_are_pinned_to_the_camera`, `a_basic_challenge_is_answered_with_basic_credentials`, `a_digest_challenge_is_answered_for_the_same_path_and_query` |
 
 Test files are under [crates/nw-backend/src](../crates/nw-backend/src). The

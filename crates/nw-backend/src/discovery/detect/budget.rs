@@ -10,7 +10,10 @@
 //!
 //! What a check spent is remembered per camera address for
 //! [`REMEMBER_FOR`], so loading the streams again with the same password does
-//! not start from zero; another password starts a new budget.
+//! not start from zero; another password starts a new budget. Turning RTSP
+//! on with the camera's own local sign-in (`discovery::setup`) draws on the
+//! same budget, so a camera is never asked with a wrong password more than
+//! twice across ONVIF, RTSP and that sign-in.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -29,6 +32,9 @@ pub(crate) const REMEMBER_FOR: Duration = Duration::from_secs(10 * 60);
 pub(crate) enum Service {
     Onvif,
     Rtsp,
+    /// The camera's own local sign-in used to turn RTSP and ONVIF on
+    /// (a Reolink web API login, an EZVIZ port 8000 login).
+    Setup,
 }
 
 /// What a check (and the checks before it, within [`REMEMBER_FOR`]) sent.
@@ -37,32 +43,36 @@ pub(crate) struct Tally {
     /// Password-bearing requests not accepted, per service.
     pub onvif_sent: u32,
     pub rtsp_sent: u32,
+    pub setup_sent: u32,
     /// Of those, the ones the camera refused outright (401/403, or an ONVIF
     /// "not authorized"); the rest got no clear answer.
     pub onvif_refused: u32,
     pub rtsp_refused: u32,
+    pub setup_refused: u32,
     /// Sent by earlier checks of the same address and password.
     pub earlier: u32,
     /// A request that needed the password was not sent: the budget was spent.
     pub held_back: bool,
     pub onvif_accepted: bool,
     pub rtsp_accepted: bool,
+    pub setup_accepted: bool,
 }
 
 impl Tally {
     /// Password-bearing requests the camera did not accept.
     pub fn sent(&self) -> u32 {
-        self.onvif_sent + self.rtsp_sent
+        self.onvif_sent + self.rtsp_sent + self.setup_sent
     }
 
     pub fn refused(&self) -> u32 {
-        self.onvif_refused + self.rtsp_refused
+        self.onvif_refused + self.rtsp_refused + self.setup_refused
     }
 
     fn accepted(&self, service: Service) -> bool {
         match service {
             Service::Onvif => self.onvif_accepted,
             Service::Rtsp => self.rtsp_accepted,
+            Service::Setup => self.setup_accepted,
         }
     }
 }
@@ -91,6 +101,7 @@ impl AuthBudget {
             held_back: false,
             onvif_accepted: false,
             rtsp_accepted: false,
+            setup_accepted: false,
             ..t
         });
         Self {
@@ -133,6 +144,7 @@ impl AuthBudget {
             match service {
                 Service::Onvif => t.onvif_sent += 1,
                 Service::Rtsp => t.rtsp_sent += 1,
+                Service::Setup => t.setup_sent += 1,
             }
             Some(Spend {
                 service,
@@ -155,6 +167,11 @@ impl AuthBudget {
                 t.rtsp_sent = 0;
                 t.rtsp_refused = 0;
             }
+            Service::Setup => {
+                t.setup_accepted = true;
+                t.setup_sent = 0;
+                t.setup_refused = 0;
+            }
         });
     }
 
@@ -166,6 +183,7 @@ impl AuthBudget {
         self.with(|t| match spend.service {
             Service::Onvif => t.onvif_refused += 1,
             Service::Rtsp => t.rtsp_refused += 1,
+            Service::Setup => t.setup_refused += 1,
         });
     }
 
@@ -273,6 +291,9 @@ pub(crate) fn refused_message(tally: &Tally, max: u32) -> String {
     }
     if tally.rtsp_refused > 0 {
         over.push("over RTSP");
+    }
+    if tally.setup_refused > 0 {
+        over.push("at its local sign-in");
     }
     let first = if over.is_empty() {
         "The camera did not accept that username and password (it gave no clear answer after the password was sent)".to_owned()
@@ -405,5 +426,35 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("stops"), "{text}");
+    }
+
+    #[test]
+    fn the_local_sign_in_shares_the_budget_with_onvif_and_rtsp() {
+        // ONVIF refused once: turning RTSP on may send the password once more.
+        let budget = AuthBudget::new(2, None);
+        let onvif = budget.spend(Service::Onvif, 1).expect("onvif");
+        budget.refused(onvif);
+        let setup = budget.spend(Service::Setup, u32::MAX).expect("setup");
+        budget.refused(setup);
+        assert!(budget.is_spent(Service::Setup));
+        assert_eq!(budget.spend(Service::Setup, u32::MAX), None);
+        assert_eq!(budget.spend(Service::Rtsp, u32::MAX), None);
+        let tally = budget.tally();
+        assert_eq!((tally.sent(), tally.refused()), (2, 2));
+        let text = refused_message(&tally, 2);
+        assert!(
+            text.contains("over ONVIF and at its local sign-in"),
+            "{text}"
+        );
+        // A later check of the same address starts from what this one spent.
+        let next = AuthBudget::new(2, Some(tally));
+        assert_eq!(next.spend(Service::Setup, u32::MAX), None);
+        // Accepted: the local sign-in no longer counts, ONVIF still does.
+        let budget = AuthBudget::new(2, None);
+        let setup = budget.spend(Service::Setup, u32::MAX).expect("setup");
+        budget.accepted(setup);
+        assert!(budget.is_accepted(Service::Setup));
+        assert!(!budget.is_accepted(Service::Rtsp));
+        assert_eq!(budget.tally().sent(), 0);
     }
 }

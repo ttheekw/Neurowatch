@@ -7,6 +7,22 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Turn on a Reolink or EZVIZ camera's RTSP from Add Camera.** When **Load
+  Streams** finds no RTSP port on a Reolink or EZVIZ camera, one button signs
+  in to it on your network and turns on only its local RTSP (and, on Reolink,
+  ONVIF), after you confirm. Then the streams load by themselves. Wrong passwords count in the same two-try limit as the stream
+  checks, so the camera does not lock you out.
+- **See each step while Load Streams checks a camera**: reaching it,
+  identifying the maker, ONVIF, the RTSP port and stream addresses. A step
+  that fails says what to do next.
+- **Brand help in Add Camera.** Pick or detect the camera's maker to see which
+  password it uses (for example the EZVIZ verification code, or the Tapo
+  Camera Account), how to turn its RTSP on, and whether it is cloud-only.
+- **Audio and PTZ are shown for the main stream** after Load Streams.
+- **Fixed: a camera picked in Search Network without ONVIF** now has its
+  streams looked for at the usual RTSP addresses. ONVIF is also tried on port
+  2020 (TP-Link Tapo), and two more Hikvision and EZVIZ stream addresses are
+  tried.
 - **Fixed: the app froze for a moment with many cameras** at startup and
   whenever many cameras connected or disconnected together.
 - **Hide the label on each camera.** Settings → Video Wall → **Show time, codec

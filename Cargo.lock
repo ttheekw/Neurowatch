@@ -2395,6 +2395,7 @@ dependencies = [
  "base32",
  "base64 0.22.1",
  "bytes",
+ "crypto-bigint",
  "curve25519-dalek",
  "dirs",
  "ed25519-dalek",

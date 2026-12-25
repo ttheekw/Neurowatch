@@ -88,6 +88,10 @@ hmac               = "0.12"
 sha2               = "0.10"
 md-5               = "0.10"
 aes-gcm            = "0.10"
+# Turning RTSP on for an EZVIZ camera (src/discovery/setup/crypto.rs): the
+# one-use RSA-1024 key its port-8000 sign-in asks for. Already in the lock
+# file through the crates above; `zeroize` wipes the private key on drop.
+crypto-bigint      = { version = "0.5", default-features = false, features = ["zeroize"] }
 # Two-step sign-in for local accounts (src/accounts/two_step.rs): RFC 6238
 # codes (5.7 shares hmac 0.12 and sha1 0.10 with the crates above), the
 # base32 secret and recovery codes, the enrolment QR code drawn as SVG, and

@@ -727,6 +727,8 @@ fn the_grid_stream_is_suggested_even_when_sizes_are_unknown() {
         width: Some(w),
         height: Some(h),
         encoding: None,
+        audio_codec: None,
+        audio_sample_rate: None,
     };
     let streams = numbered(vec![
         (sized(640, 360), "rtsp://cam/sub".into()),

@@ -115,6 +115,7 @@ mod tests {
                 width: size.map(|s| s.0),
                 height: size.map(|s| s.1),
                 has_video: true,
+                ..SdpInfo::default()
             },
         }
     }

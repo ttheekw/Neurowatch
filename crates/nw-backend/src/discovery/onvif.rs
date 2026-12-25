@@ -22,8 +22,9 @@ pub const WS_DISCOVERY_PORT: u16 = 3702;
 pub const WS_DISCOVERY_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 
 /// Device-service paths and ports tried when only an address is known.
+/// 2020 is where TP-Link Tapo cameras answer ONVIF.
 const DEVICE_PATHS: &[&str] = &["/onvif/device_service", "/onvif/device"];
-pub(crate) const FALLBACK_PORTS: &[u16] = &[80, 8080, 8899, 8000, 5000];
+pub(crate) const FALLBACK_PORTS: &[u16] = &[80, 8080, 8899, 8000, 5000, 2020];
 /// Hikvision's SDK port; an operator who types it means a Hikvision camera.
 pub const HIKVISION_SDK_PORT: u16 = 8000;
 
@@ -841,6 +842,48 @@ pub struct MediaProfile {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub encoding: Option<String>,
+    /// The sound the stream carries, when the camera says (`G.711`, `AAC`…).
+    pub audio_codec: Option<String>,
+    /// Its sample rate in Hz, when known.
+    pub audio_sample_rate: Option<u32>,
+}
+
+/// The name shown for an ONVIF audio encoding (`G711`, `G726`, `AAC`).
+fn audio_name(encoding: &str) -> String {
+    match encoding.trim().to_ascii_uppercase().as_str() {
+        "G711" => "G.711".into(),
+        "G726" => "G.726".into(),
+        "AAC" | "MP4A-LATM" | "MPEG4-GENERIC" => "AAC".into(),
+        other => bounded(other, 16),
+    }
+}
+
+/// An ONVIF `SampleRate` (kHz) or a camera's own Hz value, in Hz.
+fn sample_rate_hz(text: &str) -> Option<u32> {
+    let value: u32 = text.trim().parse().ok()?;
+    let hz = if value < 1000 {
+        value.checked_mul(1000)?
+    } else {
+        value
+    };
+    (1000..=384_000).contains(&hz).then_some(hz)
+}
+
+/// Whether any profile of a `GetProfiles` reply carries a PTZ configuration
+/// (the camera can pan, tilt or zoom over ONVIF). Read from the reply the
+/// streams come from, so no request is added.
+pub fn profiles_have_ptz(reply: &str) -> bool {
+    let Ok(doc) = roxmltree::Document::parse(reply) else {
+        return false;
+    };
+    doc.descendants()
+        .filter(|n| n.is_element() && local(n) == "Profiles")
+        .take(32)
+        .any(|profile| {
+            profile
+                .children()
+                .any(|n| n.is_element() && local(&n) == "PTZConfiguration")
+        })
 }
 
 pub fn parse_profiles(reply: &str) -> Result<Vec<MediaProfile>, OnvifError> {
@@ -859,6 +902,13 @@ pub fn parse_profiles(reply: &str) -> Result<Vec<MediaProfile>, OnvifError> {
                     .and_then(|t| t.parse::<u32>().ok())
                     .filter(|n| *n > 0)
             };
+            let audio = profile
+                .descendants()
+                .find(|n| n.is_element() && local(n) == "AudioEncoderConfiguration");
+            let audio_codec = audio
+                .and_then(|a| text_of(a, "Encoding"))
+                .filter(|e| !e.trim().is_empty())
+                .map(|e| audio_name(&e));
             Some(MediaProfile {
                 name: text_of(profile, "Name")
                     .map(|n| bounded(&n, 64))
@@ -866,6 +916,12 @@ pub fn parse_profiles(reply: &str) -> Result<Vec<MediaProfile>, OnvifError> {
                 width: number("Width"),
                 height: number("Height"),
                 encoding: text_of(video, "Encoding").map(|e| bounded(&e, 16)),
+                audio_sample_rate: audio_codec
+                    .as_ref()
+                    .and(audio)
+                    .and_then(|a| text_of(a, "SampleRate"))
+                    .and_then(|r| sample_rate_hz(&r)),
+                audio_codec,
                 token,
             })
         })
@@ -922,6 +978,8 @@ pub fn hikvision_profiles(device: Ipv4Addr) -> Vec<(MediaProfile, String)> {
                     width: None,
                     height: None,
                     encoding: None,
+                    audio_codec: None,
+                    audio_sample_rate: None,
                 },
                 format!("rtsp://{device}:554/Streaming/Channels/{channel}"),
             )
@@ -942,6 +1000,8 @@ pub fn dahua_profiles(device: Ipv4Addr) -> Vec<(MediaProfile, String)> {
                     width: None,
                     height: None,
                     encoding: None,
+                    audio_codec: None,
+                    audio_sample_rate: None,
                 },
                 format!("rtsp://{device}:554/cam/realmonitor?channel=1&subtype={subtype}"),
             )
@@ -1095,6 +1155,7 @@ mod tests {
             (Some(2560), Some(1440))
         );
         assert_eq!(profiles[1].encoding.as_deref(), Some("H265"));
+        assert_eq!(profiles[0].audio_codec, None);
         assert!(parse_profiles("<Envelope/>").is_err());
         let time = parse_device_time(
             "<E><UTCDateTime><Time><Hour>9</Hour><Minute>5</Minute><Second>7</Second></Time><Date><Year>2026</Year><Month>10</Month><Day>2</Day></Date></UTCDateTime></E>",
@@ -1108,8 +1169,45 @@ mod tests {
         let urls = device_url_candidates(DEVICE, Some(8899));
         assert_eq!(urls[0], "http://10.0.10.23:8899/onvif/device_service");
         assert!(urls.contains(&"http://10.0.10.23/onvif/device_service".to_owned()));
-        // 8899 first, then the four other usual ports; two paths each.
-        assert_eq!(urls.len(), 10);
+        // 8899 first, then the five other usual ports (Tapo's 2020 last);
+        // two paths each.
+        assert_eq!(urls.len(), 12);
+        assert_eq!(
+            urls.last().map(String::as_str),
+            Some("http://10.0.10.23:2020/onvif/device")
+        );
+    }
+
+    #[test]
+    fn profiles_give_their_audio_and_whether_the_camera_has_ptz() {
+        let reply = r#"<Envelope><Body><GetProfilesResponse>
+<Profiles token="P1"><Name>main</Name><VideoEncoderConfiguration><Encoding>H264</Encoding></VideoEncoderConfiguration><AudioEncoderConfiguration><Encoding>AAC</Encoding><SampleRate>16</SampleRate></AudioEncoderConfiguration><PTZConfiguration token="ptz0"><NodeToken>n</NodeToken></PTZConfiguration></Profiles>
+<Profiles token="P2"><Name>sub</Name><VideoEncoderConfiguration><Encoding>H264</Encoding></VideoEncoderConfiguration><AudioEncoderConfiguration><Encoding>G711</Encoding><SampleRate>8000</SampleRate></AudioEncoderConfiguration></Profiles>
+<Profiles token="P3"><Name>third</Name><AudioEncoderConfiguration><Encoding></Encoding><SampleRate>16</SampleRate></AudioEncoderConfiguration></Profiles>
+</GetProfilesResponse></Body></Envelope>"#;
+        let profiles = parse_profiles(reply).expect("profiles");
+        assert_eq!(profiles[0].audio_codec.as_deref(), Some("AAC"));
+        assert_eq!(profiles[0].audio_sample_rate, Some(16_000));
+        assert_eq!(profiles[1].audio_codec.as_deref(), Some("G.711"));
+        assert_eq!(profiles[1].audio_sample_rate, Some(8_000));
+        // An empty encoding is no audio, and no rate without a codec.
+        assert_eq!(
+            (
+                profiles[2].audio_codec.as_ref(),
+                profiles[2].audio_sample_rate
+            ),
+            (None, None)
+        );
+        assert!(profiles_have_ptz(reply));
+        let without = reply.replace(
+            r#"<PTZConfiguration token="ptz0"><NodeToken>n</NodeToken></PTZConfiguration>"#,
+            "",
+        );
+        assert!(!profiles_have_ptz(&without));
+        assert!(!profiles_have_ptz("not xml"));
+        assert_eq!(sample_rate_hz("44100"), Some(44_100));
+        assert_eq!(sample_rate_hz("0"), None);
+        assert_eq!(sample_rate_hz("x"), None);
     }
 
     #[test]

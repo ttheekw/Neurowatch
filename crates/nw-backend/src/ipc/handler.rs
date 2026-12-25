@@ -396,6 +396,7 @@ impl RpcHandler {
             "camera.set_positions" => self.camera_set_positions(params).await,
             "stats.get_performance" => self.stats_get_performance().await,
             m if m.starts_with("camera.discovery.") => self.discovery_dispatch(m, params).await,
+            m if m.starts_with("camera.setup.") => self.setup_dispatch(m, params).await,
             m if m.starts_with("ptz.") => {
                 async {
                     let id = params
@@ -1740,6 +1741,69 @@ impl RpcHandler {
     }
 }
 
+/// `camera.setup.*`: turn a camera's local RTSP (and ONVIF) on with its own
+/// sign-in (Reolink, EZVIZ), after the operator confirmed it in the Add
+/// Camera dialog. A background job like `camera.discovery.detect`: `start`
+/// returns at once, `status` is polled, `cancel` stops it.
+///
+/// Desktop only: not under `camera.discovery.` (which the web portal may
+/// call), so neither the portal nor an assistant relays it, and a request
+/// marked as the portal's is refused here too. An administrator's (the rule
+/// for unlisted methods). `start` needs `confirmed: true`: nothing on a
+/// camera is changed without the operator's say-so.
+impl RpcHandler {
+    async fn setup_dispatch(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        if params.at("_portal").as_bool().unwrap_or(false) {
+            return Err(RpcError::invalid_params(
+                "Turning a camera's RTSP on is only possible from the desktop app.",
+            ));
+        }
+        let required = |key: &str| {
+            params[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| RpcError::invalid_params(format!("Missing '{key}'")))
+        };
+        let failed = |e: discovery::DiscoveryError| RpcError::invalid_params(e.0);
+        match method {
+            "camera.setup.start" => {
+                if params.at("confirmed").as_bool() != Some(true) {
+                    return Err(RpcError::invalid_params(
+                        "Turning RTSP on changes the camera's settings: confirm it first.",
+                    ));
+                }
+                let kind = discovery::setup::SetupKind::from_id(required("brand")?)
+                    .ok_or_else(|| RpcError::invalid_params("brand must be reolink or ezviz"))?;
+                let address = required("address")?;
+                let credentials = self.device_login(params, address, false).await?;
+                let request = discovery::setup::SetupRequest {
+                    address: address.to_owned(),
+                    kind,
+                    credentials,
+                    allow_http: params.at("allow_password_text").as_bool() == Some(true),
+                };
+                let status = self.discovery.setup_start(request).await.map_err(failed)?;
+                to_value(&status)
+            }
+            "camera.setup.status" => {
+                let status = self
+                    .discovery
+                    .setup_status(required("setup_id")?)
+                    .map_err(failed)?;
+                to_value(&status)
+            }
+            "camera.setup.cancel" => {
+                self.discovery
+                    .setup_cancel(required("setup_id")?)
+                    .map_err(failed)?;
+                Ok(json!({ "cancelled": true }))
+            }
+            _ => Err(RpcError::method_not_found()),
+        }
+    }
+}
+
 /// An optional `port` parameter: absent or null, else 1 to 65535.
 fn optional_port(params: &Value) -> Result<Option<u16>, RpcError> {
     match params.get("port") {
@@ -2914,6 +2978,93 @@ mod tests {
             ] {
                 assert!(!text.contains(&secret), "{text}");
             }
+        }
+    }
+
+    /// Turning a camera's RTSP on changes its settings: it needs an explicit
+    /// confirmation, a known brand and a user name, is refused from the web
+    /// portal, and is for administrators (the unlisted-method rule).
+    #[tokio::test]
+    async fn setup_needs_confirmation_and_stays_on_the_desktop() {
+        use crate::accounts::{access::required_role, Role};
+        use base64::Engine as _;
+        let (state, handler, cfg_path) = detect_handler("setup-ipc", AppConfig::default(), vec![]);
+        let password_b64 = base64::engine::general_purpose::STANDARD.encode("S3cr3t-pw!");
+        let base = json!({
+            "address": "127.0.0.1", "brand": "reolink", "username": "admin",
+            "password_b64": password_b64,
+        });
+        let with = |extra: Value| {
+            let mut params = base.clone();
+            for (key, value) in extra.as_object().cloned().unwrap_or_default() {
+                params[key] = value;
+            }
+            params
+        };
+        let unconfirmed = dispatch(&handler, "camera.setup.start", base.clone()).await;
+        let portal = dispatch(
+            &handler,
+            "camera.setup.start",
+            with(json!({"confirmed": true, "_portal": true})),
+        )
+        .await;
+        let unknown = dispatch(
+            &handler,
+            "camera.setup.start",
+            with(json!({"confirmed": true, "brand": "acme"})),
+        )
+        .await;
+        let started = dispatch(
+            &handler,
+            "camera.setup.start",
+            with(json!({"confirmed": true})),
+        )
+        .await;
+        let setup_id = started["result"]["setup_id"].as_str().unwrap().to_owned();
+        let status = dispatch(
+            &handler,
+            "camera.setup.status",
+            json!({"setup_id": setup_id}),
+        )
+        .await;
+        let cancelled = dispatch(
+            &handler,
+            "camera.setup.cancel",
+            json!({"setup_id": setup_id}),
+        )
+        .await;
+        let missing = dispatch(&handler, "camera.setup.status", json!({})).await;
+        teardown(&state, &cfg_path).await;
+
+        assert!(unconfirmed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("confirm"));
+        assert!(portal["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("desktop"));
+        assert_eq!(
+            unknown["error"]["message"],
+            "brand must be reolink or ezviz"
+        );
+        assert_eq!(started["result"]["brand"], "reolink", "{started}");
+        assert_eq!(status["result"]["setup_id"], setup_id.as_str(), "{status}");
+        assert_eq!(cancelled["result"]["cancelled"], true);
+        assert_eq!(missing["error"]["message"], "Missing 'setup_id'");
+        for reply in [&unconfirmed, &portal, &unknown, &started, &status] {
+            let text = reply.to_string();
+            assert!(
+                !text.contains("S3cr3t-pw!") && !text.contains(&password_b64),
+                "{text}"
+            );
+        }
+        for method in [
+            "camera.setup.start",
+            "camera.setup.status",
+            "camera.setup.cancel",
+        ] {
+            assert_eq!(required_role(method), Role::Admin, "{method}");
         }
     }
 

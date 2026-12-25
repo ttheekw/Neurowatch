@@ -49,7 +49,7 @@ from PySide6.QtWidgets import (
 from neurowatch.dialogs.confirm import confirm_action
 from neurowatch.ipc.auth import may
 from neurowatch.ipc.sync_client import BackendOfflineError, IpcError, SyncIpcClient
-from neurowatch.models import bulk_add, watermark
+from neurowatch.models import bulk_add, camera_brands, watermark
 from neurowatch.models.camera import (
     CameraConfig,
     CameraRecordingConfig,
@@ -66,15 +66,21 @@ from neurowatch.models.certificate import (
     is_rtsps,
 )
 from neurowatch.models.discovery import (
+    AUTO_ENABLE_OUTCOMES,
+    AutoEnableOffer,
     Candidate,
     DetectStatus,
     RangeSuggestion,
+    SetupStatus,
     StreamChoice,
     check_range,
     detect_outcome_text,
     discovered_streams,
+    media_summary,
+    onvif_failure_may_fall_back,
     parse_range,
     range_suggestions,
+    setup_outcome_text,
     widen_to_network,
 )
 from neurowatch.models.motion import (
@@ -98,6 +104,7 @@ from neurowatch.utils.screens import screen_of
 from neurowatch.utils.threads import Worker, retire
 from neurowatch.widgets.privacy_mask_editor import PrivacyMaskEditor
 from neurowatch.widgets.recording_policy import RecordingPolicyEditor
+from neurowatch.widgets.setup_progress import SetupProgress
 from neurowatch.widgets.window_chrome import (
     card_overlay,
     chrome_size_hint,
@@ -321,17 +328,74 @@ class _StreamsWorker(Worker):
             self.done.emit(e)
 
 
-class _DetectWorker(Worker):
-    """Finds a typed-in camera's streams (``camera.discovery.detect``): ONVIF
-    first, else the usual RTSP stream addresses. Polls until it ends or is
-    stopped; the password goes only into the start request."""
+class _PolledJobWorker(Worker):
+    """Starts a background job in the recorder and polls it until it ends or
+    is stopped (a stop sends one cancel, then waits a few polls for the
+    recorder to end it). Never blocks the UI thread."""
 
-    progress = Signal(object)  # camera.discovery.detect_status dict
+    progress = Signal(object)  # status dict
     done = Signal(object)  # final status dict, or Exception
 
     POLL_MS = 400
     #: After a stop, how many more polls wait for the backend to end it.
     STOP_POLLS = 20
+    START = ""
+    STATUS = ""
+    CANCEL = ""
+    ID_KEY = ""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._endpoint: str | None = None
+        self._stopping = False
+
+    def stop(self) -> None:
+        self._stopping = True
+
+    def _start_params(self) -> dict:
+        raise NotImplementedError
+
+    def run(self) -> None:
+        try:
+            client = SyncIpcClient(endpoint=self._endpoint)
+            status = client.call(self.START, self._start_params())
+            self.progress.emit(status)
+            job_id = str(status[self.ID_KEY])
+            cancel_sent = False
+            polls_after_stop = 0
+            while status.get("status") == "running":
+                for _ in range(self.POLL_MS // 100):
+                    if self._stopping:
+                        break
+                    self.msleep(100)
+                if self._stopping:
+                    if not cancel_sent:
+                        cancel_sent = True
+                        try:
+                            client.call(self.CANCEL, {self.ID_KEY: job_id}, timeout=2.0)
+                        except Exception as e:  # the backend ends it by itself anyway
+                            logger.debug("%s failed: %s", self.CANCEL, e)
+                    else:
+                        self.msleep(100)
+                    polls_after_stop += 1
+                    if polls_after_stop > self.STOP_POLLS:
+                        break
+                status = client.call(self.STATUS, {self.ID_KEY: job_id})
+                self.progress.emit(status)
+            self.done.emit(status)
+        except Exception as e:
+            self.done.emit(e)
+
+
+class _DetectWorker(_PolledJobWorker):
+    """Finds a typed-in camera's streams (``camera.discovery.detect``): ONVIF
+    first, else the usual RTSP stream addresses. Polls until it ends or is
+    stopped; the password goes only into the start request."""
+
+    START = "camera.discovery.detect"
+    STATUS = "camera.discovery.detect_status"
+    CANCEL = "camera.discovery.detect_cancel"
+    ID_KEY = "detect_id"
 
     def __init__(
         self,
@@ -352,10 +416,6 @@ class _DetectWorker(Worker):
         self._allow_password_text = allow_password_text
         # As in ``_StreamsWorker``: the saved login, used by the recorder.
         self._camera_id = camera_id
-        self._stopping = False
-
-    def stop(self) -> None:
-        self._stopping = True
 
     def _start_params(self) -> dict:
         params: dict = {"address": self._host}
@@ -372,40 +432,49 @@ class _DetectWorker(Worker):
         self._password = ""
         return params
 
-    def run(self) -> None:
-        try:
-            client = SyncIpcClient(endpoint=self._endpoint)
-            status = client.call("camera.discovery.detect", self._start_params())
-            self.progress.emit(status)
-            detect_id = str(status["detect_id"])
-            cancel_sent = False
-            polls_after_stop = 0
-            while status.get("status") == "running":
-                for _ in range(self.POLL_MS // 100):
-                    if self._stopping:
-                        break
-                    self.msleep(100)
-                if self._stopping:
-                    if not cancel_sent:
-                        cancel_sent = True
-                        try:
-                            client.call(
-                                "camera.discovery.detect_cancel",
-                                {"detect_id": detect_id},
-                                timeout=2.0,
-                            )
-                        except Exception as e:  # the backend ends it by itself anyway
-                            logger.debug("Camera detection cancel failed: %s", e)
-                    else:
-                        self.msleep(100)
-                    polls_after_stop += 1
-                    if polls_after_stop > self.STOP_POLLS:
-                        break
-                status = client.call("camera.discovery.detect_status", {"detect_id": detect_id})
-                self.progress.emit(status)
-            self.done.emit(status)
-        except Exception as e:
-            self.done.emit(e)
+
+class _SetupWorker(_PolledJobWorker):
+    """Turns a Reolink or EZVIZ camera's local RTSP (and ONVIF) on
+    (``camera.setup.*``), only after the operator confirmed it. Polls until it
+    ends or is stopped; the password goes only into the start request."""
+
+    START = "camera.setup.start"
+    STATUS = "camera.setup.status"
+    CANCEL = "camera.setup.cancel"
+    ID_KEY = "setup_id"
+
+    def __init__(
+        self,
+        endpoint: str | None,
+        host: str,
+        brand: str,
+        username: str,
+        password: str,
+        allow_password_text: bool = False,
+        camera_id: str | None = None,
+    ) -> None:
+        super().__init__()
+        self._endpoint = endpoint
+        self._host = host
+        self._brand = brand
+        self._username = username
+        self._password = password
+        self._allow_password_text = allow_password_text
+        self._camera_id = camera_id
+
+    def _start_params(self) -> dict:
+        params: dict = {"address": self._host, "brand": self._brand, "confirmed": True}
+        if self._username:
+            params["username"] = self._username
+            params["password_b64"] = _password_b64(self._password)
+        if self._allow_password_text:
+            # Reolink: sign in over plain HTTP when its HTTPS port is closed.
+            params["allow_password_text"] = True
+        if self._camera_id and not self._password:
+            params["camera_id"] = self._camera_id
+        # Not kept once sent.
+        self._password = ""
+        return params
 
 
 class _BatchWorker(Worker):
@@ -688,6 +757,18 @@ class AddEditCameraDialog(QDialog):
         # ONVIF device service that accepted the password, or None, and
         # whether ONVIF refused the password).
         self._detected: tuple[str, str | None, bool] | None = None
+        # Turning a Reolink or EZVIZ camera's RTSP on, after a confirmation.
+        self._setup_worker: _SetupWorker | None = None
+        # What a stream check offered to turn on, if anything.
+        self._auto_enable_offer: AutoEnableOffer | None = None
+        # The maker the recorder identified (or a search result named).
+        self._detected_brand: str | None = None
+        # A search result loaded over ONVIF: (host, port) to check at the
+        # usual RTSP addresses if ONVIF does not answer.
+        self._pick_fallback: tuple[str, int] | None = None
+        # Whether the streams listed were just read from the camera (their
+        # audio and PTZ are then known).
+        self._media_known = False
         self._scan_worker: _ScanWorker | None = None
         self._interfaces_worker: _RpcWorker | None = None
         # The USB cameras on this computer, asked for by "USB camera…".
@@ -1562,6 +1643,11 @@ class AddEditCameraDialog(QDialog):
         self._candidate = candidate
         self._search_pick = candidate
         self._show_stream_choices([], None, None)
+        self._clear_guidance()
+        found = camera_brands.guide_for_name(
+            f"{candidate.manufacturer or ''} {candidate.model or ''}"
+        )
+        self._set_detected_brand(found.brand_id if found else None)
         self._s_host.setText(candidate.address)
         if candidate.title != "ONVIF device":
             self._name.setText(candidate.title)
@@ -2068,9 +2154,44 @@ class AddEditCameraDialog(QDialog):
         address_layout.addWidget(self._discover_btn)
         form.addRow("Address:", address_row)
 
+        self._brand_combo = QComboBox()
+        self._brand_combo.addItem("Identify automatically", "")
+        for brand_id, label in camera_brands.choices():
+            self._brand_combo.addItem(label, brand_id)
+        self._brand_combo.setToolTip(
+            "Optional: the camera's maker, for the right password hint and set-up steps"
+        )
+        self._brand_combo.currentIndexChanged.connect(self._sync_brand_hint)
+        form.addRow("Brand:", self._brand_combo)
+        self._brand_hint = QLabel()
+        self._brand_hint.setWordWrap(True)
+        self._brand_hint.setTextFormat(Qt.TextFormat.PlainText)
+        self._brand_hint.setVisible(False)
+        form.addRow("", self._brand_hint)
+
         self._discover_status = QLabel()
         self._discover_status.setWordWrap(True)
         form.addRow("", self._discover_status)
+        self._setup_progress = SetupProgress()
+        form.addRow("", self._setup_progress)
+        auto_row = QWidget()
+        auto_layout = QHBoxLayout(auto_row)
+        auto_layout.setContentsMargins(0, 0, 0, 0)
+        self._auto_enable_btn = QPushButton()
+        set_button_variant(self._auto_enable_btn, "primary")
+        self._auto_enable_btn.clicked.connect(self._on_auto_enable)
+        auto_layout.addWidget(self._auto_enable_btn)
+        auto_layout.addStretch(1)
+        self._auto_enable_row = auto_row
+        auto_row.setVisible(False)
+        form.addRow("", auto_row)
+        self._next_steps = QLabel()
+        self._next_steps.setWordWrap(True)
+        self._next_steps.setTextFormat(Qt.TextFormat.PlainText)
+        self._next_steps.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        set_label_role(self._next_steps, "hint")
+        self._next_steps.setVisible(False)
+        form.addRow("", self._next_steps)
 
         self._s_main_combo = QComboBox()
         self._s_main_combo.setToolTip(
@@ -2088,6 +2209,11 @@ class AddEditCameraDialog(QDialog):
         form.addRow("Grid stream:", self._s_sub_combo)
         self._s_sub_url = self._stream_url_label()
         form.addRow("", self._s_sub_url)
+        self._media_info = self._stream_url_label()
+        self._media_info.setToolTip(
+            "The main stream's audio, and whether the camera can pan and tilt"
+        )
+        form.addRow("", self._media_info)
         self._s_main_combo.currentIndexChanged.connect(self._sync_stream_urls)
         self._s_sub_combo.currentIndexChanged.connect(self._sync_stream_urls)
 
@@ -2111,12 +2237,20 @@ class AddEditCameraDialog(QDialog):
             url = _split_credentials(stream.url or "")[0] if stream else ""
             label.setText(url)
             label.setVisible(bool(url))
+        media = ""
+        if self._media_known and main is not None:
+            ptz = self._candidate.ptz_supported if self._candidate else None
+            media = media_summary(main, ptz)
+        self._media_info.setText(media)
+        self._media_info.setVisible(bool(media))
 
     def _show_stream_choices(
         self, choices: list[StreamChoice], main_url: str | None, sub_url: str | None
     ) -> None:
         """Fill the stream lists; preselect the streams with these URLs."""
         self._discovered = list(choices)
+        if not choices:
+            self._media_known = False
         self._s_main_combo.clear()
         self._s_sub_combo.clear()
         if not choices:
@@ -2719,6 +2853,8 @@ class AddEditCameraDialog(QDialog):
     # ------------------------------------------------------------------
 
     def _on_discover(self) -> None:
+        if self._setup_worker is not None:
+            return  # Load Streams runs again by itself once RTSP is on
         if self._detect_worker is not None:
             # The button reads Stop while a typed address is being checked.
             self._detect_worker.stop()
@@ -2738,14 +2874,17 @@ class AddEditCameraDialog(QDialog):
             sub_before.url if sub_before else None,
         )
         self._show_stream_choices([], None, None)
+        self._clear_guidance()
 
         port = self._s_port.value()
-        # A device from a search is asked by its result id over ONVIF; a
-        # typed address is checked over ONVIF, then at the usual RTSP
-        # stream addresses.
+        # A device from a search is asked by its result id over ONVIF (and,
+        # if ONVIF does not answer, checked at the usual RTSP stream
+        # addresses); a typed address is checked over ONVIF, then at the
+        # usual RTSP stream addresses.
         self._detected = None
         pick = self._search_pick
         if pick is not None and pick.address == host:
+            self._pick_fallback = (host, port)
             self._load_onvif_streams(host, port, pick.candidate_id)
             return
         self._start_detect(host, port)
@@ -2808,6 +2947,10 @@ class AddEditCameraDialog(QDialog):
         if not isinstance(result, dict):
             return
         status = DetectStatus.from_dict(result)
+        if self._detect_worker is not None:
+            self._setup_progress.set_steps(status.steps)
+            if status.brand_id:
+                self._set_detected_brand(status.brand_id)
         if status.running and status.message and self._detect_worker is not None:
             if self._discover_status.text() != "Stopping…":
                 set_status_tone(self._discover_status, "info")
@@ -2834,6 +2977,9 @@ class AddEditCameraDialog(QDialog):
         logger.info(
             "Camera detection finished: outcome=%s, method=%s", status.outcome, status.method
         )
+        self._setup_progress.set_steps(status.steps)
+        if status.brand_id:
+            self._set_detected_brand(status.brand_id)
         found = [c for c in status.streams if c.url]
         if status.outcome != "found" or not found:
             if status.onvif_rejected:
@@ -2843,6 +2989,9 @@ class AddEditCameraDialog(QDialog):
             set_status_tone(self._discover_status, tone)
             self._discover_status.setText(text)
             self._restore_saved_choices()
+            if status.outcome != "cancelled":
+                self._offer_auto_enable(status)
+                self._show_next_steps(status.outcome)
             return
         if status.candidate is not None:
             self._detected = (
@@ -2886,9 +3035,19 @@ class AddEditCameraDialog(QDialog):
             set_status_tone(self._discover_status, "error")
             self._discover_status.setText("Backend offline — cannot reach cameras.")
             return
+        fallback, self._pick_fallback = self._pick_fallback, None
         if isinstance(result, Exception) or not isinstance(result, dict):
             message = result.message if isinstance(result, IpcError) else str(result)
             logger.warning("ONVIF discovery failed: %s", message)
+            if (
+                fallback is not None
+                and fallback[0] == self._s_host.text().strip()
+                and onvif_failure_may_fall_back(message)
+            ):
+                # A search result whose ONVIF does not answer may still
+                # stream at the usual RTSP addresses.
+                self._start_detect(*fallback)
+                return
             set_status_tone(self._discover_status, "error")
             self._discover_status.setText(
                 f"The camera's streams could not be read: {message}. "
@@ -2914,6 +3073,7 @@ class AddEditCameraDialog(QDialog):
             return
 
         logger.info("ONVIF discovery found %d stream(s)", len(choices))
+        self._media_known = True
         # Highest resolution first, so Stream 1 is the main stream as on most NVRs.
         self._discovered = sorted(choices, key=lambda c: -c.pixels)
         candidate = self._candidate
@@ -2943,6 +3103,208 @@ class AddEditCameraDialog(QDialog):
                 sub_url = urls[-1]
         self._show_stream_choices(self._discovered, main_url, sub_url)
 
+    # ------------------------------------------------------------------
+    # Brand help and turning RTSP on
+    # ------------------------------------------------------------------
+
+    def _active_guide(self) -> camera_brands.BrandGuide | None:
+        """The maker picked by hand, else the one identified."""
+        picked = self._brand_combo.currentData()
+        return camera_brands.guide(picked or self._detected_brand)
+
+    def _set_detected_brand(self, brand_id: str | None) -> None:
+        if brand_id != self._detected_brand:
+            self._detected_brand = brand_id
+            self._sync_brand_hint()
+
+    def _sync_brand_hint(self, _index: int = 0) -> None:
+        guide = self._active_guide()
+        if guide is None:
+            self._brand_hint.setText("")
+            self._brand_hint.setVisible(False)
+            return
+        lines = []
+        if not self._brand_combo.currentData():
+            lines.append(f"Identified as {guide.label}.")
+        if guide.summary:
+            lines.append(f"{guide.summary}.")
+        if guide.notice:
+            lines.append(guide.notice)
+        self._brand_hint.setText(" ".join(lines))
+        # Cloud-only makers are said up front, as a warning.
+        set_status_tone(self._brand_hint, "warning" if guide.tier == 3 else "muted")
+        self._brand_hint.setVisible(True)
+
+    def _clear_guidance(self) -> None:
+        """A new check: no steps, offer or next steps from the last one."""
+        self._setup_progress.clear()
+        self._auto_enable_offer = None
+        self._auto_enable_row.setVisible(False)
+        self._next_steps.setText("")
+        self._next_steps.setVisible(False)
+        self._pick_fallback = None
+
+    def _show_next_steps(self, outcome: str | None) -> None:
+        tips = camera_brands.troubleshooting_for(self._active_guide(), outcome)
+        self._next_steps.setText("\n".join(f"• {tip}" for tip in tips))
+        self._next_steps.setVisible(bool(tips))
+
+    def _offer_auto_enable(self, status: DetectStatus) -> None:
+        """After no RTSP port answered: offer to turn a Reolink or EZVIZ
+        camera's RTSP on (the operator confirms before anything changes)."""
+        if status.outcome not in AUTO_ENABLE_OUTCOMES:
+            return
+        offer = status.auto_enable
+        guide = self._active_guide()
+        if offer is None and guide is not None and guide.auto_enable:
+            # Picked by hand: the recorder checks it is that maker before
+            # it sends the password.
+            offer = AutoEnableOffer(brand=guide.brand_id, label=guide.label)
+        if offer is None:
+            return
+        self._auto_enable_offer = offer
+        self._auto_enable_btn.setText(self._auto_enable_text(offer))
+        self._auto_enable_btn.setToolTip(
+            "Signs in to the camera on this network and turns on only its local "
+            "streaming switches, after you confirm"
+        )
+        self._auto_enable_btn.setEnabled(True)
+        self._auto_enable_row.setVisible(True)
+
+    @staticmethod
+    def _auto_enable_text(offer: AutoEnableOffer) -> str:
+        what = "RTSP/ONVIF" if offer.brand == "reolink" else "RTSP"
+        return f"Enable {what} on this {offer.label} camera"
+
+    @staticmethod
+    def _auto_enable_question(offer: AutoEnableOffer, host: str) -> str:
+        if offer.brand == "reolink":
+            return (
+                f"This will sign in to your Reolink camera at {host} and turn on its local "
+                "RTSP and ONVIF ports. Other camera settings will not be changed."
+            )
+        return (
+            f"This will sign in to your EZVIZ camera at {host} (port 8000) and turn on its "
+            "local RTSP service. Other camera settings will not be changed."
+        )
+
+    def _on_auto_enable(self) -> None:
+        if self._setup_worker is not None:
+            # The button reads Stop while the camera is being set up.
+            self._setup_worker.stop()
+            self._auto_enable_btn.setEnabled(False)
+            set_status_tone(self._discover_status, "muted")
+            self._discover_status.setText("Stopping…")
+            return
+        offer = self._auto_enable_offer
+        host = self._s_host.text().strip()
+        if offer is None or not host or self._detect_worker is not None:
+            return
+        user, password = self._onvif_credentials()
+        camera_id = self._saved_camera_id()
+        if not user and not camera_id:
+            guide = camera_brands.guide(offer.brand)
+            set_status_tone(self._discover_status, "warning")
+            self._discover_status.setText(
+                "Enter the camera's username and password first"
+                + (f" ({guide.summary})." if guide and guide.summary else ".")
+            )
+            self._user.setFocus()
+            return
+        if not confirm_action(
+            self,
+            f"Turn on {offer.label} streaming",
+            self._auto_enable_question(offer, host),
+            confirm_text="Turn On",
+            informative_text=(
+                "NeuroWatch sends the password at most twice, counted with the stream "
+                "checks, so the camera does not lock the account."
+            ),
+        ):
+            return
+        logger.info("Camera RTSP setup started: host=%s, brand=%s", host, offer.brand)
+        self._setup_progress.clear()
+        self._next_steps.setVisible(False)
+        set_status_tone(self._discover_status, "info")
+        self._discover_status.setText(f"Turning on the {offer.label} camera's streaming…")
+        worker = _SetupWorker(
+            self._endpoint,
+            host,
+            offer.brand,
+            user,
+            password,
+            self._allow_password_text.isChecked(),
+            camera_id,
+        )
+        worker.progress.connect(self._on_setup_progress)
+        worker.done.connect(self._on_setup_done)
+        worker.finished.connect(worker.deleteLater)
+        self._setup_worker = worker
+        self._discover_btn.setEnabled(False)
+        self._auto_enable_btn.setText("Stop")
+        worker.start()
+
+    def _on_setup_progress(self, result: object) -> None:
+        if not isinstance(result, dict) or self._setup_worker is None:
+            return
+        status = SetupStatus.from_dict(result)
+        self._setup_progress.set_steps(status.steps)
+        if status.running and status.message and self._discover_status.text() != "Stopping…":
+            set_status_tone(self._discover_status, "info")
+            self._discover_status.setText(status.message)
+
+    def _end_setup(self) -> None:
+        self._setup_worker = None
+        self._discover_btn.setEnabled(True)
+        offer = self._auto_enable_offer
+        self._auto_enable_btn.setEnabled(True)
+        if offer is not None:
+            self._auto_enable_btn.setText(self._auto_enable_text(offer))
+
+    def _on_setup_done(self, result: object) -> None:
+        self._end_setup()
+        if isinstance(result, BackendOfflineError):
+            set_status_tone(self._discover_status, "error")
+            self._discover_status.setText("Backend offline — cannot reach cameras.")
+            return
+        if isinstance(result, Exception) or not isinstance(result, dict):
+            message = result.message if isinstance(result, IpcError) else str(result)
+            logger.warning("Camera RTSP setup refused: %s", message)
+            set_status_tone(self._discover_status, "error")
+            self._discover_status.setText(message)
+            return
+        status = SetupStatus.from_dict(result)
+        logger.info("Camera RTSP setup finished: outcome=%s", status.outcome)
+        self._setup_progress.set_steps(status.steps)
+        tone, text = setup_outcome_text(status)
+        set_status_tone(self._discover_status, tone)
+        self._discover_status.setText(text)
+        if status.turned_on:
+            self._auto_enable_offer = None
+            self._auto_enable_row.setVisible(False)
+            if status.outcome != "enabled_not_ready":
+                # RTSP is on: look for the streams again, with progress.
+                self._on_discover()
+            return
+        if status.outcome != "cancelled":
+            self._show_next_steps(status.outcome)
+
+    def _stop_setup_worker(self) -> None:
+        w = self._setup_worker
+        if w is None:
+            return
+        for signal, slot in (
+            (w.progress, self._on_setup_progress),
+            (w.done, self._on_setup_done),
+        ):
+            try:
+                signal.disconnect(slot)
+            except Exception:
+                pass
+        w.stop()  # it cancels the setup; the backend also ends it when unpolled
+        retire(w)  # still running: kept until it finishes, never destroyed running
+        self._setup_worker = None
+
     def _restore_saved_choices(self) -> None:
         """A failed reload of an edited camera leaves its saved streams to choose from."""
         if self._is_edit and self._original_streams:
@@ -2958,6 +3320,7 @@ class AddEditCameraDialog(QDialog):
                 for s in self._original_streams
                 if s.url
             ]
+            self._media_known = False
             self._show_stream_choices(choices, kept_main, kept_sub)
 
     def _stop_streams_worker(self) -> None:
@@ -2991,6 +3354,7 @@ class AddEditCameraDialog(QDialog):
         self._plugins.stop()
         self._stop_streams_worker()
         self._stop_detect_worker()
+        self._stop_setup_worker()
         batch = self._batch_worker
         if batch is not None:
             try:
