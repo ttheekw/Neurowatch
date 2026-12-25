@@ -41,6 +41,7 @@ use crate::streams::{Delivery, Media, Phase, SubscriberPolicy, Subscription, Uni
 use super::super::config::CompositeConfig;
 use super::super::layout::{even, letterbox, Rect};
 use super::super::relay::{forwards, not_forwarded};
+use super::art::ease;
 use super::canvas::{Canvas, Image, PixelFormat};
 
 /// How often a tile looks again for decoders sharing its camera.
@@ -197,6 +198,86 @@ impl Drop for Counted {
     }
 }
 
+/// How long a tile takes to move to a new place.
+pub const MOVE: Duration = Duration::from_millis(900);
+
+/// Where a tile is drawn, gliding to where it belongs.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Place {
+    from: Rect,
+    to: Rect,
+    since: Option<Instant>,
+    /// Shown large for its activity: framed.
+    forward: bool,
+    turned: Option<Instant>,
+}
+
+impl Place {
+    /// It belongs at `to` from `now` on. A tile without a place yet appears
+    /// there, growing into it when `grow` (the view was already showing).
+    pub fn aim(&mut self, to: Rect, forward: bool, grow: bool, now: Instant) {
+        if forward != self.forward {
+            self.forward = forward;
+            self.turned = Some(now);
+        }
+        if to == self.to {
+            return;
+        }
+        if !self.to.is_empty() {
+            self.from = self.at(now);
+            self.since = Some(now);
+        } else if grow {
+            let (width, height) = (even(to.width * 3 / 4), even(to.height * 3 / 4));
+            self.from = Rect::new(
+                even(to.x + (to.width - width) / 2),
+                even(to.y + (to.height - height) / 2),
+                width,
+                height,
+            );
+            self.since = Some(now);
+        }
+        self.to = to;
+    }
+
+    fn part(since: Option<Instant>, now: Instant) -> f32 {
+        since.map_or(1.0, |at| {
+            ease(now.saturating_duration_since(at).as_secs_f32() / MOVE.as_secs_f32())
+        })
+    }
+
+    /// Where it is at `now`.
+    pub fn at(&self, now: Instant) -> Rect {
+        let part = Self::part(self.since, now);
+        if part >= 1.0 {
+            return self.to;
+        }
+        let between = |from: u32, to: u32| {
+            even((from as f32 + (to as f32 - from as f32) * part).round() as u32)
+        };
+        Rect::new(
+            between(self.from.x, self.to.x),
+            between(self.from.y, self.to.y),
+            between(self.from.width, self.to.width),
+            between(self.from.height, self.to.height),
+        )
+    }
+
+    /// Where it is going.
+    pub fn target(&self) -> Rect {
+        self.to
+    }
+
+    /// How strongly its frame shows (0..=1).
+    pub fn framed(&self, now: Instant) -> f32 {
+        let part = Self::part(self.turned, now);
+        match (self.forward, self.turned) {
+            (true, _) => part,
+            (false, Some(_)) => 1.0 - part,
+            (false, None) => 0.0,
+        }
+    }
+}
+
 /// Run `draw` on the picture of `sample` (NV12 or I420 in system memory);
 /// `None` for other pictures.
 fn with_image<R>(sample: &gstreamer::Sample, draw: impl FnOnce(&Image<'_>) -> R) -> Option<R> {
@@ -347,13 +428,48 @@ pub fn scaled_picture(sample: &gstreamer::Sample, cell: Rect) -> Option<Canvas> 
 /// A tile's own decoding of its camera.
 struct OwnDecoder {
     pipeline: gstreamer::Pipeline,
+    /// Limits the pictures' size ([`Self::fit`]).
+    size: gstreamer::Element,
+    largest: (u32, u32),
     sink: gstreamer_app::AppSink,
     stop: Arc<AtomicBool>,
     ended: Arc<AtomicBool>,
     _count: Counted,
 }
 
+/// The largest picture worth making for a tile the size of `cell`.
+fn largest_for(cell: Rect) -> (u32, u32) {
+    (
+        cell.width.clamp(MIN_DECODE.0, MAX_DECODE.0),
+        cell.height.clamp(MIN_DECODE.1, MAX_DECODE.1),
+    )
+}
+
+fn size_caps((width, height): (u32, u32)) -> gstreamer::Caps {
+    gstreamer::Caps::builder("video/x-raw")
+        .field("format", "I420")
+        .field(
+            "width",
+            gstreamer::IntRange::new(2, i32::try_from(width).unwrap_or(960)),
+        )
+        .field(
+            "height",
+            gstreamer::IntRange::new(2, i32::try_from(height).unwrap_or(540)),
+        )
+        .field("pixel-aspect-ratio", gstreamer::Fraction::new(1, 1))
+        .build()
+}
+
 impl OwnDecoder {
+    /// The tile is the size of `cell` now: the next pictures are made for it.
+    fn fit(&mut self, cell: Rect) {
+        let largest = largest_for(cell);
+        if largest != self.largest {
+            self.largest = largest;
+            self.size.set_property("caps", size_caps(largest));
+        }
+    }
+
     fn start(
         camera: &CameraConfig,
         inputs: &dyn ViewInputs,
@@ -384,21 +500,9 @@ impl OwnDecoder {
         let sink = element("sink")?
             .downcast::<gstreamer_app::AppSink>()
             .map_err(|_| "the tile decoder output is not an appsink".to_owned())?;
-        let max_w = cell.width.clamp(MIN_DECODE.0, MAX_DECODE.0);
-        let max_h = cell.height.clamp(MIN_DECODE.1, MAX_DECODE.1);
-        let size = gstreamer::Caps::builder("video/x-raw")
-            .field("format", "I420")
-            .field(
-                "width",
-                gstreamer::IntRange::new(2, i32::try_from(max_w).unwrap_or(960)),
-            )
-            .field(
-                "height",
-                gstreamer::IntRange::new(2, i32::try_from(max_h).unwrap_or(540)),
-            )
-            .field("pixel-aspect-ratio", gstreamer::Fraction::new(1, 1))
-            .build();
-        element("size")?.set_property("caps", &size);
+        let largest = largest_for(cell);
+        let size = element("size")?;
+        size.set_property("caps", size_caps(largest));
         if pipeline.set_state(gstreamer::State::Playing).is_err() {
             let _ = pipeline.set_state(gstreamer::State::Null);
             return Err("the tile decoder could not start".into());
@@ -423,6 +527,8 @@ impl OwnDecoder {
         counters.own_decoder_starts.fetch_add(1, Ordering::SeqCst);
         Ok(Self {
             pipeline,
+            size,
+            largest,
             sink,
             stop,
             ended,
@@ -518,6 +624,7 @@ pub struct Tile {
     unavailable: bool,
     picture: Option<Canvas>,
     scaler: Scaler,
+    pub place: Place,
     _count: Counted,
 }
 
@@ -544,6 +651,7 @@ impl Tile {
             unavailable: false,
             picture: None,
             scaler: Scaler::default(),
+            place: Place::default(),
             _count: count,
         }
     }
@@ -565,6 +673,12 @@ impl Tile {
             self.checked = None;
         }
         self.camera.clone_from(camera);
+    }
+
+    /// Show `picture` (tests).
+    #[cfg(test)]
+    pub fn show(&mut self, picture: Canvas) {
+        self.picture = Some(picture);
     }
 
     /// The latest picture, scaled to fit the tile it was taken for.
@@ -624,7 +738,8 @@ impl Tile {
             }
         }
         let mut failed = None;
-        if let Some(own) = &self.own {
+        if let Some(own) = &mut self.own {
+            own.fit(cell);
             if let Some(sample) = own.latest() {
                 if let Some(picture) = self.scaler.picture(&sample, cell) {
                     self.picture = Some(picture);
@@ -771,6 +886,31 @@ mod tests {
         assert!(scaled_picture(&other, Rect::new(0, 0, 32, 32)).is_none());
         let bare = gstreamer::Sample::builder().build();
         assert!(scaled_picture(&bare, Rect::new(0, 0, 32, 32)).is_none());
+    }
+
+    #[test]
+    fn a_tile_glides_to_its_new_place_and_never_leaves_the_way() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let (small, large) = (Rect::new(960, 0, 320, 180), Rect::new(0, 0, 960, 540));
+        let mut place = Place::default();
+        place.aim(small, false, false, start);
+        assert_eq!((place.at(start), place.framed(start)), (small, 0.0));
+        place.aim(large, true, true, start);
+        assert_eq!(place.at(start), small);
+        let mut last = small;
+        for ms in (0..=900).step_by(50) {
+            let now = place.at(at(ms));
+            assert!(now.width >= last.width && now.x <= last.x, "{now:?}");
+            assert_eq!((now.x | now.y | now.width | now.height) % 2, 0);
+            last = now;
+        }
+        assert_eq!((last, place.framed(at(900))), (large, 1.0));
+        // Turned back half-way: from where it is, no jump.
+        place.aim(small, false, true, at(2000));
+        let halfway = place.at(at(2450));
+        place.aim(large, true, true, at(2450));
+        assert_eq!(place.at(at(2450)), halfway);
     }
 
     /// A picture of one-pixel black and white columns.

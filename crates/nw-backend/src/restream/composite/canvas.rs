@@ -1,13 +1,10 @@
 //! The picture a composite view encodes: an I420 canvas the cameras'
-//! pictures are scaled onto, with their names drawn in the built-in 5 × 7
-//! font ([`crate::export::watermark::font`]: no font files, no text
-//! plugin).
+//! pictures are scaled onto, and what is painted over them ([`super::art`]
+//! draws the lettering).
 //!
 //! Everything is clipped to the canvas: a rectangle partly or wholly
 //! outside it draws what is inside, and nothing here can panic or index out
 //! of bounds, whatever it is given.
-
-use crate::export::watermark::font;
 
 use super::super::layout::{even, Rect};
 
@@ -38,15 +35,9 @@ impl Yuv {
     };
     /// A tile whose camera has no picture yet.
     pub const PLACEHOLDER: Yuv = Yuv {
-        y: 48,
-        u: 132,
-        v: 124,
-    };
-    /// Behind a label's text.
-    pub const LABEL: Yuv = Yuv {
-        y: 20,
-        u: 128,
-        v: 128,
+        y: 38,
+        u: 137,
+        v: 123,
     };
 
     /// `r`, `g`, `b` (full range) as Y′CbCr.
@@ -80,9 +71,6 @@ pub struct Image<'a> {
     pub planes: [&'a [u8]; 3],
     pub strides: [usize; 3],
 }
-
-/// Largest font pixel a label is drawn with, in canvas pixels.
-pub const MAX_LABEL_SCALE: u32 = 16;
 
 /// Usize of a `u32` (always fits on the platforms built for).
 fn us(value: u32) -> usize {
@@ -355,101 +343,111 @@ impl Canvas {
         }
     }
 
-    /// Light one luma pixel (text is drawn on the luma plane only, on a
-    /// neutral box).
-    fn light(&mut self, x: u32, y: u32, value: u8) {
-        if x < self.width && y < self.height {
-            if let Some(out) = self.data.get_mut(us(y) * us(self.width) + us(x)) {
-                *out = value;
+    /// Mix `color` into the pixel at (`x`, `y`): `alpha` 0 leaves it, 255
+    /// replaces it. A colour sample follows its top-left pixel.
+    pub fn blend(&mut self, x: u32, y: u32, color: Yuv, alpha: u8) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        let mix = |out: &mut u8, to: u8| {
+            let (from, to, part) = (u32::from(*out), u32::from(to), u32::from(alpha));
+            let mixed = (from * (255 - part) + to * part + 127) / 255;
+            *out = u8::try_from(mixed).unwrap_or(u8::MAX);
+        };
+        let (luma, chroma) = (self.luma_len(), self.chroma_len());
+        if let Some(out) = self.data.get_mut(us(y) * us(self.width) + us(x)) {
+            mix(out, color.y);
+        }
+        if x.is_multiple_of(2) && y.is_multiple_of(2) {
+            let at = us(y / 2) * self.chroma_width() + us(x / 2);
+            if let Some(out) = self.data.get_mut(luma + at) {
+                mix(out, color.u);
+            }
+            if let Some(out) = self.data.get_mut(luma + chroma + at) {
+                mix(out, color.v);
             }
         }
     }
 
-    /// Draw `text` with its top-left corner at (`x`, `y`), each font pixel
-    /// `scale` × `scale`, white on a dark box, no wider than `max_width`.
-    /// Characters the font lacks are drawn as `?`; `scale` is at most
-    /// [`MAX_LABEL_SCALE`]. Returns the box drawn.
-    pub fn label(&mut self, text: &str, x: u32, y: u32, scale: u32, max_width: u32) -> Rect {
-        let scale = scale.clamp(1, MAX_LABEL_SCALE);
-        let pad = scale.saturating_mul(2);
-        let advance = (font::WIDTH + 1).saturating_mul(scale);
-        let room = max_width.saturating_sub(pad.saturating_mul(2));
-        let fits = us(room / advance.max(1));
-        let shown: Vec<char> = text
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(fits)
-            .collect();
-        if shown.is_empty() {
-            return Rect::new(x, y, 0, 0);
+    /// Mix `color` into all of `rect` (clipped).
+    pub fn shade(&mut self, rect: Rect, color: Yuv, alpha: u8) {
+        let Some((x0, y0, x1, y1)) = self.clip(rect) else {
+            return;
+        };
+        for y in y0..y1 {
+            for x in x0..x1 {
+                self.blend(x, y, color, alpha);
+            }
         }
-        let count = u32::try_from(shown.len()).unwrap_or(u32::MAX);
-        let text_w = advance.saturating_mul(count).saturating_sub(scale);
-        let text_h = font::HEIGHT.saturating_mul(scale);
-        let boxed = Rect::new(
-            even(x),
-            even(y),
-            even(
-                text_w
-                    .saturating_add(pad.saturating_mul(2))
-                    .saturating_add(1),
-            ),
-            even(
-                text_h
-                    .saturating_add(pad.saturating_mul(2))
-                    .saturating_add(1),
-            ),
-        );
-        self.fill(boxed, Yuv::LABEL);
-        let left = boxed.x.saturating_add(pad);
-        let top = boxed.y.saturating_add(pad);
-        for (index, c) in shown.into_iter().enumerate() {
-            let cx = left.saturating_add(advance.saturating_mul(u32::try_from(index).unwrap_or(0)));
-            for fy in 0..font::HEIGHT {
-                for fx in 0..font::WIDTH {
-                    if !font::lit(c, fx, fy) {
-                        continue;
+    }
+
+    /// Fill everything from `top` down to `bottom`.
+    pub fn gradient(&mut self, top: Yuv, bottom: Yuv) {
+        let last = self.height.saturating_sub(1).max(1);
+        for y in 0..self.height {
+            let part = |from: u8, to: u8| {
+                let mixed = (u32::from(from) * (last - y) + u32::from(to) * y) / last;
+                u8::try_from(mixed).unwrap_or(u8::MAX)
+            };
+            let color = Yuv {
+                y: part(top.y, bottom.y),
+                u: part(top.u, bottom.u),
+                v: part(top.v, bottom.v),
+            };
+            self.shade(Rect::new(0, y, self.width, 1), color, 255);
+        }
+    }
+
+    /// Cut the corners of `rect` round, showing `behind`; `edge` is a line
+    /// drawn just inside it: its width, colour and opacity.
+    pub fn frame(&mut self, rect: Rect, radius: u32, behind: Yuv, edge: (u32, Yuv, u8)) {
+        let (thick, ink, strength) = edge;
+        let radius = radius.min(rect.width / 2).min(rect.height / 2);
+        if rect.is_empty() {
+            return;
+        }
+        if strength > 0 && thick > 0 {
+            let side = Rect::new(rect.x, rect.y + radius, thick, rect.height - radius * 2);
+            let across = Rect::new(rect.x + radius, rect.y, rect.width - radius * 2, thick);
+            let right = rect.right().saturating_sub(thick);
+            let bottom = rect.bottom().saturating_sub(thick);
+            for line in [
+                side,
+                Rect { x: right, ..side },
+                across,
+                Rect {
+                    y: bottom,
+                    ..across
+                },
+            ] {
+                self.shade(line, ink, strength);
+            }
+        }
+        let share = |value: f32| (value.clamp(0.0, 1.0) * 255.0) as u8;
+        for dy in 0..radius {
+            for dx in 0..radius {
+                let away = (radius as f32 - dx as f32 - 0.5).hypot(radius as f32 - dy as f32 - 0.5);
+                let inside = radius as f32 - away;
+                let cut = share(0.5 - inside);
+                let line = share(thick as f32 + 0.5 - inside);
+                let (right, bottom) = (rect.right() - 1 - dx, rect.bottom() - 1 - dy);
+                for (x, y) in [
+                    (rect.x + dx, rect.y + dy),
+                    (right, rect.y + dy),
+                    (rect.x + dx, bottom),
+                    (right, bottom),
+                ] {
+                    if strength > 0 && line > 0 {
+                        let mixed = u16::from(line) * u16::from(strength) / 255;
+                        self.blend(x, y, ink, u8::try_from(mixed).unwrap_or(u8::MAX));
                     }
-                    for dy in 0..scale {
-                        for dx in 0..scale {
-                            self.light(
-                                cx.saturating_add(fx.saturating_mul(scale).saturating_add(dx)),
-                                top.saturating_add(fy.saturating_mul(scale).saturating_add(dy)),
-                                Yuv::WHITE.y,
-                            );
-                        }
+                    if cut > 0 {
+                        self.blend(x, y, behind, cut);
                     }
                 }
             }
         }
-        boxed
     }
-
-    /// Draw `text` centred in `rect`, as [`Canvas::label`].
-    pub fn label_centred(&mut self, text: &str, rect: Rect, scale: u32) -> Rect {
-        let scale = scale.clamp(1, MAX_LABEL_SCALE);
-        let advance = (font::WIDTH + 1).saturating_mul(scale);
-        let count =
-            u32::try_from(text.chars().filter(|c| !c.is_control()).count()).unwrap_or(u32::MAX);
-        let width = advance
-            .saturating_mul(count)
-            .saturating_add(scale.saturating_mul(4))
-            .min(rect.width);
-        let height = font::HEIGHT
-            .saturating_mul(scale)
-            .saturating_add(scale.saturating_mul(4));
-        let x = rect.x.saturating_add(rect.width.saturating_sub(width) / 2);
-        let y = rect
-            .y
-            .saturating_add(rect.height.saturating_sub(height) / 2);
-        self.label(text, x, y, scale, rect.width)
-    }
-}
-
-/// The label scale for a tile `height` pixels tall: 1 for small tiles, up
-/// to 4 for a single camera on a large canvas.
-pub fn label_scale(height: u32) -> u32 {
-    (height / 180).clamp(1, 4)
 }
 
 #[cfg(test)]
@@ -612,65 +610,5 @@ mod tests {
         };
         canvas.blit(&empty, Rect::new(0, 0, 32, 32));
         assert_eq!(canvas.bytes().len(), 32 * 32 * 3 / 2);
-    }
-
-    #[test]
-    fn a_label_lights_pixels_inside_its_box() {
-        let mut canvas = Canvas::new(200, 60);
-        canvas.clear(Yuv::BACKGROUND);
-        let boxed = canvas.label("Gate 1", 10, 10, 2, 200);
-        assert!(boxed.width > 0 && boxed.height > 0);
-        assert!(boxed.right() <= 200 && boxed.bottom() <= 60);
-        let mut lit = 0;
-        let mut dark = 0;
-        for y in 0..60 {
-            for x in 0..200 {
-                let pixel = canvas.pixel(x, y).unwrap();
-                let inside =
-                    x >= boxed.x && x < boxed.right() && y >= boxed.y && y < boxed.bottom();
-                if pixel.y == Yuv::WHITE.y {
-                    assert!(inside, "text outside its box at ({x}, {y})");
-                    lit += 1;
-                } else if inside {
-                    assert_eq!(pixel.y, Yuv::LABEL.y);
-                    dark += 1;
-                } else {
-                    assert_eq!(pixel, Yuv::BACKGROUND);
-                }
-            }
-        }
-        assert!(lit > 40, "{lit} lit");
-        assert!(dark > lit);
-    }
-
-    #[test]
-    fn labels_are_safe_with_any_text_and_any_place() {
-        let mut canvas = Canvas::new(64, 32);
-        // Not ASCII: drawn as question marks.
-        let boxed = canvas.label("Café 門", 0, 0, 1, 64);
-        assert!(boxed.width > 0);
-        let mut question = Canvas::new(64, 32);
-        question.label("Caf? ?", 0, 0, 1, 64);
-        assert_eq!(canvas, question);
-        // Too long: cut to fit.
-        let long = canvas.label(&"x".repeat(500), 0, 0, 1, 64);
-        assert!(long.right() <= 64);
-        // Off the canvas, huge scales, nothing to show: no panic.
-        canvas.label("far away", u32::MAX - 3, u32::MAX - 3, 3, u32::MAX);
-        canvas.label("huge", 0, 0, u32::MAX, u32::MAX);
-        assert_eq!(canvas.label("", 0, 0, 1, 64).width, 0);
-        assert_eq!(canvas.label("abc", 0, 0, 1, 0).width, 0);
-        assert_eq!(canvas.label("\n\t", 0, 0, 1, 64).width, 0);
-        let centred = canvas.label_centred("Motion View - no activity", Rect::new(0, 0, 64, 32), 1);
-        assert!(centred.right() <= 64);
-    }
-
-    #[test]
-    fn the_label_scale_follows_the_tile_size() {
-        assert_eq!(label_scale(0), 1);
-        assert_eq!(label_scale(240), 1);
-        assert_eq!(label_scale(360), 2);
-        assert_eq!(label_scale(720), 4);
-        assert_eq!(label_scale(4320), 4);
     }
 }

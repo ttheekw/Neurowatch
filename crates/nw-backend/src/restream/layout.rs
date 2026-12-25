@@ -106,6 +106,63 @@ pub fn tiles(n: usize, width: u32, height: u32) -> Vec<Rect> {
     out
 }
 
+/// `big` large tiles from the top left with `small` ones around them: (the
+/// large ones, the small ones). Two large ones share the upper half, any
+/// other number a square of the canvas's shape, so pictures as wide as the
+/// canvas fill them. Without small ones the large ones have it all.
+pub fn focus(big: usize, small: usize, width: u32, height: u32) -> (Vec<Rect>, Vec<Rect>) {
+    let (width, height) = (even(width), even(height));
+    if small == 0 {
+        return (tiles(big, width, height), Vec::new());
+    }
+    // The canvas in `n` × `n` cells, the large tiles in `cols` × `rows` of
+    // them; the fewest cells with room for the small ones, so those are as
+    // large as can be.
+    let choices: &[(u32, u32, u32)] = if big == 2 {
+        &[(4, 4, 2), (6, 6, 3), (8, 8, 4), (10, 10, 5)]
+    } else {
+        &[(4, 3, 3), (8, 6, 6), (9, 6, 6)]
+    };
+    let room = |(n, cols, rows): (u32, u32, u32)| n * n - cols * rows;
+    let (n, cols, rows) = choices
+        .iter()
+        .copied()
+        .find(|choice| usize::try_from(room(*choice)).unwrap_or(0) >= small)
+        .unwrap_or((10, 5, 5));
+    let (cell_w, cell_h) = (even(width / n), even(height / n));
+    let large = if big == 2 {
+        let side = Rect::new(0, 0, cell_w * (cols / 2), cell_h * rows);
+        vec![
+            side,
+            Rect {
+                x: side.width,
+                ..side
+            },
+        ]
+    } else {
+        tiles(big, cell_w * cols, cell_h * rows)
+    };
+    // Down the right side, then along the bottom.
+    let right = (0..rows).flat_map(|row| (cols..n).map(move |col| (col, row)));
+    let bottom = (rows..n).flat_map(|row| (0..n).map(move |col| (col, row)));
+    let places: Vec<(u32, u32)> = right.chain(bottom).take(small).collect();
+    // Rows nothing is in are shared out above and below.
+    let used = places.iter().map(|(_, row)| row + 1).max().unwrap_or(0);
+    let top = even((n - used.max(rows)) * cell_h / 2);
+    let around = places
+        .into_iter()
+        .map(|(col, row)| Rect::new(cell_w * col, top + cell_h * row, cell_w, cell_h))
+        .collect();
+    let large = large
+        .into_iter()
+        .map(|rect| Rect {
+            y: rect.y + top,
+            ..rect
+        })
+        .collect();
+    (large, around)
+}
+
 /// Where a `source_w` × `source_h` picture goes in `cell`: as large as fits
 /// with its shape kept, centred, on even pixels. A picture of unknown size
 /// fills the cell.
@@ -170,6 +227,33 @@ mod tests {
             assert!(cells >= n, "{n}");
             assert!(cells - n < cols as usize, "{n}: a whole row spare");
             assert!(cols >= rows, "{n}: landscape");
+        }
+    }
+
+    #[test]
+    fn focus_gives_every_camera_a_place_of_its_own() {
+        // Nothing under the large one: as much room above as below.
+        let (large, _) = focus(1, 3, 1280, 720);
+        assert_eq!(large, [Rect::new(0, 90, 960, 540)]);
+        for (width, height) in [(640, 360), (1280, 720), (1920, 1080)] {
+            for big in 1..=4 {
+                for small in 0..=MAX_TILES - big {
+                    let (large, around) = focus(big, small, width, height);
+                    assert_eq!((large.len(), around.len()), (big, small));
+                    let all: Vec<Rect> = large.iter().chain(&around).copied().collect();
+                    for (i, a) in all.iter().enumerate() {
+                        assert!(!a.is_empty() && a.right() <= width && a.bottom() <= height);
+                        assert_eq!((a.x | a.y | a.width | a.height) % 2, 0);
+                        for b in all.iter().skip(i + 1) {
+                            let apart = a.right() <= b.x
+                                || b.right() <= a.x
+                                || a.bottom() <= b.y
+                                || b.bottom() <= a.y;
+                            assert!(apart, "{big}+{small}: {a:?} {b:?}");
+                        }
+                    }
+                }
+            }
         }
     }
 

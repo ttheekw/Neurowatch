@@ -3,9 +3,13 @@
 //! - Stitched View (`/views/stitched`): every included camera, all the
 //!   time.
 //! - Motion View (`/views/motion`): cameras with motion now or within the
-//!   inactivity window; a clean idle slate when there are none.
-//! - Smart View (`/views/smart`): cameras with motion, object detection or
-//!   the cameras' own analytics (intrusion, line crossing), likewise.
+//!   inactivity window; a quiet branded screen when there are none
+//!   ([`art::Slate`]).
+//! - Smart View (`/views/smart`): every included camera, those with motion,
+//!   object detection or the cameras' own analytics (intrusion, line
+//!   crossing) brought forward large for a while ([`director`]).
+//!
+//! Tiles glide to their places ([`tiles::Place`]).
 //!
 //! Strictly on demand: a view composes, decodes and encodes only while a
 //! player watches it (or just described it, [`DESCRIBE_LINGER`]); with no
@@ -17,7 +21,7 @@
 //! 2. keeps one [`Tile`] per camera, which reuses pictures already decoded
 //!    for the desktop and decodes the camera's sub stream itself only when
 //!    there are none ([`tiles`]),
-//! 3. draws them letterboxed with their names ([`canvas`]),
+//! 3. draws them letterboxed with their names ([`canvas`], [`art`]),
 //! 4. encodes the picture with a hardware H.264 encoder or VP8
 //!    ([`encoder`]) and hands the RTP packets to its players.
 //!
@@ -26,7 +30,9 @@
 //! droppable, and every failure (an encoder, a decoder, a camera) ends at
 //! most this view's stream; players then reconnect.
 
+pub mod art;
 pub mod canvas;
+pub mod director;
 pub mod encoder;
 pub mod tiles;
 
@@ -51,7 +57,9 @@ use super::source::{
     DESCRIBE_TIMEOUT, LINGER,
 };
 use super::urls::{resolve, Target, ViewKind};
-use canvas::{label_scale, Canvas, Yuv};
+use art::{Lettering, Slate};
+use canvas::{Canvas, Yuv};
+use director::Director;
 use encoder::{Choice, Encoded, EncoderPipeline};
 use tiles::{Counted, Counters, Snapshot, Tile, ViewInputs};
 
@@ -115,39 +123,55 @@ impl Geometry {
     }
 }
 
-/// The cameras `kind` shows now: the included ones, in configuration
-/// order, and for the Motion and Smart views only those with recent
-/// activity; at most [`MAX_TILES`].
-pub fn wanted(kind: ViewKind, snapshot: &Snapshot, activity: &SharedActivity) -> Vec<CameraConfig> {
-    let included: Vec<&CameraConfig> = snapshot
+/// The cameras in the composite views, in configuration order.
+fn included(snapshot: &Snapshot) -> impl Iterator<Item = &CameraConfig> {
+    snapshot
         .cameras
         .iter()
         .filter(|camera| snapshot.settings.includes(&camera.id))
+}
+
+/// The included cameras with recent activity for `kind`.
+fn active(kind: ViewKind, snapshot: &Snapshot, activity: &SharedActivity) -> Vec<String> {
+    activity.active(kind, included(snapshot).map(|camera| camera.id.as_str()))
+}
+
+/// The cameras `kind` shows now, in configuration order and at most
+/// [`MAX_TILES`]: the included ones, for the Motion View only those with
+/// recent motion. `forward`, the cameras the Smart View shows large, have a
+/// place even when they come after the last one that fits.
+pub fn wanted(
+    kind: ViewKind,
+    snapshot: &Snapshot,
+    activity: &SharedActivity,
+    forward: &[String],
+) -> Vec<CameraConfig> {
+    let moving = (kind == ViewKind::Motion).then(|| active(kind, snapshot, activity));
+    let shown: Vec<&CameraConfig> = included(snapshot)
+        .filter(|camera| moving.as_ref().is_none_or(|ids| ids.contains(&camera.id)))
         .collect();
-    let active: Option<Vec<String>> = match kind {
-        ViewKind::Stitched => None,
-        ViewKind::Motion | ViewKind::Smart => {
-            Some(activity.active(kind, included.iter().map(|camera| camera.id.as_str())))
-        }
-    };
-    included
+    let mut room = MAX_TILES.saturating_sub(forward.len());
+    shown
         .into_iter()
         .filter(|camera| {
-            active
-                .as_ref()
-                .is_none_or(|active| active.contains(&camera.id))
+            if forward.contains(&camera.id) {
+                return true;
+            }
+            let fits = room > 0;
+            room = room.saturating_sub(1);
+            fits
         })
         .take(MAX_TILES)
         .cloned()
         .collect()
 }
 
-/// What a view shows when it has no camera to show.
-pub fn idle_text(kind: ViewKind) -> &'static str {
+/// What a view says when it has no camera to show; `any`: there are cameras
+/// it could show.
+pub fn idle_text(kind: ViewKind, any: bool) -> &'static str {
     match kind {
-        ViewKind::Stitched => "Stitched View - no cameras",
-        ViewKind::Motion => "Motion View - no activity",
-        ViewKind::Smart => "Smart View - no activity",
+        ViewKind::Motion if any => "All quiet. Cameras appear here when something moves.",
+        _ => "No cameras to show yet. Choose them on the Restreaming page.",
     }
 }
 
@@ -182,6 +206,10 @@ struct Compositor {
     /// When the next tile may start its own decoder.
     next_decoder_start: Option<Instant>,
     canvas: Canvas,
+    letters: Lettering,
+    slate: Slate,
+    director: Director,
+    started: Instant,
 }
 
 impl Compositor {
@@ -203,6 +231,10 @@ impl Compositor {
             tiles: Vec::new(),
             next_decoder_start: None,
             canvas: Canvas::new(geometry.width, geometry.height),
+            letters: Lettering::default(),
+            slate: Slate::default(),
+            director: Director::default(),
+            started: Instant::now(),
         }
     }
 
@@ -264,29 +296,94 @@ impl Compositor {
         }
     }
 
+    /// The cameras to show large: the Smart View's with activity.
+    fn forward(&mut self, now: Instant) -> Vec<String> {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return Vec::new();
+        };
+        if self.kind != ViewKind::Smart {
+            return Vec::new();
+        }
+        let present: Vec<&str> = included(snapshot).map(|c| c.id.as_str()).collect();
+        let active = active(self.kind, snapshot, &self.activity);
+        self.director.update(&active, &present, now)
+    }
+
+    /// Send every tile to its place: a grid, or `forward` large with the
+    /// others around them.
+    fn arrange(&mut self, forward: &[String], grow: bool, now: Instant) {
+        let (width, height) = (self.canvas.width(), self.canvas.height());
+        let is_forward = |tile: &Tile| forward.contains(&tile.camera().id);
+        let big = self.tiles.iter().filter(|tile| is_forward(tile)).count();
+        if big == 0 || big == self.tiles.len() {
+            let cells = layout::tiles(self.tiles.len(), width, height);
+            for (tile, cell) in self.tiles.iter_mut().zip(cells) {
+                let large = big > 0 && forward.contains(&tile.camera().id);
+                tile.place.aim(cell, large, grow, now);
+            }
+            return;
+        }
+        let (large, around) = layout::focus(big, self.tiles.len() - big, width, height);
+        let mut around = around.into_iter();
+        for tile in &mut self.tiles {
+            // In the order they came forward, so one that stays keeps its
+            // place when another joins.
+            let rank = forward.iter().position(|id| *id == tile.camera().id);
+            let cell = match rank {
+                Some(rank) => large.get(rank).copied(),
+                None => around.next(),
+            };
+            if let Some(cell) = cell {
+                tile.place.aim(cell, rank.is_some(), grow, now);
+            }
+        }
+    }
+
     /// Draw the picture of `now`.
     fn compose(&mut self, now: Instant) -> &Canvas {
+        let forward = self.forward(now);
         let cameras = match &self.snapshot {
-            Some(snapshot) => wanted(self.kind, snapshot, &self.activity),
+            Some(snapshot) => wanted(self.kind, snapshot, &self.activity, &forward),
             None => Vec::new(),
         };
+        let grow = !self.tiles.is_empty();
         self.reconcile(&cameras, now);
-        let (width, height) = (self.canvas.width(), self.canvas.height());
-        self.canvas.clear(Yuv::BACKGROUND);
         if self.tiles.is_empty() {
-            let full = Rect::new(0, 0, width, height);
-            self.canvas
-                .label_centred(idle_text(self.kind), full, label_scale(height));
+            let any = self
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| included(snapshot).next().is_some());
+            self.slate.draw(
+                &mut self.canvas,
+                &mut self.letters,
+                self.kind.label(),
+                idle_text(self.kind, any),
+                now.saturating_duration_since(self.started),
+            );
             return &self.canvas;
         }
-        let cells = layout::tiles(self.tiles.len(), width, height);
-        for (tile, cell) in self.tiles.iter_mut().zip(cells) {
-            let inner = inset(cell, TILE_GAP);
+        self.arrange(&forward, grow, now);
+        self.canvas.clear(Yuv::BACKGROUND);
+        // Larger ones over smaller ones while they pass each other.
+        let mut order: Vec<(u64, usize)> = self
+            .tiles
+            .iter()
+            .enumerate()
+            .map(|(index, tile)| {
+                let at = tile.place.at(now);
+                (u64::from(at.width) * u64::from(at.height), index)
+            })
+            .collect();
+        order.sort_unstable();
+        for (_, index) in order {
+            let Some(tile) = self.tiles.get_mut(index) else {
+                continue;
+            };
             let may_start = self.next_decoder_start.is_none_or(|at| now >= at);
-            if tile.poll(inner, now, may_start) {
+            if tile.poll(inset(tile.place.target(), TILE_GAP), now, may_start) {
                 self.next_decoder_start = Some(now + DECODER_START_EVERY);
             }
-            let scale = label_scale(inner.height);
+            let inner = inset(tile.place.at(now), TILE_GAP);
             match tile.picture() {
                 Some(picture) => {
                     self.canvas.fill(inner, Yuv::BLACK);
@@ -294,22 +391,23 @@ impl Compositor {
                     self.canvas.blit(&picture.image(), at);
                 }
                 None => {
-                    self.canvas.fill(inner, Yuv::PLACEHOLDER);
                     let text = if tile.unavailable() {
                         "Not available"
                     } else {
-                        "Connecting..."
+                        "Connecting"
                     };
-                    self.canvas.label_centred(text, inner, scale);
+                    art::no_picture(&mut self.canvas, &mut self.letters, inner, text);
                 }
             }
-            let margin = scale.saturating_mul(2);
-            self.canvas.label(
-                &tile.camera().name,
-                inner.x.saturating_add(margin),
-                inner.y.saturating_add(margin),
-                scale,
-                inner.width.saturating_sub(margin.saturating_mul(2)),
+            self.letters
+                .name(&mut self.canvas, &tile.camera().name, inner);
+            let framed = (tile.place.framed(now) * 255.0) as u8;
+            let line = (self.canvas.height() / 240).max(2);
+            self.canvas.frame(
+                inner,
+                (inner.height / 24).clamp(2, 14),
+                Yuv::BACKGROUND,
+                (line, art::color(art::ACCENT), framed),
             );
         }
         &self.canvas

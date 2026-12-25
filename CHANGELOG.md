@@ -25,8 +25,9 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   **Restreaming** turns on a built-in RTSP server and lists an address to copy
   for every camera (main and sub stream) and for three combined views:
   **Stitched View** (the cameras you include, in one grid), **Motion View**
-  (only cameras with recent motion) and **Smart View** (recent motion or object
-  detection). A combined view holds at most 36 cameras; the page says how many
+  (only cameras with recent motion) and **Smart View** (every camera, zooming in
+  on those with motion or object detection, calmly and with smooth movement; up
+  to four at a time). A combined view holds at most 36 cameras; the page says how many
   are left out. Camera streams are passed on as they are, without re-encoding.
   A stream NeuroWatch already has open is shared; one it does not have open (a
   sub stream, for instance) is opened while a player watches it. A USB camera
@@ -47,6 +48,10 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   View): Automatic, H.264, H.265 or VP8. H.264 and H.265 need a hardware encoder;
   formats this computer cannot encode are greyed out. Automatic works as before,
   and a camera's own address still passes on what the camera sends.
+- **Combined views look better and work less.** Motion View without motion and
+  cameras without a picture show a quiet NeuroWatch screen, names are drawn
+  smoothly, and shrunk pictures no longer have jagged edges. Pictures a view does
+  not need are dropped before they are scaled.
 - **Restreaming with many cameras.** The page lists 15 cameras' addresses at a
   time, with a search field; with 256 cameras it opened after about nine seconds,
   now in well under one. Cameras for the combined views can be found by name and

@@ -80,7 +80,7 @@ VIEW_LABELS: dict[str, str] = {
 VIEW_HINTS: dict[str, str] = {
     "stitched": "every included camera, all the time",
     "motion": "cameras with recent motion",
-    "smart": "motion + object detection",
+    "smart": "every camera, with activity zoomed in",
 }
 
 

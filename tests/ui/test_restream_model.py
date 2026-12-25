@@ -212,7 +212,7 @@ def test_addresses_read_every_view_and_camera() -> None:
     assert [v.key for v in urls.views] == ["stitched", "motion", "smart"]
     assert urls.views[1].label == "Motion View", "a missing label takes the usual name"
     assert urls.views[1].path == "/views/motion", "a missing path comes from the address"
-    assert urls.views[2].hint == "motion + object detection"
+    assert urls.views[2].hint == "every camera, with activity zoomed in"
     front, yard = urls.cameras
     assert front.main_path == "/cameras/front-door"
     assert front.sub_path == "/cameras/front-door/sub"

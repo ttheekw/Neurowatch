@@ -105,12 +105,12 @@ fn compositor(
     compositor
 }
 
-/// Pixels of the label colour's text (white) in the canvas.
+/// Pixels as light as text in the canvas.
 fn lit(canvas: &Canvas) -> usize {
     let mut count = 0;
     for y in 0..canvas.height() {
         for x in 0..canvas.width() {
-            if canvas.pixel(x, y).unwrap().y == Yuv::WHITE.y {
+            if canvas.pixel(x, y).unwrap().y >= 180 {
                 count += 1;
             }
         }
@@ -162,18 +162,18 @@ fn the_stitched_view_shows_every_included_camera_in_order() {
     let activity = SharedActivity::default();
     let ids = |list: Vec<CameraConfig>| -> Vec<String> { list.into_iter().map(|c| c.id).collect() };
     assert_eq!(
-        ids(wanted(ViewKind::Stitched, &snapshot, &activity)),
+        ids(wanted(ViewKind::Stitched, &snapshot, &activity, &[])),
         ids(cameras.clone())
     );
     snapshot.settings.excluded_cameras = vec![cameras[1].id.clone()];
     assert_eq!(
-        ids(wanted(ViewKind::Stitched, &snapshot, &activity)),
+        ids(wanted(ViewKind::Stitched, &snapshot, &activity, &[])),
         [cameras[0].id.clone(), cameras[2].id.clone()]
     );
     // At most 36, the first ones.
     snapshot.cameras = (0..40).map(|n| camera(&format!("cam{n}"))).collect();
     snapshot.settings.excluded_cameras.clear();
-    let shown = wanted(ViewKind::Stitched, &snapshot, &activity);
+    let shown = wanted(ViewKind::Stitched, &snapshot, &activity, &[]);
     assert_eq!(shown.len(), MAX_TILES);
     assert_eq!(shown[0].name, "cam0");
     assert_eq!(shown[35].name, "cam35");
@@ -211,36 +211,113 @@ fn the_motion_view_shows_only_cameras_with_recent_motion() {
 }
 
 #[test]
-fn the_smart_view_adds_object_detection_and_analytics() {
-    let cameras = vec![camera("front"), camera("yard"), camera("garage")];
-    let (front, yard, garage) = (
-        cameras[0].id.clone(),
-        cameras[1].id.clone(),
-        cameras[2].id.clone(),
-    );
-    let inputs = inputs(cameras, None);
+fn the_smart_view_shows_every_camera_and_brings_activity_forward() {
+    let cameras: Vec<CameraConfig> = (0..40).map(|n| camera(&format!("cam{n}"))).collect();
+    let id = |n: usize| cameras[n].id.clone();
+    let inputs = inputs(cameras.clone(), None);
     let activity = Arc::new(SharedActivity::default());
     let mut view = compositor(ViewKind::Smart, &inputs, &activity);
-    view.compose(Instant::now());
-    assert!(view.shown().is_empty());
-    activity.observe(&notice(1, &garage, EventKind::Object, EventPhase::Start));
+    let start = Instant::now();
+    let place = |view: &Compositor, id: &str| {
+        let tile = view.tiles.iter().find(|tile| tile.camera().id == id);
+        tile.map(|tile| tile.place)
+    };
+    view.compose(start);
+    assert_eq!(view.shown().len(), MAX_TILES, "everything, quiet or not");
+    let quiet = place(&view, &id(2)).unwrap().at(start);
+    // A camera tampered with is no activity; motion and objects are. The
+    // last camera had no room until now.
+    activity.observe(&notice(1, &id(5), EventKind::Tamper, EventPhase::Start));
+    activity.observe(&notice(2, &id(2), EventKind::Motion, EventPhase::Start));
+    activity.observe(&notice(3, &id(39), EventKind::Object, EventPhase::Start));
+    view.compose(start);
+    assert_eq!(view.shown().len(), MAX_TILES);
+    let there = start + tiles::MOVE;
+    for n in [2, 39] {
+        let place = place(&view, &id(n)).unwrap();
+        assert!(
+            place.at(there).width >= quiet.width * 3 / 2,
+            "cam{n} is large"
+        );
+        assert_eq!(place.framed(there), 1.0);
+    }
+    let other = place(&view, &id(5)).unwrap();
+    assert!(other.at(there).width < quiet.width && other.framed(there) == 0.0);
+    // Over: everything goes back to the grid, not before it was held.
+    activity.observe(&notice(2, &id(2), EventKind::Motion, EventPhase::End));
+    activity.observe(&notice(3, &id(39), EventKind::Object, EventPhase::End));
+    std::thread::sleep(Duration::from_millis(1100));
+    view.compose(start + Duration::from_secs(5));
+    assert!(place(&view, &id(2)).unwrap().target().width > quiet.width);
+    view.compose(start + Duration::from_secs(9));
+    let back = place(&view, &id(2)).unwrap();
+    assert_eq!(back.target(), quiet);
+    assert!(place(&view, &id(39)).is_none(), "no room again");
+}
+
+/// Pictures of the views for a look: `NW_VIEW_PICTURES=<folder> cargo test
+/// -- --ignored view_pictures` (raw I420, 1280 × 720).
+#[test]
+#[ignore = "writes pictures to look at"]
+fn view_pictures() {
+    let Ok(folder) = std::env::var("NW_VIEW_PICTURES") else {
+        return;
+    };
+    let names = [
+        "Front door",
+        "Driveway",
+        "Garden",
+        "Garage",
+        "Back yard",
+        "Gate",
+        "Shop",
+    ];
+    let cameras: Vec<CameraConfig> = names.iter().map(|name| camera(name)).collect();
+    let inputs = inputs(cameras.clone(), None);
+    {
+        let mut snapshot = inputs.snapshot.lock().unwrap();
+        snapshot.settings.width = 1280;
+        snapshot.settings.height = 720;
+        snapshot.settings.inactivity_secs = 30;
+    }
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let save = |name: &str, canvas: &Canvas| {
+        std::fs::write(format!("{folder}/{name}.yuv"), canvas.bytes()).unwrap();
+    };
+    let activity = Arc::new(SharedActivity::default());
+    let mut motion = compositor(ViewKind::Motion, &inputs, &activity);
+    save("motion-idle", motion.compose(at(1500)));
+    let mut smart = compositor(ViewKind::Smart, &inputs, &activity);
+    smart.compose(at(0));
+    // Something to see in the tiles.
+    for (n, tile) in smart.tiles.iter_mut().enumerate().skip(1) {
+        let mut picture = Canvas::new(640, 360);
+        let shade = u8::try_from(40 + n * 22).unwrap();
+        picture.gradient(
+            Yuv::from_rgb(shade, 120, 200 - shade / 2),
+            Yuv::from_rgb(20, shade, 60),
+        );
+        tile.show(picture);
+    }
+    save("smart-quiet", smart.compose(at(100)));
     activity.observe(&notice(
-        2,
-        &front,
-        EventKind::LineCrossing,
+        1,
+        &cameras[4].id,
+        EventKind::Motion,
         EventPhase::Start,
     ));
-    activity.observe(&notice(3, &yard, EventKind::Tamper, EventPhase::Start));
-    view.compose(Instant::now());
-    assert_eq!(
-        view.shown(),
-        [front.clone(), garage.clone()],
-        "configuration order"
-    );
-    assert_eq!(view.counters.tiles.load(Ordering::SeqCst), 2);
-    activity.observe(&notice(4, &yard, EventKind::Intrusion, EventPhase::Start));
-    view.compose(Instant::now());
-    assert_eq!(view.shown(), [front, yard, garage]);
+    smart.compose(at(1000));
+    save("smart-moving", smart.compose(at(1450)));
+    save("smart-one", smart.compose(at(2000)));
+    activity.observe(&notice(
+        2,
+        &cameras[1].id,
+        EventKind::Object,
+        EventPhase::Start,
+    ));
+    smart.compose(at(6000));
+    save("smart-two", smart.compose(at(7000)));
 }
 
 #[test]

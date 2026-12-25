@@ -218,7 +218,7 @@ def test_opening_shows_the_settings_and_every_address(qtbot, recorder, make_page
     ]
     assert all(row.url_edit.isReadOnly() for row in page.url_rows)
     smart = _row(page, "Smart View")
-    assert smart.hint_label.text() == "motion + object detection"
+    assert smart.hint_label.text() == "every camera, with activity zoomed in"
     assert smart.copy_button.accessibleName() == "Copy the Smart View address"
     assert page.status_label.text().startswith("Off.")
     assert page.access_warning.isVisible(), "warned before switching on"

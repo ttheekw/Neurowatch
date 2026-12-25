@@ -1,8 +1,8 @@
-//! Which cameras the Motion and Smart views show: those with activity now
+//! Which cameras the Motion and Smart views single out: those with activity now
 //! or within the inactivity window, from the events NeuroWatch raises.
 //!
 //! - Motion View: [`EventKind::Motion`].
-//! - Smart View: motion, object detection ([`EventKind::Object`]) and the
+//! - Smart View (zooms in on them): motion, object detection ([`EventKind::Object`]) and the
 //!   cameras' analytics ([`EventKind::Intrusion`], [`EventKind::LineCrossing`]).
 //! - Stitched View shows every included camera and does not ask.
 //!
@@ -24,11 +24,13 @@ use nw_core::event::{EventKind, EventNotice, EventPhase};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-use super::config::DEFAULT_INACTIVITY_SECS;
+use super::config::{DEFAULT_INACTIVITY_SECS, MAX_INACTIVITY_SECS};
 use super::urls::ViewKind;
 
 /// Longest an event that never ended counts as going on.
 pub const MAX_ONGOING: Duration = Duration::from_secs(10 * 60);
+/// The longest inactivity window the settings allow.
+const MAX_WINDOW: Duration = Duration::from_secs(MAX_INACTIVITY_SECS as u64);
 /// Most events held open per camera and view; the oldest give way.
 const MAX_OPEN: usize = 64;
 
@@ -205,7 +207,12 @@ impl ActivityTracker {
 
     /// Forget activity that can no longer show a camera.
     pub fn prune(&mut self, now_ms: i64) {
-        let (window_ms, max_ongoing_ms) = (self.window_ms, self.max_ongoing_ms);
+        self.prune_after(now_ms, self.window());
+    }
+
+    /// Forget activity that is over for longer than `window`.
+    fn prune_after(&mut self, now_ms: i64, window: Duration) {
+        let (window_ms, max_ongoing_ms) = (millis(window), self.max_ongoing_ms);
         self.cams.retain(|_, cam| {
             cam.motion.prune(now_ms, window_ms, max_ongoing_ms);
             cam.smart.prune(now_ms, window_ms, max_ongoing_ms);
@@ -273,7 +280,11 @@ impl SharedActivity {
 
     pub fn observe(&self, notice: &EventNotice) {
         let now = self.now_ms();
-        self.lock().observe(notice, now);
+        let mut tracker = self.lock();
+        // No view may be watched for months: what is over is forgotten here
+        // too. A view's own window may be longer than the one known so far.
+        tracker.prune_after(now, MAX_WINDOW);
+        tracker.observe(notice, now);
     }
 
     pub fn set_window(&self, window: Duration) {
@@ -552,5 +563,26 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn activity_is_forgotten_even_when_nobody_watches_a_view() {
+        let long_ago = -(millis(MAX_ONGOING) + millis(MAX_WINDOW) + 1);
+        let shared = SharedActivity::default();
+        for n in 0..500 {
+            let gone = format!("gone{n}");
+            shared.lock().observe(
+                &notice(n, Some(&gone), EventKind::Motion, EventPhase::Start),
+                long_ago,
+            );
+        }
+        assert_eq!(shared.lock().tracked(), 500);
+        shared.observe(&notice(
+            501,
+            Some("front"),
+            EventKind::Motion,
+            EventPhase::Start,
+        ));
+        assert_eq!(shared.lock().tracked(), 1);
     }
 }

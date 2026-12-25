@@ -383,8 +383,8 @@ class RestreamPage(QWidget):
         views_card, views_layout, _ = settings_card(
             "Composite views",
             "Stitched View shows every included camera in one grid. Motion View shows only "
-            "cameras with recent motion, and Smart View cameras with recent motion or object "
-            "detection. They are encoded only while a player watches them.",
+            "cameras with recent motion. Smart View shows every camera and zooms in on those with "
+            "motion or object detection. They are encoded only while a player watches them.",
         )
         views_form = _form(views_layout)
         self.resolution_combo = QComboBox()
@@ -415,7 +415,8 @@ class RestreamPage(QWidget):
         self.inactivity_spin.setRange(MIN_INACTIVITY_SECS, MAX_INACTIVITY_SECS)
         self.inactivity_spin.setSuffix(" s")
         self.inactivity_spin.setToolTip(
-            "How long a camera stays in the Motion and Smart views after its last activity"
+            "How long a camera stays in Motion View, or zoomed in on Smart View, after its last "
+            "activity"
         )
         self.inactivity_spin.setAccessibleName("Inactivity window")
         views_form.addRow("Keep after activity:", self.inactivity_spin)
