@@ -87,7 +87,7 @@ impl Rates {
     /// the stream sends over time, for sizing storage (Cloud Backup prices).
     pub fn average_video_bps(&self) -> Option<u64> {
         (self.history_seconds >= AVERAGE_MIN_SECONDS)
-            .then(|| (self.history_bytes as f64 * 8.0 / self.history_seconds) as u64)
+            .then_some((self.history_bytes as f64 * 8.0 / self.history_seconds) as u64)
     }
 
     pub fn snapshot(&self, now: Instant) -> Option<RateSample> {
