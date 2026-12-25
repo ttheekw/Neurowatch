@@ -69,7 +69,7 @@ QPushButton:hover, QPushButton:focus { background: #2a2a40; color: white; }
 
 TABS = ("live", "playback", "events", "floorplans", "plugins", "settings")
 #: Views opened from the ≡ menu rather than a tab of their own.
-MENU_VIEWS = ("diagnostics",)
+MENU_VIEWS = ("diagnostics", "restreaming")
 #: Tab names that are not just the key capitalized.
 _TAB_LABELS = {"floorplans": "Floor plans"}
 
@@ -83,7 +83,7 @@ class TitleBar(QWidget):
     """Draggable title bar with tab navigation and window controls."""
 
     # "live" | "playback" | "events" | "floorplans" | "plugins" | "diagnostics"
-    # (≡ menu) | "settings"
+    # and "restreaming" (≡ menu) | "settings"
     tab_changed = Signal(str)
     export_config_requested = Signal()
     export_video_requested = Signal()
@@ -358,6 +358,9 @@ class TitleBar(QWidget):
             menu.addAction("Users && Permissions…", lambda: self.users_requested.emit())
             menu.addAction("Audit Log…", lambda: self.audit_log_requested.emit())
         menu.addAction("Diagnostics", lambda: self._activate("diagnostics"))
+        # Everyone sees and copies the stream addresses; only administrators
+        # change the settings (on the page itself).
+        menu.addAction("Restreaming", lambda: self._activate("restreaming"))
         for text, callback, role in self._extra_actions:
             if role is None or may(role):
                 menu.addAction(text, callback)

@@ -79,6 +79,7 @@ def test_menus_offer_only_what_the_account_may_do(qtbot):
     labels = [a.text() for a in bar._build_file_menu().actions() if not a.isSeparator()]
     assert labels == [
         "Diagnostics",
+        "Restreaming",  # viewers copy the stream addresses; the page is read-only
         "Change Password…",
         "Two-Step Sign-In…",
         "Sign Out (guard)",
@@ -102,9 +103,11 @@ def test_menus_offer_only_what_the_account_may_do(qtbot):
     labels = [a.text() for a in bar._build_file_menu().actions() if not a.isSeparator()]
     assert "Export Video…" in labels and "Settings" not in labels
     assert "Audit Log…" not in labels, "the audit log is for administrators"
+    assert labels.index("Restreaming") == labels.index("Diagnostics") + 1
     auth.set_session("t", {"username": "root", "role": "admin", "cameras": []})
     labels = [a.text() for a in bar._build_file_menu().actions() if not a.isSeparator()]
     assert labels.index("Audit Log…") == labels.index("Users && Permissions…") + 1
+    assert labels.index("Restreaming") == labels.index("Diagnostics") + 1
     requested: list[bool] = []
     bar.audit_log_requested.connect(lambda: requested.append(True))
     next(a for a in bar._build_file_menu().actions() if a.text() == "Audit Log…").trigger()

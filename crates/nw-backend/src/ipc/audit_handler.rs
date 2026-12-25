@@ -1177,6 +1177,32 @@ mod tests {
             )
             .await;
         assert!(mqtt["error"].is_null(), "{mqtt}");
+        // Restreaming's login: neither its name, its password nor the HA1
+        // stored for it is written, on the first change or a later one.
+        let restream = recorder
+            .call(
+                "restream.update",
+                json!({"config": {"enabled": false, "port": 9554, "access": {
+                    "require_login": true, "username": "rtsp-login", "password": "rtsp-secret"}}}),
+                None,
+                None,
+            )
+            .await;
+        assert!(restream["error"].is_null(), "{restream}");
+        let restream = recorder
+            .call(
+                "restream.update",
+                json!({"config": {"access": {
+                    "require_login": true, "username": "rtsp-login-2", "password": "rtsp-secret-2"}}}),
+                None,
+                None,
+            )
+            .await;
+        assert!(restream["error"].is_null(), "{restream}");
+        let restream_ha1s = [
+            crate::restream::config::password_ha1("rtsp-login", "rtsp-secret"),
+            crate::restream::config::password_ha1("rtsp-login-2", "rtsp-secret-2"),
+        ];
         let alerts = recorder
             .call(
                 "alerts.set",
@@ -1247,10 +1273,21 @@ mod tests {
             "plugin-secret",
             "user-secret-1",
             "path-secret",
+            "rtsp-login",
+            "rtsp-secret",
+            restream_ha1s[0].as_str(),
+            restream_ha1s[1].as_str(),
         ] {
             assert!(!dump.contains(secret), "{secret} in the audit log: {dump}");
             assert!(!csv.contains(secret), "{secret} in the export: {csv}");
         }
+        // The change itself is still recorded.
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.action == "setting_changed" && e.target.starts_with("restream.")),
+            "{dump}"
+        );
     }
 
     /// Store an entry as if made at `at_ms`.

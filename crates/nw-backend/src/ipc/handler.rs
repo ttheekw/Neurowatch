@@ -44,6 +44,7 @@ pub struct RpcHandler {
     export: ExportHandler,
     alerts: super::alerts_handler::AlertsHandler,
     mqtt: super::mqtt_handler::MqttHandler,
+    restream: super::restream_handler::RestreamHandler,
     plugins: super::plugins_handler::PluginsHandler,
     accounts: super::accounts_handler::AccountsHandler,
     audit: super::audit_handler::AuditHandler,
@@ -277,6 +278,7 @@ impl RpcHandler {
         let export = ExportHandler::new(Arc::clone(&state));
         let alerts = super::alerts_handler::AlertsHandler::new(Arc::clone(&state));
         let mqtt = super::mqtt_handler::MqttHandler::new(Arc::clone(&state));
+        let restream = super::restream_handler::RestreamHandler::new(Arc::clone(&state));
         let plugins = super::plugins_handler::PluginsHandler::new(Arc::clone(&state));
         let accounts = super::accounts_handler::AccountsHandler::new(Arc::clone(&state));
         let audit = super::audit_handler::AuditHandler::new(Arc::clone(&state));
@@ -291,6 +293,7 @@ impl RpcHandler {
             export,
             alerts,
             mqtt,
+            restream,
             plugins,
             accounts,
             audit,
@@ -425,6 +428,7 @@ impl RpcHandler {
             m if m.starts_with("export.") => self.export.dispatch(m, params).await,
             m if m.starts_with("alerts.") => self.alerts.dispatch(m, params).await,
             m if m.starts_with("mqtt.") => self.mqtt.dispatch(m, params).await,
+            m if m.starts_with("restream.") => self.restream.dispatch(m, params).await,
             m if m.starts_with("plugins.") => self.plugins.dispatch_as(m, params, caller).await,
             m if m.starts_with("talk.") => self.talk_dispatch(m, params).await,
             m if m.starts_with("auth.") || m.starts_with("accounts.") => {

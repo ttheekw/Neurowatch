@@ -39,7 +39,9 @@
 //! A visible watermark can be cropped or blurred out: it deters and helps
 //! tracing, it does not prove anything.
 
-mod font;
+/// The 5 × 7 bitmap font; also draws the camera names on the restreamed
+/// composite views (`crate::restream::composite::canvas`).
+pub(crate) mod font;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};

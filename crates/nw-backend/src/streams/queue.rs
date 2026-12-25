@@ -65,6 +65,10 @@ pub enum ConsumerKind {
     /// Cloud Backup's real-time copy (`cloud::backup`). Diagnostics reports
     /// it as a flag, not a role (as above).
     CloudBackup,
+    /// The RTSP restreaming relay of this stream (`crate::restream`), one
+    /// however many players watch it. Diagnostics reports it as a flag, not
+    /// a role (as above).
+    Restream,
 }
 
 /// How much a subscriber may fall behind, and what happens then.
@@ -199,6 +203,32 @@ impl SubscriberPolicy {
             consumer: ConsumerKind::Snapshot,
             max_units: 1,
             linger: Duration::ZERO,
+            ..Self::desktop_view()
+        }
+    }
+
+    /// The RTSP restreaming relay (`crate::restream::relay`): pictures and
+    /// sound, bounded like a live viewer's (a relay that falls behind skips
+    /// to the next keyframe; the camera's other subscribers never wait for
+    /// it), starting with the hub's whole cached GOP so a player's picture
+    /// starts at once.
+    pub fn restream() -> Self {
+        Self {
+            consumer: ConsumerKind::Restream,
+            whole_gop: true,
+            ..Self::live_video()
+        }
+    }
+
+    /// A camera tile of a restreamed composite view
+    /// (`crate::restream::composite`), decoded only when no other decoder
+    /// already shares this camera's pictures: pictures only, bounded like
+    /// a desktop decoder's (about a second behind at most, then skip to
+    /// the next keyframe), so a slow composite never holds up the camera's
+    /// other subscribers.
+    pub fn restream_tile() -> Self {
+        Self {
+            consumer: ConsumerKind::Restream,
             ..Self::desktop_view()
         }
     }
@@ -569,6 +599,49 @@ pub(crate) mod tests {
             queue.push_start(video(20 + i, false));
         }
         assert_eq!(queue.level().0, 4, "a keyframe, then three counted units");
+    }
+
+    #[test]
+    fn a_restream_relay_is_bounded_and_droppable_like_a_live_viewer() {
+        let policy = SubscriberPolicy::restream();
+        assert_eq!(policy.consumer, ConsumerKind::Restream);
+        assert!(policy.whole_gop && policy.start_at_keyframe);
+        assert_eq!(policy.overflow, Overflow::SkipToKeyframe);
+        assert_eq!(policy.media, None, "pictures and sound");
+        let live = SubscriberPolicy::live_video();
+        assert_eq!(
+            (policy.max_units, policy.max_bytes, policy.max_span),
+            (live.max_units, live.max_bytes, live.max_span)
+        );
+        // A relay that stops reading loses its own units; pushing never waits.
+        let queue = SubscriberQueue::new(policy);
+        queue.push(video(0, true));
+        for ms in 1..1000u64 {
+            queue.push(video(ms * 40, ms % 50 == 0));
+        }
+        assert!(queue.dropped() > 0);
+        assert!(queue.level().0 <= policy.max_units);
+    }
+
+    #[test]
+    fn a_composite_tile_takes_pictures_only_and_falls_behind_alone() {
+        let policy = SubscriberPolicy::restream_tile();
+        assert_eq!(policy.consumer, ConsumerKind::Restream);
+        assert_eq!(policy.media, Some(Media::Video));
+        assert_eq!(policy.overflow, Overflow::SkipToKeyframe);
+        assert!(policy.start_at_keyframe && !policy.whole_gop);
+        let desktop = SubscriberPolicy::desktop_view();
+        assert_eq!(
+            (policy.max_units, policy.max_bytes, policy.max_span),
+            (desktop.max_units, desktop.max_bytes, desktop.max_span)
+        );
+        let queue = SubscriberQueue::new(policy);
+        queue.push(video(0, true));
+        for ms in 1..1000u64 {
+            queue.push(video(ms * 40, ms % 50 == 0));
+        }
+        assert!(queue.dropped() > 0);
+        assert!(queue.level().0 <= policy.max_units);
     }
 
     #[test]

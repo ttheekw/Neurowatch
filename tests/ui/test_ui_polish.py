@@ -185,3 +185,21 @@ def test_diagnostics_opens_from_the_menu_not_a_tab(qtbot):
     assert shown == ["diagnostics"]
     bar.show_tab("live")  # the Live tab brings the wall back
     assert shown == ["diagnostics", "live"]
+
+
+def test_restreaming_opens_from_the_menu_not_a_tab(qtbot):
+    from neurowatch.widgets.title_bar import MENU_VIEWS, TABS
+
+    bar = TitleBar()
+    qtbot.addWidget(bar)
+    assert "restreaming" not in bar._tab_btns and "restreaming" not in TABS
+    assert "restreaming" in MENU_VIEWS
+    shown: list[str] = []
+    bar.tab_changed.connect(shown.append)
+    menu = bar._build_file_menu()
+    labels = [a.text() for a in menu.actions() if not a.isSeparator()]
+    assert labels.index("Restreaming") == labels.index("Diagnostics") + 1
+    next(a for a in menu.actions() if a.text() == "Restreaming").trigger()
+    assert shown == ["restreaming"]
+    bar.show_tab("live")
+    assert shown == ["restreaming", "live"]

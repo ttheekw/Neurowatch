@@ -43,6 +43,10 @@ pub struct StreamConnection {
     /// Cloud Backup is copying this stream in real time.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cloud_backup: bool,
+    /// RTSP restreaming forwards this stream to players on the LAN (one
+    /// subscription, however many players).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub restreamed: bool,
     /// A transcode (H.265 to H.264 or VP8, for browsers) reads this stream.
     /// Not a role: its own subscription counts under `browser`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -229,6 +233,7 @@ impl StreamHubs {
                     always_decoded: false,
                     shared_views: 0,
                     cloud_backup: false,
+                    restreamed: false,
                     transcode: self.transcodes.row(&key),
                 };
                 if let Some((_, hub)) = open.iter().find(|(source, _)| source == &key) {
@@ -237,6 +242,7 @@ impl StreamHubs {
                     row.always_decoded = roles.remove(&ConsumerKind::AlwaysDecode).is_some();
                     row.shared_views = roles.remove(&ConsumerKind::SharedView).unwrap_or(0);
                     row.cloud_backup = roles.remove(&ConsumerKind::CloudBackup).is_some();
+                    row.restreamed = roles.remove(&ConsumerKind::Restream).is_some();
                     row.consumers = roles.values().copied().fold(0u32, u32::saturating_add);
                     row.roles = roles;
                     (row.buffer_units, row.buffer_bytes) = core.cached();

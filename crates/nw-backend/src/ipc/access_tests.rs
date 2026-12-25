@@ -478,3 +478,51 @@ async fn security_floor_plans_are_changed_by_admins_and_shown_per_camera() {
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_file(path);
 }
+
+#[tokio::test]
+async fn security_restreaming_is_changed_by_admins_and_shown_per_camera() {
+    let (state, handler, path) = security_handler("restream");
+    let admin = security_login(&handler, "admin").await;
+    let viewer = security_login(&handler, "viewer").await;
+    let operator = security_login(&handler, "operator").await;
+    let all = security_login(&handler, "all").await;
+    let update = json!({"config": {
+        "enabled": false, "port": 9554,
+        "access": {"require_login": true, "username": "tv-login", "password": "rtsp-secret"}
+    }});
+    for token in [&viewer, &operator, &all] {
+        let refused = security_call(&handler, token, "restream.update", update.clone()).await;
+        assert_eq!(refused["error"]["code"], NOT_ALLOWED, "{refused}");
+    }
+    assert!(state.read().await.config.restream.is_default(), "nothing changed");
+    let saved = security_call(&handler, &admin, "restream.update", update).await;
+    assert_eq!(saved["result"]["config"]["port"], 9554, "{saved}");
+    assert_eq!(saved["result"]["config"]["access"]["username"], "tv-login");
+
+    // A viewer limited to cam-1: only its addresses, no composite view.
+    let limited = security_call(&handler, &viewer, "restream.get", json!({})).await;
+    let result = &limited["result"];
+    assert_eq!(result["urls"]["views"], json!([]), "{limited}");
+    let cameras: Vec<&str> = result["urls"]["cameras"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["camera_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(cameras, ["cam-1"]);
+    assert_eq!(result["status"]["streams"], json!([]));
+    let text = limited.to_string();
+    for hidden in ["tv-login", "rtsp-secret", "cam-2", "/views/"] {
+        assert!(!text.contains(hidden), "{hidden} in {text}");
+    }
+    let status = security_call(&handler, &viewer, "restream.status", json!({})).await;
+    assert_eq!(status["result"]["streams"], json!([]), "{status}");
+
+    // A viewer of every camera: every address, but not the login's name.
+    let everything = security_call(&handler, &all, "restream.get", json!({})).await;
+    let result = &everything["result"];
+    assert_eq!(result["urls"]["views"].as_array().unwrap().len(), 3);
+    assert_eq!(result["urls"]["cameras"].as_array().unwrap().len(), 2);
+    assert!(!everything.to_string().contains("tv-login"));
+    teardown(&state, &path).await;
+}

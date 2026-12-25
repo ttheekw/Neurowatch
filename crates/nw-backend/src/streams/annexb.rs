@@ -58,6 +58,12 @@ impl AnnexB {
         })
     }
 
+    /// The parameter sets (VPS/SPS/PPS) from `codec_data`, without start
+    /// codes; empty for units that are Annex-B already (theirs come inline).
+    pub fn parameter_sets(&self) -> &[Vec<u8>] {
+        &self.parameter_sets
+    }
+
     /// One unit as an Annex-B access unit; `None` when it is malformed.
     pub fn convert(&self, data: &[u8], keyframe: bool) -> Option<Vec<u8>> {
         if self.length_size == 0 {
@@ -242,6 +248,7 @@ mod tests {
             (converter.codec, converter.width, converter.height),
             (VideoCodec::H264, 640, 360)
         );
+        assert_eq!(converter.parameter_sets(), &[SPS.to_vec(), PPS.to_vec()]);
         let keyframe = converter.convert(&prefixed(&[&AUD, &IDR]), true).unwrap();
         assert_eq!(keyframe, annex_b(&[&AUD, &SPS, &PPS, &IDR]));
         let delta = converter

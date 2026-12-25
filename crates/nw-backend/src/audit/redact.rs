@@ -24,11 +24,12 @@ const SECRET_WORDS: &[&str] = &[
 ];
 
 /// Fields that are secret where they are (dotted paths, no array indexes):
-/// camera and broker logins, webhook addresses (which carry tokens), and
-/// plugin settings (opaque; they may hold a plugin's secrets).
+/// camera, broker and restreaming logins, webhook addresses (which carry
+/// tokens), and plugin settings (opaque; they may hold a plugin's secrets).
 const SECRET_PATHS: &[&str] = &[
     "cameras.username",
     "mqtt.username",
+    "restream.access.username",
     "alerts.channels.url",
     "plugins.bindings.config",
 ];
@@ -166,7 +167,11 @@ mod tests {
         assert!(is_secret_path("cameras.username"));
         assert!(is_secret_path("alerts.channels.url"));
         assert!(is_secret_path("plugins.bindings.config"));
+        assert!(is_secret_path("restream.access.username"));
+        assert!(is_secret_path("restream.access.password_ha1"));
         assert!(!is_secret_path("mqtt.host"));
+        assert!(!is_secret_path("restream.access.require_login"));
+        assert!(!is_secret_path("restream.port"));
 
         let camera = json!({
             "name": "Gate",
