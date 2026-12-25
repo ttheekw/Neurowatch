@@ -47,6 +47,8 @@ pub(crate) static BRANDS: &[Brand] = &[
         pairs: &[
             pair("/Streaming/Channels/101", "/Streaming/Channels/102"),
             pair("/h264/ch1/main/av_stream", "/h264/ch1/sub/av_stream"),
+            // EZVIZ firmware names the channel with a leading zero.
+            pair("/h264/ch01/main/av_stream", "/h264/ch01/sub/av_stream"),
         ],
         extras: &[],
     },
@@ -221,6 +223,19 @@ mod tests {
         );
         assert_eq!(ordered(Some("Amcrest"))[0].id, "dahua");
         assert_eq!(ordered(Some("TP-LINK"))[0].id, "tplink");
+        assert_eq!(ordered(Some("EZVIZ"))[0].id, "hikvision");
+    }
+
+    #[test]
+    fn ezviz_cameras_get_their_zero_padded_channel_paths() {
+        let hikvision = BRANDS
+            .iter()
+            .find(|b| b.id == "hikvision")
+            .expect("hikvision");
+        assert!(hikvision.pairs.contains(&pair(
+            "/h264/ch01/main/av_stream",
+            "/h264/ch01/sub/av_stream"
+        )));
     }
 
     #[test]

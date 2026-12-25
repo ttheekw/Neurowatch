@@ -839,6 +839,11 @@ fn config(rtsp_ports: Vec<u16>) -> DetectConfig {
         max_describes: 60,
         deadline: Duration::from_secs(8),
         idle_abandon: Duration::from_secs(5),
+        brand_probe: None,
+        probe_limits: crate::discovery::setup::common::Limits {
+            connect: Duration::from_millis(200),
+            reply: Duration::from_millis(300),
+        },
     }
 }
 

@@ -1,6 +1,8 @@
-//! Codec and picture size from a camera's SDP (the answer to `DESCRIBE`).
+//! Codec and picture size from a camera's SDP (the answer to `DESCRIBE`),
+//! and the codec and sample rate of its sound.
 //!
-//! Only the first video section is read. The size comes from the first of
+//! Only the first video section and the first audio section are read. The
+//! size comes from the first of
 //! `a=framesize`, `a=x-dimensions`, `a=cliprect` and the H.264 sequence
 //! parameter set in `sprop-parameter-sets` that the camera sent; when none
 //! did, it stays unknown. Camera input is untrusted: nothing here panics or
@@ -17,6 +19,10 @@ pub(crate) struct SdpInfo {
     pub height: Option<u32>,
     /// It has a video section (an audio-only answer is not a camera stream).
     pub has_video: bool,
+    /// The codec of the first audio section (`AAC`, `G.711 u-law`…).
+    pub audio_codec: Option<String>,
+    /// Its sample rate in Hz, when the SDP gives it.
+    pub audio_sample_rate: Option<u32>,
 }
 
 /// Sizes outside this are not believed.
@@ -42,11 +48,50 @@ fn codec_name(encoding: &str) -> String {
     }
 }
 
-/// Read the first video section of `sdp`.
+/// The name NeuroWatch shows for an audio `a=rtpmap` encoding name.
+fn audio_codec_name(encoding: &str) -> String {
+    let upper = encoding.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "MPEG4-GENERIC" | "MP4A-LATM" | "AAC" => "AAC".into(),
+        "PCMU" => "G.711 u-law".into(),
+        "PCMA" => "G.711 A-law".into(),
+        "OPUS" => "Opus".into(),
+        "G722" => "G.722".into(),
+        "L16" => "L16 PCM".into(),
+        "MPA" => "MPEG audio".into(),
+        name if name.starts_with("G726") => "G.726".into(),
+        _ => upper.chars().filter(|c| !c.is_control()).take(16).collect(),
+    }
+}
+
+/// The codec and rate of a static audio payload type (RFC 3551), for an
+/// audio section without `a=rtpmap`.
+fn static_audio(payload: &str) -> Option<(&'static str, u32)> {
+    match payload {
+        "0" => Some(("G.711 u-law", 8000)),
+        "8" => Some(("G.711 A-law", 8000)),
+        "9" => Some(("G.722", 8000)),
+        _ => None,
+    }
+}
+
+/// Which media section a line belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    /// Before any `m=`, or a section that is not read (a second video
+    /// section, a second audio section, application data…).
+    Other,
+    Video,
+    Audio,
+}
+
+/// Read the first video and first audio sections of `sdp`.
 pub(crate) fn parse(sdp: &str) -> SdpInfo {
     let mut info = SdpInfo::default();
-    let mut in_video = false;
+    let mut section = Section::Other;
+    let mut seen_audio = false;
     let mut payloads: Vec<String> = Vec::new();
+    let mut audio_payloads: Vec<String> = Vec::new();
     let mut framesize = None;
     let mut dimensions = None;
     let mut cliprect = None;
@@ -54,23 +99,46 @@ pub(crate) fn parse(sdp: &str) -> SdpInfo {
     for line in sdp.lines().take(512) {
         let line = line.trim();
         if let Some(media) = line.strip_prefix("m=") {
-            if info.has_video {
-                break;
-            }
             let mut fields = media.split_whitespace();
-            in_video = fields.next() == Some("video");
-            if in_video {
-                info.has_video = true;
-                payloads = fields.skip(2).take(16).map(str::to_owned).collect();
-            }
-            continue;
-        }
-        if !in_video {
+            section = match fields.next() {
+                Some("video") if !info.has_video => {
+                    info.has_video = true;
+                    payloads = fields.skip(2).take(16).map(str::to_owned).collect();
+                    Section::Video
+                }
+                Some("audio") if !seen_audio => {
+                    seen_audio = true;
+                    audio_payloads = fields.skip(2).take(16).map(str::to_owned).collect();
+                    Section::Audio
+                }
+                _ => Section::Other,
+            };
             continue;
         }
         let Some(attribute) = line.strip_prefix("a=") else {
             continue;
         };
+        if section == Section::Audio {
+            let (name, value) = attribute.split_once(':').unwrap_or((attribute, ""));
+            if name.eq_ignore_ascii_case("rtpmap") && info.audio_codec.is_none() {
+                if let Some((pt, rest)) = value.split_once(char::is_whitespace) {
+                    let ours = audio_payloads.is_empty() || audio_payloads.iter().any(|p| p == pt);
+                    let mut parts = rest.trim().split('/');
+                    let encoding = parts.next().unwrap_or_default();
+                    if ours && !encoding.trim().is_empty() {
+                        info.audio_codec = Some(audio_codec_name(encoding));
+                        info.audio_sample_rate = parts
+                            .next()
+                            .and_then(|rate| rate.trim().parse::<u32>().ok())
+                            .filter(|rate| (1000..=384_000).contains(rate));
+                    }
+                }
+            }
+            continue;
+        }
+        if section != Section::Video {
+            continue;
+        }
         let (name, value) = attribute.split_once(':').unwrap_or((attribute, ""));
         let for_us = |value: &str| -> Option<String> {
             let (pt, rest) = value.split_once(char::is_whitespace)?;
@@ -119,6 +187,12 @@ pub(crate) fn parse(sdp: &str) -> SdpInfo {
     if info.has_video && info.codec.is_none() && payloads.first().map(String::as_str) == Some("26")
     {
         info.codec = Some("MJPEG".into());
+    }
+    if info.audio_codec.is_none() {
+        if let Some((codec, rate)) = audio_payloads.first().and_then(|pt| static_audio(pt)) {
+            info.audio_codec = Some(codec.into());
+            info.audio_sample_rate = Some(rate);
+        }
     }
     if let Some((width, height)) = framesize.or(dimensions).or(cliprect).or(sps) {
         info.width = Some(width);
@@ -366,6 +440,48 @@ mod tests {
         assert!(!info.has_video);
         assert_eq!(info.codec, None);
         assert_eq!(parse(""), SdpInfo::default());
+    }
+
+    #[test]
+    fn the_first_audio_section_gives_its_codec_and_rate() {
+        let video =
+            "v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=framesize:96 1920-1080\r\n";
+        let with = |audio: &str| parse(&format!("{video}{audio}"));
+        let aac = with("m=audio 0 RTP/AVP 97\r\na=rtpmap:97 MPEG4-GENERIC/16000/1\r\na=fmtp:97 streamtype=5;mode=AAC-hbr\r\n");
+        assert_eq!(aac.audio_codec.as_deref(), Some("AAC"));
+        assert_eq!(aac.audio_sample_rate, Some(16_000));
+        // Video stays as it was.
+        assert_eq!(
+            (aac.codec.as_deref(), aac.width),
+            (Some("H264"), Some(1920))
+        );
+        let pcmu = with("m=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n");
+        assert_eq!(pcmu.audio_codec.as_deref(), Some("G.711 u-law"));
+        assert_eq!(pcmu.audio_sample_rate, Some(8000));
+        let pcma = with("m=audio 0 RTP/AVP 8\r\n");
+        assert_eq!(pcma.audio_codec.as_deref(), Some("G.711 A-law"));
+        assert_eq!(pcma.audio_sample_rate, Some(8000));
+        let opus = with("m=audio 0 RTP/AVP 111\r\na=rtpmap:111 opus/48000/2\r\n");
+        assert_eq!(opus.audio_codec.as_deref(), Some("Opus"));
+        assert_eq!(opus.audio_sample_rate, Some(48_000));
+        let latm = with("m=audio 0 RTP/AVP 98\r\na=rtpmap:98 MP4A-LATM/44100\r\n");
+        assert_eq!(latm.audio_codec.as_deref(), Some("AAC"));
+        let g726 = with("m=audio 0 RTP/AVP 99\r\na=rtpmap:99 G726-32/8000\r\n");
+        assert_eq!(g726.audio_codec.as_deref(), Some("G.726"));
+        // An rtpmap of another payload type is not this section's.
+        let other = with("m=audio 0 RTP/AVP 97\r\na=rtpmap:96 PCMU/8000\r\n");
+        assert_eq!(other.audio_codec, None);
+        // Audio before video counts too; only the first audio section does.
+        let first = parse("v=0\r\nm=audio 0 RTP/AVP 0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H265/90000\r\nm=audio 0 RTP/AVP 97\r\na=rtpmap:97 opus/48000\r\n");
+        assert_eq!(first.audio_codec.as_deref(), Some("G.711 u-law"));
+        assert_eq!(first.codec.as_deref(), Some("H265"));
+        // A video-only answer has no audio; an odd rate is not believed.
+        assert_eq!(parse(video).audio_codec, None);
+        let odd = with("m=audio 0 RTP/AVP 97\r\na=rtpmap:97 AAC/abc\r\n");
+        assert_eq!(
+            (odd.audio_codec.as_deref(), odd.audio_sample_rate),
+            (Some("AAC"), None)
+        );
     }
 
     #[test]

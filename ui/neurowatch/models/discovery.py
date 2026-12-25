@@ -31,6 +31,10 @@ def _number(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
+def _flag(value: object) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
 @dataclass(frozen=True)
 class Candidate:
     """A device that answered a search."""
@@ -53,6 +57,8 @@ class Candidate:
     #: Answers RTSP only; it can be added with a typed stream URL.
     stream_url_needed: bool = False
     note: str | None = None
+    #: Whether it can pan, tilt or zoom (from its ONVIF profiles); None: unknown.
+    ptz_supported: bool | None = None
 
     @classmethod
     def from_dict(cls, raw: dict) -> Candidate:
@@ -77,6 +83,7 @@ class Candidate:
             activated=activated if isinstance(activated, bool) else None,
             stream_url_needed=raw.get("stream_url_needed") is True,
             note=_text(raw.get("note")),
+            ptz_supported=_flag(raw.get("ptz_supported")),
         )
 
     @property
@@ -139,6 +146,9 @@ class StreamChoice:
     encoding: str | None = None
     source: str | None = None
     url: str | None = None
+    #: The sound the stream carries (``AAC``, ``G.711 u-law``…), when known.
+    audio_codec: str | None = None
+    audio_sample_rate: int | None = None
 
     @classmethod
     def from_dict(cls, raw: dict) -> StreamChoice:
@@ -150,6 +160,8 @@ class StreamChoice:
             encoding=_text(raw.get("encoding")),
             source=_text(raw.get("source")),
             url=_text(raw.get("url")),
+            audio_codec=_text(raw.get("audio_codec")),
+            audio_sample_rate=_number(raw.get("audio_sample_rate")),
         )
 
     @property
@@ -163,8 +175,96 @@ class StreamChoice:
 
 
 # ---------------------------------------------------------------------------
+# Live steps of a check or a setup (``steps`` in their statuses)
+# ---------------------------------------------------------------------------
+
+#: The step states the recorder reports.
+STEP_STATES = ("pending", "running", "ok", "warning", "failed", "skipped")
+
+
+@dataclass(frozen=True)
+class ProgressStep:
+    """One step of a camera check or setup, as the recorder reports it."""
+
+    step_id: str
+    label: str
+    #: ``pending``, ``running``, ``ok``, ``warning``, ``failed`` or ``skipped``.
+    status: str
+    detail: str | None = None
+    #: What the operator can do about it.
+    hint: str | None = None
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> ProgressStep:
+        status = str(raw.get("status") or "")
+        return cls(
+            step_id=str(raw.get("id") or ""),
+            label=str(raw.get("label") or ""),
+            status=status if status in STEP_STATES else "pending",
+            detail=_text(raw.get("detail")),
+            hint=_text(raw.get("hint")),
+        )
+
+
+def _steps(raw: object) -> tuple[ProgressStep, ...]:
+    if not isinstance(raw, list):
+        return ()
+    return tuple(ProgressStep.from_dict(s) for s in raw if isinstance(s, dict))
+
+
+def audio_text(codec: str | None, rate: int | None) -> str:
+    """``AAC, 16 kHz``; ``No audio`` without a codec."""
+    if not codec:
+        return "No audio"
+    if not rate:
+        return codec
+    khz = f"{rate // 1000}" if rate % 1000 == 0 else f"{rate / 1000:.1f}"
+    return f"{codec}, {khz} kHz"
+
+
+def ptz_text(supported: bool | None) -> str:
+    if supported is True:
+        return "Supported"
+    if supported is False:
+        return "Not supported"
+    return "Unknown (the camera did not answer ONVIF)"
+
+
+def media_summary(stream: StreamChoice | None, ptz_supported: bool | None) -> str:
+    """``Audio: AAC, 16 kHz · PTZ: Supported`` for the chosen main stream."""
+    audio = audio_text(stream.audio_codec, stream.audio_sample_rate) if stream else "Unknown"
+    return f"Audio: {audio} · PTZ: {ptz_text(ptz_supported)}"
+
+
+# ---------------------------------------------------------------------------
 # Finding a typed-in camera's streams (``camera.discovery.detect``)
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AutoEnableOffer:
+    """The recorder can turn this camera's RTSP on with its local sign-in."""
+
+    #: ``reolink`` or ``ezviz``.
+    brand: str
+    label: str
+    #: The camera named its maker (or its API answered); else its ports look like it.
+    confirmed: bool = False
+    how: str = ""
+
+    @classmethod
+    def from_dict(cls, raw: object) -> AutoEnableOffer | None:
+        if not isinstance(raw, dict):
+            return None
+        brand = _text(raw.get("brand"))
+        if brand not in ("reolink", "ezviz"):
+            return None
+        return cls(
+            brand=brand,
+            label=_text(raw.get("label")) or brand.capitalize(),
+            confirmed=raw.get("confirmed") is True,
+            how=str(raw.get("how") or ""),
+        )
 
 
 @dataclass(frozen=True)
@@ -200,6 +300,16 @@ class DetectStatus:
     streams: tuple[StreamChoice, ...] = ()
     main_stream_id: str | None = None
     sub_stream_id: str | None = None
+    #: What the check did so far, step by step.
+    steps: tuple[ProgressStep, ...] = ()
+    #: The maker identified: a key of ``camera_brands.BRANDS``.
+    brand_id: str | None = None
+    #: Offered when no RTSP port answered on a camera the recorder can set up.
+    auto_enable: AutoEnableOffer | None = None
+    audio_codec: str | None = None
+    audio_sample_rate: int | None = None
+    #: None: unknown (found without ONVIF).
+    ptz_supported: bool | None = None
 
     @classmethod
     def from_dict(cls, raw: dict[str, object]) -> DetectStatus:
@@ -230,6 +340,12 @@ class DetectStatus:
             else (),
             main_stream_id=_text(raw.get("main_stream_id")),
             sub_stream_id=_text(raw.get("sub_stream_id")),
+            steps=_steps(raw.get("steps")),
+            brand_id=_text(raw.get("brand_id")),
+            auto_enable=AutoEnableOffer.from_dict(raw.get("auto_enable")),
+            audio_codec=_text(raw.get("audio_codec")),
+            audio_sample_rate=_number(raw.get("audio_sample_rate")),
+            ptz_supported=_flag(raw.get("ptz_supported")),
         )
 
     def url_of(self, stream_id: str | None) -> str | None:
@@ -289,6 +405,91 @@ def detect_outcome_text(status: DetectStatus) -> tuple[str, str]:
     if outcome == "cancelled":
         return "muted", "Stopped."
     return "error", status.message or "The camera's streams could not be found."
+
+
+#: Outcomes after which turning RTSP on may help.
+AUTO_ENABLE_OUTCOMES = ("no_rtsp_port",)
+
+
+def onvif_failure_may_fall_back(message: str) -> bool:
+    """After a search pick's ONVIF read failed with ``message``: may the
+    usual RTSP stream addresses be tried? Not when the camera refused or asked
+    for the password (that would only spend more of its sign-in tries)."""
+    lowered = message.lower()
+    return not any(
+        words in lowered
+        for words in ("refused that username", "username and password", "not authorized")
+    )
+
+
+# ---------------------------------------------------------------------------
+# Turning a camera's RTSP on (``camera.setup.*``)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SetupStatus:
+    """A job turning a camera's local RTSP (and ONVIF) on. Never carries
+    credentials."""
+
+    setup_id: str
+    running: bool
+    brand: str
+    label: str
+    steps: tuple[ProgressStep, ...] = ()
+    #: ``enabled``, ``already_enabled``, ``enabled_not_ready``,
+    #: ``credentials_rejected``, ``sign_in_unconfirmed``,
+    #: ``encryption_unavailable``, ``not_this_brand``, ``unsupported``,
+    #: ``change_failed``, ``unreachable``, ``failed``, ``cancelled``, ``timed_out``.
+    outcome: str | None = None
+    message: str = ""
+    hint: str | None = None
+    rtsp_ready: bool = False
+    rtsp_port: int | None = None
+    sign_ins_unaccepted: int = 0
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, object]) -> SetupStatus:
+        unaccepted = raw.get("sign_ins_unaccepted")
+        return cls(
+            setup_id=str(raw.get("setup_id") or ""),
+            running=raw.get("status") == "running",
+            brand=str(raw.get("brand") or ""),
+            label=str(raw.get("label") or raw.get("brand") or "camera"),
+            steps=_steps(raw.get("steps")),
+            outcome=_text(raw.get("outcome")),
+            message=str(raw.get("message") or ""),
+            hint=_text(raw.get("hint")),
+            rtsp_ready=raw.get("rtsp_ready") is True,
+            rtsp_port=_number(raw.get("rtsp_port")),
+            sign_ins_unaccepted=unaccepted
+            if isinstance(unaccepted, int) and not isinstance(unaccepted, bool)
+            else 0,
+        )
+
+    @property
+    def turned_on(self) -> bool:
+        """RTSP is on (or was), so the streams can be loaded again."""
+        return self.outcome in ("enabled", "already_enabled", "enabled_not_ready")
+
+
+def setup_outcome_text(status: SetupStatus) -> tuple[str, str]:
+    """(tone, text) for the end of a setup, in plain words."""
+    outcome = status.outcome
+    if outcome in ("enabled", "already_enabled"):
+        return "success", status.message or "RTSP is on. Loading the streams…"
+    if outcome == "enabled_not_ready":
+        return "warning", status.message or (
+            "The setting was changed, but the camera's RTSP port did not open yet. "
+            "Load Streams again in a minute."
+        )
+    if outcome == "cancelled":
+        return "muted", "Stopped."
+    text = status.message or "RTSP could not be turned on."
+    if status.hint and status.hint not in text:
+        text = f"{text} {status.hint}"
+    tone = "warning" if outcome in ("encryption_unavailable", "timed_out") else "error"
+    return tone, text
 
 
 # ---------------------------------------------------------------------------

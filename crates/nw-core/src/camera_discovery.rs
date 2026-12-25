@@ -113,6 +113,10 @@ pub struct DiscoveryCandidate {
     /// A short explanation for the operator, e.g. why it cannot be added yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Whether the camera can pan, tilt or zoom: from its ONVIF media
+    /// profiles once its streams were read; unknown otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ptz_supported: Option<bool>,
 }
 
 /// A search and what it found so far.
@@ -143,6 +147,13 @@ pub struct StreamChoice {
     pub height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoding: Option<String>,
+    /// The codec of the sound the stream carries (`AAC`, `G.711`…), when
+    /// the camera says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_codec: Option<String>,
+    /// Its sample rate in Hz, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_sample_rate: Option<u32>,
     /// The ONVIF profile token: the `source` of a [`DiscoveryIdentity`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,

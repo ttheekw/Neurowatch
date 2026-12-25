@@ -23,6 +23,13 @@
 //! Credentials stay in the job and the candidate cache, as for `profiles`;
 //! statuses, messages and logs never carry them. Stream URLs carry no
 //! credentials and are pinned to the camera's address and port.
+//!
+//! While it runs, a check reports its steps (reachability, the maker, ONVIF,
+//! RTSP ports, stream addresses, audio and PTZ) for the dialog to show. When
+//! no RTSP port answers, a short look at the camera's other ports
+//! (`setup::brands::probe`, no credentials) names its maker where it can, so
+//! the dialog can give that maker's help and, for Reolink and EZVIZ, offer to
+//! turn RTSP on (`setup`, only when the operator asks).
 
 pub(crate) mod budget;
 pub(crate) mod pairing;
@@ -40,11 +47,14 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use super::onvif::{self, Credentials, MediaProfile, OnvifError};
+use super::progress::{Step, StepStatus, Steps};
 use super::rtsp::RtspDevice;
+use super::setup::brands::{self, Fingerprint, Known, ProbePorts};
+use super::setup::common::Limits;
 use super::{
     fetch_onvif_streams, locate, lock, opaque_id, present, prune as prune_all, resolve,
     stream_choice, suggested_streams, CachedStream, Candidate, DiscoveryError, DiscoveryService,
-    Inner, Origin, Reach, Result, CACHE_TTL,
+    Fetched, Inner, Origin, Reach, Result, CACHE_TTL,
 };
 use budget::{AuthBudget, Service, Tally};
 use pairing::{Found, Role};
@@ -103,6 +113,9 @@ pub(crate) struct DetectConfig {
     pub deadline: Duration,
     /// Without a status poll for this long (the dialog closed), it stops.
     pub idle_abandon: Duration,
+    /// Where to look for the maker when no RTSP port answers; none: no look.
+    pub brand_probe: Option<ProbePorts>,
+    pub probe_limits: Limits,
 }
 
 impl DetectConfig {
@@ -121,8 +134,39 @@ impl DetectConfig {
             max_describes: 60,
             deadline: Duration::from_secs(40),
             idle_abandon: Duration::from_secs(15),
+            brand_probe: Some(ProbePorts::REAL),
+            probe_limits: Limits {
+                connect: Duration::from_millis(700),
+                reply: Duration::from_millis(1500),
+            },
         }
     }
+}
+
+/// The steps a check reports, in order.
+fn plan() -> Steps {
+    Steps::new(&[
+        ("reach", "Checking the camera answers at this address"),
+        ("identify", "Identifying the camera's brand"),
+        ("onvif", "Asking over ONVIF"),
+        ("rtsp_ports", "Checking RTSP ports"),
+        ("rtsp_paths", "Trying main and grid stream addresses"),
+        ("media", "Checking audio and PTZ"),
+    ])
+}
+
+/// NeuroWatch can turn this camera's RTSP on with its local sign-in
+/// (`camera.setup.start`), if the operator asks.
+#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
+pub struct AutoEnable {
+    /// `reolink` or `ezviz`.
+    pub brand: &'static str,
+    pub label: &'static str,
+    /// The camera named its maker, or its API answered; else only its ports
+    /// look like that maker's.
+    pub confirmed: bool,
+    /// How the maker was identified, in plain words.
+    pub how: String,
 }
 
 #[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +225,18 @@ pub struct DetectStatus {
     pub streams: Vec<StreamChoice>,
     pub main_stream_id: Option<String>,
     pub sub_stream_id: Option<String>,
+    /// What the check did so far, step by step.
+    pub steps: Vec<Step>,
+    /// The maker identified, as a key of the desktop's brand help.
+    pub brand_id: Option<&'static str>,
+    /// Offered when no RTSP port answered on a camera whose RTSP NeuroWatch
+    /// can turn on.
+    pub auto_enable: Option<AutoEnable>,
+    /// The main stream's sound, when found.
+    pub audio_codec: Option<String>,
+    pub audio_sample_rate: Option<u32>,
+    /// From the camera's ONVIF profiles; unknown when found without ONVIF.
+    pub ptz_supported: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +271,17 @@ pub(super) struct DetectJob {
     stop: Option<StopReason>,
     last_poll: Instant,
     started: Instant,
+    steps: Steps,
+    brand_id: Option<&'static str>,
+    auto_enable: Option<AutoEnable>,
+    ptz: Option<bool>,
+}
+
+impl DetectJob {
+    /// Still checking `ip` (a setup of that camera waits for it).
+    pub(crate) fn is_running_for(&self, ip: Ipv4Addr) -> bool {
+        self.running && self.ip == ip
+    }
 }
 
 /// Drop finished checks that are old, or too many.
@@ -252,10 +319,8 @@ impl DiscoveryService {
         let (budget, key, earlier_at) = {
             let mut inner = self.lock();
             prune_all(&mut inner);
-            if inner
-                .detects
-                .values()
-                .any(|job| job.running && job.ip == ip)
+            if inner.detects.values().any(|job| job.is_running_for(ip))
+                || super::setup::running_for(&inner, ip)
             {
                 return Err(DiscoveryError(
                     "This camera is already being checked; wait for that check to finish.".into(),
@@ -296,7 +361,12 @@ impl DiscoveryService {
                 stop: None,
                 last_poll: now,
                 started: now,
+                steps: plan(),
+                brand_id: None,
+                auto_enable: None,
+                ptz: None,
             };
+            job.steps.set("reach", StepStatus::Running, None);
             if refused_lately {
                 let held = Tally {
                     held_back: true,
@@ -310,6 +380,13 @@ impl DiscoveryService {
                     DetectOutcome::SignInUnconfirmed
                 });
                 job.message = budget::refused_message(&held, max);
+                job.steps.set_with_hint(
+                    "onvif",
+                    StepStatus::Failed,
+                    "The password was not sent again, so the camera does not lock the account",
+                    "Check the username and password; another password starts afresh.",
+                );
+                job.steps.settle(StepStatus::Skipped, "Not started.");
                 inner.detects.insert(detect_id.clone(), job);
                 drop(inner);
                 tracing::info!(
@@ -354,6 +431,11 @@ impl DiscoveryService {
             .candidate_id
             .as_ref()
             .and_then(|id| inner.candidates.get(id));
+        let main = candidate.and_then(|c| {
+            c.streams
+                .iter()
+                .find(|s| Some(&s.stream_id) == job.main_stream_id.as_ref())
+        });
         Ok(DetectStatus {
             detect_id: job.id.clone(),
             status: if job.running { "running" } else { "done" },
@@ -374,6 +456,12 @@ impl DiscoveryService {
                 .unwrap_or_default(),
             main_stream_id: candidate.and(job.main_stream_id.clone()),
             sub_stream_id: candidate.and(job.sub_stream_id.clone()),
+            steps: job.steps.list(),
+            brand_id: job.brand_id,
+            auto_enable: job.auto_enable.clone(),
+            audio_codec: main.and_then(|s| s.profile.audio_codec.clone()),
+            audio_sample_rate: main.and_then(|s| s.profile.audio_sample_rate),
+            ptz_supported: candidate.and(job.ptz),
         })
     }
 
@@ -413,6 +501,11 @@ impl DiscoveryService {
             max_describes: 60,
             deadline: Duration::from_secs(8),
             idle_abandon: Duration::from_secs(5),
+            brand_probe: None,
+            probe_limits: Limits {
+                connect: Duration::from_millis(200),
+                reply: Duration::from_millis(300),
+            },
         })
     }
 
@@ -484,6 +577,10 @@ struct Job {
 #[derive(Default)]
 struct OnvifLeads {
     any_port_open: bool,
+    /// The ONVIF ports that accepted a connection.
+    open_ports: Vec<u16>,
+    /// The ONVIF device service answered (with or without the password).
+    answered: bool,
     /// ONVIF did not accept the password (refused, or not sent: budget).
     rejected: bool,
     needs_credentials: bool,
@@ -520,6 +617,25 @@ impl Job {
             job.done = done;
             job.total = total;
             job.message = message;
+        });
+    }
+
+    fn steps(&self, change: impl FnOnce(&mut Steps)) {
+        self.update(|job| change(&mut job.steps));
+    }
+
+    fn step(&self, id: &str, status: StepStatus, detail: Option<String>) {
+        self.steps(|steps| steps.set(id, status, detail));
+    }
+
+    /// The maker is known: the identify step says so (once).
+    fn identified(&self, brand: &'static brands::Brand, how: &str) {
+        let detail = format!("{} ({how})", brand.label);
+        self.update(|job| {
+            if job.brand_id.is_none() {
+                job.brand_id = Some(brand.id);
+                job.steps.set("identify", StepStatus::Ok, Some(detail));
+            }
         });
     }
 
@@ -568,9 +684,46 @@ impl Job {
             inner.candidates.insert(id.clone(), candidate);
             id
         });
+        let media = candidate_id
+            .as_ref()
+            .and_then(|id| inner.candidates.get(id))
+            .map(|candidate| {
+                let main = candidate
+                    .streams
+                    .iter()
+                    .find(|s| Some(&s.stream_id) == ending.main.as_ref());
+                (
+                    media_summary(main.map(|s| &s.profile), candidate.ptz),
+                    candidate.ptz,
+                )
+            });
         if let Some(job) = inner.detects.get_mut(&self.id) {
             job.running = false;
             job.stage = DetectStage::Finished;
+            match (&media, ending.outcome) {
+                (Some((summary, ptz)), DetectOutcome::Found) => {
+                    job.ptz = *ptz;
+                    job.steps
+                        .set("media", StepStatus::Ok, Some(summary.clone()));
+                }
+                _ => job.steps.set("media", StepStatus::Skipped, None),
+            }
+            if job.brand_id.is_none() && job.steps.status("identify") != Some(StepStatus::Warning) {
+                job.steps.set(
+                    "identify",
+                    StepStatus::Skipped,
+                    Some("The camera did not name its maker".into()),
+                );
+            }
+            let (running_as, why) = match ending.outcome {
+                DetectOutcome::Cancelled => (StepStatus::Skipped, "Stopped."),
+                DetectOutcome::TimedOut => (StepStatus::Failed, "The camera took too long."),
+                _ => (StepStatus::Skipped, "Not needed."),
+            };
+            job.steps.settle(running_as, why);
+            if ending.outcome != DetectOutcome::NoRtspPort {
+                job.auto_enable = None;
+            }
             job.outcome = Some(ending.outcome);
             job.message = ending.message;
             job.method = ending.method;
@@ -662,12 +815,28 @@ impl Job {
         let mut leads = OnvifLeads::default();
         let ports = self.ports_with_typed(&self.config.onvif_ports, 8);
         self.progress(DetectStage::Onvif, 0, 0, "Checking ONVIF…".into());
+        let label = format!("Asking over ONVIF (ports {})", port_list(&ports));
+        self.steps(|steps| {
+            steps.relabel("onvif", label);
+            steps.set("onvif", StepStatus::Running, None);
+        });
         let open = open_ports(self.ip, &ports, self.config.port_connect, &self.cancel).await;
         tracing::info!(detect_id = %self.id, stage = "onvif", open = ?open, "Camera stream detection");
         if open.is_empty() {
+            self.step(
+                "onvif",
+                StepStatus::Warning,
+                Some("No ONVIF port answered".into()),
+            );
             return Err(leads);
         }
         leads.any_port_open = true;
+        leads.open_ports = open.clone();
+        self.step(
+            "reach",
+            StepStatus::Ok,
+            Some(format!("Answers on port {}", port_list(&open))),
+        );
         let ask = async {
             let candidate = locate(self.ws_discovery, self.ip, self.port, Some(&open)).await;
             if !candidate.onvif_answered {
@@ -690,9 +859,18 @@ impl Job {
             asked = tokio::time::timeout(self.config.onvif_budget, ask) => asked.ok(),
         };
         let Some((mut candidate, streams)) = asked else {
+            self.step(
+                "onvif",
+                StepStatus::Warning,
+                Some("ONVIF did not answer in time".into()),
+            );
             return Err(leads);
         };
         leads.brand_hint = candidate.info.manufacturer.clone();
+        leads.answered = candidate.onvif_answered;
+        if let Some(brand) = leads.brand_hint.as_deref().and_then(brands::identify) {
+            self.identified(brand, "named over ONVIF");
+        }
         // Only a device service that gave the streams (with the password, or
         // without one) is kept for the camera: one that refused the password
         // would be asked with it again and again (snapshots, events, PTZ).
@@ -701,17 +879,30 @@ impl Job {
             .flatten();
         self.update(|job| job.onvif_device_url = device_url);
         match streams {
-            Some(Ok((info, streams))) if !streams.is_empty() => {
+            Some(Ok(Fetched { info, streams, ptz })) if !streams.is_empty() => {
                 if info != onvif::DeviceInfo::default() {
                     candidate.info = info;
                 }
+                let found = format!("Found {} stream(s) over ONVIF", streams.len());
                 candidate.streams = streams;
+                candidate.ptz = ptz;
                 candidate.credentials = self.credentials.clone();
                 candidate.reach = Reach::Ready;
                 candidate.expires = Instant::now() + CACHE_TTL;
                 let (main, sub) = suggested_streams(&candidate.streams);
                 let brand = candidate.info.manufacturer.clone();
-                self.update(|job| job.brand = brand);
+                if let Some(known) = brand.as_deref().and_then(brands::identify) {
+                    self.identified(known, "named over ONVIF");
+                }
+                self.update(|job| {
+                    job.brand = brand;
+                    job.steps.set("onvif", StepStatus::Ok, Some(found));
+                    let not_needed = Some("Not needed: ONVIF gave the streams".to_owned());
+                    job.steps
+                        .set("rtsp_ports", StepStatus::Skipped, not_needed.clone());
+                    job.steps.set("rtsp_paths", StepStatus::Skipped, not_needed);
+                    job.steps.set("media", StepStatus::Running, None);
+                });
                 return Ok(Ending {
                     outcome: DetectOutcome::Found,
                     message: "Found over ONVIF. Check the streams, then add the camera.".into(),
@@ -724,12 +915,45 @@ impl Job {
             Some(Err(OnvifError::Unauthorized)) => {
                 if self.credentials.is_some() {
                     leads.rejected = true;
-                    self.update(|job| job.onvif_rejected = true);
+                    self.update(|job| {
+                        job.onvif_rejected = true;
+                        job.steps.set_with_hint(
+                            "onvif",
+                            StepStatus::Failed,
+                            "ONVIF did not accept the username and password",
+                            "Check the username and password. Some cameras keep separate ONVIF users; the RTSP addresses are tried next.",
+                        );
+                    });
                 } else {
                     leads.needs_credentials = true;
+                    self.steps(|steps| {
+                        steps.set_with_hint(
+                            "onvif",
+                            StepStatus::Warning,
+                            "ONVIF asks for a username and password",
+                            "Enter the camera's username and password, then Load Streams again.",
+                        );
+                    });
                 }
             }
-            _ => {}
+            Some(Err(OnvifError::Disabled)) => self.step(
+                "onvif",
+                StepStatus::Warning,
+                Some("ONVIF is turned off on this camera".into()),
+            ),
+            Some(_) => self.step(
+                "onvif",
+                StepStatus::Warning,
+                Some("ONVIF answered but gave no streams".into()),
+            ),
+            None => self.step(
+                "onvif",
+                StepStatus::Warning,
+                Some(format!(
+                    "No ONVIF service answered on port {}",
+                    port_list(&open)
+                )),
+            ),
         }
         leads.candidate = Some(Box::new(candidate));
         Err(leads)
@@ -744,6 +968,11 @@ impl Job {
             total,
             format!("Checking RTSP ports ({})…", port_list(&ports)),
         );
+        let label = format!("Checking RTSP ports ({})", port_list(&ports));
+        self.steps(|steps| {
+            steps.relabel("rtsp_ports", label);
+            steps.set("rtsp_ports", StepStatus::Running, None);
+        });
         let checks = check_ports(self.ip, &ports, &self.config.rtsp, &self.cancel).await;
         if self.cancel.is_cancelled() {
             return Ending::plain(DetectOutcome::Cancelled, "Stopped.");
@@ -775,7 +1004,40 @@ impl Job {
             job.done = total;
         });
         tracing::info!(detect_id = %self.id, stage = "ports", open = ?open, "Camera stream detection");
+        if let Some(brand) = hint.as_deref().and_then(brands::identify) {
+            let how = if leads.brand_hint.is_some() {
+                "named over ONVIF"
+            } else {
+                "named by its RTSP server"
+            };
+            self.identified(brand, how);
+        }
+        if !open.is_empty() {
+            self.step(
+                "rtsp_ports",
+                StepStatus::Ok,
+                Some(format!("RTSP answers on port {}", port_list(&open))),
+            );
+            self.step(
+                "reach",
+                StepStatus::Ok,
+                Some(format!("Answers on port {}", port_list(&open))),
+            );
+        }
         if open.is_empty() {
+            self.steps(|steps| {
+                steps.set_with_hint(
+                    "rtsp_ports",
+                    StepStatus::Failed,
+                    format!("No RTSP port answered (tried {})", port_list(&ports)),
+                    "RTSP may be turned off in the camera: turn it on in the camera's app or web page, or enter the stream URL under Stream URLs.",
+                );
+            });
+            let (any_open, fingerprint) =
+                self.look_for_maker(any_open, &leads, hint.as_deref()).await;
+            if self.cancel.is_cancelled() {
+                return Ending::plain(DetectOutcome::Cancelled, "Stopped.");
+            }
             if leads.rejected {
                 let mut ending = self.sign_in_ending();
                 ending.message.push_str(" No RTSP port answered either.");
@@ -788,14 +1050,42 @@ impl Job {
                 );
             }
             return if any_open {
-                Ending::plain(
-                    DetectOutcome::NoRtspPort,
-                    format!(
+                let offer = fingerprint.as_ref().and_then(|found| {
+                    found.brand.setup.map(|kind| AutoEnable {
+                        brand: kind.id(),
+                        label: kind.label(),
+                        confirmed: found.confirmed,
+                        how: found.how.clone(),
+                    })
+                });
+                let message = match (&offer, &fingerprint) {
+                    (Some(offer), _) => format!(
+                        "No RTSP port answered (tried {}). This looks like a {} camera with RTSP turned off: NeuroWatch can turn it on for you, or turn it on in the {} app.",
+                        port_list(&ports),
+                        offer.label,
+                        offer.label
+                    ),
+                    (None, Some(found)) => format!(
+                        "No RTSP port answered (tried {}). This looks like a {} camera: see its tips below, or enter the stream URL under Stream URLs.",
+                        port_list(&ports),
+                        found.brand.label
+                    ),
+                    (None, None) => format!(
                         "No RTSP port answered (tried {}). Check the address, or enter the stream URL under Stream URLs.",
                         port_list(&ports)
                     ),
-                )
+                };
+                self.update(|job| job.auto_enable = offer);
+                Ending::plain(DetectOutcome::NoRtspPort, message)
             } else {
+                self.steps(|steps| {
+                    steps.set_with_hint(
+                        "reach",
+                        StepStatus::Failed,
+                        "Nothing answered at this address",
+                        "Check the address, and that the camera is on and on this network.",
+                    );
+                });
                 Ending::plain(
                     DetectOutcome::Unreachable,
                     "The camera did not answer at that address. Check the address and that the camera is on.",
@@ -860,12 +1150,13 @@ impl Job {
                 .position(|p| Some(*p) == last.map(|l| (l.0, l.1, l.2)))
                 .map_or(probes.len(), |at| at + 1);
             if let Some((port, brand, _)) = wave.first() {
-                self.progress(
-                    DetectStage::Paths,
-                    state.describes,
-                    state.total,
-                    trying(brand, *port, state.describes + 1, state.total),
+                let message = trying(brand, *port, state.describes + 1, state.total);
+                self.step(
+                    "rtsp_paths",
+                    StepStatus::Running,
+                    Some(message.trim_end_matches('…').to_owned()),
                 );
+                self.progress(DetectStage::Paths, state.describes, state.total, message);
             }
             let mut set = tokio::task::JoinSet::new();
             for (order, (port, brand, index)) in wave.iter().copied().enumerate() {
@@ -945,13 +1236,25 @@ impl Job {
             "Camera stream detection"
         );
         if let Some(stop) = stopped.filter(|_| found_main.is_none()) {
-            return self.stop_ending(stop);
+            let ending = self.stop_ending(stop);
+            self.paths_failed(&ending);
+            return ending;
         }
         let Some((port, brand, index, main)) = found_main else {
             if leads.rejected && !self.budget.is_accepted(Service::Rtsp) {
                 // ONVIF refused the password; RTSP found nothing without it.
-                return self.sign_in_ending();
+                let ending = self.sign_in_ending();
+                self.paths_failed(&ending);
+                return ending;
             }
+            self.steps(|steps| {
+                steps.set_with_hint(
+                    "rtsp_paths",
+                    StepStatus::Failed,
+                    format!("None of the usual stream addresses answered on port {}", port_list(open)),
+                    "Find the stream address in the camera's manual or web page and enter it under Stream URLs.",
+                );
+            });
             return Ending::plain(
                 DetectOutcome::NoStreamFound,
                 format!(
@@ -961,8 +1264,105 @@ impl Job {
             );
         };
         self.update(|job| job.brand = Some(brand.label.to_owned()));
+        if let Some(known) = brands::identify(brand.label) {
+            self.identified(known, "its stream addresses answered");
+        }
         let found = self.companions(port, brand, index, main, &mut state).await;
-        self.found(port, brand, found, servers, leads)
+        let ending = self.found(port, brand, found, servers, leads);
+        let detail = if ending.sub.is_some() {
+            format!(
+                "Main and grid stream found ({} addresses on port {port})",
+                label(brand)
+            )
+        } else {
+            format!(
+                "Main stream found, no separate grid stream ({} addresses on port {port})",
+                label(brand)
+            )
+        };
+        self.steps(|steps| {
+            steps.set("rtsp_paths", StepStatus::Ok, Some(detail));
+            steps.set("media", StepStatus::Running, None);
+        });
+        ending
+    }
+
+    /// The paths step ends with the reason the check stopped.
+    fn paths_failed(&self, ending: &Ending) {
+        let status = match ending.outcome {
+            DetectOutcome::Cancelled => StepStatus::Skipped,
+            DetectOutcome::CredentialsNeeded | DetectOutcome::PasswordTextNeeded => {
+                StepStatus::Warning
+            }
+            _ => StepStatus::Failed,
+        };
+        let message = ending.message.clone();
+        self.step("rtsp_paths", status, Some(message));
+    }
+
+    /// No RTSP port answered: look at the camera's other ports for its maker
+    /// (no credentials, bounded). Returns whether any port of the camera
+    /// answered, and the maker if one was found.
+    async fn look_for_maker(
+        &self,
+        any_open: bool,
+        leads: &OnvifLeads,
+        hint: Option<&str>,
+    ) -> (bool, Option<Fingerprint>) {
+        let names: Vec<&str> = hint.into_iter().collect();
+        let mut known = Known {
+            names,
+            rtsp_open: false,
+            onvif_answered: leads.answered,
+        };
+        let mut evidence = brands::Evidence {
+            tapo_open: leads.open_ports.contains(&2020),
+            ..brands::Evidence::default()
+        };
+        if let Some(ports) = self.config.brand_probe {
+            self.step(
+                "identify",
+                StepStatus::Running,
+                Some("Looking at the camera's other ports".into()),
+            );
+            let looked =
+                brands::probe(self.ip, ports, self.config.probe_limits, &self.cancel).await;
+            evidence = brands::Evidence {
+                tapo_open: looked.tapo_open || evidence.tapo_open,
+                ..looked
+            };
+        }
+        known.names.retain(|name| !name.trim().is_empty());
+        let found = brands::fingerprint(&known, &evidence);
+        let opened = any_open
+            || evidence.http_open
+            || evidence.https_open
+            || evidence.ezviz_open
+            || evidence.tapo_open;
+        match &found {
+            Some(found) if found.confirmed => self.identified(found.brand, &found.how),
+            Some(found) => {
+                let detail = format!("Probably {} ({})", found.brand.label, found.how);
+                let id = found.brand.id;
+                self.update(|job| {
+                    job.brand_id.get_or_insert(id);
+                    job.steps.set("identify", StepStatus::Warning, Some(detail));
+                });
+            }
+            None => {
+                self.update(|job| {
+                    if job.brand_id.is_none() {
+                        job.steps.set_with_hint(
+                            "identify",
+                            StepStatus::Warning,
+                            "Not identified",
+                            "Pick the camera's brand below for its sign-in and RTSP tips.",
+                        );
+                    }
+                });
+            }
+        }
+        (opened, found)
     }
 
     fn describe_args(&self) -> DescribeArgs {
@@ -1086,6 +1486,8 @@ impl Job {
                     width: stream.info.width,
                     height: stream.info.height,
                     encoding: stream.info.codec.clone(),
+                    audio_codec: stream.info.audio_codec.clone(),
+                    audio_sample_rate: stream.info.audio_sample_rate,
                 },
                 url: format!("rtsp://{}:{}{}", self.ip, stream.port, stream.path),
             })
@@ -1154,6 +1556,24 @@ fn trying(brand: &Brand, port: u16, at: u32, total: u32) -> String {
         label(brand),
         at.min(total)
     )
+}
+
+/// "Audio: AAC, 16 kHz · PTZ: supported", in plain words.
+fn media_summary(main: Option<&MediaProfile>, ptz: Option<bool>) -> String {
+    let audio = match main.and_then(|p| p.audio_codec.as_deref()) {
+        Some(codec) => match main.and_then(|p| p.audio_sample_rate) {
+            Some(rate) if rate % 1000 == 0 => format!("Audio: {codec}, {} kHz", rate / 1000),
+            Some(rate) => format!("Audio: {codec}, {:.1} kHz", f64::from(rate) / 1000.0),
+            None => format!("Audio: {codec}"),
+        },
+        None => "No audio track".to_owned(),
+    };
+    let ptz = match ptz {
+        Some(true) => "PTZ: supported",
+        Some(false) => "PTZ: not supported",
+        None => "PTZ: unknown (no ONVIF)",
+    };
+    format!("{audio} · {ptz}")
 }
 
 fn port_list(ports: &[u16]) -> String {

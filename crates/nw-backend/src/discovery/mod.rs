@@ -16,8 +16,10 @@ pub mod detect;
 pub mod matchers;
 pub mod net;
 pub mod onvif;
+pub mod progress;
 pub mod rtsp;
 pub mod sadp;
+pub mod setup;
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -177,6 +179,8 @@ struct Candidate {
     rtsp: Option<RtspDevice>,
     /// SADP found it with an address outside the searched interface's network.
     outside_network: bool,
+    /// Its ONVIF profiles carry a PTZ configuration (known once read).
+    ptz: Option<bool>,
 }
 
 struct Scan {
@@ -199,6 +203,8 @@ struct Inner {
     detects: HashMap<String, detect::DetectJob>,
     /// Passwords cameras did not accept lately, per address (`detect`).
     sign_ins: detect::budget::SignIns,
+    /// Turning RTSP and ONVIF on with a camera's local sign-in (`setup`).
+    setups: HashMap<String, setup::SetupJob>,
 }
 
 /// The discovery service of one node. Cheap to share; every UI uses the same one.
@@ -209,6 +215,8 @@ pub struct DiscoveryService {
     allow_loopback: bool,
     /// Ports, time limits and budgets of stream detection.
     detect: detect::DetectConfig,
+    /// Ports and time limits of turning a camera's RTSP on.
+    setup: setup::SetupConfig,
 }
 
 impl Default for DiscoveryService {
@@ -240,6 +248,7 @@ impl DiscoveryService {
             ports: Ports::REAL,
             allow_loopback: false,
             detect: detect::DetectConfig::real(),
+            setup: setup::SetupConfig::real(),
         }
     }
 
@@ -262,6 +271,7 @@ impl DiscoveryService {
             ports,
             allow_loopback: true,
             detect: detect::DetectConfig::real(),
+            setup: setup::SetupConfig::real(),
         }
     }
 
@@ -435,11 +445,12 @@ impl DiscoveryService {
         }
         let credentials = credentials.filter(|c| !c.username.is_empty());
         match fetch_streams(&candidate, credentials.as_ref()).await {
-            Ok((info, streams)) => {
+            Ok(Fetched { info, streams, ptz }) => {
                 if info != DeviceInfo::default() {
                     candidate.info = info;
                 }
                 candidate.streams = streams;
+                candidate.ptz = ptz.or(candidate.ptz);
                 candidate.credentials = credentials;
                 candidate.reach = Reach::Ready;
             }
@@ -621,6 +632,7 @@ fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
 
 fn prune(inner: &mut Inner) {
     detect::prune(inner);
+    setup::prune(inner);
     let now = Instant::now();
     inner.candidates.retain(|_, c| c.expires > now);
     inner.scans.retain(|_, s| {
@@ -656,6 +668,8 @@ fn stream_choice(stream: &CachedStream, include_url: bool) -> StreamChoice {
         width: stream.profile.width,
         height: stream.profile.height,
         encoding: stream.profile.encoding.clone(),
+        audio_codec: stream.profile.audio_codec.clone(),
+        audio_sample_rate: stream.profile.audio_sample_rate,
         source: Some(stream.profile.token.clone()),
         url: include_url.then(|| stream.url.clone()),
     }
@@ -763,6 +777,7 @@ fn present(candidate: &Candidate, cameras: &[CameraConfig]) -> DiscoveryCandidat
         state,
         matched_camera: matched,
         endpoint_reference: candidate.endpoint_reference.clone(),
+        ptz_supported: candidate.ptz,
     }
 }
 
@@ -793,6 +808,7 @@ fn new_candidate(
         sadp: None,
         rtsp: None,
         outside_network: false,
+        ptz: None,
     }
 }
 
@@ -882,6 +898,7 @@ fn merge(existing: Candidate, new: Candidate) -> Candidate {
     base.credentials = base.credentials.or(other.credentials);
     base.sadp = base.sadp.or(other.sadp);
     base.rtsp = base.rtsp.or(other.rtsp);
+    base.ptz = base.ptz.or(other.ptz);
     // Only SADP sees devices outside the network; any other answer is from inside.
     base.outside_network &= other.outside_network;
     if other.reach.rank() > base.reach.rank() {
@@ -1030,8 +1047,9 @@ async fn enrich(candidate: &mut Candidate) {
                 candidate.onvif_answered = true;
                 promote(candidate, &url);
                 client.sync_clock(&url).await;
-                if let Ok((_, streams)) = fetch_streams(candidate, None).await {
-                    candidate.streams = streams;
+                if let Ok(fetched) = fetch_streams(candidate, None).await {
+                    candidate.streams = fetched.streams;
+                    candidate.ptz = fetched.ptz;
                 }
                 return;
             }
@@ -1058,12 +1076,31 @@ fn promote(candidate: &mut Candidate, url: &str) {
     }
 }
 
+/// What reading a camera's streams gave.
+struct Fetched {
+    info: DeviceInfo,
+    streams: Vec<CachedStream>,
+    /// From its ONVIF profiles; unknown for the maker's usual stream paths.
+    ptz: Option<bool>,
+}
+
+impl Fetched {
+    /// The maker's usual stream paths (ONVIF off): nothing more is known.
+    fn maker_paths(candidate: &Candidate, streams: Vec<CachedStream>) -> Self {
+        Self {
+            info: candidate.info.clone(),
+            streams,
+            ptz: None,
+        }
+    }
+}
+
 /// Device information and every stream of a candidate: over ONVIF, else
 /// (ONVIF off) the maker's usual stream paths when they are known.
 async fn fetch_streams(
     candidate: &Candidate,
     credentials: Option<&Credentials>,
-) -> std::result::Result<(DeviceInfo, Vec<CachedStream>), OnvifError> {
+) -> std::result::Result<Fetched, OnvifError> {
     fetch_streams_with(candidate, credentials, true, None).await
 }
 
@@ -1075,7 +1112,7 @@ async fn fetch_onvif_streams(
     credentials: Option<&Credentials>,
     budget: Arc<detect::budget::AuthBudget>,
     stage_limit: u32,
-) -> std::result::Result<(DeviceInfo, Vec<CachedStream>), OnvifError> {
+) -> std::result::Result<Fetched, OnvifError> {
     fetch_streams_with(candidate, credentials, false, Some((budget, stage_limit))).await
 }
 
@@ -1084,7 +1121,7 @@ async fn fetch_streams_with(
     credentials: Option<&Credentials>,
     maker_paths: bool,
     budget: Option<(Arc<detect::budget::AuthBudget>, u32)>,
-) -> std::result::Result<(DeviceInfo, Vec<CachedStream>), OnvifError> {
+) -> std::result::Result<Fetched, OnvifError> {
     let maker_streams = |candidate: &Candidate| {
         if maker_paths {
             template_streams(candidate)
@@ -1110,16 +1147,16 @@ async fn fetch_streams_with(
             }
             // ONVIF off, or (found without ONVIF) a web page that is not ONVIF.
             Err(OnvifError::Disabled) if maker_streams(candidate).is_some() => {
-                return Ok((
-                    candidate.info.clone(),
+                return Ok(Fetched::maker_paths(
+                    candidate,
                     maker_streams(candidate).unwrap_or_default(),
                 ));
             }
             Err(OnvifError::Invalid(_))
                 if candidate.origin != Origin::Onvif && maker_streams(candidate).is_some() =>
             {
-                return Ok((
-                    candidate.info.clone(),
+                return Ok(Fetched::maker_paths(
+                    candidate,
                     maker_streams(candidate).unwrap_or_default(),
                 ));
             }
@@ -1138,11 +1175,11 @@ async fn fetch_streams_with(
             Err(OnvifError::Unauthorized) => return Err(OnvifError::Unauthorized),
             Err(_) => device_url.clone(),
         };
-        let profiles = onvif::parse_profiles(
-            &client
-                .call(&media_url, "<trt:GetProfiles/>", credentials)
-                .await?,
-        )?;
+        let profiles_reply = client
+            .call(&media_url, "<trt:GetProfiles/>", credentials)
+            .await?;
+        let profiles = onvif::parse_profiles(&profiles_reply)?;
+        let ptz = Some(onvif::profiles_have_ptz(&profiles_reply));
         let mut streams = Vec::new();
         for profile in profiles {
             let Ok(reply) = client
@@ -1168,10 +1205,10 @@ async fn fetch_streams_with(
                 "the camera offered no RTSP streams".into(),
             ));
         }
-        return Ok((info, streams));
+        return Ok(Fetched { info, streams, ptz });
     }
     if let Some(streams) = maker_streams(candidate) {
-        return Ok((candidate.info.clone(), streams));
+        return Ok(Fetched::maker_paths(candidate, streams));
     }
     Err(last)
 }
