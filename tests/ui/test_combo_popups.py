@@ -9,9 +9,11 @@ Network's network list). The themes switch every combo to the list mode.
 from __future__ import annotations
 
 import pytest
+from PySide6.QtCore import QPoint
 from PySide6.QtWidgets import QApplication, QComboBox, QStyle, QStyleOptionComboBox, QWidget
 
 from neurowatch.theme import apply_app_theme
+from neurowatch.utils.screens import screen_of
 
 
 @pytest.fixture
@@ -68,6 +70,13 @@ def test_drop_downs_open_a_list_showing_their_items(qtbot, themed_app, build) ->
         view = combo.view()
         shown = min(combo.count(), combo.maxVisibleItems())
         rows = sum(view.sizeHintForRow(i) for i in range(shown))
-        assert view.viewport().height() >= rows, f"{name}: list cut to fewer than {shown} rows"
+        # Qt cuts a list to the screen space above or below its field (the
+        # offscreen screen is 800 px high): only that may shorten it.
+        screen = screen_of(combo).availableGeometry()
+        top = combo.mapToGlobal(QPoint(0, 0)).y()
+        space = max(top - screen.top(), screen.bottom() - (top + combo.height()))
+        frame = view.window().height() - view.viewport().height()
+        wanted = min(rows, max(space - frame, 4 * view.sizeHintForRow(0)))
+        assert view.viewport().height() >= wanted, f"{name}: list cut to fewer than {shown} rows"
         assert view.sizeHintForRow(0) >= 20, f"{name}: rows too cramped"
         combo.hidePopup()

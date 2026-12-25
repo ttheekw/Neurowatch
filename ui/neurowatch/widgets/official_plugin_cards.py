@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from typing import Any
 
 from PySide6.QtCore import Qt, QThread, Signal
@@ -664,6 +665,14 @@ class OfficialPluginCards(QWidget):
                 self._check_errors[plugin] = "The recorder's answer could not be read."
             else:
                 self._checks[plugin] = checked
+                # Until the list is read again below, its release is the one
+                # known before this check: the button would name that one.
+                self._plugins = [
+                    replace(p, latest=checked.latest, update_available=checked.newer)
+                    if p.id == plugin
+                    else p
+                    for p in self._plugins
+                ]
         self._render()
         # The recorder now lists the latest release too.
         self.refresh()

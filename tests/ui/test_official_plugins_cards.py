@@ -890,6 +890,8 @@ def test_the_compact_row_is_lower_than_the_cards(qtbot) -> None:
         return wanted if wanted > 0 else cards.sizeHint().height()
 
     assert not cards.compact and all(isinstance(c, PluginCard) for c in cards.cards.values())
+    # Qt shows a widget added to a shown one on the next pass of the event loop.
+    qtbot.waitUntil(lambda: not any(c.isHidden() for c in cards.cards.values()), timeout=3000)
     full = height()
     cards.set_compact(True)
     assert all(isinstance(c, CompactPluginLine) for c in cards.cards.values())
@@ -946,3 +948,17 @@ def test_a_finished_install_shows_the_new_plugin_in_the_list(qtbot) -> None:
     qtbot.waitUntil(lambda: view.official.isVisibleTo(view), timeout=3000)
     assert not view._empty_card.isAncestorOf(view.official)
     view.stop()
+
+
+def test_a_check_names_the_release_it_found_before_the_list_is_read_again(qtbot) -> None:
+    recorder = FakeRecorder()
+    _managed_motion(recorder)
+    recorder.entry("nw.motion").update(latest="0.2.3", update_available=False)
+    cards = _cards(qtbot, recorder)
+    cards.refresh = lambda: None  # the list has not answered yet
+    cards._checking = "nw.motion"
+    cards._on_checked({"latest": "0.3.0", "installed": "0.2.3", "newer": True})
+    motion = cards.cards["nw.motion"]
+    assert _texts(motion)["update"] == "Update to 0.3.0"
+    assert motion.outcome.text() == "Version 0.3.0 is available."
+    cards.shutdown()

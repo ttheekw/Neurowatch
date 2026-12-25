@@ -38,6 +38,8 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   turn it on; only administrators can change it, and everyone can copy the
   addresses. On Windows, the firewall may ask once to allow NeuroWatch on your
   network when you turn it on.
+- **Fixed: checking a plugin for an update** could name the previous release for a
+  moment ("Update to 0.2.3") when a newer one had just been found.
 - **Turn on a Reolink or EZVIZ camera's RTSP from Add Camera.** When **Load
   Streams** finds no RTSP port on a Reolink or EZVIZ camera, one button signs
   in to it on your network and turns on only its local RTSP (and, on Reolink,

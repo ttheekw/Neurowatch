@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 import pytest
+from PySide6.QtCore import QEvent
 from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -30,6 +31,9 @@ from neurowatch.widgets.status_bar_widget import StatusBarWidget
 
 @pytest.fixture
 def use_theme(qapp: QApplication) -> Iterator[object]:
+    # Dialogs that earlier tests closed wait for an event loop to delete them;
+    # a theme change would restyle every one of them (seconds each).
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     sheet, previous = qapp.styleSheet(), qapp.property("nwThemeStylesheet")
     yield lambda name: theme.apply_app_theme(qapp, name)
     theme.apply_app_theme(qapp, "dark")
