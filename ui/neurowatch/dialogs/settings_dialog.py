@@ -47,6 +47,13 @@ from neurowatch.models.archive import (
     ArchiveStatus,
     MissingLocation,
 )
+from neurowatch.models.picture_health import (
+    MAX_INTERVAL,
+    MIN_INTERVAL,
+    SENSITIVITIES,
+    PictureCheckSettings,
+    settings_from_reply,
+)
 from neurowatch.models.preview_fps import (
     DENSE_WALL_TILES,
     MAX_HIDDEN_FPS,
@@ -75,6 +82,7 @@ from neurowatch.models.watermark import has_setting as has_watermark_setting
 from neurowatch.service.startup import StartupPrefs
 from neurowatch.theme import (
     apply_dialog_theme,
+    as_switch,
     set_button_variant,
     set_label_role,
     set_status_tone,
@@ -84,6 +92,7 @@ from neurowatch.utils import recorder_time
 from neurowatch.utils.dialogs import run_dialog
 from neurowatch.utils.screens import screen_of
 from neurowatch.utils.threads import Worker, retire
+from neurowatch.widgets import picture_health_panel
 from neurowatch.widgets.form_parts import Segmented, settings_card
 from neurowatch.widgets.window_chrome import install_dialog_chrome, resize_window
 
@@ -283,6 +292,8 @@ class SettingsDialog(QDialog):
         self._archive_worker: _ArchiveStatusWorker | None = None
         self._use_worker: _UseLocationWorker | None = None
         self._decoder_worker: _DecoderStatusWorker | None = None
+        self._picture_worker: picture_health_panel._PictureHealthWorker | None = None
+        self._picture_loaded: PictureCheckSettings | None = None
         self._chosen_drive: Drive | None = None
         apply_dialog_theme(self)
 
@@ -379,6 +390,7 @@ class SettingsDialog(QDialog):
         general_form.addRow("Overlay opacity:", opacity_row)
         self._pages["general"].addWidget(general)
         self._pages["general"].addWidget(self._build_updates(update_check, update_check_forced_off))
+        self._pages["general"].addWidget(self._build_picture_checks())
 
         wall_cfg = self._config.get("wall", {})
         wall, wall_form = self._card("Layout", "How the wall arranges and pages your cameras.")
@@ -629,6 +641,7 @@ class SettingsDialog(QDialog):
         self._read_archive_status()
         self._read_failover_status()
         self._read_decoder_status()
+        self._read_picture_checks()
 
     def _build_wall_drawings(self) -> QFrame:
         """Which analytics plugin drawings the video wall shows: none, each
@@ -694,6 +707,129 @@ class SettingsDialog(QDialog):
             set_label_role(self._update_check_env_note, "hint")
             form.addRow(self._update_check_env_note)
         return card
+
+    # ------------------------------------------------------------------
+    # Camera picture checks
+    # ------------------------------------------------------------------
+
+    def _build_picture_checks(self) -> QFrame:
+        """General → Camera picture checks: whether the recorder compares each
+        camera's picture with its reference picture, how often and how
+        readily it warns. Kept by the recorder apart from these settings: read
+        when the dialog opens, saved with Save; a recorder that does not
+        answer leaves the card off."""
+        card, form = self._card(
+            "Camera picture checks",
+            "Warn when a camera is covered, moved, out of focus or stuck in night mode.",
+        )
+        self._picture_card = card
+        self._picture_enabled = as_switch(QCheckBox("Check camera pictures"))
+        self._picture_enabled.setAccessibleName("Check camera pictures")
+        form.addRow(self._picture_enabled)
+        self._picture_interval = QSpinBox()
+        self._picture_interval.setRange(MIN_INTERVAL, MAX_INTERVAL)
+        self._picture_interval.setSuffix(" min")
+        self._picture_interval.setAccessibleName("Minutes between picture checks")
+        form.addRow("Check every:", self._picture_interval)
+        self._picture_sensitivity = QComboBox()
+        self._picture_sensitivity.setAccessibleName("Picture check sensitivity")
+        for value in SENSITIVITIES:
+            self._picture_sensitivity.addItem(value.capitalize(), value)
+        form.addRow("Sensitivity:", self._picture_sensitivity)
+        hint = QLabel(
+            "Each check uses a picture the recorder already has, so it never adds a"
+            " connection to a camera. Open a camera's Picture Health from its menu to compare"
+            " its picture with the reference."
+        )
+        hint.setWordWrap(True)
+        set_label_role(hint, "hint")
+        form.addRow(hint)
+        self._picture_note = QLabel("Reading the picture check settings…")
+        self._picture_note.setWordWrap(True)
+        set_label_role(self._picture_note, "hint")
+        form.addRow(self._picture_note)
+        self._picture_enabled.toggled.connect(self._picture_interval.setEnabled)
+        self._picture_enabled.toggled.connect(self._picture_sensitivity.setEnabled)
+        self._show_picture_checks(PictureCheckSettings())
+        for control in (self._picture_enabled, self._picture_interval, self._picture_sensitivity):
+            control.setEnabled(False)
+        card.setVisible(self._endpoint is not None)
+        return card
+
+    def _show_picture_checks(self, settings: PictureCheckSettings) -> None:
+        self._picture_enabled.setChecked(settings.enabled)
+        self._picture_interval.setValue(settings.interval_minutes)
+        index = self._picture_sensitivity.findData(settings.sensitivity)
+        self._picture_sensitivity.setCurrentIndex(max(0, index))
+
+    def _read_picture_checks(self) -> None:
+        if self._endpoint is None:
+            return
+        worker = picture_health_panel._PictureHealthWorker(
+            self._endpoint, "picture_health.status", {}
+        )
+        worker.done.connect(self._on_picture_checks)
+        worker.finished.connect(worker.deleteLater)
+        self._picture_worker = worker
+        worker.start()
+
+    def _on_picture_checks(self, result: object) -> None:
+        self._picture_worker = None
+        settings = settings_from_reply(result)
+        if settings is None:
+            # Silent: a recorder without picture checks, or none answering.
+            self._picture_note.setText("The recorder did not report its picture checks.")
+            return
+        self._picture_loaded = settings
+        self._show_picture_checks(settings)
+        self._picture_enabled.setEnabled(True)
+        self._picture_interval.setEnabled(settings.enabled)
+        self._picture_sensitivity.setEnabled(settings.enabled)
+        self._picture_note.setVisible(False)
+
+    def picture_checks(self) -> PictureCheckSettings | None:
+        """The picture check settings as edited; None until the recorder's were
+        read."""
+        loaded = self._picture_loaded
+        if loaded is None:
+            return None
+        sensitivity = self._picture_sensitivity.currentData()
+        return PictureCheckSettings(
+            enabled=self._picture_enabled.isChecked(),
+            interval_minutes=self._picture_interval.value(),
+            sensitivity=sensitivity if isinstance(sensitivity, str) else loaded.sensitivity,
+            auto_reference=loaded.auto_reference,
+            disabled_cameras=loaded.disabled_cameras,
+        )
+
+    def _save_picture_checks(self) -> None:
+        """Send changed picture check settings to the recorder, in the
+        background; a failure is silent (the old settings stay)."""
+        wanted = self.picture_checks()
+        if self._endpoint is None or wanted is None or wanted == self._picture_loaded:
+            return
+        worker = picture_health_panel._PictureHealthWorker(
+            self._endpoint,
+            "picture_health.configure",
+            {
+                "enabled": wanted.enabled,
+                "interval_minutes": wanted.interval_minutes,
+                "sensitivity": wanted.sensitivity,
+            },
+        )
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+        retire(worker)  # outlives the dialog: kept until it finishes
+
+    def _stop_picture_checks(self) -> None:
+        worker, self._picture_worker = self._picture_worker, None
+        if worker is None:
+            return
+        try:
+            worker.done.disconnect(self._on_picture_checks)
+        except (RuntimeError, TypeError):
+            pass
+        retire(worker)
 
     def _build_time_zone(self, form: QFormLayout) -> None:
         """General → Time zone: the recorder's time zone, an IANA zone picked
@@ -798,6 +934,7 @@ class SettingsDialog(QDialog):
             self._update_timezone_note()
             self._timezone.setFocus()
             return
+        self._save_picture_checks()
         super().accept()
 
     def update_check(self) -> bool | None:
@@ -1754,6 +1891,7 @@ class SettingsDialog(QDialog):
 
     def done(self, result: int) -> None:
         self._stop_scan()
+        self._stop_picture_checks()
         super().done(result)
 
     def _browse_storage(self) -> None:

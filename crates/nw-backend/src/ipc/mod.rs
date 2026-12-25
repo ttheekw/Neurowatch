@@ -8,6 +8,7 @@ pub mod export_handler;
 pub mod floor_plans_handler;
 pub mod handler;
 pub mod mqtt_handler;
+pub mod picture_health_handler;
 pub mod plugins_handler;
 pub mod recording_handler;
 #[cfg(test)]

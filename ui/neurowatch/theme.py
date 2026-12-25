@@ -1176,8 +1176,20 @@ def _dialog_stylesheet(c: ColorTokens) -> str:
             _calendar_rules(c),
             _menu_rules(c),
             _tooltip_rules(c),
+            _picture_health_rules(c),
         )
     )
+
+
+def _picture_health_rules(c: ColorTokens) -> str:
+    """The Picture Health window's "zones and masks may be off" callout."""
+    return f"""
+QFrame#pictureHealthCallout[tone="warning"] {{
+    background: {_tint(c.warning, c.surface, 0.10)};
+    border: 1px solid {_tint(c.warning, c.surface, 0.40)};
+    border-radius: 8px;
+}}
+"""
 
 
 def menu_stylesheet(theme_name: str | None = None) -> str:

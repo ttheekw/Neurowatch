@@ -178,6 +178,7 @@ class CellWidget(QWidget):
     add_camera_requested = Signal()
     camera_drop_requested = Signal(str)
     ptz_requested = Signal(str)
+    picture_health_requested = Signal(str)  # cam_id: its picture health window
     bookmark_requested = Signal(str)  # cam_id: mark this moment
     talk_requested = Signal(str)  # cam_id: talk through its speaker
     edit_requested = Signal(str)  # cam_id
@@ -1145,11 +1146,15 @@ class CellWidget(QWidget):
             menu.addAction("Edit Camera", lambda: self.edit_requested.emit(cam_id))
             menu.addAction("Remove Camera", lambda: self.remove_requested.emit(cam_id))
             menu.addSeparator()
-        if self._mode != "playback" and may("operator"):
-            # The dialog asks the camera what it can do (ptz.capabilities).
-            menu.addAction("PTZ Controls…", lambda: self.ptz_requested.emit(cam_id))
-            menu.addAction("Add Bookmark…", lambda: self.bookmark_requested.emit(cam_id))
-            menu.addAction("Talk…", lambda: self.talk_requested.emit(cam_id))
+        if self._mode != "playback":
+            if may("operator"):
+                # The dialog asks the camera what it can do (ptz.capabilities).
+                menu.addAction("PTZ Controls…", lambda: self.ptz_requested.emit(cam_id))
+            # Read-only for viewers; nothing is asked of the recorder until it opens.
+            menu.addAction("Picture Health…", lambda: self.picture_health_requested.emit(cam_id))
+            if may("operator"):
+                menu.addAction("Add Bookmark…", lambda: self.bookmark_requested.emit(cam_id))
+                menu.addAction("Talk…", lambda: self.talk_requested.emit(cam_id))
         self._add_stream_menu(menu, cam_id)
         self._add_tile_size_menu(menu, cam_id)
         self._add_move_menu(menu, cam_id)

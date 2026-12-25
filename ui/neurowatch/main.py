@@ -402,6 +402,7 @@ class MainWindow(QMainWindow):
         self._add_worker: _IpcCallWorker | None = None
         self._edit_workers: dict[str, _IpcCallWorker] = {}
         self._ptz_dialogs: dict[str, Any] = {}
+        self._picture_health_dialogs: dict[str, Any] = {}
         self._talk_dialogs: dict[str, Any] = {}
         self._settings_worker: _SettingsSaveWorker | None = None
         self._startup_worker: _StartupApplyWorker | None = None
@@ -598,6 +599,7 @@ class MainWindow(QMainWindow):
         self._wall.camera_quality_requested.connect(self._on_camera_quality_requested)
         self._wall.cell_edit_requested.connect(self._on_edit_camera)
         self._wall.cell_ptz_requested.connect(self._on_ptz)
+        self._wall.cell_picture_health_requested.connect(self._on_picture_health)
         self._wall.cell_bookmark_requested.connect(self._on_bookmark)
         self._wall.cell_talk_requested.connect(self._on_talk)
         self._wall.cell_remove_requested.connect(self._on_remove_camera)
@@ -613,6 +615,7 @@ class MainWindow(QMainWindow):
         self._camera_panel.edit_requested.connect(self._on_edit_camera)
         self._camera_panel.remove_requested.connect(self._on_remove_camera)
         self._camera_panel.fullscreen_requested.connect(self._on_expand_cell)
+        self._camera_panel.picture_health_requested.connect(self._on_picture_health)
         self._wall.camera_status_changed.connect(self._camera_panel.set_camera_status)
         live_layout.addWidget(self._camera_panel)
 
@@ -1002,6 +1005,9 @@ class MainWindow(QMainWindow):
         for dialog in list(self._ptz_dialogs.values()):
             dialog.close()
         self._ptz_dialogs.clear()
+        for picture_dialog in list(self._picture_health_dialogs.values()):
+            picture_dialog.close()
+        self._picture_health_dialogs.clear()
         for dialog in list(self._talk_dialogs.values()):
             dialog.close()
         self._talk_dialogs.clear()
@@ -1067,6 +1073,23 @@ class MainWindow(QMainWindow):
             self._ptz_dialogs[camera.id] = dialog
             dialog.closed.connect(lambda: self._ptz_dialogs.pop(camera.id, None))
         dialog = self._ptz_dialogs[camera.id]
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _on_picture_health(self, cam_id: str | None) -> None:
+        """One modeless Picture Health window per camera; nothing is asked of
+        the recorder before it opens."""
+        from neurowatch.dialogs.picture_health_dialog import PictureHealthDialog
+
+        camera = next((cam for cam in self._cameras if cam.id == cam_id), None)
+        if camera is None:
+            return
+        dialog = self._picture_health_dialogs.get(camera.id)
+        if dialog is None:
+            dialog = PictureHealthDialog(self._ipc_endpoint(), camera.id, camera.name, self)
+            self._picture_health_dialogs[camera.id] = dialog
+            dialog.closed.connect(lambda cam=camera.id: self._picture_health_dialogs.pop(cam, None))
         dialog.show()
         dialog.raise_()
         dialog.activateWindow()
@@ -1825,6 +1848,7 @@ class MainWindow(QMainWindow):
         window.wall.camera_quality_requested.connect(self._on_camera_quality_requested)
         window.wall.cell_edit_requested.connect(self._on_edit_camera)
         window.wall.cell_ptz_requested.connect(self._on_ptz)
+        window.wall.cell_picture_health_requested.connect(self._on_picture_health)
         window.wall.cell_bookmark_requested.connect(self._on_bookmark)
         window.wall.cell_talk_requested.connect(self._on_talk)
         window.wall.cell_remove_requested.connect(self._on_remove_camera)

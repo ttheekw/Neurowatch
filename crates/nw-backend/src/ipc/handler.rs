@@ -48,6 +48,7 @@ pub struct RpcHandler {
     accounts: super::accounts_handler::AccountsHandler,
     audit: super::audit_handler::AuditHandler,
     floor_plans: super::floor_plans_handler::FloorPlansHandler,
+    picture_health: super::picture_health_handler::PictureHealthHandler,
     events: EventsHandler,
     viewer: ViewerHandler,
     viewer_manager: Arc<ViewerManager>,
@@ -281,6 +282,8 @@ impl RpcHandler {
         let accounts = super::accounts_handler::AccountsHandler::new(Arc::clone(&state));
         let audit = super::audit_handler::AuditHandler::new(Arc::clone(&state));
         let floor_plans = super::floor_plans_handler::FloorPlansHandler::new(Arc::clone(&state));
+        let picture_health =
+            super::picture_health_handler::PictureHealthHandler::new(Arc::clone(&state));
         let events = EventsHandler::new(Arc::clone(&state));
         let viewer = ViewerHandler::new(Arc::clone(&state), Arc::clone(&viewer_manager));
         Self {
@@ -295,6 +298,7 @@ impl RpcHandler {
             accounts,
             audit,
             floor_plans,
+            picture_health,
             events,
             viewer,
             viewer_manager,
@@ -433,6 +437,7 @@ impl RpcHandler {
             m if m.starts_with("viewer.") => self.viewer.dispatch(m, params).await,
             m if m.starts_with("audit.") => self.audit.dispatch(m, params, caller).await,
             m if m.starts_with("floor_plans.") => self.floor_plans.dispatch(m, params).await,
+            m if m.starts_with("picture_health.") => self.picture_health.dispatch(m, params).await,
             m if m.starts_with("motion.") || m.starts_with("events.") => {
                 self.events.dispatch(m, params).await
             }
@@ -864,6 +869,8 @@ impl RpcHandler {
         st.stop_supervisor(&id);
         st.clear_live_stream(&id);
         st.stream_health.forget(&id);
+        st.picture_health
+            .request(crate::picture_health::Request::Forget(id.clone()));
         st.forget_manual_recording(&id);
         st.placement.forget(&id);
         st.config.cameras.remove(idx);

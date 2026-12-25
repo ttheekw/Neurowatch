@@ -29,6 +29,7 @@ pub mod local_time;
 pub mod logging;
 pub mod mqtt;
 pub mod onvif_events;
+pub mod picture_health;
 pub mod pipeline;
 pub mod playback;
 pub mod plugin_host;

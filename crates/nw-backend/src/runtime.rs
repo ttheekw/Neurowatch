@@ -339,6 +339,14 @@ async fn run() -> anyhow::Result<()> {
             Arc::clone(&state),
             shutdown_tx.subscribe(),
         ));
+        // Camera picture health: low-priority checks of each camera's picture
+        // against its reference, from streams already flowing only.
+        let hub = Arc::clone(&state.read().await.events);
+        tokio::spawn(crate::picture_health::run(
+            Arc::clone(&state),
+            hub,
+            shutdown_tx.subscribe(),
+        ));
         let (hub, alerts, mqtt) = {
             let st = state.read().await;
             (

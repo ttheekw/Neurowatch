@@ -12,6 +12,7 @@ pub mod event;
 pub mod frame;
 pub mod ipc;
 pub mod json;
+pub mod picture_health;
 pub mod privacy;
 pub mod stats;
 pub mod traits;

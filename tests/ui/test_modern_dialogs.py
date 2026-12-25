@@ -344,7 +344,7 @@ def test_camera_panel_context_menu_is_themed(qtbot):
     menu = panel._build_context_menu(cam)
     assert menu.styleSheet() == theme.menu_stylesheet()
     labels = [a.text() for a in menu.actions() if not a.isSeparator()]
-    assert labels == ["Edit", "Remove", "Open Full-Screen", "Copy URL"]
+    assert labels == ["Edit", "Remove", "Open Full-Screen", "Copy URL", "Picture Health…"]
     remove = next(a for a in menu.actions() if a.text() == "Remove")
     with qtbot.waitSignal(panel.remove_requested, timeout=500) as blocker:
         remove.trigger()

@@ -22,6 +22,13 @@ const TAIL: &str = "videoconvert ! videoscale name=snapshot_scale ! video/x-raw,
 /// (the shape kept), for an event picture to be drawn on or cropped
 /// ([`crate::events::picture`]).
 const FRAME_TAIL: &str = "videoconvert ! videoscale ! video/x-raw,format=RGB,pixel-aspect-ratio=1/1,width=[16,1920],height=[16,1080] ! appsink name=snapshot_sink max-buffers=1 drop=true sync=false";
+/// A small decoded picture for picture health ([`SnapshotService::capture_passive`]):
+/// `FRAME_TAIL` fitted within `{w}` × `{h}`, the shape kept.
+const SMALL_FRAME_TAIL: &str = "videoconvert ! videoscale ! video/x-raw,format=RGB,pixel-aspect-ratio=1/1,width=[16,{w}],height=[16,{h}] ! appsink name=snapshot_sink max-buffers=1 drop=true sync=false";
+/// Largest picture [`SnapshotService::capture_passive`] decodes to.
+const MAX_SMALL_FRAME: (u32, u32) = (640, 360);
+/// Longest [`SnapshotService::capture_passive`] waits for an open stream's keyframe.
+const PASSIVE_KEYFRAME_WAIT: Duration = Duration::from_secs(2);
 /// A better picture of an event (its highest score) is taken from a keyframe
 /// at most this long before the scored picture…
 const BEST_BEFORE_US: i64 = 1_000_000;
@@ -123,6 +130,10 @@ pub struct SnapshotService {
     cache: Mutex<HashMap<String, Keyframe>>,
     used: AtomicUsize,
     slots: Arc<tokio::sync::Semaphore>,
+    /// Picture health's own decode slot ([`Self::capture_passive`]): it
+    /// never takes `slots`, so it never makes a user's snapshot or an event
+    /// picture wait or fail.
+    passive: Arc<tokio::sync::Semaphore>,
 }
 impl Default for SnapshotService {
     fn default() -> Self {
@@ -131,6 +142,7 @@ impl Default for SnapshotService {
             cache: Mutex::default(),
             used: AtomicUsize::new(0),
             slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            passive: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 }
@@ -261,6 +273,54 @@ impl SnapshotService {
     ) -> Result<(Decoded, Option<i64>), String> {
         let shared = shared_capture(&self.streams, &camera)?;
         self.capture_inner(camera, shared, since_us, output).await
+    }
+
+    /// A small decoded picture of `camera`, at most `width` × `height` (the
+    /// shape kept), from a stream that is already flowing: the recording's
+    /// cached keyframe (at most 10 s old), else the keyframe of a shared
+    /// connection that is already streaming. It never opens a connection or
+    /// a device and never takes the shared snapshot slots: `Ok(None)` when
+    /// no such picture is there, or while another passive picture is being
+    /// decoded. A masked camera gives only masked pictures (its masked
+    /// connection, or the cache kept under its masks); one whose source
+    /// cannot be masked is refused. For picture health
+    /// ([`crate::picture_health`]).
+    pub async fn capture_passive(
+        &self,
+        camera: nw_core::camera::CameraConfig,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<image::RgbImage>, String> {
+        let shared = shared_capture(&self.streams, &camera)?;
+        let Ok(permit) = self.passive.clone().try_acquire_owned() else {
+            return Ok(None);
+        };
+        let cached = self.latest(&crate::streams::privacy::picture_cache_id(&camera));
+        let streams = Arc::clone(&self.streams);
+        let tail = SMALL_FRAME_TAIL
+            .replace("{w}", &width.clamp(16, MAX_SMALL_FRAME.0).to_string())
+            .replace("{h}", &height.clamp(16, MAX_SMALL_FRAME.1).to_string());
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let keyframe = match cached {
+                Some(keyframe) => keyframe,
+                None if shared => match streams.open_keyframe(&camera, PASSIVE_KEYFRAME_WAIT) {
+                    Some((caps, buffer)) => Keyframe {
+                        caps,
+                        buffer,
+                        seen: Instant::now(),
+                    },
+                    None => return Ok(None),
+                },
+                None => return Ok(None),
+            };
+            match decode_keyframe_with(&keyframe, &tail, Output::Frame)? {
+                Decoded::Frame(frame) => Ok(Some(frame)),
+                Decoded::Jpeg(_) => Err("Snapshot picture missing".to_owned()),
+            }
+        })
+        .await
+        .map_err(|_| "Snapshot worker stopped".to_owned())?
     }
 
     /// A picture of the first keyframe of an open stream of `camera` whose
@@ -438,9 +498,13 @@ impl KeyframeSink for KeyframeFanout {
 }
 
 fn decode_keyframe(frame: &Keyframe, output: Output) -> Result<Decoded, String> {
+    decode_keyframe_with(frame, output.tail(), output)
+}
+
+/// [`decode_keyframe`] through `tail`, which ends as `output`'s does.
+fn decode_keyframe_with(frame: &Keyframe, tail: &str, output: Output) -> Result<Decoded, String> {
     let pipeline = crate::pipeline::builder::build(&format!(
-        "appsrc name=snapshot_source format=time ! decodebin ! {}",
-        output.tail()
+        "appsrc name=snapshot_source format=time ! decodebin ! {tail}"
     ))
     .map_err(|_| "Snapshot decoder unavailable".to_owned())?;
     let _guard = StopPipeline(pipeline.clone());
@@ -2284,5 +2348,72 @@ mod tests {
             .unwrap()
             .unwrap();
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// Picture health's capture never connects: with no stream flowing and
+    /// nothing cached it gives nothing, at once, and never takes the shared
+    /// snapshot slots.
+    #[tokio::test]
+    async fn a_passive_capture_without_a_flowing_stream_gives_nothing() {
+        let service = SnapshotService::default();
+        let camera = nw_core::camera::CameraConfig::new("Gate", "rtsp://127.0.0.1:9/live");
+        let started = Instant::now();
+        let frame = service.capture_passive(camera, 320, 180).await.unwrap();
+        assert!(frame.is_none());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(service.slots.available_permits(), 2);
+        assert_eq!(service.passive.available_permits(), 1);
+        // No connection was opened for it.
+        assert!(service
+            .streams
+            .streaming_source(&nw_core::camera::CameraConfig::new(
+                "Gate",
+                "rtsp://127.0.0.1:9/live"
+            ))
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_passive_capture_of_an_unmaskable_masked_camera_is_refused() {
+        let service = SnapshotService::default();
+        let mut device = nw_core::camera::CameraConfig::new("Cam", "/dev/video0");
+        device.privacy_masks = vec![nw_core::privacy::PrivacyMask::rect(0.0, 0.0, 0.5, 0.5)];
+        assert_eq!(
+            service.capture_passive(device, 320, 180).await.unwrap_err(),
+            crate::pipeline::UNMASKABLE_SOURCE
+        );
+        assert_eq!(service.passive.available_permits(), 1);
+    }
+
+    /// One passive picture at a time; the shared slots stay free all along.
+    #[tokio::test]
+    async fn a_passive_capture_has_its_own_single_slot() {
+        let service = SnapshotService::default();
+        let camera = nw_core::camera::CameraConfig::new("Gate", "rtsp://127.0.0.1:9/live");
+        let (caps, buffer) = jpeg_sample();
+        service.record(&camera.id, caps, buffer);
+        let held = service.passive.clone().try_acquire_owned().unwrap();
+        assert!(service
+            .capture_passive(camera.clone(), 320, 180)
+            .await
+            .unwrap()
+            .is_none());
+        drop(held);
+        // The user's snapshots are untouched while one is decoded.
+        let busy_slots = service.slots.clone().acquire_many_owned(2).await.unwrap();
+        let frame = service
+            .capture_passive(camera, 160, 90)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            frame.width() <= 160 && frame.height() <= 90,
+            "{:?}",
+            frame.dimensions()
+        );
+        assert!(frame.width() >= 150, "shape kept: {:?}", frame.dimensions());
+        drop(busy_slots);
+        assert_eq!(service.slots.available_permits(), 2);
+        assert_eq!(service.passive.available_permits(), 1);
     }
 }

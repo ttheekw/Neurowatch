@@ -115,6 +115,28 @@ def _no_camera_settings_network():
 
 
 @pytest.fixture(autouse=True)
+def _no_picture_health_network():
+    """Picture health panels and the settings card never ask the user's recorder.
+
+    A subclass stays offline even if a queued thread starts after teardown.
+    Tests that exercise calls use the returned original class with a fake client.
+    """
+    from neurowatch.widgets import picture_health_panel
+
+    original = picture_health_panel._PictureHealthWorker
+
+    class OfflinePictureHealthWorker(original):
+        def run(self):
+            self.done.emit(RuntimeError("Offline picture health test"))
+
+    picture_health_panel._PictureHealthWorker = OfflinePictureHealthWorker
+    try:
+        yield original
+    finally:
+        picture_health_panel._PictureHealthWorker = original
+
+
+@pytest.fixture(autouse=True)
 def _no_alert_network():
     """Desktop alert feeds (main window, tray) never ask a user's real recorder."""
     from neurowatch.ipc import alert_feed

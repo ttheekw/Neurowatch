@@ -142,6 +142,9 @@ pub struct AppState {
     /// Analytics plugin sessions (`crate::plugin_host`).
     pub plugins: Arc<crate::plugin_host::PluginHost>,
     pub snapshots: Arc<crate::snapshot::SnapshotService>,
+    /// Camera picture health: its status, settings and requests
+    /// (`crate::picture_health`); its checks run on their own worker.
+    pub picture_health: Arc<crate::picture_health::PictureHealth>,
     /// Cloud Backup's latest status (set by `crate::cloud::backup`; "off"
     /// without a cloud link or plan): health events, `system.status`.
     pub backup: Arc<crate::cloud::backup::BackupStatus>,
@@ -242,6 +245,9 @@ impl AppState {
             talk: Arc::new(crate::talk::TalkService::default()),
             plugins,
             snapshots,
+            picture_health: Arc::new(crate::picture_health::PictureHealth::new(
+                crate::picture_health::default_root(),
+            )),
             backup: Arc::default(),
             identities: Arc::default(),
         };

@@ -51,6 +51,7 @@ are.
 | [Event clips in alert notifications](alert-clips.md) of masked recordings | Yes |
 | Analytics plugins: the video they receive and the decoded pictures they share | Yes |
 | Cloud backup of the camera's video | Yes |
+| [Camera picture health](picture-health.md): its reference and current pictures and the pictures of its events | Yes, and masked areas are left out of the comparison |
 | Recordings made **before** the mask was saved, and their playback and exports | **No**: existing recordings are never changed |
 | The **Test Connection** preview in the camera dialog (administrators only) | **No**: it shows what the address you typed sends |
 | Anything that connects to the camera itself: its web page, its app, its own memory card, other software | **No**: NeuroWatch cannot change what the camera sends |
