@@ -110,10 +110,15 @@ pub struct UdpPair {
     peer: IpAddr,
 }
 
+/// Send buffer asked for on each socket, so a large keyframe fits (the
+/// system may cap it lower).
+const SEND_BUFFER: usize = 4 * 1024 * 1024;
+
 /// A non-blocking UDP socket on `address`.
 fn bind_nonblocking(address: SocketAddr) -> io::Result<UdpSocket> {
     let socket = UdpSocket::bind(address)?;
     socket.set_nonblocking(true)?;
+    let _ = socket2::SockRef::from(&socket).set_send_buffer_size(SEND_BUFFER);
     Ok(socket)
 }
 
@@ -143,8 +148,9 @@ impl UdpPair {
     }
 
     /// Send one RTP packet; dropped when the socket is busy (never waits).
-    pub fn send_rtp(&self, packet: &[u8]) {
-        let _ = self.rtp.send_to(packet, self.rtp_to);
+    /// `false`: it was not sent.
+    pub fn send_rtp(&self, packet: &[u8]) -> bool {
+        self.rtp.send_to(packet, self.rtp_to).is_ok()
     }
 
     /// Send one RTCP packet; dropped when the socket is busy.

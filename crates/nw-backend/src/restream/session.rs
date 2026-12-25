@@ -33,6 +33,11 @@ const MAX_FAILED_LOGINS: u32 = 10;
 /// or an interleaved frame).
 const MAX_PENDING: usize = protocol::MAX_REQUEST + protocol::MAX_BODY + 70_000;
 
+/// UDP packets sent in a row before pausing [`PACE`], so a large keyframe
+/// does not overrun the buffers on the way. Only this client's task waits.
+const PACE_EVERY: usize = 64;
+const PACE: Duration = Duration::from_millis(1);
+
 /// Where one track's packets go.
 enum TrackOut {
     Tcp { rtp: u8, rtcp: u8 },
@@ -49,6 +54,11 @@ struct Session {
     tracks: Vec<Option<TrackOut>>,
     playing: bool,
     waiting_keyframe: bool,
+    /// A video packet could not be sent over UDP: video is dropped until the
+    /// next keyframe rather than sent broken.
+    skipping_video: bool,
+    /// How often the source had ended when the session was set up.
+    finishes: u64,
     /// After a `PLAY`: the source's batches since its last keyframe, sent
     /// right after the answer so the picture starts at once.
     early: Vec<Arc<Batch>>,
@@ -96,6 +106,8 @@ struct Connection {
     authenticated: bool,
     failed_logins: u32,
     last_activity: Instant,
+    /// When media was last written to the connection.
+    last_media: Instant,
     requests: u64,
 }
 
@@ -136,6 +148,7 @@ pub async fn serve(stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
         authenticated: false,
         failed_logins: 0,
         last_activity: Instant::now(),
+        last_media: Instant::now(),
         requests: 0,
     };
     let opened = Instant::now();
@@ -201,7 +214,7 @@ pub async fn serve(stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
                     }
                     // Right after PLAY: what the source holds since its last
                     // keyframe, so the picture starts at once.
-                    if let Some(early) = connection.take_early() {
+                    if let Some(early) = connection.take_early().await {
                         if !early.is_empty()
                             && !write(&mut writer, &early, options.write_timeout).await
                         {
@@ -210,12 +223,15 @@ pub async fn serve(stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
                     }
                 }
             }
-            Event::Batch(Ok(batch)) => match connection.forward(&batch) {
+            Event::Batch(Ok(batch)) => match connection.forward(&batch).await {
                 Forward::Nothing => {}
                 Forward::Bytes(bytes) => {
                     if !write(&mut writer, &bytes, options.write_timeout).await {
                         tracing::debug!(%peer, "Restreaming client stopped reading; closing its connection");
                         break;
+                    }
+                    if batch.kind == BatchKind::Rtp {
+                        connection.last_media = Instant::now();
                     }
                 }
                 Forward::End => break,
@@ -239,7 +255,12 @@ pub async fn serve(stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
                     .session
                     .as_ref()
                     .is_some_and(|s| s.playing && !s.udp_only());
-                if quiet && !watched_over_tcp {
+                // A player watching over the connection may send nothing
+                // while media reaches it. With no media going out either,
+                // a client that vanished would otherwise be kept for ever.
+                let flowing =
+                    watched_over_tcp && connection.last_media.elapsed() < options.session_timeout;
+                if quiet && !flowing {
                     tracing::debug!(%peer, "Restreaming session timed out");
                     break;
                 }
@@ -356,10 +377,12 @@ impl Connection {
                 }
             }
         }
+        if method == "PLAY" {
+            return self.play(&request);
+        }
         let response = match method.as_str() {
             "DESCRIBE" => self.describe(&request).await,
             "SETUP" => self.setup(&request).await,
-            "PLAY" => self.play(&request),
             "PAUSE" => self.pause(&request),
             "TEARDOWN" => self.teardown(&request),
             _ => self.get_parameter(&request),
@@ -410,6 +433,8 @@ impl Connection {
             (Some(session), _) if session.playing => return Response::new(455),
             _ => {}
         }
+        // Read first, so an end during `describe` or later is noticed.
+        let finishes = found.source.fanout().finishes();
         let description = match found.source.describe().await {
             Ok(description) => description,
             Err(error) => {
@@ -463,6 +488,8 @@ impl Connection {
                 description: Arc::clone(&description),
                 playing: false,
                 waiting_keyframe: true,
+                skipping_video: false,
+                finishes,
                 early: Vec::new(),
             },
         };
@@ -481,15 +508,17 @@ impl Connection {
             .header("Session", header)
     }
 
-    fn play(&mut self, request: &Request) -> Response {
+    /// `PLAY`; a source that ended since `SETUP` is answered 503 and the
+    /// connection closed (its `End` would never reach this session).
+    fn play(&mut self, request: &Request) -> (Response, After) {
         if let Err(response) = self.named_session(request) {
-            return response;
+            return (response, After::Continue);
         }
         let Some(session) = self.session.as_mut() else {
-            return Response::new(454);
+            return (Response::new(454), After::Continue);
         };
         if session.tracks.iter().all(Option::is_none) {
-            return Response::new(455);
+            return (Response::new(455), After::Continue);
         }
         if !session.playing {
             session.playing = true;
@@ -499,15 +528,22 @@ impl Connection {
             session.attachment.receiver = receiver;
             session.waiting_keyframe = early.is_empty();
             session.early = early;
+            session.skipping_video = false;
+            self.last_media = Instant::now();
+        }
+        // Checked after `resume`: an end from now on reaches the receiver.
+        if session.source.fanout().finishes() != session.finishes {
+            return (Response::new(503), After::Close);
         }
         let header = format!(
             "{};timeout={}",
             session.id,
             self.shared.options.session_timeout.as_secs()
         );
-        Response::new(200)
+        let response = Response::new(200)
             .header("Session", header)
-            .header("Range", "npt=now-")
+            .header("Range", "npt=now-");
+        (response, After::Continue)
     }
 
     fn pause(&mut self, request: &Request) -> Response {
@@ -549,7 +585,7 @@ impl Connection {
     /// Right after a `PLAY`: the batches the source keeps since its last
     /// keyframe, framed for this session's TCP tracks (UDP tracks get them
     /// sent at once). `None` when nothing is due.
-    fn take_early(&mut self) -> Option<Vec<u8>> {
+    async fn take_early(&mut self) -> Option<Vec<u8>> {
         let session = self.session.as_mut()?;
         let early = std::mem::take(&mut session.early);
         if early.is_empty() {
@@ -557,12 +593,12 @@ impl Connection {
         }
         let mut out = Vec::new();
         for batch in &early {
-            deliver(session, batch, &mut out);
+            deliver(session, batch, &mut out).await;
         }
         Some(out)
     }
 
-    fn forward(&mut self, batch: &Arc<Batch>) -> Forward {
+    async fn forward(&mut self, batch: &Arc<Batch>) -> Forward {
         let Some(session) = self.session.as_mut() else {
             return Forward::Nothing;
         };
@@ -581,7 +617,7 @@ impl Connection {
             return Forward::Nothing;
         }
         let mut out = Vec::new();
-        deliver(session, batch, &mut out);
+        deliver(session, batch, &mut out).await;
         if out.is_empty() {
             Forward::Nothing
         } else {
@@ -590,8 +626,9 @@ impl Connection {
     }
 }
 
-/// Send `batch` to this session's track: UDP at once, TCP into `out`.
-fn deliver(session: &Session, batch: &Batch, out: &mut Vec<u8>) {
+/// Send `batch` to this session's track: UDP now (paced), TCP into `out`.
+async fn deliver(session: &mut Session, batch: &Batch, out: &mut Vec<u8>) {
+    let video = session.is_video(batch.track);
     let Some(Some(track)) = session.tracks.get(batch.track) else {
         return;
     };
@@ -604,13 +641,38 @@ fn deliver(session: &Session, batch: &Batch, out: &mut Vec<u8>) {
             interleave(out, if rtcp { *rtcp_channel } else { *rtp }, &batch.packets);
         }
         TrackOut::Udp(pair) => {
-            for packet in &batch.packets {
-                if rtcp {
+            if rtcp {
+                for packet in &batch.packets {
                     pair.send_rtcp(packet);
-                } else {
-                    pair.send_rtp(packet);
                 }
+            } else {
+                // Only video waits for a keyframe; sound has none.
+                let mut sound = false;
+                let skipping = if video {
+                    &mut session.skipping_video
+                } else {
+                    &mut sound
+                };
+                send_udp(pair, batch, skipping).await;
             }
+        }
+    }
+}
+
+/// Send one frame's RTP packets. After one that could not be sent the rest
+/// are dropped, and `skipping` holds back what follows until a keyframe.
+async fn send_udp(pair: &UdpPair, batch: &Batch, skipping: &mut bool) {
+    if *skipping && !batch.keyframe {
+        return;
+    }
+    *skipping = false;
+    for (index, packet) in batch.packets.iter().enumerate() {
+        if index > 0 && index % PACE_EVERY == 0 {
+            tokio::time::sleep(PACE).await;
+        }
+        if !pair.send_rtp(packet) {
+            *skipping = true;
+            return;
         }
     }
 }
@@ -631,6 +693,29 @@ mod tests {
         );
         assert_eq!(track_of("/trackID=0"), Some(("/".to_owned(), 0)));
         assert_eq!(track_of("/cameras/x/trackID=x"), None);
+    }
+
+    #[tokio::test]
+    async fn after_a_failed_udp_send_video_waits_for_a_keyframe() {
+        let localhost: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = client.local_addr().unwrap().port();
+        let pair = UdpPair::bind(localhost, localhost, (port, port))
+            .await
+            .unwrap();
+        let mut skipping = false;
+        // Too large for a datagram: the send fails, the rest is not sent.
+        let broken = Batch::rtp(0, true, vec![vec![0; 70_000], vec![1]]);
+        send_udp(&pair, &broken, &mut skipping).await;
+        send_udp(&pair, &Batch::rtp(0, false, vec![vec![2]]), &mut skipping).await;
+        send_udp(&pair, &Batch::rtp(0, true, vec![vec![3]]), &mut skipping).await;
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut buf))
+            .await
+            .expect("the keyframe arrives")
+            .unwrap();
+        assert_eq!(&buf[..n], &[3], "nothing of the broken picture or after it");
+        assert!(!skipping);
     }
 
     #[test]

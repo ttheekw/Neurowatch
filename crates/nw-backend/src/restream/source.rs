@@ -206,6 +206,7 @@ struct Inner {
     hold_until: Option<Instant>,
     running: bool,
     starts: u64,
+    finishes: u64,
 }
 
 impl Inner {
@@ -267,6 +268,7 @@ impl Fanout {
                 hold_until: None,
                 running: false,
                 starts: 0,
+                finishes: 0,
             }),
             gop: Mutex::default(),
             linger,
@@ -311,6 +313,11 @@ impl Fanout {
         lock(&self.inner).starts
     }
 
+    /// How many times the source ended on its own ([`Self::finish`]).
+    pub fn finishes(&self) -> u64 {
+        lock(&self.inner).finishes
+    }
+
     pub fn wanted(&self) -> bool {
         lock(&self.inner).wanted(Instant::now())
     }
@@ -348,6 +355,7 @@ impl Fanout {
     pub fn finish(&self, error: Option<String>) {
         let mut inner = lock(&self.inner);
         inner.running = false;
+        inner.finishes += 1;
         self.described.send_replace(match error {
             Some(error) => Described::Failed(error),
             None => Described::Pending,

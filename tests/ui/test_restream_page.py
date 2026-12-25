@@ -218,7 +218,7 @@ def test_opening_shows_the_settings_and_every_address(qtbot, recorder, make_page
     assert smart.hint_label.text() == "motion + object detection"
     assert smart.copy_button.accessibleName() == "Copy the Smart View address"
     assert page.status_label.text().startswith("Off.")
-    assert not page.access_warning.isVisible()
+    assert page.access_warning.isVisible(), "warned before switching on"
     assert page.save_button.isEnabled()
 
 
@@ -280,9 +280,13 @@ def test_a_new_password_is_sent_once_then_shown_masked(qtbot, recorder, make_pag
 
 def test_the_open_network_warning_follows_the_switches(qtbot, recorder, make_page) -> None:
     page = _open(qtbot, make_page(recorder))
-    page.enable_switch.setChecked(True)
     assert page.access_warning.isVisible()
-    assert "Anyone on your network" in page.access_warning.text()
+    assert "will be able to watch" in page.access_warning.text()
+    above = page.access_warning.mapTo(page, page.access_warning.rect().topLeft()).y()
+    switch = page.enable_switch.mapTo(page, page.enable_switch.rect().topLeft()).y()
+    assert above < switch, "read before the switch"
+    page.enable_switch.setChecked(True)
+    assert "Anyone on your network can watch" in page.access_warning.text()
     page.login_check.setChecked(True)
     assert not page.access_warning.isVisible()
 
@@ -566,3 +570,27 @@ def test_the_menu_entry_shows_the_page_and_leaving_it_stops_it(win, qtbot, monke
     win.shutdown()
     page.activate()
     assert not page.polling(), "the window closed the page for good"
+
+
+def test_cameras_that_do_not_fit_the_combined_views_are_counted(qtbot, recorder, make_page) -> None:
+    page = _open(qtbot, make_page(recorder))
+    assert not page.left_out_label.isVisible()
+    recorder.status = {**recorder.status, "cameras_left_out": 4}
+    page._poll_status()
+    qtbot.waitUntil(lambda: page.left_out_label.isVisible())
+    assert "4 cameras are not shown" in page.left_out_label.text()
+
+
+def test_an_address_that_cannot_be_played_says_why(qtbot, recorder, make_page) -> None:
+    class Unavailable(FakeRecorder):
+        def __call__(self, method, params, timeout):
+            reply = super().__call__(method, params, timeout)
+            if method == "restream.get":
+                reply["urls"]["cameras"][1]["main_unavailable"] = "Not available: not recorded"
+            return reply
+
+    page = _open(qtbot, make_page(Unavailable()))
+    row = _row(page, "Yard")
+    assert row.hint_label.text() == "Not available: not recorded"
+    assert not row.copy_button.isEnabled() and not row.url_edit.isEnabled()
+    assert _row(page, "Front Door").copy_button.isEnabled()

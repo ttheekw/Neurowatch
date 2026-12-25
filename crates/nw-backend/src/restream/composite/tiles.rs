@@ -19,6 +19,10 @@
 //!   `try_read`): a busy application only delays a view's update.
 //! - A decoder that fails ends this tile's decoding only; it is tried again
 //!   a little later.
+//! - A tile never opens a camera that is not being sent already (a USB
+//!   camera that is not recorded) and decodes nothing where this computer
+//!   cannot run the desktop wall's decoders; it shows shared pictures or a
+//!   placeholder.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -36,6 +40,7 @@ use crate::streams::{Delivery, Media, Phase, SubscriberPolicy, Subscription, Uni
 
 use super::super::config::CompositeConfig;
 use super::super::layout::{letterbox, Rect};
+use super::super::relay::{forwards, not_forwarded};
 use super::canvas::{Canvas, Image, PixelFormat};
 
 /// How often a tile looks again for decoders sharing its camera.
@@ -66,6 +71,16 @@ pub(crate) trait ViewInputs: Send + Sync {
     fn snapshot(&self) -> Option<Snapshot>;
     /// Subscribe to `camera`'s `stream` through its shared connection.
     fn open(&self, camera: &CameraConfig, stream: &'static str) -> Result<Subscription, String>;
+    /// Whether `camera`'s `stream` may be opened at all
+    /// ([`super::super::relay::forwards`]).
+    fn can_open(&self, _camera: &CameraConfig, _stream: &'static str) -> bool {
+        true
+    }
+    /// Whether tiles must not decode here
+    /// (`hwaccel::live_view_block_reason`, as for the desktop wall).
+    fn decoding_blocked(&self) -> bool {
+        false
+    }
     /// The decoded-picture channels of `camera`'s open connections (asking
     /// opens or decodes nothing).
     fn decoded(&self, camera: &CameraConfig) -> Vec<Arc<decoded::Channel>>;
@@ -103,7 +118,26 @@ impl ViewInputs for AppInputs {
             .state
             .try_read()
             .map_err(|_| "the application is busy".to_owned())?;
+        if let Some(url) = camera.stream_url(stream) {
+            if !forwards(&state.streams, camera, &url) {
+                return Err(not_forwarded(&url).to_owned());
+            }
+        }
         state.subscribe_stream(&camera.id, stream, SubscriberPolicy::restream_tile())
+    }
+
+    fn can_open(&self, camera: &CameraConfig, stream: &'static str) -> bool {
+        let Ok(state) = self.state.try_read() else {
+            // Unknown now; `open` checks again.
+            return true;
+        };
+        camera
+            .stream_url(stream)
+            .is_none_or(|url| forwards(&state.streams, camera, &url))
+    }
+
+    fn decoding_blocked(&self) -> bool {
+        crate::pipeline::hwaccel::live_view_block_reason().is_some()
     }
 
     fn decoded(&self, camera: &CameraConfig) -> Vec<Arc<decoded::Channel>> {
@@ -385,6 +419,8 @@ pub struct Tile {
     last_shared: Option<Instant>,
     own: Option<OwnDecoder>,
     retry_at: Option<Instant>,
+    /// It may not decode its camera and nothing shares pictures of it.
+    unavailable: bool,
     picture: Option<Canvas>,
     _count: Counted,
 }
@@ -409,6 +445,7 @@ impl Tile {
             last_shared: None,
             own: None,
             retry_at: None,
+            unavailable: false,
             picture: None,
             _count: count,
         }
@@ -438,15 +475,20 @@ impl Tile {
         self.picture.as_ref()
     }
 
+    /// Whether no picture can be had for it now.
+    pub fn unavailable(&self) -> bool {
+        self.unavailable
+    }
+
     /// Whether it decodes its camera itself now.
     pub fn decoding(&self) -> bool {
         self.own.is_some()
     }
 
     /// Look for a new picture to show in `cell`: a shared one first, else
-    /// from its own decoder, which it starts and stops as needed. Never
-    /// waits.
-    pub fn poll(&mut self, cell: Rect, now: Instant) {
+    /// from its own decoder, which it starts and stops as needed (starting
+    /// one only when `may_start`; `true` when it tried to). Never waits.
+    pub fn poll(&mut self, cell: Rect, now: Instant, may_start: bool) -> bool {
         self.refresh_candidates(now);
         if let Some(picture) = self.take_shared(cell) {
             self.picture = Some(picture);
@@ -459,17 +501,29 @@ impl Tile {
             .last_shared
             .is_some_and(|at| now.saturating_duration_since(at) < SHARED_FRESH);
         if shared_fresh {
+            self.unavailable = false;
             // Someone else decodes this camera: ours is not needed.
             if self.own.take().is_some() {
                 tracing::debug!(cam_id = %self.camera.id, "Restreaming tile uses shared pictures again");
             }
-            return;
+            return false;
         }
+        let mut started = false;
         if self.own.is_none() {
             let waited = now.saturating_duration_since(self.started) >= SHARED_GRACE;
             let may_retry = self.retry_at.is_none_or(|at| now >= at);
             if waited && may_retry {
-                self.start_own(cell, now);
+                if self.inputs.decoding_blocked() || !self.inputs.can_open(&self.camera, SUB_STREAM)
+                {
+                    self.unavailable = true;
+                    // Not a picture that has stopped moving.
+                    self.picture = None;
+                    self.retry_at = Some(now + RETRY_AFTER);
+                } else if may_start {
+                    self.unavailable = false;
+                    self.start_own(cell, now);
+                    started = true;
+                }
             }
         }
         let mut failed = None;
@@ -486,6 +540,7 @@ impl Tile {
             self.own = None;
             self.retry_at = Some(now + RETRY_AFTER);
         }
+        started
     }
 
     fn start_own(&mut self, cell: Rect, now: Instant) {
@@ -643,7 +698,7 @@ mod tests {
         while Instant::now() < deadline {
             // Only after the tile subscribed does the decoder share (it
             // shares nothing while nobody reads).
-            tile.poll(cell, Instant::now());
+            tile.poll(cell, Instant::now(), true);
             publisher.publish(&nv12_sample(180));
             std::thread::sleep(Duration::from_millis(40));
         }
@@ -675,14 +730,14 @@ mod tests {
             start,
         );
         let cell = Rect::new(0, 0, 320, 180);
-        tile.poll(cell, start);
-        tile.poll(cell, start + SHARED_GRACE / 2);
+        tile.poll(cell, start, true);
+        tile.poll(cell, start + SHARED_GRACE / 2, true);
         assert_eq!(
             inputs.opened.load(Ordering::SeqCst),
             0,
             "waits for a shared picture"
         );
-        tile.poll(cell, start + SHARED_GRACE);
+        tile.poll(cell, start + SHARED_GRACE, true);
         assert_eq!(
             inputs.opened.load(Ordering::SeqCst),
             1,
@@ -690,12 +745,77 @@ mod tests {
         );
         // It could not: tried again only after a while.
         assert!(!tile.decoding());
-        tile.poll(cell, start + SHARED_GRACE + Duration::from_secs(1));
+        tile.poll(cell, start + SHARED_GRACE + Duration::from_secs(1), true);
         assert_eq!(inputs.opened.load(Ordering::SeqCst), 1);
-        tile.poll(cell, start + SHARED_GRACE + RETRY_AFTER);
+        tile.poll(cell, start + SHARED_GRACE + RETRY_AFTER, true);
         assert_eq!(inputs.opened.load(Ordering::SeqCst), 2);
         assert!(tile.picture().is_none());
         assert_eq!(counters.own_decoders.load(Ordering::SeqCst), 0);
+    }
+
+    /// Inputs that refuse: a camera not being sent, or decoding blocked.
+    struct Refusing {
+        blocked: bool,
+        inner: Arc<FakeInputs>,
+    }
+
+    impl ViewInputs for Refusing {
+        fn snapshot(&self) -> Option<Snapshot> {
+            None
+        }
+        fn open(&self, c: &CameraConfig, s: &'static str) -> Result<Subscription, String> {
+            self.inner.open(c, s)
+        }
+        fn can_open(&self, _: &CameraConfig, _: &'static str) -> bool {
+            self.blocked
+        }
+        fn decoding_blocked(&self) -> bool {
+            self.blocked
+        }
+        fn decoded(&self, c: &CameraConfig) -> Vec<Arc<decoded::Channel>> {
+            self.inner.decoded(c)
+        }
+    }
+
+    #[test]
+    fn a_refused_or_blocked_tile_opens_nothing_and_says_so() {
+        for blocked in [false, true] {
+            let inner = FakeInputs::new(Vec::new());
+            let inputs = Arc::new(Refusing {
+                blocked,
+                inner: Arc::clone(&inner),
+            });
+            let start = Instant::now();
+            let mut tile = Tile::new(
+                CameraConfig::new("USB", "/dev/video99"),
+                inputs,
+                Arc::new(Counters::default()),
+                10,
+                start,
+            );
+            let cell = Rect::new(0, 0, 320, 180);
+            assert!(!tile.poll(cell, start + SHARED_GRACE, true));
+            assert!(tile.unavailable(), "blocked: {blocked}");
+            assert!(!tile.decoding());
+            assert_eq!(inner.opened.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_applications_tiles_never_open_an_unrecorded_usb_camera() {
+        let camera = CameraConfig::new("USB", "/dev/video99");
+        let mut config = crate::config::AppConfig::default();
+        config.cameras = vec![camera.clone()];
+        let path = std::env::temp_dir().join(format!("nw-tile-{}.json", uuid::Uuid::new_v4()));
+        let inputs = AppInputs::new(Arc::new(RwLock::new(AppState::with_database(
+            config,
+            path,
+            crate::pipeline::hwaccel::HwAccelKind::Software,
+            crate::db::connection::open_in_memory().unwrap(),
+        ))));
+        assert!(!inputs.can_open(&camera, SUB_STREAM));
+        let error = inputs.open(&camera, SUB_STREAM).err().unwrap();
+        assert!(error.contains("being recorded"), "{error}");
     }
 
     #[test]
@@ -712,7 +832,7 @@ mod tests {
             10,
             now,
         );
-        tile.poll(Rect::new(0, 0, 64, 36), now);
+        tile.poll(Rect::new(0, 0, 64, 36), now, true);
         assert_eq!(tile.receivers.len(), 1);
         let mut renamed = camera.clone();
         renamed.name = "Front gate".into();
@@ -725,7 +845,7 @@ mod tests {
         assert!(tile.receivers.is_empty());
         // Channels that went away are let go.
         inputs.channels.lock().unwrap().clear();
-        tile.poll(Rect::new(0, 0, 64, 36), now + CANDIDATES_EVERY);
+        tile.poll(Rect::new(0, 0, 64, 36), now + CANDIDATES_EVERY, true);
         assert!(tile.receivers.is_empty());
     }
 }

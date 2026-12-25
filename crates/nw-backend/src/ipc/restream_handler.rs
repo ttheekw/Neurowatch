@@ -25,6 +25,7 @@ use tokio::sync::RwLock;
 
 use crate::app_state::AppState;
 use crate::restream::config::RestreamConfig;
+use crate::restream::relay::{forwards, not_forwarded};
 use crate::restream::{net, urls, RestreamChanges, RestreamStatus};
 
 pub struct RestreamHandler {
@@ -47,17 +48,31 @@ impl RestreamHandler {
     }
 
     async fn status(&self) -> RestreamStatus {
-        let st = self.state.read().await;
-        st.restream.status().with_camera_ids(&st.config.cameras)
+        status_of(&*self.state.read().await)
     }
 
     async fn current(&self) -> Result<Value, RpcError> {
-        let (config, cameras, status) = {
+        let (config, cameras, status, unavailable) = {
             let st = self.state.read().await;
+            // Per camera: why its main and sub streams cannot be played.
+            let unavailable: Vec<[Option<&str>; 2]> = st
+                .config
+                .cameras
+                .iter()
+                .map(|camera| {
+                    ["main", "sub"].map(|stream| {
+                        camera
+                            .stream_url(stream)
+                            .filter(|url| !forwards(&st.streams, camera, url))
+                            .map(|url| not_forwarded(&url))
+                    })
+                })
+                .collect();
             (
                 st.config.restream.clone(),
                 st.config.cameras.clone(),
-                st.restream.status().with_camera_ids(&st.config.cameras),
+                status_of(&st),
+                unavailable,
             )
         };
         // The route probe and interface scan run off the async threads.
@@ -70,7 +85,11 @@ impl RestreamHandler {
             .map(str::trim)
             .filter(|host| !host.is_empty())
             .map_or_else(|| lan.to_string(), net::bracketed);
-        let addresses = urls::build_urls(&host, config.port, &cameras);
+        let mut addresses = urls::build_urls(&host, config.port, &cameras);
+        for (address, [main, sub]) in addresses.cameras.iter_mut().zip(unavailable) {
+            address.main_unavailable = main.map(str::to_owned);
+            address.sub_unavailable = address.sub.as_ref().and(sub).map(str::to_owned);
+        }
         Ok(json!({
             "config": config.masked(),
             "urls": addresses,
@@ -105,6 +124,14 @@ impl RestreamHandler {
         service.reconfigured();
         self.current().await
     }
+}
+
+/// The server's status, with what only the configuration knows.
+fn status_of(st: &AppState) -> RestreamStatus {
+    st.restream
+        .status()
+        .with_camera_ids(&st.config.cameras)
+        .with_left_out(&st.config.cameras, &st.config.restream.composite)
 }
 
 /// `params` (`{config: {..}}` or the bare section) laid over the saved
@@ -393,6 +420,24 @@ mod tests {
         assert_eq!(read["status"]["streams"], status["streams"]);
     }
 
+    #[tokio::test]
+    async fn unrecorded_usb_cameras_and_cameras_left_out_are_reported() {
+        let mut config = AppConfig::default();
+        config.cameras = (0..38)
+            .map(|i| nw_core::camera::CameraConfig::new(format!("c{i}"), "rtsp://192.0.2.7/main"))
+            .collect();
+        config.cameras[0].url = "/dev/video99".into();
+        let (handler, _state, _cleanup) = handler_with(config);
+        let reply = handler.dispatch("restream.get", &json!({})).await.unwrap();
+        assert_eq!(reply["status"]["cameras_left_out"], 2);
+        let cameras = &reply["urls"]["cameras"];
+        assert!(cameras[0]["main_unavailable"]
+            .as_str()
+            .unwrap()
+            .contains("being recorded"));
+        assert!(cameras[1]["main_unavailable"].is_null());
+    }
+
     #[test]
     fn camera_streams_in_the_status_name_their_camera() {
         let cameras = config_with_cameras().cameras;
@@ -411,6 +456,7 @@ mod tests {
             host: String::new(),
             port: 8554,
             total_clients: 3,
+            cameras_left_out: 0,
             streams: vec![
                 stream("/cameras/front-door/sub"),
                 stream("/cameras/yard"),

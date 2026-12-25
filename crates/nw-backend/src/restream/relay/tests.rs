@@ -717,3 +717,23 @@ async fn a_camera_is_restreamed_from_its_shared_connection_without_reencoding() 
     })
     .await;
 }
+
+#[tokio::test]
+async fn an_unrecorded_usb_camera_is_refused_without_opening_it() {
+    let mut camera = CameraConfig::new("USB", "/dev/video99");
+    camera.id = "usb".into();
+    let mut config = crate::config::AppConfig::default();
+    config.cameras = vec![camera];
+    let path = std::env::temp_dir().join(format!("nw-relay-{}.json", uuid::Uuid::new_v4()));
+    let state = Arc::new(tokio::sync::RwLock::new(
+        crate::app_state::AppState::with_database(
+            config,
+            path,
+            crate::pipeline::hwaccel::HwAccelKind::Software,
+            crate::db::connection::open_in_memory().unwrap(),
+        ),
+    ));
+    let cameras = AppCameras::new(state);
+    let error = cameras.open("usb", "main").await.err().expect("refused");
+    assert!(error.contains("being recorded"), "{error}");
+}
