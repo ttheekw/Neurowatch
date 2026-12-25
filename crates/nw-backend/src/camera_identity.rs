@@ -19,6 +19,10 @@
 //!
 //! [`run`] reads the neighbour table every minute (a file read, no traffic)
 //! and asks ONVIF every 10 minutes, or at once when the address or MAC changed.
+//!
+//! The same `GetDeviceInformation` reply names the camera's firmware version,
+//! kept here for the security check ([`CameraIdentities::firmware`]) and never
+//! sent with the hardware (the cloud inventory's shape stays as it is).
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
@@ -63,6 +67,8 @@ struct Learned {
     arp_mac: Option<String>,
     /// From ONVIF.
     onvif: CameraHardware,
+    /// From the same ONVIF reply; not part of [`CameraHardware`].
+    firmware: Option<String>,
     onvif_at: Option<Instant>,
 }
 
@@ -86,6 +92,18 @@ impl CameraIdentities {
     pub fn get(&self, camera_id: &str) -> Option<CameraHardware> {
         let known = self.known.lock().ok()?;
         Some(known.get(camera_id)?.hardware()).filter(|hardware| !hardware.is_empty())
+    }
+
+    /// The firmware version the camera's ONVIF service last reported.
+    pub fn firmware(&self, camera_id: &str) -> Option<String> {
+        self.known.lock().ok()?.get(camera_id)?.firmware.clone()
+    }
+
+    #[cfg(test)]
+    pub fn set_firmware(&self, camera_id: &str, firmware: Option<&str>) {
+        if let Ok(mut known) = self.known.lock() {
+            known.entry(camera_id.to_owned()).or_default().firmware = firmware.map(str::to_owned);
+        }
     }
 
     #[cfg(test)]
@@ -249,6 +267,11 @@ pub fn parse_device_identity(reply: &str) -> CameraHardware {
     }
 }
 
+/// The firmware version from a `GetDeviceInformation` reply.
+pub fn parse_firmware(reply: &str) -> Option<String> {
+    element_texts(reply, "FirmwareVersion").into_iter().next()
+}
+
 /// The first enabled interface's MAC from a `GetNetworkInterfaces` reply.
 pub fn parse_interface_mac(reply: &str) -> Option<String> {
     element_texts(reply, "HwAddress")
@@ -256,7 +279,11 @@ pub fn parse_interface_mac(reply: &str) -> Option<String> {
         .find_map(|mac| normalize_mac(mac))
 }
 
-async fn ask_onvif(device_url: &str, credentials: Option<&Credentials>) -> Option<CameraHardware> {
+/// What a camera's ONVIF service says: its hardware and firmware version.
+async fn ask_onvif(
+    device_url: &str,
+    credentials: Option<&Credentials>,
+) -> Option<(CameraHardware, Option<String>)> {
     let mut client = SoapClient::new().ok()?;
     client.sync_clock(device_url).await;
     let info = tokio::time::timeout(
@@ -267,6 +294,7 @@ async fn ask_onvif(device_url: &str, credentials: Option<&Credentials>) -> Optio
     .ok()?
     .ok()?;
     let mut hardware = parse_device_identity(&info);
+    let firmware = parse_firmware(&info);
     if let Ok(Ok(reply)) = tokio::time::timeout(
         ONVIF_TIMEOUT,
         client.call(device_url, "<tds:GetNetworkInterfaces/>", credentials),
@@ -275,7 +303,7 @@ async fn ask_onvif(device_url: &str, credentials: Option<&Credentials>) -> Optio
     {
         hardware.mac = parse_interface_mac(&reply);
     }
-    Some(hardware)
+    Some((hardware, firmware))
 }
 
 struct Target {
@@ -339,7 +367,8 @@ async fn refresh(identities: &CameraIdentities, camera: &Target) {
         .onvif_at
         .is_none_or(|at| at.elapsed() >= ONVIF_EVERY);
     if let Some(device_url) = camera.device_url.as_deref().filter(|_| due || moved) {
-        if let Some(hardware) = ask_onvif(device_url, camera.credentials.as_ref()).await {
+        if let Some((hardware, firmware)) = ask_onvif(device_url, camera.credentials.as_ref()).await
+        {
             if hardware != learned.onvif {
                 tracing::info!(
                     camera = %camera.id,
@@ -349,6 +378,7 @@ async fn refresh(identities: &CameraIdentities, camera: &Target) {
                 );
             }
             learned.onvif = hardware;
+            learned.firmware = firmware;
         }
         learned.onvif_at = Some(Instant::now());
     }
@@ -410,6 +440,8 @@ mod tests {
         );
         assert_eq!(hardware.model.as_deref(), Some("DS-2CD1221-I5"));
         assert_eq!(hardware.manufacturer.as_deref(), Some("HIKVISION"));
+        assert_eq!(parse_firmware(info).as_deref(), Some("V5.5"));
+        assert_eq!(parse_firmware("<x/>"), None);
         let interfaces = r#"<Envelope><Body><GetNetworkInterfacesResponse><NetworkInterfaces token="eth0"><Enabled>true</Enabled><Info><Name>eth0</Name><HwAddress>BC:BA:C2:01:02:03</HwAddress></Info></NetworkInterfaces></GetNetworkInterfacesResponse></Body></Envelope>"#;
         assert_eq!(
             parse_interface_mac(interfaces).as_deref(),
@@ -512,7 +544,7 @@ mod tests {
 
     fn answers(body: &str) -> (u16, String) {
         let reply = if body.contains("<tds:GetDeviceInformation") {
-            "<Envelope><Body><GetDeviceInformationResponse><Manufacturer>ACME</Manufacturer><Model>C1</Model><SerialNumber>SN-1</SerialNumber></GetDeviceInformationResponse></Body></Envelope>"
+            "<Envelope><Body><GetDeviceInformationResponse><Manufacturer>ACME</Manufacturer><Model>C1</Model><FirmwareVersion>V1.2</FirmwareVersion><SerialNumber>SN-1</SerialNumber></GetDeviceInformationResponse></Body></Envelope>"
         } else if body.contains("<tds:GetNetworkInterfaces") {
             "<Envelope><Body><GetNetworkInterfacesResponse><NetworkInterfaces><Info><HwAddress>BC:BA:C2:01:02:03</HwAddress></Info></NetworkInterfaces></GetNetworkInterfacesResponse></Body></Envelope>"
         } else {
@@ -544,8 +576,9 @@ mod tests {
     async fn asking_a_device_gives_its_identity_and_survives_a_missing_interface_list() {
         let (port, server) = device(answers).await;
         let url = format!("http://127.0.0.1:{port}/onvif/device_service");
-        let hardware = ask_onvif(&url, None).await.unwrap();
+        let (hardware, firmware) = ask_onvif(&url, None).await.unwrap();
         assert_eq!(hardware.serial.as_deref(), Some("SN-1"));
+        assert_eq!(firmware.as_deref(), Some("V1.2"));
         assert_eq!(hardware.manufacturer.as_deref(), Some("ACME"));
         assert_eq!(hardware.model.as_deref(), Some("C1"));
         assert_eq!(hardware.mac.as_deref(), Some("bc:ba:c2:01:02:03"));
@@ -561,7 +594,7 @@ mod tests {
         })
         .await;
         let url = format!("http://127.0.0.1:{port}/onvif/device_service");
-        let hardware = ask_onvif(&url, None).await.unwrap();
+        let (hardware, _) = ask_onvif(&url, None).await.unwrap();
         assert_eq!(hardware.serial.as_deref(), Some("SN-1"));
         assert_eq!(hardware.mac, None);
         server.abort();
@@ -593,6 +626,7 @@ mod tests {
         refresh(&identities, &camera).await;
         let hardware = identities.get("cam").unwrap();
         assert_eq!(hardware.serial.as_deref(), Some("SN-1"));
+        assert_eq!(identities.firmware("cam").as_deref(), Some("V1.2"));
         refresh(&identities, &camera).await;
         assert_eq!(
             asked.load(std::sync::atomic::Ordering::SeqCst),

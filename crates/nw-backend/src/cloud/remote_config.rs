@@ -4089,6 +4089,10 @@ mod tests {
             "camera.certificate.status",
             "camera.certificate.reset",
             "camera.certificate.accept",
+            // The security check names weak passwords: local admins only.
+            "camera.security.report",
+            "camera.security.report_all",
+            "camera.security.refresh",
         ] {
             methods.push(
                 remote

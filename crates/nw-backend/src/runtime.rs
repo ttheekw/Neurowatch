@@ -299,6 +299,18 @@ async fn run() -> anyhow::Result<()> {
             shutdown_tx.subscribe(),
         ));
     }
+    // Each camera's security check: copies the firmware versions the
+    // identity poller learned and caches camera host names' DNS answers. It
+    // sends nothing to cameras (see `camera_security`).
+    {
+        let security = Arc::clone(&state.read().await.security);
+        tokio::spawn(crate::camera_security::run(
+            Arc::clone(&state),
+            security,
+            Some(crate::logging::state_dir().join(crate::camera_security::FILE_NAME)),
+            shutdown_tx.subscribe(),
+        ));
+    }
     // Older recordings move to the archive tier, when one is configured.
     tokio::spawn(crate::recording::archive::run(
         Arc::clone(&state),

@@ -240,6 +240,16 @@ maker and model (`GetDeviceInformation`) and its network hardware (MAC)
 address (`GetNetworkInterfaces`): every 10 minutes, and at once when the
 camera's address or MAC changes.
 
+The same `GetDeviceInformation` reply names the camera's firmware version.
+The **Camera security** check in **≡ → Diagnostics** keeps the last version
+seen for each camera and shows when it changed, with the version before.
+Nothing extra is sent for it: the only additional request is when you press
+**Re-check** for a camera whose version is not known yet, and then at most one
+`GetDeviceInformation`, at most every 10 minutes per camera, with at most one
+request carrying the password and no retry, so it cannot lock the camera's
+account. The check never tries passwords on a camera: a default or weak
+password is found by comparing the saved one with a list on this computer.
+
 ### Signing in and safety
 
 - **SOAP 1.2 first, then SOAP 1.1.** The version and sign-in method a camera
@@ -281,7 +291,7 @@ each feature uses only its own.
 |---|---|---|---|
 | WS-Discovery | `Probe` | Search Network | [discovery/onvif.rs](../crates/nw-backend/src/discovery/onvif.rs) |
 | Device | `GetSystemDateAndTime` | Finding the service; the camera's clock for sign-in | [discovery/onvif.rs](../crates/nw-backend/src/discovery/onvif.rs), [onvif_events/mod.rs](../crates/nw-backend/src/onvif_events/mod.rs) |
-| Device | `GetDeviceInformation` | Maker, model, firmware, serial number | [discovery/mod.rs](../crates/nw-backend/src/discovery/mod.rs), [camera_identity.rs](../crates/nw-backend/src/camera_identity.rs) |
+| Device | `GetDeviceInformation` | Maker, model, firmware, serial number; firmware changes for the security check | [discovery/mod.rs](../crates/nw-backend/src/discovery/mod.rs), [camera_identity.rs](../crates/nw-backend/src/camera_identity.rs), [camera_security](../crates/nw-backend/src/camera_security/mod.rs) |
 | Device | `GetCapabilities` | Addresses of the media, event and PTZ services | [discovery/mod.rs](../crates/nw-backend/src/discovery/mod.rs), [onvif_events/mod.rs](../crates/nw-backend/src/onvif_events/mod.rs), [ptz/mod.rs](../crates/nw-backend/src/ptz/mod.rs), [cloud/snapshots.rs](../crates/nw-backend/src/cloud/snapshots.rs) |
 | Device | `GetNetworkInterfaces` | The camera's MAC address | [camera_identity.rs](../crates/nw-backend/src/camera_identity.rs) |
 | Media | `GetProfiles` | Streams to choose from; the PTZ profile; the snapshot profile | [discovery/mod.rs](../crates/nw-backend/src/discovery/mod.rs), [ptz/mod.rs](../crates/nw-backend/src/ptz/mod.rs), [cloud/snapshots.rs](../crates/nw-backend/src/cloud/snapshots.rs) |

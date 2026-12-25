@@ -306,6 +306,7 @@ NeuroWatch Cloud is an optional online service for browser access. Its plans are
 - A status bar shows disk space, CPU, memory, network speed, whether video is decoded by the graphics card, and the recorder and cloud connections.
 - Open **≡ → Diagnostics** to see how hard the computer is working, per-camera frame rates and dropped frames, and graphics card usage where the driver reports it.
 - Each camera stream is drawn as a tree: its codec and incoming rate, its shared frame buffer, then everything reading it (Recording, Video wall, Web, plugins), with a box wherever a picture is decoded. The same view is in the portal. See [How it works](#how-it-works).
+- **Camera security** (in Diagnostics, for admins) checks each camera and says in plain words what to fix: a default, empty or weak saved password (compared with a list on this computer; nothing is tried on the camera), streams or camera control without encryption (`rtsp://`, `http://`), a changed or unchecked RTSPS certificate, the firmware version and when it changed (from ONVIF), and a camera set up at a public internet address. USB cameras and checks that do not apply are marked N/A. **Re-check** runs in the background; passwords never appear in the report.
 - Light and dark themes.
 
 ### Coming later

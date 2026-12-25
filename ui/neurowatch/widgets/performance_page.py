@@ -36,6 +36,7 @@ from neurowatch.models.video_decoder import acceleration_notice, h265_notice
 from neurowatch.utils.network import format_bitrate
 from neurowatch.utils.threads import Worker
 from neurowatch.widgets.camera_diagnostics import CameraDiagnostics
+from neurowatch.widgets.camera_security import CameraSecuritySection
 
 logger = logging.getLogger(__name__)
 
@@ -197,6 +198,7 @@ class PerformancePage(QWidget):
         client_factory: Callable[[], Any] | None = None,
         refresh_interval_ms: int = 2000,
         parent: QWidget | None = None,
+        security_client_factory: Callable[[], Any] | None = None,
     ) -> None:
         super().__init__(parent)
         if ipc_client is None and client_factory is None:
@@ -208,6 +210,9 @@ class PerformancePage(QWidget):
         self._last_snapshot: dict[str, Any] | None = None
         self._last_error: str | None = None
         self._names: dict[str, str] = {}
+        # The camera security check, when the window gives it a recorder.
+        self._security_client_factory = security_client_factory
+        self._security: CameraSecuritySection | None = None
 
         self.setObjectName("PerformancePage")
         self.setStyleSheet("QWidget#PerformancePage { background-color: #12121c; color: #c8c8dc; }")
@@ -226,9 +231,19 @@ class PerformancePage(QWidget):
         if self._refresh_interval_ms > 0:
             self._timer.start(self._refresh_interval_ms)
         self.refresh_now()
+        # The security check is read once per opening, not every tick.
+        if self._security is not None:
+            self._security.load()
 
     def stop_refresh(self) -> None:
         self._timer.stop()
+        if self._security is not None:
+            self._security.stop()
+
+    @property
+    def security_section(self) -> CameraSecuritySection | None:
+        """The "Camera security" section; None without a security client."""
+        return self._security
 
     def refresh_now(self) -> None:
         """Start an asynchronous refresh; ``snapshot_rendered`` fires when done.
@@ -455,6 +470,10 @@ class PerformancePage(QWidget):
         note.setStyleSheet("color: #a5b4c9; font-size: 11px;")
         cameras_layout.addWidget(note)
         body_layout.addWidget(self._cameras_container)
+
+        if self._security_client_factory is not None:
+            self._security = CameraSecuritySection(self._security_client_factory, parent=body)
+            body_layout.addWidget(self._security)
 
         self._analytics_container = self._labeled_section("Analytics plugins")
         self._analytics_label = QLabel(
@@ -714,12 +733,16 @@ class PerformancePage(QWidget):
         self._names = dict(names)
         if self._last_snapshot is not None:
             self._render_snapshot(self._last_snapshot)
+        if self._security is not None:
+            self._security.set_camera_names(self._names)
 
     def _name(self, camera_id: object) -> str:
         return self._names.get(str(camera_id), str(camera_id or "?"))
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self.stop_refresh()
+        if self._security is not None:
+            self._security.shutdown()
         worker = self._active_worker
         if worker is not None:
             # Drop the late reply: the page is going away.

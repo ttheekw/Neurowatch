@@ -211,7 +211,7 @@ pub fn endpoint(url: &str) -> Option<(String, u16)> {
 }
 
 /// Whether `location` connects over TLS (`rtsps://` and its variants).
-fn uses_tls(location: &str) -> bool {
+pub(crate) fn uses_tls(location: &str) -> bool {
     location
         .trim_start()
         .split_once("://")

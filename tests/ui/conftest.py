@@ -115,6 +115,25 @@ def _no_camera_settings_network():
 
 
 @pytest.fixture(autouse=True)
+def _no_security_check_network():
+    """The Diagnostics view's camera security check never asks a user's real
+    recorder. Tests of the section install the original (returned) themselves."""
+    from neurowatch.widgets import camera_security
+
+    original = camera_security._SecurityWorker
+
+    class OfflineSecurityWorker(original):
+        def run(self):
+            self.done.emit(RuntimeError("Offline security check test"))
+
+    camera_security._SecurityWorker = OfflineSecurityWorker
+    try:
+        yield original
+    finally:
+        camera_security._SecurityWorker = original
+
+
+@pytest.fixture(autouse=True)
 def _no_alert_network():
     """Desktop alert feeds (main window, tray) never ask a user's real recorder."""
     from neurowatch.ipc import alert_feed

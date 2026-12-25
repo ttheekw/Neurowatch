@@ -462,3 +462,26 @@ def test_h265_on_the_cpu_of_an_arm_board_is_said_with_the_cameras(qtbot):
     qtbot.addWidget(other)
     _wait_render(qtbot, other)
     assert not other._h265_label.isVisibleTo(other), "NVDEC decodes H.265"
+
+
+def test_the_camera_security_section_is_built_only_with_its_client(qtbot):
+    page = PerformancePage(ipc_client=_StubClient(_snapshot()), refresh_interval_ms=0)
+    qtbot.addWidget(page)
+    assert page.security_section is None
+
+    secure = PerformancePage(
+        ipc_client=_StubClient([_snapshot(), _snapshot()]),
+        refresh_interval_ms=0,
+        security_client_factory=_StubClient,
+    )
+    qtbot.addWidget(secure)
+    section = secure.security_section
+    assert section is not None
+    # Read once each time the view opens, not on the stats timer.
+    with qtbot.waitSignal(section.reports_rendered, timeout=2000):
+        secure.start_refresh()
+    secure.set_camera_names({"cam-1": "Garden"})
+    assert section._names == {"cam-1": "Garden"}
+    secure.stop_refresh()
+    secure.close()
+    assert not section.is_busy()

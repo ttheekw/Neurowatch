@@ -211,7 +211,8 @@ pub fn filter_result(session: &Session, method: &str, mut result: Value) -> Resu
         | "camera.codec_all"
         | "camera.stream_info_all"
         | "recording.status_all"
-        | "recording.policy_status" => {
+        | "recording.policy_status"
+        | "camera.security.report_all" => {
             if let Some(map) = result.as_object_mut() {
                 map.retain(|id, _| session.sees(id));
             }
@@ -361,6 +362,10 @@ mod tests {
             "camera.certificate.status",
             "camera.certificate.reset",
             "camera.certificate.accept",
+            // The security check: weak passwords and exposure are for admins.
+            "camera.security.report",
+            "camera.security.report_all",
+            "camera.security.refresh",
             "some.future_method",
         ] {
             assert_eq!(required_role(admin), Role::Admin, "{admin}");
@@ -564,6 +569,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(status, json!({"cam-1": "ok"}));
+        let security = filter_result(
+            &session,
+            "camera.security.report_all",
+            json!({"cam-1": {"overall": "ok"}, "cam-2": {"overall": "critical"}}),
+        )
+        .unwrap();
+        assert_eq!(security, json!({"cam-1": {"overall": "ok"}}));
+        let mut security_of = json!({"id": "cam-2"});
+        assert!(check_cameras(&session, "camera.security.report", &mut security_of).is_err());
+        assert!(check_cameras(&session, "camera.security.refresh", &mut security_of).is_err());
         let events = filter_result(&session, "events.wait", json!({"notices": [
             {"event": {"camera_id": "cam-2"}}, {"event": {"camera_id": "cam-1"}}, {"event": {"camera_id": null}}
         ]}))

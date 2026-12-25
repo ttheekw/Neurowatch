@@ -623,6 +623,7 @@ class MainWindow(QMainWindow):
         self._performance_page = PerformancePage(
             client_factory=lambda: SyncIpcClient(endpoint=endpoint),
             refresh_interval_ms=2000,
+            security_client_factory=lambda: SyncIpcClient(endpoint=endpoint),
         )
 
         self._events_view = EventsView(endpoint or None, self._cameras)

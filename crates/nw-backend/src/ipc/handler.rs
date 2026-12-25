@@ -388,6 +388,9 @@ impl RpcHandler {
             "camera.certificate.status" => self.camera_certificate_status(params).await,
             "camera.certificate.reset" => self.camera_certificate_reset(params).await,
             "camera.certificate.accept" => self.camera_certificate_accept(params).await,
+            "camera.security.report" => self.camera_security_report(params).await,
+            "camera.security.report_all" => self.camera_security_report_all().await,
+            "camera.security.refresh" => self.camera_security_refresh(params).await,
             "view.update" => self.view_update(params).await,
             "view.release" => self.view_release(params).await,
             "config.get" => self.config_get().await,
@@ -1288,6 +1291,50 @@ impl RpcHandler {
             return Err(RpcError::invalid_params("Camera not found"));
         }
         to_value(&crate::camera_tls::status(&id))
+    }
+
+    /// `{"id"}`: the camera's security check (`camera_security`), built from
+    /// what the recorder already knows: no network I/O, answered at once.
+    async fn camera_security_report(&self, params: &Value) -> Result<Value, RpcError> {
+        let id = required_camera_id(params)?;
+        let (camera, security) = {
+            let st = self.state.read().await;
+            let camera = st
+                .config
+                .cameras
+                .iter()
+                .chain(&st.config.cameras_over_limit)
+                .find(|c| c.id == id)
+                .cloned()
+                .ok_or_else(|| RpcError::invalid_params("Camera not found"))?;
+            (camera, Arc::clone(&st.security))
+        };
+        to_value(&security.report(&camera, crate::events::now_ms()))
+    }
+
+    /// `{}`: every camera's security check, by camera id.
+    async fn camera_security_report_all(&self) -> Result<Value, RpcError> {
+        let (cameras, security) = {
+            let st = self.state.read().await;
+            (st.config.cameras.clone(), Arc::clone(&st.security))
+        };
+        to_value(&security.reports(&cameras, crate::events::now_ms()))
+    }
+
+    /// `{"id"?}`: start a re-check of one camera or all in the background;
+    /// answers `{"started", "retry_after_secs"}` at once.
+    async fn camera_security_refresh(&self, params: &Value) -> Result<Value, RpcError> {
+        let only = params.at("id").as_str().map(str::to_owned);
+        let security = {
+            let st = self.state.read().await;
+            if let Some(id) = &only {
+                if !st.config.cameras.iter().any(|c| &c.id == id) {
+                    return Err(RpcError::invalid_params("Camera not found"));
+                }
+            }
+            Arc::clone(&st.security)
+        };
+        to_value(&security.refresh(Arc::clone(&self.state), only))
     }
 
     /// `{"id"}`: forget the pinned certificate; the camera reconnects and
@@ -2388,6 +2435,9 @@ mod tests {
         );
         let refused = call("config.set", json!({"site_name": "X"}), Some(&guard)).await;
         assert_eq!(refused["error"]["code"], NOT_ALLOWED);
+        // The security check names weak passwords: admins only.
+        let security = call("camera.security.report_all", json!({}), Some(&guard)).await;
+        assert_eq!(security["error"]["code"], NOT_ALLOWED);
         let other_camera = call(
             "playback.open",
             json!({"camera_id": "cam-2", "ts_ms": 0}),
@@ -3835,6 +3885,85 @@ mod tests {
         teardown(&state, &cfg_path).await;
         crate::camera_tls::forget("cam-tls-rpc");
         assert_eq!(error_code(&unknown), -32602);
+    }
+
+    #[tokio::test]
+    async fn the_security_check_answers_at_once_for_each_camera_without_secrets() {
+        use base64::Engine as _;
+        let mut config = config_with_camera(
+            "cam-sec-url",
+            "rtsp://ops:Long-Unique-Secret-4@192.168.7.64:554/live",
+        );
+        let mut weak = nw_core::camera::CameraConfig::new("Weak", "rtsp://192.168.7.65/live");
+        weak.id = "cam-sec-weak".into();
+        weak.username = Some("admin".into());
+        weak.password_b64 = Some(base64::engine::general_purpose::STANDARD.encode("admin"));
+        config.cameras.push(weak);
+        let mut usb = nw_core::camera::CameraConfig::new("Desk", "/dev/video0");
+        usb.id = "cam-sec-usb".into();
+        config.cameras.push(usb);
+        let (state, handler, cfg_path) = handler_with_config("security-check", config);
+
+        let weak = dispatch(
+            &handler,
+            "camera.security.report",
+            json!({"id": "cam-sec-weak"}),
+        )
+        .await;
+        let all = dispatch(&handler, "camera.security.report_all", json!({})).await;
+        let unknown = dispatch(
+            &handler,
+            "camera.security.report",
+            json!({"id": "no-such-camera"}),
+        )
+        .await;
+        let missing = dispatch(&handler, "camera.security.report", json!({})).await;
+        let refresh_unknown = dispatch(
+            &handler,
+            "camera.security.refresh",
+            json!({"id": "no-such-camera"}),
+        )
+        .await;
+        let refresh = dispatch(
+            &handler,
+            "camera.security.refresh",
+            json!({"id": "cam-sec-usb"}),
+        )
+        .await;
+        let again = dispatch(&handler, "camera.security.refresh", json!({})).await;
+        teardown(&state, &cfg_path).await;
+
+        assert_eq!(weak["result"]["camera_id"], "cam-sec-weak", "{weak}");
+        assert_eq!(weak["result"]["overall"], "critical");
+        assert_eq!(weak["result"]["findings"][0]["check"], "default_password");
+        assert_eq!(weak["result"]["findings"][0]["severity"], "critical");
+        let reports = all["result"].as_object().unwrap();
+        assert_eq!(reports.len(), 3);
+        assert_eq!(reports["cam-sec-usb"]["overall"], "not_applicable");
+        assert_eq!(
+            reports["cam-sec-url"]["findings"][0]["severity"], "ok",
+            "a long unique password in the URL"
+        );
+        let text = all.to_string();
+        for secret in [
+            "Long-Unique-Secret-4",
+            "YWRtaW4=",
+            "192.168.7.64",
+            "192.168.7.65",
+            "rtsp://ops",
+            "rtsp://192",
+        ] {
+            assert!(!text.contains(secret), "{secret} leaked");
+        }
+        assert_eq!(error_code(&unknown), -32602);
+        assert_eq!(error_code(&missing), -32602);
+        assert_eq!(error_code(&refresh_unknown), -32602);
+        assert_eq!(
+            refresh["result"],
+            json!({"started": true, "retry_after_secs": 0})
+        );
+        assert_eq!(again["result"]["started"], false);
+        assert!(again["result"]["retry_after_secs"].as_u64().unwrap() >= 1);
     }
 
     #[tokio::test]
