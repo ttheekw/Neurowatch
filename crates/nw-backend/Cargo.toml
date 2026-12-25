@@ -48,6 +48,7 @@ uuid               = { workspace = true }
 gstreamer          = { workspace = true }
 gstreamer-app      = { workspace = true }
 gstreamer-video    = { workspace = true }
+gstreamer-sdp      = { workspace = true }
 memmap2            = { workspace = true }
 dirs               = { workspace = true }
 image              = { version = "0.25", default-features = false, features = ["jpeg"] }

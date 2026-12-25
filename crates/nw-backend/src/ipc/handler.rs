@@ -611,6 +611,9 @@ impl RpcHandler {
     ///   talk.stop   — {client_id} → {}
     ///   talk.status — {} → {camera_id, client_id} or null
     ///   talk.probe  — {camera_id} → {codec} when the camera has a usable speaker
+    ///
+    /// `codec` is the sound format sent to the camera's speaker: "G.711 µ-law",
+    /// "G.711 A-law" or "AAC".
     async fn talk_dispatch(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
         let talk = Arc::clone(&self.state.read().await.talk);
         let client = || {

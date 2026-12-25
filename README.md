@@ -108,7 +108,7 @@ NeuroWatch is **free and open source** ([Apache-2.0](LICENSE)), including its Ne
 - Test a camera before saving it, and see each camera's live status, codec and resolution on its tile.
 - **Audio:** cameras that send supported sound (AAC, G.711, Opus or PCM) are recorded with it. Tiles of cameras with audio show a speaker at the top right: click it, or right-click → **Listen**, to hear that camera live. One camera at a time; the sound stops when the camera leaves the screen.
 - **PTZ controls:** right-click a live camera → **PTZ Controls…** to pan, tilt and zoom a compatible ONVIF camera. Hold a direction or zoom button to move and release to stop; use Home and camera presets where supported.
-- **Two-way audio:** right-click a live camera → **Talk…**, then hold **Hold to Talk** or the Space bar to speak through its speaker. Requires a microphone and a camera with a supported ONVIF G.711 audio backchannel; a test tone is available to check the speaker.
+- **Two-way audio:** right-click a live camera → **Talk…**, then hold **Hold to Talk** or the Space bar to speak through its speaker. Requires a microphone and a camera with an ONVIF audio backchannel (G.711 or AAC, chosen automatically); a test tone is available to check the speaker.
 - NeuroWatch won't add the same camera twice, and reconnects by itself when a camera drops out.
 - **ONVIF:** [which ONVIF operations NeuroWatch uses, and which cameras have been tested](docs/onvif.md). Tested a camera? [Send a camera report](https://github.com/ttheekw/Neurowatch/issues/new?template=camera-report.yml).
 

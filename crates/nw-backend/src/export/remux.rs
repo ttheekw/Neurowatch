@@ -827,16 +827,21 @@ fn clock(us: i64) -> gstreamer::ClockTime {
 /// The AAC encoder element for a pipeline description: FFmpeg's in its fast
 /// mode (its default coder costs about twice the CPU for no gain here).
 pub(crate) fn aac_encoder_description() -> String {
-    let encoder = aac_encoder().unwrap_or("avenc_aac");
+    installed_aac_encoder_description().unwrap_or_else(|| "avenc_aac".into())
+}
+
+/// [`aac_encoder_description`] when an AAC encoder is installed, else `None`.
+pub(crate) fn installed_aac_encoder_description() -> Option<String> {
+    let encoder = aac_encoder()?;
     let fast = encoder == "avenc_aac"
         && gstreamer::ElementFactory::make(encoder)
             .build()
             .is_ok_and(|element| element.find_property("aac-coder").is_some());
-    if fast {
+    Some(if fast {
         format!("{encoder} aac-coder=fast")
     } else {
         encoder.to_owned()
-    }
+    })
 }
 
 /// The installed AAC encoder of choice, if any.

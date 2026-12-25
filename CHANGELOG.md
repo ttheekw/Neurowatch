@@ -7,6 +7,11 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Talk works with more cameras and doorbells.** Speakers that take AAC sound
+  can now be talked to from the desktop and the portal. When a camera offers
+  several sound formats, the best one is used automatically, and the Talk window
+  shows which. A camera whose speaker takes only a format NeuroWatch cannot send
+  is refused with a message naming it.
 - **Fixed: the app froze for a moment with many cameras** at startup and
   whenever many cameras connected or disconnected together.
 - **Hide the label on each camera.** Settings → Video Wall → **Show time, codec

@@ -242,6 +242,13 @@ def smoke(bundle: Path) -> None:
                 "alawdec",
                 "mulawdec",
                 "opusdec",
+                # Talk: G.711 and AAC encoding and packing for camera speakers.
+                "mulawenc",
+                "alawenc",
+                "rtppcmupay",
+                "rtppcmapay",
+                "aacparse",
+                "rtpmp4gpay",
                 "scaletempo",
                 "autoaudiosink",
             ):

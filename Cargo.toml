@@ -61,6 +61,8 @@ iana-time-zone      = "0.1"
 gstreamer           = "0.24"
 gstreamer-app       = "0.24"
 gstreamer-video     = "0.24"
+# The camera's session description for Talk (libgstsdp, which rtspsrc already needs).
+gstreamer-sdp       = "0.24"
 # Shared memory
 memmap2             = "0.9"
 # Platform dirs
