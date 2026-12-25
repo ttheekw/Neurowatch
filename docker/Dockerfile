@@ -28,6 +28,8 @@ COPY neurowatch.deb /tmp/neurowatch.deb
 # (Etc/UTC) is removed: without TZ glibc uses UTC all the same, and the cloud
 # inventory (inventory.rs system_timezone), which reads /etc/localtime and not
 # TZ, keeps reporting no zone rather than a wrong Etc/UTC beside a TZ.
+# The packages write /etc/machine-id while the image is built: emptied, or
+# every container of this image would be the same machine (license/machine_id.rs).
 RUN set -eux; \
     extra=""; \
     if [ "$(dpkg --print-architecture)" = amd64 ]; then extra="intel-media-va-driver"; fi; \
@@ -36,6 +38,7 @@ RUN set -eux; \
         /tmp/neurowatch.deb ca-certificates tini tzdata mesa-va-drivers $extra; \
     rm -rf /var/lib/apt/lists/* /tmp/neurowatch.deb; \
     rm -f /etc/localtime /etc/timezone; \
+    rm -f /var/lib/dbus/machine-id; : > /etc/machine-id; \
     test -x /opt/neurowatch/bin/nw-backend; \
     test -e /usr/share/zoneinfo/Europe/Berlin; \
     [ "$(TZ=Asia/Tokyo date +%z)" = +0900 ]

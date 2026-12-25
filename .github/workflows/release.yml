@@ -55,6 +55,10 @@ jobs:
         env:
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: python3 scripts/release_notes.py "$RELEASE_TAG"
+      # With the placeholder key no license, paid or trial, would work.
+      - name: Check the license public key is the production one
+        if: github.event_name != 'workflow_dispatch'
+        run: python3 scripts/check_license_key.py
 
   # Nothing is built for a tag whose commit did not pass CI (ci.yml, every
   # job): changes go to main directly, so this is where a broken commit is

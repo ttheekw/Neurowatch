@@ -107,7 +107,8 @@ waits on the recorder.
 On first start NeuroWatch derives the machine ID from the operating system's
 own identifier (Linux `/etc/machine-id`, Windows `MachineGuid`, macOS
 `IOPlatformUUID`), hashed with SHA-256 so the identifier itself never leaves
-the computer. Without one (a container, say) a random ID is made. Either way
+the computer. Without one, and always in a container (its `/etc/machine-id` is
+the image's, the same for everyone), a random ID is made. Either way
 it is saved as `install-id` beside the configuration and used from then on,
 so recreating a Docker container on the same `/data` volume, or an operating
 system change, keeps the activation.

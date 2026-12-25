@@ -4,7 +4,7 @@ This folder holds the Unraid template for the headless NeuroWatch recorder
 (`ghcr.io/ttheekw/neurowatch:latest`): it records your IP cameras to a share
 on the server. It has no window or web page of its own: you add, watch and
 manage cameras in [NeuroWatch Cloud](https://neurowatch.app) after linking the
-recorder. The image is the free edition, which records up to 16 cameras.
+recorder. It records up to 16 cameras for free; a license adds more.
 
 | File | What it is |
 |---|---|
