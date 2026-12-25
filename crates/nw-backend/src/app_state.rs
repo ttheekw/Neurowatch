@@ -147,6 +147,9 @@ pub struct AppState {
     pub backup: Arc<crate::cloud::backup::BackupStatus>,
     /// Which physical camera is behind each configured one (`camera_identity`).
     pub identities: Arc<crate::camera_identity::CameraIdentities>,
+    /// The latest retention forecast (`recording::retention_forecast`),
+    /// measured in the background and read by `storage.retention_forecast`.
+    pub retention_forecast: Arc<crate::recording::retention_forecast::ForecastCache>,
 }
 
 impl AppState {
@@ -244,6 +247,7 @@ impl AppState {
             snapshots,
             backup: Arc::default(),
             identities: Arc::default(),
+            retention_forecast: Arc::default(),
         };
         state.sync_pool();
         state
@@ -1261,6 +1265,17 @@ impl AppState {
                 anyhow::bail!("{reason}");
             }
         }
+        let retention_target = value
+            .get("recording")
+            .and_then(|rec| rec.get("retention_target"))
+            .filter(|v| v.is_object())
+            .map(|changes| {
+                crate::config::RetentionTargetConfig::changed(
+                    &self.config.recording.retention_target,
+                    changes,
+                )
+            })
+            .transpose()?;
         let failover = self.failover_change(value, archive.as_ref())?;
         let extra_drives = self.extra_drives_change(value, archive.as_ref())?;
         let local_all_before = self.config.recording.local_all_cameras;
@@ -1363,6 +1378,10 @@ impl AppState {
             }
         }
 
+        if let Some(retention_target) = retention_target {
+            // Only the forecast compares with it; nothing else changes.
+            self.config.recording.retention_target = retention_target;
+        }
         if let Some(archive) = archive {
             if archive != self.config.recording.archive {
                 self.config.recording.archive = archive;

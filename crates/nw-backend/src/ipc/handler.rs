@@ -1441,6 +1441,10 @@ impl RpcHandler {
                 "archive": cfg.recording.archive,
                 "failover_path": cfg.recording.failover_path.clone().unwrap_or_default(),
                 "extra_storage_paths": cfg.recording.extra_storage_paths,
+                "retention_target": {
+                    "days": cfg.recording.retention_target.days,
+                    "cameras": cfg.recording.retention_target.cameras,
+                },
             },
             "debug": {
                 "gst_log": cfg.debug.gst_log,

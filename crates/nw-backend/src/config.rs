@@ -198,6 +198,80 @@ mod audit_config_tests {
 }
 
 #[cfg(test)]
+mod retention_target_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn retention_targets_are_unset_by_default_and_not_written_until_set() {
+        // A config written before the setting existed loads unchanged.
+        let old = serde_json::to_value(AppConfig::default()).unwrap();
+        assert!(old["recording"].get("retention_target").is_none());
+        let config: AppConfig = serde_json::from_value(old).unwrap();
+        assert_eq!(
+            config.recording.retention_target,
+            RetentionTargetConfig::default()
+        );
+        // Set: written, and read back.
+        let set = RetentionTargetConfig::changed(
+            &config.recording.retention_target,
+            &json!({"days": 30, "cameras": {"cam-1": 14, "cam-2": null}}),
+        )
+        .unwrap();
+        assert_eq!(set.days, Some(30));
+        assert_eq!(
+            set.cameras.len(),
+            1,
+            "null leaves a camera without a target"
+        );
+        let mut changed = config.clone();
+        changed.recording.retention_target = set.clone();
+        let saved = serde_json::to_value(&changed).unwrap();
+        assert_eq!(
+            saved["recording"]["retention_target"],
+            json!({"days": 30, "cameras": {"cam-1": 14}})
+        );
+        let back: AppConfig = serde_json::from_value(saved).unwrap();
+        assert_eq!(back.recording.retention_target, set);
+        // Cleared again: not written at all.
+        let cleared =
+            RetentionTargetConfig::changed(&set, &json!({"days": null, "cameras": {}})).unwrap();
+        changed.recording.retention_target = cleared;
+        let saved = serde_json::to_value(&changed).unwrap();
+        assert!(saved["recording"].get("retention_target").is_none());
+        // Leaving a field out keeps it.
+        let kept = RetentionTargetConfig::changed(&set, &json!({"days": 60})).unwrap();
+        assert_eq!(kept.cameras, set.cameras);
+        assert_eq!(kept.targets().days, Some(60));
+    }
+
+    #[test]
+    fn retention_targets_out_of_range_are_refused_and_change_nothing() {
+        let current = RetentionTargetConfig {
+            days: Some(30),
+            cameras: [("cam-1".to_owned(), 14)].into_iter().collect(),
+        };
+        for bad in [
+            json!({"days": 0}),
+            json!({"days": 3651}),
+            json!({"days": "30"}),
+            json!({"days": -1}),
+            json!({"days": 7.5}),
+            json!({"cameras": {"cam-1": 0}}),
+            json!({"cameras": {"": 10}}),
+            json!({"cameras": [14]}),
+        ] {
+            let error = RetentionTargetConfig::changed(&current, &bad);
+            assert!(error.is_err(), "{bad}");
+        }
+        for good in [1, 3650] {
+            let next = RetentionTargetConfig::changed(&current, &json!({"days": good})).unwrap();
+            assert_eq!(next.days, Some(good));
+        }
+    }
+}
+
+#[cfg(test)]
 mod events_config_tests {
     use super::*;
     use serde_json::json;
@@ -536,6 +610,86 @@ pub struct RecordingGlobalConfig {
     /// drive, as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_storage_paths: Vec<String>,
+    /// How many days of footage the user wants kept (whole recorder and per
+    /// camera): only compared with the retention forecast
+    /// (`crate::recording::retention_forecast`), never used by cleanup.
+    /// Not written while unset.
+    #[serde(default, skip_serializing_if = "RetentionTargetConfig::is_default")]
+    pub retention_target: RetentionTargetConfig,
+}
+
+/// Retention targets in days: `days` for the whole recorder, `cameras` by
+/// camera id. Unset (`None`, no entry): no target, no warning.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionTargetConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub cameras: std::collections::BTreeMap<String, u32>,
+}
+
+/// Longest retention target, in days (ten years).
+pub const MAX_RETENTION_TARGET_DAYS: u32 = 3650;
+/// Most cameras with a target of their own.
+const MAX_RETENTION_TARGET_CAMERAS: usize = 4096;
+
+impl RetentionTargetConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The targets the forecast compares with.
+    pub fn targets(&self) -> crate::recording::retention_forecast::model::Targets {
+        crate::recording::retention_forecast::model::Targets {
+            days: self.days,
+            cameras: self.cameras.clone(),
+        }
+    }
+
+    fn days_of(value: &serde_json::Value) -> anyhow::Result<Option<u32>> {
+        match value {
+            serde_json::Value::Null => Ok(None),
+            value => value
+                .as_u64()
+                .filter(|days| (1..=u64::from(MAX_RETENTION_TARGET_DAYS)).contains(days))
+                .map(|days| Some(days as u32))
+                .ok_or_else(|| anyhow::anyhow!("a retention target is 1 to 3650 days, or none")),
+        }
+    }
+
+    /// `current` with the fields of `changes` applied (a `config.set`
+    /// `recording.retention_target` object), or why they cannot be. `days`:
+    /// a number of days or `null` (none). `cameras`: the whole map of camera
+    /// id to days; a `null` value leaves that camera without a target.
+    /// Nothing changes on error.
+    pub fn changed(current: &Self, changes: &serde_json::Value) -> anyhow::Result<Self> {
+        let mut next = current.clone();
+        if let Some(value) = changes.get("days") {
+            next.days = Self::days_of(value)?;
+        }
+        if let Some(value) = changes.get("cameras") {
+            let map = match value {
+                serde_json::Value::Null => serde_json::Map::new(),
+                serde_json::Value::Object(map) => map.clone(),
+                _ => anyhow::bail!("camera retention targets are camera ids with days"),
+            };
+            if map.len() > MAX_RETENTION_TARGET_CAMERAS {
+                anyhow::bail!("too many camera retention targets");
+            }
+            let mut cameras = std::collections::BTreeMap::new();
+            for (id, days) in map {
+                let id = id.trim().to_owned();
+                if id.is_empty() || id.len() > 128 {
+                    anyhow::bail!("a camera retention target needs a camera id");
+                }
+                if let Some(days) = Self::days_of(&days)? {
+                    cameras.insert(id, days);
+                }
+            }
+            next.cameras = cameras;
+        }
+        Ok(next)
+    }
 }
 
 /// The archive tier: finished recordings older than `after_days` move from
@@ -727,6 +881,7 @@ impl Default for RecordingGlobalConfig {
             archive: ArchiveConfig::default(),
             failover_path: None,
             extra_storage_paths: Vec::new(),
+            retention_target: RetentionTargetConfig::default(),
         }
     }
 }

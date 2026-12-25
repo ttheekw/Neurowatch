@@ -119,6 +119,12 @@ For each camera it shows the recorded time, the mean bit rate of the files (soun
 
 It changes nothing: recordings are only read by `ffprobe`, and the index is opened read-only for one short query, so it can run while the recorder records. (SQLite may create the index's usual `-wal` and `-shm` files beside it if they are missing; the index's content is not changed.) Each file's length is measured from its own video, so files cut by other tools, such as FFmpeg's segment muxer, are placed in time correctly too; `--no-packets` relies on the length the container states. On Windows, the file `ffprobe` is reading at that moment cannot be deleted; if cleanup picks it, it is deleted on cleanup's next pass. Exit status: 0 when the report was written, 1 when nothing could be measured, 2 for a wrong command line, 3 when `ffprobe` is missing, 4 when the index cannot be read.
 
+### How many days the recorder keeps
+
+**Settings → Recording → Retention** shows what the recorder itself measured, a few minutes after it starts and again every five minutes: the oldest footage, about how many days are kept, the GB recorded a day (the average of the last complete local days, up to a week), when the drive fills and how many days fit at that rate, overall and per camera. A day counts from midnight in the recorder's time zone; today, and a camera's first, partly recorded day, do not count. The space recordings may use is the Disk Cleanup limit less what other files take on the drive, summed over the recording drives a camera can use; a camera's **Space limit** caps it, an archive on another drive adds its days after **Move after**, and footage kept by bookmarks is set aside.
+
+With **Keep at least** set (for all cameras or for one), a shortfall is shown with the measured reasons and is also a **Recording problem** event, at most once a day. The forecast only reads the index and the drives' free space; it never changes what cleanup deletes.
+
 ## Not measured yet
 
 No camera count is given for any of these:

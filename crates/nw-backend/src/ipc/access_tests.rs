@@ -478,3 +478,103 @@ async fn security_floor_plans_are_changed_by_admins_and_shown_per_camera() {
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_file(path);
 }
+
+#[tokio::test]
+async fn the_retention_forecast_is_a_cached_read_for_admins_only() {
+    use crate::recording::retention_forecast::model;
+    let (state, handler, path) = security_handler("retention-forecast");
+    // Before the first background measurement: not available, nothing measured.
+    let first = dispatch(&handler, "storage.retention_forecast", json!({})).await;
+    assert_eq!(first["result"]["available"], false, "{first}");
+
+    // A forecast in the cache is answered as it is: the (empty) index is not
+    // read again.
+    let now = crate::events::now_ms();
+    let camera = |id: &str| model::CameraFacts {
+        id: id.into(),
+        name: id.into(),
+        oldest_ms: Some(now - 20 * model::DAY_MS),
+        local_bytes: 200 * model::GIB,
+        days: vec![10 * model::GIB; model::DAY_BUCKETS],
+        group: Some(0),
+        ..model::CameraFacts::default()
+    };
+    let facts = model::Facts {
+        now_ms: now,
+        threshold_percent: 90,
+        grid: model::DayGrid::new(now, model::DAY_BUCKETS, &|_| 0),
+        cameras: vec![camera("cam-1")],
+        groups: vec![vec![0]],
+        drives: vec![model::DriveFacts {
+            paths: vec!["/rec".into()],
+            total: 1000 * model::GIB,
+            available: 800 * model::GIB,
+            recorded: 200 * model::GIB,
+            stuck: false,
+        }],
+        archive: None,
+    };
+    let cache = Arc::clone(&state.read().await.retention_forecast);
+    cache.set(model::forecast(&facts, &|_| 0));
+    let a = dispatch(&handler, "storage.retention_forecast", json!({})).await;
+    let b = dispatch(&handler, "storage.retention_forecast", json!({})).await;
+    assert_eq!(a["result"]["available"], true, "{a}");
+    assert_eq!(a["result"]["computed_at"], now);
+    assert_eq!(a["result"]["computed_at"], b["result"]["computed_at"]);
+    assert_eq!(a["result"]["overall"]["bytes"], 200 * model::GIB);
+    assert_eq!(a["result"]["warnings"], json!([]));
+
+    // A target saved through config.set applies at once to the cached forecast.
+    let set = dispatch(
+        &handler,
+        "config.set",
+        json!({"recording": {"retention_target": {"days": 120, "cameras": {"cam-1": 30}}}}),
+    )
+    .await;
+    assert_eq!(set["result"]["ok"], true, "{set}");
+    let got = dispatch(&handler, "config.get", json!({})).await;
+    assert_eq!(
+        got["result"]["recording"]["retention_target"],
+        json!({"days": 120, "cameras": {"cam-1": 30}})
+    );
+    let warned = dispatch(&handler, "storage.retention_forecast", json!({})).await;
+    let warnings = warned["result"]["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{warned}");
+    assert!(warnings[0].as_str().unwrap().starts_with("You asked for 120 days"));
+    assert_eq!(warned["result"]["target_days"], 120);
+    assert_eq!(warned["result"]["cameras"][0]["target_days"], 30);
+    // A bad target is refused and changes nothing.
+    let bad = dispatch(
+        &handler,
+        "config.set",
+        json!({"recording": {"retention_target": {"days": 0}}}),
+    )
+    .await;
+    assert!(bad.get("error").is_some(), "{bad}");
+    assert_eq!(
+        state.read().await.config.recording.retention_target.days,
+        Some(120)
+    );
+
+    // Storage information is for admins, like storage.list.
+    for user in ["viewer", "operator", "all"] {
+        let token = security_login(&handler, user).await;
+        let denied = security_call(&handler, &token, "storage.retention_forecast", json!({})).await;
+        assert_eq!(denied["error"]["code"], NOT_ALLOWED, "{user}: {denied}");
+    }
+    let admin = security_login(&handler, "admin").await;
+    let allowed = security_call(&handler, &admin, "storage.retention_forecast", json!({})).await;
+    assert_eq!(allowed["result"]["available"], true, "{allowed}");
+    let anonymous = handler
+        .dispatch_gated(
+            json!({"jsonrpc":"2.0","id":1,"method":"storage.retention_forecast","params":{}}),
+            IpcTransport::Protected,
+        )
+        .await;
+    assert!(anonymous.get("error").is_some(), "needs a sign-in: {anonymous}");
+    assert_eq!(
+        crate::accounts::access::required_role("storage.retention_forecast"),
+        crate::accounts::Role::Admin
+    );
+    let _ = std::fs::remove_file(path);
+}

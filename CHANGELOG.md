@@ -7,6 +7,13 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **How many days you keep.** Settings → Recording → **Retention** shows the
+  oldest footage, about how many days are kept, how much is recorded a day, when
+  the drive fills and how many days fit at this rate, for the whole recorder and
+  for each camera. Set a target (**Keep at least**, for all cameras or one) to be
+  warned when retention falls short, with the measured reasons (more recorded a
+  day, a new camera, other files on the drive, kept bookmarks). A shortfall is
+  also a "Recording problem" event, at most once a day. Cleanup does not change.
 - **Fixed: the app froze for a moment with many cameras** at startup and
   whenever many cameras connected or disconnected together.
 - **Hide the label on each camera.** Settings → Video Wall → **Show time, codec
