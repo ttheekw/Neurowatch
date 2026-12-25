@@ -1440,6 +1440,10 @@ impl CloudSignals {
 /// The reported ids of the cameras the portal serves (`CloudNode::served_cameras`).
 pub type ServedCameras = Arc<std::sync::RwLock<Option<std::collections::HashSet<String>>>>;
 
+/// The recorder's license proof for the inventory (`crate::license`):
+/// `None` on the Free tier. Written by the inventory source each cycle.
+pub type LicenseProof = Arc<std::sync::RwLock<Option<Value>>>;
+
 #[derive(Clone)]
 
 pub struct CloudNode {
@@ -1459,6 +1463,10 @@ pub struct CloudNode {
     timezone_refused_until: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     /// The same for each camera's `event_sources` (portals before 2026-11-28).
     event_sources_refused_until: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    /// The license proof the next inventories carry (`None`: Free tier).
+    license_proof: LicenseProof,
+    /// The same as `hardware_refused_until`, for the license proof.
+    license_refused_until: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
 }
 
 /// How long inventories leave camera hardware out after a portal refused it,
@@ -1605,7 +1613,14 @@ impl CloudNode {
             hardware_refused_until: Arc::default(),
             timezone_refused_until: Arc::default(),
             event_sources_refused_until: Arc::default(),
+            license_proof: Arc::default(),
+            license_refused_until: Arc::default(),
         })
+    }
+    /// The license proof the inventories carry, shared with the inventory
+    /// source that keeps it current.
+    pub fn license_proof(&self) -> LicenseProof {
+        Arc::clone(&self.license_proof)
     }
     /// The cameras the portal serves, shared with the portal relay, which
     /// hides the others from what it relays sealed. The portal decides them
@@ -2296,10 +2311,11 @@ impl CloudNode {
 
     /// Report the allowlisted camera inventory; `Ok(false)` if the cloud kept a newer one.
     /// A portal that refuses an optional field (HTTP 422) gets the inventory
-    /// without it: the newest field is dropped first (the recorder's
-    /// cameras' event sources, then the timezone, then `held`, then camera
-    /// hardware), and each of them but `held` stays out for
-    /// [`HARDWARE_RETRY_AFTER`].
+    /// without it: the newest field is dropped first (the license proof,
+    /// then the recorder's cameras' event sources, then the timezone, then
+    /// `held`, then camera hardware), and each of them but `held` stays out
+    /// for [`HARDWARE_RETRY_AFTER`]. The license proof is only ever reported:
+    /// whatever the portal answers, nothing local changes.
     pub async fn push_inventory(&self, cameras: Vec<CameraSnapshot>) -> Result<bool> {
         self.push_inventory_in(cameras, inventory::recorder_timezone())
             .await
@@ -2336,8 +2352,18 @@ impl CloudNode {
         if refused(&self.event_sources_refused_until) {
             strip_sources(&mut cameras);
         }
+        let mut license = if refused(&self.license_refused_until) {
+            None
+        } else {
+            self.license_proof
+                .read()
+                .ok()
+                .and_then(|proof| proof.clone())
+        };
         loop {
-            let outcome = self.send_inventory(&cameras, timezone.as_deref()).await;
+            let outcome = self
+                .send_inventory(&cameras, timezone.as_deref(), license.as_ref())
+                .await;
             let unprocessable = matches!(
                 &outcome,
                 Err(CloudError::Network(message)) if message.starts_with("HTTP 422")
@@ -2345,7 +2371,12 @@ impl CloudNode {
             if !unprocessable {
                 return outcome;
             }
-            if cameras.iter().any(|camera| camera.event_sources.is_some()) {
+            if license.take().is_some() {
+                tracing::info!(
+                    "The portal does not take the license proof yet; reporting without it"
+                );
+                refuse(&self.license_refused_until);
+            } else if cameras.iter().any(|camera| camera.event_sources.is_some()) {
                 tracing::info!(
                     "The portal does not take the cameras' event sources yet; reporting without them"
                 );
@@ -2379,6 +2410,7 @@ impl CloudNode {
         &self,
         cameras: &[CameraSnapshot],
         timezone: Option<&str>,
+        license: Option<&Value>,
     ) -> Result<bool> {
         let (endpoint, key, status) = {
             let i = self.lock()?;
@@ -2414,6 +2446,12 @@ impl CloudNode {
         // the portal's quota day and the times in its emails.
         if let Some(timezone) = timezone {
             snapshot.set("timezone", Value::String(timezone.to_owned()));
+        }
+        // Optional, left out on the Free tier: the license's ids, tier and
+        // signed token (`crate::license::LicenseState::cloud_proof`), signed
+        // with the rest, so the portal can show the recorder's tier.
+        if let Some(license) = license {
+            snapshot.set("license", license.clone());
         }
         snapshot.set(
             "signature",

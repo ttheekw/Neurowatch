@@ -24,6 +24,7 @@ pub mod events;
 pub mod export;
 pub mod floor_plans;
 pub mod ipc;
+pub mod license;
 pub mod liveness;
 pub mod local_time;
 pub mod logging;

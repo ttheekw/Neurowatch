@@ -63,8 +63,8 @@ def notes(tag: str, changelog: str) -> str:
     return (
         f"{changes}\n\n"
         f"**Download:** [neurowatch.app/downloads]({DOWNLOADS.format(tag=tag)}). "
-        "NeuroWatch is free for up to 16 cameras; the downloads page has NeuroWatch Unlimited "
-        "and its current price.\n"
+        "NeuroWatch is free forever for up to 16 cameras; licenses for more cameras are at "
+        "[neurowatch.app/pricing](https://neurowatch.app/pricing).\n"
     )
 
 

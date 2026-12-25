@@ -9,14 +9,12 @@ and published as before, without a signature.
 
 ## When a run signs
 
-The `package-windows` job sets `SIGNPATH_SIGN` once, for each edition. It is
-`true` only when all of these hold:
+The `package-windows` job sets `SIGNPATH_SIGN` once. It is `true` only when all
+of these hold:
 
 - the repository variable `SIGNPATH_ENABLED` is `true`;
 - the run is in `ttheekw/Neurowatch` (forks never sign);
-- the run is not for a pull request;
-- the edition is `free`, or the repository variable `SIGNPATH_SIGN_UNLIMITED` is
-  also `true`.
+- the run is not for a pull request.
 
 Every signing step has `if: env.SIGNPATH_SIGN == 'true'`. When it is `false` the
 steps are skipped and no SignPath secret or variable is read, so a missing
@@ -30,18 +28,18 @@ instead of 90, to leave time for approvals.
    not set. An enabled run never skips signing quietly.
 2. `scripts/package_windows.ps1` builds the bundle, zip and installer as usual.
 3. `bin/nw-backend.exe` and `app/neurowatch-ui/neurowatch-ui.exe` are uploaded as
-   the workflow artifact `signpath-program-files-<edition>` (kept 1 day) and sent
+   the workflow artifact `signpath-program-files` (kept 1 day) and sent
    to SignPath with `signpath/github-action-submit-signing-request`, artifact
    configuration `windows-program-files`.
 4. The signed files replace the unsigned ones in the bundle and each must be
    `Valid` for `Get-AuthenticodeSignature`. The zip and the installer are built
    again from that bundle, the same way `package_windows.ps1` builds them, and the
    copies in the zip are checked too.
-5. The installer is uploaded as `signpath-installer-<edition>` (kept 1 day), signed
+5. The installer is uploaded as `signpath-installer` (kept 1 day), signed
    with artifact configuration `windows-installer`, put in place of the unsigned
    one and checked the same way.
 6. The existing steps then run on the signed files: the silent install test, the
-   `release-windows-x86_64-free` artifact, and `SHA256SUMS` in the `publish` job.
+   `release-windows-x86_64` artifact, and `SHA256SUMS` in the `publish` job.
 
 | File | Request | Artifact configuration |
 |---|---|---|
@@ -55,12 +53,11 @@ file itself (the files in it are).
 
 Each request waits up to 2 hours for SignPath. If the signing policy requires
 approval, an approver approves each request in SignPath while the job waits:
-two approvals for every edition signed.
+two approvals per release (there is one official build).
 
 SignPath reads the files from a workflow artifact of the run. In this public
-repository such an artifact is public for the day it is kept. That is why the
-Unlimited edition, whose packages are otherwise only staged privately, is signed
-only when `SIGNPATH_SIGN_UNLIMITED` is `true`.
+repository such an artifact is public for the day it is kept; the files are the
+same ones the GitHub Release publishes.
 
 ## Settings
 
@@ -71,7 +68,6 @@ only when `SIGNPATH_SIGN_UNLIMITED` is `true`.
 | `SIGNPATH_API_TOKEN` | repository secret | yes | none |
 | `SIGNPATH_PROJECT_SLUG` | repository variable | no | `neurowatch` |
 | `SIGNPATH_POLICY_SLUG` | repository variable | no | `release-signing` |
-| `SIGNPATH_SIGN_UNLIMITED` | repository variable | no, `true` also signs Unlimited | off |
 
 The job keeps the workflow's read-only token (`contents: read`). SignPath's
 documentation asks for `actions: read` as well only for a private repository
@@ -111,7 +107,7 @@ In **Actions > Release > Run workflow**, choose the branch and enter a test
 version such as `v0.2.5-rc.1`. A manual run publishes nothing. Approve both
 requests in SignPath when they appear. The log of the signing steps lists each
 file with `Valid` and the certificate subject, and the
-`release-windows-x86_64-free` artifact holds the signed zip and installer.
+`release-windows-x86_64` artifact holds the signed zip and installer.
 
 ## Turning it off
 

@@ -5,8 +5,6 @@
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     [string]$OutDir = '',
-    # free: runs up to 16 cameras; unlimited: no camera limit (edition.rs).
-    [ValidateSet('free', 'unlimited')][string]$Edition = 'free',
     [string]$GStreamerRoot = $env:GSTREAMER_1_0_ROOT_MSVC_X86_64,
     [string]$ISCC = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
 )
@@ -54,8 +52,9 @@ Write-Host '[1/6] Building backend (release)'
 $BackendManifest = if ($env:NW_BACKEND_MANIFEST) { $env:NW_BACKEND_MANIFEST } else { Join-Path $Root 'Cargo.toml' }
 $BackendPackage = if ($env:NW_BACKEND_PACKAGE) { $env:NW_BACKEND_PACKAGE } else { 'nw-backend' }
 $BackendTarget = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path (Split-Path -Parent $BackendManifest) 'target' }
+# One official build: the camera limit comes from the license at run time
+# (docs/licensing.md).
 $CargoArgs = @('build', '--manifest-path', $BackendManifest, '--release', '--locked', '-p', $BackendPackage, '--message-format=json-render-diagnostics')
-if ($Edition -eq 'unlimited') { $CargoArgs += @('--features', 'nw-backend/unlimited') }
 Invoke-Native 'cargo' $CargoArgs | Set-Content -Encoding utf8 (Join-Path $WorkDir 'backend-build.jsonl')
 Copy-Item (Join-Path $BackendTarget 'release/nw-backend.exe') (Join-Path $BundleDir 'bin/nw-backend.exe') -Force
 # The licence and notice ship with every artifact.

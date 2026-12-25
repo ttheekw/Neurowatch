@@ -149,10 +149,11 @@ def test_release_builds_smoke_tests_and_publishes_both_images(workflow: str) -> 
     assert "variant: [headless, gui]" in docker
     targets = dict(re.findall(r"- arch: (\S+)\n\s+runner: (\S+)", docker))
     assert targets == {"x86_64": "ubuntu-24.04", "arm64": "ubuntu-24.04-arm"}
-    assert "name: release-linux-${{ matrix.arch }}-free" in docker  # free edition only
+    # From the one official .deb (the camera limit is the license's, at run time).
+    assert "name: release-linux-${{ matrix.arch }}\n" in docker
     assert "scripts/docker.sh build" in docker and "scripts/docker_smoke.sh" in docker
     assert "Xvfb :99" in docker and "if: matrix.variant == 'gui'" in docker
-    assert "NW_EXPECT_EDITION: free" in docker
+    assert "NW_EXPECT_EDITION: free" in docker  # a new image has no license
     push = docker[docker.index("name: Push the image") :]
     assert "startsWith(github.ref, 'refs/tags/v')" in push.split("run:", 1)[0]
     # The release waits for the image checks; the public tags follow it.

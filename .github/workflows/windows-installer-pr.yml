@@ -4,8 +4,8 @@ name: Windows installer (pull request)
 # (scripts/smoke_windows_installer.ps1), on a pull request that changes the
 # Windows installer or what it packages, and on no other pull request. Its
 # build steps are release.yml's package-windows steps (a contract test keeps
-# them the same). It builds the free edition only: the editions differ only
-# by the camera limit, the installer, service and uninstall code is the same.
+# them the same). There is one official build (the camera limit comes from
+# the license at run time).
 # Nothing is signed, uploaded or published, and no secret is used: pull
 # requests from forks run it the same way.
 on:
@@ -107,9 +107,7 @@ jobs:
         shell: pwsh
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: ./scripts/package_windows.ps1 -Version "0.0.0-pr.$env:PR_NUMBER" -Edition free -OutDir dist/release
+        run: ./scripts/package_windows.ps1 -Version "0.0.0-pr.$env:PR_NUMBER" -OutDir dist/release
       - name: Test silent install, packaged service and uninstall
         shell: pwsh
-        env:
-          NW_EXPECT_EDITION: free
         run: ./scripts/smoke_windows_installer.ps1 -OutDir dist/release

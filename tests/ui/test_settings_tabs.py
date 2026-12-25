@@ -28,6 +28,7 @@ def test_settings_are_split_into_pages(qtbot, monkeypatch) -> None:
         "Startup",
         "Cloud",
         "Home Assistant",
+        "License",
         "Debug",
     ]
     assert list(TABS.values()) == titles
@@ -38,7 +39,7 @@ def test_settings_are_split_into_pages(qtbot, monkeypatch) -> None:
     assert page(2).isAncestorOf(dlg._rec_storage) and page(2).isAncestorOf(dlg._calc_cams)
     assert page(3).isAncestorOf(dlg._archive_path)
     assert page(4).isAncestorOf(dlg._start_fullscreen)
-    assert page(7).isAncestorOf(dlg._gst_log)
+    assert page(8).isAncestorOf(dlg._gst_log)
 
 
 def test_startup_choices_round_trip(qtbot, monkeypatch) -> None:

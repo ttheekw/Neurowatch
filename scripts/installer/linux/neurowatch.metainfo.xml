@@ -3,8 +3,8 @@
      centres (GNOME Software, App Center, Discover) show for NeuroWatch.
      Installed by scripts/package_release_linux.sh as
      /usr/share/metainfo/io.github.ttheekw.neurowatch.metainfo.xml; it fills in
-     the licence and the release (version, date) being built, and for the
-     Unlimited edition turns "Free and open source" into "Open source". -->
+     the licence and the release (version, date) being built. Every package
+     is the same build; the camera limit comes from the license at run time. -->
 <component type="desktop-application">
   <id>io.github.ttheekw.neurowatch</id>
   <name>NeuroWatch</name>

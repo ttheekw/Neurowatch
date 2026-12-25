@@ -2,15 +2,16 @@
 """Write the downloads-page manifest of one release.
 
     scripts/release_manifest.py --version v1.2.3 --repo owner/name \\
-        --free dist/free --unlimited dist/unlimited --out manifest.json \\
+        --packages dist/packages --out manifest.json \\
         [--index-in index.json --index-out index.json]
 
 The downloads page (https://neurowatch.app/downloads) reads it from the
-private bucket at ``releases/<version>/manifest.json``: the free packages
-link to the GitHub release, the unlimited ones are objects under
-``releases/<version>/unlimited/`` that the portal hands only to buyers, as
-short-lived signed links. Files that are not packages (SHA256SUMS, the
-version-free copies for the README) are left out.
+downloads bucket at ``releases/<version>/manifest.json``. There is one
+official build: every package links to the GitHub release, and the camera
+limit comes from the license at run time (docs/licensing.md). The packages
+are listed under ``packages``, and under ``free`` too, the key downloads pages
+from before the single build read. Files that are not packages (SHA256SUMS,
+the version-free copies for the README) are left out.
 
 ``--index-in``/``--index-out`` also merge it into ``releases/index.json``,
 the one object the page reads: every version's manifest, newest first (a
@@ -29,7 +30,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-MANIFEST_VERSION = 1
+MANIFEST_VERSION = 2
 INDEX_VERSION = 1
 MAX_INDEXED = 50
 
@@ -98,18 +99,19 @@ def packages(folder: Path) -> list[dict[str, object]]:
     return found
 
 
-def manifest(version: str, repo: str, free: Path, unlimited: Path) -> dict[str, object]:
+def manifest(version: str, repo: str, folder: Path) -> dict[str, object]:
     release = f"https://github.com/{repo}/releases/download/{version}"
+    listed = [{**p, "url": f"{release}/{p['name']}"} for p in packages(folder)]
     return {
         "manifest_version": MANIFEST_VERSION,
         "version": version,
         "prerelease": "-" in version,
         "published_at": datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "release_notes_url": f"https://github.com/{repo}/releases/tag/{version}",
-        "free": [{**p, "url": f"{release}/{p['name']}"} for p in packages(free)],
-        "unlimited": [
-            {**p, "key": f"releases/{version}/unlimited/{p['name']}"} for p in packages(unlimited)
-        ],
+        "packages": listed,
+        # The same list, for downloads pages that read the key from before
+        # the single build.
+        "free": listed,
     }
 
 
@@ -129,8 +131,14 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--version", required=True)
     parser.add_argument("--repo", required=True)
-    parser.add_argument("--free", type=Path, required=True)
-    parser.add_argument("--unlimited", type=Path, required=True)
+    parser.add_argument(
+        "--packages",
+        "--free",
+        dest="packages",
+        type=Path,
+        required=True,
+        help="the folder with the release's packages (--free: its former name)",
+    )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--index-in", type=Path, help="the current index (may be missing)")
     parser.add_argument("--index-out", type=Path, help="where to write the merged index")
@@ -139,9 +147,9 @@ def main(argv: list[str]) -> int:
         parser.error(f"not a release version: {args.version}")
     if args.index_out and "-" in args.version:
         parser.error(f"{args.version} is a prerelease: it is never added to the index")
-    data = manifest(args.version, args.repo, args.free, args.unlimited)
-    if not data["free"]:
-        parser.error(f"no free packages in {args.free}")
+    data = manifest(args.version, args.repo, args.packages)
+    if not data["packages"]:
+        parser.error(f"no packages in {args.packages}")
     args.out.write_text(json.dumps(data, indent=2) + "\n")
     if args.index_out:
         try:

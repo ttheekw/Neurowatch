@@ -29,11 +29,10 @@ the `neurowatch cloud` commands and the local assistant server,
 `crates/nw-cloud-protocol` holds the types shared with the cloud server
 (`crates/nw-api`).
 
-A default build runs up to 16 cameras (`FREE_CAMERA_LIMIT` in
-`crates/nw-backend/src/edition.rs`), like the free downloads. Building the
-backend with the `unlimited` feature (`--features nw-backend/unlimited`;
-`--edition unlimited` or `-Edition unlimited` in the packaging scripts) lifts
-the limit. This is a build choice, not a licence check.
+Every build is the same. How many cameras can be added comes from the license
+at run time (`crates/nw-backend/src/license`, [Licensing](docs/licensing.md)):
+16 without one (`FREE_CAMERA_LIMIT`), 32 to 256 with one. Cameras already
+configured always keep running, whatever the license says.
 
 Keep the app working without the cloud: it must never be required for local
 recording, live view or playback.

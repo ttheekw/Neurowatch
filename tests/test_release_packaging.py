@@ -240,10 +240,10 @@ def test_installer_pr_workflow_signs_publishes_and_reads_no_secret_or_variable()
     assert not re.search(r":\s*write", code), "no write permission"
     assert "persist-credentials: false" in code
     [job] = _jobs(text).values()
-    # One edition on pull requests: the free one, no matrix.
+    # The one official build, no matrix.
     assert "matrix" not in job
     build = _steps(job)["Build Windows installer and zip"]
-    assert "-Edition free" in build
+    assert "-Edition" not in build
     # A test version, never a release tag.
     assert '-Version "0.0.0-pr.$env:PR_NUMBER"' in build
 
@@ -268,10 +268,7 @@ def test_installer_pr_workflow_builds_and_tests_as_the_release_does() -> None:
     # The same package script and the same smoke test, run last.
     assert "./scripts/package_windows.ps1" in pr["Build Windows installer and zip"]
     smoke = "Test silent install, packaged service and uninstall"
-    assert (
-        pr[smoke].replace("NW_EXPECT_EDITION: free", "NW_EXPECT_EDITION: ${{ matrix.edition }}")
-        == (release[smoke])
-    )
+    assert pr[smoke] == release[smoke]
     assert list(pr)[-1] == smoke
 
 
@@ -539,10 +536,10 @@ def _metainfo_bullets(xml: str) -> list[str]:
     return [" ".join((li.text or "").split()) for li in root.iter("li")]
 
 
-def test_software_centre_description_matches_each_edition(tmp_path: Path) -> None:
-    """The free packages run up to 16 cameras, so their software centre listing
-    makes no camera limit claim. The same file ships in the Unlimited packages,
-    whose bullet the build turns into "Open source"."""
+def test_software_centre_description_is_the_same_for_every_package(tmp_path: Path) -> None:
+    """One official build: the software centre listing makes no camera limit
+    claim (the limit comes from the license at run time), and the build only
+    fills in the licence and the release, never an edition."""
     source = (ROOT / "scripts/installer/linux/neurowatch.metainfo.xml").read_text()
     description = source[source.index("<description>") : source.index("</description>")]
     assert "camera limit" not in description.lower()
@@ -550,19 +547,10 @@ def test_software_centre_description_matches_each_edition(tmp_path: Path) -> Non
     assert "Free and open source" in _metainfo_bullets(source)
 
     text = LINUX_SCRIPT.read_text()
-    match = re.search(
-        r'\n    unlimited\) BACKEND_FEATURES=\(.*\) METAINFO_EDITION=\(-e "([^"]+)"\) ;;\n',
-        text,
-    )
-    assert match, "the unlimited edition rewrites the metainfo bullet"
-    assert '"${METAINFO_EDITION[@]}"' in text
-    staged = tmp_path / "unlimited.metainfo.xml"
+    assert "METAINFO_EDITION" not in text
+    assert "--edition" not in text
+    staged = tmp_path / "staged.metainfo.xml"
     staged.write_text(source)
-    subprocess.run(["sed", "-i", "-e", match.group(1), str(staged)], check=True)
-    unlimited = staged.read_text()
-    bullets = _metainfo_bullets(unlimited)
-    assert "Open source" in bullets
-    assert not any("free" in b.lower() or "camera limit" in b.lower() for b in bullets)
     if shutil.which("appstreamcli"):
         for path in (ROOT / "scripts/installer/linux/neurowatch.metainfo.xml", staged):
             result = subprocess.run(
@@ -1206,8 +1194,8 @@ def test_smoke_check_requires_a_working_cloud_in_official_builds() -> None:
 def test_readme_download_links_open_the_downloads_page_at_a_published_package(
     workflow: str,
 ) -> None:
-    # Every download link opens https://neurowatch.app/downloads (free and
-    # Unlimited) at a package the manifest describes; none bypasses it.
+    # Every download link opens https://neurowatch.app/downloads at a package
+    # the manifest describes; none bypasses it.
     import importlib.util
 
     spec = importlib.util.spec_from_file_location(
@@ -1266,99 +1254,48 @@ def test_linux_packages_give_users_the_graphics_card_from_boot() -> None:
     assert result.returncode == 0
 
 
-def test_every_package_is_built_free_and_unlimited(workflow: str) -> None:
-    # Free builds (16 cameras) go to GitHub Releases; unlimited ones only to
-    # the private downloads bucket, never to the public release.
+def test_every_package_is_one_official_build(workflow: str) -> None:
+    # One build of every package, published on GitHub Releases; the camera
+    # limit comes from the license at run time (docs/licensing.md).
     jobs = _jobs(workflow)
-    for name in ("package-linux", "package-windows"):
-        assert "edition: [free, unlimited]" in jobs[name]
-    assert '--edition "${{ matrix.edition }}"' in jobs["package-linux"]
-    assert '-Edition "${{ matrix.edition }}"' in jobs["package-windows"]
-    assert "pattern: release-*-free" in jobs["publish"]
-    assert "release-*-unlimited" not in jobs["publish"]
-    downloads = jobs["publish-downloads"]
-    assert "pattern: release-*-unlimited" not in downloads
-    assert "Gather the privately staged Unlimited packages" in downloads
+    assert "unlimited" not in workflow.lower()
+    assert "matrix.edition" not in workflow and "edition:" not in workflow
+    assert "--edition" not in jobs["package-linux"]
+    assert "-Edition" not in jobs["package-windows"]
+    assert "NW_EXPECT_EDITION" not in jobs["package-linux"] + jobs["package-windows"]
+    assert "pattern: release-*\n" in jobs["publish"]
+    assert "name: release-linux-${{ matrix.arch }}\n" in jobs["package-linux"]
+    assert "name: release-windows-x86_64\n" in jobs["package-windows"]
+    for name in ("install-linux", "docker"):
+        assert "name: release-linux-${{ matrix.arch }}\n" in jobs[name], name
     for name in ("package-linux", "package-windows"):
         job = jobs[name]
         upload = job[job.index("- uses: actions/upload-artifact@") :]
-        assert "if: matrix.edition == 'free'" in upload.split("with:", 1)[0]
-        assert "Stage Unlimited packages privately" in job
-        assert '"s3://$S3_BUCKET/staging/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/unlimited/"' in job
-        assert "secrets.DOWNLOADS_S3_SECRET_ACCESS_KEY" in job
+        assert "if:" not in upload.split("with:", 1)[0], "every build is uploaded"
+        assert "DOWNLOADS_S3" not in job, "nothing is staged privately"
+    # Docker images are built from the official .deb.
+    assert "--deb dist/release/neurowatch_*_${{ matrix.platform }}.deb" in jobs["docker"]
+    downloads = jobs["publish-downloads"]
+    assert "pattern: release-*\n" in downloads
     assert "secrets.DOWNLOADS_S3_BUCKET" in downloads
-    assert "scripts/release_manifest.py" in downloads
+    assert "--packages dist/packages" in downloads
     order = [
-        downloads.index('"$bucket/$RELEASE_TAG/unlimited/"'),
         downloads.index('"$bucket/$RELEASE_TAG/manifest.json"'),
         downloads.index('dist/index.json "$bucket/index.json"'),
     ]
     assert order == sorted(order), "the index is uploaded last"
     linux = (ROOT / "scripts/package_release_linux.sh").read_text()
-    assert "unlimited) BACKEND_FEATURES=(--features nw-backend/unlimited)" in linux
     windows = (ROOT / "scripts/package_windows.ps1").read_text()
-    assert "$CargoArgs += @('--features', 'nw-backend/unlimited')" in windows
-    assert workflow.count("NW_EXPECT_EDITION: ${{ matrix.edition }}") == 2
+    for script in (linux, windows):
+        assert "nw-backend/unlimited" not in script
+        assert "--features" not in script
+    assert "--edition" not in linux and "$Edition" not in windows
     smoke = (ROOT / "scripts/smoke_release.py").read_text()
-    assert 'assert status.get("edition") == expected_edition, status' in smoke
-    cargo = (ROOT / "crates/nw-backend/Cargo.toml").read_text()
-    assert "\nunlimited = []" in cargo
+    assert 'assert status.get("camera_limit") == 16, status' in smoke
+    assert "NW_EXPECT_EDITION" not in smoke
 
 
-@pytest.mark.parametrize("job_name", ["package-linux", "package-windows"])
-@pytest.mark.parametrize(
-    ("repository", "configured", "expected_code", "uploaded"),
-    [
-        ("ttheekw/Neurowatch", False, 1, False),
-        ("someone/fork", False, 0, False),
-        ("ttheekw/Neurowatch", True, 0, True),
-    ],
-)
-def test_unlimited_staging_uses_private_storage_or_refuses_to_publish(
-    workflow: str,
-    tmp_path: Path,
-    job_name: str,
-    repository: str,
-    configured: bool,
-    expected_code: int,
-    uploaded: bool,
-) -> None:
-    import os
-    import textwrap
-
-    job = _jobs(workflow)[job_name]
-    step = job.split("- name: Stage Unlimited packages privately", 1)[1]
-    script = textwrap.dedent(step.split("        run: |\n", 1)[1])
-    fake_aws = tmp_path / "aws"
-    fake_aws.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$NW_TEST_AWS_LOG"\n')
-    fake_aws.chmod(0o755)
-    recorded = tmp_path / "aws-arguments"
-    result = subprocess.run(
-        ["bash", "-c", script],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        env={
-            "PATH": f"{tmp_path}{os.pathsep}{os.defpath}",
-            "GITHUB_REPOSITORY": repository,
-            "GITHUB_RUN_ID": "123",
-            "GITHUB_RUN_ATTEMPT": "2",
-            "AWS_ACCESS_KEY_ID": "example" if configured else "",
-            "AWS_SECRET_ACCESS_KEY": "example" if configured else "",
-            "S3_BUCKET": "private-downloads" if configured else "",
-            "S3_ENDPOINT": "https://objects.example.test",
-            "NW_TEST_AWS_LOG": str(recorded),
-        },
-    )
-    assert result.returncode == expected_code, result.stderr
-    assert recorded.exists() is uploaded
-    if uploaded:
-        arguments = recorded.read_text().splitlines()
-        assert arguments[-1] == "s3://private-downloads/staging/123/2/unlimited/"
-        assert arguments[:2] == ["--endpoint-url", "https://objects.example.test"]
-
-
-def test_the_release_manifest_lists_both_editions(tmp_path: Path) -> None:
+def test_the_release_manifest_lists_the_packages(tmp_path: Path) -> None:
     import importlib.util
     import json
 
@@ -1369,56 +1306,48 @@ def test_the_release_manifest_lists_both_editions(tmp_path: Path) -> None:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
 
-    free, unlimited = tmp_path / "free", tmp_path / "unlimited"
-    for folder in (free, unlimited):
-        folder.mkdir()
-        for name in (
-            "neurowatch-v1.2.3-windows-x86_64-setup.exe",
-            "neurowatch_1.2.3_amd64.deb",
-            "neurowatch-1.2.3-1.aarch64.rpm",
-            "neurowatch-1.2.3-linux-arm64.tar.gz",
-            "neurowatch_amd64.deb",  # a version-free README copy: not listed
-            "SHA256SUMS",
-        ):
-            (folder / name).write_bytes(name.encode())
+    folder = tmp_path / "packages"
+    folder.mkdir()
+    for name in (
+        "neurowatch-v1.2.3-windows-x86_64-setup.exe",
+        "neurowatch_1.2.3_amd64.deb",
+        "neurowatch-1.2.3-1.aarch64.rpm",
+        "neurowatch-1.2.3-linux-arm64.tar.gz",
+        "neurowatch_amd64.deb",  # a version-free README copy: not listed
+        "SHA256SUMS",
+    ):
+        (folder / name).write_bytes(name.encode())
     out = tmp_path / "manifest.json"
-    assert (
-        module.main(
-            [
-                "--version",
-                "v1.2.3",
-                "--repo",
-                "ttheekw/Neurowatch",
-                "--free",
-                str(free),
-                "--unlimited",
-                str(unlimited),
-                "--out",
-                str(out),
-            ]
-        )
-        == 0
-    )
+    arguments = ["--version", "v1.2.3", "--repo", "ttheekw/Neurowatch", "--out", str(out)]
+    assert module.main([*arguments, "--packages", str(folder)]) == 0
     data = json.loads(out.read_text())
     assert data["version"] == "v1.2.3" and data["prerelease"] is False
-    names = {entry["name"] for entry in data["free"]}
+    assert data["manifest_version"] == 2
+    assert "unlimited" not in data
+    names = {entry["name"] for entry in data["packages"]}
     assert "neurowatch_amd64.deb" not in names and "SHA256SUMS" not in names
-    assert len(data["free"]) == len(data["unlimited"]) == 4
-    deb = next(e for e in data["free"] if e["kind"] == "deb")
+    assert len(data["packages"]) == 4
+    assert data["free"] == data["packages"], "the key older downloads pages read"
+    deb = next(e for e in data["packages"] if e["kind"] == "deb")
     assert deb["url"] == (
         "https://github.com/ttheekw/Neurowatch/releases/download/v1.2.3/neurowatch_1.2.3_amd64.deb"
     )
     assert (deb["platform"], deb["arch"]) == ("linux", "x86_64")
-    rpm = next(e for e in data["unlimited"] if e["kind"] == "rpm")
-    assert rpm["key"] == "releases/v1.2.3/unlimited/neurowatch-1.2.3-1.aarch64.rpm"
-    assert "url" not in rpm, "unlimited packages are never public links"
+    rpm = next(e for e in data["packages"] if e["kind"] == "rpm")
+    assert rpm["url"].endswith("/v1.2.3/neurowatch-1.2.3-1.aarch64.rpm")
     assert len(rpm["sha256"]) == 64
+
+    # The former option name still works.
+    again = tmp_path / "again.json"
+    old = ["--version", "v1.2.3", "--repo", "ttheekw/Neurowatch", "--out", str(again)]
+    assert module.main([*old, "--free", str(folder)]) == 0
+    assert json.loads(again.read_text())["packages"] == data["packages"]
 
     # The index keeps every version, newest first; republishing replaces.
     older = {"version": "v1.2.2", "published_at": "2020-01-01T00:00:00Z"}
-    index = module.merged_index({"versions": [older, {**data, "free": []}]}, data)
+    index = module.merged_index({"versions": [older, {**data, "packages": []}]}, data)
     assert [v["version"] for v in index["versions"]] == ["v1.2.3", "v1.2.2"]
-    assert index["versions"][0]["free"] == data["free"]
+    assert index["versions"][0]["packages"] == data["packages"]
     assert module.merged_index("garbage", data)["versions"] == [data]
 
 
@@ -1790,10 +1719,10 @@ def test_a_release_candidate_never_reaches_the_downloads_index(
     workflow: str, tmp_path: Path, prerelease: bool
 ) -> None:
     """The downloads page offers the index's newest version as latest (the
-    README's download links): a candidate's files and manifest are uploaded,
-    the index is left alone."""
+    README's download links): a candidate's manifest is uploaded, the index
+    is left alone."""
     job = _jobs(workflow)["publish-downloads"]
-    script = _step_script(job, "Upload the unlimited packages, the manifest and the index")
+    script = _step_script(job, "Upload the manifest and the index")
     calls = _fake_tool(
         tmp_path,
         "aws",
@@ -1802,9 +1731,8 @@ def test_a_release_candidate_never_reaches_the_downloads_index(
     )
     (tmp_path / "scripts").mkdir()
     shutil.copy(ROOT / "scripts" / "release_manifest.py", tmp_path / "scripts")
-    for edition in ("free", "unlimited"):
-        (tmp_path / "dist" / edition).mkdir(parents=True)
-        (tmp_path / "dist" / edition / "neurowatch_0.3.0_amd64.deb").write_text(edition)
+    (tmp_path / "dist" / "packages").mkdir(parents=True)
+    (tmp_path / "dist" / "packages" / "neurowatch_0.3.0_amd64.deb").write_text("deb")
     tag = "v0.3.0-rc.1" if prerelease else "v0.3.0"
     result = subprocess.run(
         ["bash", "-c", script],
@@ -1824,7 +1752,7 @@ def test_a_release_candidate_never_reaches_the_downloads_index(
     assert result.returncode == 0, result.stderr
     uploads = calls.read_text()
     assert f"s3://downloads/releases/{tag}/manifest.json" in uploads
-    assert f"s3://downloads/releases/{tag}/unlimited/" in uploads
+    assert "unlimited" not in uploads
     assert ("s3://downloads/releases/index.json" in uploads) is not prerelease
     if prerelease:
         assert not (tmp_path / "dist" / "index.json").exists()
@@ -1840,16 +1768,14 @@ def test_the_release_manifest_refuses_to_index_a_prerelease(tmp_path: Path) -> N
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    free = tmp_path / "free"
-    free.mkdir()
-    (free / "neurowatch_0.3.0_amd64.deb").write_text("x")
+    packages = tmp_path / "packages"
+    packages.mkdir()
+    (packages / "neurowatch_0.3.0_amd64.deb").write_text("x")
     common = [
         "--repo",
         "o/r",
-        "--free",
-        str(free),
-        "--unlimited",
-        str(tmp_path / "none"),
+        "--packages",
+        str(packages),
         "--out",
         str(tmp_path / "m.json"),
     ]

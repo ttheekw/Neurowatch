@@ -29,9 +29,9 @@ Usage: scripts/docker.sh headless [RUN OPTIONS] [-- DOCKER RUN ARGS]
                scripts/docker.sh exec storage set /mnt/tank/cctv
   shell      open a shell in it
   build      build images locally from a release .deb: dist/release/*.deb for
-             this machine's architecture if there is one, else --deb FILE (for
-             example a NeuroWatch Unlimited package), else the package of
-             --release TAG (default: the latest release) downloaded from GitHub.
+             this machine's architecture if there is one, else --deb FILE, else
+             the package of --release TAG (default: the latest release)
+             downloaded from GitHub.
              Tags neurowatch:headless and neurowatch:gui unless --tag is given
              (one image only).
 

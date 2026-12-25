@@ -5248,6 +5248,88 @@ fn only_plain_iana_names_are_reported_as_the_timezone() {
     }
 }
 
+fn license_proof() -> Value {
+    json!({
+        "license_id": "lic-1",
+        "activation_id": "act-1",
+        "tier": 32,
+        "token": "NW1-payload.signature",
+    })
+}
+
+#[tokio::test]
+async fn the_inventory_carries_the_license_proof_only_when_licensed() {
+    let (endpoint, seen) = inventory_routes(|_| false);
+    let (node, dir) = linked_export_node(&endpoint, "inventory-license");
+    // Free tier: no proof.
+    assert!(node.push_inventory_in(vec![], None).await.unwrap());
+    *node.license_proof().write().unwrap() = Some(license_proof());
+    assert!(node.push_inventory_in(vec![], None).await.unwrap());
+    // The license removed: the proof goes again.
+    *node.license_proof().write().unwrap() = None;
+    assert!(node.push_inventory_in(vec![], None).await.unwrap());
+    let bodies = inventory_bodies(&seen);
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[0].get("license").is_none(), "{}", bodies[0]);
+    assert_eq!(bodies[1]["license"], license_proof());
+    assert!(
+        bodies[1]["signature"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "signed with the rest"
+    );
+    assert!(bodies[2].get("license").is_none(), "{}", bodies[2]);
+    validate_cloud_data(&bodies[1]["license"]).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_portal_that_refuses_the_license_proof_gets_the_inventory_without_it() {
+    let (endpoint, seen) = inventory_routes(|body| body.get("license").is_some());
+    let (node, dir) = linked_export_node(&endpoint, "inventory-license-422");
+    *node.license_proof().write().unwrap() = Some(license_proof());
+    // Retried without the proof (and only without it) and accepted.
+    assert!(node
+        .push_inventory_in(vec![], Some("Asia/Colombo".into()))
+        .await
+        .unwrap());
+    let bodies = inventory_bodies(&seen);
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].get("license").is_some());
+    assert!(bodies[1].get("license").is_none());
+    assert_eq!(
+        bodies[1]["timezone"], "Asia/Colombo",
+        "the other fields stay"
+    );
+    // Not offered again for a while: one request, without it.
+    assert!(node.push_inventory_in(vec![], None).await.unwrap());
+    let bodies = inventory_bodies(&seen);
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[2].get("license").is_none());
+    // The recorder's own proof is untouched by the refusal.
+    assert_eq!(*node.license_proof().read().unwrap(), Some(license_proof()));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_failing_portal_changes_nothing_local_about_the_license() {
+    let (endpoint, _seen) = serve_routes(|path, _| {
+        if path.ends_with("/inventory-snapshots") {
+            return (503, json!({"code": "unavailable"}));
+        }
+        (404, json!({}))
+    });
+    let (node, dir) = linked_export_node(&endpoint, "inventory-license-503");
+    *node.license_proof().write().unwrap() = Some(license_proof());
+    assert!(node.push_inventory_in(vec![], None).await.is_err());
+    assert_eq!(*node.license_proof().read().unwrap(), Some(license_proof()));
+    assert!(
+        node.license_refused_until.lock().unwrap().is_none(),
+        "an outage is not a refusal of the field"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn a_portal_that_refuses_the_timezone_gets_none_for_six_hours() {
     let (endpoint, seen) = inventory_routes(|body| body.get("timezone").is_some());
