@@ -468,3 +468,216 @@ def test_empty_event_review_does_not_start_or_loop_and_ignores_metadata_only_cha
     timeline.update_motion_event(Event(1, "motion", "a", 10_000, 20_000, acknowledged=True))
     assert not timeline._event_plan_dirty
     timeline.stop_playback()
+
+
+# ---------------------------------------------------------------------------
+# Recording coverage: gaps, their causes and the share recorded
+# ---------------------------------------------------------------------------
+
+
+def _gapped(qtbot, *, enabled: bool = True) -> tuple[PlaybackTimeline, int]:
+    """Gate recorded 10:00-10:20 and 10:40-11:00 on a past day."""
+    start = _local_ms(2026, 10, 13, 10)
+    timeline = PlaybackTimeline()
+    qtbot.addWidget(timeline)
+    timeline.resize(1000, 160)
+    if enabled:
+        timeline.set_coverage_enabled(True)
+    timeline.set_range(start, start + H)
+    timeline.set_camera_rows(
+        [
+            {
+                "camera_id": "cam",
+                "label": "Gate",
+                "segments": [
+                    {"start_ms": start, "end_ms": start + 20 * M},
+                    {"start_ms": start + 40 * M, "end_ms": start + H},
+                ],
+            }
+        ]
+    )
+    return timeline, start
+
+
+def _point(timeline: PlaybackTimeline, at_ms: int, row: int = 0) -> QPoint:
+    from neurowatch.widgets import playback_timeline
+
+    left, _, width = timeline._track_bounds()
+    view = timeline._view_end_ms - timeline._view_start_ms
+    x = int(left + (at_ms - timeline._view_start_ms) / view * width)
+    track_h = timeline.height() - timeline._ctrl.height() - playback_timeline._SCROLLBAR_H - 2
+    _row, y, height = timeline._row_geometry(track_h)[row]
+    return QPoint(x, y + height // 2)
+
+
+def _coverage(start: int, cause: str = "power_loss"):
+    from neurowatch.models.coverage import CameraCoverage, DayCoverage, Gap
+
+    return CameraCoverage(
+        gaps=(Gap(start + 20 * M, start + 40 * M, cause),),
+        days=(DayCoverage(start - 10 * H, start + 14 * H, H, H, 40 * M, 66.67, {cause: 20 * M}),),
+    )
+
+
+def test_coverage_is_off_unless_turned_on(qtbot):
+    from neurowatch.widgets.trim_timeline import TrimTimeline
+
+    timeline, start = _gapped(qtbot, enabled=False)
+    assert timeline._gaps == {}
+    assert not timeline._coverage_label.isVisibleTo(timeline)
+    timeline.set_coverage("cam", _coverage(start))
+    assert timeline._gaps == {}
+
+    trim = TrimTimeline()
+    qtbot.addWidget(trim)
+    trim.set_range(start, start + H)
+    trim.set_camera_rows(
+        [{"camera_id": "cam", "label": "Gate", "segments": [{"start_ms": start, "end_ms": start}]}]
+    )
+    assert trim._gaps == {} and not trim._coverage_enabled
+
+
+def test_gaps_from_the_segments_show_until_the_backend_says_why(qtbot):
+    from neurowatch.models.coverage import Gap
+
+    timeline, start = _gapped(qtbot)
+    assert timeline._gaps["cam"] == [Gap(start + 20 * M, start + 40 * M, "unknown")]
+    assert timeline._coverage_label.isVisibleTo(timeline)
+    assert timeline._coverage_label.text() == "Recorded 66 %"
+    assert "not known" in timeline._coverage_label.toolTip()
+
+    timeline.set_coverage("cam", _coverage(start))
+    assert [g.cause for g in timeline._gaps["cam"]] == ["power_loss"]
+    assert timeline._coverage_label.text() == "Recorded 66 %"
+    assert "Power loss 20 min" in timeline._coverage_label.toolTip()
+    # Coverage for a camera not loaded is ignored; None goes back to the segments.
+    timeline.set_coverage("other", _coverage(start, "camera_offline"))
+    assert "other" not in timeline._gaps
+    timeline.set_coverage("cam", None)
+    assert [g.cause for g in timeline._gaps["cam"]] == ["unknown"]
+
+    # Loading other rows starts over; no rows, no pill.
+    timeline.set_coverage("cam", _coverage(start))
+    timeline.set_camera_rows([])
+    assert timeline._gaps == {} and timeline._coverage == {}
+    assert not timeline._coverage_label.isVisibleTo(timeline)
+
+
+def test_hovering_a_gap_says_why_and_an_event_mark_still_wins(qtbot, monkeypatch):
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QHelpEvent
+    from PySide6.QtWidgets import QApplication
+
+    from neurowatch.models.events import Event
+    from neurowatch.widgets import playback_timeline
+
+    timeline, start = _gapped(qtbot)
+    timeline.set_coverage("cam", _coverage(start))
+    timeline.show()
+    qtbot.waitExposed(timeline)
+    tooltips: list[str] = []
+    monkeypatch.setattr(
+        playback_timeline.QToolTip, "showText", lambda _p, text, _w: tooltips.append(text)
+    )
+
+    def hover(point: QPoint) -> str:
+        QApplication.sendEvent(
+            timeline, QHelpEvent(QEvent.Type.ToolTip, point, timeline.mapToGlobal(point))
+        )
+        return tooltips[-1]
+
+    text = hover(_point(timeline, start + 30 * M))
+    assert text.startswith("Gate · Power loss")
+    assert "10:20:00" in text and "10:40:00" in text
+    assert "Duration: 20 min" in text
+    # Over recorded footage: the time, as before.
+    assert "Power loss" not in hover(_point(timeline, start + 10 * M))
+
+    camera_down = Event(7, "camera_offline", "cam", start + 25 * M, start + 35 * M)
+    timeline.set_motion_events([camera_down])
+    track_h = timeline.height() - timeline._ctrl.height() - playback_timeline._SCROLLBAR_H - 2
+    marker = timeline._motion_rect(camera_down, *timeline._row_geometry(track_h)[0][1:])
+    assert hover(marker.center()).startswith("Gate · Camera offline")
+    assert "Power loss" not in tooltips[-1]
+
+
+def test_gaps_change_neither_snapping_nor_zoom(qtbot):
+    timeline, start = _gapped(qtbot)
+    timeline.set_coverage("cam", _coverage(start))
+    timeline.show()
+    qtbot.waitExposed(timeline)
+    seeks: list[int] = []
+    timeline.seek_requested.connect(seeks.append)
+    qtbot.mouseClick(timeline, Qt.MouseButton.LeftButton, pos=_point(timeline, start + 32 * M))
+    assert seeks == [start + 40 * M], "a click in a gap still snaps to the nearest recording"
+
+    left, _, width = timeline._track_bounds()
+    x = left + width / 2
+    under = timeline._x_to_ms(x)
+    _wheel(timeline, x, dy=120)
+    view = timeline._view_end_ms - timeline._view_start_ms
+    assert view < H
+    assert abs(timeline._x_to_ms(x) - under) < view / width * 2
+
+
+def test_gaps_are_drawn_under_the_recordings(qtbot):
+    from neurowatch.widgets import playback_timeline
+
+    timeline, start = _gapped(qtbot)
+    timeline.show()
+    qtbot.waitExposed(timeline)
+    image = timeline.grab().toImage()
+    gap = image.pixelColor(_point(timeline, start + 30 * M))
+    recorded = image.pixelColor(_point(timeline, start + 10 * M))
+    background = playback_timeline._BG
+    assert gap != background, "a gap is no longer plain background"
+    assert gap != recorded
+
+
+def test_the_pill_reads_each_day_of_a_few(qtbot):
+    from neurowatch.models.coverage import CameraCoverage, DayCoverage
+
+    timeline, start = _gapped(qtbot)
+    day = 24 * H
+    days = tuple(
+        DayCoverage(start + i * day, start + (i + 1) * day, day, day, recorded, None, {})
+        for i, recorded in enumerate([day, day * 82 // 100])
+    )
+    timeline.set_coverage("cam", CameraCoverage(days=days))
+    from neurowatch.utils import recorder_time
+
+    first, second = (recorder_time.strftime("%a", d.start_ms) for d in days)
+    assert timeline._coverage_label.text() == f"Recorded · {first} 100 % · {second} 82 %"
+    assert timeline._coverage_label.isVisibleTo(timeline)
+
+
+def test_many_gaps_render_and_hover_without_errors(qtbot):
+    from neurowatch.models.coverage import MAX_GAPS, CameraCoverage, Gap
+
+    start = _local_ms(2026, 10, 1)
+    timeline = PlaybackTimeline()
+    qtbot.addWidget(timeline)
+    timeline.resize(1000, 160)
+    timeline.set_coverage_enabled(True)
+    timeline.set_range(start, start + MAX_GAPS * M)
+    timeline.set_camera_rows(
+        [
+            {
+                "camera_id": "cam",
+                "label": "Gate",
+                "segments": [
+                    {"start_ms": start + i * M, "end_ms": start + i * M + 30_000}
+                    for i in range(MAX_GAPS)
+                ],
+            }
+        ]
+    )
+    assert len(timeline._gaps["cam"]) == MAX_GAPS
+    gaps = tuple(
+        Gap(start + i * M + 30_000, start + (i + 1) * M, "camera_offline") for i in range(MAX_GAPS)
+    )
+    timeline.set_coverage("cam", CameraCoverage(gaps=gaps))
+    timeline.show()
+    qtbot.waitExposed(timeline)
+    assert not timeline.grab().isNull()
+    assert timeline._gap_at(_point(timeline, start + 45_000)) is not None

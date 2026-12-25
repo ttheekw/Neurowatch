@@ -7,6 +7,16 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Recording gaps on the playback timeline.** Hatched blocks show where
+  nothing was recorded, and hovering one says when, for how long and why:
+  camera offline, drive missing, recording failed, power loss, recorder
+  stopped, schedule off, or not recorded. A pill under the timeline shows the
+  share of each day that was recorded (today counts only its hours so far),
+  and each camera's row shows its own. The recorder now notes when it is
+  stopped on purpose, so after a power cut, crash or forced stop the gap reads
+  **Power loss** instead of **Recorder stopped**. If the causes cannot be read
+  (for example from an older recorder), the gaps still show as **Not
+  recorded** and playback works as before.
 - **Fixed: the app froze for a moment with many cameras** at startup and
   whenever many cameras connected or disconnected together.
 - **Hide the label on each camera.** Settings → Video Wall → **Show time, codec

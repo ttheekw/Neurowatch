@@ -40,9 +40,10 @@ from PySide6.QtWidgets import (
 from neurowatch.ipc.event_feed import read_events
 from neurowatch.ipc.frame_reader import FrameReaderThread
 from neurowatch.ipc.playback_analytics import PlaybackAnalytics
-from neurowatch.ipc.sync_client import SyncIpcClient
+from neurowatch.ipc.sync_client import BackendOfflineError, IpcError, SyncIpcClient
 from neurowatch.models.analytics import MarkingHold
 from neurowatch.models.camera import CameraConfig
+from neurowatch.models.coverage import parse_coverage
 from neurowatch.models.events import PLAYBACK_KINDS, Event, zone_names
 from neurowatch.models.playback_controls import enqueue_controls
 from neurowatch.models.preview_fps import PreviewFps
@@ -153,6 +154,54 @@ class _MotionEventsWorker(Worker):
             self.done.emit(exc)
 
 
+class _CoverageWorker(Worker):
+    """Ask why each loaded camera's recordings have gaps, one camera at a
+    time (``playback.get_coverage``). Emits ``{camera_id: reply or
+    Exception}``, or an Exception when the backend cannot be reached. Best
+    effort: the timeline already shows the gaps without causes."""
+
+    done = Signal(object)
+
+    #: Seconds one camera's reply may take.
+    TIMEOUT_S = 10
+
+    def __init__(self, endpoint: str, camera_ids: list[str], start_ms: int, end_ms: int) -> None:
+        super().__init__()
+        self._endpoint = endpoint
+        self._camera_ids = list(camera_ids)
+        self._start_ms = start_ms
+        self._end_ms = end_ms
+
+    def run(self) -> None:
+        try:
+            client = SyncIpcClient(endpoint=self._endpoint)
+            results: dict[str, object] = {}
+            for camera_id in self._camera_ids:
+                if self.isInterruptionRequested():
+                    return
+                params = {
+                    "camera_id": camera_id,
+                    "start_ms": self._start_ms,
+                    "end_ms": self._end_ms,
+                }
+                try:
+                    results[camera_id] = client.call(
+                        "playback.get_coverage", params, timeout=self.TIMEOUT_S
+                    )
+                except Exception as exc:
+                    results[camera_id] = exc
+                    # An older backend without the method, or none at all:
+                    # the other cameras would fail the same way.
+                    if isinstance(exc, BackendOfflineError) or (
+                        isinstance(exc, IpcError) and exc.code == -32601
+                    ):
+                        break
+            if not self.isInterruptionRequested():
+                self.done.emit(results)
+        except Exception as exc:
+            self.done.emit(exc)
+
+
 # ---------------------------------------------------------------------------
 # Calendar popup helper
 # ---------------------------------------------------------------------------
@@ -219,6 +268,9 @@ class PlaybackView(QWidget):
         self._drawing_mode = "off"
         self._motion_worker: _MotionEventsWorker | None = None
         self._motion_load_id = 0
+        # Why the loaded recordings have gaps (best effort, never blocking).
+        self._coverage_worker: _CoverageWorker | None = None
+        self._coverage_load_id = 0
         self._motion_recent_updates: dict[int, Event] = {}
         # Seek, speed and play/pause reach the backend in the order they were
         # made: one control worker at a time, the rest wait here. Parallel
@@ -440,6 +492,7 @@ class PlaybackView(QWidget):
 
         # Timeline
         self._timeline = PlaybackTimeline()
+        self._timeline.set_coverage_enabled(True)
         self._timeline.seek_requested.connect(self._on_seek_all)
         self._timeline.playhead_changed.connect(self._on_playhead_changed)
         self._timeline.play_pause_toggled.connect(self._on_play_pause)
@@ -795,6 +848,7 @@ class PlaybackView(QWidget):
         self._timeline.set_camera_rows(timeline_rows)
         self._ensure_timeline_visible()
         self._load_motion_events(cam_ids, start_ms, end_ms)
+        self._load_coverage(cam_ids, start_ms, end_ms)
 
         if not open_calls:
             logger.info("No recordings found in the selected range")
@@ -855,6 +909,50 @@ class PlaybackView(QWidget):
         worker.done.connect(done)
         worker.finished.connect(finished)
         worker.start()
+
+    def _load_coverage(self, camera_ids: list[str], start_ms: int, end_ms: int) -> None:
+        """Ask the backend why the loaded recordings have gaps, in the
+        background; until (or unless) it answers, the gaps read "Not
+        recorded"."""
+        if self._coverage_worker is not None:
+            self._coverage_worker.requestInterruption()
+            retire(self._coverage_worker)
+        self._coverage_load_id += 1
+        load_id = self._coverage_load_id
+        worker = _CoverageWorker(self._ipc_endpoint(), camera_ids, start_ms, end_ms)
+        self._coverage_worker = worker
+
+        def done(result: object) -> None:
+            self._on_coverage_loaded(result, load_id)
+
+        def finished() -> None:
+            if self._coverage_worker is worker:
+                self._coverage_worker = None
+            worker.deleteLater()
+
+        worker.done.connect(done)
+        worker.finished.connect(finished)
+        worker.start()
+
+    def _on_coverage_loaded(self, result: object, load_id: int) -> None:
+        if load_id != self._coverage_load_id:
+            return  # a response to an earlier selection must never paint this one
+        try:
+            if isinstance(result, Exception):
+                logger.debug("Recording coverage unavailable: %s", result)
+                return
+            if not isinstance(result, dict):
+                return
+            for camera_id, raw in result.items():
+                if isinstance(raw, Exception):
+                    logger.debug("Recording coverage of %s unavailable: %s", camera_id, raw)
+                    continue
+                coverage = parse_coverage(raw)
+                if coverage is not None:
+                    self._timeline.set_coverage(str(camera_id), coverage)
+        except Exception:
+            # Coverage is extra: the recordings stay shown and playable.
+            logger.debug("Could not show recording coverage", exc_info=True)
 
     def _on_motion_loaded(self, result: object, load_id: int) -> None:
         if load_id != self._motion_load_id:
@@ -1288,6 +1386,11 @@ class PlaybackView(QWidget):
             worker, self._motion_worker = self._motion_worker, None
             worker.requestInterruption()
             retire(worker)
+        self._coverage_load_id += 1
+        if self._coverage_worker is not None:
+            coverage_worker, self._coverage_worker = self._coverage_worker, None
+            coverage_worker.requestInterruption()
+            retire(coverage_worker)
         self._timeline.stop_playback()
         self._audio_timer.stop()
         self._audio_session = None

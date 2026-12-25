@@ -3,6 +3,8 @@
 Shows:
   - Horizontal ruler with adaptive time labels
   - Green segment blocks for recorded coverage
+  - Hatched blocks where nothing was recorded, tinted by cause, with the
+    cause on hover, and the share recorded per day (playback only)
   - Orange motion/analytics marks per camera with timing details on hover
   - Red playhead line at the current position
   - Mouse-wheel zoom (preserves cursor position), any length of range
@@ -23,6 +25,7 @@ import time
 
 from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
+    QBrush,
     QColor,
     QFont,
     QFontMetrics,
@@ -47,6 +50,18 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from neurowatch.models.coverage import (
+    CAUSE_COLORS,
+    LEVEL_COLORS,
+    CameraCoverage,
+    Gap,
+    gap_at,
+    gap_tooltip,
+    level,
+    local_coverage,
+    percent_text,
+    summary,
+)
 from neurowatch.models.event_review import EventReviewPlan, event_review_plan
 from neurowatch.models.events import (
     EVENT_COLORS,
@@ -72,6 +87,15 @@ _ROW_LABEL_BG = QColor(COLORS.surface_sunken)
 _ROW_LABEL_TEXT = QColor(COLORS.text_muted)
 _MOTION_FILL = QColor(249, 115, 22)
 _EVENT_FILLS = {kind: QColor(color) for kind, color in EVENT_COLORS.items()}
+# Gaps: a faint tint of the cause under a hatch in a muted shade of it.
+_GAP_TINTS = {cause: QColor(color) for cause, color in CAUSE_COLORS.items()}
+for _tint in _GAP_TINTS.values():
+    _tint.setAlpha(40)
+_GAP_HATCHES = {
+    cause: QBrush(QColor(color).lighter(115), Qt.BrushStyle.BDiagPattern)
+    for cause, color in CAUSE_COLORS.items()
+}
+_PERCENT_W = 40  # the row's recorded share, right of its label
 
 _RULER_H = 22  # pixels for time ruler
 _DATE_BAND_H = 22
@@ -162,6 +186,10 @@ class PlaybackTimeline(QWidget):
     play_pause_toggled = Signal(bool)  # True = play, False = pause
     speed_changed = Signal(float)
 
+    #: Gaps and coverage are drawn only where turned on (the playback view);
+    #: the export trim timeline and others keep the plain look.
+    _coverage_enabled = False
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._range_start_ms: int = 0
@@ -172,6 +200,11 @@ class PlaybackTimeline(QWidget):
         # [{label: str, segments: [{start_ms, end_ms}]}]
         self._segment_rows: list[dict] = []
         self._motion_events: dict[str, list[Event]] = {}
+        # Per camera id: gaps sorted by start (and their starts, for lookups),
+        # and coverage (the backend's, else computed from the segments).
+        self._gaps: dict[str, list[Gap]] = {}
+        self._gap_starts: dict[str, list[int]] = {}
+        self._coverage: dict[str, CameraCoverage] = {}
         self._is_playing: bool = False
         self._event_review = False
         self._event_plan_dirty = True
@@ -241,6 +274,11 @@ class PlaybackTimeline(QWidget):
         self._motion_legend.setToolTip("Orange marks show motion, intrusion and line crossing")
         self._motion_legend.hide()
         details_layout.addWidget(self._motion_legend)
+        self._coverage_label = QLabel()
+        self._coverage_label.setObjectName("playbackCoverage")
+        self._coverage_label.setAccessibleName("Share recorded")
+        self._coverage_label.hide()
+        details_layout.addWidget(self._coverage_label)
         details_layout.addStretch()
 
         self._time_label = QLabel("--:--:--")
@@ -283,6 +321,7 @@ class PlaybackTimeline(QWidget):
         # Recordings load at normal speed.
         self._speed = 1.0
         self._speed_buttons[1.0].setChecked(True)
+        self._reset_coverage()
         self._sync_scrollbar()
         self.update()
         self._update_time_label()
@@ -330,9 +369,101 @@ class PlaybackTimeline(QWidget):
         self._motion_events.clear()
         self._event_plan_dirty = True
         self._motion_legend.hide()
+        self._reset_coverage()
         self._set_controls_enabled(bool(normalized_rows))
         self._update_height()
         self.update()
+
+    # ------------------------------------------------------------------
+    # Recording coverage (gaps and the share recorded)
+    # ------------------------------------------------------------------
+
+    def set_coverage_enabled(self, enabled: bool) -> None:
+        """Draw gaps and the share recorded (off by default)."""
+        self._coverage_enabled = enabled
+        self._reset_coverage()
+        self.update()
+
+    def set_coverage(self, camera_id: str, coverage: CameraCoverage | None) -> None:
+        """Show the backend's gaps (with causes) and days for a loaded camera;
+        ``None`` keeps the gaps computed from its segments."""
+        if not self._coverage_enabled or not camera_id:
+            return
+        row = next((r for r in self._segment_rows if r.get("camera_id") == camera_id), None)
+        if row is None:
+            return
+        if coverage is None:
+            self._set_row_coverage(camera_id, self._local_coverage(row))
+        else:
+            self._set_row_coverage(camera_id, coverage)
+        self._update_coverage_label()
+        self.update()
+
+    def _local_coverage(self, row: dict) -> CameraCoverage:
+        def day_bounds(at_ms: int) -> tuple[int, int]:
+            return recorder_time.day_bounds_ms(recorder_time.date_of(at_ms))
+
+        return local_coverage(
+            row.get("segments") or [],
+            self._range_start_ms,
+            self._range_end_ms,
+            int(time.time() * 1000),
+            day_bounds,
+        )
+
+    def _set_row_coverage(self, camera_id: str, coverage: CameraCoverage) -> None:
+        gaps = sorted(coverage.gaps, key=lambda gap: gap.start_ms)
+        self._coverage[camera_id] = coverage
+        self._gaps[camera_id] = gaps
+        self._gap_starts[camera_id] = [gap.start_ms for gap in gaps]
+
+    def _reset_coverage(self) -> None:
+        """Forget the backend's coverage; gaps from the loaded segments only."""
+        self._coverage.clear()
+        self._gaps.clear()
+        self._gap_starts.clear()
+        if self._coverage_enabled:
+            for row in self._segment_rows:
+                camera_id = str(row.get("camera_id") or "")
+                if not camera_id:
+                    continue
+                try:
+                    self._set_row_coverage(camera_id, self._local_coverage(row))
+                except Exception:  # never let coverage break the timeline
+                    logger.debug("Coverage from segments failed", exc_info=True)
+        self._update_coverage_label()
+
+    def _update_coverage_label(self) -> None:
+        if not self._coverage_enabled or not self._segment_rows or not self._coverage:
+            self._coverage_label.hide()
+            self._layout_controls()
+            return
+        names = {str(row.get("camera_id")): str(row.get("label")) for row in self._segment_rows}
+        try:
+            text, tooltip, pill_level = summary(
+                {camera_id: coverage.days for camera_id, coverage in self._coverage.items()},
+                names,
+            )
+        except Exception:
+            logger.debug("Coverage summary failed", exc_info=True)
+            text = ""
+        if not text:
+            self._coverage_label.hide()
+            self._layout_controls()
+            return
+        if any(coverage.local for coverage in self._coverage.values()):
+            tooltip += "\nCauses and schedules are not known for some cameras."
+        if not all(coverage.complete for coverage in self._coverage.values()):
+            tooltip += "\nOnly part of this range could be checked; narrow it for detail."
+        foreground, background = LEVEL_COLORS.get(pill_level, LEVEL_COLORS["none"])
+        self._coverage_label.setStyleSheet(
+            f"QLabel#playbackCoverage {{ color: {foreground}; background: {background}; "
+            "border-radius: 9px; padding: 2px 8px; font-size: 11px; }"
+        )
+        self._coverage_label.setText(text)
+        self._coverage_label.setToolTip(tooltip)
+        self._coverage_label.show()
+        self._layout_controls()
 
     def set_motion_events(self, events: list[Event]) -> None:
         """Overlay stored activity without changing coverage or the playhead."""
@@ -478,7 +609,11 @@ class PlaybackTimeline(QWidget):
     def event(self, event: QEvent) -> bool:
         if event.type() == QEvent.Type.ToolTip and isinstance(event, QHelpEvent):
             found = self._motion_at(event.pos())
-            if found is not None:
+            gap = self._gap_at(event.pos()) if found is None else None
+            if gap is not None:
+                row, hole = gap
+                QToolTip.showText(event.globalPos(), gap_tooltip(str(row["label"]), hole), self)
+            elif found is not None:
                 row, motion = found
                 end = full_time_text(motion.end_ms) if motion.end_ms is not None else "ongoing"
                 text = f"{row['label']} · {motion.label}\n{full_time_text(motion.start_ms)} – {end}"
@@ -788,17 +923,33 @@ class PlaybackTimeline(QWidget):
         for row, row_y, row_h in self._row_geometry(track_h):
             label = str(row.get("label", "Camera"))
             segments = row.get("segments") or []
+            camera_id = str(row.get("camera_id") or "")
+            coverage = self._coverage.get(camera_id) if self._coverage_enabled else None
+            row_percent = coverage.percent() if coverage is not None else None
             if track_left > _MARGIN:
+                label_w = track_left - _MARGIN - 8
+                if row_percent is not None:
+                    label_w -= _PERCENT_W
+                    painter.setPen(QColor(LEVEL_COLORS[level(row_percent)][0]))
+                    painter.drawText(
+                        QRect(track_left - 6 - _PERCENT_W, row_y, _PERCENT_W, row_h),
+                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                        percent_text(row_percent),
+                    )
                 painter.setPen(_ROW_LABEL_TEXT)
                 painter.drawText(
-                    QRect(_MARGIN + 4, row_y, track_left - _MARGIN - 8, row_h),
+                    QRect(_MARGIN + 4, row_y, max(0, label_w), row_h),
                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                    label,
+                    painter.fontMetrics().elidedText(
+                        label, Qt.TextElideMode.ElideRight, max(0, label_w)
+                    ),
                 )
 
             # Keep bars visually thick even with many rows.
             seg_h = max(1, row_h - 2)
             seg_y = row_y + max(0, (row_h - seg_h) // 2)
+            if coverage is not None:
+                self._draw_gaps(painter, camera_id, QRect(track_left, seg_y, track_w, seg_h))
             for seg in segments:
                 s = int(seg.get("start_ms", 0))
                 e = int(seg.get("end_ms") or s + 60_000)
@@ -821,6 +972,53 @@ class PlaybackTimeline(QWidget):
 
             painter.setPen(_GRID_LINE)
             painter.drawLine(track_left, row_y + row_h + 1, w - _MARGIN, row_y + row_h + 1)
+
+    def _visible_gaps(self, camera_id: str) -> list[Gap]:
+        """The camera's gaps that reach into the view (sorted, so a bisect
+        skips the ones before it)."""
+        gaps = self._gaps.get(camera_id) or []
+        starts = self._gap_starts.get(camera_id) or []
+        first = max(0, bisect.bisect_right(starts, self._view_start_ms) - 1)
+        last = bisect.bisect_left(starts, self._view_end_ms)
+        return [gap for gap in gaps[first:last] if gap.end_ms > self._view_start_ms]
+
+    def _draw_gaps(self, painter: QPainter, camera_id: str, track: QRect) -> None:
+        """Hatched blocks where nothing was recorded, under the recordings."""
+        view_dur = max(1, self._view_end_ms - self._view_start_ms)
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        for gap in self._visible_gaps(camera_id):
+            s = max(gap.start_ms, self._view_start_ms)
+            e = min(gap.end_ms, self._view_end_ms)
+            sx = int(track.left() + (s - self._view_start_ms) / view_dur * track.width())
+            ex = int(track.left() + (e - self._view_start_ms) / view_dur * track.width())
+            rect = QRect(sx, track.top(), max(2, ex - sx), track.height())
+            painter.fillRect(rect, _GAP_TINTS.get(gap.cause, _GAP_TINTS["unknown"]))
+            painter.fillRect(rect, _GAP_HATCHES.get(gap.cause, _GAP_HATCHES["unknown"]))
+        painter.restore()
+
+    def _gap_at(self, point: QPoint) -> tuple[dict, Gap] | None:
+        """The gap under ``point`` (precomputed lists only: no I/O on hover)."""
+        if not self._coverage_enabled or not self._gaps:
+            return None
+        left, right, width = self._track_bounds()
+        if not left <= point.x() <= right:
+            return None
+        at = self._x_to_ms(point.x())
+        if at is None:
+            return None
+        # Gaps are at least 2 px wide on screen: find them within a pixel.
+        slack = max(1, (self._view_end_ms - self._view_start_ms) // max(1, width))
+        track_h = self.height() - self._ctrl.height() - _SCROLLBAR_H - 2
+        for row, y, height in self._row_geometry(track_h):
+            if not y <= point.y() < y + height:
+                continue
+            camera_id = str(row.get("camera_id") or "")
+            gap = gap_at(
+                self._gaps.get(camera_id) or [], self._gap_starts.get(camera_id) or [], at, slack
+            )
+            return (row, gap) if gap is not None else None
+        return None
 
     def _row_geometry(self, track_h: int) -> list[tuple[dict, int, int]]:
         count = max(1, len(self._segment_rows))

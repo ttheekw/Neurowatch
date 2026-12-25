@@ -537,6 +537,35 @@ async fn snapshot(state: &Arc<RwLock<AppState>>) -> HealthSnapshot {
     }
 }
 
+/// How the "NeuroWatch started" event says the recorder restarted itself.
+pub const SELF_RESTART_PHRASE: &str = "NeuroWatch restarted itself";
+
+/// The "NeuroWatch started" event's detail: the version, then why the
+/// previous run ended when that is known. The supervisor's reason for a
+/// crash is said as before; without one, a previous run that did not shut
+/// down cleanly ([`crate::run_marker`]) is said instead. A restart the
+/// recorder asked for itself is never called unclean.
+pub(crate) fn started_detail(
+    version: &str,
+    previous_exit: Option<&str>,
+    self_restart: Option<&str>,
+    previous_run: crate::run_marker::PreviousRun,
+) -> String {
+    let mut detail = format!("NeuroWatch {version}");
+    if let Some(reason) = previous_exit {
+        detail.push_str(&format!(
+            "; {}: {reason}",
+            crate::supervise::UNEXPECTED_STOP_PHRASE
+        ));
+    } else if self_restart.is_none() && previous_run == crate::run_marker::PreviousRun::Unclean {
+        detail.push_str(&format!("; {}", crate::run_marker::UNCLEAN_NOTE));
+    }
+    if let Some(reason) = self_restart {
+        detail.push_str(&format!("; {SELF_RESTART_PHRASE}: {reason}"));
+    }
+    detail
+}
+
 /// Report the backend's start, then watch cameras, recordings and drives
 /// until shutdown.
 pub async fn run(
@@ -544,16 +573,17 @@ pub async fn run(
     hub: Arc<EventHub>,
     mut shutdown: broadcast::Receiver<()>,
 ) {
-    let mut detail = format!("NeuroWatch {}", env!("CARGO_PKG_VERSION"));
-    if let Some((reason, _restarts)) = crate::supervise::previous_exit() {
-        detail.push_str(&format!(
-            "; started again after the backend stopped unexpectedly: {reason}"
-        ));
-    }
-    if let Some(reason) = crate::self_restart::take_report() {
+    let previous_exit = crate::supervise::previous_exit().map(|(reason, _restarts)| reason);
+    let self_restart = crate::self_restart::take_report();
+    if let Some(reason) = &self_restart {
         tracing::warn!(reason = %reason, "Started again: NeuroWatch restarted itself");
-        detail.push_str(&format!("; NeuroWatch restarted itself: {reason}"));
     }
+    let detail = started_detail(
+        env!("CARGO_PKG_VERSION"),
+        previous_exit.as_deref(),
+        self_restart.as_deref(),
+        crate::run_marker::previous_run(),
+    );
     hub.instant(
         NewEvent::new(None, EventKind::BackendStarted, EventSource::System).detail(detail),
         super::now_ms(),
@@ -599,6 +629,49 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_start_event_says_how_the_previous_run_ended() {
+        use crate::run_marker::PreviousRun;
+        assert_eq!(
+            started_detail("1.2.3", None, None, PreviousRun::Clean),
+            "NeuroWatch 1.2.3"
+        );
+        assert_eq!(
+            started_detail("1.2.3", None, None, PreviousRun::Unknown),
+            "NeuroWatch 1.2.3"
+        );
+        let unclean = started_detail("1.2.3", None, None, PreviousRun::Unclean);
+        assert_eq!(
+            unclean,
+            format!("NeuroWatch 1.2.3; {}", crate::run_marker::UNCLEAN_NOTE)
+        );
+        assert!(crate::recording::coverage::startup_was_unclean(Some(
+            &unclean
+        )));
+        // The supervisor's reason, worded as before, and said only once.
+        let crashed = started_detail("1.2.3", Some("signal 11"), None, PreviousRun::Unclean);
+        assert_eq!(
+            crashed,
+            "NeuroWatch 1.2.3; started again after the backend stopped unexpectedly: signal 11"
+        );
+        assert!(crate::recording::coverage::startup_was_unclean(Some(
+            &crashed
+        )));
+        // A restart the recorder asked for is not unclean.
+        let restarted = started_detail("1.2.3", None, Some("memory"), PreviousRun::Unclean);
+        assert_eq!(
+            restarted,
+            "NeuroWatch 1.2.3; NeuroWatch restarted itself: memory"
+        );
+        assert!(!crate::recording::coverage::startup_was_unclean(Some(
+            &restarted
+        )));
+        assert_eq!(
+            started_detail("1.2.3", None, Some("memory"), PreviousRun::Clean),
+            restarted
+        );
+    }
 
     fn camera(id: &str, state: &str, recording: Option<&str>) -> CameraHealth {
         CameraHealth {

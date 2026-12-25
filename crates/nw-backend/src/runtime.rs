@@ -50,6 +50,8 @@ pub fn main() -> anyhow::Result<()> {
     if let Err(error) = &result {
         // Told to whoever looks (the tray, the command line), not only logged.
         crate::start_failure::note(&format!("{error:#}"));
+        // A start that failed is no power loss (one small write; best effort).
+        crate::run_marker::note_stopping();
     }
     result
 }
@@ -97,6 +99,9 @@ async fn run() -> anyhow::Result<()> {
         )
     })?;
     crate::logging::init(&cfg.debug);
+    // How the previous run ended (one small file; the new note is written on
+    // a thread of its own). Best effort: errors are ignored.
+    crate::run_marker::note_start();
     // A panic stops the recorder (release builds abort). Its message went to
     // standard error only: into the log too, where it is looked for.
     crate::self_restart::note_start();
@@ -514,6 +519,10 @@ async fn run() -> anyhow::Result<()> {
     // Wait for shutdown signal
     shutdown_tx.subscribe().recv().await.ok();
     shutdown_watchdog();
+    // This stop was asked for: noted off the shutdown path (the exit guard
+    // above is already armed), so the next start does not read it as a
+    // power loss.
+    let run_marker = tokio::task::spawn_blocking(crate::run_marker::note_stopping);
 
     running_cloud.shutdown().await;
 
@@ -531,6 +540,10 @@ async fn run() -> anyhow::Result<()> {
     state.read().await.events.flush();
     let audit = Arc::clone(&state.read().await.audit);
     audit.flush().await;
+
+    // Recordings are finished; give the stop note a moment to reach the
+    // drive before the process ends or replaces itself (bounded).
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), run_marker).await;
 
     tracing::info!("Neurowatch backend stopped");
     if ipc_failed.load(std::sync::atomic::Ordering::SeqCst) {

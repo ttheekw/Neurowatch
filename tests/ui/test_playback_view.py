@@ -267,6 +267,7 @@ def _loaded_view(qtbot, monkeypatch):
     calls: list[tuple[str, dict]] = []
     monkeypatch.setattr(view, "_start_worker", lambda batch, *_a, **_k: calls.extend(batch))
     monkeypatch.setattr(view, "_load_motion_events", lambda *_a: None)
+    monkeypatch.setattr(view, "_load_coverage", lambda *_a: None)
     monkeypatch.setattr(playback_view, "FrameReaderThread", _FakeReader)
     return view, calls
 
@@ -655,3 +656,130 @@ def test_playback_lists_the_areas_drawn_in_a_key_under_the_pictures(qtbot) -> No
     assert view._drawings_key.key() == []
     assert view._drawings_key.isHidden()
     del view._cells["s1"]
+
+
+# ---------------------------------------------------------------------------
+# Recording coverage (why recordings have gaps): best effort, never blocking
+# ---------------------------------------------------------------------------
+
+
+def test_coverage_is_asked_per_camera_and_one_failure_spares_the_others(monkeypatch):
+    from neurowatch.ipc.sync_client import IpcError
+
+    seen: list[tuple[str, str, dict, float | None]] = []
+
+    class Client:
+        def __init__(self, endpoint=None) -> None:
+            self.endpoint = endpoint
+
+        def call(self, method, params=None, *, timeout=None):
+            seen.append((self.endpoint, method, dict(params or {}), timeout))
+            if params["camera_id"] == "cam-b":
+                raise IpcError(-32603, "database busy")
+            return {"camera_id": params["camera_id"], "gaps": [], "days": []}
+
+    monkeypatch.setattr(playback_view, "SyncIpcClient", Client)
+    worker = playback_view._CoverageWorker(
+        "unix:/tmp/selected.sock", ["cam-a", "cam-b", "cam-c"], 0, 9
+    )
+    results: list = []
+    worker.done.connect(results.append)
+    worker.run()
+
+    assert [(e, m, p["camera_id"]) for e, m, p, _t in seen] == [
+        ("unix:/tmp/selected.sock", "playback.get_coverage", "cam-a"),
+        ("unix:/tmp/selected.sock", "playback.get_coverage", "cam-b"),
+        ("unix:/tmp/selected.sock", "playback.get_coverage", "cam-c"),
+    ]
+    assert all(p["start_ms"] == 0 and p["end_ms"] == 9 and t for _e, _m, p, t in seen)
+    (result,) = results
+    assert result["cam-a"]["camera_id"] == "cam-a"
+    assert isinstance(result["cam-b"], IpcError)
+    assert result["cam-c"]["camera_id"] == "cam-c"
+
+
+def test_an_older_backend_without_coverage_is_asked_only_once(monkeypatch):
+    from neurowatch.ipc.sync_client import IpcError
+
+    calls: list[str] = []
+
+    class Client:
+        def __init__(self, endpoint=None) -> None:
+            pass
+
+        def call(self, method, params=None, *, timeout=None):
+            calls.append(params["camera_id"])
+            raise IpcError(-32601, "Method not found")
+
+    monkeypatch.setattr(playback_view, "SyncIpcClient", Client)
+    worker = playback_view._CoverageWorker("unix:/tmp/x.sock", ["cam-a", "cam-b"], 0, 9)
+    results: list = []
+    worker.done.connect(results.append)
+    worker.run()
+    assert calls == ["cam-a"]
+    assert isinstance(results[0]["cam-a"], IpcError) and "cam-b" not in results[0]
+
+
+def _coverage_reply(camera_id: str, start: int, cause: str = "power_loss") -> dict:
+    return {
+        "camera_id": camera_id,
+        "threshold_ms": 15_000,
+        "now_ms": start + 600_000,
+        "complete": True,
+        "gaps": [{"start_ms": start + 61_000, "end_ms": start + 120_000, "cause": cause}],
+        "days": [],
+    }
+
+
+def test_coverage_loads_next_to_the_recordings_and_applies_causes(qtbot, monkeypatch):
+    view, _calls = _loaded_view(qtbot, monkeypatch)
+    asked: list[tuple] = []
+    monkeypatch.setattr(view, "_load_coverage", lambda *args: asked.append(args))
+    seg = [{"start_ms": 1_000, "end_ms": 61_000}]
+    view._on_timeline_loaded([seg, seg], ["cam-a", "cam-b"], 0, 120_000)
+    assert asked == [(["cam-a", "cam-b"], 0, 120_000)]
+    # Until the backend answers: gaps from the segments, without a cause (the
+    # second before the first recording is under the threshold: no gap).
+    assert [g.cause for g in view._timeline._gaps["cam-a"]] == ["unknown"]
+
+    view._on_coverage_loaded(
+        {"cam-a": _coverage_reply("cam-a", 0), "cam-b": _coverage_reply("cam-b", 0, "x")},
+        view._coverage_load_id,
+    )
+    assert [g.cause for g in view._timeline._gaps["cam-a"]] == ["power_loss"]
+    assert [g.cause for g in view._timeline._gaps["cam-b"]] == ["unknown"]
+
+
+def test_coverage_failures_leave_the_recordings_shown_and_playable(qtbot, monkeypatch):
+    from neurowatch.ipc.sync_client import BackendOfflineError
+
+    view, calls = _loaded_view(qtbot, monkeypatch)
+    seg = [{"start_ms": 1_000, "end_ms": 61_000}]
+    view._on_timeline_loaded([seg], ["cam-a"], 0, 120_000)
+    before = list(view._timeline._gaps["cam-a"])
+    for result in (
+        BackendOfflineError("gone"),
+        {"cam-a": RuntimeError("timed out")},
+        {"cam-a": {"gaps": "nonsense"}},
+        {"cam-a": None},
+        "garbage",
+        None,
+    ):
+        view._on_coverage_loaded(result, view._coverage_load_id)
+        assert view._timeline._gaps["cam-a"] == before
+    assert view._timeline._segment_rows[0]["segments"] == [{"start_ms": 1_000, "end_ms": 61_000}]
+    assert view._timeline._play_btn.isEnabled()
+    assert [c for c in calls if c[0] == "playback.open"]
+
+
+def test_a_late_coverage_reply_never_paints_a_newer_selection(qtbot, monkeypatch):
+    view, _calls = _loaded_view(qtbot, monkeypatch)
+    seg = [{"start_ms": 1_000, "end_ms": 61_000}]
+    view._on_timeline_loaded([seg], ["cam-a"], 0, 120_000)
+    stale = view._coverage_load_id
+    view._coverage_load_id += 1  # a newer load (or Stop) started since
+    view._on_coverage_loaded({"cam-a": _coverage_reply("cam-a", 0)}, stale)
+    assert [g.cause for g in view._timeline._gaps["cam-a"]] == ["unknown"]
+    before = view._coverage_load_id
+    view._stop_all()
+    assert view._coverage_load_id == before + 1

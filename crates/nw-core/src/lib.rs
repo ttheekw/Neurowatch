@@ -6,6 +6,7 @@
 pub mod camera;
 pub mod camera_discovery;
 pub mod control_plane;
+pub mod coverage;
 pub mod encoded;
 pub mod error;
 pub mod event;

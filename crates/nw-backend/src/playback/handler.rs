@@ -2,6 +2,8 @@
 //!
 //! Methods:
 //!   playback.get_timeline  — query DB segments for a camera/range
+//!   playback.get_coverage  — gaps in a camera's recordings, their causes, and
+//!                            recorded share per day (read-only, best effort)
 //!   playback.open          — open a file pipeline and return session info
 //!   playback.seek          — seek an open session
 //!   playback.set_speed     — change playback rate
@@ -152,6 +154,7 @@ impl PlaybackHandler {
                 }
             }
             "playback.get_timeline" => self.get_timeline(params).await,
+            "playback.get_coverage" => self.get_coverage(params).await,
             "playback.open" => self.open(params).await,
             "playback.seek" => self.seek(params).await,
             "playback.set_speed" => self.set_speed(params).await,
@@ -208,6 +211,89 @@ impl PlaybackHandler {
         );
 
         Ok(Value::Array(rows))
+    }
+
+    // ------------------------------------------------------------------
+    // playback.get_coverage
+    // ------------------------------------------------------------------
+
+    /// Where a camera's recordings over a range have gaps, why, and how much
+    /// of each day was recorded. Read-only: two bounded index queries (no
+    /// folder scan, no event flush); the state lock is held only to copy the
+    /// camera's schedule, the index lock only while the queries run, and the
+    /// computation runs on the blocking pool.
+    async fn get_coverage(&self, params: &Value) -> Result<Value, RpcError> {
+        use crate::recording::coverage;
+
+        let camera_id = params["camera_id"]
+            .as_str()
+            .ok_or_else(|| RpcError::invalid_params("Missing 'camera_id'"))?;
+        let start_ms = params["start_ms"]
+            .as_i64()
+            .ok_or_else(|| RpcError::invalid_params("Missing 'start_ms'"))?;
+        let end_ms = params["end_ms"]
+            .as_i64()
+            .ok_or_else(|| RpcError::invalid_params("Missing 'end_ms'"))?;
+
+        let (enabled, recording, segment_ms) = {
+            let st = self.state.read().await;
+            let camera = st.config.cameras.iter().find(|cam| cam.id == camera_id);
+            // A camera no longer configured: its schedule is not known.
+            let enabled = camera.is_none_or(|cam| {
+                cam.recording.local.enabled || st.config.recording.local_all_cameras
+            });
+            (
+                enabled,
+                camera.map(|cam| cam.recording.clone()),
+                i64::from(st.config.recording.segment_minutes) * 60_000,
+            )
+        };
+        let now_ms = crate::events::now_ms();
+
+        let query_camera = camera_id.to_owned();
+        let (segments, events, read_complete) = self
+            .read_db(move |conn| {
+                super::coverage_query::load(conn, &query_camera, start_ms, end_ms, now_ms)
+            })
+            .await
+            .map_err(RpcError::internal)?;
+
+        let camera = camera_id.to_owned();
+        let result = tokio::task::spawn_blocking(move || {
+            let weekly = recording
+                .as_ref()
+                .and_then(|r| crate::recording::policy::weekly_modes(r.mode, &r.weekly_rules).ok());
+            let inputs = coverage::Inputs {
+                camera_id: &camera,
+                start_ms,
+                end_ms,
+                now_ms,
+                max_segment_ms: segment_ms,
+                segments: &segments,
+                events: &events,
+                schedule: coverage::Schedule {
+                    enabled,
+                    weekly: weekly.as_deref(),
+                },
+                offset_s: &crate::events::store::recorder_offset,
+                calendar: &crate::local_time::calendar_at,
+            };
+            let mut result = coverage::compute(&inputs);
+            result.complete &= read_complete;
+            result
+        })
+        .await
+        .map_err(|error| RpcError::internal(format!("Coverage worker failed: {error}")))?;
+
+        tracing::debug!(
+            camera_id = %camera_id,
+            start_ms,
+            end_ms,
+            gaps = result.gaps.len(),
+            complete = result.complete,
+            "Recording coverage computed"
+        );
+        serde_json::to_value(result).map_err(|error| RpcError::internal(error.to_string()))
     }
 
     // ------------------------------------------------------------------
@@ -1726,6 +1812,232 @@ mod tests {
                 .expect("timeline");
             assert_eq!(rows, json!([]), "params {params}");
         }
+    }
+
+    // ------------------------------------------------------------------
+    // playback.get_coverage over seeded SQLite
+    // ------------------------------------------------------------------
+
+    /// 2024-01-01 00:00 UTC; long past, so "now" never cuts the range.
+    const COVERAGE_T: i64 = 1_704_067_200_000;
+    const MIN: i64 = 60_000;
+
+    fn recording_camera(id: &str) -> CameraConfig {
+        let mut cam = camera(id);
+        cam.recording.local.enabled = true;
+        cam
+    }
+
+    fn insert_event(
+        db: &Arc<Mutex<Connection>>,
+        kind: &str,
+        camera_id: Option<&str>,
+        ts: i64,
+        end_ts: Option<i64>,
+        detail: &str,
+    ) {
+        db.lock()
+            .expect("db lock")
+            .execute(
+                "INSERT INTO events (ts, end_ts, camera_id, event_type, source, detail) \
+                 VALUES (?1, ?2, ?3, ?4, 'system', ?5)",
+                params![ts, end_ts, camera_id, kind, detail],
+            )
+            .expect("insert event");
+    }
+
+    async fn coverage(fx: &Fixture, camera_id: &str, start_ms: i64, end_ms: i64) -> Value {
+        fx.handler
+            .dispatch(
+                "playback.get_coverage",
+                &json!({"camera_id": camera_id, "start_ms": start_ms, "end_ms": end_ms}),
+            )
+            .await
+            .expect("coverage")
+    }
+
+    fn gap_list(coverage: &Value) -> Vec<(i64, i64, String)> {
+        coverage["gaps"]
+            .as_array()
+            .expect("gaps")
+            .iter()
+            .map(|gap| {
+                (
+                    gap["start_ms"].as_i64().expect("start"),
+                    gap["end_ms"].as_i64().expect("end"),
+                    gap["cause"].as_str().expect("cause").to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn get_coverage_reports_gaps_above_the_rollover_threshold() {
+        let (mut config, root) = isolated_config("coverage-shape");
+        config.cameras.push(recording_camera("cam-1"));
+        let fx = fixture(config, &root);
+        let t = COVERAGE_T;
+        insert_segment(&fx.db, "cam-1", t, Some(t + 10 * MIN), "/rec/a.mkv", false);
+        // A two-second rollover is no gap.
+        insert_segment(
+            &fx.db,
+            "cam-1",
+            t + 10 * MIN + 2_000,
+            Some(t + 20 * MIN),
+            "/rec/b.mkv",
+            false,
+        );
+        insert_segment(
+            &fx.db,
+            "cam-1",
+            t + 30 * MIN,
+            Some(t + 60 * MIN),
+            "/rec/c.mkv",
+            false,
+        );
+        insert_segment(
+            &fx.db,
+            "cam-2",
+            t + 20 * MIN,
+            Some(t + 30 * MIN),
+            "/rec/o.mkv",
+            false,
+        );
+
+        let result = coverage(&fx, "cam-1", t, t + 60 * MIN).await;
+        assert_eq!(result["camera_id"], "cam-1");
+        assert_eq!(
+            result["threshold_ms"],
+            crate::recording::coverage::ROLLOVER_THRESHOLD_MS
+        );
+        assert_eq!(result["complete"], true);
+        assert_eq!(
+            gap_list(&result),
+            vec![(t + 20 * MIN, t + 30 * MIN, "unknown".to_owned())]
+        );
+        let days = result["days"].as_array().expect("days");
+        assert!(!days.is_empty());
+        let recorded: i64 = days
+            .iter()
+            .map(|d| d["recorded_ms"].as_i64().unwrap())
+            .sum();
+        let expected: i64 = days
+            .iter()
+            .map(|d| d["expected_ms"].as_i64().unwrap())
+            .sum();
+        assert_eq!((recorded, expected), (50 * MIN, 60 * MIN));
+    }
+
+    #[tokio::test]
+    async fn get_coverage_validates_its_parameters() {
+        let (config, root) = isolated_config("coverage-params");
+        let fx = fixture(config, &root);
+        for (params, message) in [
+            (json!({}), "Missing 'camera_id'"),
+            (
+                json!({"camera_id": 1, "start_ms": 0, "end_ms": 1}),
+                "Missing 'camera_id'",
+            ),
+            (json!({"camera_id": "cam"}), "Missing 'start_ms'"),
+            (
+                json!({"camera_id": "cam", "start_ms": 0}),
+                "Missing 'end_ms'",
+            ),
+            (
+                json!({"camera_id": "cam", "start_ms": 0, "end_ms": "1"}),
+                "Missing 'end_ms'",
+            ),
+        ] {
+            assert_rpc_error(
+                fx.handler.dispatch("playback.get_coverage", &params).await,
+                INVALID_PARAMS,
+                message,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_coverage_of_an_unknown_camera_is_one_gap() {
+        let (config, root) = isolated_config("coverage-unknown");
+        let fx = fixture(config, &root);
+        let t = COVERAGE_T;
+        let result = coverage(&fx, "nope", t, t + 60 * MIN).await;
+        assert_eq!(
+            gap_list(&result),
+            vec![(t, t + 60 * MIN, "unknown".to_owned())]
+        );
+        // A range in the future: nothing yet.
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_millis() as i64;
+        let future = coverage(&fx, "nope", now + 3_600_000, now + 7_200_000).await;
+        assert_eq!(future["gaps"], json!([]));
+        assert_eq!(future["days"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn get_coverage_attributes_recorder_wide_and_camera_events() {
+        let (mut config, root) = isolated_config("coverage-causes");
+        config.cameras.push(recording_camera("cam-1"));
+        let fx = fixture(config, &root);
+        let t = COVERAGE_T;
+        for (start, end) in [(0, 10), (20, 30), (40, 50), (60, 70), (80, 90)] {
+            insert_segment(
+                &fx.db,
+                "cam-1",
+                t + start * MIN,
+                Some(t + end * MIN),
+                &format!("/rec/{start}.mkv"),
+                false,
+            );
+        }
+        // 10-20: the drive was missing (an event without a camera).
+        insert_event(
+            &fx.db,
+            "storage_missing",
+            None,
+            t + 11 * MIN,
+            Some(t + 19 * MIN),
+            "/mnt/x",
+        );
+        // 30-40: another camera was offline; this one was not.
+        insert_event(
+            &fx.db,
+            "camera_offline",
+            Some("cam-2"),
+            t + 30 * MIN,
+            Some(t + 40 * MIN),
+            "",
+        );
+        // 50-60: the recorder started after an unclean stop.
+        let unclean = format!("NeuroWatch 1.0; {}", crate::run_marker::UNCLEAN_NOTE);
+        insert_event(
+            &fx.db,
+            "backend_started",
+            None,
+            t + 60 * MIN,
+            Some(t + 60 * MIN),
+            &unclean,
+        );
+        // 70-80: the recorder started after a clean stop.
+        insert_event(
+            &fx.db,
+            "backend_started",
+            None,
+            t + 79 * MIN,
+            Some(t + 79 * MIN),
+            "NeuroWatch 1.0",
+        );
+
+        let result = coverage(&fx, "cam-1", t, t + 90 * MIN).await;
+        let causes: Vec<String> = gap_list(&result).into_iter().map(|g| g.2).collect();
+        assert_eq!(
+            causes,
+            ["drive_missing", "unknown", "power_loss", "recorder_stopped"]
+        );
+        // Node-wide events are told only as causes.
+        assert!(result["gaps"][0].get("detail").is_none());
     }
 
     #[tokio::test]
