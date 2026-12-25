@@ -126,6 +126,7 @@ pub async fn before(
                 | "auth.change_password"
                 | "plugins.credentials"
                 | "export.start"
+                | "export.pack_start"
                 | "events.delete"
                 | "cloud.devices.revoke"
                 | "cloud.devices.set_role"
@@ -203,6 +204,41 @@ pub async fn before(
                     "end_ms": params.get("end_ms"),
                     "path": text(params, "path").map(scrub_text),
                     "timelapse": params.get("timelapse").is_some_and(|t| !t.is_null()),
+                }),
+            })
+        }
+        "export.pack_start" => {
+            let ids: Vec<String> = params
+                .get("camera_ids")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let names: Vec<String> = {
+                let st = state.read().await;
+                ids.iter()
+                    .map(|id| {
+                        st.config
+                            .cameras
+                            .iter()
+                            .find(|camera| &camera.id == id)
+                            .map_or_else(|| id.clone(), |camera| camera.name.clone())
+                    })
+                    .collect()
+            };
+            Some(Pending::Export {
+                camera_name: names.join(", "),
+                details: json!({
+                    "kind": "evidence_pack",
+                    "camera_ids": ids,
+                    "start_ms": params.get("start_ms"),
+                    "end_ms": params.get("end_ms"),
+                    "format": text(params, "format").unwrap_or("folder"),
+                    "compatibility": text(params, "compatibility").unwrap_or("h264"),
+                    "burn_timestamp": params.get("burn_timestamp").and_then(Value::as_bool).unwrap_or(false),
+                    "path": text(params, "path").map(scrub_text),
                 }),
             })
         }
@@ -609,6 +645,50 @@ mod tests {
             let details: Value = serde_json::from_str(&entries[0].details).unwrap();
             assert_eq!(details["watermarked"].as_bool(), watermarked, "{details}");
         }
+    }
+
+    /// Starting an evidence pack is audited as an export of its cameras,
+    /// saying it is a pack, with its range, format and job.
+    #[tokio::test]
+    async fn an_evidence_pack_is_audited_as_an_export_of_its_cameras() {
+        let mut config = AppConfig::default();
+        let mut camera = nw_core::camera::CameraConfig::new("Gate", "rtsp://example.invalid/s");
+        camera.id = "cam-1".into();
+        config.cameras.push(camera);
+        let state = Arc::new(RwLock::new(AppState::new(
+            config,
+            std::env::temp_dir().join(format!("nw-audit-hook-{}.json", uuid::Uuid::new_v4())),
+            HwAccelKind::Software,
+        )));
+        let params = json!({"camera_ids": ["cam-1", "gone"], "start_ms": 1, "end_ms": 2,
+            "format": "zip", "path": "/home/someone/Evidence.zip"});
+        let Some(pending) = before("export.pack_start", &params, &state).await else {
+            panic!("not audited");
+        };
+        let job = json!({"job_id": "p1", "watermarked": true});
+        after(pending, &Caller::system(), &Ok(job), &state).await;
+        let audit = Arc::clone(&state.read().await.audit);
+        audit.flush().await;
+        let entries = {
+            let st = state.read().await;
+            let db = st.db.lock().unwrap();
+            crate::audit::store::list(
+                &db,
+                &crate::audit::store::Filter {
+                    limit: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(entries[0].target, "Gate, gone");
+        let details: Value = serde_json::from_str(&entries[0].details).unwrap();
+        assert_eq!(details["kind"], "evidence_pack");
+        assert_eq!(details["camera_ids"], json!(["cam-1", "gone"]));
+        assert_eq!(details["format"], "zip");
+        assert_eq!(details["compatibility"], "h264");
+        assert_eq!(details["job_id"], "p1");
+        assert_eq!(details["watermarked"], true);
     }
 
     /// A local admin's changes to the approved devices are audited as that

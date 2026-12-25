@@ -40,6 +40,7 @@ LIST_LEAST = 160
 class PlaybackEventsPane(QWidget):
     seek_requested = Signal(str, object)  # epoch milliseconds exceed Qt int32
     export_requested = Signal(object)
+    pack_requested = Signal(object)
 
     def __init__(self, endpoint: str | None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -130,6 +131,7 @@ class PlaybackEventsPane(QWidget):
         self._fitted = False
         self._preview.play_requested.connect(lambda _event: self.review_selected())
         self._preview.export_requested.connect(lambda _event: self.export_selected())
+        self._preview.pack_requested.connect(lambda _event: self.pack_selected())
         self._split = QSplitter(Qt.Orientation.Vertical)
         self._split.setChildrenCollapsible(False)
         self._split.setHandleWidth(10)
@@ -275,6 +277,11 @@ class PlaybackEventsPane(QWidget):
         event = self.selected_event()
         if event is not None and event.camera_id is not None:
             self.export_requested.emit(event)
+
+    def pack_selected(self) -> None:
+        event = self.selected_event()
+        if event is not None and event.camera_id is not None:
+            self.pack_requested.emit(event)
 
     def show_older(self) -> None:
         self._limit += PAGE_ROWS

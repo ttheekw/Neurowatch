@@ -184,6 +184,7 @@ class PlaybackView(QWidget):
     """Top-level widget shown when the Playback tab is active."""
 
     export_requested = Signal(object)
+    pack_requested = Signal(object)
 
     def __init__(
         self,
@@ -421,6 +422,7 @@ class PlaybackView(QWidget):
         self._events_pane.seek_requested.connect(self._review_event)
         self._events_pane.set_cameras(self._cameras)
         self._events_pane.export_requested.connect(self.export_requested)
+        self._events_pane.pack_requested.connect(self.pack_requested)
         self._events_pane.setMinimumWidth(260)
         self._media_splitter.addWidget(self._events_pane)
         self._media_splitter.setChildrenCollapsible(False)

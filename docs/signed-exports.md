@@ -211,6 +211,123 @@ so that every JSON reader sees the same fields. The signature is Ed25519
 | `files` | every file of the export: name (no path), size in bytes, SHA-256 in lowercase hex. The first is the MP4 |
 | `watermark` | only in the manifest of an export that carries the [export watermark](watermark.md): `user` (the name the watermark shows), `position` and `opacity`. Manifests of other exports have no such field |
 
+## Evidence packs
+
+An **evidence pack** gathers one incident's footage from several cameras into
+one folder (or one `.zip` file) for handing over: each camera's clip, a contact
+sheet of stills, and a summary, all covered by **one** signed manifest. Make one
+with **Evidence Pack…** in the Export Video window, beside an event's **Export
+Clip…**, or on a bookmark: choose the cameras (up to 16), the time range, a
+title and notes. The pack is made in the background at low priority while live
+view and recording carry on; the window shows each step and can cancel it. A
+cancelled or failed pack leaves nothing behind.
+
+For a pack saved as `Evidence_2026-12-01_10-55-31_Back_door` the folder holds:
+
+| File | What it is |
+|---|---|
+| `clips/Front_door_2026-12-01_10-55-31.mp4` | one clip per camera that has recordings in the range |
+| `clips/Front_door_2026-12-01_10-55-31.analytics.jsonl` | the plugin drawings, when the camera had any |
+| `contact-sheet.jpg` | up to three stills per camera, each labelled with the camera and its recording time; left out (and the summary says why) when the stills cannot be decoded in time |
+| `summary.json`, `summary.txt` | the incident: title, notes, range in the recorder's time zone, who exported it, each camera's recorded span, gaps, codecs and notes, the events in the range, and each camera's clock compared with the recorder's |
+| `evidence-pack.manifest.json` | the manifest (the signed bytes), listing every file above by its path in the pack |
+| `evidence-pack.manifest.sig` | the signature: 64 bytes, Ed25519 |
+
+Saved as a `.zip`, the same files are stored uncompressed at the top of the
+archive; it can be checked as it is, without unpacking. A pack is never written
+over an existing folder or file, and finished packs are never deleted by
+**Settings → Recording → Exported clips**; only a half-written pack left by a
+crash (a folder ending `.evidence-pack.part`, or a `.zip.part` file) is removed
+after a day.
+
+**Choices in the window:**
+
+- **Play anywhere** (the default) makes every clip H.264, so any player opens
+  it: H.264 cameras are copied as recorded, H.265 cameras are converted.
+  **Original codec** copies each camera's video as recorded.
+- **Burn in timestamp** draws each picture's recording time into the clip.
+  This converts the clip to H.264 in either mode. Without an H.264 encoder the
+  clip is copied as recorded and the summary says so.
+- A camera with the [export watermark](watermark.md) is always watermarked, and
+  needs an H.264 encoder as for a single export. Without one it is left out of
+  the pack (never exported without its watermark), and the summary says so.
+- **Clock check:** for cameras added with ONVIF, the recorder asks the camera
+  for its time (for at most 3 seconds) and the summary says how far its clock
+  was from the recorder's, for example "camera clock 1.8 s ahead of the
+  recorder's (± 1.2 s)". A camera that does not answer is marked "not checked";
+  the pack is made either way.
+
+When the recorder's key cannot be used, the pack is still made, with the
+manifest (checksums, no `signer`) but no signature: checking it reports
+**Unsigned**, and the window says why it was not signed.
+
+### Checking a pack
+
+Every way of checking an export also checks a pack: give it the pack folder,
+any file in it (a clip, the summary, the manifest) or the `.zip`.
+
+```bash
+nw-backend --verify-export /path/to/Evidence_2026-12-01_10-55-31_Back_door
+python3 verify_export.py Evidence_2026-12-01_10-55-31_Back_door.zip --expect-fingerprint "3475 0f98 …"
+```
+
+The results are the same as for one export. A file in the pack that the
+manifest does not list is reported as **extra**, making the pack **Modified**,
+wherever it is in the pack. A `.zip` with two entries of the same name, or an
+entry whose path leads out of the pack, is an **Invalid manifest**. NeuroWatch
+cannot check a `.zip` that was compressed again after it was made: unpack it
+and check the folder (the standalone script reads either).
+
+By hand, in the pack folder (`.zip`: unpack it first), the commands of
+[By hand, with common tools](#by-hand-with-common-tools) work with
+`M=evidence-pack.manifest.json` and `-sigfile evidence-pack.manifest.sig`; step
+3 prints each file with its path (`clips/…: OK`). Check by eye that the pack
+holds no file that step 3 did not print.
+
+### The pack manifest (version 2)
+
+The same canonical JSON as [version 1](#the-manifest-version-1), with
+`version` 2 and `kind` `evidence-pack`. A single export's manifest is still
+version 1, unchanged.
+
+```json
+{
+  "app": {"name": "NeuroWatch", "version": "0.2.4"},
+  "cameras": [
+    {"clip": "clips/Front_door_2026-12-01_10-55-31.mp4", "id": "cam0", "name": "Front door"},
+    {"clip": null, "id": "cam1", "name": "Yard"}
+  ],
+  "exported_at": "2026-12-09T13:36:49.786Z",
+  "exported_at_ms": 1796823409786,
+  "files": [
+    {"name": "clips/Front_door_2026-12-01_10-55-31.mp4", "sha256": "4d20f51b…", "size": 9100},
+    {"name": "contact-sheet.jpg", "sha256": "…", "size": 51234},
+    {"name": "summary.json", "sha256": "…", "size": 2310},
+    {"name": "summary.txt", "sha256": "…", "size": 1204}
+  ],
+  "format": "neurowatch-export-manifest",
+  "incident": {"notes": "Side gate found open", "title": "Back door"},
+  "kind": "evidence-pack",
+  "range": {
+    "requested_end": "2026-12-01T10:57:00.000Z", "requested_end_ms": 1796122620000,
+    "requested_start": "2026-12-01T10:55:31.000Z", "requested_start_ms": 1796122531000,
+    "time_zone": "Europe/London"
+  },
+  "recorder": {"name": "Test Site"},
+  "signer": {"algorithm": "ed25519", "fingerprint": "34750f98…", "public_key": "8a88e3dd…"},
+  "version": 2
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `kind` | always `evidence-pack` |
+| `incident` | the title and notes typed when the pack was made |
+| `range` | the requested start and end (UTC text and milliseconds) and the recorder's time zone; each clip's own recorded span is in `summary.json` |
+| `cameras` | every camera asked for: id, name at export time, and its clip's path in the pack, or `null` when it had no recordings in the range or was left out (the summary says why). A watermarked clip's camera also has `watermark` (`user`, `position`, `opacity`), as in a single export |
+| `files` | every file of the pack except the manifest and signature: the path in the pack (`/` between folders, at most one folder deep), size, SHA-256 |
+| `signer` | as in version 1; absent from an unsigned pack's manifest |
+
 ## The signing key
 
 - **One per recorder**, made the first time it signs an export. It signs export

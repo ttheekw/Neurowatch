@@ -102,6 +102,42 @@ pub struct RemuxSummary {
     pub skipped_files: u32,
     /// Ended early, where the recording changed format.
     pub truncated: bool,
+    /// The recording's video codec (of its first file), once a picture was
+    /// read.
+    pub codec: Option<VideoCodec>,
+    /// The pictures were decoded and encoded again as H.264 (a watermark,
+    /// a burned-in time, or an H.265 recording made playable anywhere).
+    pub reencoded: bool,
+}
+
+/// What an export does with the recorded video.
+#[derive(Debug, Clone, Copy)]
+pub enum VideoPlan<'a> {
+    /// Copied as recorded.
+    Copy,
+    /// Decoded, drawn on ([`watermark`]) and encoded again as H.264.
+    Burn(&'a Burn),
+    /// H.264 copied as recorded; anything else decoded and encoded as
+    /// H.264 with this encoder chain ([`watermark::encoder_chain`]), so the
+    /// clip plays anywhere (evidence packs).
+    H264(&'a str),
+}
+
+impl<'a> VideoPlan<'a> {
+    /// Copied unless `burn` is given.
+    pub fn burning(burn: Option<&'a Burn>) -> Self {
+        burn.map_or(Self::Copy, Self::Burn)
+    }
+
+    /// The encoder chain recordings in `codec` go through, `None` when they
+    /// are copied.
+    fn encoder(self, codec: VideoCodec) -> Option<&'a str> {
+        match (self, codec) {
+            (Self::Copy, _) | (Self::H264(_), VideoCodec::H264) => None,
+            (Self::Burn(burn), _) => Some(burn.encoder.as_str()),
+            (Self::H264(encoder), _) => Some(encoder),
+        }
+    }
 }
 
 /// Export `segments` (oldest first) between `start_ms` and `end_ms` into the
@@ -127,6 +163,27 @@ pub fn remux_with(
     end_ms: i64,
     output: &Path,
     burn: Option<&Burn>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(f64),
+) -> Result<RemuxSummary, ExportError> {
+    remux_planned(
+        segments,
+        start_ms,
+        end_ms,
+        output,
+        VideoPlan::burning(burn),
+        cancel,
+        progress,
+    )
+}
+
+/// [`remux`], with the video handled as `plan` says.
+pub fn remux_planned(
+    segments: &[PlaybackSegment],
+    start_ms: i64,
+    end_ms: i64,
+    output: &Path,
+    plan: VideoPlan<'_>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(f64),
 ) -> Result<RemuxSummary, ExportError> {
@@ -162,7 +219,7 @@ pub fn remux_with(
                 &range,
                 &mut writer,
                 (output, &scratch),
-                burn,
+                plan,
                 cancel,
                 &mut report,
             ) {
@@ -451,15 +508,15 @@ fn read_file(
     range: &Range,
     writer: &mut Option<Writer>,
     (output, scratch): (&Path, &Path),
-    burn: Option<&Burn>,
+    plan: VideoPlan<'_>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(i64),
 ) -> Result<FileEnd, ExportError> {
-    let plan = writer
+    let sound_plan = writer
         .as_ref()
         .map_or(SoundPlan::Undecided, Writer::sound_plan);
     let (pipeline, slot, sound_slot) =
-        open_file(&segment.path, &plan).map_err(|_| ExportError::Unreadable)?;
+        open_file(&segment.path, &sound_plan).map_err(|_| ExportError::Unreadable)?;
     let source = Source(pipeline);
     let pipeline = &source.0;
     let bus = pipeline.bus().ok_or(ExportError::Unreadable)?;
@@ -572,7 +629,7 @@ fn read_file(
                 first_caps.as_ref(),
                 codec,
                 &sound_slot,
-                (output, scratch, burn),
+                (output, scratch, plan),
                 &mut sound,
                 cancel,
                 &mut last_wall_us,
@@ -619,7 +676,7 @@ fn read_file(
             first_caps.as_ref(),
             codec,
             &sound_slot,
-            (output, scratch, burn),
+            (output, scratch, plan),
             &mut sound,
             cancel,
             &mut last_wall_us,
@@ -645,7 +702,7 @@ fn open_writer(
     caps: Option<&gstreamer::Caps>,
     codec: VideoCodec,
     sound_slot: &FileSoundSlot,
-    (output, scratch, burn): (&Path, &Path, Option<&Burn>),
+    (output, scratch, plan): (&Path, &Path, VideoPlan<'_>),
     sound: &mut SoundQueue,
     cancel: &AtomicBool,
     last_wall_us: &mut Option<i64>,
@@ -656,7 +713,7 @@ fn open_writer(
         .ok()
         .and_then(|s| s.as_ref().map(|s| s.kind.clone()));
     let file_has_sound = kind.is_some();
-    let mut w = Writer::new(caps, codec, kind, output, scratch, burn)?;
+    let mut w = Writer::new(caps, codec, kind, output, scratch, plan)?;
     w.begin_clip(waiting);
     let units = std::mem::take(waiting);
     let result = write_units(&mut w, units, sound, file_has_sound, cancel, last_wall_us);
@@ -895,6 +952,9 @@ struct Writer {
     /// and the pictures watermarked ([`watermark::install`]).
     walls: Option<Arc<Walls>>,
     tally: Option<Arc<Tally>>,
+    codec: VideoCodec,
+    /// The pictures are decoded and encoded again.
+    reencoded: bool,
 }
 
 impl Drop for Writer {
@@ -904,16 +964,22 @@ impl Drop for Writer {
 }
 
 impl Writer {
-    /// `sound`: the first file's sound, which decides the clip's. `burn`:
-    /// the pictures are decoded, watermarked and encoded again.
+    /// `sound`: the first file's sound, which decides the clip's. `plan`:
+    /// whether the pictures are copied, or decoded (and watermarked) and
+    /// encoded again.
     fn new(
         caps: &gstreamer::Caps,
         codec: VideoCodec,
         sound: Option<SoundKind>,
         output: &Path,
         scratch: &Path,
-        burn: Option<&Burn>,
+        plan: VideoPlan<'_>,
     ) -> Result<Self, ExportError> {
+        let burn = match plan {
+            VideoPlan::Burn(burn) => Some(burn),
+            VideoPlan::Copy | VideoPlan::H264(_) => None,
+        };
+        let encoder = plan.encoder(codec);
         let failed = |error: &dyn std::fmt::Display| ExportError::Output(error.to_string());
         let parser = match codec {
             VideoCodec::H264 => "h264parse",
@@ -930,8 +996,8 @@ impl Writer {
             },
             None => None,
         };
-        let video = match burn {
-            Some(burn) => watermark::video_chain(parser, &burn.encoder),
+        let video = match encoder {
+            Some(encoder) => watermark::video_chain(parser, encoder),
             None => parser.to_owned(),
         };
         // faststart: the index goes at the front, so the file plays while it
@@ -973,17 +1039,19 @@ impl Writer {
             Ok(src)
         };
         let video = appsrc("export_video", caps)?;
+        if encoder.is_some() {
+            crate::pipeline::hwaccel::software_only_in(pipeline.upcast_ref());
+            watermark::whole_pictures_in(pipeline.upcast_ref());
+            let (_, width, height) = video_format(caps).unwrap_or_default();
+            watermark::configure_encoder(
+                &named(watermark::ENCODER)?,
+                u32::try_from(width).unwrap_or(0),
+                u32::try_from(height).unwrap_or(0),
+            );
+        }
         let (walls, tally) = match burn {
             Some(burn) => {
                 let (walls, tally) = (Arc::new(Walls::default()), Arc::new(Tally::default()));
-                crate::pipeline::hwaccel::software_only_in(pipeline.upcast_ref());
-                watermark::whole_pictures_in(pipeline.upcast_ref());
-                let (_, width, height) = video_format(caps).unwrap_or_default();
-                watermark::configure_encoder(
-                    &named(watermark::ENCODER)?,
-                    u32::try_from(width).unwrap_or(0),
-                    u32::try_from(height).unwrap_or(0),
-                );
                 let pad = named(watermark::POINT)?
                     .static_pad("src")
                     .ok_or_else(|| ExportError::Watermark("watermark point missing".into()))?;
@@ -1043,6 +1111,8 @@ impl Writer {
             last_dts_us: None,
             walls,
             tally,
+            codec,
+            reencoded: encoder.is_some(),
         })
     }
 
@@ -1398,6 +1468,8 @@ impl Writer {
             gaps: self.gaps,
             skipped_files: 0,
             truncated: false,
+            codec: Some(self.codec),
+            reencoded: self.reencoded,
         })
     }
 }

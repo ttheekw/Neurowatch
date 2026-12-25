@@ -150,7 +150,7 @@ pub fn check_cameras(session: &Session, method: &str, params: &mut Value) -> Res
     {
         return Err(format!("you may not use camera '{denied}'"));
     }
-    if method == "events.list"
+    if matches!(method, "events.list" | "export.pack_cameras")
         && params
             .get("camera_ids")
             .and_then(Value::as_array)
@@ -256,13 +256,46 @@ pub fn filter_result(session: &Session, method: &str, mut result: Value) -> Resu
         "events.get" if !keep_event(session, &result) => {
             return Err("you may not see this camera's events".into());
         }
-        // A camera-limited user learns nothing about another camera's export.
+        // A camera-limited user learns nothing about another camera's export,
+        // nor about an evidence pack holding one of another's cameras.
         "export.verify" => {
             let camera = result
                 .pointer("/manifest/camera/id")
                 .and_then(Value::as_str);
-            if camera.is_some_and(|id| !session.sees(id)) {
+            let pack_cameras = result
+                .pointer("/manifest/cameras")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|camera| camera.get("id").and_then(Value::as_str));
+            let hidden = camera.into_iter().map(Some).chain(pack_cameras).any(|id| {
+                // A pack camera without an id names nothing the user may see.
+                id.is_none_or(|id| !session.sees(id))
+            });
+            if hidden {
                 return Err("you may not see this camera's exports".into());
+            }
+        }
+        "export.pack_list" => {
+            if let Some(packs) = result.as_array_mut() {
+                packs.retain(|pack| {
+                    pack.get("camera_ids")
+                        .and_then(Value::as_array)
+                        .is_some_and(|ids| {
+                            ids.iter()
+                                .all(|id| id.as_str().is_some_and(|id| session.sees(id)))
+                        })
+                });
+            }
+        }
+        "export.pack_cameras" => {
+            if let Some(list) = result.get_mut("cameras").and_then(Value::as_array_mut) {
+                list.retain(|camera| {
+                    camera
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| session.sees(id))
+                });
             }
         }
         "export.list" => {
@@ -582,6 +615,67 @@ mod tests {
         assert_eq!(
             filter_result(&everyone, "camera.list", json!([{"id": "cam-2"}])).unwrap(),
             json!([{"id": "cam-2"}])
+        );
+    }
+
+    #[test]
+    fn evidence_packs_respect_every_camera_they_hold() {
+        let session = limited();
+        for method in [
+            "export.pack_cameras",
+            "export.pack_start",
+            "export.pack_status",
+            "export.pack_cancel",
+            "export.pack_list",
+        ] {
+            assert_eq!(required_role(method), Role::Operator, "{method}");
+            assert!(!open(method), "{method}");
+        }
+        // A pack naming another camera is refused before it starts.
+        let mut both = json!({"camera_ids": ["cam-1", "cam-2"], "start_ms": 0, "end_ms": 1});
+        assert!(check_cameras(&session, "export.pack_start", &mut both).is_err());
+        let mut mine = json!({"camera_ids": ["cam-1"], "start_ms": 0, "end_ms": 1});
+        assert!(check_cameras(&session, "export.pack_start", &mut mine).is_ok());
+        // The camera list is limited to the user's cameras.
+        let mut query = json!({"start_ms": 0, "end_ms": 1});
+        check_cameras(&session, "export.pack_cameras", &mut query).unwrap();
+        assert_eq!(query["camera_ids"], json!(["cam-1"]));
+        let listed = json!({"cameras": [{"id": "cam-1"}, {"id": "cam-2"}]});
+        assert_eq!(
+            filter_result(&session, "export.pack_cameras", listed).unwrap(),
+            json!({"cameras": [{"id": "cam-1"}]})
+        );
+        // Verifying a pack: every camera it holds must be the user's.
+        let pack = |ids: Value| {
+            let cameras: Vec<Value> = ids
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| json!({"id": id, "name": "C", "clip": null}))
+                .collect();
+            json!({"status": "valid", "kind": "evidence_pack", "manifest": {"cameras": cameras}})
+        };
+        assert!(filter_result(&session, "export.verify", pack(json!(["cam-1"]))).is_ok());
+        assert!(filter_result(&session, "export.verify", pack(json!(["cam-1", "cam-2"]))).is_err());
+        let no_id = json!({"status": "valid", "manifest": {"cameras": [{"name": "C"}]}});
+        assert!(filter_result(&session, "export.verify", no_id).is_err());
+        // Listed only when every camera of the pack is the user's.
+        let packs = json!([
+            {"job_id": "a", "camera_ids": ["cam-1"]},
+            {"job_id": "b", "camera_ids": ["cam-1", "cam-2"]},
+            {"job_id": "c"}
+        ]);
+        assert_eq!(
+            filter_result(&session, "export.pack_list", packs.clone()).unwrap(),
+            json!([{"job_id": "a", "camera_ids": ["cam-1"]}])
+        );
+        let everyone = Session {
+            cameras: vec![],
+            ..limited()
+        };
+        assert_eq!(
+            filter_result(&everyone, "export.pack_list", packs.clone()).unwrap(),
+            packs
         );
     }
 

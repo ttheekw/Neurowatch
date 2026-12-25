@@ -134,7 +134,14 @@ pub fn remux_timelapse_with(
                         break 'files;
                     }
                 } else {
-                    writer = Some(Writer::new(&caps, codec, None, output, &scratch, burn)?);
+                    writer = Some(Writer::new(
+                        &caps,
+                        codec,
+                        None,
+                        output,
+                        &scratch,
+                        VideoPlan::burning(burn),
+                    )?);
                     first_caps = Some(caps);
                 }
                 let out = writer.as_mut().ok_or(ExportError::Unreadable)?;

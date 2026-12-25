@@ -230,6 +230,8 @@ class EventPreview(QWidget):
 
     play_requested = Signal(object)
     export_requested = Signal(object)
+    #: Several cameras' footage of this moment as one signed evidence pack.
+    pack_requested = Signal(object)
     acknowledge_requested = Signal(object)
     #: A bookmark: change its note or kept footage, or delete it.
     edit_requested = Signal(object)
@@ -323,6 +325,14 @@ class EventPreview(QWidget):
         set_button_variant(self._export, "secondary")
         self._export.clicked.connect(lambda: self._emit(self.export_requested))
         actions.addWidget(self._export, 1)
+        self._pack = QPushButton("Evidence Pack…")
+        self._pack.setToolTip(
+            "Save this moment from several cameras as one signed folder or .zip, "
+            "with a contact sheet and a summary"
+        )
+        set_button_variant(self._pack, "ghost")
+        self._pack.clicked.connect(lambda: self._emit(self.pack_requested))
+        actions.addWidget(self._pack)
         layout.addLayout(actions)
         self._ack = QPushButton("Mark as Seen")
         self._ack.setToolTip("Clear this event's alert on the camera tile")

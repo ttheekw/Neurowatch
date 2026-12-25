@@ -386,3 +386,136 @@ jq -r '.files[] | "\(.sha256)  \(.name)"' "$M" | sha256sum -c -
     edited = run()
     assert edited.returncode != 0
     assert "Signature Verification Failure" in edited.stdout + edited.stderr
+
+
+# ---------------------------------------------------------------------------
+# Evidence packs (``tests/fixtures/evidence-pack`` and ``evidence-pack.zip``,
+# written by the recorder's own pack code with the same test key)
+# ---------------------------------------------------------------------------
+
+PACK_FIXTURE = ROOT / "tests" / "fixtures" / "evidence-pack"
+PACK_ZIP_FIXTURE = ROOT / "tests" / "fixtures" / "evidence-pack.zip"
+YARD = "clips/Yard_2026-12-26_10-55-00.mp4"
+
+
+@pytest.fixture
+def pack(tmp_path: Path) -> Path:
+    """A copy of the signed pack folder."""
+    return Path(shutil.copytree(PACK_FIXTURE, tmp_path / "Evidence_2026-12-26_10-55-00"))
+
+
+@pytest.fixture
+def pack_zip(tmp_path: Path) -> Path:
+    return Path(shutil.copy(PACK_ZIP_FIXTURE, tmp_path / "Evidence.zip"))
+
+
+def _states(result: dict) -> dict[str, str]:
+    return {f["name"]: f["state"] for f in result["files"]}
+
+
+def test_a_pack_is_valid_from_its_folder_any_file_in_it_or_its_zip(pack: Path, pack_zip: Path):
+    for path in (
+        pack,
+        pack / "evidence-pack.manifest.json",
+        pack / "evidence-pack.manifest.sig",
+        pack / "summary.txt",
+        pack / YARD,
+        pack_zip,
+    ):
+        result = verifier.verify(str(path), FINGERPRINT)
+        assert result["status"] == "valid", (path, result["detail"])
+        assert result["kind"] == "evidence_pack"
+        assert result["container"] == ("zip" if path == pack_zip else "folder")
+        assert len(result["files"]) == 5 and set(_states(result).values()) == {"ok"}
+        assert result["manifest"]["incident"]["title"] == "Test incident"
+    zipped = verifier.verify(str(pack_zip), FINGERPRINT)
+    assert zipped["manifest_path"] == str(pack_zip)
+
+
+def test_a_pack_reads_as_one_in_the_text_output(pack: Path, pack_zip: Path, capsys):
+    assert verifier.main([str(pack), "--expect-fingerprint", FINGERPRINT]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("VALID: ")
+    assert "Evidence pack: Test incident" in out
+    assert "(UTC; recorder time zone " in out
+    assert f"ok       {YARD}" in out
+    assert verifier.main([str(pack_zip), "--expect-fingerprint", FINGERPRINT]) == 0
+    assert f"Archive: {pack_zip}" in capsys.readouterr().out
+
+
+def test_a_changed_missing_or_extra_file_in_a_pack_is_named(pack: Path, capsys):
+    data = bytearray((pack / YARD).read_bytes())
+    data[3] ^= 0x01
+    (pack / YARD).write_bytes(bytes(data))
+    (pack / "summary.txt").unlink()
+    (pack / "clips" / "planted.mp4").write_bytes(b"planted")
+    (pack / "notes.txt").write_bytes(b"planted")
+    result = verifier.verify(str(pack), FINGERPRINT)
+    assert result["status"] == "modified"
+    states = _states(result)
+    assert states[YARD] == "changed" and states["summary.txt"] == "missing"
+    assert states["clips/planted.mp4"] == "added" and states["notes.txt"] == "added"
+    assert verifier.main([str(pack)]) == 1
+    assert "extra    clips/planted.mp4" in capsys.readouterr().out
+    # The planted file itself is not vouched for either.
+    assert verifier.verify(str(pack / "clips" / "planted.mp4"))["status"] == "modified"
+
+
+def test_an_unsigned_or_re_signed_pack(pack: Path):
+    signature = (pack / "evidence-pack.manifest.sig").read_bytes()
+    (pack / "evidence-pack.manifest.sig").unlink()
+    result = verifier.verify(str(pack), FINGERPRINT)
+    assert result["status"] == "unsigned"
+    (pack / "evidence-pack.manifest.sig").write_bytes(signature[:-1] + bytes([signature[-1] ^ 1]))
+    assert verifier.verify(str(pack), FINGERPRINT)["status"] == "bad_signature"
+    # A pack's manifest under another name is not read as the pack's.
+    (pack / "evidence-pack.manifest.sig").write_bytes(signature)
+    (pack / "evidence-pack.manifest.json").rename(pack / "other.manifest.json")
+    (pack / "evidence-pack.manifest.sig").rename(pack / "other.manifest.sig")
+    assert verifier.verify(str(pack / "other.manifest.json"), FINGERPRINT)["status"] == "invalid"
+
+
+def _rezip(source: Path, target: Path, extra: list[tuple[str, bytes]], **kw) -> None:
+    import zipfile
+
+    with zipfile.ZipFile(source) as old, zipfile.ZipFile(target, "w", **kw) as new:
+        for info in old.infolist():
+            new.writestr(info.filename, old.read(info.filename))
+        for name, data in extra:
+            new.writestr(name, data)
+
+
+def test_a_forged_or_unsafe_zip_is_not_valid(pack_zip: Path, tmp_path: Path):
+    import warnings
+    import zipfile
+
+    planted = tmp_path / "planted.zip"
+    _rezip(pack_zip, planted, [("clips/planted.mp4", b"x")])
+    result = verifier.verify(str(planted), FINGERPRINT)
+    assert result["status"] == "modified" and _states(result)["clips/planted.mp4"] == "added"
+    for name in ("../outside.mp4", "a/b/c/d.mp4", "C:/x.mp4", "SUMMARY.TXT"):
+        unsafe = tmp_path / "unsafe.zip"
+        _rezip(pack_zip, unsafe, [(name, b"x")])
+        result = verifier.verify(str(unsafe), FINGERPRINT)
+        assert result["status"] == "invalid", (name, result)
+    twice = tmp_path / "twice.zip"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # zipfile warns about the duplicate it writes
+        _rezip(pack_zip, twice, [("summary.txt", b"other summary")])
+    assert verifier.verify(str(twice), FINGERPRINT)["status"] == "invalid"
+    empty = tmp_path / "empty.zip"
+    with zipfile.ZipFile(empty, "w") as bare:
+        bare.writestr("clips/a.mp4", b"x")
+    assert verifier.verify(str(empty), FINGERPRINT)["status"] == "unsigned"
+    broken = tmp_path / "broken.zip"
+    broken.write_bytes(b"not a zip")
+    assert verifier.verify(str(broken), FINGERPRINT)["status"] == "invalid"
+
+
+def test_a_one_export_manifest_is_still_version_one(export: Path):
+    """A pack manifest's version, but no pack: refused as for any other version."""
+    seed = bytes([1] * 32)
+    _resign(export, seed, raw=lambda m: verifier._canonical({**m, "version": 2}))
+    result = verifier.verify(str(export), FINGERPRINT)
+    assert result["status"] == "invalid"
+    assert "version 1 for one export and version 2 for an evidence pack" in result["detail"]

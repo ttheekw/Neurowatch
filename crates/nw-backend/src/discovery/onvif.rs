@@ -770,6 +770,28 @@ impl SoapClient {
             self.clock_offset = device_now - time::OffsetDateTime::now_utc();
         }
     }
+
+    /// The device's clock (`GetSystemDateAndTime`, which needs no sign-in:
+    /// no password is sent) and how long the answer took, giving up after
+    /// `timeout`. Read only: changes nothing on the device or in this
+    /// client (an evidence pack's clock note).
+    pub async fn device_time(
+        &self,
+        device_url: &str,
+        timeout: Duration,
+    ) -> Result<(time::OffsetDateTime, Duration), OnvifError> {
+        let sent = std::time::Instant::now();
+        let reply = tokio::time::timeout(
+            timeout,
+            self.call(device_url, "<tds:GetSystemDateAndTime/>", None),
+        )
+        .await
+        .map_err(|_| OnvifError::Unreachable("timed out".into()))??;
+        let round_trip = sent.elapsed();
+        let device_now = parse_device_time(&reply)
+            .ok_or_else(|| OnvifError::Invalid("it gave no UTC date and time".into()))?;
+        Ok((device_now, round_trip))
+    }
 }
 
 fn without_url(error: &reqwest::Error) -> String {

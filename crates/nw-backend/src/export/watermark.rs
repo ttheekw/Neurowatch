@@ -206,12 +206,16 @@ impl WatermarkConfig {
 pub enum Made {
     Export,
     Snapshot,
+    /// Not a watermark: the time a user asked to burn onto an evidence
+    /// pack's clips (`export.pack_start`), shown as the camera and the
+    /// picture's recorded time only ([`Watermark::shown_lines`]).
+    Timestamp,
 }
 
 impl Made {
     fn verb(self) -> &'static str {
         match self {
-            Self::Export => "exported",
+            Self::Export | Self::Timestamp => "exported",
             Self::Snapshot => "snapshot",
         }
     }
@@ -302,6 +306,17 @@ impl Watermark {
             format!("{site} | {verb} {made} by {user}")
         };
         [format!("{camera} | {picture}"), second]
+    }
+
+    /// The lines drawn on a picture recorded at `picture_ms`: both
+    /// [`Self::lines`], or only the first (camera and picture time) for a
+    /// burned-in time ([`Made::Timestamp`]).
+    pub fn shown_lines(&self, picture_ms: i64) -> Vec<String> {
+        let [first, second] = self.lines(picture_ms);
+        match self.made {
+            Made::Timestamp => vec![first],
+            Made::Export | Made::Snapshot => vec![first, second],
+        }
     }
 }
 
@@ -497,7 +512,7 @@ impl Stamper {
     }
 
     fn overlay(&mut self, picture_ms: i64, width: u32, height: u32) -> Result<&Overlay, String> {
-        let lines = self.watermark.lines(picture_ms);
+        let lines = self.watermark.shown_lines(picture_ms);
         let key = lines.join("\n");
         let stale = self
             .cached
@@ -721,6 +736,14 @@ impl Burn {
             encoder: encoder.to_owned(),
         }
     }
+}
+
+/// This computer's first working H.264 encoder as an encoder chain (the
+/// one watermarked exports use, [`choose_encoder`]), for an evidence pack's
+/// burned-in times and conversions to H.264. Trying the encoders can take a
+/// few seconds: a pack asks once. [`NO_ENCODER`] when none works.
+pub(crate) fn choose_h264_encoder() -> Result<String, String> {
+    choose_encoder()
 }
 
 /// The encoder `factory`, named [`ENCODER`], and its parser.

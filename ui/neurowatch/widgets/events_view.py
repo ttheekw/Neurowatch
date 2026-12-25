@@ -165,6 +165,8 @@ class EventsView(QWidget):
     #: (camera id, time in ms): open this moment in Playback.
     play_requested = Signal(str, object)  # epoch milliseconds exceed Qt int32
     export_requested = Signal(object)
+    #: An event, review item or bookmark: make an evidence pack of it.
+    pack_requested = Signal(object)
 
     def __init__(
         self,
@@ -432,6 +434,7 @@ class EventsView(QWidget):
         self._preview = EventPreview(self._images, player=self._player)
         self._preview.play_requested.connect(lambda _event: self._play_selected())
         self._preview.export_requested.connect(lambda _event: self._export_selected())
+        self._preview.pack_requested.connect(lambda _event: self._pack_selected())
         self._preview.acknowledge_requested.connect(self._acknowledge)
         self._preview.edit_requested.connect(self._edit_bookmark)
         self._preview.delete_requested.connect(self._delete_bookmark)
@@ -1164,6 +1167,11 @@ class EventsView(QWidget):
         event = self._selected()
         if event is not None and event.camera_id is not None:
             self.export_requested.emit(event)
+
+    def _pack_selected(self) -> None:
+        event = self._selected()
+        if event is not None and event.camera_id is not None:
+            self.pack_requested.emit(event)
 
     def _edit_bookmark(self, event: Event) -> None:
         from neurowatch.dialogs.bookmark_dialog import BookmarkDialog

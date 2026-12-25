@@ -30,7 +30,12 @@
 //! (the MP4 and any drawings file) and the recorder's signature go beside it.
 //! When signing fails the export still succeeds, unsigned, and its status says
 //! why: the footage matters more than the proof.
+//!
+//! An evidence pack ([`pack`], `export.pack_start`) exports several cameras
+//! over an incident's range into one signed folder or `.zip`, with a contact
+//! sheet and a summary, in a job slot of its own.
 
+pub mod pack;
 pub mod remux;
 pub mod signing;
 #[cfg(test)]
@@ -173,7 +178,9 @@ pub fn default_export_dir() -> PathBuf {
 /// it) last written more than `keep_days` days before `now`; how many.
 /// `0` deletes nothing. Clips saved anywhere else are never looked at. What
 /// a failed export left half-written goes after a day whatever the setting
-/// says.
+/// says, and so does the staging folder of an evidence pack that was never
+/// finished. Finished evidence packs (folders and `.zip` archives) are never
+/// deleted.
 pub fn delete_older_than(dir: &Path, keep_days: u32, now: std::time::SystemTime) -> usize {
     const DAY: std::time::Duration = std::time::Duration::from_secs(86_400);
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -182,7 +189,25 @@ pub fn delete_older_than(dir: &Path, keep_days: u32, now: std::time::SystemTime)
     let mut deleted = 0;
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(meta) = entry.metadata() else { continue };
+        // Not followed: a link is never a staging folder.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            let staging = entry
+                .file_name()
+                .to_str()
+                .is_some_and(pack::layout::is_staging);
+            let age = meta
+                .modified()
+                .ok()
+                .and_then(|at| now.duration_since(at).ok())
+                .unwrap_or_default();
+            if staging && age > DAY && std::fs::remove_dir_all(&path).is_ok() {
+                deleted += 1;
+            }
+            continue;
+        }
         if !meta.is_file() {
             continue;
         }
@@ -551,6 +576,8 @@ struct Jobs {
 #[derive(Default)]
 pub struct ExportService {
     jobs: Mutex<Jobs>,
+    /// Evidence packs, in a slot of their own ([`pack::MAX_RUNNING_PACKS`]).
+    packs: Mutex<pack::PackJobs>,
     history: Option<Arc<crate::plugin_host::history::History>>,
     /// The recorder's export signing key file ([`signing::key_path`]).
     signing_key: Option<PathBuf>,
@@ -697,11 +724,12 @@ impl ExportService {
         Ok(job.status())
     }
 
-    /// Exports under way (a restart of the recorder would break them).
+    /// Exports and evidence packs under way (a restart of the recorder
+    /// would break them).
     pub fn running(&self) -> usize {
         self.jobs.lock().map_or(0, |jobs| {
             jobs.by_id.values().filter(|j| j.running()).count()
-        })
+        }) + self.packs_running()
     }
 
     pub fn status(&self, job_id: &str) -> Option<ExportStatus> {
@@ -736,14 +764,15 @@ impl ExportService {
         }
     }
 
-    /// Stop every running job (backend shutdown): their partial files are
-    /// removed.
+    /// Stop every running job and evidence pack (backend shutdown): their
+    /// partial files are removed.
     pub fn cancel_all(&self) {
         if let Ok(jobs) = self.jobs.lock() {
             for job in jobs.by_id.values() {
                 job.cancel.store(true, Ordering::Relaxed);
             }
         }
+        self.cancel_all_packs();
     }
 }
 
@@ -961,6 +990,37 @@ mod cleanup_tests {
             "never below the folder"
         );
         assert_eq!(delete_older_than(&dir.join("missing"), 30, later(31)), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Finished evidence packs are never deleted, whatever the setting; a
+    /// staging folder a crash left goes after a day.
+    #[test]
+    fn evidence_packs_are_kept_and_only_their_stale_staging_goes() {
+        let dir =
+            std::env::temp_dir().join(format!("nw-exports-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("Evidence_2026-01-01_10-00-00/clips")).unwrap();
+        std::fs::create_dir_all(dir.join(".Evidence_2.evidence-pack.part/clips")).unwrap();
+        std::fs::write(
+            dir.join("Evidence_2026-01-01_10-00-00/clips/Door.mp4"),
+            b"clip",
+        )
+        .unwrap();
+        std::fs::write(dir.join("Evidence_2026-01-01_10-00-00.zip"), b"zip").unwrap();
+        std::fs::write(dir.join("Evidence_3.zip.part"), b"half").unwrap();
+        let later = |days: u64| SystemTime::now() + Duration::from_secs(days * 86_400);
+        assert_eq!(
+            delete_older_than(&dir, 30, later(0)),
+            0,
+            "not yet a day old"
+        );
+        assert_eq!(delete_older_than(&dir, 30, later(400)), 2);
+        assert!(!dir.join(".Evidence_2.evidence-pack.part").exists());
+        assert!(!dir.join("Evidence_3.zip.part").exists());
+        assert!(dir
+            .join("Evidence_2026-01-01_10-00-00/clips/Door.mp4")
+            .exists());
+        assert!(dir.join("Evidence_2026-01-01_10-00-00.zip").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

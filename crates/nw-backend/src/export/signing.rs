@@ -18,6 +18,13 @@
 //! in `<config dir>/export-signing.key` like the recorder's other secrets
 //! (`nw_analytics_sdk::secrets`): an owner-only file on Unix, encrypted for
 //! the Windows account (DPAPI) on Windows. It signs nothing but manifests.
+//!
+//! An evidence pack ([`crate::export::pack`]) has one manifest for all its
+//! files, `evidence-pack.manifest.json` (and `.sig`) at the pack's root:
+//! version 2, kind `evidence-pack`, its files named by their path in the pack
+//! (`clips/Front_door_2026-12-26_10-55-00.mp4`). A pack is checked as a
+//! folder or as the `.zip` archive it was saved as. Version 1 manifests (one
+//! clip) are written and read exactly as before.
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -32,15 +39,22 @@ use super::TimelapseOptions;
 
 /// `format` of every manifest.
 pub const FORMAT: &str = "neurowatch-export-manifest";
-/// The manifest version this recorder writes and reads.
+/// The manifest version of one export (a clip or timelapse).
 pub const VERSION: u64 = 1;
+/// The manifest version of an evidence pack.
+pub const PACK_VERSION: u64 = 2;
+/// `kind` of an evidence pack's manifest.
+pub const PACK_KIND: &str = "evidence-pack";
+/// An evidence pack's manifest and signature, at the pack's root.
+pub const PACK_MANIFEST: &str = "evidence-pack.manifest.json";
+pub const PACK_SIGNATURE: &str = "evidence-pack.manifest.sig";
 /// The key file, in the folder of the recorder's `config.json`.
 pub const KEY_FILE: &str = "export-signing.key";
 /// What the key is for, bound into its Windows (DPAPI) encryption so no other
 /// secret of the same account can stand in for it.
 const KEY_PURPOSE: &[u8] = b"NeuroWatch export signing key v1";
 /// Larger manifest files are not read.
-const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MANIFEST_SUFFIX: &str = ".manifest.json";
 const SIGNATURE_SUFFIX: &str = ".manifest.sig";
 /// Files an export of `<stem>` can hold besides its manifest: `<stem>` plus
@@ -178,13 +192,17 @@ pub fn utc_text(ms: i64) -> String {
 }
 
 /// SHA-256 (hex) and size of a file.
-fn digest_file(path: &Path) -> io::Result<(String, u64)> {
-    let mut file = std::fs::File::open(path)?;
+pub(crate) fn digest_file(path: &Path) -> io::Result<(String, u64)> {
+    digest_reader(std::fs::File::open(path)?)
+}
+
+/// SHA-256 (hex) and size of everything `reader` gives.
+pub(crate) fn digest_reader(mut reader: impl Read) -> io::Result<(String, u64)> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; 1024 * 1024];
     let mut size = 0_u64;
     loop {
-        let read = file.read(&mut buffer)?;
+        let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
         }
@@ -340,6 +358,119 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
+/// What an evidence pack's manifest says beyond its files.
+#[derive(Debug, Clone)]
+pub struct PackFacts {
+    /// The recorder's name (its site name).
+    pub recorder_name: String,
+    pub title: String,
+    pub notes: String,
+    pub requested_start_ms: i64,
+    pub requested_end_ms: i64,
+    /// The recorder's time zone (IANA name, else its abbreviation).
+    pub time_zone: String,
+    /// One entry per camera asked for: `{id, name, clip}` (`clip` null when
+    /// it has none in the pack), with `watermark` for a watermarked one.
+    pub cameras: Vec<Value>,
+    pub exported_at_ms: i64,
+}
+
+/// The `files` entry of `name`, a file at `root/name` (`/` between folders).
+fn listed_file(root: &Path, name: &str) -> io::Result<Value> {
+    let (sha256, size) = digest_file(&pack_path(root, name))?;
+    Ok(json!({"name": name, "sha256": sha256, "size": size}))
+}
+
+/// `root/name`, `name` a path in a pack (`/` between folders).
+pub(crate) fn pack_path(root: &Path, name: &str) -> PathBuf {
+    name.split('/')
+        .fold(root.to_path_buf(), |path, part| path.join(part))
+}
+
+/// An evidence pack's manifest: `files` (paths in the pack under `root`,
+/// sorted) with their checksums, signed by `key` when given. A pack whose
+/// key cannot be used still lists its checksums, without a `signer`.
+pub fn pack_manifest(
+    key: Option<&VerifyingKey>,
+    facts: &PackFacts,
+    root: &Path,
+    files: &[String],
+) -> io::Result<Value> {
+    let mut names: Vec<&String> = files.iter().collect();
+    names.sort();
+    names.dedup();
+    let mut listed = Vec::with_capacity(names.len());
+    for name in names {
+        if !pack_name_ok(name) {
+            return Err(io::Error::other(format!(
+                "{name:?} cannot be named in a pack"
+            )));
+        }
+        listed.push(listed_file(root, name)?);
+    }
+    let mut manifest = json!({
+        "format": FORMAT,
+        "version": PACK_VERSION,
+        "kind": PACK_KIND,
+        "app": {"name": "NeuroWatch", "version": env!("CARGO_PKG_VERSION")},
+        "recorder": {"name": facts.recorder_name},
+        "incident": {"title": facts.title, "notes": facts.notes},
+        "range": {
+            "requested_start": utc_text(facts.requested_start_ms),
+            "requested_start_ms": facts.requested_start_ms,
+            "requested_end": utc_text(facts.requested_end_ms),
+            "requested_end_ms": facts.requested_end_ms,
+            "time_zone": facts.time_zone,
+        },
+        "cameras": facts.cameras,
+        "exported_at": utc_text(facts.exported_at_ms),
+        "exported_at_ms": facts.exported_at_ms,
+        "files": listed,
+    });
+    if let (Some(key), Some(object)) = (key, manifest.as_object_mut()) {
+        let public_key = hex(key.as_bytes());
+        object.insert(
+            "signer".into(),
+            json!({
+                "algorithm": "ed25519",
+                "fingerprint": fingerprint(&public_key).unwrap_or_default(),
+                "public_key": public_key,
+            }),
+        );
+    }
+    Ok(manifest)
+}
+
+/// Write `evidence-pack.manifest.json` for the pack at `root` and, with a
+/// `key`, `evidence-pack.manifest.sig`. `None` key: the manifest alone
+/// (checksums, nothing vouching for them); the result is then `None`.
+pub fn sign_pack(
+    key: Option<&SigningKey>,
+    facts: &PackFacts,
+    root: &Path,
+    files: &[String],
+) -> io::Result<Option<SignatureStatus>> {
+    let verifying = key.map(SigningKey::verifying_key);
+    let bytes = canonical_json(&pack_manifest(verifying.as_ref(), facts, root, files)?);
+    let (manifest_at, signature_at) = (root.join(PACK_MANIFEST), root.join(PACK_SIGNATURE));
+    let (Some(key), Some(verifying)) = (key, verifying) else {
+        write_new(&manifest_at, &bytes)?;
+        return Ok(None);
+    };
+    write_new(&signature_at, &key.sign(&bytes).to_bytes())?;
+    if let Err(error) = write_new(&manifest_at, &bytes) {
+        let _ = std::fs::remove_file(&signature_at);
+        return Err(error);
+    }
+    let public_key = hex(verifying.as_bytes());
+    Ok(Some(SignatureStatus::Signed {
+        manifest_path: manifest_at.to_string_lossy().into_owned(),
+        signature_path: signature_at.to_string_lossy().into_owned(),
+        fingerprint: fingerprint(&public_key).unwrap_or_default(),
+        public_key,
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // Verifying
 // ---------------------------------------------------------------------------
@@ -390,10 +521,16 @@ pub struct Verification {
     /// The manifest, once the signature holds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest: Option<Value>,
+    /// `evidence_pack` for an evidence pack; absent for one export.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<&'static str>,
+    /// An evidence pack checked as a `folder` or a `zip` archive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<&'static str>,
 }
 
 impl Verification {
-    fn new(status: Verdict, detail: impl Into<String>) -> Self {
+    pub(crate) fn new(status: Verdict, detail: impl Into<String>) -> Self {
         Self {
             status,
             detail: detail.into(),
@@ -403,6 +540,8 @@ impl Verification {
             recorder_fingerprint: None,
             files: Vec::new(),
             manifest: None,
+            kind: None,
+            container: None,
         }
     }
 
@@ -415,8 +554,13 @@ impl Verification {
 /// The manifest that covers `path`: `path` itself when it is a manifest (or
 /// its signature), else `<stem>.manifest.json` for the longest `<stem>` the
 /// name starts with (up to a dot) that has one (`a.b.mp4` -> `a.b.manifest.json`,
-/// `a.analytics.jsonl` -> `a.manifest.json`).
+/// `a.analytics.jsonl` -> `a.manifest.json`). Failing that, an evidence pack's
+/// manifest: in the folder `path` is (a pack folder), or beside it, or in the
+/// folder above (`clips/`). An export's own manifest always comes first.
 pub fn find_manifest(path: &Path) -> Option<PathBuf> {
+    if path.is_dir() {
+        return Some(path.join(PACK_MANIFEST)).filter(|found| found.is_file());
+    }
     let name = path.file_name()?.to_str()?;
     if let Some(stem) = name
         .strip_suffix(MANIFEST_SUFFIX)
@@ -430,12 +574,42 @@ pub fn find_manifest(path: &Path) -> Option<PathBuf> {
         .filter_map(|(at, _)| name.get(..at))
         .map(|stem| path.with_file_name(format!("{stem}{MANIFEST_SUFFIX}")))
         .find(|candidate| candidate.is_file())
+        .or_else(|| {
+            let folder = path.parent()?;
+            [Some(folder), folder.parent()]
+                .into_iter()
+                .flatten()
+                .map(|folder| folder.join(PACK_MANIFEST))
+                .find(|candidate| candidate.is_file())
+        })
+}
+
+/// Whether `path` names a `.zip` archive (an evidence pack saved as one).
+fn is_zip(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
+        && path.is_file()
+}
+
+/// A path an evidence pack's manifest may name: relative, `/` between at
+/// most two parts, each a plain name on every system (no `\`, `:` or NUL
+/// anywhere, so a pack checks the same on Windows), never the manifest or
+/// its signature.
+pub fn pack_name_ok(name: &str) -> bool {
+    let parts: Vec<&str> = name.split('/').collect();
+    !name.contains(['\\', ':', '\0'])
+        && (1..=2).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && *part != "." && *part != "..")
+        && name != PACK_MANIFEST
+        && name != PACK_SIGNATURE
 }
 
 /// A file name a manifest may list: a plain name in the manifest's folder.
 /// `\` and `:` are ordinary in Linux file names (a clip may be saved as
 /// `10:55.mp4`) but lead out of the folder on Windows.
-fn plain_name(name: &str) -> bool {
+pub(crate) fn plain_name(name: &str) -> bool {
     let not_plain: &[char] = if cfg!(windows) {
         &['/', '\\', ':', '\0']
     } else {
@@ -445,7 +619,7 @@ fn plain_name(name: &str) -> bool {
 }
 
 /// Whether two names in one folder are the same file's (Windows ignores case).
-fn same_name(a: &str, b: &str) -> bool {
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
     if cfg!(windows) {
         a.eq_ignore_ascii_case(b)
     } else {
@@ -482,6 +656,11 @@ pub fn expect_fingerprint(result: &mut Verification, expected: &str) {
 }
 
 fn check(path: &Path, recorder: Option<&VerifyingKey>) -> Verification {
+    if is_zip(path) {
+        let mut result = super::pack::verify::check_zip(path, recorder);
+        result.manifest_path = Some(path.to_string_lossy().into_owned());
+        return result;
+    }
     let Some(manifest_at) = find_manifest(path).filter(|found| found.is_file()) else {
         return Verification::new(
             Verdict::Unsigned,
@@ -491,6 +670,17 @@ fn check(path: &Path, recorder: Option<&VerifyingKey>) -> Verification {
     };
     let shown = manifest_at.to_string_lossy().into_owned();
     let mut result = check_manifest(&manifest_at, recorder);
+    if result.kind.is_some() {
+        let folder = manifest_at.parent().unwrap_or_else(|| Path::new("."));
+        if result.intact() && !super::pack::verify::vouches(&result, folder, path) {
+            result = Verification::new(
+                Verdict::Unsigned,
+                "The evidence pack's manifest beside this file does not list it.",
+            );
+        }
+        result.manifest_path = Some(shown);
+        return result;
+    }
     // `clip.mp4.mp4` next to an intact `clip.mp4` finds `clip.manifest.json`,
     // which vouches for `clip.mp4` only.
     let chosen = path
@@ -528,20 +718,143 @@ fn check(path: &Path, recorder: Option<&VerifyingKey>) -> Verification {
 }
 
 /// The value at a JSON pointer (`/signer/public_key`), or null.
-fn field<'a>(value: &'a Value, pointer: &str) -> &'a Value {
+pub(crate) fn field<'a>(value: &'a Value, pointer: &str) -> &'a Value {
     static NULL: Value = Value::Null;
     value.pointer(pointer).unwrap_or(&NULL)
 }
 
-fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    read_limited_from(std::fs::File::open(path)?, limit)
+}
+
+/// What `reader` gives, refused when it is more than `limit` bytes.
+pub(crate) fn read_limited_from(reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(limit + 1)
-        .read_to_end(&mut bytes)?;
+    reader.take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
         return Err(io::Error::other("the file is too large"));
     }
     Ok(bytes)
+}
+
+/// A manifest whose signature holds, in the one canonical form.
+pub(crate) struct Signed {
+    pub manifest: Value,
+    pub key: VerifyingKey,
+    pub public_key: String,
+    pub fingerprint: String,
+}
+
+impl Signed {
+    /// An evidence pack's manifest (version 2, kind `evidence-pack`).
+    pub fn is_pack(&self) -> bool {
+        field(&self.manifest, "/version") == PACK_VERSION
+            && field(&self.manifest, "/kind") == PACK_KIND
+    }
+
+    /// A verification of this manifest whose files are still to be added.
+    pub fn verification(&self) -> Verification {
+        let mut result = Verification::new(Verdict::Valid, "");
+        result.public_key = Some(self.public_key.clone());
+        result.fingerprint = Some(self.fingerprint.clone());
+        result
+    }
+}
+
+/// Check a manifest's `bytes` against its `signature` (as read: `NotFound`
+/// when there is none): the format, the key it names, the signature and the
+/// canonical form. `Err` is the verification to report (boxed: it is large).
+pub(crate) fn open_signed(
+    bytes: &[u8],
+    signature: io::Result<Vec<u8>>,
+) -> Result<Signed, Box<Verification>> {
+    let invalid = |why: String| Box::new(Verification::new(Verdict::Invalid, why));
+    let signature = match signature {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(Box::new(Verification::new(
+                Verdict::Unsigned,
+                "The manifest has no signature file beside it, so nothing vouches for it.",
+            )))
+        }
+        Err(_) => {
+            return Err(Box::new(Verification::new(
+                Verdict::BadSignature,
+                "The signature file is not a signature.",
+            )))
+        }
+    };
+    let manifest: Value = match serde_json::from_slice(bytes) {
+        Ok(value) => value,
+        Err(error) => return Err(invalid(format!("The manifest is not JSON: {error}"))),
+    };
+    if field(&manifest, "/format") != FORMAT {
+        return Err(invalid("This is not a NeuroWatch export manifest.".into()));
+    }
+    let version = field(&manifest, "/version");
+    if version != VERSION && version != PACK_VERSION {
+        return Err(invalid(format!(
+            "The manifest is version {version}; this NeuroWatch reads versions {VERSION} and \
+             {PACK_VERSION}."
+        )));
+    }
+    if field(&manifest, "/signer/algorithm") != "ed25519" {
+        return Err(invalid(
+            "The manifest names a signing method this NeuroWatch does not know.".into(),
+        ));
+    }
+    let public_key = field(&manifest, "/signer/public_key")
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let Some(key) =
+        unhex::<32>(&public_key).and_then(|bytes| VerifyingKey::from_bytes(&bytes).ok())
+    else {
+        return Err(invalid(
+            "The manifest's public key is not an Ed25519 key.".into(),
+        ));
+    };
+    let Some(signer_fingerprint) = fingerprint(&public_key) else {
+        return Err(invalid(
+            "The manifest's public key is not an Ed25519 key.".into(),
+        ));
+    };
+    if field(&manifest, "/signer/fingerprint") != signer_fingerprint.as_str() {
+        return Err(invalid(
+            "The manifest's key fingerprint does not match its key.".into(),
+        ));
+    }
+    let Ok(signature) = <[u8; 64]>::try_from(signature.as_slice()) else {
+        return Err(Box::new(Verification::new(
+            Verdict::BadSignature,
+            "The signature file is not a signature.",
+        )));
+    };
+    if key
+        .verify_strict(bytes, &Signature::from_bytes(&signature))
+        .is_err()
+    {
+        return Err(Box::new(Verification::new(
+            Verdict::BadSignature,
+            "The signature does not match the manifest: the manifest was edited, or signed by \
+             another key than the one it names.",
+        )));
+    }
+
+    // The signature holds: the manifest is as the signer wrote it. Only the
+    // one form the recorder writes is read, so every JSON reader (this one,
+    // the script's, `jq`) sees the same fields: no repeated keys, no spaces.
+    if canonical_json(&manifest) != bytes {
+        return Err(invalid(
+            "The manifest is not in the canonical form the recorder writes.".into(),
+        ));
+    }
+    Ok(Signed {
+        manifest,
+        key,
+        public_key,
+        fingerprint: signer_fingerprint,
+    })
 }
 
 fn check_manifest(manifest_at: &Path, recorder: Option<&VerifyingKey>) -> Verification {
@@ -550,87 +863,39 @@ fn check_manifest(manifest_at: &Path, recorder: Option<&VerifyingKey>) -> Verifi
         Ok(bytes) => bytes,
         Err(error) => return invalid(format!("The manifest could not be read: {error}")),
     };
+    let manifest_name = manifest_at
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
     let signature_at = manifest_at.with_file_name(
-        manifest_at
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix(MANIFEST_SUFFIX))
+        manifest_name
+            .strip_suffix(MANIFEST_SUFFIX)
             .map(|stem| format!("{stem}{SIGNATURE_SUFFIX}"))
             .unwrap_or_default(),
     );
-    let signature = match read_limited(&signature_at, 64) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Verification::new(
-                Verdict::Unsigned,
-                "The manifest has no signature file beside it, so nothing vouches for it.",
-            )
-        }
-        Err(_) => {
-            return Verification::new(
-                Verdict::BadSignature,
-                "The signature file is not a signature.",
-            )
-        }
+    let signed = match open_signed(&bytes, read_limited(&signature_at, 64)) {
+        Ok(signed) => signed,
+        Err(result) => return *result,
     };
-    let manifest: Value = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
-        Err(error) => return invalid(format!("The manifest is not JSON: {error}")),
-    };
-    if field(&manifest, "/format") != FORMAT {
-        return invalid("This is not a NeuroWatch export manifest.".into());
+    if signed.is_pack() {
+        if manifest_name != PACK_MANIFEST {
+            return invalid(format!(
+                "An evidence pack's manifest must be named {PACK_MANIFEST}."
+            ));
+        }
+        let folder = manifest_at.parent().unwrap_or_else(|| Path::new("."));
+        return super::pack::verify::check_folder(folder, signed, recorder);
     }
-    if field(&manifest, "/version") != VERSION {
+    if field(&signed.manifest, "/version") != VERSION {
         return invalid(format!(
-            "The manifest is version {}; this NeuroWatch reads version {VERSION}.",
-            field(&manifest, "/version")
+            "The manifest is version {}; this NeuroWatch reads version {VERSION} for one \
+             export and version {PACK_VERSION} for an evidence pack.",
+            field(&signed.manifest, "/version")
         ));
     }
-    if field(&manifest, "/signer/algorithm") != "ed25519" {
-        return invalid(
-            "The manifest names a signing method this NeuroWatch does not know.".into(),
-        );
-    }
-    let public_key = field(&manifest, "/signer/public_key")
-        .as_str()
-        .unwrap_or_default();
-    let Some(key) = unhex::<32>(public_key).and_then(|bytes| VerifyingKey::from_bytes(&bytes).ok())
-    else {
-        return invalid("The manifest's public key is not an Ed25519 key.".into());
-    };
-    let Some(signer_fingerprint) = fingerprint(public_key) else {
-        return invalid("The manifest's public key is not an Ed25519 key.".into());
-    };
-    if field(&manifest, "/signer/fingerprint") != signer_fingerprint.as_str() {
-        return invalid("The manifest's key fingerprint does not match its key.".into());
-    }
-    let Ok(signature) = <[u8; 64]>::try_from(signature.as_slice()) else {
-        return Verification::new(
-            Verdict::BadSignature,
-            "The signature file is not a signature.",
-        );
-    };
-    if key
-        .verify_strict(&bytes, &Signature::from_bytes(&signature))
-        .is_err()
-    {
-        return Verification::new(
-            Verdict::BadSignature,
-            "The signature does not match the manifest: the manifest was edited, or signed by \
-             another key than the one it names.",
-        );
-    }
-
-    // The signature holds: the manifest is as the signer wrote it. Only the
-    // one form the recorder writes is read, so every JSON reader (this one,
-    // the script's, `jq`) sees the same fields: no repeated keys, no spaces.
-    if canonical_json(&manifest) != bytes {
-        return invalid("The manifest is not in the canonical form the recorder writes.".into());
-    }
-    let mut result = Verification::new(Verdict::Valid, "");
-    result.public_key = Some(public_key.to_owned());
-    result.fingerprint = Some(signer_fingerprint);
-    let Some(listed) = field(&manifest, "/files")
+    let mut result = signed.verification();
+    let manifest = &signed.manifest;
+    let Some(listed) = field(manifest, "/files")
         .as_array()
         .filter(|files| !files.is_empty())
     else {
@@ -686,13 +951,25 @@ fn check_manifest(manifest_at: &Path, recorder: Option<&VerifyingKey>) -> Verifi
             state: "added",
         }));
     }
+    conclude(result, signed, recorder)
+}
+
+/// The verdict on `result`, whose files were all checked against `signed`:
+/// modified when one is not as signed, else valid when `recorder` signed
+/// it, else intact by another key.
+pub(crate) fn conclude(
+    mut result: Verification,
+    signed: Signed,
+    recorder: Option<&VerifyingKey>,
+) -> Verification {
+    let key = signed.key;
     let problems: Vec<String> = result
         .files
         .iter()
         .filter(|file| file.state != "ok")
         .map(|file| format!("{} {}", file.name, file.state))
         .collect();
-    result.manifest = Some(manifest);
+    result.manifest = Some(signed.manifest);
     if !problems.is_empty() {
         result.status = Verdict::Modified;
         result.detail = format!(
@@ -743,7 +1020,7 @@ pub fn command_line(config_path: impl FnOnce() -> PathBuf) -> Option<i32> {
     let expected_given = args.iter().any(|arg| arg == EXPECT_FLAG);
     let Some(path) = value_of(VERIFY_FLAG).filter(|_| expected.is_some() || !expected_given) else {
         eprintln!(
-            "usage: nw-backend {VERIFY_FLAG} <exported file or manifest> \
+            "usage: nw-backend {VERIFY_FLAG} <exported file, manifest, evidence pack folder or .zip> \
              [{EXPECT_FLAG} <fingerprint>] [--json]"
         );
         return Some(2);
@@ -795,7 +1072,12 @@ pub fn describe(result: &Verification) -> String {
     };
     let mut text = format!("{headline}: {}\n", result.detail);
     if let Some(path) = &result.manifest_path {
-        text.push_str(&format!("Manifest: {path}\n"));
+        let label = if result.container == Some("zip") {
+            "Archive"
+        } else {
+            "Manifest"
+        };
+        text.push_str(&format!("{label}: {path}\n"));
     }
     if let Some(fingerprint) = &result.fingerprint {
         text.push_str(&format!(
@@ -809,7 +1091,9 @@ pub fn describe(result: &Verification) -> String {
             grouped(fingerprint)
         ));
     }
-    if let Some(manifest) = &result.manifest {
+    if let Some(manifest) = result.manifest.as_ref().filter(|_| result.kind.is_some()) {
+        text.push_str(&describe_pack(manifest));
+    } else if let Some(manifest) = &result.manifest {
         let text_of = |value: &Value| value.as_str().unwrap_or("?").to_owned();
         text.push_str(&format!(
             "Camera: {} ({})\nRecorded: {} to {} (UTC)\nExported: {} (recorder clock) by {} {}\n",
@@ -828,8 +1112,50 @@ pub fn describe(result: &Verification) -> String {
         }
     }
     for file in &result.files {
-        text.push_str(&format!("  {:<8} {}\n", file.state, file.name));
+        // An evidence pack's unlisted file is an extra one.
+        let state = if file.state == "added" && result.kind.is_some() {
+            "extra"
+        } else {
+            file.state
+        };
+        text.push_str(&format!("  {state:<8} {}\n", file.name));
     }
+    text
+}
+
+/// What an evidence pack's manifest says, for people.
+fn describe_pack(manifest: &Value) -> String {
+    let text_of = |pointer: &str| field(manifest, pointer).as_str().unwrap_or("?").to_owned();
+    let title = field(manifest, "/incident/title")
+        .as_str()
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or("(no title)");
+    let mut text = format!(
+        "Evidence pack: {title}\nRange: {} to {} (UTC; recorder time zone {})\n",
+        text_of("/range/requested_start"),
+        text_of("/range/requested_end"),
+        text_of("/range/time_zone"),
+    );
+    let cameras: Vec<String> = field(manifest, "/cameras")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|camera| {
+            let name = camera["name"].as_str().unwrap_or("?");
+            let id = camera["id"].as_str().unwrap_or("?");
+            match camera["clip"].as_str() {
+                Some(_) => format!("{name} ({id})"),
+                None => format!("{name} ({id}, no clip)"),
+            }
+        })
+        .collect();
+    text.push_str(&format!("Cameras: {}\n", cameras.join(", ")));
+    text.push_str(&format!(
+        "Exported: {} (recorder clock) by {} {}\n",
+        text_of("/exported_at"),
+        text_of("/app/name"),
+        text_of("/app/version"),
+    ));
     text
 }
 

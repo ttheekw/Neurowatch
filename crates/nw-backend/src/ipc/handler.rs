@@ -1964,7 +1964,12 @@ fn name_watermark_user(method: &str, params: Option<&mut Value>, user: Option<&s
         return;
     };
     params.remove(crate::export::watermark::USER_PARAM);
-    if let Some(user) = user.filter(|_| matches!(method, "export.start" | "snapshot.capture")) {
+    if let Some(user) = user.filter(|_| {
+        matches!(
+            method,
+            "export.start" | "export.pack_start" | "snapshot.capture"
+        )
+    }) {
         params.insert(crate::export::watermark::USER_PARAM.to_owned(), json!(user));
     }
 }
@@ -3587,7 +3592,7 @@ mod tests {
         let mut forged = json!({"camera_id": "cam", (USER_PARAM): "someone else"});
         name_watermark_user("export.start", Some(&mut forged), None);
         assert_eq!(forged, json!({"camera_id": "cam"}), "accounts off: removed");
-        for method in ["export.start", "snapshot.capture"] {
+        for method in ["export.start", "export.pack_start", "snapshot.capture"] {
             let mut params = json!({"camera_id": "cam", (USER_PARAM): "someone else"});
             name_watermark_user(method, Some(&mut params), Some("alice"));
             assert_eq!(params[USER_PARAM], "alice", "{method}");

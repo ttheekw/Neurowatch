@@ -1,5 +1,8 @@
-"""What checking an exported clip found (``export.verify``,
-``crates/nw-backend/src/export/signing.rs``), in words. No Qt."""
+"""What checking an exported clip or evidence pack found (``export.verify``,
+``crates/nw-backend/src/export/signing.rs``), in words. No Qt.
+
+An evidence pack's answer has ``kind`` ``evidence_pack``; a file in the pack
+that its manifest does not list is reported as ``added`` and shown as extra."""
 
 from __future__ import annotations
 
@@ -14,21 +17,46 @@ UNSIGNED = "unsigned"
 BAD_SIGNATURE = "bad_signature"
 INVALID = "invalid"
 
-#: Shown in the file picker.
-FILE_FILTER = "Exported clips (*.mp4 *.manifest.json);;All files (*)"
+PACK_KIND = "evidence_pack"
+
+#: Shown in the file picker: a clip, a manifest, or an evidence pack's
+#: ``.zip`` (a pack folder: any file in it).
+FILE_FILTER = (
+    "Exports and evidence packs (*.mp4 *.manifest.json *.zip);;"
+    "Evidence packs (*.zip evidence-pack.manifest.json);;All files (*)"
+)
 
 
 def _files(result: dict[str, Any], states: tuple[str, ...]) -> list[str]:
     files = result.get("files")
     if not isinstance(files, list):
         return []
-    return [
-        f"{entry.get('name')} {entry.get('state')}"
-        if entry.get("state") != "ok"
-        else str(entry.get("name"))
-        for entry in files
-        if isinstance(entry, dict) and entry.get("state") in states
-    ]
+    pack = result.get("kind") == PACK_KIND
+    shown = []
+    for entry in files:
+        if not isinstance(entry, dict) or entry.get("state") not in states:
+            continue
+        state = entry.get("state")
+        if state == "ok":
+            shown.append(str(entry.get("name")))
+        else:
+            word = "extra" if pack and state == "added" else state
+            shown.append(f"{entry.get('name')} {word}")
+    return shown
+
+
+def _pack_valid_text(result: dict[str, Any], signer: str) -> str:
+    files = _files(result, ("ok",))
+    manifest = result.get("manifest")
+    title = ""
+    if isinstance(manifest, dict):
+        incident = manifest.get("incident")
+        if isinstance(incident, dict) and str(incident.get("title") or "").strip():
+            title = f" “{str(incident['title']).strip()}”"
+    return (
+        f"Valid evidence pack{title}: signed by this recorder (key fingerprint {signer}). "
+        f"All {len(files)} files are as they were exported."
+    )
 
 
 def verification_text(result: object) -> tuple[str, str]:
@@ -39,6 +67,9 @@ def verification_text(result: object) -> tuple[str, str]:
     status = result.get("status")
     detail = str(result.get("detail", "") or "")
     signer = grouped_fingerprint(str(result.get("fingerprint", "") or ""))
+    pack = result.get("kind") == PACK_KIND
+    if status == VALID and pack:
+        return (_pack_valid_text(result, signer), "success")
     if status == VALID:
         files = ", ".join(_files(result, ("ok",)))
         return (
@@ -52,7 +83,7 @@ def verification_text(result: object) -> tuple[str, str]:
         return (
             "Signed by a different recorder than this one "
             f"(key fingerprint {signer}{mine}). The files are as that key signed them: "
-            "check the fingerprint with whoever exported the clip.",
+            f"check the fingerprint with whoever exported the {'pack' if pack else 'clip'}.",
             "warning",
         )
     if status == MODIFIED:

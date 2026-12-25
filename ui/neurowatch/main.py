@@ -618,6 +618,7 @@ class MainWindow(QMainWindow):
 
         self._playback_view = PlaybackView(self._ipc, self._cameras)
         self._playback_view.export_requested.connect(self._export_event)
+        self._playback_view.pack_requested.connect(self._evidence_pack_for_event)
 
         endpoint = str(getattr(self._ipc, "endpoint", getattr(self._ipc, "_endpoint", "")))
         self._performance_page = PerformancePage(
@@ -634,6 +635,7 @@ class MainWindow(QMainWindow):
             lambda event: self._play_event(event.camera_id or "", event.start_ms)
         )
         self._events_view.export_requested.connect(self._export_event)
+        self._events_view.pack_requested.connect(self._evidence_pack_for_event)
         self._floor_plans_view = FloorPlansView(endpoint or None)
         self._floor_plans_view.camera_opened.connect(self._open_live_from_plan)
 
@@ -3046,6 +3048,33 @@ class MainWindow(QMainWindow):
         )
         try:
             dialog.load_event(event)
+            run_dialog(dialog)
+        finally:
+            dialog.shutdown()
+
+    def _evidence_pack_for_event(self, event: object) -> None:
+        """The evidence pack window for an event, review item or bookmark: its
+        camera and padded range, other cameras to add."""
+        from neurowatch.dialogs.evidence_pack_dialog import EvidencePackDialog
+        from neurowatch.models import evidence_pack
+        from neurowatch.models.event_clips import camera_padding
+
+        if not isinstance(event, Event) or event.camera_id is None:
+            return
+        camera = next((c for c in self._cameras if c.id == event.camera_id), None)
+        pre, post = camera_padding(camera)
+        preset = evidence_pack.prefill(
+            event, now_ms=int(time.time() * 1000), pre_sec=pre, post_sec=post
+        )
+        endpoint = str(getattr(self._ipc, "endpoint", ""))
+        dialog = EvidencePackDialog(
+            self._cameras,
+            endpoint,
+            self,
+            prefill=preset,
+            watermark_default=self._watermark_default(),
+        )
+        try:
             run_dialog(dialog)
         finally:
             dialog.shutdown()
