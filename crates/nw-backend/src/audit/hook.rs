@@ -82,6 +82,7 @@ const CONFIG_METHODS: &[&str] = &[
     "recording.use_location",
     "mqtt.set",
     "alerts.set",
+    "recording.proof.config.set",
     "plugins.set",
     "plugins.add",
     "plugins.approve",

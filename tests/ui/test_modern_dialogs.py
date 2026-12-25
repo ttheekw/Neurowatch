@@ -259,6 +259,7 @@ def test_title_bar_file_menu_is_themed_and_accessible(qtbot):
         "Import Config…",
         "Settings",
         "Alert Notifications…",
+        "Test My System…",
         "Users && Permissions…",  # "&&": a single "&" underlines the next letter
         "Audit Log…",
         "Diagnostics",
@@ -295,7 +296,13 @@ def test_window_buttons_paint_their_symbols_centred_not_font_glyphs(qtbot):
     qtbot.waitExposed(window)
     buttons = bar.findChildren(GlyphButton) + chrome.findChildren(GlyphButton)
     assert [b.glyph() for b in buttons] == [
-        "menu", "minimize", "maximize", "close", "minimize", "maximize", "close"
+        "menu",
+        "minimize",
+        "maximize",
+        "close",
+        "minimize",
+        "maximize",
+        "close",
     ]
     for button in buttons:
         assert button.text() == ""

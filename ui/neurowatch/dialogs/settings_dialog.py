@@ -218,6 +218,7 @@ TABS = {
     "startup": "Startup",
     "cloud": "Cloud",
     "home_assistant": "Home Assistant",
+    "proof": "Recording Proof",
     "debug": "Debug",
 }
 
@@ -237,8 +238,10 @@ class SettingsDialog(QDialog):
     """Settings pages (``TABS``), picked in a sidebar: General, Video Wall
     (with the live preview frame rates), Recording (with the storage
     calculator), Archive, Startup (what starts at sign-in and at boot,
-    fullscreen), Cloud (link to NeuroWatch Cloud) and Debug. Each page is a
-    column of titled cards (``widgets.form_parts.settings_card``).
+    fullscreen), Cloud (link to NeuroWatch Cloud), Home Assistant, Recording
+    Proof (the daily digest, and "Test my system…", which asks the window
+    through ``test_system_requested``) and Debug. Each page is a column of
+    titled cards (``widgets.form_parts.settings_card``).
 
     With ``ipc_endpoint`` the recording drive can be picked from the
     backend's drive scan (``storage.list``); the choice is applied on save
@@ -250,6 +253,9 @@ class SettingsDialog(QDialog):
     ``update_check_forced_off`` means NW_UPDATE_CHECK turned the check off,
     which shows the box unchecked and disabled.
     """
+
+    #: Recording Proof's "Test my system…": the window opens the check.
+    test_system_requested = Signal()
 
     def __init__(
         self,
@@ -265,6 +271,7 @@ class SettingsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Settings")
+        self._proof_panel: QWidget | None = None
         screen = screen_of(parent)
         available = screen.availableGeometry() if screen is not None else None
         minimum = _MIN_WIDTH
@@ -603,6 +610,7 @@ class SettingsDialog(QDialog):
         self._build_startup(startup or StartupPrefs(), startup_note)
         self._build_cloud()
         self._build_home_assistant()
+        self._build_proof()
         for page_layout in self._pages.values():
             page_layout.addStretch(1)
         # Fields keep their own width; only text and folder fields stretch.
@@ -1080,6 +1088,16 @@ class SettingsDialog(QDialog):
             set_label_role(hint, "hint")
             self._pages["home_assistant"].addWidget(hint)
 
+    def _build_proof(self) -> None:
+        """The daily proof panel is made when the tab is first shown (it asks
+        the recorder for ``recording.proof.config.get``); without a recorder,
+        a hint."""
+        if self._endpoint is None:
+            hint = QLabel("Connect to the recorder to set up the daily recording proof.")
+            hint.setWordWrap(True)
+            set_label_role(hint, "hint")
+            self._pages["proof"].addWidget(hint)
+
     def current_page(self) -> str:
         """The key (``TABS``) of the page shown."""
         return list(TABS)[self._stack.currentIndex()]
@@ -1097,6 +1115,18 @@ class SettingsDialog(QDialog):
 
             self._mqtt_panel = MqttPanel(endpoint=self._endpoint)
             self._pages["home_assistant"].insertWidget(1, self._mqtt_panel)  # under the title
+            return
+        if (
+            list(TABS)[index] == "proof"
+            and self._proof_panel is None
+            and self._endpoint is not None
+        ):
+            from neurowatch.widgets.daily_proof_panel import DailyProofPanel
+
+            panel = DailyProofPanel(endpoint=self._endpoint)
+            panel.test_system_requested.connect(self.test_system_requested.emit)
+            self._proof_panel = panel
+            self._pages["proof"].insertWidget(1, panel)  # under the page's title
             return
         if list(TABS)[index] != "cloud" or self._cloud_panel is not None:
             return

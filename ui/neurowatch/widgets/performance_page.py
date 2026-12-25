@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QScrollArea,
     QSizePolicy,
     QVBoxLayout,
@@ -190,6 +191,8 @@ class PerformancePage(QWidget):
     # Emitted on the main thread after each refresh reply (snapshot or error)
     # has been rendered into the page.
     snapshot_rendered = Signal()
+    # "Test My System…": check that every camera recorded (the window opens it).
+    test_system_requested = Signal()
 
     def __init__(
         self,
@@ -291,9 +294,18 @@ class PerformancePage(QWidget):
         root.setContentsMargins(24, 24, 24, 24)
         root.setSpacing(16)
 
+        header = QHBoxLayout()
         title = QLabel("System Performance")
         title.setStyleSheet("font-size: 18px; font-weight: bold; color: #c8c8dc;")
-        root.addWidget(title)
+        header.addWidget(title)
+        header.addStretch(1)
+        self.test_system_button = QPushButton("Test My System…")
+        self.test_system_button.setToolTip(
+            "Check that every camera recorded, the drive is healthy and alerts get through."
+        )
+        self.test_system_button.clicked.connect(self.test_system_requested.emit)
+        header.addWidget(self.test_system_button)
+        root.addLayout(header)
 
         self._bottleneck_container = self._section_frame()
         b_layout = QVBoxLayout(self._bottleneck_container)

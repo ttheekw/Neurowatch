@@ -147,6 +147,9 @@ pub struct AppState {
     pub backup: Arc<crate::cloud::backup::BackupStatus>,
     /// Which physical camera is behind each configured one (`camera_identity`).
     pub identities: Arc<crate::camera_identity::CameraIdentities>,
+    /// The recording proof's on-demand check and latest results
+    /// (`recording::proof`).
+    pub proof: Arc<crate::recording::proof::ProofService>,
 }
 
 impl AppState {
@@ -244,6 +247,7 @@ impl AppState {
             snapshots,
             backup: Arc::default(),
             identities: Arc::default(),
+            proof: Arc::default(),
         };
         state.sync_pool();
         state

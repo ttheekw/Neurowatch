@@ -782,7 +782,7 @@ fn without_url(error: &reqwest::Error) -> String {
     }
 }
 
-fn parse_device_time(reply: &str) -> Option<time::OffsetDateTime> {
+pub(crate) fn parse_device_time(reply: &str) -> Option<time::OffsetDateTime> {
     let doc = roxmltree::Document::parse(reply).ok()?;
     let utc = doc
         .descendants()

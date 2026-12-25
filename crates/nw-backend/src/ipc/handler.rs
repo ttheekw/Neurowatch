@@ -48,6 +48,7 @@ pub struct RpcHandler {
     accounts: super::accounts_handler::AccountsHandler,
     audit: super::audit_handler::AuditHandler,
     floor_plans: super::floor_plans_handler::FloorPlansHandler,
+    proof: super::proof_handler::ProofHandler,
     events: EventsHandler,
     viewer: ViewerHandler,
     viewer_manager: Arc<ViewerManager>,
@@ -281,6 +282,7 @@ impl RpcHandler {
         let accounts = super::accounts_handler::AccountsHandler::new(Arc::clone(&state));
         let audit = super::audit_handler::AuditHandler::new(Arc::clone(&state));
         let floor_plans = super::floor_plans_handler::FloorPlansHandler::new(Arc::clone(&state));
+        let proof = super::proof_handler::ProofHandler::new(Arc::clone(&state));
         let events = EventsHandler::new(Arc::clone(&state));
         let viewer = ViewerHandler::new(Arc::clone(&state), Arc::clone(&viewer_manager));
         Self {
@@ -295,6 +297,7 @@ impl RpcHandler {
             accounts,
             audit,
             floor_plans,
+            proof,
             events,
             viewer,
             viewer_manager,
@@ -419,6 +422,7 @@ impl RpcHandler {
                 }
                 .await
             }
+            m if m.starts_with("recording.proof.") => self.proof.dispatch(m, params).await,
             m if m.starts_with("recording.") => self.recording.dispatch(m, params).await,
             m if m.starts_with("storage.") => self.storage.dispatch(m, params).await,
             m if m.starts_with("playback.") => self.playback.dispatch(m, params).await,

@@ -254,6 +254,50 @@ pub fn date_stamp(at: OffsetDateTime) -> String {
     stamp(local(at))
 }
 
+/// The instant the recorder's local calendar day `date` starts: its local
+/// midnight, or where a DST change skips midnight, the first local minute
+/// the day has. `None` when the zone cannot be read. Read through the same
+/// zone as every other local time (the setting, else the system zone).
+pub fn start_of_day(date: time::Date) -> Option<OffsetDateTime> {
+    start_of_day_with(date, offset_at)
+}
+
+/// [`start_of_day`] with the offset read by `offset`.
+fn start_of_day_with(
+    date: time::Date,
+    offset: impl Fn(OffsetDateTime) -> Option<UtcOffset>,
+) -> Option<OffsetDateTime> {
+    let local_date = |at: OffsetDateTime| offset(at).map(|o| at.to_offset(o).date());
+    // Midnight read as if it were UTC, then moved by the zone's offset; a
+    // second pass settles an offset that differs on the two sides of it.
+    let naive = date.midnight().assume_utc();
+    let shift = |at: OffsetDateTime| -> Option<OffsetDateTime> {
+        Some(naive - time::Duration::seconds(i64::from(offset(at)?.whole_seconds())))
+    };
+    let first = shift(naive)?;
+    let second = shift(first)?;
+    let mut start = [first, second]
+        .into_iter()
+        .filter(|at| local_date(*at) == Some(date))
+        .min()
+        // Midnight skipped and both guesses landed the evening before: the
+        // day starts an hour (at most two) later.
+        .or_else(|| {
+            (1..=120)
+                .map(|minutes| first.max(second) + time::Duration::minutes(minutes))
+                .find(|at| local_date(*at) == Some(date))
+        })?;
+    // A repeated hour at midnight: the day started at its first occurrence.
+    for _ in 0..120 {
+        let earlier = start - time::Duration::minutes(1);
+        if local_date(earlier) != Some(date) {
+            break;
+        }
+        start = earlier;
+    }
+    Some(start)
+}
+
 fn stamp(local: OffsetDateTime) -> String {
     format!(
         "{:04}-{:02}-{:02}",
@@ -951,5 +995,76 @@ mod tests {
         assert_eq!(at(5, 30), "+0530");
         assert_eq!(at(-3, -30), "-0330");
         assert_eq!(at(0, 0), "+00");
+    }
+
+    /// Where a local day starts, through DST changes at 02:00 and at
+    /// midnight itself, in zones an hour and half an hour apart from UTC.
+    #[test]
+    fn a_local_day_starts_at_its_first_local_minute() {
+        let date = |y: i32, m: u8, d: u8| {
+            time::Date::from_calendar_date(y, time::Month::try_from(m).expect("month"), d)
+                .expect("date")
+        };
+        let new_york = zone("America/New_York");
+        let start_in = |zone: &Zone, day: time::Date| {
+            start_of_day_with(day, |at| offset_in(zone, at)).expect("a start")
+        };
+        // The days DST starts and ends (at 02:00) still start at midnight.
+        assert_eq!(
+            start_in(&new_york, date(2026, 3, 8)),
+            utc("2026-03-08T05:00:00Z")
+        );
+        assert_eq!(
+            start_in(&new_york, date(2026, 3, 9)),
+            utc("2026-03-09T04:00:00Z")
+        );
+        assert_eq!(
+            start_in(&new_york, date(2026, 11, 1)),
+            utc("2026-11-01T04:00:00Z")
+        );
+        assert_eq!(
+            start_in(&new_york, date(2026, 11, 2)),
+            utc("2026-11-02T05:00:00Z")
+        );
+        assert_eq!(
+            start_in(&zone("Asia/Tokyo"), date(2026, 12, 24)),
+            utc("2026-12-23T15:00:00Z")
+        );
+        // Every day of a year: its start is in it, the minute before is not.
+        for name in [
+            "America/Santiago",
+            "Australia/Lord_Howe",
+            "Europe/London",
+            "Asia/Tokyo",
+        ] {
+            let zone = zone(name);
+            let local_date =
+                |at: OffsetDateTime| at.to_offset(offset_in(&zone, at).expect("offset")).date();
+            let mut day = date(2026, 1, 1);
+            while day.year() == 2026 {
+                let start = start_in(&zone, day);
+                assert_eq!(local_date(start), day, "{name} {day}");
+                assert_eq!(
+                    local_date(start - time::Duration::minutes(1)),
+                    day.previous_day().expect("a day"),
+                    "{name} {day}"
+                );
+                day = day.next_day().expect("a day");
+            }
+        }
+        // Midnight skipped (00:00 jumps to 01:00): the day starts at 01:00.
+        let jump = utc("2026-09-06T03:00:00Z");
+        let skipped =
+            |at: OffsetDateTime| UtcOffset::from_hms(if at < jump { -3 } else { -2 }, 0, 0).ok();
+        assert_eq!(start_of_day_with(date(2026, 9, 6), skipped), Some(jump));
+        // Midnight repeated (01:00 goes back to 00:00): the first midnight.
+        let back = utc("2026-04-05T03:00:00Z");
+        let repeated =
+            |at: OffsetDateTime| UtcOffset::from_hms(if at < back { -2 } else { -3 }, 0, 0).ok();
+        assert_eq!(
+            start_of_day_with(date(2026, 4, 5), repeated),
+            Some(utc("2026-04-05T02:00:00Z"))
+        );
+        assert_eq!(start_of_day_with(date(2026, 4, 5), |_| None), None);
     }
 }

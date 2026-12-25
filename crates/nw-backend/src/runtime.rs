@@ -299,6 +299,12 @@ async fn run() -> anyhow::Result<()> {
             shutdown_tx.subscribe(),
         ));
     }
+    // The daily recording proof digest, when turned on: read-only checks
+    // on a low-priority task that never holds up recording or live view.
+    tokio::spawn(crate::recording::proof::daily::run(
+        Arc::clone(&state),
+        shutdown_tx.subscribe(),
+    ));
     // Older recordings move to the archive tier, when one is configured.
     tokio::spawn(crate::recording::archive::run(
         Arc::clone(&state),

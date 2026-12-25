@@ -70,6 +70,13 @@ pub struct AppConfig {
         skip_serializing_if = "crate::plugin_host::PluginsConfig::is_empty"
     )]
     pub plugins: crate::plugin_host::PluginsConfig,
+    /// The daily recording proof digest (`crate::recording::proof`); off
+    /// until turned on, and left out of the file while at its defaults.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::recording::proof::DailyProofConfig::is_default"
+    )]
+    pub daily_proof: crate::recording::proof::DailyProofConfig,
 }
 
 #[cfg(test)]
@@ -1069,6 +1076,7 @@ impl Default for AppConfig {
             monitors: MonitorsConfig::default(),
             desktop: DesktopConfig::default(),
             plugins: crate::plugin_host::PluginsConfig::default(),
+            daily_proof: crate::recording::proof::DailyProofConfig::default(),
         }
     }
 }

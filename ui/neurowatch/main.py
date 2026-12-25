@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from shiboken6 import Shiboken
 
 from neurowatch import build_info, windows_icon
 from neurowatch.app_launch import (
@@ -404,6 +405,8 @@ class MainWindow(QMainWindow):
         self._ptz_dialogs: dict[str, Any] = {}
         self._talk_dialogs: dict[str, Any] = {}
         self._settings_worker: _SettingsSaveWorker | None = None
+        # The open "Test My System" window, if any (one at a time).
+        self._test_system_dialog: QDialog | None = None
         self._startup_worker: _StartupApplyWorker | None = None
         # One camera.set_positions save at a time; a later edit re-saves.
         self._positions_worker: _IpcCallWorker | None = None
@@ -547,6 +550,7 @@ class MainWindow(QMainWindow):
         self._title_bar.import_config_requested.connect(self._on_import_config)
         self._title_bar.settings_requested.connect(self._open_settings)
         self._title_bar.alerts_requested.connect(self._open_alerts)
+        self._title_bar.test_system_requested.connect(lambda: self._open_test_system())
         self._title_bar.users_requested.connect(self._open_users)
         self._title_bar.audit_log_requested.connect(self._open_audit_log)
         self._title_bar.change_password_requested.connect(self._change_password)
@@ -624,6 +628,8 @@ class MainWindow(QMainWindow):
             client_factory=lambda: SyncIpcClient(endpoint=endpoint),
             refresh_interval_ms=2000,
         )
+        self._performance_page.test_system_requested.connect(lambda: self._open_test_system())
+        self._performance_page.test_system_button.setVisible(may("admin"))
 
         self._events_view = EventsView(endpoint or None, self._cameras)
         self._events_view.play_requested.connect(self._play_event)
@@ -1078,6 +1084,47 @@ class MainWindow(QMainWindow):
         dialog = AlertsDialog(self._ipc_endpoint(), cameras, self)
         run_dialog(dialog)
 
+    def _open_test_system(self, owner: QWidget | None = None) -> None:
+        """Test My System: a window beside the main one (inside ``owner``, a
+        dialog open over it, such as Settings), which checks the recorder in
+        the background; Preview opens a camera's footage in Playback."""
+        from neurowatch.dialogs.test_system_dialog import TestSystemDialog
+
+        parent = owner or self
+        current = self._test_system_dialog
+        if current is not None and Shiboken.isValid(current):
+            if current.parentWidget() is parent:
+                current.raise_()
+                current.activateWindow()
+                return
+            current.close()
+        dialog = TestSystemDialog(self._ipc_endpoint() or None, parent)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.preview_requested.connect(
+            lambda camera_id, ts_ms, d=dialog: self._preview_from_test(d, camera_id, ts_ms)
+        )
+        self._test_system_dialog = dialog
+        dialog.show()
+
+    def _preview_from_test(self, dialog: QDialog, camera_id: str, ts_ms: int) -> None:
+        """Preview in Test My System. Over Settings, Settings closes first (the
+        main window is behind it), and the report stays open on its own."""
+        owner = dialog.parentWidget()
+        if isinstance(owner, QDialog) and owner.isModal():
+            if not ask(
+                dialog,
+                "Open in Playback",
+                "Settings closes to show the recording; changes in Settings that were not "
+                "saved are discarded.",
+                yes_text="Open Playback",
+                no_text="Stay Here",
+            ):
+                return
+            dialog.setParent(self, dialog.windowFlags())
+            owner.reject()
+            dialog.show()
+        self._play_event(camera_id, ts_ms)
+
     def _open_users(self) -> None:
         from neurowatch.dialogs.sign_in import refresh_user
         from neurowatch.dialogs.users_dialog import UsersDialog
@@ -1132,6 +1179,7 @@ class MainWindow(QMainWindow):
         self._title_bar.apply_role()
         self._toolbar.apply_role()
         self._layouts_menu.apply_role()
+        self._performance_page.test_system_button.setVisible(may("admin"))
         self._compact_bar.set_layouts_visible(may("operator"))
         self._load_from_backend()
 
@@ -2929,6 +2977,7 @@ class MainWindow(QMainWindow):
             update_check=self._update_checker.enabled,
             update_check_forced_off=update_check_forced_off(),
         )
+        dlg.test_system_requested.connect(lambda: self._open_test_system(dlg))
         if run_dialog(dlg) == SettingsDialog.DialogCode.Accepted:
             wanted = dlg.startup_prefs()
             if wanted is not None and wanted != startup:

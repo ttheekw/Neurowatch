@@ -395,6 +395,33 @@ fn now_ms() -> i64 {
     crate::events::now_ms()
 }
 
+/// The rule name a notice that is about no event goes out under
+/// ([`AlertService::send_notice`]).
+pub const NOTICE_RULE: &str = "Daily recording proof";
+
+/// The event of an alert that is about no event of its own (a test, a
+/// notice): the recorder, now.
+fn system_event() -> EventRecord {
+    EventRecord {
+        id: 0,
+        camera_id: None,
+        kind: EventKind::BackendStarted,
+        source: nw_core::event::EventSource::System,
+        start_ms: now_ms(),
+        end_ms: Some(now_ms()),
+        topic: None,
+        score: None,
+        zones: Vec::new(),
+        bbox: None,
+        thumbnail: None,
+        detail: None,
+        acknowledged: false,
+        kept: false,
+        detection: false,
+        legacy: false,
+    }
+}
+
 impl AlertService {
     async fn send_http(
         &self,
@@ -662,24 +689,7 @@ impl AlertService {
         site: &str,
         headless: bool,
     ) -> Result<(), String> {
-        let event = EventRecord {
-            id: 0,
-            camera_id: None,
-            kind: EventKind::BackendStarted,
-            source: nw_core::event::EventSource::System,
-            start_ms: now_ms(),
-            end_ms: Some(now_ms()),
-            topic: None,
-            score: None,
-            zones: Vec::new(),
-            bbox: None,
-            thumbnail: None,
-            detail: None,
-            acknowledged: false,
-            kept: false,
-            detection: false,
-            legacy: false,
-        };
+        let event = system_event();
         let alert = Alert {
             title: format!("Test alert · {site}"),
             message: format!(
@@ -695,18 +705,75 @@ impl AlertService {
             clip_path: None,
             together: Vec::new(),
         };
-        let result = match &channel.target {
+        let result = self.send_now(channel, &alert, headless).await;
+        self.record(Self::delivery(channel, &alert, result.clone()));
+        result
+    }
+
+    /// `alert` to `channel` at once, outside the queue (a test, a notice).
+    async fn send_now(
+        &self,
+        channel: &AlertChannel,
+        alert: &Alert,
+        headless: bool,
+    ) -> Result<(), String> {
+        match &channel.target {
             ChannelTarget::Desktop if headless => {
                 Err("this recorder runs without a desktop".to_owned())
             }
             ChannelTarget::Desktop => {
-                self.push_desktop(&alert);
+                self.push_desktop(alert);
                 Ok(())
             }
-            target => self.send_http(target, &alert, None).await,
+            target => self.send_http(target, alert, None).await,
+        }
+    }
+
+    /// Send a message that is about no event (the daily recording proof,
+    /// `recording::proof`) to every one of `channels` now, side by side, and
+    /// say how each went; each delivery is listed in `alerts.history`, under
+    /// the rule name [`NOTICE_RULE`]. Without a channel it goes to this
+    /// computer's desktop, when a desktop runs.
+    pub async fn send_notice(
+        &self,
+        channels: &[AlertChannel],
+        title: &str,
+        message: &str,
+        headless: bool,
+        test: bool,
+    ) -> Vec<Delivery> {
+        let alert = Alert {
+            title: title.to_owned(),
+            message: message.to_owned(),
+            event: system_event(),
+            camera_name: None,
+            rule_name: Some(NOTICE_RULE.to_owned()),
+            test,
+            cameras: Vec::new(),
+            clip_path: None,
+            together: Vec::new(),
         };
-        self.record(Self::delivery(channel, &alert, result.clone()));
-        result
+        let mut targets = channels.to_vec();
+        if targets.is_empty() && !headless {
+            targets.push(AlertChannel {
+                id: "desktop".into(),
+                name: "This computer".into(),
+                enabled: true,
+                attach_picture: false,
+                attach_clip: false,
+                target: ChannelTarget::Desktop,
+            });
+        }
+        let sends = targets.iter().map(|channel| {
+            let alert = &alert;
+            async move {
+                let result = self.send_now(channel, alert, headless).await;
+                let delivery = Self::delivery(channel, alert, result);
+                self.record(delivery.clone());
+                delivery
+            }
+        });
+        futures_util::future::join_all(sends).await
     }
 
     /// Follow the hub until shutdown: route new events, deliver queued alerts.
@@ -1391,6 +1458,45 @@ mod tests {
         assert!(!service.within_rate("phone", now));
         assert!(service.within_rate("other", now));
         assert!(service.within_rate("phone", now + Duration::from_secs(60)));
+    }
+
+    /// The daily recording proof's digest: every channel at once, each
+    /// listed; this computer's desktop when there is no channel.
+    #[tokio::test]
+    async fn a_notice_goes_to_every_channel_and_is_listed() {
+        let service = AlertService::default();
+        let channels: Vec<AlertChannel> = serde_json::from_value(json!([
+            {"id": "desk", "name": "Desk", "kind": "desktop"},
+            {"id": "hook", "name": "Hook", "kind": "webhook", "url": "http://127.0.0.1:9/hook"}
+        ]))
+        .unwrap();
+        let sent = service
+            .send_notice(
+                &channels,
+                "Recording proof · Site",
+                "All 2 cameras recorded fully yesterday.",
+                false,
+                false,
+            )
+            .await;
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].ok && sent[0].channel_id == "desk");
+        assert!(!sent[1].ok && sent[1].channel_id == "hook");
+        assert!(sent
+            .iter()
+            .all(|d| d.rule.as_deref() == Some(NOTICE_RULE) && !d.test));
+        let (_, shown) = service.desktop_since(Some(0));
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].message, "All 2 cameras recorded fully yesterday.");
+        assert_eq!(service.history(10).len(), 2);
+        // No channel: the desktop, when there is one.
+        let alone = service.send_notice(&[], "T", "M", false, true).await;
+        assert_eq!(alone.len(), 1);
+        assert!(alone[0].ok && alone[0].test && alone[0].kind == "desktop");
+        assert!(service
+            .send_notice(&[], "T", "M", true, false)
+            .await
+            .is_empty());
     }
 
     #[tokio::test]

@@ -478,3 +478,52 @@ async fn security_floor_plans_are_changed_by_admins_and_shown_per_camera() {
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_file(path);
 }
+
+#[tokio::test]
+async fn recording_proof_methods_are_admin_only() {
+    let (state, handler, path) = security_handler("recording-proof-admin-only");
+    let admin = security_login(&handler, "admin").await;
+    let methods = [
+        ("recording.proof.config.get", json!({})),
+        ("recording.proof.config.set", json!({"enabled": true})),
+        ("recording.proof.start", json!({"check_clocks": false})),
+        ("recording.proof.status", json!({})),
+        ("recording.proof.cancel", json!({})),
+        ("recording.proof.last_report", json!({})),
+        ("recording.proof.send_digest", json!({})),
+    ];
+    for (user, role) in [("viewer", "viewer"), ("all", "viewer"), ("operator", "operator")] {
+        let token = security_login(&handler, user).await;
+        for (method, params) in &methods {
+            let denied = security_call(&handler, &token, method, params.clone()).await;
+            assert_eq!(denied["error"]["code"], NOT_ALLOWED, "{method}: {denied}");
+            assert_eq!(
+                denied["error"]["message"],
+                format!("Your account ({role}) may not do this")
+            );
+        }
+    }
+    assert!(!state.read().await.config.daily_proof.enabled, "refused changes nothing");
+    let read = security_call(&handler, &admin, "recording.proof.config.get", json!({})).await;
+    assert_eq!(read["result"]["config"]["send_time"], "08:00", "{read}");
+    let saved = security_call(
+        &handler,
+        &admin,
+        "recording.proof.config.set",
+        json!({"enabled": true}),
+    )
+    .await;
+    assert_eq!(saved["result"]["config"]["enabled"], true, "{saved}");
+    let started = security_call(
+        &handler,
+        &admin,
+        "recording.proof.start",
+        json!({"check_clocks": false, "verify_playback": false}),
+    )
+    .await;
+    assert!(started["result"]["job_id"].is_u64(), "{started}");
+    let status = security_call(&handler, &admin, "recording.proof.status", json!({})).await;
+    assert!(status["result"]["job"].is_object(), "{status}");
+    state.write().await.stop_all();
+    let _ = std::fs::remove_file(&path);
+}

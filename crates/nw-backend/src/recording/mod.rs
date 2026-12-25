@@ -10,6 +10,7 @@ pub mod mkv_timing;
 pub mod policy;
 pub mod pool;
 pub mod progress;
+pub mod proof;
 pub mod quota;
 pub mod retention;
 pub mod segment_tracker;
