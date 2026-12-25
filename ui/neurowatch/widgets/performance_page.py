@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from neurowatch.models.restream import RestreamStatus, clients_text
 from neurowatch.models.video_decoder import acceleration_notice, h265_notice
 from neurowatch.theme import (
     active_colors,
@@ -109,13 +110,19 @@ _ACCEL_PRESENTATION = {
 }
 
 
+_RESTREAM_UNKNOWN = "Not reported by this recorder."
+#: Camera streams with players listed by name; the rest are counted.
+_RESTREAM_CAMERAS = 12
+
+
 # ---------------------------------------------------------------------------
 # Worker
 # ---------------------------------------------------------------------------
 
 
 class _StatsWorker(Worker):
-    """Runs one ``stats.get_performance`` call and emits the result."""
+    """Runs one ``stats.get_performance`` call (and ``restream.status``) and
+    emits the result."""
 
     snapshot_ready = Signal(object)  # dict OR Exception
 
@@ -127,6 +134,12 @@ class _StatsWorker(Worker):
         try:
             client = self._factory()
             result = client.call("stats.get_performance")
+            if isinstance(result, dict):
+                try:
+                    result = {**result, "restream": client.call("restream.status")}
+                except Exception as error:
+                    # An older recorder: the rest of the page does not need it.
+                    logger.debug("No restreaming status: %s", error)
             self.snapshot_ready.emit(result)
         except Exception as e:
             self.snapshot_ready.emit(e)
@@ -188,6 +201,38 @@ def _bottleneck_sentence(kind: str, severity: str, explanation: str) -> str:
     name = _BOTTLENECK_NAMES.get(kind.lower(), kind.upper())
     text = f"{name} · {severity.capitalize()}"
     return f"{text} — {explanation}" if explanation else text
+
+
+def restream_lines(status: RestreamStatus, names: dict[str, str]) -> list[tuple[str, str, str]]:
+    """(name, players, what NeuroWatch does for it) of every address watched
+    now: the combined views, then the cameras with most players first."""
+    lines: list[tuple[str, str, str]] = []
+    for view in status.running_views:
+        work = f"encodes it with {view.encoder}" if view.encoder else "is starting it"
+        lines.append(
+            (
+                view.name or view.path,
+                clients_text(view.clients),
+                f"NeuroWatch draws the cameras into one picture and {work}, once for all players",
+            )
+        )
+    cameras = sorted(
+        (s for s in status.streams if s.kind == "camera" and s.clients > 0),
+        key=lambda s: (-s.clients, s.path),
+    )
+    for camera in cameras[:_RESTREAM_CAMERAS]:
+        name = names.get(camera.camera_id or "", camera.name) or camera.path
+        lines.append(
+            (
+                name + (" (sub stream)" if camera.path.endswith("/sub") else ""),
+                clients_text(camera.clients),
+                "Passed on as the camera sends it: no decoding, no encoding",
+            )
+        )
+    left = len(cameras) - _RESTREAM_CAMERAS
+    if left > 0:
+        lines.append((f"{left} more", "", "Camera streams with players"))
+    return lines
 
 
 class PerformancePage(QWidget):
@@ -265,6 +310,7 @@ class PerformancePage(QWidget):
             self._gpu_container,
             self._ipc_grid_container,
             self._cameras_container,
+            self._restream_container,
             self._analytics_container,
             self._bottleneck_container,
         ):
@@ -452,6 +498,22 @@ class PerformancePage(QWidget):
         cameras_layout.addWidget(note)
         body_layout.addWidget(self._cameras_container)
 
+        self._restream_container = self._labeled_section("Restreaming")
+        restream_layout = self._restream_container.layout()
+        assert restream_layout is not None
+        self._restream_label = QLabel(_RESTREAM_UNKNOWN)
+        self._restream_label.setWordWrap(True)
+        restream_layout.addWidget(self._restream_label)
+        restream_rows = QWidget()
+        self._restream_grid = QGridLayout(restream_rows)
+        self._restream_grid.setContentsMargins(0, 0, 0, 0)
+        self._restream_grid.setHorizontalSpacing(16)
+        self._restream_grid.setVerticalSpacing(5)
+        self._restream_grid.setColumnStretch(2, 1)
+        self._restream_rows: list[tuple[QLabel, QLabel, QLabel]] = []
+        restream_layout.addWidget(restream_rows)
+        body_layout.addWidget(self._restream_container)
+
         self._analytics_container = self._labeled_section("Analytics plugins")
         self._analytics_label = QLabel(
             "Analytics run in separate processes. "
@@ -631,6 +693,10 @@ class PerformancePage(QWidget):
             self._gpu_reason_label.setText(reason)
             set_status_tone(self._gpu_reason_label, "warning")
 
+        raw = snap.get("restream")
+        restream = RestreamStatus.from_json(raw) if isinstance(raw, dict) else None
+        self._render_restream(restream)
+
         # Cameras
         self._camera_diagnostics.update_snapshot(
             snap.get("cameras") or [],
@@ -638,6 +704,7 @@ class PerformancePage(QWidget):
             self._names,
             plugin_consumers=snap.get("plugin_stream_consumers"),
             decoder=(snap.get("video_acceleration") or {}).get("label"),
+            restream=restream,
         )
 
         # Bottleneck
@@ -651,6 +718,31 @@ class PerformancePage(QWidget):
 
         captured = str(snap.get("captured_at_utc", "—"))
         self._captured_label.setText(f"Last capture: {captured}")
+
+    def _render_restream(self, status: RestreamStatus | None) -> None:
+        """The server's state, then what each watched address costs."""
+        if status is None:
+            self._restream_label.setText(_RESTREAM_UNKNOWN)
+            set_status_tone(self._restream_label, "muted")
+            lines: list[tuple[str, str, str]] = []
+        else:
+            off = status.state == "off"
+            self._restream_label.setText("Off." if off else status.text)
+            set_status_tone(self._restream_label, status.tone)
+            lines = restream_lines(status, self._names)
+        while len(self._restream_rows) < len(lines):
+            row = (QLabel(), QLabel(), QLabel())
+            for column, label in enumerate(row):
+                label.setTextFormat(Qt.TextFormat.PlainText)
+                self._restream_grid.addWidget(label, len(self._restream_rows), column)
+            row[2].setWordWrap(True)
+            set_label_role(row[2], "hint")
+            self._restream_rows.append(row)
+        for index, row in enumerate(self._restream_rows):
+            texts = lines[index] if index < len(lines) else ("", "", "")
+            for label, text in zip(row, texts, strict=True):
+                label.setText(text)
+                label.setVisible(index < len(lines))
 
     def _render_acceleration(self, acceleration: object) -> None:
         info = acceleration if isinstance(acceleration, dict) else {}

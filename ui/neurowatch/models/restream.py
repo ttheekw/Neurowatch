@@ -403,6 +403,22 @@ class RestreamStatus:
             streams=tuple(streams),
         )
 
+    @property
+    def running_views(self) -> tuple[StreamStatus, ...]:
+        """The composite views being made now."""
+        return tuple(s for s in self.streams if s.kind == "view" and (s.encoder or s.clients > 0))
+
+    def camera_players(self, camera_id: str, stream: str) -> int:
+        """Players of a camera's own address; ``stream``: ``main``, ``sub`` or
+        ``main+sub`` (one connection serving both)."""
+        return sum(
+            s.clients
+            for s in self.streams
+            if s.kind == "camera"
+            and s.camera_id == camera_id
+            and ("sub" if s.path.endswith("/sub") else "main") in stream.split("+")
+        )
+
     def clients_for(self, path: str) -> int:
         """Players of the address with ``path`` now (0 when none is listed)."""
         return sum(stream.clients for stream in self.streams if stream.path == path)

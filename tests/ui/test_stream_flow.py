@@ -215,3 +215,21 @@ def test_a_borrowed_decoder_is_named_with_its_hardware():
     # A decoder box without the recorder's label takes the hardware from the plugin's row.
     root = _flow({"roles": {"plugin": 1}, "always_decoded": True}, [plugin])
     assert root.children[0].children[0].detail == "VA-API"
+
+
+def test_a_restreamed_stream_is_in_use_and_passed_on_as_it_is():
+    row = {"roles": {}, "restreamed": True, "state": "idle"}
+    root = _flow(row, restream_players=2)
+    assert root.title.endswith("Connected"), "never 'Waiting to disconnect' while it is watched"
+    [box] = root.children[0].children
+    assert (box.kind, box.title) == ("consumer", "Restreaming")
+    assert box.detail == "2 clients · as the camera sends it"
+
+
+def test_a_stream_decoded_for_a_combined_view_shows_the_decoder():
+    row = {"roles": {"recording": 1}, "restreamed": True}
+    root = _flow(row, restream_players=0, restream_views=("Stitched View",))
+    recording, decoder = root.children[0].children
+    assert recording.title == "Recording"
+    assert decoder.kind == "decoder" and "restreamed view" in decoder.title
+    assert [child.title for child in decoder.children] == ["Stitched View"]

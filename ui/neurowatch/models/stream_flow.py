@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from neurowatch.models.plugin_decoding import parse_plugin_decoder, parse_shared_source
+from neurowatch.models.restream import clients_text
 from neurowatch.models.transcode import WHY, parse_transcode
 
 CODECS = {"h264": "H.264", "h265": "H.265"}
@@ -65,6 +66,13 @@ def codec_text(codec: object) -> str | None:
     return CODECS.get(codec, codec.upper())
 
 
+def stream_state(row: dict[str, Any]) -> str:
+    """The connection's state. The recorder calls a stream idle that has none
+    of the counted roles; one that is restreamed is in use."""
+    state = str(row.get("state", "unavailable"))
+    return "streaming" if state == "idle" and row.get("restreamed") is True else state
+
+
 def _times(count: int) -> str:
     return f" ×{count}" if count > 1 else ""
 
@@ -113,6 +121,8 @@ def stream_flow(
     desktop_decoder: str | None = None,
     desktop_fps: object = None,
     shared_elsewhere: str | None = None,
+    restream_players: int | None = None,
+    restream_views: tuple[str, ...] = (),
 ) -> FlowNode:
     """The tree of one stream.
 
@@ -121,8 +131,11 @@ def stream_flow(
     the video wall (``video_acceleration.label``). ``shared_elsewhere``: the
     stream whose video wall decoder a shared plugin uses when this stream has
     none on screen (the recorder may lend another stream's pictures).
+    ``restream_players``: players of this stream's own restreaming address, and
+    ``restream_views``: the combined views being made (``restream.status``;
+    ``None`` and empty when not reported).
     """
-    state = str(row.get("state", "unavailable"))
+    state = stream_state(row)
     available = state != "unavailable"
     stream = str(row.get("stream", ""))
     title = {"main": "Main", "sub": "Sub", "main+sub": "Main / Sub (shared)"}.get(
@@ -178,6 +191,8 @@ def stream_flow(
                 "(compressed; nothing is decoded for it).",
             )
         )
+    if row.get("restreamed") is True:
+        branches.append(_restreaming(codec, restream_players, restream_views))
     desktop = int(roles.get("desktop", 0) or 0)
     always = row.get("always_decoded") is True
     if always:
@@ -260,6 +275,28 @@ def stream_flow(
         )
     buffer.children = branches or [FlowNode("note", "No consumers")]
     return root
+
+
+def _restreaming(codec: str | None, players: int | None, views: tuple[str, ...]) -> FlowNode:
+    """What restreaming does with a stream: passes it on as it is, or (nobody
+    plays its own address while a combined view runs) decodes it for the view."""
+    if not players and views:
+        box = FlowNode(
+            "decoder",
+            _decoder_title(codec, "restreamed view"),
+            description=f"The recorder decodes this stream's {codec or 'video'} to draw it into "
+            "a combined view, because no video wall already decodes it.",
+        )
+        box.children = [FlowNode("consumer", name) for name in views]
+        return box
+    count = f"{clients_text(players)} · " if players else ""
+    return FlowNode(
+        "consumer",
+        "Restreaming",
+        f"{count}as the camera sends it",
+        description="Passed on to players on your network as the camera encodes it: nothing is "
+        "decoded or encoded, and the camera gets no extra connection.",
+    )
 
 
 def _shared_rate(plugin: dict[str, Any]) -> str:

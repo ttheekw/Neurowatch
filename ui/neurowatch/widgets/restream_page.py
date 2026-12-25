@@ -50,6 +50,7 @@ from neurowatch.models.restream import (
     MAX_INACTIVITY_SECS,
     MIN_INACTIVITY_SECS,
     RESOLUTIONS,
+    CameraUrls,
     RestreamSettings,
     RestreamStatus,
     RestreamUrls,
@@ -82,6 +83,11 @@ _QWIDGETSIZE_MAX = 16_777_215
 _FIELD_WIDTH = 320
 _NUMBER_WIDTH = 130
 _NAME_WIDTH = 230
+#: Cameras whose addresses are shown at once: a recorder may have 256, and a
+#: row for every stream made the page slow to open.
+_CAMERAS_PER_PAGE = 15
+#: More cameras than this in the composite views' list get a search field.
+_SEARCH_FROM = 8
 _GET = "restream.get"
 _UPDATE = "restream.update"
 _STATUS = "restream.status"
@@ -188,6 +194,10 @@ class UrlRow(QWidget):
         self.url_edit.setEnabled(False)
         self.copy_button.setEnabled(False)
 
+    def set_working(self, working: bool) -> None:
+        """Grey while restreaming is off; the address can still be copied."""
+        self.url_edit.setEnabled(working and not self.unavailable)
+
     def set_clients(self, count: int) -> None:
         text = clients_text(count)
         if self.clients_label.text() != text:
@@ -224,6 +234,9 @@ class RestreamPage(QWidget):
         self._status_error = False
         # The settings as the recorder last returned them (password masked).
         self._saved: RestreamSettings | None = None
+        # What the form held when those were shown: different now = not saved.
+        self._shown: RestreamSettings | None = None
+        self._url_page = 0
         self._urls = RestreamUrls()
         self._status = RestreamStatus()
         self.url_rows: list[UrlRow] = []
@@ -255,6 +268,11 @@ class RestreamPage(QWidget):
         self.save_button = QPushButton("Save")
         set_button_variant(self.save_button, "primary")
         self.save_button.clicked.connect(self._on_save)
+        self.unsaved_label = QLabel("Not saved yet")
+        self.unsaved_label.setToolTip("Press Save to apply your changes.")
+        set_status_tone(self.unsaved_label, "warning")
+        self.unsaved_label.hide()
+        heading.addWidget(self.unsaved_label, 0, Qt.AlignmentFlag.AlignBottom)
         heading.addWidget(self.save_button, 0, Qt.AlignmentFlag.AlignBottom)
         head = QWidget()
         head.setMaximumWidth(_CARDS_WIDTH)
@@ -394,6 +412,31 @@ class RestreamPage(QWidget):
         cameras_label = QLabel("Cameras in the composite views")
         set_label_role(cameras_label, "sectionLabel")
         views_layout.addWidget(cameras_label)
+        self._pick_tools = QWidget()
+        picks = QHBoxLayout(self._pick_tools)
+        picks.setContentsMargins(0, 0, 0, 0)
+        picks.setSpacing(8)
+        self.pick_search = QLineEdit()
+        self.pick_search.setPlaceholderText("Find a camera")
+        self.pick_search.setClearButtonEnabled(True)
+        self.pick_search.setAccessibleName("Find a camera in the composite views")
+        self.pick_search.textChanged.connect(self._filter_picks)
+        picks.addWidget(self.pick_search, 1)
+        self.tick_button = QPushButton("Tick All")
+        self.untick_button = QPushButton("Untick All")
+        for button, state in (
+            (self.tick_button, Qt.CheckState.Checked),
+            (self.untick_button, Qt.CheckState.Unchecked),
+        ):
+            set_button_variant(button, "secondary")
+            button.setToolTip("The cameras listed below, as found")
+            button.clicked.connect(lambda _c=False, s=state: self._tick_listed(s))
+            picks.addWidget(button)
+        self.picked_label = QLabel()
+        set_label_role(self.picked_label, "hint")
+        picks.addWidget(self.picked_label)
+        self._pick_tools.hide()
+        views_layout.addWidget(self._pick_tools)
         self.camera_list = QListWidget()
         self.camera_list.setAccessibleName("Cameras in the composite views")
         views_layout.addWidget(self.camera_list)
@@ -406,9 +449,44 @@ class RestreamPage(QWidget):
         set_label_role(self.urls_hint, "hint")
         self.urls_hint.hide()
         urls_layout.addWidget(self.urls_hint)
+        self.urls_off_label = QLabel(
+            "These addresses do not work yet: turn on “Offer cameras and views over RTSP” and "
+            "press Save."
+        )
+        self.urls_off_label.setWordWrap(True)
+        set_status_tone(self.urls_off_label, "warning")
+        self.urls_off_label.hide()
+        urls_layout.addWidget(self.urls_off_label)
+        self.url_search = QLineEdit()
+        self.url_search.setPlaceholderText("Find a camera's address")
+        self.url_search.setClearButtonEnabled(True)
+        self.url_search.setAccessibleName("Find a camera's address")
+        # The rows are made again once typing pauses, not on every letter.
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(200)
+        self._search_timer.timeout.connect(self._search_urls)
+        self.url_search.textChanged.connect(lambda _text: self._search_timer.start())
+        self.url_search.hide()
+        urls_layout.addWidget(self.url_search)
         self._rows_layout = QVBoxLayout()
         self._rows_layout.setSpacing(10)
         urls_layout.addLayout(self._rows_layout)
+        self._pager = QWidget()
+        pager = QHBoxLayout(self._pager)
+        pager.setContentsMargins(0, 0, 0, 0)
+        pager.setSpacing(8)
+        self.page_label = QLabel()
+        set_label_role(self.page_label, "hint")
+        pager.addWidget(self.page_label, 1)
+        self.previous_button = QPushButton("Previous")
+        self.next_button = QPushButton("Next")
+        for button, step in ((self.previous_button, -1), (self.next_button, 1)):
+            set_button_variant(button, "secondary")
+            button.clicked.connect(lambda _c=False, by=step: self._turn_page(by))
+            pager.addWidget(button)
+        self._pager.hide()
+        urls_layout.addWidget(self._pager)
         streams.addWidget(urls_card)
 
         # -- Status -----------------------------------------------------------
@@ -427,6 +505,19 @@ class RestreamPage(QWidget):
         self.enable_switch.toggled.connect(self._update_warning)
         self.login_check.toggled.connect(self._update_warning)
         self.login_check.toggled.connect(self._update_controls)
+        for changed in (
+            self.enable_switch.toggled,
+            self.host_edit.textChanged,
+            self.port_spin.valueChanged,
+            self.login_check.toggled,
+            self.username_edit.textChanged,
+            self.password_edit.textChanged,
+            self.resolution_combo.currentIndexChanged,
+            self.fps_spin.valueChanged,
+            self.inactivity_spin.valueChanged,
+            self.camera_list.itemChanged,
+        ):
+            changed.connect(self._update_unsaved)
 
         self._timer = QTimer(self)
         self._timer.setInterval(_STATUS_EVERY_MS)
@@ -516,6 +607,8 @@ class RestreamPage(QWidget):
         self._let_go_of_workers()
         self._loaded = False
         self._saved = None
+        self._shown = None
+        self._update_unsaved()
         self._urls = RestreamUrls()
         self._status = RestreamStatus()
         for row in self.url_rows:
@@ -523,6 +616,11 @@ class RestreamPage(QWidget):
             row.deleteLater()
         self.url_rows = []
         self.urls_hint.hide()
+        for search in (self.url_search, self.pick_search):
+            search.clear()
+            search.hide()
+        self._pager.hide()
+        self._pick_tools.hide()
         self.camera_list.clear()
         self.access_warning.hide()
         self.username_edit.clear()
@@ -575,6 +673,7 @@ class RestreamPage(QWidget):
         )
 
     def _show_settings(self, settings: RestreamSettings, lan_address: str) -> None:
+        self._shown = None  # filling the form in is no edit
         self.enable_switch.setChecked(settings.enabled)
         self.lan_label.setText(lan_address or "—")
         self.host_edit.setPlaceholderText(lan_address or "NeuroWatch's address on your network")
@@ -601,7 +700,44 @@ class RestreamPage(QWidget):
             )
             self.camera_list.addItem(item)
         self._fit_camera_list()
+        self._pick_tools.setVisible(self.camera_list.count() > _SEARCH_FROM)
+        self.pick_search.setVisible(True)
+        self._filter_picks()
         self._update_warning()
+        self._shown = self.settings()
+        self._update_unsaved()
+
+    def unsaved(self) -> bool:
+        """Whether the form differs from what the recorder has."""
+        return self._can_edit() and self._shown is not None and self.settings() != self._shown
+
+    def _update_unsaved(self) -> None:
+        self.unsaved_label.setVisible(self.unsaved())
+        if self._shown is not None:
+            self._count_picks()
+
+    def _count_picks(self) -> None:
+        items = [self.camera_list.item(i) for i in range(self.camera_list.count())]
+        ticked = sum(item.checkState() == Qt.CheckState.Checked for item in items)
+        self.picked_label.setText(f"{ticked} of {len(items)} ticked")
+
+    def _filter_picks(self) -> None:
+        words = self.pick_search.text().strip().casefold()
+        for index in range(self.camera_list.count()):
+            item = self.camera_list.item(index)
+            item.setHidden(words not in item.text().casefold())
+        self._count_picks()
+
+    def _tick_listed(self, state: Qt.CheckState) -> None:
+        """Tick or untick the cameras the search shows (all without one)."""
+        self.camera_list.blockSignals(True)
+        for index in range(self.camera_list.count()):
+            item = self.camera_list.item(index)
+            if not item.isHidden():
+                item.setCheckState(state)
+        self.camera_list.blockSignals(False)
+        self.camera_list.viewport().update()
+        self._update_unsaved()
 
     def _show_urls(self, urls: RestreamUrls) -> None:
         self._urls = urls
@@ -609,7 +745,21 @@ class RestreamPage(QWidget):
         wanted: list[tuple[str, str, str, str, str]] = [
             (view.label, view.url, view.path, view.hint, "") for view in urls.views
         ]
-        for camera in urls.cameras:
+        cameras = self._found_cameras()
+        pages = max(1, -(-len(cameras) // _CAMERAS_PER_PAGE))
+        self._url_page = min(self._url_page, pages - 1)
+        first = self._url_page * _CAMERAS_PER_PAGE
+        shown = cameras[first : first + _CAMERAS_PER_PAGE]
+        self.url_search.setVisible(len(urls.cameras) > _CAMERAS_PER_PAGE)
+        self._pager.setVisible(len(urls.cameras) > _CAMERAS_PER_PAGE)
+        self.page_label.setText(
+            f"Cameras {first + 1} to {first + len(shown)} of {len(cameras)}"
+            if shown
+            else "No camera has that name."
+        )
+        self.previous_button.setEnabled(self._url_page > 0)
+        self.next_button.setEnabled(self._url_page < pages - 1)
+        for camera in shown:
             why = camera.main_unavailable or ""
             wanted.append((camera.name, camera.main, camera.main_path, "", why))
             if camera.sub is not None and camera.sub_path is not None:
@@ -641,12 +791,26 @@ class RestreamPage(QWidget):
         self.urls_hint.show()
         self._show_status(self._status)
 
+    def _found_cameras(self) -> list[CameraUrls]:
+        words = self.url_search.text().strip().casefold()
+        return [camera for camera in self._urls.cameras if words in camera.name.casefold()]
+
+    def _search_urls(self) -> None:
+        self._url_page = 0
+        self._show_urls(self._urls)
+
+    def _turn_page(self, by: int) -> None:
+        self._url_page = max(0, self._url_page + by)
+        self._show_urls(self._urls)
+
     def _show_status(self, status: RestreamStatus) -> None:
         self._status = status
+        self.urls_off_label.setVisible(self._loaded and status.state != "running")
         self.status_label.setText(status.text)
         set_status_tone(self.status_label, status.tone)
         for row in self.url_rows:
             row.set_clients(status.clients_for(row.path))
+            row.set_working(status.state == "running")
         self.clients_label.setText(f"Players now: {clients_text(status.total_clients)}")
         self.encoder_label.setText(status.encoder_text)
         self.left_out_label.setText(status.left_out_text)

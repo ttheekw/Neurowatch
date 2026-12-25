@@ -38,8 +38,13 @@ class _StubClient:
             responses = [responses]
         self._responses = list(responses)
         self.calls: list[tuple[str, dict | None]] = []
+        self.restream: dict[str, Any] | None = None
 
     def call(self, method: str, params: dict | None = None) -> Any:
+        if method == "restream.status":
+            if self.restream is None:
+                raise RuntimeError("an older recorder")
+            return self.restream
         self.calls.append((method, params))
         if not self._responses:
             raise RuntimeError("no queued response")
@@ -462,3 +467,39 @@ def test_h265_on_the_cpu_of_an_arm_board_is_said_with_the_cameras(qtbot):
     qtbot.addWidget(other)
     _wait_render(qtbot, other)
     assert not other._h265_label.isVisibleTo(other), "NVDEC decodes H.265"
+
+
+def _restream(streams: list[dict[str, Any]], state: str = "running") -> dict[str, Any]:
+    total = sum(s["clients"] for s in streams)
+    bind = "0.0.0.0:8555" if state == "running" else None
+    return {"state": state, "bind": bind, "port": 8555, "total_clients": total, "streams": streams}
+
+
+def test_restreaming_says_who_watches_and_what_it_costs(qtbot):
+    client = _StubClient([_snapshot(), _snapshot(), _snapshot()])
+    page = PerformancePage(ipc_client=client)
+    qtbot.addWidget(page)
+    _wait_render(qtbot, page)
+    assert "Not reported by this recorder." in page.snapshot_text()
+    view = {"path": "/views/stitched", "kind": "view", "name": "Stitched View"}
+    cameras = [
+        {
+            "path": f"/cameras/c{i}" + ("/sub" if i == 0 else ""),
+            "kind": "camera",
+            "name": f"C{i}",
+            "camera_id": f"c{i}",
+            "clients": 20 - i,
+        }
+        for i in range(15)
+    ]
+    client.restream = _restream([{**view, "clients": 1, "encoder": "VA-API"}, *cameras])
+    _wait_render(qtbot, page)
+    text = page.snapshot_text()
+    assert "Running on 0.0.0.0:8555" in text
+    assert "encodes it with VA-API, once for all players" in text
+    assert "C0 (sub stream)" in text and "20 clients" in text
+    assert "no decoding, no encoding" in text
+    assert "3 more" in text and "C13" not in text, "a long list is counted, not listed"
+    client.restream = _restream([{**view, "clients": 0, "encoder": None}], "off")
+    _wait_render(qtbot, page)
+    assert not any(label.isVisibleTo(page) for row in page._restream_rows for label in row)

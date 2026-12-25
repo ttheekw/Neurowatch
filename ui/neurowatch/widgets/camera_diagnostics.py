@@ -18,7 +18,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from neurowatch.models.stream_flow import FlowNode, FlowRow, flatten, stream_flow
+from neurowatch.models.restream import RestreamStatus
+from neurowatch.models.stream_flow import FlowNode, FlowRow, flatten, stream_flow, stream_state
 from neurowatch.theme import LIGHT_COLORS, active_colors
 from neurowatch.utils.network import format_bitrate
 
@@ -404,8 +405,10 @@ class _StreamRow(QFrame):
         desktop_decoder: str | None = None,
         desktop_fps: object = None,
         shared_elsewhere: str | None = None,
+        restream_players: int | None = None,
+        restream_views: tuple[str, ...] = (),
     ) -> None:
-        tone = _tone(row.get("state"))
+        tone = _tone(stream_state(row))
         self.setProperty("tone", tone)
         self.setProperty("stream", row.get("stream"))
         flow = flatten(
@@ -416,6 +419,8 @@ class _StreamRow(QFrame):
                 desktop_decoder=desktop_decoder,
                 desktop_fps=desktop_fps,
                 shared_elsewhere=shared_elsewhere,
+                restream_players=restream_players,
+                restream_views=restream_views,
             )
         )
         while len(self.rows) > len(flow):
@@ -502,8 +507,9 @@ class _CameraCard(QFrame):
         reported: bool,
         plugins: dict[str, list[dict[str, Any]]],
         desktop_decoder: str | None = None,
+        restream: RestreamStatus | None = None,
     ) -> None:
-        tones = {_tone(row.get("state")) for row in streams}
+        tones = {_tone(stream_state(row)) for row in streams}
         tone = next((key for key in ("green", "yellow", "red") if key in tones), "unknown")
         self.setProperty("tone", tone)
         self.icon.color = _COLORS[tone]
@@ -537,9 +543,17 @@ class _CameraCard(QFrame):
                 desktop_decoder=desktop_decoder,
                 desktop_fps=(health or {}).get("decoder_fps"),
                 shared_elsewhere=_stream_name(walls[0]) if walls else None,
+                restream_players=restream.camera_players(
+                    str(stream.get("camera_id")), str(stream.get("stream"))
+                )
+                if restream
+                else None,
+                restream_views=tuple(v.name or v.path for v in restream.running_views)
+                if restream
+                else (),
             )
             rail = self.rails[index]
-            rail.color = _COLORS[_tone(stream.get("state"))]
+            rail.color = _COLORS[_tone(stream_state(stream))]
             rail.last = index == len(streams) - 1
             rail.update()
         self.empty.setVisible(not streams)
@@ -621,6 +635,7 @@ class CameraDiagnostics(QWidget):
         *,
         plugin_consumers: object = None,
         decoder: object = None,
+        restream: RestreamStatus | None = None,
     ) -> None:
         """Merge measured sources; plugin names are desktop-only active binding reports.
 
@@ -657,5 +672,6 @@ class CameraDiagnostics(QWidget):
                 isinstance(streams, list),
                 by_plugin.get(camera_id, {}),
                 decoder if isinstance(decoder, str) and decoder else None,
+                restream,
             )
         self._arrange()

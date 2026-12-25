@@ -38,6 +38,13 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   turn it on; only administrators can change it, and everyone can copy the
   addresses. On Windows, the firewall may ask once to allow NeuroWatch on your
   network when you turn it on.
+- **Restreaming with many cameras.** The page lists 15 cameras' addresses at a
+  time, with a search field; with 256 cameras it opened after about nine seconds,
+  now in well under one. Cameras for the combined views can be found by name and
+  ticked together. The page says **Not saved yet** until you press Save, and that
+  the addresses do not work while restreaming is off.
+- **Diagnostics shows restreaming**: who is watching, which streams are passed on
+  as the camera sends them, and which are decoded and encoded for a combined view.
 - **Fixed: checking a plugin for an update** could name the previous release for a
   moment ("Update to 0.2.3") when a newer one had just been found.
 - **Turn on a Reolink or EZVIZ camera's RTSP from Add Camera.** When **Load

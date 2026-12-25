@@ -594,3 +594,73 @@ def test_an_address_that_cannot_be_played_says_why(qtbot, recorder, make_page) -
     assert row.hint_label.text() == "Not available: not recorded"
     assert not row.copy_button.isEnabled() and not row.url_edit.isEnabled()
     assert _row(page, "Front Door").copy_button.isEnabled()
+
+
+class ManyCameras(FakeRecorder):
+    def __call__(self, method, params, timeout):
+        reply = super().__call__(method, params, timeout)
+        if method != "restream.status":
+            base = f"rtsp://{_LAN}:8554/cameras"
+            reply["urls"]["cameras"] = [
+                {
+                    "camera_id": f"cam-{i}",
+                    "name": f"Camera {i:03}",
+                    "slug": f"camera-{i:03}",
+                    "main": f"{base}/camera-{i:03}",
+                    "sub": f"{base}/camera-{i:03}/sub",
+                }
+                for i in range(256)
+            ]
+        return reply
+
+
+def test_hundreds_of_cameras_are_paged_and_found_by_name(qtbot, make_page) -> None:
+    page = make_page(ManyCameras())
+    page.activate()
+    qtbot.waitUntil(lambda: len(page.url_rows) == 33 and not page.busy())
+    assert len(page.url_rows) == 3 + 2 * 15, "the views, and one page of cameras"
+    assert page.page_label.text() == "Cameras 1 to 15 of 256"
+    assert not page.previous_button.isEnabled()
+    page.next_button.click()
+    assert page.url_rows[3].name == "Camera 015"
+    page.url_search.setText("camera 200")
+    qtbot.waitUntil(lambda: len(page.url_rows) == 5, timeout=3000)
+    assert [row.name for row in page.url_rows[3:]] == ["Camera 200", "Camera 200 (sub stream)"]
+    assert not page.next_button.isEnabled()
+    page.url_search.setText("nothing like it")
+    qtbot.waitUntil(lambda: len(page.url_rows) == 3, timeout=3000)
+    assert "No camera" in page.page_label.text()
+
+
+def test_many_cameras_are_ticked_together(qtbot, make_page) -> None:
+    page = make_page(ManyCameras())
+    page.activate()
+    qtbot.waitUntil(lambda: len(page.url_rows) == 33 and not page.busy())
+    assert page.picked_label.text() == "256 of 256 ticked"
+    page.untick_button.click()
+    page.pick_search.setText("camera 01")
+    page.tick_button.click()
+    assert page.picked_label.text() == "10 of 256 ticked"
+    assert len(page.settings().excluded_cameras) == 246, "cameras the search hides keep theirs"
+
+
+def test_a_few_cameras_need_no_search_or_pages(qtbot, recorder, make_page) -> None:
+    page = _open(qtbot, make_page(recorder))
+    for widget in (page.url_search, page._pager, page._pick_tools):
+        assert widget.isHidden()
+
+
+def test_changes_not_saved_are_said_until_saved(qtbot, recorder, make_page) -> None:
+    page = _open(qtbot, make_page(recorder))
+    assert page.unsaved_label.isHidden()
+    assert page.urls_off_label.isVisible(), "the addresses do not work while it is off"
+    assert not _row(page, "Yard").url_edit.isEnabled()
+    page.enable_switch.click()
+    assert page.unsaved_label.isVisible()
+    page.enable_switch.click()
+    assert page.unsaved_label.isHidden(), "put back: nothing to save"
+    page.enable_switch.click()
+    page.save_button.click()
+    qtbot.waitUntil(lambda: page.unsaved_label.isHidden(), timeout=3000)
+    assert page.urls_off_label.isHidden()
+    assert _row(page, "Yard").url_edit.isEnabled()
