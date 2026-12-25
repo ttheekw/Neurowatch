@@ -582,6 +582,8 @@ class EventClipPlayer(QWidget):
         clip = self._clip
         if clip is None or self._position is None:
             return
+        # The recording's own time on the picture, not the time now.
+        self._video.set_overlay_timestamp(self._position)
         into = min(max(0, self._position - clip.bounds[0]), clip.length_ms)
         pre, post = self._padding_used
         self._length.setText(

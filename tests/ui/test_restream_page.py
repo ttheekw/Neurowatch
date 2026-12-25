@@ -55,10 +55,12 @@ class FakeRecorder:
                 "width": 1280,
                 "height": 720,
                 "fps": 10,
+                "codec": "auto",
                 "inactivity_secs": 30,
                 "excluded_cameras": [],
             },
         }
+        self.formats = ["auto", "h264", "vp8"]
         self.status: dict[str, Any] = {
             "state": "off",
             "detail": None,
@@ -104,6 +106,7 @@ class FakeRecorder:
         base = f"rtsp://{host}:{self.config['port']}"
         return {
             "config": copy.deepcopy(self.config),
+            "video_formats": list(self.formats),
             "urls": {
                 "views": [
                     {
@@ -253,6 +256,7 @@ def test_save_sends_the_edited_settings_and_keeps_the_password(qtbot, recorder, 
     assert sent["port"] == 9554 and sent["advertise_host"] == "nvr.local"
     assert sent["access"] == {"require_login": True, "username": "tv", "password": KEPT_SECRET}
     assert sent["composite"] == {
+        "codec": "auto",
         "width": 1920,
         "height": 1080,
         "fps": 15,
@@ -664,3 +668,33 @@ def test_changes_not_saved_are_said_until_saved(qtbot, recorder, make_page) -> N
     qtbot.waitUntil(lambda: page.unsaved_label.isHidden(), timeout=3000)
     assert page.urls_off_label.isHidden()
     assert _row(page, "Yard").url_edit.isEnabled()
+
+
+def test_the_video_format_is_chosen_from_what_this_computer_encodes(
+    qtbot, recorder, make_page
+) -> None:
+    page = _open(qtbot, make_page(recorder))
+    combo = page.format_combo
+    assert combo.currentData() == "auto"
+    usable = [combo.model().item(i).isEnabled() for i in range(combo.count())]
+    assert usable == [True, True, False, True], "no H.265 encoder here"
+    assert "no encoder for H.265" in page.format_hint.text()
+    combo.setCurrentIndex(combo.findData("vp8"))
+    assert page.unsaved_label.isVisible() and "CPU" in page.format_hint.text()
+    page.save_button.click()
+    qtbot.waitUntil(lambda: page.unsaved_label.isHidden(), timeout=3000)
+    assert recorder.config["composite"]["codec"] == "vp8"
+
+
+def test_an_older_recorder_has_no_video_format(qtbot, recorder, make_page) -> None:
+    del recorder.config["composite"]["codec"]
+    page = _open(qtbot, make_page(recorder))
+    assert page.format_combo.isHidden() and page.format_hint.isHidden()
+    assert "codec" not in page.settings().to_json()["composite"]
+
+
+def test_a_view_nothing_can_encode_says_why(qtbot, recorder, make_page) -> None:
+    recorder.status["streams"][0]["problem"] = "No H.265 hardware encoder works on this computer"
+    page = _open(qtbot, make_page(recorder))
+    assert page.view_problem_label.isVisible()
+    assert page.view_problem_label.text().startswith("No H.265 hardware encoder")

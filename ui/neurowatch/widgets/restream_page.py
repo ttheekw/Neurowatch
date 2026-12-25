@@ -22,7 +22,7 @@ from collections.abc import Callable
 from typing import Any
 
 from PySide6.QtCore import QEvent, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QGuiApplication, QResizeEvent
+from PySide6.QtGui import QGuiApplication, QResizeEvent, QStandardItemModel
 from PySide6.QtWidgets import (
     QBoxLayout,
     QCheckBox,
@@ -50,6 +50,8 @@ from neurowatch.models.restream import (
     MAX_INACTIVITY_SECS,
     MIN_INACTIVITY_SECS,
     RESOLUTIONS,
+    VIDEO_FORMAT_HINTS,
+    VIDEO_FORMATS,
     CameraUrls,
     RestreamSettings,
     RestreamStatus,
@@ -86,6 +88,7 @@ _NAME_WIDTH = 230
 #: Cameras whose addresses are shown at once: a recorder may have 256, and a
 #: row for every stream made the page slow to open.
 _CAMERAS_PER_PAGE = 15
+NO_ENCODER = "This computer has no encoder"
 #: More cameras than this in the composite views' list get a search field.
 _SEARCH_FROM = 8
 _GET = "restream.get"
@@ -236,6 +239,7 @@ class RestreamPage(QWidget):
         self._saved: RestreamSettings | None = None
         # What the form held when those were shown: different now = not saved.
         self._shown: RestreamSettings | None = None
+        self._missing_formats: list[str] = []
         self._url_page = 0
         self._urls = RestreamUrls()
         self._status = RestreamStatus()
@@ -389,6 +393,17 @@ class RestreamPage(QWidget):
             self.resolution_combo.addItem(resolution_label(width, height))
         self.resolution_combo.setAccessibleName("Composite view size")
         views_form.addRow("Size:", self.resolution_combo)
+        self.format_combo = QComboBox()
+        self.format_combo.setFixedWidth(_NUMBER_WIDTH)
+        for key, label in VIDEO_FORMATS:
+            self.format_combo.addItem(label, key)
+        self.format_combo.setAccessibleName("Composite view video format")
+        self.format_combo.setToolTip(
+            "Only for the composite views. A camera's own address always passes on what the "
+            "camera sends."
+        )
+        views_form.addRow("Video format:", self.format_combo)
+        self._views_form = views_form
         self.fps_spin = QSpinBox()
         self.fps_spin.setFixedWidth(_NUMBER_WIDTH)
         self.fps_spin.setRange(1, MAX_FPS)
@@ -404,6 +419,15 @@ class RestreamPage(QWidget):
         )
         self.inactivity_spin.setAccessibleName("Inactivity window")
         views_form.addRow("Keep after activity:", self.inactivity_spin)
+        self.format_hint = QLabel()
+        self.format_hint.setWordWrap(True)
+        set_label_role(self.format_hint, "hint")
+        views_layout.addWidget(self.format_hint)
+        self.view_problem_label = QLabel()
+        self.view_problem_label.setWordWrap(True)
+        set_status_tone(self.view_problem_label, "error")
+        self.view_problem_label.hide()
+        views_layout.addWidget(self.view_problem_label)
         self.left_out_label = QLabel()
         self.left_out_label.setWordWrap(True)
         set_status_tone(self.left_out_label, "warning")
@@ -505,6 +529,7 @@ class RestreamPage(QWidget):
         self.enable_switch.toggled.connect(self._update_warning)
         self.login_check.toggled.connect(self._update_warning)
         self.login_check.toggled.connect(self._update_controls)
+        self.format_combo.currentIndexChanged.connect(self._show_format_hint)
         for changed in (
             self.enable_switch.toggled,
             self.host_edit.textChanged,
@@ -513,6 +538,7 @@ class RestreamPage(QWidget):
             self.username_edit.textChanged,
             self.password_edit.textChanged,
             self.resolution_combo.currentIndexChanged,
+            self.format_combo.currentIndexChanged,
             self.fps_spin.valueChanged,
             self.inactivity_spin.valueChanged,
             self.camera_list.itemChanged,
@@ -668,9 +694,31 @@ class RestreamPage(QWidget):
             width=width,
             height=height,
             fps=self.fps_spin.value(),
+            codec=self.format_combo.currentData() if saved.codec is not None else None,
             inactivity_secs=self.inactivity_spin.value(),
             excluded_cameras=excluded,
         )
+
+    def _offer_formats(self, available: object) -> None:
+        """Grey out the formats this computer has no encoder for."""
+        model = self.format_combo.model()
+        assert isinstance(model, QStandardItemModel)
+        for index, (key, label) in enumerate(VIDEO_FORMATS):
+            usable = key == "auto" or not isinstance(available, list) or key in available
+            model.item(index).setEnabled(usable)
+            reason = "" if usable else f"{NO_ENCODER} for {label}."
+            self.format_combo.setItemData(index, reason, Qt.ItemDataRole.ToolTipRole)
+        self._missing_formats = [
+            label
+            for index, (_, label) in enumerate(VIDEO_FORMATS)
+            if not model.item(index).isEnabled()
+        ]
+
+    def _show_format_hint(self) -> None:
+        text = VIDEO_FORMAT_HINTS.get(str(self.format_combo.currentData()), "")
+        if self._missing_formats:
+            text += f" {NO_ENCODER} for {' or '.join(self._missing_formats)}."
+        self.format_hint.setText(text)
 
     def _show_settings(self, settings: RestreamSettings, lan_address: str) -> None:
         self._shown = None  # filling the form in is no edit
@@ -687,6 +735,11 @@ class RestreamPage(QWidget):
         )
         size = (settings.width, settings.height)
         self.resolution_combo.setCurrentIndex(RESOLUTIONS.index(size) if size in RESOLUTIONS else 1)
+        keys = [key for key, _ in VIDEO_FORMATS]
+        self.format_combo.setCurrentIndex(keys.index(settings.codec or "auto"))
+        self._views_form.setRowVisible(self.format_combo, settings.codec is not None)
+        self.format_hint.setVisible(settings.codec is not None)
+        self._show_format_hint()
         self.fps_spin.setValue(settings.fps)
         self.inactivity_spin.setValue(settings.inactivity_secs)
         self.camera_list.clear()
@@ -813,6 +866,8 @@ class RestreamPage(QWidget):
             row.set_working(status.state == "running")
         self.clients_label.setText(f"Players now: {clients_text(status.total_clients)}")
         self.encoder_label.setText(status.encoder_text)
+        self.view_problem_label.setText(status.view_problem)
+        self.view_problem_label.setVisible(bool(status.view_problem))
         self.left_out_label.setText(status.left_out_text)
         self.left_out_label.setVisible(bool(status.left_out_text))
 
@@ -830,6 +885,7 @@ class RestreamPage(QWidget):
             self.port_spin,
             self.login_check,
             self.resolution_combo,
+            self.format_combo,
             self.fps_spin,
             self.inactivity_spin,
             self.camera_list,
@@ -921,6 +977,7 @@ class RestreamPage(QWidget):
             lan = result.get("lan_address")
             self._status = RestreamStatus.from_json(result.get("status"))
             self._show_urls(RestreamUrls.from_json(result.get("urls")))
+            self._offer_formats(result.get("video_formats"))
             self._show_settings(self._saved, lan if isinstance(lan, str) else "")
             self._show_error("")
             self._status_error = False

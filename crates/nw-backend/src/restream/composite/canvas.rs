@@ -235,7 +235,7 @@ impl Canvas {
 
     /// Draw `image` scaled into `dst` (nearest neighbour; clipped to the
     /// canvas). An image whose planes are shorter than its size says draws
-    /// the rows it has.
+    /// the rows it has. One already at its size is copied a row at a time.
     pub fn blit(&mut self, image: &Image<'_>, dst: Rect) {
         if image.width == 0 || image.height == 0 || dst.is_empty() {
             return;
@@ -252,6 +252,8 @@ impl Canvas {
         let [y_plane, second, third] = image.planes;
         let [y_stride, second_stride, third_stride] = image.strides;
 
+        let same = dst.width == image.width && dst.height == image.height;
+
         // Luma.
         let (cols_from, cols_to) = (us(x0 - dst.x), us(x1 - dst.x));
         let col_map = xs.get(cols_from..cols_to).unwrap_or_default();
@@ -266,6 +268,12 @@ impl Canvas {
             let Some(line) = self.data.get_mut(start + us(x0)..start + us(x1)) else {
                 continue;
             };
+            if same {
+                if let Some(columns) = source.get(cols_from..cols_to) {
+                    line.copy_from_slice(columns);
+                    continue;
+                }
+            }
             for (out, sx) in line.iter_mut().zip(col_map) {
                 if let Some(value) = source.get(*sx) {
                     *out = *value;
@@ -285,6 +293,30 @@ impl Canvas {
                 continue;
             };
             let src_row = sy / 2;
+            if same && image.format == PixelFormat::I420 && dst.x.is_multiple_of(2) {
+                let from = us(cx0 - dst.x / 2);
+                let count = us(cx1.saturating_sub(cx0));
+                let at = us(crow) * cw + us(cx0);
+                let copied = [
+                    (second, second_stride, luma),
+                    (third, third_stride, luma + chroma),
+                ]
+                .into_iter()
+                .all(|(plane, stride, base)| {
+                    let source = span(plane, src_row.saturating_mul(stride) + from, count);
+                    let out = self.data.get_mut(base + at..base + at + count);
+                    match (source, out) {
+                        (Some(source), Some(out)) => {
+                            out.copy_from_slice(source);
+                            true
+                        }
+                        _ => false,
+                    }
+                });
+                if copied {
+                    continue;
+                }
+            }
             for ccol in cx0..cx1 {
                 let col = (ccol * 2).max(dst.x);
                 let Some(&sx) = xs.get(us(col.saturating_sub(dst.x))) else {
@@ -433,6 +465,25 @@ mod tests {
             uv.push(color.v);
         }
         (y, uv)
+    }
+
+    #[test]
+    fn a_picture_at_its_size_is_copied_exactly_wherever_it_lands() {
+        let mut source = Canvas::new(8, 6);
+        for (at, value) in source.data.iter_mut().enumerate() {
+            *value = u8::try_from(at).unwrap();
+        }
+        // Inside, and over the right and bottom edges.
+        for (x, y) in [(2, 2), (12, 8)] {
+            let mut canvas = Canvas::new(16, 12);
+            canvas.blit(&source.image(), Rect::new(x, y, 8, 6));
+            for (row, col) in (0..6).flat_map(|row| (0..8).map(move |col| (row, col))) {
+                if let Some(pixel) = canvas.pixel(x + col, y + row) {
+                    assert_eq!(Some(pixel), source.pixel(col, row), "{x},{y}: {col},{row}");
+                }
+            }
+            assert_eq!(canvas.pixel(0, 0), Some(Yuv::BLACK));
+        }
     }
 
     #[test]

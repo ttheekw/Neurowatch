@@ -56,6 +56,10 @@ pub struct StreamStatus {
     /// What encodes a running composite view (`VA-API`, `CPU (VP8)`, …);
     /// `None` for cameras (never re-encoded) and views not running.
     pub encoder: Option<String>,
+    /// Why a composite view could not be made when a player last asked for
+    /// it (no encoder for the chosen video format).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 /// `restream.status`.
@@ -236,6 +240,9 @@ impl RestreamService {
 
     /// The settings changed: apply them now.
     pub fn reconfigured(&self) {
+        if let Some(live) = lock(&self.live).as_ref() {
+            live.views.clear_problems();
+        }
         self.changed.notify_one();
     }
 
@@ -256,9 +263,9 @@ impl RestreamService {
                     .iter()
                     .find(|stream| stream.key == path)
                     .map_or(0, |stream| stream.clients);
-                let encoder = live
-                    .as_ref()
-                    .and_then(|live| live.views.view(kind))
+                let view = live.as_ref().and_then(|live| live.views.view(kind));
+                let problem = view.as_ref().and_then(|view| view.problem());
+                let encoder = view
                     .filter(|view| view.running())
                     .and_then(|view| view.encoder());
                 StreamStatus {
@@ -268,6 +275,7 @@ impl RestreamService {
                     camera_id: None,
                     clients: watching,
                     encoder,
+                    problem,
                 }
             })
             .collect();
@@ -282,6 +290,7 @@ impl RestreamService {
                     camera_id: None,
                     clients: stream.clients,
                     encoder: None,
+                    problem: None,
                 }),
         );
         drop(live);

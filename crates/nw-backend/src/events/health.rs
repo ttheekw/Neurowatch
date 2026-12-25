@@ -25,6 +25,11 @@ const TOUCH_EVERY: u32 = 12;
 /// A recording must stay failed this many polls before it is an event:
 /// a recording that restarts at once is not worth a notification.
 const FAILED_POLLS: u32 = 2;
+/// How long a camera that has not answered since NeuroWatch started must stay
+/// offline before it is an event. Its ingest reads offline after three quick
+/// failures, about 3 s: a camera that starts together with the recorder (after
+/// a power cut) was reported offline while it was still coming up.
+const STARTUP_GRACE: Duration = Duration::from_secs(60);
 /// Below this much free space (or above [`DISK_FULL_PERCENT`]) recording
 /// is about to fail.
 const DISK_LOW_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -122,9 +127,38 @@ pub struct NewEventSpec {
 pub struct HealthTracker {
     open: HashMap<Key, i64>,
     failing: HashMap<CameraId, u32>,
+    /// Offline polls a camera that never answered may have without an event.
+    grace_polls: u32,
+    /// Cameras that answered since the start: the grace is over for them.
+    answered: HashSet<CameraId>,
+    /// Offline polls of the cameras that have not answered yet.
+    unanswered: HashMap<CameraId, u32>,
 }
 
 impl HealthTracker {
+    /// The tracker of a recorder that has just started (see [`STARTUP_GRACE`]).
+    fn starting() -> Self {
+        Self {
+            grace_polls: (STARTUP_GRACE.as_secs() / POLL.as_secs()) as u32,
+            ..Self::default()
+        }
+    }
+
+    /// Whether an offline camera is still given time to answer for the first
+    /// time since the start.
+    fn still_connecting(&mut self, id: &CameraId, offline: bool, online: bool) -> bool {
+        if online {
+            self.answered.insert(id.clone());
+            self.unanswered.remove(id);
+        }
+        if !offline || self.answered.contains(id) {
+            return false;
+        }
+        let polls = self.unanswered.entry(id.clone()).or_default();
+        *polls = polls.saturating_add(1);
+        *polls <= self.grace_polls
+    }
+
     pub fn observe(&mut self, snapshot: &HealthSnapshot) -> Vec<HealthChange> {
         let mut wanted: HashMap<Key, NewEventSpec> = HashMap::new();
         let mut known: HashSet<Key> = HashSet::new();
@@ -142,7 +176,9 @@ impl HealthTracker {
                     | crate::pipeline::supervisor::CERTIFICATE_CHANGED
             );
             let online = matches!(camera.state.as_str(), "streaming" | "recording_ready");
-            if offline || (self.open.contains_key(&offline_key) && !online) {
+            // A refused password or certificate is an answer: no waiting.
+            let connecting = self.still_connecting(&camera.id, camera.state == "offline", online);
+            if (offline && !connecting) || (self.open.contains_key(&offline_key) && !online) {
                 wanted.insert(
                     offline_key.clone(),
                     spec(
@@ -227,6 +263,10 @@ impl HealthTracker {
         }
         self.failing
             .retain(|id, _| snapshot.cameras.iter().any(|c| &c.id == id));
+        self.unanswered
+            .retain(|id, _| snapshot.cameras.iter().any(|c| &c.id == id));
+        self.answered
+            .retain(|id| snapshot.cameras.iter().any(|c| &c.id == id));
         for (root, space) in &snapshot.drives {
             let key = Key::Disk(root.clone());
             known.insert(key.clone());
@@ -558,11 +598,11 @@ pub async fn run(
         NewEvent::new(None, EventKind::BackendStarted, EventSource::System).detail(detail),
         super::now_ms(),
     );
-    let mut tracker = HealthTracker::default();
+    let mut tracker = HealthTracker::starting();
     let mut tick = tokio::time::interval(POLL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Cameras need a moment to connect before "offline" means anything;
-    // the ingest only reports offline after several failed attempts anyway.
+    // Cameras need a moment to connect before "offline" means anything
+    // (`STARTUP_GRACE`).
     tick.tick().await;
     let mut polls: u32 = 0;
     loop {
@@ -641,6 +681,34 @@ mod tests {
             archive_failing: None,
             index_failing: None,
         }
+    }
+
+    #[test]
+    fn a_camera_still_coming_up_with_the_recorder_is_not_offline() {
+        let poll = |t: &mut HealthTracker, state: &str| {
+            observe(t, cams(vec![camera("a", state, None)])).len()
+        };
+        let mut t = HealthTracker::starting();
+        for _ in 0..12 {
+            assert_eq!(poll(&mut t, "offline"), 0, "within a minute of the start");
+        }
+        assert_eq!(
+            poll(&mut t, "offline"),
+            1,
+            "a camera that stays away is told"
+        );
+
+        let mut t = HealthTracker::starting();
+        assert_eq!(poll(&mut t, "offline"), 0);
+        assert_eq!(poll(&mut t, "recording_ready"), 0);
+        assert_eq!(poll(&mut t, "offline"), 1, "once it answered, at once");
+
+        let mut t = HealthTracker::starting();
+        assert_eq!(
+            poll(&mut t, crate::pipeline::supervisor::UNAUTHORIZED),
+            1,
+            "a refused password does not get better by waiting"
+        );
     }
 
     #[test]

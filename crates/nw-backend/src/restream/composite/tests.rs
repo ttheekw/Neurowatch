@@ -50,6 +50,7 @@ fn settings() -> CompositeConfig {
         width: 320,
         height: 180,
         fps: 10,
+        codec: VideoFormat::Auto,
         inactivity_secs: 1,
         excluded_cameras: Vec::new(),
     }
@@ -271,7 +272,7 @@ fn tiles_are_laid_out_with_placeholders_until_a_picture_comes() {
 
 /// Whether this computer has an encoder the views can use.
 fn encodes() -> bool {
-    gstreamer::init().is_ok() && encoder::preferred().is_some()
+    gstreamer::init().is_ok() && encoder::available(VideoFormat::Auto)
 }
 
 fn serve(views: &Arc<CompositeViews>) -> Server {
@@ -559,4 +560,76 @@ fn tile_decoders_start_one_at_a_time() {
     assert_eq!(inputs.opened.load(Ordering::SeqCst), 1);
     view.compose(due + DECODER_START_EVERY);
     assert_eq!(inputs.opened.load(Ordering::SeqCst), 2);
+}
+
+/// H.265 to the player: encoded, described with its parameter sets and sent.
+/// The encoder is a stand-in only tests use; the views take hardware ones.
+#[test]
+fn an_h265_view_is_described_and_sent_as_h265() {
+    let stand_in = crate::streams::transcode::Encoder {
+        factory: "x265enc",
+        label: "Test",
+    };
+    let ready = gstreamer::init().is_ok()
+        && ["x265enc", "h265parse"]
+            .iter()
+            .all(|name| gstreamer::ElementFactory::find(name).is_some());
+    if !ready {
+        eprintln!("skipped: no H.265 test encoder");
+        return;
+    }
+    let choice = Choice::HardwareH265(stand_in);
+    let mut pipeline = EncoderPipeline::start(choice, 320, 180, 10).unwrap();
+    let fanout = Fanout::with_linger(Duration::from_secs(5));
+    assert!(fanout.start());
+    let mut output = Output::new(Arc::clone(&fanout), choice);
+    let mut picture = vec![16u8; 320 * 180];
+    picture.extend(vec![128u8; 320 * 180 / 2]);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut index = 0usize;
+    while !output.described && Instant::now() < deadline {
+        picture[index % (320 * 180)] = 235;
+        index += 97;
+        pipeline.push(&picture);
+        for frame in pipeline.pull() {
+            let sent = output.description(&frame.data);
+            if frame.keyframe {
+                let Codec::H265 { parameter_sets } = &sent.tracks[0].codec else {
+                    panic!("not H.265: {:?}", sent.tracks[0].codec);
+                };
+                let mut kinds: Vec<u8> = parameter_sets
+                    .iter()
+                    .map(|set| (set[0] >> 1) & 0x3f)
+                    .collect();
+                kinds.sort_unstable();
+                assert_eq!(kinds, [32, 33, 34], "VPS, SPS and PPS");
+            }
+            output.send(&frame);
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(output.described, "no H.265 keyframe within 15 s");
+}
+
+#[test]
+fn another_video_format_starts_the_view_again() {
+    let inputs = inputs(vec![camera("front")], None);
+    let mut compositor = Compositor::new(
+        ViewKind::Stitched,
+        Arc::clone(&inputs) as Arc<dyn ViewInputs>,
+        Arc::new(SharedActivity::default()),
+        Arc::new(Counters::default()),
+        Geometry::default(),
+    );
+    let now = Instant::now();
+    let mut first = inputs.snapshot().unwrap();
+    compositor.geometry = Geometry::of(&first.settings);
+    first.settings.codec = VideoFormat::Vp8;
+    compositor.accept(first, now);
+    assert_eq!(compositor.format(), VideoFormat::Vp8);
+    assert_eq!(
+        compositor.refresh(now + SNAPSHOT_EVERY),
+        Refresh::Restart,
+        "the settings say automatic now"
+    );
 }

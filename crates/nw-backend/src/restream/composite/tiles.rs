@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gstreamer::prelude::*;
-use gstreamer_video::VideoFrameExt;
+use gstreamer_video::{VideoConverter, VideoFrameExt, VideoFrameRef, VideoInfo};
 use nw_core::camera::{CameraConfig, SUB_STREAM};
 use tokio::sync::RwLock;
 
@@ -39,7 +39,7 @@ use crate::streams::feed::VideoFeed;
 use crate::streams::{Delivery, Media, Phase, SubscriberPolicy, Subscription, Unit};
 
 use super::super::config::CompositeConfig;
-use super::super::layout::{letterbox, Rect};
+use super::super::layout::{even, letterbox, Rect};
 use super::super::relay::{forwards, not_forwarded};
 use super::canvas::{Canvas, Image, PixelFormat};
 
@@ -235,15 +235,108 @@ fn with_image<R>(sample: &gstreamer::Sample, draw: impl FnOnce(&Image<'_>) -> R)
     Some(draw(&image))
 }
 
-/// `sample`'s picture scaled to fit `cell` (its shape kept), as a picture
-/// of the tile's own; the sample itself is not kept.
+/// Shrinks a tile's pictures smoothly: every source pixel counts, where
+/// taking the nearest one turned edges and small text jagged. Kept from
+/// picture to picture (making one costs more than using it) and made again
+/// when the picture's or the tile's size changes.
+#[derive(Default)]
+struct Scaler {
+    made: Option<Scaling>,
+}
+
+struct Scaling {
+    input: VideoInfo,
+    output: VideoInfo,
+    converter: VideoConverter,
+}
+
+impl Scaling {
+    /// From `input` to an I420 picture of `width` × `height`; the colours
+    /// are left as they are.
+    fn new(input: &VideoInfo, width: u32, height: u32) -> Option<Self> {
+        let output = VideoInfo::builder(gstreamer_video::VideoFormat::I420, width, height)
+            .fps(input.fps())
+            .interlace_mode(input.interlace_mode())
+            .colorimetry(&input.colorimetry())
+            .build()
+            .ok()?;
+        let mut config = gstreamer_video::VideoConverterConfig::new();
+        config.set_resampler_method(gstreamer_video::VideoResamplerMethod::Linear);
+        config.set_chroma_resampler_method(gstreamer_video::VideoResamplerMethod::Linear);
+        Some(Self {
+            input: input.clone(),
+            converter: VideoConverter::new(input, &output, Some(config)).ok()?,
+            output,
+        })
+    }
+
+    fn run(&self, buffer: &gstreamer::BufferRef) -> Option<gstreamer::Sample> {
+        let source = VideoFrameRef::from_buffer_ref_readable(buffer, &self.input).ok()?;
+        let mut scaled = gstreamer::Buffer::with_size(self.output.size()).ok()?;
+        {
+            let writable = scaled.get_mut()?;
+            let mut target =
+                VideoFrameRef::from_buffer_ref_writable(writable, &self.output).ok()?;
+            self.converter.frame_ref(&source, &mut target);
+        }
+        let caps = self.output.to_caps().ok()?;
+        Some(
+            gstreamer::Sample::builder()
+                .buffer(&scaled)
+                .caps(&caps)
+                .build(),
+        )
+    }
+}
+
+impl Scaler {
+    /// `sample`'s picture scaled to fit `cell`, as [`scaled_picture`].
+    fn picture(&mut self, sample: &gstreamer::Sample, cell: Rect) -> Option<Canvas> {
+        // Anything the converter does not take is drawn the plain way.
+        self.smooth(sample, cell)
+            .or_else(|| scaled_picture(sample, cell))
+    }
+
+    fn smooth(&mut self, sample: &gstreamer::Sample, cell: Rect) -> Option<Canvas> {
+        let input = VideoInfo::from_caps(sample.caps()?).ok()?;
+        if !matches!(
+            input.format(),
+            gstreamer_video::VideoFormat::Nv12 | gstreamer_video::VideoFormat::I420
+        ) {
+            return None;
+        }
+        let fit = fitted(input.width(), input.height(), cell);
+        let (width, height) = (even(fit.width).max(2), even(fit.height).max(2));
+        if (width, height) == (input.width(), input.height()) {
+            return None; // Already its size: copied as it is.
+        }
+        let current = self.made.take().filter(|made| {
+            made.input == input && (made.output.width(), made.output.height()) == (width, height)
+        });
+        let made = match current {
+            Some(made) => made,
+            None => Scaling::new(&input, width, height)?,
+        };
+        let scaled = made.run(sample.buffer()?);
+        self.made = Some(made);
+        scaled_picture(&scaled?, Rect::new(0, 0, width, height))
+    }
+}
+
+/// Where a `width` × `height` picture goes in a tile the size of `cell`.
+fn fitted(width: u32, height: u32, cell: Rect) -> Rect {
+    letterbox(
+        width,
+        height,
+        Rect::new(0, 0, cell.width.max(2), cell.height.max(2)),
+    )
+}
+
+/// `sample`'s picture scaled to fit `cell` (its shape kept) by its nearest
+/// pixels, as a picture of the tile's own; the sample itself is not kept.
 pub fn scaled_picture(sample: &gstreamer::Sample, cell: Rect) -> Option<Canvas> {
     with_image(sample, |image| {
-        let fit = letterbox(
-            image.width,
-            image.height,
-            Rect::new(0, 0, cell.width.max(2), cell.height.max(2)),
-        );
+        let fit = fitted(image.width, image.height, cell);
         let mut picture = Canvas::new(fit.width, fit.height);
         let (width, height) = (picture.width(), picture.height());
         picture.blit(image, Rect::new(0, 0, width, height));
@@ -271,10 +364,12 @@ impl OwnDecoder {
         gstreamer::init().map_err(|error| error.to_string())?;
         // The sub stream (the main one when the camera has none).
         let subscription = inputs.open(camera, SUB_STREAM)?;
+        // Pictures the view has no use for are dropped before the work of
+        // converting and scaling them, not after.
         let description = format!(
-            "appsrc name=src format=time is-live=true block=false ! decodebin ! videoconvert ! \
-             videoscale ! videorate drop-only=true max-rate={} ! capsfilter name=size ! \
-             appsink name=sink sync=false max-buffers=2 drop=true",
+            "appsrc name=src format=time is-live=true block=false ! decodebin ! \
+             videorate drop-only=true max-rate={} ! videoconvert ! videoscale ! \
+             capsfilter name=size ! appsink name=sink sync=false max-buffers=2 drop=true",
             fps.max(1)
         );
         let pipeline = crate::pipeline::builder::build(&description).map_err(|e| e.to_string())?;
@@ -422,6 +517,7 @@ pub struct Tile {
     /// It may not decode its camera and nothing shares pictures of it.
     unavailable: bool,
     picture: Option<Canvas>,
+    scaler: Scaler,
     _count: Counted,
 }
 
@@ -447,6 +543,7 @@ impl Tile {
             retry_at: None,
             unavailable: false,
             picture: None,
+            scaler: Scaler::default(),
             _count: count,
         }
     }
@@ -529,7 +626,7 @@ impl Tile {
         let mut failed = None;
         if let Some(own) = &self.own {
             if let Some(sample) = own.latest() {
-                if let Some(picture) = scaled_picture(&sample, cell) {
+                if let Some(picture) = self.scaler.picture(&sample, cell) {
                     self.picture = Some(picture);
                 }
             }
@@ -600,7 +697,7 @@ impl Tile {
             };
             // Scaled now and the sample let go at once: holding a decoder's
             // picture could starve its buffer pool.
-            if let Some(picture) = scaled_picture(&frame.sample, cell) {
+            if let Some(picture) = self.scaler.picture(&frame.sample, cell) {
                 found = Some(picture);
             }
         }
@@ -674,6 +771,67 @@ mod tests {
         assert!(scaled_picture(&other, Rect::new(0, 0, 32, 32)).is_none());
         let bare = gstreamer::Sample::builder().build();
         assert!(scaled_picture(&bare, Rect::new(0, 0, 32, 32)).is_none());
+    }
+
+    /// A picture of one-pixel black and white columns.
+    fn striped(format: &str, width: u32, height: u32) -> gstreamer::Sample {
+        gstreamer::init().unwrap();
+        let (w, h) = (width as usize, height as usize);
+        let mut data: Vec<u8> = (0..w * h)
+            .map(|at| if at % w % 2 == 0 { 16 } else { 235 })
+            .collect();
+        data.extend(vec![128u8; w * h / 2]);
+        let caps: gstreamer::Caps =
+            format!("video/x-raw,format={format},width={width},height={height},framerate=10/1")
+                .parse()
+                .unwrap();
+        gstreamer::Sample::builder()
+            .buffer(&gstreamer::Buffer::from_slice(data))
+            .caps(&caps)
+            .build()
+    }
+
+    #[test]
+    fn shrinking_blends_pixels_instead_of_skipping_them() {
+        let cell = Rect::new(0, 0, 320, 180);
+        for format in ["NV12", "I420"] {
+            let sample = striped(format, 1280, 720);
+            let nearest = scaled_picture(&sample, cell).unwrap();
+            assert_eq!(nearest.pixel(100, 90).unwrap().y, 16, "all white lost");
+            let mut scaler = Scaler::default();
+            let smooth = scaler.picture(&sample, cell).unwrap();
+            assert_eq!((smooth.width(), smooth.height()), (320, 180));
+            let pixel = smooth.pixel(100, 90).unwrap();
+            assert!((100..=150).contains(&pixel.y), "{format}: {pixel:?}");
+            assert!((126..=130).contains(&pixel.u), "{format}: {pixel:?}");
+            // Another tile size: scaled for that one.
+            let small = scaler.picture(&sample, Rect::new(0, 0, 160, 90)).unwrap();
+            assert_eq!((small.width(), small.height()), (160, 90));
+            // Its own size: exactly the pixels it came with.
+            let whole = scaler.picture(&sample, Rect::new(0, 0, 1280, 720)).unwrap();
+            assert_eq!(whole.pixel(101, 90).unwrap().y, 235);
+        }
+    }
+
+    /// How long scaling one picture takes: `cargo test -- --ignored
+    /// --nocapture scaling_cost`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn scaling_cost() {
+        for (width, height) in [(640, 360), (1920, 1080), (3840, 2160)] {
+            let sample = striped("NV12", width, height);
+            let cell = Rect::new(0, 0, 320, 180);
+            let mut scaler = Scaler::default();
+            let time = |run: &mut dyn FnMut()| {
+                run();
+                let start = Instant::now();
+                (0..200).for_each(|_| run());
+                start.elapsed().as_secs_f64() * 1000.0 / 200.0
+            };
+            let nearest = time(&mut || drop(scaled_picture(&sample, cell)));
+            let smooth = time(&mut || drop(scaler.picture(&sample, cell)));
+            eprintln!("{width}x{height}: nearest {nearest:.3} ms, smooth {smooth:.3} ms");
+        }
     }
 
     #[test]

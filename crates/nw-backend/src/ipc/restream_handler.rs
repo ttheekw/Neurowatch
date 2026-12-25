@@ -6,7 +6,9 @@
 //!                     password as `KEPT_SECRET` (empty when none is set);
 //!                     `urls` every RTSP address (the three composite views,
 //!                     each camera's main and sub stream) for the advertised
-//!                     host; `lan_address` the detected LAN IPv4 address.
+//!                     host; `lan_address` the detected LAN IPv4 address;
+//!                     `video_formats` the `composite.codec` values this
+//!                     computer can encode.
 //!   restream.update — {config: {..}} or the bare section → the same as
 //!                     `restream.get` (administrators). Fields left out keep
 //!                     their saved value; a password sent as `KEPT_SECRET`
@@ -24,7 +26,8 @@ use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
 use crate::app_state::AppState;
-use crate::restream::config::RestreamConfig;
+use crate::restream::composite::encoder;
+use crate::restream::config::{RestreamConfig, VideoFormat};
 use crate::restream::relay::{forwards, not_forwarded};
 use crate::restream::{net, urls, RestreamChanges, RestreamStatus};
 
@@ -76,7 +79,7 @@ impl RestreamHandler {
             )
         };
         // The route probe and interface scan run off the async threads.
-        let lan = tokio::task::spawn_blocking(net::lan_ipv4)
+        let (lan, formats) = tokio::task::spawn_blocking(|| (net::lan_ipv4(), video_formats()))
             .await
             .map_err(|e| RpcError::internal(e.to_string()))?;
         let host = config
@@ -94,6 +97,7 @@ impl RestreamHandler {
             "config": config.masked(),
             "urls": addresses,
             "lan_address": lan.to_string(),
+            "video_formats": formats,
             "status": status,
         }))
     }
@@ -107,6 +111,12 @@ impl RestreamHandler {
                 .restream
                 .replaced_by(changes)
                 .map_err(RpcError::invalid_params)?;
+            // Only a new choice is refused: other settings can still be saved
+            // when a graphics driver has gone.
+            let format = next.composite.codec;
+            if format != st.config.restream.composite.codec && !encoder::available(format) {
+                return Err(RpcError::invalid_params(encoder::none_left(format)));
+            }
             let previous = std::mem::replace(&mut st.config.restream, next);
             if let Err(error) = st.save_config() {
                 st.config.restream = previous;
@@ -124,6 +134,14 @@ impl RestreamHandler {
         service.reconfigured();
         self.current().await
     }
+}
+
+/// The video formats this computer has an encoder for.
+fn video_formats() -> Vec<VideoFormat> {
+    VideoFormat::ALL
+        .into_iter()
+        .filter(|format| encoder::available(*format))
+        .collect()
 }
 
 /// The server's status, with what only the configuration knows.
@@ -211,6 +229,39 @@ mod tests {
 
     fn handler() -> (RestreamHandler, Arc<RwLock<AppState>>, Cleanup) {
         handler_with(config_with_cameras())
+    }
+
+    #[tokio::test]
+    async fn the_video_format_is_saved_when_this_computer_has_it() {
+        let (handler, state, _cleanup) = handler();
+        let reply = handler.dispatch("restream.get", &json!({})).await.unwrap();
+        assert_eq!(reply["config"]["composite"]["codec"], "auto");
+        let formats = reply["video_formats"].as_array().unwrap().clone();
+        for format in VideoFormat::ALL {
+            let name = serde_json::to_value(format).unwrap();
+            let saved = handler
+                .dispatch("restream.update", &json!({"composite": {"codec": name}}))
+                .await;
+            let before = state.read().await.config.restream.composite.codec;
+            if formats.contains(&name) {
+                assert_eq!(saved.unwrap()["config"]["composite"]["codec"], name);
+                assert_eq!(before, format);
+            } else if format != VideoFormat::Auto {
+                assert!(saved.is_err(), "{format:?} has no encoder here");
+                assert_ne!(before, format);
+            }
+        }
+        assert!(handler
+            .dispatch("restream.update", &json!({"composite": {"codec": "mpeg2"}}))
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn settings_saved_before_the_video_format_existed_are_automatic() {
+        let saved: crate::restream::config::CompositeConfig =
+            serde_json::from_value(json!({"width": 640, "height": 360, "fps": 5})).unwrap();
+        assert_eq!(saved.codec, VideoFormat::Auto);
     }
 
     #[tokio::test]
@@ -448,6 +499,7 @@ mod tests {
             camera_id: None,
             clients: 1,
             encoder: None,
+            problem: None,
         };
         let status = RestreamStatus {
             state: "running",

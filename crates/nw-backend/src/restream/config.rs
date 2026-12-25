@@ -67,6 +67,36 @@ pub struct RestreamAccess {
     pub password_ha1: String,
 }
 
+/// The video format the composite views are sent in. Cameras' own addresses
+/// always pass on what the camera sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoFormat {
+    /// H.264 with a hardware encoder, else VP8 on the CPU.
+    #[default]
+    Auto,
+    /// H.264, hardware only.
+    H264,
+    /// H.265, hardware only.
+    H265,
+    /// VP8, on the CPU.
+    Vp8,
+}
+
+impl VideoFormat {
+    pub const ALL: [VideoFormat; 4] = [Self::Auto, Self::H264, Self::H265, Self::Vp8];
+
+    /// As people read it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatic",
+            Self::H264 => "H.264",
+            Self::H265 => "H.265",
+            Self::Vp8 => "VP8",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompositeConfig {
@@ -74,6 +104,7 @@ pub struct CompositeConfig {
     pub height: u32,
     /// Frames per second of the composite views.
     pub fps: u32,
+    pub codec: VideoFormat,
     /// How long a camera stays in the Motion and Smart views after its last
     /// activity.
     pub inactivity_secs: u32,
@@ -101,6 +132,7 @@ impl Default for CompositeConfig {
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
             fps: DEFAULT_FPS,
+            codec: VideoFormat::Auto,
             inactivity_secs: DEFAULT_INACTIVITY_SECS,
             excluded_cameras: Vec::new(),
         }
@@ -403,6 +435,7 @@ mod tests {
             width: 1920,
             height: 1080,
             fps: 15,
+            codec: VideoFormat::H265,
             inactivity_secs: 60,
             excluded_cameras: vec!["cam-a".into()],
         };

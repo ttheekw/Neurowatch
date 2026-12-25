@@ -199,6 +199,10 @@ pub trait MediaSource: Send + Sync {
     fn encoder(&self) -> Option<String> {
         None
     }
+    /// Why a composite view could not be made (status shows it).
+    fn problem(&self) -> Option<String> {
+        None
+    }
 }
 
 struct Inner {

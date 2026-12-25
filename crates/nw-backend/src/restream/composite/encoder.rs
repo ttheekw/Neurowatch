@@ -2,8 +2,12 @@
 //! [`transcode::ENCODERS`] (VA-API, NVENC, Quick Sync, Media Foundation,
 //! V4L2), else the royalty-free `vp8enc` on the CPU, sent as RTP VP8.
 //!
-//! No GPL or patent-encumbered software H.264 encoder is ever used here
-//! ([`production_factories`] is the whole list).
+//! That is the automatic format. The settings may ask for one
+//! ([`VideoFormat`]): H.264 or H.265 (hardware only, never replaced by
+//! another format) or VP8.
+//!
+//! No GPL or patent-encumbered software H.264 or H.265 encoder is ever used
+//! here ([`production_factories`] is the whole list).
 //!
 //! An encoder that fails to start, reports an error, or gives nothing for
 //! [`transcode::TRIAL`] after its first picture went in is given up for
@@ -19,7 +23,33 @@ use std::time::{Duration, Instant};
 
 use gstreamer::prelude::*;
 
+use crate::restream::config::VideoFormat;
 use crate::streams::transcode::{self, next_trial, Encoder, Trial, ENCODERS};
+
+/// The hardware H.265 encoders tried, in order. V4L2 is left out: the boards
+/// NeuroWatch runs on have no H.265 encoder there.
+pub const H265_ENCODERS: [Encoder; 5] = [
+    Encoder {
+        factory: "vah265enc",
+        label: "VA-API (H.265)",
+    },
+    Encoder {
+        factory: "vah265lpenc",
+        label: "VA-API (H.265)",
+    },
+    Encoder {
+        factory: "nvh265enc",
+        label: "NVENC (H.265)",
+    },
+    Encoder {
+        factory: "qsvh265enc",
+        label: "Quick Sync (H.265)",
+    },
+    Encoder {
+        factory: "mfh265enc",
+        label: "Media Foundation (H.265)",
+    },
+];
 
 /// The CPU fallback's factory.
 pub const VP8_FACTORY: &str = "vp8enc";
@@ -39,6 +69,8 @@ pub const BAN: Duration = Duration::from_secs(5 * 60);
 pub enum Choice {
     /// A hardware H.264 encoder.
     Hardware(Encoder),
+    /// A hardware H.265 encoder.
+    HardwareH265(Encoder),
     /// `vp8enc` on the CPU.
     Vp8,
 }
@@ -46,7 +78,7 @@ pub enum Choice {
 impl Choice {
     pub fn factory(self) -> &'static str {
         match self {
-            Choice::Hardware(encoder) => encoder.factory,
+            Choice::Hardware(encoder) | Choice::HardwareH265(encoder) => encoder.factory,
             Choice::Vp8 => VP8_FACTORY,
         }
     }
@@ -54,20 +86,27 @@ impl Choice {
     /// As the status shows it: `VA-API`, `NVENC`, …, or `CPU (VP8)`.
     pub fn label(self) -> &'static str {
         match self {
-            Choice::Hardware(encoder) => encoder.label,
+            Choice::Hardware(encoder) | Choice::HardwareH265(encoder) => encoder.label,
             Choice::Vp8 => VP8_LABEL,
         }
     }
 
-    pub fn is_h264(self) -> bool {
-        matches!(self, Choice::Hardware(_))
+    /// The bit rate for a picture size: H.265 needs less for the same look.
+    fn kbps(self, width: u32, height: u32) -> u32 {
+        let kbps = transcode::target_kbps(width, height, 0);
+        match self {
+            Choice::HardwareH265(_) => (kbps.saturating_mul(7) / 10).max(1),
+            _ => kbps,
+        }
     }
 }
 
-/// Every encoder a composite view may use, in the order tried.
+/// Every encoder a composite view may use, in the order tried (H.264, H.265,
+/// VP8).
 pub fn production_factories() -> impl Iterator<Item = &'static str> {
     ENCODERS
         .iter()
+        .chain(H265_ENCODERS.iter())
         .map(|encoder| encoder.factory)
         .chain(std::iter::once(VP8_FACTORY))
 }
@@ -92,7 +131,9 @@ pub fn give_up(failed: &mut Vec<Trial>, encoder: Encoder) {
 /// What this process learned about its encoders.
 #[derive(Default)]
 struct Learned {
-    proven: Option<Choice>,
+    /// The encoder that worked last, per format asked for: VP8 chosen in the
+    /// settings says nothing about what automatic should use.
+    proven: Vec<(VideoFormat, Choice)>,
     /// Failed encoders and when.
     failed: Vec<(Encoder, Instant)>,
     vp8_failed: Option<Instant>,
@@ -106,32 +147,51 @@ impl Learned {
         self.failed.retain(|(_, at)| fresh(*at));
         self.vp8_failed = self.vp8_failed.filter(|at| fresh(*at));
         // VP8 stood in for a hardware encoder that may work again.
-        if self.failed.len() < before && self.proven == Some(Choice::Vp8) {
-            self.proven = None;
+        if self.failed.len() < before {
+            self.proven
+                .retain(|proven| *proven != (VideoFormat::Auto, Choice::Vp8));
         }
     }
 
-    fn preferred(&mut self, installed: impl Fn(&str) -> bool, now: Instant) -> Option<Choice> {
+    fn prove(&mut self, format: VideoFormat, choice: Choice) {
+        self.proven.retain(|(other, _)| *other != format);
+        self.proven.push((format, choice));
+    }
+
+    fn preferred(
+        &mut self,
+        format: VideoFormat,
+        installed: impl Fn(&str) -> bool,
+        now: Instant,
+    ) -> Option<Choice> {
         self.expire(now);
-        if let Some(proven) = self.proven {
-            return Some(proven);
+        if let Some((_, proven)) = self.proven.iter().find(|(of, _)| *of == format) {
+            return Some(*proven);
         }
+        let vp8 = (self.vp8_failed.is_none() && installed(VP8_FACTORY)).then_some(Choice::Vp8);
         let mut given_up = Vec::new();
         for (encoder, _) in &self.failed {
             give_up(&mut given_up, *encoder);
         }
-        match choose(&installed, &given_up) {
-            Choice::Vp8 if self.vp8_failed.is_some() || !installed(VP8_FACTORY) => None,
-            choice => Some(choice),
+        let h264 = Some(choose(&installed, &given_up)).filter(|choice| *choice != Choice::Vp8);
+        match format {
+            VideoFormat::Auto => h264.or(vp8),
+            VideoFormat::H264 => h264,
+            VideoFormat::H265 => H265_ENCODERS
+                .iter()
+                .find(|encoder| {
+                    installed(encoder.factory)
+                        && !self.failed.iter().any(|(failed, _)| failed == *encoder)
+                })
+                .map(|encoder| Choice::HardwareH265(*encoder)),
+            VideoFormat::Vp8 => vp8,
         }
     }
 
     fn fail(&mut self, choice: Choice, now: Instant) {
-        if self.proven == Some(choice) {
-            self.proven = None;
-        }
+        self.proven.retain(|(_, proven)| *proven != choice);
         match choice {
-            Choice::Hardware(encoder) => {
+            Choice::Hardware(encoder) | Choice::HardwareH265(encoder) => {
                 self.failed.retain(|(other, _)| *other != encoder);
                 self.failed.push((encoder, now));
             }
@@ -141,7 +201,7 @@ impl Learned {
 }
 
 static LEARNED: Mutex<Learned> = Mutex::new(Learned {
-    proven: None,
+    proven: Vec::new(),
     failed: Vec::new(),
     vp8_failed: None,
 });
@@ -154,15 +214,41 @@ fn installed(factory: &str) -> bool {
     gstreamer::init().is_ok() && gstreamer::ElementFactory::find(factory).is_some()
 }
 
-/// The encoder a view starts with now: the one that worked last, else the
-/// first not given up; `None` when even VP8 failed or is missing.
-pub fn preferred() -> Option<Choice> {
-    learned().preferred(installed, Instant::now())
+/// Whether this computer has an encoder for `format`.
+pub fn available(format: VideoFormat) -> bool {
+    available_with(format, installed)
 }
 
-/// `choice` produced pictures: later views start with it.
-pub fn proven(choice: Choice) {
-    learned().proven = Some(choice);
+fn available_with(format: VideoFormat, installed: impl Fn(&str) -> bool) -> bool {
+    Learned::default()
+        .preferred(format, installed, Instant::now())
+        .is_some()
+}
+
+/// The encoder a view in `format` starts with now: the one that worked last,
+/// else the first not given up; `None` when every one of that format failed
+/// or is missing.
+pub fn preferred(format: VideoFormat) -> Option<Choice> {
+    learned().preferred(format, installed, Instant::now())
+}
+
+/// `choice` produced pictures for `format`: later views start with it.
+pub fn proven(format: VideoFormat, choice: Choice) {
+    learned().prove(format, choice);
+}
+
+/// Why a view in `format` cannot be made when nothing encodes it.
+pub fn none_left(format: VideoFormat) -> String {
+    match format {
+        VideoFormat::Auto => "No video encoder works on this computer".to_owned(),
+        VideoFormat::H264 | VideoFormat::H265 => format!(
+            "No {} hardware encoder works on this computer; choose another video format",
+            format.label()
+        ),
+        VideoFormat::Vp8 => {
+            "The VP8 encoder does not work on this computer; choose another video format".to_owned()
+        }
+    }
 }
 
 /// `choice` failed: not tried again by this process for [`BAN`].
@@ -170,7 +256,7 @@ pub fn failed(choice: Choice) {
     learned().fail(choice, Instant::now());
 }
 
-/// One encoded frame: an H.264 access unit (Annex-B, parameter sets before
+/// One encoded frame: an H.264 or H.265 access unit (Annex-B, parameter sets before
 /// every keyframe) or a VP8 frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Encoded {
@@ -189,6 +275,11 @@ pub fn encoder_chain(choice: Choice, kbps: u32, gop: u32) -> String {
              video/x-h264,stream-format=byte-stream,alignment=au",
             encoder.factory
         ),
+        Choice::HardwareH265(encoder) => format!(
+            "{} name=enc ! h265parse config-interval=-1 ! \
+             video/x-h265,stream-format=byte-stream,alignment=au",
+            encoder.factory
+        ),
         Choice::Vp8 => format!(
             "{VP8_FACTORY} name=enc deadline=1 cpu-used=8 end-usage=cbr lag-in-frames=0 \
              target-bitrate={} keyframe-max-dist={gop} threads=2",
@@ -200,7 +291,7 @@ pub fn encoder_chain(choice: Choice, kbps: u32, gop: u32) -> String {
 /// The whole pipeline: I420 pictures in, encoded frames out.
 pub fn pipeline_description(choice: Choice, width: u32, height: u32, fps: u32) -> String {
     let fps = fps.max(1);
-    let kbps = transcode::target_kbps(width, height, 0);
+    let kbps = choice.kbps(width, height);
     format!(
         "appsrc name=src is-live=true format=time block=false \
          caps=video/x-raw,format=I420,width={width},height={height},framerate={fps}/1 ! \
@@ -245,11 +336,11 @@ impl EncoderPipeline {
         let sink = element("sink")?
             .downcast::<gstreamer_app::AppSink>()
             .map_err(|_| "the encoder output is not an appsink".to_owned())?;
-        if let Choice::Hardware(_) = choice {
+        if choice != Choice::Vp8 {
             if let Some(encoder) = pipeline.by_name("enc") {
                 transcode::configure_unsteered(
                     &encoder,
-                    transcode::target_kbps(width, height, 0),
+                    choice.kbps(width, height),
                     fps.saturating_mul(2),
                 );
             }
@@ -400,21 +491,61 @@ mod tests {
         let start = Instant::now();
         let hardware = Choice::Hardware(ENCODERS[0]);
         let installed = |name: &str| name == ENCODERS[0].factory || name == VP8_FACTORY;
+        let auto = VideoFormat::Auto;
         let mut learned = Learned::default();
         learned.fail(hardware, start);
-        assert_eq!(learned.preferred(installed, start), Some(Choice::Vp8));
-        learned.proven = Some(Choice::Vp8);
+        assert_eq!(learned.preferred(auto, installed, start), Some(Choice::Vp8));
+        learned.prove(auto, Choice::Vp8);
         let soon = start + BAN - Duration::from_secs(1);
-        assert_eq!(learned.preferred(installed, soon), Some(Choice::Vp8));
-        assert_eq!(learned.preferred(installed, start + BAN), Some(hardware));
+        assert_eq!(learned.preferred(auto, installed, soon), Some(Choice::Vp8));
+        assert_eq!(
+            learned.preferred(auto, installed, start + BAN),
+            Some(hardware)
+        );
         // With everything failed there is none, until the bans end.
         learned.fail(hardware, start + BAN);
         learned.fail(Choice::Vp8, start + BAN);
-        assert_eq!(learned.preferred(installed, start + BAN), None);
+        assert_eq!(learned.preferred(auto, installed, start + BAN), None);
         assert_eq!(
-            learned.preferred(installed, start + BAN * 2),
+            learned.preferred(auto, installed, start + BAN * 2),
             Some(hardware)
         );
+    }
+
+    #[test]
+    fn a_chosen_format_is_never_replaced_by_another() {
+        let now = Instant::now();
+        let mut learned = Learned::default();
+        let all = |_: &str| true;
+        let h265 = Choice::HardwareH265(H265_ENCODERS[0]);
+        assert_eq!(learned.preferred(VideoFormat::H265, all, now), Some(h265));
+        assert_eq!(
+            learned.preferred(VideoFormat::Vp8, all, now),
+            Some(Choice::Vp8)
+        );
+        // VP8 chosen and working does not make automatic use it.
+        learned.prove(VideoFormat::Vp8, Choice::Vp8);
+        assert_eq!(
+            learned.preferred(VideoFormat::Auto, all, now),
+            Some(Choice::Hardware(ENCODERS[0]))
+        );
+        learned.fail(h265, now);
+        assert_eq!(
+            learned.preferred(VideoFormat::H265, all, now),
+            Some(Choice::HardwareH265(H265_ENCODERS[1])),
+            "the next H.265 encoder"
+        );
+        // Without its encoders there is none, not another format.
+        let vp8_only = |name: &str| name == VP8_FACTORY;
+        for (format, there) in [
+            (VideoFormat::Auto, true),
+            (VideoFormat::H264, false),
+            (VideoFormat::H265, false),
+            (VideoFormat::Vp8, true),
+        ] {
+            assert_eq!(available_with(format, vp8_only), there, "{format:?}");
+        }
+        assert!(none_left(VideoFormat::H265).contains("No H.265 hardware encoder"));
     }
 
     #[test]
@@ -422,10 +553,8 @@ mod tests {
         assert_eq!(choose(|_| false, &[]), Choice::Vp8);
         assert_eq!(Choice::Vp8.factory(), "vp8enc");
         assert_eq!(Choice::Vp8.label(), "CPU (VP8)");
-        assert!(!Choice::Vp8.is_h264());
         let vaapi = Choice::Hardware(ENCODERS[0]);
         assert_eq!(vaapi.label(), "VA-API");
-        assert!(vaapi.is_h264());
     }
 
     #[test]
@@ -440,10 +569,15 @@ mod tests {
                 "qsvh264enc",
                 "mfh264enc",
                 "v4l2h264enc",
+                "vah265enc",
+                "vah265lpenc",
+                "nvh265enc",
+                "qsvh265enc",
+                "mfh265enc",
                 "vp8enc"
             ]
         );
-        for forbidden in ["x264enc", "openh264enc"] {
+        for forbidden in ["x264enc", "openh264enc", "x265enc"] {
             assert!(!factories.contains(&forbidden), "{forbidden}");
             // Even when installed, it is never what `choose` returns.
             let only = |name: &str| name == forbidden;
@@ -470,6 +604,11 @@ mod tests {
         assert!(
             h264.contains("stream-format=byte-stream,alignment=au"),
             "{h264}"
+        );
+        let h265 = pipeline_description(Choice::HardwareH265(H265_ENCODERS[0]), 1280, 720, 10);
+        assert!(
+            h265.contains("vah265enc name=enc ! h265parse config-interval=-1"),
+            "{h265}"
         );
         let vp8 = pipeline_description(Choice::Vp8, 640, 360, 0);
         assert!(vp8.contains("framerate=1/1"), "{vp8}");

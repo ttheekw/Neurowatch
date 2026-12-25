@@ -113,6 +113,7 @@ def test_selecting_an_event_plays_its_padded_clip_and_pauses_at_its_end(qtbot):
     recorder.frames[0].picture(T0 + 10_000)
     assert shown == [True] and player.playing
     assert player.length_text().startswith("0:13 / 0:48")
+    assert player._video._overlay_ts_ms == T0 + 10_000, "the recording's time, not the time now"
     # The picture past the clip's end: paused there.
     recorder.frames[0].picture(T0 + 45_200)
     assert not player.playing and player.ended

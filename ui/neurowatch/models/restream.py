@@ -25,6 +25,8 @@ __all__ = [
     "MAX_INACTIVITY_SECS",
     "MIN_INACTIVITY_SECS",
     "RESOLUTIONS",
+    "VIDEO_FORMATS",
+    "VIDEO_FORMAT_HINTS",
     "VIEW_HINTS",
     "VIEW_KEYS",
     "VIEW_LABELS",
@@ -43,6 +45,21 @@ DEFAULT_BIND_ADDRESS = "0.0.0.0"
 #: Composite view sizes the recorder accepts, smallest first.
 RESOLUTIONS: tuple[tuple[int, int], ...] = ((640, 360), (1280, 720), (1920, 1080))
 DEFAULT_RESOLUTION = (1280, 720)
+#: How the composite views are encoded: the recorder's value, its label.
+VIDEO_FORMATS: tuple[tuple[str, str], ...] = (
+    ("auto", "Automatic"),
+    ("h264", "H.264"),
+    ("h265", "H.265"),
+    ("vp8", "VP8"),
+)
+#: What each format means for the players and this computer.
+VIDEO_FORMAT_HINTS: dict[str, str] = {
+    "auto": "H.264 on the graphics hardware, or VP8 on the CPU without it.",
+    "h264": "Plays almost everywhere. Encoded on the graphics hardware only.",
+    "h265": "Uses less network than H.264, but fewer players and TVs open it. Encoded on the "
+    "graphics hardware only.",
+    "vp8": "Encoded on the CPU, on any computer. Some TVs cannot play it.",
+}
 DEFAULT_FPS = 10
 MAX_FPS = 30
 DEFAULT_INACTIVITY_SECS = 30
@@ -130,6 +147,8 @@ class RestreamSettings:
     width: int = DEFAULT_RESOLUTION[0]
     height: int = DEFAULT_RESOLUTION[1]
     fps: int = DEFAULT_FPS
+    #: One of :data:`VIDEO_FORMATS`; None: the recorder has no such setting.
+    codec: str | None = None
     inactivity_secs: int = DEFAULT_INACTIVITY_SECS
     #: Cameras left out of the composite views; new cameras are included.
     excluded_cameras: list[str] = field(default_factory=list)
@@ -155,6 +174,7 @@ class RestreamSettings:
             width=size[0],
             height=size[1],
             fps=_int(composite.get("fps"), 1, MAX_FPS, DEFAULT_FPS),
+            codec=next((key for key, _ in VIDEO_FORMATS if key == composite.get("codec")), None),
             inactivity_secs=_int(
                 composite.get("inactivity_secs"),
                 MIN_INACTIVITY_SECS,
@@ -186,6 +206,7 @@ class RestreamSettings:
                 "width": self.width,
                 "height": self.height,
                 "fps": self.fps,
+                **({"codec": self.codec} if self.codec is not None else {}),
                 "inactivity_secs": self.inactivity_secs,
                 "excluded_cameras": excluded,
             },
@@ -354,6 +375,8 @@ class StreamStatus:
     clients: int = 0
     #: What encodes a running composite view; ``None`` for cameras.
     encoder: str | None = None
+    #: Why a composite view could not be made when a player asked for it.
+    problem: str | None = None
 
 
 @dataclass(frozen=True)
@@ -390,6 +413,7 @@ class RestreamStatus:
                     camera_id=camera_id if isinstance(camera_id, str) else None,
                     clients=_int(stream.get("clients"), 0, 1 << 31, 0),
                     encoder=encoder if isinstance(encoder, str) and encoder else None,
+                    problem=_str(stream.get("problem")) or None,
                 )
             )
         return cls(
@@ -402,6 +426,12 @@ class RestreamStatus:
             cameras_left_out=_int(data.get("cameras_left_out"), 0, 1 << 31, 0),
             streams=tuple(streams),
         )
+
+    @property
+    def view_problem(self) -> str:
+        """Why a composite view cannot be made; empty when nothing is wrong."""
+        problem = next((s.problem for s in self.streams if s.problem), None)
+        return f"{problem}." if problem else ""
 
     @property
     def running_views(self) -> tuple[StreamStatus, ...]:

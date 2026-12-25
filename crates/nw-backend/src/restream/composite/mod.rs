@@ -40,7 +40,9 @@ use futures_util::future::BoxFuture;
 use nw_core::camera::CameraConfig;
 
 use super::activity::SharedActivity;
-use super::config::{CompositeConfig, DEFAULT_FPS, DEFAULT_HEIGHT, DEFAULT_WIDTH, MAX_FPS};
+use super::config::{
+    CompositeConfig, VideoFormat, DEFAULT_FPS, DEFAULT_HEIGHT, DEFAULT_WIDTH, MAX_FPS,
+};
 use super::layout::{self, even, letterbox, Rect, MAX_TILES};
 use super::rtp::{nal_units, ntp_from_unix_us, Packetizer, Payload};
 use super::server::{Directory, Found};
@@ -163,7 +165,7 @@ fn inset(cell: Rect, gap: u32) -> Rect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Refresh {
     Go,
-    /// The picture size or rate changed: the stream starts again.
+    /// The picture size, rate or video format changed: the stream starts again.
     Restart,
 }
 
@@ -224,11 +226,20 @@ impl Compositor {
         let Some(snapshot) = self.inputs.snapshot() else {
             return Refresh::Go;
         };
-        if Geometry::of(&snapshot.settings) != self.geometry {
+        if Geometry::of(&snapshot.settings) != self.geometry
+            || snapshot.settings.codec != self.format()
+        {
             return Refresh::Restart;
         }
         self.accept(snapshot, now);
         Refresh::Go
+    }
+
+    /// The video format asked for.
+    fn format(&self) -> VideoFormat {
+        self.snapshot
+            .as_ref()
+            .map_or_else(VideoFormat::default, |snapshot| snapshot.settings.codec)
     }
 
     /// Keep a tile for each of `wanted`, in its order: existing tiles
@@ -335,10 +346,10 @@ struct Output {
 
 impl Output {
     fn new(fanout: Arc<Fanout>, choice: Choice) -> Self {
-        let payload = if choice.is_h264() {
-            Payload::H264
-        } else {
-            Payload::Vp8
+        let payload = match choice {
+            Choice::Hardware(_) => Payload::H264,
+            Choice::HardwareH265(_) => Payload::H265,
+            Choice::Vp8 => Payload::Vp8,
         };
         let ts_start = random_u32();
         Self {
@@ -352,18 +363,24 @@ impl Output {
         }
     }
 
-    /// The description players get: the codec in use, with the H.264
-    /// parameter sets of `keyframe`.
+    /// The description players get: the codec in use, with the H.264 or
+    /// H.265 parameter sets of `keyframe`.
     fn description(&self, keyframe: &[u8]) -> StreamDescription {
-        let codec = if self.choice.is_h264() {
-            let parameter_sets = nal_units(keyframe)
+        let sets = |is_set: fn(u8) -> bool| {
+            nal_units(keyframe)
                 .into_iter()
-                .filter(|nal| matches!(nal.first().map(|b| b & 0x1f), Some(7 | 8)))
+                .filter(|nal| nal.first().is_some_and(|first| is_set(*first)))
                 .map(<[u8]>::to_vec)
-                .collect();
-            Codec::H264 { parameter_sets }
-        } else {
-            Codec::Vp8
+                .collect()
+        };
+        let codec = match self.choice {
+            Choice::Hardware(_) => Codec::H264 {
+                parameter_sets: sets(|first| matches!(first & 0x1f, 7 | 8)),
+            },
+            Choice::HardwareH265(_) => Codec::H265 {
+                parameter_sets: sets(|first| matches!((first >> 1) & 0x3f, 32..=34)),
+            },
+            Choice::Vp8 => Codec::Vp8,
         };
         StreamDescription {
             tracks: vec![Track {
@@ -419,6 +436,7 @@ struct ViewThread {
     counters: Arc<Counters>,
     fanout: Arc<Fanout>,
     encoder: Arc<Mutex<Option<&'static str>>>,
+    problem: Arc<Mutex<Option<String>>>,
 }
 
 /// How a view's thread ended.
@@ -449,6 +467,7 @@ impl ViewThread {
             }
             Ended::Failed(error) => {
                 tracing::warn!(view, %error, "Restreaming composite view stopped");
+                *lock(&self.problem) = Some(error.clone());
                 self.fanout.finish(Some(error));
             }
         }
@@ -497,8 +516,9 @@ impl ViewThread {
                 return Ended::Restart;
             }
             if running.is_none() {
-                let Some(choice) = encoder::preferred() else {
-                    return Ended::Failed("no video encoder works on this computer".into());
+                let format = compositor.format();
+                let Some(choice) = encoder::preferred(format) else {
+                    return Ended::Failed(encoder::none_left(format));
                 };
                 match EncoderPipeline::start(choice, geometry.width, geometry.height, geometry.fps)
                 {
@@ -532,7 +552,8 @@ impl ViewThread {
                 pipeline.push(canvas.bytes());
                 let frames = pipeline.pull();
                 if !frames.is_empty() && !proven {
-                    encoder::proven(pipeline.choice());
+                    encoder::proven(compositor.format(), pipeline.choice());
+                    *lock(&self.problem) = None;
                     proven = true;
                 }
                 if let Some(out) = output.as_mut() {
@@ -581,6 +602,8 @@ pub struct CompositeView {
     counters: Arc<Counters>,
     fanout: Arc<Fanout>,
     encoder: Arc<Mutex<Option<&'static str>>>,
+    /// Why it could not be made last time, until it can.
+    problem: Arc<Mutex<Option<String>>>,
     describe_linger: Duration,
 }
 
@@ -602,6 +625,7 @@ impl CompositeView {
             counters: Arc::clone(&self.counters),
             fanout: Arc::clone(&self.fanout),
             encoder: Arc::clone(&self.encoder),
+            problem: Arc::clone(&self.problem),
         };
         let spawned = std::thread::Builder::new()
             .name(format!("restream-{}", self.kind.key()))
@@ -631,6 +655,10 @@ impl MediaSource for CompositeView {
     fn encoder(&self) -> Option<String> {
         let label: Option<&'static str> = *lock(&self.encoder);
         label.map(str::to_owned)
+    }
+
+    fn problem(&self) -> Option<String> {
+        lock(&self.problem).clone()
     }
 }
 
@@ -674,6 +702,7 @@ impl CompositeViews {
                     counters: Arc::clone(&counters),
                     fanout: Fanout::with_linger(linger),
                     encoder: Arc::new(Mutex::new(None)),
+                    problem: Arc::new(Mutex::new(None)),
                     describe_linger,
                 })
             })
@@ -688,6 +717,13 @@ impl CompositeViews {
     /// What every view is doing.
     pub fn counters(&self) -> &Arc<Counters> {
         &self.counters
+    }
+
+    /// Forget why views could not be made: the settings changed.
+    pub fn clear_problems(&self) {
+        for view in &self.views {
+            *lock(&view.problem) = None;
+        }
     }
 
     /// Views running now.

@@ -38,6 +38,15 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   turn it on; only administrators can change it, and everyone can copy the
   addresses. On Windows, the firewall may ask once to allow NeuroWatch on your
   network when you turn it on.
+- **Fixed: "Camera offline" for a camera that was only still connecting** when
+  NeuroWatch started. A camera now has a minute to answer after a start before it
+  is reported; one that has answered is reported as quickly as before.
+- **Fixed: an event's clip showed the time now** in the picture's corner instead
+  of the time it was recorded.
+- **Choose the video format of the combined views** (Stitched, Motion and Smart
+  View): Automatic, H.264, H.265 or VP8. H.264 and H.265 need a hardware encoder;
+  formats this computer cannot encode are greyed out. Automatic works as before,
+  and a camera's own address still passes on what the camera sends.
 - **Restreaming with many cameras.** The page lists 15 cameras' addresses at a
   time, with a search field; with 256 cameras it opened after about nine seconds,
   now in well under one. Cameras for the combined views can be found by name and
