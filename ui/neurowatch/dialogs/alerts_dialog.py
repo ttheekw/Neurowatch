@@ -2,6 +2,11 @@
 (rules), and what was sent lately. The recorder sends the alerts itself, so
 they keep coming while this app is closed; this dialog edits its settings
 (``alerts.get`` / ``alerts.set``) on worker threads.
+
+**Snoozed & ignored** (on recorders that have them) lists the cameras whose
+alerts are snoozed and the ignore spots saved with "This was nothing". Each
+**Unsnooze** or **Remove** takes effect at once, apart from Save Changes,
+which never sends them (the recorder keeps them).
 """
 
 from __future__ import annotations
@@ -33,7 +38,12 @@ from neurowatch.models.alerts import (
     Rule,
     channel_summary,
     new_id,
+    parse_ignore_spots,
+    parse_snoozes,
     rule_summary,
+    snooze_text,
+    spot_area_text,
+    spot_kind_text,
 )
 from neurowatch.models.event_sources import EventSources
 from neurowatch.theme import (
@@ -83,6 +93,8 @@ class AlertsDialog(QDialog):
         self._saved = AlertSettings()
         self._sources = EventSources.fallback()
         self._workers: set[_Calls] = set()
+        self._quiet_page: QWidget | None = None
+        self._snoozed_ids: list[str] = []
         self.setWindowTitle("Alert Notifications")
         self.setMinimumSize(620, 520)
         apply_dialog_theme(self)
@@ -247,6 +259,9 @@ class AlertsDialog(QDialog):
         self._note("")
         self._render()
         self._show_history(results.get("history"))
+        if self._settings.explain_supported:
+            self._build_quiet_tab()
+            self._render_quiet()
 
     def _load_history(self) -> None:
         self._run(
@@ -289,8 +304,128 @@ class AlertsDialog(QDialog):
         self._settings = AlertSettings.from_dict(saved)
         self._saved = copy.deepcopy(self._settings)
         self._render()
+        self._render_quiet()
         saved_at = recorder_time.format_ms(time.time() * 1000, "%H:%M:%S")
         self._note(f"Saved at {saved_at}.", "success")
+
+    # -- snoozed & ignored ---------------------------------------------
+
+    def _build_quiet_tab(self) -> None:
+        if self._quiet_page is not None:
+            return
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        hint = QLabel("These only quiet alerts. Recording, events and live view are not affected.")
+        hint.setWordWrap(True)
+        set_label_role(hint, "hint")
+        layout.addWidget(hint)
+        layout.addWidget(QLabel("Snoozed cameras"))
+        self._snoozed = QListWidget()
+        self._snoozed.setAccessibleName("Snoozed cameras")
+        self._snoozed.currentRowChanged.connect(lambda _row: self._sync_quiet_buttons())
+        layout.addWidget(self._snoozed, 1)
+        row = QHBoxLayout()
+        self._unsnooze = QPushButton("Unsnooze")
+        self._unsnooze.setToolTip("Send this camera's alerts again now")
+        self._unsnooze.clicked.connect(self._unsnooze_selected)
+        row.addWidget(self._unsnooze)
+        row.addStretch(1)
+        layout.addLayout(row)
+        layout.addWidget(QLabel("Ignored spots"))
+        self._spots = QListWidget()
+        self._spots.setAccessibleName("Ignored spots")
+        self._spots.setWordWrap(True)
+        self._spots.currentRowChanged.connect(lambda _row: self._sync_quiet_buttons())
+        layout.addWidget(self._spots, 1)
+        row = QHBoxLayout()
+        self._remove_spot = QPushButton("Remove")
+        self._remove_spot.setToolTip("Alert again for this kind of object in this spot")
+        set_button_variant(self._remove_spot, "ghost")
+        self._remove_spot.clicked.connect(self._remove_selected_spot)
+        row.addWidget(self._remove_spot)
+        row.addStretch(1)
+        layout.addLayout(row)
+        self._quiet_page = page
+        self._tabs.insertTab(2, page, "Snoozed && ignored")
+
+    def _render_quiet(self) -> None:
+        if self._quiet_page is None:
+            return
+        cameras = dict(self._cameras)
+        self._snoozed.clear()
+        self._snoozed_ids = sorted(self._settings.snoozes)
+        for camera_id in self._snoozed_ids:
+            until = snooze_text(self._settings.snoozes[camera_id]).replace("Snoozed ", "")
+            self._snoozed.addItem(f"{cameras.get(camera_id, camera_id)} · {until}")
+        if not self._snoozed_ids:
+            item = QListWidgetItem("No camera is snoozed.")
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self._snoozed.addItem(item)
+        self._spots.clear()
+        for spot in self._settings.ignore_spots:
+            parts = [
+                cameras.get(spot.camera_id, spot.camera_id),
+                spot_kind_text(spot),
+                spot_area_text(spot.box).replace(" of the picture", ""),
+            ]
+            if spot.created_at_ms:
+                parts.append("added " + recorder_time.format_ms(spot.created_at_ms, "%d %b"))
+            self._spots.addItem(" · ".join(parts))
+        if not self._settings.ignore_spots:
+            item = QListWidgetItem('No spot is ignored. Use "This was nothing" on an event.')
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self._spots.addItem(item)
+        self._sync_quiet_buttons()
+
+    def _sync_quiet_buttons(self) -> None:
+        if self._quiet_page is None:
+            return
+        self._unsnooze.setEnabled(0 <= self._snoozed.currentRow() < len(self._snoozed_ids))
+        self._remove_spot.setEnabled(
+            0 <= self._spots.currentRow() < len(self._settings.ignore_spots)
+        )
+
+    def _unsnooze_selected(self) -> None:
+        row = self._snoozed.currentRow()
+        if not 0 <= row < len(self._snoozed_ids):
+            return
+        camera_id = self._snoozed_ids[row]
+        self._unsnooze.setEnabled(False)
+        self._run(
+            [("quiet", "alerts.unsnooze", {"camera_id": camera_id})],
+            self._quiet_changed,
+        )
+
+    def _remove_selected_spot(self) -> None:
+        row = self._spots.currentRow()
+        if not 0 <= row < len(self._settings.ignore_spots):
+            return
+        spot = self._settings.ignore_spots[row]
+        self._remove_spot.setEnabled(False)
+        self._run(
+            [
+                (
+                    "quiet",
+                    "alerts.remove_ignore_spot",
+                    {"id": spot.id, "camera_id": spot.camera_id},
+                )
+            ],
+            self._quiet_changed,
+        )
+
+    def _quiet_changed(self, results: dict[str, Any]) -> None:
+        reply = results.get("quiet")
+        if isinstance(reply, Exception):
+            self._note(f"Not changed: {reply}", "error")
+            self._sync_quiet_buttons()
+            return
+        if isinstance(reply, dict):
+            for settings in (self._settings, self._saved):
+                if "snoozes" in reply:
+                    settings.snoozes = parse_snoozes(reply.get("snoozes"))
+                if "ignore_spots" in reply:
+                    settings.ignore_spots = parse_ignore_spots(reply.get("ignore_spots"))
+        self._render_quiet()
 
     # -- lists ---------------------------------------------------------
 

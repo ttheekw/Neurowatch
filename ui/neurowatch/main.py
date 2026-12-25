@@ -56,6 +56,7 @@ from neurowatch.dialogs.export_video_dialog import ExportVideoDialog
 from neurowatch.dialogs.message import ask, show_message
 from neurowatch.dialogs.new_window_dialog import NewWindowDialog, PageSummary, WindowSummary
 from neurowatch.dialogs.settings_dialog import SettingsDialog
+from neurowatch.ipc.alert_actions import AlertActions
 from neurowatch.ipc.alert_feed import AlertFeedWorker, open_alert_clip
 from neurowatch.ipc.analytics_feed import AnalyticsFeedWorker
 from neurowatch.ipc.auth import may
@@ -625,7 +626,11 @@ class MainWindow(QMainWindow):
             refresh_interval_ms=2000,
         )
 
-        self._events_view = EventsView(endpoint or None, self._cameras)
+        # Snooze, "Why?" and ignore spots: shared by the toasts and the Events tab.
+        self._alert_actions = AlertActions(endpoint or None, self)
+        self._events_view = EventsView(
+            endpoint or None, self._cameras, alert_actions=self._alert_actions
+        )
         self._events_view.play_requested.connect(self._play_event)
         self._plugins_view = PluginsView(endpoint or None)
         self._plugins_view.counts_choice = lambda cam_id: self._tile_choice(cam_id)[1]
@@ -740,6 +745,8 @@ class MainWindow(QMainWindow):
         # no tray runs (a source checkout), toasts in this window do.
         self._alert_toasts = AlertToasts(self.centralWidget())
         self._alert_toasts.opened.connect(self._open_desktop_alert)
+        self._alert_toasts.snooze_requested.connect(self._alert_actions.snooze)
+        self._alert_toasts.snooze_enabled = may("admin")
         self._alert_feed = AlertFeedWorker(endpoint or None)
         self._alert_feed.alert.connect(self._on_desktop_alert)
         self._alert_feed.start()
@@ -999,6 +1006,7 @@ class MainWindow(QMainWindow):
         retire(self._analytics_feed)
         self._plugins_view.shutdown()
         self._events_view.shutdown()
+        self._alert_actions.shutdown()
         for dialog in list(self._ptz_dialogs.values()):
             dialog.close()
         self._ptz_dialogs.clear()
@@ -1133,6 +1141,8 @@ class MainWindow(QMainWindow):
         self._toolbar.apply_role()
         self._layouts_menu.apply_role()
         self._compact_bar.set_layouts_visible(may("operator"))
+        self._alert_toasts.snooze_enabled = may("admin")
+        self._events_view.refresh_alert_actions()
         self._load_from_backend()
 
     def _open_desktop_alert(self, alert: dict) -> None:

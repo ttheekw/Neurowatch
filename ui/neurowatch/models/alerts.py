@@ -3,19 +3,35 @@
 them). The recorder validates again and keeps secrets: a secret it already
 holds comes back as ``KEPT_SECRET`` and is sent back unchanged to keep it.
 No Qt here.
+
+Snoozes and ignore spots ("This was nothing") come with the settings too,
+but are changed one at a time (``alerts.snooze``, ``alerts.add_ignore_spot``
+and so on), never by saving: :meth:`AlertSettings.to_dict` leaves them out,
+and the recorder keeps what is not sent. They only keep alerts back;
+recording, events and live view are not affected.
 """
 
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
 from neurowatch.models.event_sources import DEAD_KINDS
+from neurowatch.models.events import ACTIVITY_KINDS, Event
+from neurowatch.models.events import label as kind_label
+from neurowatch.utils import recorder_time
 
 KEPT_SECRET = "••••••••"
 DEFAULT_NTFY_SERVER = "https://ntfy.sh"
 DEFAULT_COOLDOWN_SEC = 60
+#: "Snooze 1h": how long a one-tap snooze keeps a camera's alerts back.
+SNOOZE_SEC = 3600
+#: Room left around an event's box when it becomes an ignore spot.
+SPOT_MARGIN = 0.05
+#: The smallest side of an ignore spot (the recorder refuses less).
+MIN_SPOT_SIDE = 0.02
 
 #: Event kinds a rule can watch, in the order the editor lists them.
 KIND_CHOICES: tuple[tuple[str, str], ...] = (
@@ -190,9 +206,88 @@ class Rule:
 
 
 @dataclass
+class IgnoreSpot:
+    """A spot of one camera's picture where one kind of object sends no alert."""
+
+    id: str
+    camera_id: str
+    object_kind: str
+    #: Normalised ``(x1, y1, x2, y2)``.
+    box: tuple[float, float, float, float]
+    #: A plugin's class ("Person"); None: any.
+    label: str | None = None
+    note: str | None = None
+    created_at_ms: int | None = None
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> IgnoreSpot | None:
+        if not isinstance(raw, dict):
+            return None
+        try:
+            box = raw["box"]
+            if not isinstance(box, list) or len(box) != 4:
+                return None
+            x1, y1, x2, y2 = (float(v) for v in box)
+            label = raw.get("label")
+            note = raw.get("note")
+            created = raw.get("created_at_ms")
+            spot_id, camera_id, kind = raw["id"], raw["camera_id"], raw["object_kind"]
+            if not all(isinstance(v, str) and v for v in (spot_id, camera_id, kind)):
+                return None
+            return cls(
+                id=spot_id,
+                camera_id=camera_id,
+                object_kind=kind,
+                box=(x1, y1, x2, y2),
+                label=label if isinstance(label, str) and label.strip() else None,
+                note=note if isinstance(note, str) and note.strip() else None,
+                created_at_ms=int(created) if isinstance(created, (int, float)) else None,
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def to_params(self) -> dict[str, Any]:
+        """``alerts.add_ignore_spot``'s parameters (the recorder gives the id)."""
+        params: dict[str, Any] = {
+            "camera_id": self.camera_id,
+            "object_kind": self.object_kind,
+            "box": [round(v, 4) for v in self.box],
+        }
+        if self.label:
+            params["label"] = self.label
+        if self.note:
+            params["note"] = self.note
+        return params
+
+
+def parse_snoozes(raw: Any) -> dict[str, int]:
+    """``{camera_id: until_ms}`` from a reply's ``snoozes``."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for camera_id, snooze in raw.items():
+        until = snooze.get("until_ms") if isinstance(snooze, dict) else None
+        if isinstance(camera_id, str) and isinstance(until, (int, float)):
+            out[camera_id] = int(until)
+    return out
+
+
+def parse_ignore_spots(raw: Any) -> list[IgnoreSpot]:
+    if not isinstance(raw, list):
+        return []
+    return [spot for spot in (IgnoreSpot.from_dict(item) for item in raw) if spot is not None]
+
+
+@dataclass
 class AlertSettings:
     channels: list[Channel] = field(default_factory=list)
     rules: list[Rule] = field(default_factory=list)
+    #: Snoozed cameras: ``{camera_id: until_ms}``. Never sent by Save.
+    snoozes: dict[str, int] = field(default_factory=dict)
+    #: Never sent by Save.
+    ignore_spots: list[IgnoreSpot] = field(default_factory=list)
+    #: The recorder explains alerts and keeps snoozes and ignore spots.
+    explain_supported: bool = False
 
     @classmethod
     def from_dict(cls, raw: Any) -> AlertSettings:
@@ -201,6 +296,9 @@ class AlertSettings:
         return cls(
             channels=[Channel.from_dict(c) for c in raw.get("channels", []) if isinstance(c, dict)],
             rules=[Rule.from_dict(r) for r in raw.get("rules", []) if isinstance(r, dict)],
+            snoozes=parse_snoozes(raw.get("snoozes")),
+            ignore_spots=parse_ignore_spots(raw.get("ignore_spots")),
+            explain_supported=raw.get("explain_supported") is True,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -324,3 +422,67 @@ def rule_summary(
     when = "; ".join(w.text() for w in rule.schedule) if rule.schedule else "any time"
     to = ", ".join(channel_names.get(c, c) for c in rule.channels) or "nobody"
     return f"{what} · {where} · {when} · {cooldown_text(rule.cooldown_sec)} → {to}"
+
+
+def suggest_ignore_spot(event: Event) -> IgnoreSpot | None:
+    """The spot "This was nothing" offers for ``event``: its box with a little
+    room around it, for its kind (and a plugin's class); None without a
+    camera, an activity kind or a box. Saved only once the user confirms."""
+    if not event.camera_id or event.kind not in ACTIVITY_KINDS or event.bbox is None:
+        return None
+    x, y, w, h = event.bbox
+    if w <= 0 or h <= 0:
+        return None
+
+    def clamp(value: float) -> float:
+        return min(1.0, max(0.0, value))
+
+    x1, y1 = clamp(x - SPOT_MARGIN), clamp(y - SPOT_MARGIN)
+    x2, y2 = clamp(x + w + SPOT_MARGIN), clamp(y + h + SPOT_MARGIN)
+    if x2 - x1 < MIN_SPOT_SIDE or y2 - y1 < MIN_SPOT_SIDE:
+        return None
+    detail = (event.detail or "").strip()
+    return IgnoreSpot(
+        id="",
+        camera_id=event.camera_id,
+        object_kind=event.kind,
+        box=(x1, y1, x2, y2),
+        label=detail[:60] if event.kind == "object" and detail else None,
+    )
+
+
+def spot_kind_text(spot: IgnoreSpot) -> str:
+    """What a spot ignores: a plugin's class ("Person"), else the kind."""
+    return spot.label or kind_label(spot.object_kind)
+
+
+def spot_area_text(box: tuple[float, float, float, float]) -> str:
+    """``left 12–40%, top 30–70% of the picture``."""
+    x1, y1, x2, y2 = (round(v * 100) for v in box)
+    return f"left {x1}–{x2}%, top {y1}–{y2}% of the picture"
+
+
+def snooze_text(until_ms: int | None) -> str:
+    """``Snoozed until 15:04`` (a later day names it)."""
+    if until_ms is None:
+        return ""
+    until = recorder_time.to_local(until_ms)
+    now = recorder_time.to_local(time.time() * 1000)
+    if until.date() == now.date():
+        return f"Snoozed until {until:%H:%M}"
+    return f"Snoozed until {until:%d %b %H:%M}"
+
+
+def explanation_text(reply: Any) -> str:
+    """``alerts.explain``'s answer as plain text: the summary, then a line for
+    each rule that had a say."""
+    if not isinstance(reply, dict):
+        return "No explanation available."
+    summary = reply.get("summary")
+    lines = [str(summary).strip()] if isinstance(summary, str) and summary.strip() else []
+    raw_lines = reply.get("lines")
+    if isinstance(raw_lines, list):
+        lines += [
+            f"• {line.strip()}" for line in raw_lines if isinstance(line, str) and line.strip()
+        ]
+    return "\n".join(lines) or "No explanation available."

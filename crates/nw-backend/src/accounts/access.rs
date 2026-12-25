@@ -256,6 +256,10 @@ pub fn filter_result(session: &Session, method: &str, mut result: Value) -> Resu
         "events.get" if !keep_event(session, &result) => {
             return Err("you may not see this camera's events".into());
         }
+        // Why an event of a camera the user may not see did or did not alert.
+        "alerts.explain" if !keep_event(session, &result) => {
+            return Err("you may not see this camera's events".into());
+        }
         // A camera-limited user learns nothing about another camera's export.
         "export.verify" => {
             let camera = result
@@ -583,6 +587,44 @@ mod tests {
             filter_result(&everyone, "camera.list", json!([{"id": "cam-2"}])).unwrap(),
             json!([{"id": "cam-2"}])
         );
+    }
+
+    #[test]
+    fn alert_explaining_snoozing_and_ignore_spots_need_an_admin_and_the_camera() {
+        for method in [
+            "alerts.explain",
+            "alerts.snooze",
+            "alerts.unsnooze",
+            "alerts.add_ignore_spot",
+            "alerts.remove_ignore_spot",
+        ] {
+            assert_eq!(required_role(method), Role::Admin, "{method}");
+        }
+        let session = Session {
+            role: Role::Admin,
+            ..limited()
+        };
+        for method in [
+            "alerts.snooze",
+            "alerts.unsnooze",
+            "alerts.add_ignore_spot",
+            "alerts.remove_ignore_spot",
+        ] {
+            let mut other = json!({"camera_id": "cam-2"});
+            assert!(
+                check_cameras(&session, method, &mut other).is_err(),
+                "{method}"
+            );
+            let mut own = json!({"camera_id": "cam-1"});
+            assert!(
+                check_cameras(&session, method, &mut own).is_ok(),
+                "{method}"
+            );
+        }
+        let explained = |camera: Value| json!({"event_id": 1, "camera_id": camera, "summary": "…"});
+        assert!(filter_result(&session, "alerts.explain", explained(json!("cam-2"))).is_err());
+        assert!(filter_result(&session, "alerts.explain", explained(json!("cam-1"))).is_ok());
+        assert!(filter_result(&session, "alerts.explain", explained(Value::Null)).is_ok());
     }
 
     #[test]

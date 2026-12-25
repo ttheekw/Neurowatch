@@ -884,8 +884,13 @@ fn is_default_accounts(accounts: &crate::accounts::AccountsConfig) -> bool {
     *accounts == crate::accounts::AccountsConfig::default()
 }
 
+/// Nothing worth writing: no channels or rules, and no snoozes or ignore
+/// spots (which are kept even without rules).
 fn is_default_alerts(alerts: &crate::alerts::AlertsConfig) -> bool {
-    alerts.channels.is_empty() && alerts.rules.is_empty()
+    alerts.channels.is_empty()
+        && alerts.rules.is_empty()
+        && alerts.snoozes.is_empty()
+        && alerts.ignore_spots.is_empty()
 }
 
 fn default_push_port() -> u16 {

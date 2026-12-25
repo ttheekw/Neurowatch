@@ -15,10 +15,17 @@
 //! last deliveries are kept for `alerts.history`. Desktop alerts wait in a short
 //! numbered list the desktop app reads (`alerts.desktop`); a headless
 //! recorder has no desktop and keeps none.
+//!
+//! A camera's alerts can be snoozed, and a spot of its picture ignored for
+//! a kind of object (`alerts.snooze`, `alerts.add_ignore_spot`). Both only
+//! keep alerts back: the event is still recorded and listed. What the rules
+//! decided for the last [`explain::TRACES`] events is kept for
+//! `alerts.explain` ([`explain`]).
 
 mod clip;
 pub mod config;
 mod deliver;
+pub mod explain;
 pub mod review;
 
 use std::collections::{HashMap, VecDeque};
@@ -32,7 +39,10 @@ use tokio::sync::{broadcast, mpsc, RwLock};
 
 use crate::app_state::AppState;
 use crate::events::EventHub;
-pub use config::{AlertChannel, AlertRule, AlertsConfig, ChannelTarget, KEPT_SECRET};
+pub use config::{
+    AlertChannel, AlertRule, AlertSnooze, AlertsConfig, ChannelTarget, IgnoreSpot, KEPT_SECRET,
+};
+pub use explain::{DecisionTrace, EventOutcome, RuleDecision, RuleOutcome};
 
 /// Deliveries per channel per minute; more are skipped (and listed).
 pub const CHANNEL_RATE: usize = 20;
@@ -181,6 +191,8 @@ struct Inner {
     history: VecDeque<Delivery>,
     desktop: VecDeque<DesktopAlert>,
     desktop_seq: u64,
+    /// What the rules decided for the last events, oldest first.
+    traces: VecDeque<DecisionTrace>,
 }
 
 pub struct AlertService {
@@ -395,6 +407,95 @@ fn now_ms() -> i64 {
     crate::events::now_ms()
 }
 
+/// Whether `event`'s alerts are kept back at `now_ms`: its camera snoozed,
+/// else the event in an ignored spot.
+fn quieted(
+    config: &AlertsConfig,
+    event: &EventRecord,
+    now_ms: i64,
+) -> Option<(EventOutcome, RuleOutcome)> {
+    if let Some(until_ms) = config.snoozed_until(event.camera_id.as_deref(), now_ms) {
+        return Some((
+            EventOutcome::Snoozed { until_ms },
+            RuleOutcome::Snoozed { until_ms },
+        ));
+    }
+    let spot_id = config.matching_spot(event)?.id.clone();
+    Some((
+        EventOutcome::IgnoredSpot {
+            spot_id: spot_id.clone(),
+        },
+        RuleOutcome::IgnoredSpot { spot_id },
+    ))
+}
+
+/// What the rules would decide for `event` under the current `config`, at
+/// `now_ms` for snoozes and at the event's start for the rules' hours. Pure:
+/// no cooldown or follow-up is read or used up, and nothing is kept. For an
+/// event whose decision is no longer kept ([`AlertService::trace`]).
+pub fn explain_now(config: &AlertsConfig, event: &EventRecord, now_ms: i64) -> DecisionTrace {
+    let local = crate::local_time::calendar_at(event.start_ms.div_euclid(1000));
+    explain_at(config, event, now_ms, local)
+}
+
+/// [`explain_now`] with the local weekday and minute of the event's start.
+fn explain_at(
+    config: &AlertsConfig,
+    event: &EventRecord,
+    now_ms: i64,
+    local: Option<(u8, usize)>,
+) -> DecisionTrace {
+    let mut trace = DecisionTrace::of(event, now_ms, true);
+    if event.detection {
+        trace.event_outcome = Some(EventOutcome::Detection);
+        return trace;
+    }
+    if config.rules.is_empty() {
+        trace.event_outcome = Some(EventOutcome::NoRules);
+        return trace;
+    }
+    let quieted = quieted(config, event, now_ms);
+    for rule in &config.rules {
+        if let Some(why) = rule.mismatch(event) {
+            trace.decide(rule, why);
+            continue;
+        }
+        if let Some(why) = off_hours(rule, local) {
+            trace.decide(rule, why);
+            continue;
+        }
+        if let Some((_, why)) = &quieted {
+            trace.decide(rule, why.clone());
+            continue;
+        }
+        let channels: Vec<String> = config
+            .channels
+            .iter()
+            .filter(|c| c.enabled && rule.channels.contains(&c.id))
+            .map(|c| c.name.clone())
+            .collect();
+        if channels.is_empty() {
+            trace.decide(rule, RuleOutcome::NoEnabledChannels);
+        } else {
+            trace.fired = true;
+            trace.decide(rule, RuleOutcome::WouldFire { channels });
+        }
+    }
+    trace.quieted_by(quieted);
+    trace
+}
+
+/// Why a rule with hours stays quiet at local `day`/`minute`: outside them,
+/// or (without a clock) not knowing; `None` when it is active.
+fn off_hours(rule: &AlertRule, local: Option<(u8, usize)>) -> Option<RuleOutcome> {
+    match local {
+        Some((day, minute)) => {
+            (!rule.active_at(day, minute)).then_some(RuleOutcome::OutsideSchedule)
+        }
+        None => (!rule.schedule.is_empty()).then_some(RuleOutcome::NoClock),
+    }
+}
+
 impl AlertService {
     async fn send_http(
         &self,
@@ -482,21 +583,45 @@ impl AlertService {
         self.lock().history.iter().take(limit).cloned().collect()
     }
 
-    /// Whether the rule may fire for this camera now (and starts its quiet time).
-    fn take_turn(&self, rule: &AlertRule, camera: &str, now: Instant) -> bool {
+    /// Whether the rule may fire for this camera now (and starts its quiet
+    /// time), else how much of its quiet time is left.
+    fn take_turn(&self, rule: &AlertRule, camera: &str, now: Instant) -> Result<(), Duration> {
         let mut inner = self.lock();
         let key = (rule.id.clone(), camera.to_owned());
-        if inner
-            .quiet_until
-            .get(&key)
-            .is_some_and(|until| *until > now)
-        {
-            return false;
+        if let Some(until) = inner.quiet_until.get(&key).filter(|until| **until > now) {
+            return Err(until.duration_since(now));
         }
         inner
             .quiet_until
             .insert(key, now + Duration::from_secs(u64::from(rule.cooldown_sec)));
-        true
+        Ok(())
+    }
+
+    /// Keep what the rules decided for an event, in place of an older
+    /// decision for it; the oldest goes past [`explain::TRACES`].
+    fn remember(&self, trace: DecisionTrace) {
+        let mut inner = self.lock();
+        if let Some(at) = inner
+            .traces
+            .iter()
+            .position(|kept| kept.event_id == trace.event_id)
+        {
+            inner.traces.remove(at);
+        }
+        inner.traces.push_back(trace);
+        while inner.traces.len() > explain::TRACES {
+            inner.traces.pop_front();
+        }
+    }
+
+    /// What the rules decided for `event_id`, while it is still kept.
+    pub fn trace(&self, event_id: i64) -> Option<DecisionTrace> {
+        self.lock()
+            .traces
+            .iter()
+            .rev()
+            .find(|trace| trace.event_id == event_id)
+            .cloned()
     }
 
     /// Whether the channel may send another this minute (and counts it).
@@ -541,48 +666,81 @@ impl AlertService {
         now: Instant,
         mut turn: impl FnMut(&AlertRule) -> review::Turn,
     ) -> (Vec<(AlertChannel, Alert)>, Vec<String>) {
+        let decided_at = now_ms();
+        let mut trace = DecisionTrace::of(event, decided_at, false);
         // A detection is recorded and listed, never alerted.
         if event.detection {
+            trace.event_outcome = Some(EventOutcome::Detection);
+            self.remember(trace);
             return (Vec::new(), Vec::new());
         }
+        if config.rules.is_empty() {
+            trace.event_outcome = Some(EventOutcome::NoRules);
+        }
         let camera = event.camera_id.as_deref();
+        // A snooze or an ignored spot keeps the alert back; it uses up no
+        // rule's cooldown and no follow-up, so the next event after it ends
+        // alerts as usual.
+        let quieted = quieted(config, event, decided_at);
         let mut out: Vec<(AlertChannel, Alert)> = Vec::new();
         let mut fired = Vec::new();
         for rule in &config.rules {
-            if !rule.fires_for(event) {
+            if let Some(why) = rule.mismatch(event) {
+                trace.decide(rule, why);
                 continue;
             }
-            // A rule with hours needs the clock; without it, stay quiet.
-            let active = match local {
-                Some((day, minute)) => rule.active_at(day, minute),
-                None => rule.schedule.is_empty(),
-            };
-            if !active {
+            if let Some(why) = off_hours(rule, local) {
+                trace.decide(rule, why);
                 continue;
             }
-            let fires = match turn(rule) {
-                review::Turn::Skip => false,
+            if let Some((_, why)) = &quieted {
+                trace.decide(rule, why.clone());
+                continue;
+            }
+            let joined = match turn(rule) {
+                review::Turn::Skip => {
+                    trace.decide(rule, RuleOutcome::AlreadySentInItem);
+                    continue;
+                }
                 review::Turn::Join => true,
-                review::Turn::Take => self.take_turn(rule, camera.unwrap_or(""), now),
+                review::Turn::Take => match self.take_turn(rule, camera.unwrap_or(""), now) {
+                    Ok(()) => false,
+                    Err(left) => {
+                        let remaining_sec = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+                        trace.decide(rule, RuleOutcome::Cooldown { remaining_sec });
+                        continue;
+                    }
+                },
             };
-            if !fires {
-                continue;
-            }
             fired.push(rule.id.clone());
             let name = camera.and_then(|id| names.get(id)).map(String::as_str);
             let alert = alert_for(event, name.or(camera), Some(&rule.name));
+            let mut reached = Vec::new();
             for channel in config
                 .channels
                 .iter()
                 .filter(|c| c.enabled && rule.channels.contains(&c.id))
             {
+                reached.push(channel.name.clone());
                 // Two rules matching one event send each channel one alert.
                 if out.iter().any(|(sent, _)| sent.id == channel.id) {
                     continue;
                 }
                 out.push((channel.clone(), alert.clone()));
             }
+            let outcome = if reached.is_empty() {
+                RuleOutcome::NoEnabledChannels
+            } else {
+                RuleOutcome::Fired {
+                    channels: reached,
+                    joined,
+                }
+            };
+            trace.decide(rule, outcome);
         }
+        trace.fired = !out.is_empty();
+        trace.quieted_by(quieted);
+        self.remember(trace);
         (out, fired)
     }
 
@@ -1092,6 +1250,429 @@ mod tests {
                 later
             )
             .is_empty());
+    }
+
+    fn outcomes(service: &AlertService, event_id: i64) -> Vec<(String, RuleOutcome)> {
+        service
+            .trace(event_id)
+            .unwrap()
+            .rules
+            .into_iter()
+            .map(|d| (d.rule_id, d.outcome))
+            .collect()
+    }
+
+    #[test]
+    fn a_fired_events_trace_names_the_rule_and_channels() {
+        let service = AlertService::default();
+        let names = HashMap::from([("cam-1".to_owned(), "Gate".to_owned())]);
+        let mut motion = event(EventKind::Motion, Some("cam-1"));
+        motion.score = Some(0.5);
+        motion.zones = vec!["door".into()];
+        motion.bbox = Some([0.1, 0.1, 0.2, 0.2]);
+        let routed = service.route(
+            &config(),
+            &names,
+            &motion,
+            Some((0, 8 * 60 + 30)),
+            Instant::now(),
+        );
+        assert_eq!(routed.len(), 2);
+        let trace = service.trace(7).unwrap();
+        assert!(trace.fired && !trace.retrospective);
+        assert_eq!(trace.camera_id.as_deref(), Some("cam-1"));
+        assert_eq!(
+            (trace.score, trace.zones.clone()),
+            (Some(0.5), vec!["door".to_owned()])
+        );
+        assert_eq!(trace.bbox, Some([0.1, 0.1, 0.2, 0.2]));
+        assert_eq!(
+            outcomes(&service, 7),
+            [
+                (
+                    "gate".to_owned(),
+                    RuleOutcome::Fired {
+                        channels: vec!["This computer".into(), "Phone".into()],
+                        joined: false
+                    }
+                ),
+                (
+                    "any".to_owned(),
+                    RuleOutcome::Fired {
+                        channels: vec!["Phone".into()],
+                        joined: false
+                    }
+                ),
+            ]
+        );
+        let (summary, _) = trace.summary(&names);
+        assert_eq!(
+            summary,
+            "An alert was sent by “Gate motion”, “Problems” to This computer, Phone."
+        );
+    }
+
+    #[test]
+    fn a_quiet_events_trace_says_why_for_each_rule() {
+        let service = AlertService::default();
+        let names = HashMap::new();
+        let now = Instant::now();
+        let mut config = config();
+        // Kind: tamper is in no rule.
+        service.route(
+            &config,
+            &names,
+            &event(EventKind::Tamper, Some("cam-1")),
+            None,
+            now,
+        );
+        assert_eq!(
+            outcomes(&service, 7),
+            [
+                ("gate".to_owned(), RuleOutcome::KindMismatch),
+                ("any".to_owned(), RuleOutcome::KindMismatch)
+            ]
+        );
+        // Camera, and hours (outside them, then no clock).
+        service.route(
+            &config,
+            &names,
+            &event(EventKind::Motion, Some("cam-2")),
+            Some((1, 60)),
+            now,
+        );
+        assert_eq!(
+            outcomes(&service, 7),
+            [
+                ("gate".to_owned(), RuleOutcome::CameraMismatch),
+                ("any".to_owned(), RuleOutcome::OutsideSchedule)
+            ]
+        );
+        service.route(
+            &config,
+            &names,
+            &event(EventKind::Motion, Some("cam-2")),
+            None,
+            now,
+        );
+        assert_eq!(outcomes(&service, 7)[1].1, RuleOutcome::NoClock);
+        // Cooldown, with what is left of it.
+        let monday_8 = Some((0, 8 * 60 + 30));
+        service.route(
+            &config,
+            &names,
+            &event(EventKind::Motion, Some("cam-1")),
+            monday_8,
+            now,
+        );
+        service.route(
+            &config,
+            &names,
+            &event(EventKind::Motion, Some("cam-1")),
+            monday_8,
+            now + Duration::from_millis(17_500),
+        );
+        assert_eq!(
+            outcomes(&service, 7)[0].1,
+            RuleOutcome::Cooldown { remaining_sec: 43 }
+        );
+        // Disabled, and no channel turned on.
+        config.rules[0].enabled = false;
+        config.rules[1].channels = vec!["off".into()];
+        service.route(
+            &config,
+            &names,
+            &event(EventKind::Motion, Some("cam-1")),
+            monday_8,
+            now + Duration::from_secs(20),
+        );
+        let trace = service.trace(7).unwrap();
+        assert!(!trace.fired);
+        assert_eq!(
+            outcomes(&service, 7),
+            [
+                ("gate".to_owned(), RuleOutcome::Disabled),
+                ("any".to_owned(), RuleOutcome::NoEnabledChannels)
+            ]
+        );
+        // A plugin's event a rule does not choose.
+        let mut found = event(EventKind::Object, Some("cam-1"));
+        found.source = EventSource::Plugin;
+        found.topic = Some("nw.detect".into());
+        config.rules[0].plugins = vec!["nw.other".into()];
+        config.rules[0].enabled = true;
+        service.route(&config, &names, &found, None, now);
+        assert_eq!(outcomes(&service, 7)[0].1, RuleOutcome::PluginMismatch);
+        // A detection decides for the whole event.
+        found.detection = true;
+        service.route(&config, &names, &found, None, now);
+        let trace = service.trace(7).unwrap();
+        assert_eq!(trace.event_outcome, Some(EventOutcome::Detection));
+        assert!(trace.rules.is_empty());
+    }
+
+    #[test]
+    fn an_item_already_alerted_is_traced() {
+        let service = AlertService::default();
+        let (_, fired) = service.route_by(
+            &config(),
+            &HashMap::new(),
+            &event(EventKind::Motion, Some("cam-1")),
+            None,
+            Instant::now(),
+            |rule| {
+                if rule.id == "gate" {
+                    review::Turn::Skip
+                } else {
+                    review::Turn::Join
+                }
+            },
+        );
+        assert!(fired.is_empty(), "the other rule has hours and no clock");
+        assert_eq!(outcomes(&service, 7)[0].1, RuleOutcome::AlreadySentInItem);
+        let (_, fired) = service.route_by(
+            &config(),
+            &HashMap::new(),
+            &event(EventKind::Motion, Some("cam-1")),
+            None,
+            Instant::now(),
+            |_| review::Turn::Join,
+        );
+        assert_eq!(fired, ["gate"]);
+        assert!(matches!(
+            outcomes(&service, 7)[0].1,
+            RuleOutcome::Fired { joined: true, .. }
+        ));
+    }
+
+    #[test]
+    fn a_snoozed_camera_sends_nothing_and_uses_up_no_cooldown() {
+        let service = AlertService::default();
+        let names = HashMap::new();
+        let now = Instant::now();
+        let mut config = config();
+        let until_ms = now_ms() + 60_000;
+        config
+            .snoozes
+            .insert("cam-1".into(), AlertSnooze { until_ms });
+        let motion = event(EventKind::Motion, Some("cam-1"));
+        let (routed, fired) =
+            service.route_by(&config, &names, &motion, None, now, |_| review::Turn::Take);
+        assert!(routed.is_empty() && fired.is_empty());
+        let trace = service.trace(7).unwrap();
+        assert_eq!(
+            trace.event_outcome,
+            Some(EventOutcome::Snoozed { until_ms })
+        );
+        assert_eq!(
+            outcomes(&service, 7),
+            [
+                ("gate".to_owned(), RuleOutcome::Snoozed { until_ms }),
+                ("any".to_owned(), RuleOutcome::NoClock)
+            ]
+        );
+        // Another camera is not snoozed.
+        assert!(!service
+            .route(
+                &config,
+                &names,
+                &event(EventKind::Motion, Some("cam-2")),
+                Some((0, 510)),
+                now
+            )
+            .is_empty());
+        // The snooze ends: the very next event alerts, no cooldown was used.
+        config.snoozes.clear();
+        assert_eq!(service.route(&config, &names, &motion, None, now).len(), 2);
+        // An expired snooze keeps nothing back.
+        let service = AlertService::default();
+        config
+            .snoozes
+            .insert("cam-1".into(), AlertSnooze { until_ms: 1 });
+        assert_eq!(service.route(&config, &names, &motion, None, now).len(), 2);
+    }
+
+    #[test]
+    fn an_ignored_spot_sends_nothing_and_uses_up_no_cooldown() {
+        let service = AlertService::default();
+        let now = Instant::now();
+        let mut config = config();
+        config.ignore_spots.push(
+            serde_json::from_value(json!({"id": "spot-1", "camera_id": "cam-1",
+                "object_kind": "motion", "box": [0.0, 0.0, 0.5, 0.5]}))
+            .unwrap(),
+        );
+        let mut inside = event(EventKind::Motion, Some("cam-1"));
+        inside.bbox = Some([0.1, 0.1, 0.1, 0.1]);
+        assert!(service
+            .route(&config, &HashMap::new(), &inside, None, now)
+            .is_empty());
+        let trace = service.trace(7).unwrap();
+        assert_eq!(
+            trace.event_outcome,
+            Some(EventOutcome::IgnoredSpot {
+                spot_id: "spot-1".into()
+            })
+        );
+        assert_eq!(
+            outcomes(&service, 7)[0].1,
+            RuleOutcome::IgnoredSpot {
+                spot_id: "spot-1".into()
+            }
+        );
+        // Elsewhere in the picture, or without a box, it alerts at once.
+        let mut outside = inside.clone();
+        outside.bbox = Some([0.7, 0.7, 0.1, 0.1]);
+        assert_eq!(
+            service
+                .route(&config, &HashMap::new(), &outside, None, now)
+                .len(),
+            2
+        );
+        let service = AlertService::default();
+        inside.bbox = None;
+        assert_eq!(
+            service
+                .route(&config, &HashMap::new(), &inside, None, now)
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn the_traces_are_bounded_and_keep_the_newest_per_event() {
+        let service = AlertService::default();
+        let config = config();
+        let now = Instant::now();
+        for id in 0..(explain::TRACES as i64 + 40) {
+            let mut motion = event(EventKind::Motion, Some("cam-9"));
+            motion.id = id;
+            service.route(&config, &HashMap::new(), &motion, None, now);
+        }
+        assert_eq!(service.lock().traces.len(), explain::TRACES);
+        assert!(service.trace(0).is_none(), "the oldest went");
+        assert!(service.trace(explain::TRACES as i64 + 39).is_some());
+        // A second decision for an event replaces the first.
+        let mut again = event(EventKind::Tamper, Some("cam-9"));
+        again.id = 100;
+        service.route(&config, &HashMap::new(), &again, None, now);
+        assert_eq!(service.lock().traces.len(), explain::TRACES);
+        assert_eq!(service.trace(100).unwrap().kind, "tamper");
+        assert_eq!(
+            service
+                .lock()
+                .traces
+                .iter()
+                .filter(|t| t.event_id == 100)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn explaining_later_uses_the_current_settings_and_no_cooldown() {
+        let service = AlertService::default();
+        let mut config = config();
+        let motion = event(EventKind::Motion, Some("cam-1"));
+        let now = Instant::now();
+        let trace = explain_at(&config, &motion, now_ms(), Some((0, 8 * 60 + 30)));
+        assert!(trace.retrospective && trace.fired);
+        assert_eq!(
+            trace.rules[0].outcome,
+            RuleOutcome::WouldFire {
+                channels: vec!["This computer".into(), "Phone".into()]
+            }
+        );
+        // Explaining took no turn: the rule still fires.
+        assert_eq!(
+            service
+                .route(&config, &HashMap::new(), &motion, None, now)
+                .len(),
+            2
+        );
+        assert!(service.trace(7).is_some_and(|t| !t.retrospective));
+        // Hours at the event's start; snoozes as they are now.
+        let trace = explain_at(&config, &motion, now_ms(), Some((3, 60)));
+        assert_eq!(trace.rules[1].outcome, RuleOutcome::OutsideSchedule);
+        let until_ms = now_ms() + 1_000;
+        config
+            .snoozes
+            .insert("cam-1".into(), AlertSnooze { until_ms });
+        let trace = explain_at(&config, &motion, now_ms(), None);
+        assert_eq!(
+            trace.event_outcome,
+            Some(EventOutcome::Snoozed { until_ms })
+        );
+        assert!(!trace.fired);
+        let (summary, _) = trace.summary(&HashMap::new());
+        assert!(summary.contains("No alert would be sent: alerts for cam-1 are snoozed"));
+        // No rules at all.
+        let trace = explain_now(&AlertsConfig::default(), &motion, now_ms());
+        assert_eq!(trace.event_outcome, Some(EventOutcome::NoRules));
+    }
+
+    #[tokio::test]
+    async fn a_snoozed_camera_has_no_desktop_alert_but_its_event_is_kept() {
+        use crate::config::AppConfig;
+        use crate::events::NewEvent;
+        let path =
+            std::env::temp_dir().join(format!("nw-alert-snooze-{}.json", uuid::Uuid::new_v4()));
+        let mut config = AppConfig::default();
+        let mut camera = nw_core::camera::CameraConfig::new("Gate", "rtsp://cam.invalid/1");
+        camera.id = "cam-1".into();
+        config.cameras.push(camera);
+        config.alerts = serde_json::from_value(json!({
+            "channels": [{"id": "desk", "name": "Desktop", "kind": "desktop"}],
+            "rules": [{"id": "r", "name": "Tamper", "kinds": ["tamper"], "channels": ["desk"]}],
+            "snoozes": {"cam-1": {"until_ms": now_ms() + 3_600_000}}
+        }))
+        .unwrap();
+        let state = Arc::new(RwLock::new(AppState::with_database(
+            config,
+            path,
+            crate::pipeline::hwaccel::HwAccelKind::Software,
+            crate::db::connection::open_in_memory().unwrap(),
+        )));
+        let (hub, service, db) = {
+            let st = state.read().await;
+            (
+                Arc::clone(&st.events),
+                Arc::clone(&st.alerts),
+                Arc::clone(&st.db),
+            )
+        };
+        let (stop, stopped) = broadcast::channel(1);
+        let running =
+            tokio::spawn(Arc::clone(&service).run(Arc::clone(&state), Arc::clone(&hub), stopped));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let tamper = hub.instant(
+            NewEvent::new(Some("cam-1".into()), EventKind::Tamper, EventSource::Onvif),
+            5,
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while service.trace(tamper.id).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(service.desktop_since(Some(0)).1.is_empty(), "snoozed");
+        assert!(matches!(
+            service.trace(tamper.id).unwrap().event_outcome,
+            Some(EventOutcome::Snoozed { .. })
+        ));
+        hub.flush_async().await.unwrap();
+        let stored = {
+            let conn = db.lock().unwrap();
+            crate::events::store::get(&conn, tamper.id).unwrap()
+        };
+        assert_eq!(
+            stored.map(|e| e.kind),
+            Some(EventKind::Tamper),
+            "still recorded"
+        );
+        let _ = stop.send(());
+        running.await.unwrap();
     }
 
     #[tokio::test]

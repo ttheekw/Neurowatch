@@ -5,10 +5,17 @@
 //! shared secret) are stored like camera passwords: in the private config
 //! file only. `alerts.get` never returns them ([`AlertsConfig::masked`]); a
 //! client sends [`KEPT_SECRET`] back to keep the stored one.
+//!
+//! Snoozes (`snoozes`) and ignore spots (`ignore_spots`) only keep alerts
+//! back. Recording, live view, detection and the event list never read them.
+
+use std::collections::BTreeMap;
 
 use nw_core::event::{EventKind, EventRecord, EventSource};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+use super::explain::RuleOutcome;
 
 /// Stands for a stored secret in `alerts.get`, and keeps it in `alerts.set`.
 pub const KEPT_SECRET: &str = "••••••••";
@@ -20,6 +27,16 @@ pub const DEFAULT_COOLDOWN_SEC: u32 = 60;
 pub const MAX_RULE_PLUGINS: usize = 64;
 /// In a rule's `plugins`: any plugin that raises events.
 pub const ANY_PLUGIN: &str = "*";
+/// Most ignore spots kept.
+pub const MAX_IGNORE_SPOTS: usize = 200;
+/// Most cameras snoozed at once.
+pub const MAX_SNOOZES: usize = 1024;
+/// How long a snooze lasts unless a client says otherwise.
+pub const DEFAULT_SNOOZE_SEC: u64 = 3600;
+/// The longest snooze.
+pub const MAX_SNOOZE_SEC: u64 = 7 * 86_400;
+/// The smallest side of an ignore spot, as a share of the picture.
+const MIN_SPOT_SIDE: f32 = 0.01;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AlertsConfig {
@@ -33,6 +50,39 @@ pub struct AlertsConfig {
     /// the camera's motion only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plugins_migrated: bool,
+    /// Cameras (by id) whose alerts are snoozed, and until when. Expired
+    /// entries are left out of replies and dropped on the next change.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub snoozes: BTreeMap<String, AlertSnooze>,
+    /// Spots where a kind of object never sends an alert ("This was nothing").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore_spots: Vec<IgnoreSpot>,
+}
+
+/// Alerts for one camera are kept back until `until_ms`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AlertSnooze {
+    pub until_ms: i64,
+}
+
+/// A spot of one camera's picture where one kind of object sends no alert.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IgnoreSpot {
+    /// `spot-` and 8 hex digits, given by the recorder.
+    pub id: String,
+    pub camera_id: String,
+    /// An activity kind (motion, intrusion, line crossing, object).
+    pub object_kind: EventKind,
+    /// A plugin's class ("Person"), compared without case; none: any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Normalised `[x1, y1, x2, y2]`, each in `0..=1`.
+    #[serde(rename = "box")]
+    pub area: [f32; 4],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
 }
 
 /// The kinds a rule may no longer name: what plugins find is chosen by plugin.
@@ -477,7 +527,57 @@ impl AlertsConfig {
                 }
             }
         }
+        self.validate_quieting()
+    }
+
+    /// Why the snoozes or ignore spots cannot be used, or `Ok`.
+    pub fn validate_quieting(&self) -> Result<(), String> {
+        if self.snoozes.len() > MAX_SNOOZES
+            || self
+                .snoozes
+                .keys()
+                .any(|id| id.is_empty() || id.len() > 128)
+        {
+            return Err(format!(
+                "at most {MAX_SNOOZES} snoozed cameras, each named by its id"
+            ));
+        }
+        if self.ignore_spots.len() > MAX_IGNORE_SPOTS {
+            return Err(format!("at most {MAX_IGNORE_SPOTS} ignore spots"));
+        }
+        let mut ids = std::collections::HashSet::new();
+        for spot in &self.ignore_spots {
+            if !ids.insert(spot.id.as_str()) {
+                return Err(format!("ignore spot id '{}' is repeated", spot.id));
+            }
+            spot.validate()?;
+        }
         Ok(())
+    }
+
+    /// Until when alerts for `camera` are snoozed, while that is after `now_ms`.
+    pub fn snoozed_until(&self, camera: Option<&str>, now_ms: i64) -> Option<i64> {
+        let snooze = self.snoozes.get(camera?)?;
+        (snooze.until_ms > now_ms).then_some(snooze.until_ms)
+    }
+
+    /// Drop the snoozes that ended by `now_ms`.
+    pub fn prune_snoozes(&mut self, now_ms: i64) {
+        self.snoozes.retain(|_, snooze| snooze.until_ms > now_ms);
+    }
+
+    /// The snoozes still running at `now_ms`.
+    pub fn active_snoozes(&self, now_ms: i64) -> BTreeMap<String, AlertSnooze> {
+        self.snoozes
+            .iter()
+            .filter(|(_, snooze)| snooze.until_ms > now_ms)
+            .map(|(id, snooze)| (id.clone(), snooze.clone()))
+            .collect()
+    }
+
+    /// The first ignore spot `event` is in, if any.
+    pub fn matching_spot(&self, event: &EventRecord) -> Option<&IgnoreSpot> {
+        self.ignore_spots.iter().find(|spot| spot.matches(event))
     }
 
     /// For clients: secrets replaced by [`KEPT_SECRET`].
@@ -504,6 +604,81 @@ impl AlertsConfig {
         }
         changes.validate()?;
         Ok(changes)
+    }
+}
+
+impl IgnoreSpot {
+    /// Why this spot cannot be used, or `Ok`.
+    pub fn validate(&self) -> Result<(), String> {
+        if !valid_id(&self.id) {
+            return Err(format!("ignore spot id '{}' is invalid", self.id));
+        }
+        if self.camera_id.is_empty() || self.camera_id.len() > 128 {
+            return Err("an ignore spot needs its camera".into());
+        }
+        if !self.object_kind.is_activity() {
+            return Err(
+                "an ignore spot is for motion, an area entered, a line crossed or an object".into(),
+            );
+        }
+        let [x1, y1, x2, y2] = self.area;
+        let inside = |v: f32| v.is_finite() && (0.0..=1.0).contains(&v);
+        if !self.area.iter().all(|v| inside(*v))
+            || x2 - x1 < MIN_SPOT_SIDE
+            || y2 - y1 < MIN_SPOT_SIDE
+        {
+            return Err(
+                "an ignore spot's box is [x1, y1, x2, y2] inside the picture (0 to 1), left and top first"
+                    .into(),
+            );
+        }
+        if self
+            .label
+            .as_deref()
+            .is_some_and(|label| !valid_name(label))
+        {
+            return Err("an ignore spot's label is 1–60 printable characters".into());
+        }
+        if self
+            .note
+            .as_deref()
+            .is_some_and(|note| note.chars().count() > 200 || note.chars().any(char::is_control))
+        {
+            return Err("an ignore spot's note is at most 200 printable characters".into());
+        }
+        Ok(())
+    }
+
+    /// Whether `event` is in this spot: the same camera and kind (and label,
+    /// when the spot has one), with the centre of the event's box inside
+    /// the spot or at least half of the box in it. An event without a box is
+    /// never in a spot.
+    pub fn matches(&self, event: &EventRecord) -> bool {
+        if event.camera_id.as_deref() != Some(self.camera_id.as_str())
+            || event.kind != self.object_kind
+        {
+            return false;
+        }
+        if let Some(label) = self.label.as_deref().map(str::trim) {
+            let class = event.detail.as_deref().map(str::trim).unwrap_or_default();
+            if class.to_lowercase() != label.to_lowercase() {
+                return false;
+            }
+        }
+        let Some([x, y, w, h]) = event.bbox else {
+            return false;
+        };
+        if ![x, y, w, h].iter().all(|v| v.is_finite()) || w < 0.0 || h < 0.0 {
+            return false;
+        }
+        let [x1, y1, x2, y2] = self.area;
+        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+        if (x1..=x2).contains(&cx) && (y1..=y2).contains(&cy) {
+            return true;
+        }
+        let across = (x + w).min(x2) - x.max(x1);
+        let down = (y + h).min(y2) - y.max(y1);
+        across > 0.0 && down > 0.0 && across * down >= 0.5 * w * h
     }
 }
 
@@ -538,19 +713,34 @@ impl AlertRule {
     /// plugin); every other event by its kind. So `motion` in `kinds` is the
     /// camera's own motion, never the Motion plugin's.
     pub fn fires_for(&self, event: &EventRecord) -> bool {
-        let camera = event.camera_id.as_deref();
-        let chosen = if event.source == EventSource::Plugin {
+        self.mismatch(event).is_none()
+    }
+
+    /// Why `event` does not fire it ([`Self::fires_for`]): turned off, another
+    /// kind or plugin, another camera; `None` when it does.
+    pub fn mismatch(&self, event: &EventRecord) -> Option<RuleOutcome> {
+        if !self.enabled {
+            return Some(RuleOutcome::Disabled);
+        }
+        if event.source == EventSource::Plugin {
             let plugin = event.topic.as_deref();
-            self.plugins
+            if !self
+                .plugins
                 .iter()
                 .any(|id| id == ANY_PLUGIN || Some(id.as_str()) == plugin)
-        } else {
-            self.kinds.contains(&event.kind)
-        };
-        self.enabled
-            && chosen
-            && (self.cameras.is_empty()
-                || camera.is_some_and(|id| self.cameras.iter().any(|c| c == id)))
+            {
+                return Some(RuleOutcome::PluginMismatch);
+            }
+        } else if !self.kinds.contains(&event.kind) {
+            return Some(RuleOutcome::KindMismatch);
+        }
+        let camera = event.camera_id.as_deref();
+        if !self.cameras.is_empty()
+            && !camera.is_some_and(|id| self.cameras.iter().any(|c| c == id))
+        {
+            return Some(RuleOutcome::CameraMismatch);
+        }
+        None
     }
 }
 
@@ -936,9 +1126,216 @@ mod tests {
                 channels: loaded.alerts.channels.clone(),
                 rules: vec![rule(json!({"kinds": ["motion"], "channels": ["desk"]}))],
                 plugins_migrated: false,
+                ..AlertsConfig::default()
             })
             .unwrap();
         assert!(kept.plugins_migrated);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    fn spot(value: serde_json::Value) -> IgnoreSpot {
+        let mut spot = json!({"id": "spot-0a1b2c3d", "camera_id": "cam-1",
+                              "object_kind": "object", "box": [0.2, 0.2, 0.6, 0.6]});
+        spot.as_object_mut()
+            .unwrap()
+            .extend(value.as_object().unwrap().clone());
+        serde_json::from_value(spot).unwrap()
+    }
+
+    fn seen_at(bbox: Option<[f32; 4]>, class: Option<&str>) -> EventRecord {
+        let mut event = plugin_event("nw.detect", "cam-1");
+        event.bbox = bbox;
+        event.detail = class.map(str::to_owned);
+        event
+    }
+
+    #[test]
+    fn a_config_without_snoozes_or_spots_loads_and_saves_as_it_was() {
+        let raw = serde_json::to_value(sample()).unwrap();
+        assert!(raw.get("snoozes").is_none() && raw.get("ignore_spots").is_none());
+        let loaded: AlertsConfig = serde_json::from_value(raw.clone()).unwrap();
+        assert!(loaded.snoozes.is_empty() && loaded.ignore_spots.is_empty());
+        assert_eq!(
+            serde_json::to_value(&loaded).unwrap(),
+            raw,
+            "saved unchanged"
+        );
+        loaded.validate().unwrap();
+        // A whole config file of an older release loads too.
+        let mut doc = serde_json::to_value(crate::config::AppConfig::default()).unwrap();
+        doc["alerts"] = json!({"channels": [], "rules": [], "plugins_migrated": true});
+        let mut config: crate::config::AppConfig = serde_json::from_value(doc).unwrap();
+        assert!(config.alerts.snoozes.is_empty());
+        // Snoozes and spots are saved even with no channels or rules.
+        config.alerts = AlertsConfig::default();
+        assert!(serde_json::to_value(&config)
+            .unwrap()
+            .get("alerts")
+            .is_none());
+        config
+            .alerts
+            .snoozes
+            .insert("cam-1".into(), AlertSnooze { until_ms: 9 });
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["alerts"]["snoozes"]["cam-1"]["until_ms"], 9);
+        config.alerts.snoozes.clear();
+        config.alerts.ignore_spots.push(spot(json!({})));
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["alerts"]["ignore_spots"][0]["id"], "spot-0a1b2c3d");
+    }
+
+    #[test]
+    fn snoozes_and_spots_survive_a_round_trip() {
+        let mut config = sample();
+        config
+            .snoozes
+            .insert("cam-1".into(), AlertSnooze { until_ms: 5_000 });
+        config.ignore_spots.push(spot(
+            json!({"label": "Person", "note": "flag", "created_at_ms": 9}),
+        ));
+        let raw = serde_json::to_value(&config).unwrap();
+        assert_eq!(raw["snoozes"], json!({"cam-1": {"until_ms": 5_000}}));
+        assert_eq!(
+            raw["ignore_spots"][0]["box"],
+            json!([0.2f32, 0.2f32, 0.6f32, 0.6f32])
+        );
+        assert_eq!(raw["ignore_spots"][0]["object_kind"], "object");
+        let back: AlertsConfig = serde_json::from_value(raw).unwrap();
+        assert_eq!(back, config);
+        back.validate().unwrap();
+        // The masked settings carry them as they are (they hold no secret).
+        assert_eq!(config.masked().ignore_spots, config.ignore_spots);
+    }
+
+    #[test]
+    fn snoozes_end_on_time_and_are_pruned() {
+        let mut config = sample();
+        config
+            .snoozes
+            .insert("cam-1".into(), AlertSnooze { until_ms: 1_000 });
+        config
+            .snoozes
+            .insert("cam-2".into(), AlertSnooze { until_ms: 5_000 });
+        assert_eq!(config.snoozed_until(Some("cam-1"), 999), Some(1_000));
+        assert_eq!(config.snoozed_until(Some("cam-1"), 1_000), None, "ended");
+        assert_eq!(config.snoozed_until(Some("cam-3"), 0), None);
+        assert_eq!(config.snoozed_until(None, 0), None, "recorder-wide events");
+        assert_eq!(
+            config.active_snoozes(2_000).keys().collect::<Vec<_>>(),
+            ["cam-2"]
+        );
+        config.prune_snoozes(2_000);
+        assert_eq!(config.snoozes.len(), 1);
+        config
+            .snoozes
+            .insert(String::new(), AlertSnooze { until_ms: 9 });
+        assert!(config.validate().is_err(), "a snooze names its camera");
+    }
+
+    #[test]
+    fn ignore_spots_are_validated() {
+        let mut config = sample();
+        config.ignore_spots.push(spot(json!({})));
+        config.validate().unwrap();
+        for (value, why) in [
+            (json!({"box": [0.6, 0.2, 0.2, 0.6]}), "right before left"),
+            (json!({"box": [0.2, 0.2, 0.6, 1.2]}), "outside the picture"),
+            (json!({"box": [-0.1, 0.2, 0.6, 0.6]}), "negative"),
+            (json!({"box": [0.2, 0.2, 0.205, 0.6]}), "too thin"),
+            (json!({"object_kind": "camera_offline"}), "not an activity"),
+            (json!({"id": "Spot 1"}), "id"),
+            (json!({"camera_id": ""}), "camera"),
+            (json!({"label": ""}), "empty label"),
+            (json!({"label": "x".repeat(61)}), "long label"),
+            (json!({"note": "x".repeat(201)}), "long note"),
+        ] {
+            let mut bad = sample();
+            bad.ignore_spots.push(spot(value));
+            assert!(bad.validate().is_err(), "{why}");
+        }
+        let mut twice = sample();
+        twice.ignore_spots = vec![spot(json!({})), spot(json!({}))];
+        assert!(twice.validate().is_err(), "repeated id");
+        let mut many = sample();
+        many.ignore_spots = (0..=MAX_IGNORE_SPOTS)
+            .map(|n| spot(json!({"id": format!("spot-{n}")})))
+            .collect();
+        assert!(many.validate().is_err());
+        // NaN does not parse from JSON; checked anyway.
+        let mut nan = spot(json!({}));
+        nan.area[0] = f32::NAN;
+        assert!(nan.validate().is_err());
+    }
+
+    #[test]
+    fn an_event_is_in_a_spot_by_its_centre_or_half_its_box() {
+        let in_spot = spot(json!({}));
+        // Centre inside.
+        assert!(in_spot.matches(&seen_at(Some([0.3, 0.3, 0.1, 0.1]), None)));
+        // A box larger than the spot, around it.
+        assert!(in_spot.matches(&seen_at(Some([0.1, 0.1, 0.6, 0.6]), None)));
+        // Partly outside, centre inside.
+        assert!(in_spot.matches(&seen_at(Some([0.1, 0.25, 0.25, 0.2]), None)));
+        // Less than half inside, centre outside.
+        assert!(!in_spot.matches(&seen_at(Some([0.0, 0.3, 0.3, 0.1]), None)));
+        // Far away.
+        assert!(!in_spot.matches(&seen_at(Some([0.8, 0.8, 0.1, 0.1]), None)));
+        // No box: never in a spot.
+        assert!(!in_spot.matches(&seen_at(None, None)));
+        // Another camera or kind.
+        let mut other = seen_at(Some([0.3, 0.3, 0.1, 0.1]), None);
+        other.camera_id = Some("cam-2".into());
+        assert!(!in_spot.matches(&other));
+        let mut motion = seen_at(Some([0.3, 0.3, 0.1, 0.1]), None);
+        motion.kind = EventKind::Motion;
+        assert!(!in_spot.matches(&motion));
+    }
+
+    #[test]
+    fn a_spots_label_matches_without_case() {
+        let person = spot(json!({"label": "Person"}));
+        let at = Some([0.3, 0.3, 0.1, 0.1]);
+        assert!(person.matches(&seen_at(at, Some("person"))));
+        assert!(person.matches(&seen_at(at, Some(" PERSON "))));
+        assert!(!person.matches(&seen_at(at, Some("Car"))));
+        assert!(!person.matches(&seen_at(at, None)));
+        // Without a label, any class.
+        assert!(spot(json!({})).matches(&seen_at(at, Some("Car"))));
+        let mut config = sample();
+        config.ignore_spots = vec![spot(json!({"id": "spot-a", "label": "Car"})), person];
+        assert_eq!(
+            config
+                .matching_spot(&seen_at(at, Some("Person")))
+                .map(|s| s.id.as_str()),
+            Some("spot-0a1b2c3d")
+        );
+        assert!(config.matching_spot(&seen_at(at, Some("Dog"))).is_none());
+    }
+
+    #[test]
+    fn a_mismatch_says_why_a_rule_does_not_fire() {
+        let by_kind = rule(json!({"kinds": ["motion"], "cameras": ["cam-1"]}));
+        let by_plugin = rule(json!({"plugins": ["nw.detect"]}));
+        assert_eq!(
+            by_kind.mismatch(&camera_event(EventKind::Tamper, Some("cam-1"))),
+            Some(RuleOutcome::KindMismatch)
+        );
+        assert_eq!(
+            by_kind.mismatch(&camera_event(EventKind::Motion, Some("cam-2"))),
+            Some(RuleOutcome::CameraMismatch)
+        );
+        assert_eq!(
+            by_plugin.mismatch(&plugin_event("nw.other", "cam-1")),
+            Some(RuleOutcome::PluginMismatch)
+        );
+        let mut off = by_kind.clone();
+        off.enabled = false;
+        assert_eq!(
+            off.mismatch(&camera_event(EventKind::Motion, Some("cam-1"))),
+            Some(RuleOutcome::Disabled)
+        );
+        assert_eq!(
+            by_kind.mismatch(&camera_event(EventKind::Motion, Some("cam-1"))),
+            None
+        );
     }
 }

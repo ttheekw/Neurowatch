@@ -5,6 +5,12 @@ only; nothing decodes video). Used by the Events page (full) and Playback's
 event sidebar (``compact``). With a ``player``
 (:class:`~neurowatch.widgets.event_clip_player.EventClipPlayer`), selecting
 an event plays its padded clip in place of the picture, with **Download Clip**.
+
+The full preview can also show alert actions (:meth:`EventPreview.set_alert_actions_enabled`):
+**Why?** (what decided whether the event sent an alert), **Snooze 1h** /
+**Unsnooze** for the event's camera, and **This was nothing** (ignore that
+spot for that kind of object, after a confirmation). They only change
+alerts; the page that owns the preview makes the calls off the GUI thread.
 """
 
 from __future__ import annotations
@@ -33,6 +39,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from neurowatch.models.alerts import snooze_text
 from neurowatch.models.event_groups import ReviewItem
 from neurowatch.models.event_images import PictureNote, box_on_picture
 from neurowatch.models.events import (
@@ -234,6 +241,10 @@ class EventPreview(QWidget):
     #: A bookmark: change its note or kept footage, or delete it.
     edit_requested = Signal(object)
     delete_requested = Signal(object)
+    #: Alert actions, each with the Event.
+    why_requested = Signal(object)
+    snooze_requested = Signal(object)
+    ignore_requested = Signal(object)
 
     def __init__(
         self,
@@ -253,6 +264,8 @@ class EventPreview(QWidget):
         self._event: Event | None = None
         self._camera = ""
         self._zone_names: dict[str, str] = {}
+        self._alerts_enabled = False
+        self._snoozed_until: int | None = None
         loader.ready.connect(self._picture_ready)
 
         outer = QVBoxLayout(self)
@@ -346,6 +359,41 @@ class EventPreview(QWidget):
         bookmark_row.addWidget(self._delete)
         layout.addWidget(self._bookmark_actions)
         self._bookmark_actions.setVisible(False)
+        # Alert actions (full preview only): why it did or did not alert,
+        # snooze the camera, ignore the spot.
+        self._alert_actions = QWidget()
+        self._alert_actions.setObjectName("eventAlertActions")
+        alert_row = QHBoxLayout(self._alert_actions)
+        alert_row.setContentsMargins(0, 0, 0, 0)
+        alert_row.setSpacing(8)
+        self._why = QPushButton("Why?")
+        self._why.setToolTip("Why this event did or did not send an alert")
+        set_button_variant(self._why, "ghost")
+        self._why.clicked.connect(self._ask_why)
+        alert_row.addWidget(self._why)
+        self._snooze = QPushButton("Snooze 1h")
+        self._snooze.setToolTip("No alerts from this camera for an hour; recording goes on")
+        set_button_variant(self._snooze, "ghost")
+        self._snooze.clicked.connect(lambda: self._emit(self.snooze_requested))
+        alert_row.addWidget(self._snooze)
+        self._ignore = QPushButton("This was nothing")
+        self._ignore.setToolTip(
+            "Stop alerts for this kind of object in this spot (you confirm first)"
+        )
+        set_button_variant(self._ignore, "ghost")
+        self._ignore.clicked.connect(lambda: self._emit(self.ignore_requested))
+        alert_row.addWidget(self._ignore)
+        alert_row.addStretch(1)
+        layout.addWidget(self._alert_actions)
+        self._alert_actions.setVisible(False)
+        self._explain = QLabel()
+        self._explain.setObjectName("eventAlertExplanation")
+        self._explain.setTextFormat(Qt.TextFormat.PlainText)
+        self._explain.setWordWrap(True)
+        self._explain.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        set_label_role(self._explain, "muted")
+        layout.addWidget(self._explain)
+        self._explain.setVisible(False)
         self._stack.addWidget(content)
         self._stack.setCurrentIndex(0)
 
@@ -396,8 +444,64 @@ class EventPreview(QWidget):
     def set_zone_names(self, names: dict[str, str]) -> None:
         self._zone_names = dict(names)
 
+    # Alert actions -------------------------------------------------------
+
+    @property
+    def explanation(self) -> str:
+        """What the pane says about the event's alert (empty: nothing)."""
+        return self._explain.text() if self._explain.isVisibleTo(self) else ""
+
+    def set_alert_actions_enabled(self, enabled: bool) -> None:
+        """Show the alert actions (the recorder has them and the user may
+        change alerts)."""
+        self._alerts_enabled = enabled
+        self._update_alert_actions()
+
+    def set_snooze_until(self, until_ms: int | None) -> None:
+        """The event's camera is snoozed until ``until_ms`` (None: not)."""
+        self._snoozed_until = until_ms
+        if until_ms is None:
+            self._snooze.setText("Snooze 1h")
+            self._snooze.setToolTip("No alerts from this camera for an hour; recording goes on")
+        else:
+            self._snooze.setText("Unsnooze")
+            self._snooze.setToolTip(f"{snooze_text(until_ms)}. Click to send alerts again.")
+
+    @property
+    def snoozed(self) -> bool:
+        return self._snoozed_until is not None
+
+    def show_explanation(self, event_id: int, text: str) -> None:
+        """Show ``text`` under the alert actions, if ``event_id`` is still the
+        event shown (a late answer about another is dropped)."""
+        if self._event is None or event_id != self._event.id:
+            return
+        self._explain.setText(text)
+        self._explain.setVisible(bool(text))
+
+    def _ask_why(self) -> None:
+        if self._event is None:
+            return
+        self._explain.setText("Checking…")
+        self._explain.setVisible(True)
+        self.why_requested.emit(self._event)
+
+    def _update_alert_actions(self) -> None:
+        event = self._event
+        shown = self._alerts_enabled and not self._compact and event is not None
+        self._alert_actions.setVisible(shown)
+        if not shown:
+            self._explain.setVisible(False)
+        has_camera = event is not None and event.camera_id is not None
+        self._snooze.setVisible(has_camera)
+        self._ignore.setVisible(has_camera and event is not None and event.kind in ACTIVITY_KINDS)
+
     def set_event(self, event: Event | None, camera_name: str = "Recorder") -> None:
+        if event is None or self._event is None or event.id != self._event.id:
+            self._explain.clear()
+            self._explain.setVisible(False)
         self._event, self._camera = event, camera_name
+        self._update_alert_actions()
         if self._player is not None:
             self._player.set_event(event)
         if event is None:

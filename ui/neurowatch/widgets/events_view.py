@@ -14,6 +14,11 @@ picture, all its labels, one clip from its first start to its last end.
 **Each event** (beside the count) lists each stored event on its own instead;
 filters always apply to the events themselves. Highest score first always
 lists each event: an item has no score of its own.
+
+The details pane's alert actions (**Why?**, **Snooze 1h**, **This was
+nothing**) go through :class:`~neurowatch.ipc.alert_actions.AlertActions`,
+off the GUI thread; "This was nothing" saves an ignore spot only after the
+user confirms it. They change alerts only, never recording or the events.
 """
 
 from __future__ import annotations
@@ -39,7 +44,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from neurowatch.ipc.alert_actions import AlertActions
+from neurowatch.ipc.auth import may
 from neurowatch.ipc.sync_client import SyncIpcClient
+from neurowatch.models.alerts import (
+    IgnoreSpot,
+    spot_area_text,
+    spot_kind_text,
+    suggest_ignore_spot,
+)
 from neurowatch.models.camera import CameraConfig
 from neurowatch.models.event_groups import JOIN_GAP_MS, ReviewItem, group_events, item_of
 from neurowatch.models.event_images import picture_replaced
@@ -171,6 +184,8 @@ class EventsView(QWidget):
         endpoint: str | None,
         cameras: list[CameraConfig],
         parent: QWidget | None = None,
+        *,
+        alert_actions: AlertActions | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("eventsPage")
@@ -435,6 +450,19 @@ class EventsView(QWidget):
         self._preview.acknowledge_requested.connect(self._acknowledge)
         self._preview.edit_requested.connect(self._edit_bookmark)
         self._preview.delete_requested.connect(self._delete_bookmark)
+        # Alert actions: the window's (shared with its toasts), else our own.
+        self._owns_alert_actions = alert_actions is None
+        self._alert_actions = alert_actions or AlertActions(endpoint, self)
+        self._snoozes: dict[str, int] = dict(self._alert_actions.snoozes)
+        self._alert_actions.support_changed.connect(lambda _supported: self._update_alerts())
+        self._alert_actions.snoozes_changed.connect(self._on_snoozes)
+        self._alert_actions.explained.connect(self._on_explained)
+        self._alert_actions.spot_added.connect(self._on_spot_added)
+        self._alert_actions.failed.connect(self._on_alert_failed)
+        self._preview.why_requested.connect(self._why)
+        self._preview.snooze_requested.connect(self._snooze)
+        self._preview.ignore_requested.connect(self._ignore)
+        self._update_alerts()
         self._history_splitter = QSplitter(Qt.Orientation.Horizontal)
         self._history_splitter.setChildrenCollapsible(False)
         self._history_splitter.setHandleWidth(12)
@@ -835,9 +863,16 @@ class EventsView(QWidget):
     # Loading
     # ------------------------------------------------------------------
 
+    def refresh_alert_actions(self) -> None:
+        """Ask the recorder again whether it explains alerts, and for its
+        snoozes (after signing in as someone else, too)."""
+        self._update_alerts()
+        self._alert_actions.refresh()
+
     def reload(self) -> None:
         self._search_timer.stop()
         self._fetch_sources()
+        self._alert_actions.refresh()
         self._load(self._filter_params(), append=False)
 
     def _load_older(self) -> None:
@@ -952,6 +987,8 @@ class EventsView(QWidget):
         for worker in list(self._ack_workers):
             retire(worker)
         self._ack_workers.clear()
+        if self._owns_alert_actions:
+            self._alert_actions.shutdown()
 
     # ------------------------------------------------------------------
     # Live updates
@@ -1153,6 +1190,84 @@ class EventsView(QWidget):
         self._preview.set_event(
             event, self._names.get(event.camera_id or "", "Recorder") if event else ""
         )
+        self._preview.set_snooze_until(self._snoozes.get(event.camera_id or "") if event else None)
+
+    # ------------------------------------------------------------------
+    # Alert actions: why, snooze, this was nothing
+    # ------------------------------------------------------------------
+
+    def _update_alerts(self) -> None:
+        self._preview.set_alert_actions_enabled(self._alert_actions.supported and may("admin"))
+
+    def _on_snoozes(self, snoozes: object) -> None:
+        self._snoozes = dict(snoozes) if isinstance(snoozes, dict) else {}
+        event = self._preview.current_event
+        self._preview.set_snooze_until(
+            self._snoozes.get(event.camera_id or "") if event is not None else None
+        )
+
+    def _why(self, event: Event) -> None:
+        self._alert_actions.explain(event.id)
+
+    def _on_explained(self, event_id: int, result: object) -> None:
+        text = (
+            f"Could not explain this event: {result}"
+            if isinstance(result, Exception)
+            else str(result)
+        )
+        self._preview.show_explanation(event_id, text)
+
+    def _snooze(self, event: Event) -> None:
+        camera_id = event.camera_id
+        if not camera_id:
+            return
+        if camera_id in self._snoozes:
+            self._alert_actions.unsnooze(camera_id)
+        else:
+            self._alert_actions.snooze(camera_id)
+
+    def _ignore(self, event: Event) -> None:
+        from neurowatch.dialogs.confirm import confirm_action
+
+        spot = suggest_ignore_spot(event)
+        if spot is None:
+            self._preview.show_explanation(
+                event.id,
+                "This event has no location box, so there is no spot to ignore. "
+                "Use Snooze 1h instead.",
+            )
+            return
+        camera = self._names.get(spot.camera_id, spot.camera_id)
+        what = spot_kind_text(spot)
+        if not confirm_action(
+            self,
+            "Ignore this spot for alerts?",
+            f"Stop alerts for {what} in this spot on {camera}?",
+            confirm_text="Ignore This Spot",
+            informative_text=(
+                f"Area: {spot_area_text(spot.box)}.\n"
+                "Only alerts change: recording, events and live view are not affected.\n"
+                "You can remove it in Alert Notifications → Snoozed & ignored."
+            ),
+        ):
+            return
+        self._alert_actions.add_ignore_spot(spot, event.id)
+
+    def _on_spot_added(self, event_id: int, result: object) -> None:
+        if isinstance(result, IgnoreSpot):
+            camera = self._names.get(result.camera_id, result.camera_id)
+            text = (
+                f"Saved: {spot_kind_text(result)} in this spot on {camera} no longer sends "
+                "alerts. Recording goes on."
+            )
+        else:
+            text = f"Could not save the ignore spot: {result}"
+        self._preview.show_explanation(event_id, text)
+
+    def _on_alert_failed(self, message: str) -> None:
+        event = self._preview.current_event
+        if event is not None:
+            self._preview.show_explanation(event.id, f"Could not change alerts: {message}")
 
     def _play_selected(self) -> None:
         event = self._selected()
