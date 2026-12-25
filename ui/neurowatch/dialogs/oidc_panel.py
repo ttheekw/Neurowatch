@@ -16,7 +16,6 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QFileDialog,
-    QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -33,7 +32,8 @@ from neurowatch.dialogs.directory_panel import (
     MappingRows,
     Run,
 )
-from neurowatch.theme import set_button_variant, set_label_role, set_status_tone
+from neurowatch.theme import as_switch, set_button_variant, set_label_role, set_status_tone
+from neurowatch.widgets.form_parts import settings_card, settings_form
 
 DEFAULT_SCOPES = "openid profile email groups"
 DEFAULT_GROUPS_CLAIM = "groups"
@@ -72,10 +72,15 @@ class OidcPanel(MappingRows, QWidget):
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         outer.addWidget(scroll)
         body = QWidget()
+        body.setObjectName("settingsPage")
         scroll.setWidget(body)
         layout = QVBoxLayout(body)
-        layout.setSpacing(10)
+        layout.setContentsMargins(0, 0, 12, 0)
+        layout.setSpacing(14)
 
+        title = QLabel("Single sign-on (OpenID Connect)")
+        title.setObjectName("settingsPageTitle")
+        layout.addWidget(title)
         intro = QLabel(
             "Let people sign in with your organization's sign-in provider (OpenID Connect: "
             "for example Microsoft Entra ID, Okta, Keycloak or Google) in their browser. "
@@ -86,11 +91,15 @@ class OidcPanel(MappingRows, QWidget):
         intro.setWordWrap(True)
         set_label_role(intro, "hint")
         layout.addWidget(intro)
-        self.enabled = QCheckBox("Allow sign-in with single sign-on")
+        self.enabled = as_switch(QCheckBox("Allow sign-in with single sign-on"))
         layout.addWidget(self.enabled)
 
-        provider = QFormLayout()
-        provider.setVerticalSpacing(8)
+        provider_card, provider_box, _ = settings_card(
+            "Provider",
+            "Your sign-in provider, and how NeuroWatch is registered with it.",
+        )
+        layout.addWidget(provider_card)
+        provider = settings_form(provider_box)
         self.label = QLineEdit()
         self.label.setMaxLength(64)
         self.label.setPlaceholderText("Single sign-on")
@@ -121,6 +130,7 @@ class OidcPanel(MappingRows, QWidget):
         self.userinfo_groups = QCheckBox("Read groups from UserInfo when the ID token has none")
         provider.addRow("", self.userinfo_groups)
         ca_row = QHBoxLayout()
+        ca_row.setSpacing(8)
         self.ca_file = QLineEdit()
         self.ca_file.setPlaceholderText("optional: the provider's CA certificate (PEM)")
         self.ca_file.setAccessibleName("CA certificate file")
@@ -141,7 +151,6 @@ class OidcPanel(MappingRows, QWidget):
         redirect_help.setWordWrap(True)
         set_label_role(redirect_help, "hint")
         provider.addRow("", redirect_help)
-        layout.addLayout(provider)
 
         self._build_mappings(
             layout,
@@ -151,7 +160,12 @@ class OidcPanel(MappingRows, QWidget):
             "in.",
         )
 
-        more = QFormLayout()
+        more_card, more_box, _ = settings_card(
+            "Signed-in users",
+            "How single sign-on users stay signed in.",
+        )
+        layout.addWidget(more_card)
+        more = settings_form(more_box)
         self.trust_mfa = QCheckBox("Trust the provider's MFA")
         self.trust_mfa.setToolTip(TRUST_MFA_HELP)
         more.addRow("", self.trust_mfa)
@@ -165,9 +179,9 @@ class OidcPanel(MappingRows, QWidget):
         self.recheck.setValue(DEFAULT_RECHECK_MINUTES)
         self.recheck.setAccessibleName("Check signed-in users again every")
         more.addRow("Check users again every", self.recheck)
-        layout.addLayout(more)
 
         test_row = QHBoxLayout()
+        test_row.setSpacing(8)
         test_row.addStretch(1)
         self.test = QPushButton("Test Connection")
         self.test.clicked.connect(self._test)

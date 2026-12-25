@@ -21,9 +21,10 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtCore import QEvent, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QGuiApplication, QResizeEvent
 from PySide6.QtWidgets import (
+    QBoxLayout,
     QCheckBox,
     QComboBox,
     QFormLayout,
@@ -55,8 +56,16 @@ from neurowatch.models.restream import (
     clients_text,
     resolution_label,
 )
-from neurowatch.theme import as_switch, set_button_variant, set_label_role, set_status_tone
+from neurowatch.theme import (
+    active_colors,
+    as_switch,
+    set_button_variant,
+    set_label_role,
+    set_status_tone,
+    settings_page_stylesheet,
+)
 from neurowatch.utils.threads import Worker, retire
+from neurowatch.widgets.form_parts import settings_card
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +74,14 @@ RestreamRpc = Callable[[str, dict[str, Any], float], Any]
 _TIMEOUT_S = 5.0
 _STATUS_EVERY_MS = 3000
 _COPIED_MS = 1500
+#: From this page width the addresses stand beside the settings; below it all
+#: cards are in one column, never wider than ``_CARDS_WIDTH``.
+_TWO_COLUMNS_FROM = 1400
+_CARDS_WIDTH = 960
+_QWIDGETSIZE_MAX = 16_777_215
+_FIELD_WIDTH = 320
+_NUMBER_WIDTH = 130
+_NAME_WIDTH = 230
 _GET = "restream.get"
 _UPDATE = "restream.update"
 _STATUS = "restream.status"
@@ -108,16 +125,14 @@ def _copy_to_clipboard(text: str) -> bool:
     return True
 
 
-def _card(title: str) -> tuple[QFrame, QVBoxLayout]:
-    card = QFrame()
-    card.setObjectName("settingsCard")
-    layout = QVBoxLayout(card)
-    layout.setContentsMargins(14, 12, 14, 12)
-    layout.setSpacing(8)
-    heading = QLabel(title)
-    set_label_role(heading, "sectionLabel")
-    layout.addWidget(heading)
-    return card, layout
+def _form(card: QVBoxLayout) -> QFormLayout:
+    """The labels and fields of a card; fields keep their own width."""
+    form = QFormLayout()
+    form.setHorizontalSpacing(16)
+    form.setVerticalSpacing(10)
+    form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
+    card.addLayout(form)
+    return form
 
 
 class UrlRow(QWidget):
@@ -134,18 +149,21 @@ class UrlRow(QWidget):
         self.name = name
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        layout.setSpacing(10)
         names = QVBoxLayout()
-        names.setSpacing(0)
+        names.setContentsMargins(0, 0, 0, 0)
+        names.setSpacing(1)
         self.name_label = QLabel(name)
+        self.name_label.setWordWrap(True)
         names.addWidget(self.name_label)
         self.hint_label = QLabel(hint)
+        self.hint_label.setWordWrap(True)
         set_label_role(self.hint_label, "hint")
         self.hint_label.setVisible(bool(hint))
         names.addWidget(self.hint_label)
         holder = QWidget()
         holder.setLayout(names)
-        holder.setFixedWidth(200)
+        holder.setFixedWidth(_NAME_WIDTH)
         layout.addWidget(holder)
         self.url_edit = QLineEdit(url)
         self.url_edit.setReadOnly(True)
@@ -153,12 +171,12 @@ class UrlRow(QWidget):
         self.url_edit.setAccessibleName(f"{name} address")
         layout.addWidget(self.url_edit, 1)
         self.copy_button = QPushButton("Copy")
-        set_button_variant(self.copy_button, "ghost")
+        set_button_variant(self.copy_button, "secondary")
         self.copy_button.setAccessibleName(f"Copy the {name} address")
         self.copy_button.setToolTip("Copy this address, to paste into a player")
         layout.addWidget(self.copy_button)
         self.clients_label = QLabel(clients_text(0))
-        self.clients_label.setMinimumWidth(80)
+        self.clients_label.setMinimumWidth(72)
         set_label_role(self.clients_label, "hint")
         layout.addWidget(self.clients_label)
 
@@ -166,7 +184,6 @@ class UrlRow(QWidget):
         """The address cannot be played now: say why, and offer no copy."""
         self.unavailable = reason
         self.hint_label.setText(reason)
-        self.hint_label.setWordWrap(True)
         self.hint_label.show()
         self.url_edit.setEnabled(False)
         self.copy_button.setEnabled(False)
@@ -211,33 +228,84 @@ class RestreamPage(QWidget):
         self._status = RestreamStatus()
         self.url_rows: list[UrlRow] = []
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        outer.addWidget(scroll)
-        body = QWidget()
-        body.setObjectName("restreamBody")
-        scroll.setWidget(body)
-        layout = QVBoxLayout(body)
-        layout.setContentsMargins(24, 18, 24, 18)
-        layout.setSpacing(12)
+        self._colors = active_colors()
+        self.setStyleSheet(settings_page_stylesheet("restreamPage"))
 
+        # The title and Save stay in place; the cards under them scroll.
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(24, 18, 12, 0)
+        outer.setSpacing(12)
+        heading = QHBoxLayout()
+        heading.setContentsMargins(0, 0, 0, 0)
+        heading.setSpacing(16)
+        titles = QVBoxLayout()
+        titles.setSpacing(4)
         title = QLabel("Restreaming")
-        title.setObjectName("dialogTitle")
-        layout.addWidget(title)
+        title.setObjectName("pageTitle")
+        titles.addWidget(title)
         intro = QLabel(
             "Watch your cameras in other players on your network, such as VLC, a TV or a "
             "dashboard, without each one connecting to the cameras. Copy an address below "
             "and open it as a network stream."
         )
-        intro.setObjectName("dialogSubtitle")
         intro.setWordWrap(True)
-        layout.addWidget(intro)
+        set_label_role(intro, "hint")
+        titles.addWidget(intro)
+        heading.addLayout(titles, 1)
+        self.save_button = QPushButton("Save")
+        set_button_variant(self.save_button, "primary")
+        self.save_button.clicked.connect(self._on_save)
+        heading.addWidget(self.save_button, 0, Qt.AlignmentFlag.AlignBottom)
+        head = QWidget()
+        head.setMaximumWidth(_CARDS_WIDTH)
+        head_layout = QVBoxLayout(head)
+        head_layout.setContentsMargins(0, 0, 0, 0)
+        head_layout.setSpacing(8)
+        head_layout.addLayout(heading)
+        self.read_only_label = QLabel(
+            "Only an administrator can change these settings. You can still copy the addresses."
+        )
+        self.read_only_label.setWordWrap(True)
+        set_label_role(self.read_only_label, "hint")
+        self.read_only_label.hide()
+        head_layout.addWidget(self.read_only_label)
+        self.error_label = QLabel()
+        self.error_label.setWordWrap(True)
+        set_status_tone(self.error_label, "error")
+        self.error_label.hide()
+        head_layout.addWidget(self.error_label)
+        # In line with the cards, whose scroll bar takes the right edge.
+        outer.addWidget(head)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        outer.addWidget(scroll, 1)
+        body = QWidget()
+        body.setObjectName("restreamBody")
+        scroll.setWidget(body)
+        self._head = head
+        self._columns = QBoxLayout(QBoxLayout.Direction.TopToBottom, body)
+        self._columns.setContentsMargins(0, 0, 12, 18)
+        self._columns.setSpacing(12)
+        self._settings_column = QWidget()
+        self._streams_column = QWidget()
+        layouts: list[QVBoxLayout] = []
+        for column in (self._settings_column, self._streams_column):
+            column_layout = QVBoxLayout(column)
+            column_layout.setContentsMargins(0, 0, 0, 0)
+            column_layout.setSpacing(12)
+            layouts.append(column_layout)
+            self._columns.addWidget(column)
+        self._columns.addStretch(1)
+        layout, streams = layouts
+        self._wide: bool | None = None
+        self._arrange()
 
         # -- Server ---------------------------------------------------------
-        server_card, server_layout = _card("Server")
+        server_card, server_layout, _ = settings_card(
+            "Server", "Whether other players can connect, and where they find NeuroWatch."
+        )
         # Above the switch: read before restreaming is turned on.
         self.access_warning = QLabel()
         self.access_warning.setWordWrap(True)
@@ -245,26 +313,26 @@ class RestreamPage(QWidget):
         set_status_tone(self.access_warning, "warning")
         self.access_warning.hide()
         server_layout.addWidget(self.access_warning)
-        server_form = QFormLayout()
-        server_form.setSpacing(8)
         self.enable_switch = as_switch(QCheckBox("Offer cameras and views over RTSP"))
-        server_form.addRow(self.enable_switch)
+        server_layout.addWidget(self.enable_switch)
+        server_form = _form(server_layout)
         self.lan_label = QLabel("—")
         self.lan_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.lan_label.setToolTip("The address NeuroWatch found for this computer")
         server_form.addRow("NeuroWatch's address:", self.lan_label)
         self.host_edit = QLineEdit()
+        self.host_edit.setFixedWidth(_FIELD_WIDTH)
         self.host_edit.setToolTip(
             "The host name or address put in the stream addresses. Leave it empty to use "
             "NeuroWatch's address on your network."
         )
         server_form.addRow("Advertised host:", self.host_edit)
         self.port_spin = QSpinBox()
+        self.port_spin.setFixedWidth(_NUMBER_WIDTH)
         self.port_spin.setRange(1, 65535)
         self.port_spin.setValue(DEFAULT_PORT)
         self.port_spin.setAccessibleName("RTSP port")
         server_form.addRow("RTSP port:", self.port_spin)
-        server_layout.addLayout(server_form)
         self.status_label = QLabel(_NOT_READ)
         self.status_label.setWordWrap(True)
         set_status_tone(self.status_label, "muted")
@@ -272,44 +340,45 @@ class RestreamPage(QWidget):
         layout.addWidget(server_card)
 
         # -- Access -----------------------------------------------------------
-        access_card, access_layout = _card("Access")
-        access_form = QFormLayout()
-        access_form.setSpacing(8)
-        self.login_check = QCheckBox("Require a login (user name and password)")
-        access_form.addRow(self.login_check)
+        access_card, access_layout, _ = settings_card(
+            "Access", "Who may watch the streams on your network."
+        )
+        self.login_check = as_switch(QCheckBox("Require a login (user name and password)"))
+        access_layout.addWidget(self.login_check)
+        access_form = _form(access_layout)
         self.username_edit = QLineEdit()
+        self.username_edit.setFixedWidth(_FIELD_WIDTH)
         self.username_edit.setAccessibleName("Restreaming user name")
         access_form.addRow("User name:", self.username_edit)
         self.password_edit = QLineEdit()
+        self.password_edit.setFixedWidth(_FIELD_WIDTH)
         self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.password_edit.setAccessibleName("Restreaming password")
         access_form.addRow("Password:", self.password_edit)
-        access_layout.addLayout(access_form)
         layout.addWidget(access_card)
 
         # -- Composite views --------------------------------------------------
-        views_card, views_layout = _card("Composite views")
-        views_note = QLabel(
+        views_card, views_layout, _ = settings_card(
+            "Composite views",
             "Stitched View shows every included camera in one grid. Motion View shows only "
             "cameras with recent motion, and Smart View cameras with recent motion or object "
-            "detection. They are encoded only while a player watches them."
+            "detection. They are encoded only while a player watches them.",
         )
-        views_note.setWordWrap(True)
-        set_label_role(views_note, "hint")
-        views_layout.addWidget(views_note)
-        views_form = QFormLayout()
-        views_form.setSpacing(8)
+        views_form = _form(views_layout)
         self.resolution_combo = QComboBox()
+        self.resolution_combo.setFixedWidth(_NUMBER_WIDTH)
         for width, height in RESOLUTIONS:
             self.resolution_combo.addItem(resolution_label(width, height))
         self.resolution_combo.setAccessibleName("Composite view size")
         views_form.addRow("Size:", self.resolution_combo)
         self.fps_spin = QSpinBox()
+        self.fps_spin.setFixedWidth(_NUMBER_WIDTH)
         self.fps_spin.setRange(1, MAX_FPS)
         self.fps_spin.setSuffix(" fps")
         self.fps_spin.setAccessibleName("Composite view frame rate")
         views_form.addRow("Frame rate:", self.fps_spin)
         self.inactivity_spin = QSpinBox()
+        self.inactivity_spin.setFixedWidth(_NUMBER_WIDTH)
         self.inactivity_spin.setRange(MIN_INACTIVITY_SECS, MAX_INACTIVITY_SECS)
         self.inactivity_spin.setSuffix(" s")
         self.inactivity_spin.setToolTip(
@@ -317,63 +386,43 @@ class RestreamPage(QWidget):
         )
         self.inactivity_spin.setAccessibleName("Inactivity window")
         views_form.addRow("Keep after activity:", self.inactivity_spin)
-        views_layout.addLayout(views_form)
         self.left_out_label = QLabel()
         self.left_out_label.setWordWrap(True)
         set_status_tone(self.left_out_label, "warning")
         self.left_out_label.hide()
         views_layout.addWidget(self.left_out_label)
-        cameras_label = QLabel("Cameras in the composite views:")
+        cameras_label = QLabel("Cameras in the composite views")
+        set_label_role(cameras_label, "sectionLabel")
         views_layout.addWidget(cameras_label)
         self.camera_list = QListWidget()
         self.camera_list.setAccessibleName("Cameras in the composite views")
-        self.camera_list.setMaximumHeight(160)
         views_layout.addWidget(self.camera_list)
         layout.addWidget(views_card)
 
         # -- Stream addresses -------------------------------------------------
-        urls_card, urls_layout = _card("Stream addresses")
+        urls_card, urls_layout, _ = settings_card("Stream addresses")
         self.urls_hint = QLabel()
         self.urls_hint.setWordWrap(True)
         set_label_role(self.urls_hint, "hint")
         self.urls_hint.hide()
         urls_layout.addWidget(self.urls_hint)
         self._rows_layout = QVBoxLayout()
-        self._rows_layout.setSpacing(6)
+        self._rows_layout.setSpacing(10)
         urls_layout.addLayout(self._rows_layout)
-        layout.addWidget(urls_card)
+        streams.addWidget(urls_card)
 
         # -- Status -----------------------------------------------------------
-        status_card, status_layout = _card("Status")
+        status_card, status_layout, _ = settings_card("Status")
         self.clients_label = QLabel(f"Players now: {clients_text(0)}")
         status_layout.addWidget(self.clients_label)
         self.encoder_label = QLabel(self._status.encoder_text)
         self.encoder_label.setWordWrap(True)
         set_label_role(self.encoder_label, "hint")
         status_layout.addWidget(self.encoder_label)
-        layout.addWidget(status_card)
+        streams.addWidget(status_card)
 
-        self.read_only_label = QLabel(
-            "Only an administrator can change these settings. You can still copy the addresses."
-        )
-        self.read_only_label.setWordWrap(True)
-        set_label_role(self.read_only_label, "hint")
-        self.read_only_label.hide()
-        layout.addWidget(self.read_only_label)
-
-        self.error_label = QLabel()
-        self.error_label.setWordWrap(True)
-        set_status_tone(self.error_label, "error")
-        layout.addWidget(self.error_label)
-
-        buttons = QHBoxLayout()
-        buttons.addStretch(1)
-        self.save_button = QPushButton("Save")
-        set_button_variant(self.save_button, "primary")
-        self.save_button.clicked.connect(self._on_save)
-        buttons.addWidget(self.save_button)
-        layout.addLayout(buttons)
         layout.addStretch(1)
+        streams.addStretch(1)
 
         self.enable_switch.toggled.connect(self._update_warning)
         self.login_check.toggled.connect(self._update_warning)
@@ -383,6 +432,45 @@ class RestreamPage(QWidget):
         self._timer.setInterval(_STATUS_EVERY_MS)
         self._timer.timeout.connect(self._poll_status)
         self._update_controls()
+
+    # -- look ----------------------------------------------------------------
+
+    def changeEvent(self, event: QEvent) -> None:
+        # The app's style changed: follow it when that was a theme change.
+        if event.type() == QEvent.Type.StyleChange and active_colors() != self._colors:
+            self._colors = active_colors()
+            self.setStyleSheet(settings_page_stylesheet("restreamPage"))
+        super().changeEvent(event)
+
+    def _arrange(self) -> None:
+        wide = self.width() >= _TWO_COLUMNS_FROM
+        if wide == self._wide:
+            return
+        self._wide = wide
+        self._columns.setDirection(
+            QBoxLayout.Direction.LeftToRight if wide else QBoxLayout.Direction.TopToBottom
+        )
+        for index in (0, 1):
+            self._columns.setStretch(index, 1 if wide else 0)
+        self._columns.setStretch(2, 0 if wide else 1)
+        widest = _QWIDGETSIZE_MAX if wide else _CARDS_WIDTH
+        self._settings_column.setMaximumWidth(widest)
+        self._streams_column.setMaximumWidth(widest)
+        self._head.setMaximumWidth(widest)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._arrange()
+
+    def _show_error(self, text: str) -> None:
+        self.error_label.setText(text)
+        self.error_label.setVisible(bool(text))
+
+    def _fit_camera_list(self) -> None:
+        """As tall as its cameras, up to eight; more of them scroll."""
+        rows = max(1, min(8, self.camera_list.count()))
+        row = max(self.camera_list.sizeHintForRow(0), 26)
+        self.camera_list.setFixedHeight(rows * row + 2 * self.camera_list.frameWidth() + 12)
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -439,7 +527,7 @@ class RestreamPage(QWidget):
         self.access_warning.hide()
         self.username_edit.clear()
         self.password_edit.clear()
-        self.error_label.setText("")
+        self._show_error("")
         self._status_error = False
         self._show_status(self._status)
         self.status_label.setText(_NOT_READ)
@@ -512,6 +600,7 @@ class RestreamPage(QWidget):
                 Qt.CheckState.Unchecked if camera.camera_id in excluded else Qt.CheckState.Checked
             )
             self.camera_list.addItem(item)
+        self._fit_camera_list()
         self._update_warning()
 
     def _show_urls(self, urls: RestreamUrls) -> None:
@@ -606,7 +695,7 @@ class RestreamPage(QWidget):
                 self.password_edit.setFocus()
                 self.password_edit.selectAll()
         if problem:
-            self.error_label.setText(problem)
+            self._show_error(problem)
             return
         self._run(_UPDATE, {"config": settings.to_json()})
 
@@ -627,7 +716,7 @@ class RestreamPage(QWidget):
         if self._closed or self._job is not None:
             return
         if not quiet:
-            self.error_label.setText("")
+            self._show_error("")
             self._status_error = False
             if method == _GET and not self._loaded:
                 self.status_label.setText("Reading the restreaming settings…")
@@ -655,12 +744,12 @@ class RestreamPage(QWidget):
         if isinstance(result, Exception):
             logger.warning("%s failed: %s", method, result)
             if method == _GET:
-                self.error_label.setText(f"Could not read the restreaming settings: {result}")
+                self._show_error(f"Could not read the restreaming settings: {result}")
                 if not self._loaded:
                     self.status_label.setText("Could not reach the recorder.")
                     set_status_tone(self.status_label, "error")
             else:
-                self.error_label.setText(f"Not saved: {result}")
+                self._show_error(f"Not saved: {result}")
             self._status_error = False
         elif isinstance(result, dict):
             self._loaded = True
@@ -669,10 +758,10 @@ class RestreamPage(QWidget):
             self._status = RestreamStatus.from_json(result.get("status"))
             self._show_urls(RestreamUrls.from_json(result.get("urls")))
             self._show_settings(self._saved, lan if isinstance(lan, str) else "")
-            self.error_label.setText("")
+            self._show_error("")
             self._status_error = False
         else:
-            self.error_label.setText("The recorder sent an answer NeuroWatch cannot read.")
+            self._show_error("The recorder sent an answer NeuroWatch cannot read.")
         self._update_controls()
 
     def _on_status(self, result: object) -> None:
@@ -681,10 +770,10 @@ class RestreamPage(QWidget):
         if isinstance(result, Exception):
             logger.info("%s failed: %s", _STATUS, result)
             if not self.error_label.text() or self._status_error:
-                self.error_label.setText(f"Could not read the restreaming status: {result}")
+                self._show_error(f"Could not read the restreaming status: {result}")
                 self._status_error = True
             return
         if self._status_error:
-            self.error_label.setText("")
+            self._show_error("")
             self._status_error = False
         self._show_status(RestreamStatus.from_json(result))

@@ -19,7 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QFrame,
@@ -33,9 +33,15 @@ from PySide6.QtWidgets import (
 )
 
 from neurowatch.models.video_decoder import acceleration_notice, h265_notice
+from neurowatch.theme import (
+    active_colors,
+    set_label_role,
+    set_status_tone,
+    settings_page_stylesheet,
+)
 from neurowatch.utils.network import format_bitrate
 from neurowatch.utils.threads import Worker
-from neurowatch.widgets.camera_diagnostics import CameraDiagnostics
+from neurowatch.widgets.camera_diagnostics import CameraDiagnostics, themed
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +53,7 @@ _SEVERITY_COLORS = {
     "warning": "#e0a020",
     "critical": "#d0453d",
 }
-_DEFAULT_BOTTLENECK_COLOR = "#5a5a80"
+_DEFAULT_BOTTLENECK_COLOR = "#475569"
 #: A graphics card without its driver: the tray's "problem" amber.
 _DRIVER_MISSING_COLOR = "#f59e0b"
 
@@ -210,7 +216,8 @@ class PerformancePage(QWidget):
         self._names: dict[str, str] = {}
 
         self.setObjectName("PerformancePage")
-        self.setStyleSheet("QWidget#PerformancePage { background-color: #12121c; color: #c8c8dc; }")
+        self._colors = active_colors()
+        self.setStyleSheet(settings_page_stylesheet("PerformancePage"))
         self._build_ui()
 
         self._timer = QTimer(self)
@@ -292,33 +299,26 @@ class PerformancePage(QWidget):
         root.setSpacing(16)
 
         title = QLabel("System Performance")
-        title.setStyleSheet("font-size: 18px; font-weight: bold; color: #c8c8dc;")
+        title.setObjectName("pageTitle")
         root.addWidget(title)
 
-        self._bottleneck_container = self._section_frame()
+        self._bottleneck_container = QWidget()
         b_layout = QVBoxLayout(self._bottleneck_container)
-        b_layout.setContentsMargins(12, 8, 12, 8)
+        b_layout.setContentsMargins(0, 0, 0, 0)
         self._bottleneck_label = QLabel("Awaiting first snapshot…")
         self._bottleneck_label.setWordWrap(True)
-        self._bottleneck_label.setStyleSheet(
-            "font-size: 13px; padding: 4px; color: #ffffff; "
-            f"background: {_DEFAULT_BOTTLENECK_COLOR}; border-radius: 4px;"
-        )
+        self._color_bottleneck(_DEFAULT_BOTTLENECK_COLOR)
         b_layout.addWidget(self._bottleneck_label)
         root.addWidget(self._bottleneck_container)
 
         # Scrollable body for very-many-camera deployments.
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setStyleSheet(
-            "QScrollArea { border: none; background: #12121c; }"
-            "QScrollArea > QWidget > QWidget { background: #12121c; }"
-        )
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
         body = QWidget()
         body.setObjectName("performanceBody")
-        body.setStyleSheet("QWidget#performanceBody { background-color: #12121c; }")
         body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setContentsMargins(0, 0, 12, 0)
         body_layout.setSpacing(12)
 
         # Process + IPC row.
@@ -378,25 +378,21 @@ class PerformancePage(QWidget):
         self._gpu_container = self._section_frame()
         self._gpu_container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         gpu_layout = QHBoxLayout(self._gpu_container)
-        gpu_layout.setContentsMargins(12, 8, 12, 8)
+        gpu_layout.setContentsMargins(16, 12, 16, 12)
         gpu_layout.setSpacing(10)
-        decoder_heading = QLabel("ACTIVE DECODER")
-        decoder_heading.setStyleSheet("font-size: 10px; font-weight: 700; color: #7878a0;")
+        decoder_heading = QLabel("Active decoder")
+        decoder_heading.setObjectName("cardTitle")
         gpu_layout.addWidget(decoder_heading)
         self._accel_badge_label = QLabel("◌ Decoder unknown")
         self._accel_badge_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._accel_badge_label.setStyleSheet(
-            "color: #7878a0; background: transparent; border: none; "
-            "font-size: 12px; font-weight: 700; padding: 0 4px;"
-        )
         self._accel_detail_label = QLabel("Waiting for backend decoder information…")
         self._accel_detail_label.setWordWrap(True)
-        self._accel_detail_label.setStyleSheet("font-size: 11px; color: #a0a0c0;")
+        self._color_acceleration(self._colors.text_muted, self._colors.text_muted)
         self._accel_detail_label.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
         )
         self._gpu_status_label = QLabel("—")
-        self._gpu_status_label.setStyleSheet("font-size: 10px; color: #a0a0c0;")
+        set_label_role(self._gpu_status_label, "hint")
         self._gpu_utilization_label = QLabel("—")
         self._gpu_memory_label = QLabel("—")
         self._gpu_decoder_label = QLabel("—")
@@ -405,10 +401,10 @@ class PerformancePage(QWidget):
             self._gpu_memory_label,
             self._gpu_decoder_label,
         ):
-            metric_label.setStyleSheet("font-size: 10px; color: #a0a0c0;")
+            set_label_role(metric_label, "hint")
         self._gpu_reason_label = QLabel("")
         self._gpu_reason_label.setWordWrap(True)
-        self._gpu_reason_label.setStyleSheet("font-size: 10px; color: #e0a020;")
+        set_status_tone(self._gpu_reason_label, "warning")
         gpu_layout.addWidget(self._accel_badge_label)
         gpu_layout.addWidget(self._accel_detail_label, stretch=1)
 
@@ -427,7 +423,7 @@ class PerformancePage(QWidget):
         self._h265_label = QLabel("")
         self._h265_label.setObjectName("h265Notice")
         self._h265_label.setWordWrap(True)
-        self._h265_label.setStyleSheet(f"font-size: 12px; color: {_DRIVER_MISSING_COLOR};")
+        set_status_tone(self._h265_label, "warning")
         self._h265_label.setVisible(False)
         body_layout.addWidget(self._h265_label)
 
@@ -439,7 +435,7 @@ class PerformancePage(QWidget):
             "Not in use: opens when something needs it (grey)"
         )
         legend.setWordWrap(True)
-        legend.setStyleSheet("color: #a5b4c9; font-size: 11px;")
+        set_label_role(legend, "hint")
         cameras_layout.addWidget(legend)
         self._camera_diagnostics = CameraDiagnostics()
         cameras_layout.addWidget(self._camera_diagnostics)
@@ -452,7 +448,7 @@ class PerformancePage(QWidget):
             "Missing measurements show —."
         )
         note.setWordWrap(True)
-        note.setStyleSheet("color: #a5b4c9; font-size: 11px;")
+        set_label_role(note, "hint")
         cameras_layout.addWidget(note)
         body_layout.addWidget(self._cameras_container)
 
@@ -469,7 +465,7 @@ class PerformancePage(QWidget):
 
         # Footer with capture timestamp.
         self._captured_label = QLabel("Last capture: —")
-        self._captured_label.setStyleSheet("color: #7878a0; font-size: 10px;")
+        set_label_role(self._captured_label, "hint")
         body_layout.addWidget(self._captured_label)
         body_layout.addStretch(1)
 
@@ -478,23 +474,16 @@ class PerformancePage(QWidget):
 
     def _section_frame(self) -> QFrame:
         f = QFrame()
-        f.setObjectName("diagnosticSection")
-        f.setFrameShape(QFrame.Shape.StyledPanel)
-        f.setStyleSheet(
-            "QFrame#diagnosticSection { background: #1a1a26; "
-            "border: 1px solid #23233a; border-radius: 6px; }"
-        )
+        f.setObjectName("settingsCard")
         return f
 
     def _labeled_section(self, heading: str) -> QWidget:
         f = self._section_frame()
         layout = QVBoxLayout(f)
-        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setContentsMargins(16, 14, 16, 16)
         layout.setSpacing(8)
         heading_label = QLabel(heading)
-        heading_label.setStyleSheet(
-            "font-weight: bold; color: #a0a0c0; font-size: 12px; text-transform: uppercase;"
-        )
+        heading_label.setObjectName("cardTitle")
         layout.addWidget(heading_label)
         f.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         return f
@@ -504,13 +493,13 @@ class PerformancePage(QWidget):
         grid = QGridLayout(grid_widget)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(16)
-        grid.setVerticalSpacing(4)
+        grid.setVerticalSpacing(5)
+        grid.setColumnStretch(1, 1)
         rows: dict[str, _Row] = {}
         for idx, name in enumerate(labels):
             k = QLabel(f"{name}:")
-            k.setStyleSheet("color: #7878a0; font-size: 11px;")
+            set_label_role(k, "hint")
             v = QLabel("—")
-            v.setStyleSheet("color: #c8c8dc; font-size: 12px;")
             v.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             grid.addWidget(k, idx, 0)
             grid.addWidget(v, idx, 1)
@@ -543,10 +532,7 @@ class PerformancePage(QWidget):
 
     def _render_error(self, reason: str) -> None:
         self._bottleneck_label.setText(f"Backend unavailable: {reason}")
-        self._bottleneck_label.setStyleSheet(
-            "font-size: 13px; padding: 4px; color: #ffffff; "
-            f"background: {_SEVERITY_COLORS['critical']}; border-radius: 4px;"
-        )
+        self._color_bottleneck(_SEVERITY_COLORS["critical"])
         for row in self._process_grid.values():
             row.val.setText("—")
         for row in self._ipc_grid.values():
@@ -634,7 +620,7 @@ class PerformancePage(QWidget):
                 f"Decoder: {_fmt_pct(dec)}" if dec is not None else "Decoder: unavailable"
             )
             self._gpu_reason_label.setText(f"Metrics source: {source}")
-            self._gpu_reason_label.setStyleSheet("font-size: 10px; color: #7878a0;")
+            set_status_tone(self._gpu_reason_label, "muted")
         else:
             reason = gpu.get("reason") or "no GPU counter source detected"
             self._gpu_status_label.setText("Hardware telemetry unavailable")
@@ -643,7 +629,7 @@ class PerformancePage(QWidget):
             self._gpu_memory_label.setText("Memory: —")
             self._gpu_decoder_label.setText("Decoder: —")
             self._gpu_reason_label.setText(reason)
-            self._gpu_reason_label.setStyleSheet("font-size: 10px; color: #e0a020;")
+            set_status_tone(self._gpu_reason_label, "warning")
 
         # Cameras
         self._camera_diagnostics.update_snapshot(
@@ -661,10 +647,7 @@ class PerformancePage(QWidget):
         explanation = str(b.get("explanation", ""))
         color = _SEVERITY_COLORS.get(severity, _DEFAULT_BOTTLENECK_COLOR)
         self._bottleneck_label.setText(_bottleneck_sentence(kind, severity, explanation))
-        self._bottleneck_label.setStyleSheet(
-            "font-size: 13px; padding: 6px 10px; color: #ffffff; "
-            f"background: {color}; border-radius: 4px;"
-        )
+        self._color_bottleneck(color)
 
         captured = str(snap.get("captured_at_utc", "—"))
         self._captured_label.setText(f"Last capture: {captured}")
@@ -678,10 +661,10 @@ class PerformancePage(QWidget):
                 "◌",
                 "Decoder unknown",
                 "The backend did not report its active video decoder.",
-                "#7878a0",
+                self._colors.text_muted,
             ),
         )
-        detail_color = "#a0a0c0"
+        detail_color = self._colors.text_muted
         notice = acceleration_notice(info)
         reason = info.get("reason")
         if notice is not None:
@@ -699,15 +682,49 @@ class PerformancePage(QWidget):
             detail = "Video is decoded in software: CPU only is chosen in Settings → Video Wall."
         self._accel_badge_label.setText(f"{icon} {label}")
         self._accel_badge_label.setAccessibleName(f"Video acceleration: {label}")
-        self._accel_badge_label.setStyleSheet(
-            f"color: {color}; background: transparent; border: none; "
-            "font-size: 12px; font-weight: 700; padding: 0 4px;"
-        )
         warning = info.get("decoder_preference_warning")
         if isinstance(warning, str) and warning:
             detail = f"{detail} {warning}"  # the chosen decoder is not on this computer
         self._accel_detail_label.setText(detail)
-        self._accel_detail_label.setStyleSheet(f"font-size: 11px; color: {detail_color};")
+        self._color_acceleration(color, detail_color)
+
+    # -- look -----------------------------------------------------------
+
+    def _color_bottleneck(self, background: str) -> None:
+        self._bottleneck_label.setStyleSheet(
+            "font-size: 13px; font-weight: 600; padding: 8px 12px; color: #ffffff; "
+            f"background: {background}; border-radius: 8px;"
+        )
+
+    def _color_acceleration(self, badge: str, detail: str) -> None:
+        self._accel_badge_label.setStyleSheet(
+            f"color: {themed(badge)}; background: transparent; border: none; "
+            "font-size: 13px; font-weight: 700; padding: 0 4px;"
+        )
+        self._accel_detail_label.setStyleSheet(f"font-size: 12px; color: {themed(detail)};")
+
+    def changeEvent(self, event: QEvent) -> None:
+        # The app's style changed: follow it when that was a theme change.
+        if event.type() == QEvent.Type.StyleChange and active_colors() != self._colors:
+            self._colors = active_colors()
+            # Not while Qt is still restyling these very widgets.
+            QTimer.singleShot(0, self, self._apply_theme)
+        super().changeEvent(event)
+
+    def _apply_theme(self) -> None:
+        self.setStyleSheet(settings_page_stylesheet("PerformancePage"))
+        old, self._camera_diagnostics = self._camera_diagnostics, CameraDiagnostics()
+        layout = self._cameras_container.layout()
+        assert layout is not None  # installed by _labeled_section
+        layout.replaceWidget(old, self._camera_diagnostics)
+        old.setParent(None)
+        old.deleteLater()
+        if self._last_snapshot is not None:
+            self._render_snapshot(self._last_snapshot)
+        if self._last_error is not None:
+            self._render_error(self._last_error)
+        elif self._last_snapshot is None:
+            self._render_acceleration({})
 
     def set_camera_names(self, names: dict[str, str]) -> None:
         """Show cameras by name rather than by id."""

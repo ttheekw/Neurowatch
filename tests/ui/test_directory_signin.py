@@ -186,7 +186,7 @@ def test_directory_settings_load_without_the_password_and_save_changes(qtbot, mo
     dialog = _users_dialog(qtbot, monkeypatch, answers, calls)
     qtbot.waitUntil(lambda: dialog.users.count() == 2)
     assert dialog.tabs.count() == 2
-    assert dialog.tabs.tabText(1) == "Directory (LDAP / Active Directory)"
+    assert dialog.tabs.tabText(1) == "Directory (LDAP)"
     assert dialog.users.item(1).text() == (
         "directory:ann · Viewer · Gate · from the directory · Two-step on"
     )

@@ -39,13 +39,16 @@ from neurowatch.ipc import auth
 from neurowatch.ipc.sync_client import SyncIpcClient
 from neurowatch.theme import (
     apply_dialog_theme,
+    as_switch,
     set_button_variant,
     set_label_role,
     set_status_tone,
     style_button_box,
 )
 from neurowatch.utils.dialogs import run_dialog
+from neurowatch.utils.screens import screen_of
 from neurowatch.utils.threads import Worker
+from neurowatch.widgets.form_parts import SectionMenu
 from neurowatch.widgets.window_chrome import install_dialog_chrome
 
 ROLES: tuple[tuple[str, str, str], ...] = (
@@ -303,16 +306,33 @@ class UsersDialog(QDialog):
         #: Sign-in was turned on here while this app had no session.
         self.requires_sign_in_now = False
         self.setWindowTitle("Users & Permissions")
-        self.setMinimumSize(560, 460)
+        self.setMinimumSize(820, 560)
+        screen = screen_of(parent)
+        if screen is not None:  # room for the sign-in forms on a larger screen
+            available = screen.availableGeometry()
+            self.resize(
+                max(820, min(980, int(available.width() * 0.75))),
+                max(560, min(760, int(available.height() * 0.75))),
+            )
         apply_dialog_theme(self)
         outer = install_dialog_chrome(self, "Users & permissions", resizable=True)
         outer.setSpacing(10)
+        body = QHBoxLayout()
+        body.setSpacing(20)
         self.tabs = QTabWidget()
-        outer.addWidget(self.tabs, 1)
+        self.menu = SectionMenu(self.tabs, "Users & permissions sections")
+        self.menu.setFixedWidth(190)
+        body.addWidget(self.menu)
+        body.addWidget(self.tabs, 1)
+        outer.addLayout(body, 1)
         accounts_page = QWidget()
         layout = QVBoxLayout(accounts_page)
-        layout.setSpacing(10)
-        self.tabs.addTab(accounts_page, "Accounts")
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        title = QLabel("Accounts")
+        title.setObjectName("settingsPageTitle")
+        layout.addWidget(title)
+        self.menu.add_page(accounts_page, "Accounts")
         from neurowatch.dialogs.directory_panel import DirectoryPanel
 
         self.directory = DirectoryPanel(cameras, self._calls.run)
@@ -336,7 +356,7 @@ class UsersDialog(QDialog):
         intro.setWordWrap(True)
         set_label_role(intro, "hint")
         layout.addWidget(intro)
-        self.require = QCheckBox("Require sign-in on this recorder")
+        self.require = as_switch(QCheckBox("Require sign-in on this recorder"))
         self.require.setAccessibleName("Require sign-in")
         self.require.clicked.connect(self._toggle_required)
         layout.addWidget(self.require)
@@ -371,6 +391,8 @@ class UsersDialog(QDialog):
         close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         close.rejected.connect(self.reject)
         style_button_box(close)
+        # Each page has its own main action.
+        set_button_variant(close.button(QDialogButtonBox.StandardButton.Close), "secondary")
         outer.addWidget(close)
         self._calls.run("accounts.get", {}, self._loaded)
         self._sync()
@@ -401,19 +423,17 @@ class UsersDialog(QDialog):
         directory = result.get("directory")
         if isinstance(directory, dict):
             if self._directory_tab < 0:
-                self._directory_tab = self.tabs.addTab(
-                    self.directory, "Directory (LDAP / Active Directory)"
-                )
+                self._directory_tab = self.menu.add_page(self.directory, "Directory (LDAP)")
             self.directory.load(directory)
         oidc = result.get("oidc")
         if isinstance(oidc, dict):
             if self._oidc_tab < 0:
-                self._oidc_tab = self.tabs.addTab(self.oidc, "Single sign-on (OIDC)")
+                self._oidc_tab = self.menu.add_page(self.oidc, "Single sign-on (OIDC)")
             self.oidc.load(oidc)
         saml = result.get("saml")
         if isinstance(saml, dict):
             if self._saml_tab < 0:
-                self._saml_tab = self.tabs.addTab(self.saml, "SAML 2.0")
+                self._saml_tab = self.menu.add_page(self.saml, "SAML 2.0")
             self.saml.load(saml)
         self._enabled = bool(result.get("enabled"))
         self.require.setChecked(self._enabled)

@@ -19,7 +19,6 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFileDialog,
-    QFormLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -35,7 +34,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from neurowatch.theme import set_button_variant, set_label_role, set_status_tone
+from neurowatch.theme import as_switch, set_button_variant, set_label_role, set_status_tone
+from neurowatch.widgets.form_parts import settings_card, settings_form
 
 #: Runs an IPC call on a worker and hands its answer (or error) to ``done``.
 Run = Callable[[str, dict[str, Any], Callable[[object], None]], None]
@@ -108,13 +108,8 @@ class MappingRows:
     move_down: QPushButton
 
     def _build_mappings(self, layout: QVBoxLayout, hint_text: str) -> None:
-        heading = QLabel("Groups and roles")
-        set_label_role(heading, "sectionLabel")
-        layout.addWidget(heading)
-        hint = QLabel(hint_text)
-        hint.setWordWrap(True)
-        set_label_role(hint, "hint")
-        layout.addWidget(hint)
+        card, box, _ = settings_card("Groups and roles", hint_text)
+        layout.addWidget(card)
         self.mappings = QTableWidget(0, 3)
         self.mappings.setAccessibleName("Group mappings")
         self.mappings.setHorizontalHeaderLabels(["Group", "Role", "Cameras"])
@@ -124,8 +119,9 @@ class MappingRows:
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.mappings.verticalHeader().hide()
         self.mappings.setMinimumHeight(140)
-        layout.addWidget(self.mappings)
+        box.addWidget(self.mappings)
         rows = QHBoxLayout()
+        rows.setSpacing(8)
         self.add_mapping = QPushButton("Add Group")
         self.add_mapping.clicked.connect(lambda: self._add_row("", "viewer", []))
         self.remove_mapping = QPushButton("Remove")
@@ -137,7 +133,7 @@ class MappingRows:
         for button in (self.add_mapping, self.remove_mapping, self.move_up, self.move_down):
             rows.addWidget(button)
         rows.addStretch(1)
-        layout.addLayout(rows)
+        box.addLayout(rows)
         self.mappings.itemSelectionChanged.connect(self._sync)
 
     def mapping_rows(self) -> list[dict[str, Any]]:
@@ -238,10 +234,15 @@ class DirectoryPanel(MappingRows, QWidget):
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         outer.addWidget(scroll)
         body = QWidget()
+        body.setObjectName("settingsPage")
         scroll.setWidget(body)
         layout = QVBoxLayout(body)
-        layout.setSpacing(10)
+        layout.setContentsMargins(0, 0, 12, 0)
+        layout.setSpacing(14)
 
+        title = QLabel("Directory (LDAP / Active Directory)")
+        title.setObjectName("settingsPageTitle")
+        layout.addWidget(title)
         intro = QLabel(
             "Let people sign in with their LDAP or Active Directory account. Their groups "
             "decide their role here. Local accounts keep working, and at least one local "
@@ -250,11 +251,15 @@ class DirectoryPanel(MappingRows, QWidget):
         intro.setWordWrap(True)
         set_label_role(intro, "hint")
         layout.addWidget(intro)
-        self.enabled = QCheckBox("Allow sign-in with directory accounts")
+        self.enabled = as_switch(QCheckBox("Allow sign-in with directory accounts"))
         layout.addWidget(self.enabled)
 
-        server = QFormLayout()
-        server.setVerticalSpacing(8)
+        server_card, server_box, _ = settings_card(
+            "Connection",
+            "The directory server, and the account NeuroWatch looks users up with.",
+        )
+        layout.addWidget(server_card)
+        server = settings_form(server_box)
         self.label = QLineEdit()
         self.label.setMaxLength(64)
         self.label.setPlaceholderText("Directory")
@@ -274,6 +279,7 @@ class DirectoryPanel(MappingRows, QWidget):
         self.insecure_warning.hide()
         server.addRow("", self.insecure_warning)
         ca_row = QHBoxLayout()
+        ca_row.setSpacing(8)
         self.ca_file = QLineEdit()
         self.ca_file.setPlaceholderText("optional: the directory's CA certificate (PEM)")
         self.ca_file.setAccessibleName("CA certificate file")
@@ -311,7 +317,6 @@ class DirectoryPanel(MappingRows, QWidget):
         server.addRow("Group attribute", self.group_attribute)
         self.nested_groups = QCheckBox("Include nested groups (Active Directory)")
         server.addRow("", self.nested_groups)
-        layout.addLayout(server)
 
         self._build_mappings(
             layout,
@@ -320,7 +325,12 @@ class DirectoryPanel(MappingRows, QWidget):
             "nobody signs in.",
         )
 
-        more = QFormLayout()
+        more_card, more_box, _ = settings_card(
+            "Signed-in users",
+            "How directory users stay signed in.",
+        )
+        layout.addWidget(more_card)
+        more = settings_form(more_box)
         self.trust_mfa = QCheckBox("Trust the directory's own MFA")
         self.trust_mfa.setToolTip(
             "On: directory users are not asked for a NeuroWatch two-step code. Off: those who "
@@ -333,9 +343,9 @@ class DirectoryPanel(MappingRows, QWidget):
         self.recheck.setValue(DEFAULT_RECHECK_MINUTES)
         self.recheck.setAccessibleName("Check signed-in users again every")
         more.addRow("Check users again every", self.recheck)
-        layout.addLayout(more)
 
         test_row = QHBoxLayout()
+        test_row.setSpacing(8)
         self.test_user = QLineEdit()
         self.test_user.setPlaceholderText("optional: a user name to look up")
         self.test_user.setAccessibleName("Test user name")

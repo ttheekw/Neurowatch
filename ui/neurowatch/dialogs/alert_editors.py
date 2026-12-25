@@ -311,6 +311,7 @@ class RuleDialog(QDialog):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         body = QWidget()
+        body.setObjectName("settingsPage")
         layout = QVBoxLayout(body)
         layout.setContentsMargins(0, 0, 8, 0)
         layout.setSpacing(12)
@@ -408,6 +409,7 @@ class RuleDialog(QDialog):
             "Per camera: a busy camera sends one alert, and one more for what"
             " else it sees in the next 3 seconds, then waits this long."
         )
+        hint.setWordWrap(True)
         set_label_role(hint, "hint")
         layout.addWidget(hint)
         layout.addStretch(1)

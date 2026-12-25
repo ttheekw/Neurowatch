@@ -1099,9 +1099,13 @@ QTabBar::tab:selected {{
     font-weight: 600;
 }}
 QTabBar::tab:focus {{
-    border: 2px solid {c.focus_ring};
-    border-radius: {m.radius_small}px;
+    color: {c.text};
+    background-color: {c.hover};
+    border-bottom: 2px solid {c.focus_ring};
+    border-top-left-radius: {m.radius}px;
+    border-top-right-radius: {m.radius}px;
 }}
+QTabWidget#sectionPages::pane {{ border: none; background: transparent; top: 0; }}
 QListWidget {{
     background-color: {c.surface_sunken};
     color: {c.text};
@@ -1375,6 +1379,37 @@ QWidget#pluginsView QListWidget#pluginEvents::item:selected {{
 }}
 """
         + tinted
+    )
+
+
+def settings_page_stylesheet(name: str, theme_name: str | None = None) -> str:
+    """A main-window page of settings cards (``name`` is its object name): the
+    Plugins page's colours, cards and controls."""
+    c = form_colors(theme_name)
+    page = f"QWidget#{name}"
+    return (
+        # The main window's root paints a background every widget without one
+        # of its own inherits: blocks on the cards.
+        f"""
+#{name} QWidget {{ background-color: transparent; }}
+#{name} QComboBoxPrivateContainer {{ background-color: {c.surface_raised}; }}
+"""
+        + scope_stylesheet(
+            _container_rules(c)
+            + _input_rules(c)
+            + _button_rules(c)
+            + _choice_rules(c)
+            + _table_rules(c)
+            + _tooltip_rules(c),
+            page,
+        )
+        + f"""
+{page} {{ background: {c.window}; }}
+{page} QScrollArea, {page} QScrollArea > QWidget,
+{page} QScrollArea > QWidget > QWidget {{ background: transparent; }}
+{page} QCheckBox, {page} QRadioButton, {page} QLabel {{ background: transparent; }}
+{page} QLabel#pageTitle {{ color: {c.text}; font-size: 23px; font-weight: 700; }}
+"""
     )
 
 
@@ -1664,6 +1699,11 @@ def style_button_box(box: QDialogButtonBox) -> None:
     """
     buttons = box.buttons()
     for button in buttons:
+        # Some desktops add their own icon (a red cross on Close) and an
+        # underlined shortcut letter to standard buttons; no other button here
+        # has them.
+        button.setIcon(QIcon())
+        button.setText(button.text().replace("&", ""))
         role = box.buttonRole(button)
         if len(buttons) == 1:
             variant = "primary"

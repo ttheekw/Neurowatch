@@ -143,7 +143,7 @@ class AlertsDialog(QDialog):
         self._channels.currentRowChanged.connect(lambda _row: self._sync_buttons())
         channels_layout.addWidget(self._channels, 1)
         row = QHBoxLayout()
-        self._add_channel = QPushButton("Add Channel ▾")
+        self._add_channel = QPushButton("Add Channel")
         set_button_variant(self._add_channel, "primary")
         menu: QMenu = themed_menu(self._add_channel)
         for kind, name, explanation in CHANNEL_KINDS:

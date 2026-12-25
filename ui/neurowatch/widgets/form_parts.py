@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from PySide6.QtCore import QPointF, Qt, QVariantAnimation, Signal
+from PySide6.QtCore import QPointF, QSize, Qt, QVariantAnimation, Signal
 from PySide6.QtGui import (
     QColor,
     QIcon,
@@ -20,11 +20,15 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QPushButton,
     QSizePolicy,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -58,6 +62,51 @@ def settings_card(
     heading.addLayout(titles, 1)
     layout.addLayout(heading)
     return card, layout, heading
+
+
+def settings_form(card: QVBoxLayout) -> QFormLayout:
+    """The labels and fields of a card (``card``: its body layout)."""
+    form = QFormLayout()
+    form.setHorizontalSpacing(12)
+    form.setVerticalSpacing(10)
+    form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+    card.addLayout(form)
+    return form
+
+
+class SectionMenu(QListWidget):
+    """The Settings window's side menu, for the pages of a ``QTabWidget``
+    whose tab bar it replaces. It lists tabs added later too."""
+
+    ROW_HEIGHT = 38
+
+    def __init__(self, tabs: QTabWidget, name: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("settingsNav")
+        self.setAccessibleName(name)
+        self._tabs = tabs
+        tabs.setObjectName("sectionPages")
+        tabs.tabBar().hide()
+        tabs.currentChanged.connect(self._follow)
+        self.currentRowChanged.connect(self._open)
+
+    def add_page(self, page: QWidget, title: str) -> int:
+        """Add a page at the end; returns its index."""
+        index = self._tabs.addTab(page, title)
+        self._tabs.tabBar().hide()  # adding a tab can show it again
+        item = QListWidgetItem(title)
+        item.setSizeHint(QSize(0, self.ROW_HEIGHT))
+        self.addItem(item)
+        self._follow(self._tabs.currentIndex())
+        return index
+
+    def _follow(self, index: int) -> None:
+        if index != self.currentRow():
+            self.setCurrentRow(index)
+
+    def _open(self, row: int) -> None:
+        if 0 <= row < self._tabs.count():
+            self._tabs.setCurrentIndex(row)
 
 
 class Chevron(QWidget):

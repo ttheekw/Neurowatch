@@ -67,6 +67,7 @@ def _read_disk(path: str, results: SimpleQueue[tuple[str, int | None]]) -> None:
 #: without a selector would give every label the bar's top border too,
 #: pushing its text a pixel down.
 _LABEL_RULE = (
+    "QWidget#statusBar QWidget#statusSpacer { background: transparent; }"
     "QWidget#statusBar QLabel { background: transparent; border: none;"
     " font-size: 10px; padding: 0 6px; margin: 0; }"
 )
@@ -241,6 +242,7 @@ class StatusBarWidget(QWidget):
 
         # Flexible spacer
         self._spacer = QWidget()
+        self._spacer.setObjectName("statusSpacer")
         self._spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         layout.addWidget(self._spacer)
 

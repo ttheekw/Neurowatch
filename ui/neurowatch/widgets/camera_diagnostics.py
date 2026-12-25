@@ -19,7 +19,38 @@ from PySide6.QtWidgets import (
 )
 
 from neurowatch.models.stream_flow import FlowNode, FlowRow, flatten, stream_flow
+from neurowatch.theme import LIGHT_COLORS, active_colors
 from neurowatch.utils.network import format_bitrate
+
+#: The light theme's colour for each colour below, which are the dark theme's.
+_LIGHT = {
+    "#6ee7b7": "#047857",
+    "#fcd34d": "#b45309",
+    "#fda4af": "#be123c",
+    "#94a3b8": "#64748b",
+    "#dbe7f4": "#172033",
+    "#f1f5f9": "#172033",
+    "#a5b4c9": "#475569",
+    "#7dd3fc": "#0369a1",
+    "#67e8f9": "#0369a1",
+    "#a3e635": "#3f6212",
+    "#fbbf24": "#b45309",
+    "#f59e0b": "#b45309",
+    "#ff8b81": "#b91c1c",
+    "#c4b5fd": "#6d28d9",
+    "#0d121b": "#eef2f7",
+    "#121824": "#f8fafc",
+    "#19212f": "#ffffff",
+    "#222c3d": "#e2e8f0",
+    "#273146": "#cbd5e1",
+    "#3a4660": "#94a3b8",
+}
+
+
+def themed(color: str) -> str:
+    """``color`` (a dark theme colour) in the app's current theme."""
+    return _LIGHT.get(color, color) if active_colors() is LIGHT_COLORS else color
+
 
 _COLORS = {"green": "#6ee7b7", "yellow": "#fcd34d", "red": "#fda4af", "unknown": "#94a3b8"}
 
@@ -83,7 +114,9 @@ def _label(text: str = "", *, color: str = "#dbe7f4", size: int = 12) -> QLabel:
     label = QLabel(text)
     label.setTextFormat(Qt.TextFormat.PlainText)
     label.setWordWrap(True)
-    label.setStyleSheet(f"background:transparent; border:none; color:{color}; font-size:{size}px;")
+    label.setStyleSheet(
+        f"background:transparent; border:none; color:{themed(color)}; font-size:{size}px;"
+    )
     label.setMinimumWidth(0)
     label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
     return label
@@ -101,8 +134,8 @@ class _CameraIcon(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.scale(28 / 48, 28 / 48)
-        painter.setPen(QPen(QColor(self.color), 2))
-        painter.setBrush(QColor("#0a1625"))
+        painter.setPen(QPen(QColor(themed(self.color)), 2))
+        painter.setBrush(QColor(themed("#0d121b")))
         painter.drawRoundedRect(1, 1, 46, 46, 11, 11)
         painter.drawRoundedRect(10, 15, 20, 14, 3, 3)
         painter.drawPolygon(
@@ -125,12 +158,12 @@ class _StreamRail(QWidget):
     def paintEvent(self, event: QPaintEvent) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(QColor(self.color), 1.5))
+        painter.setPen(QPen(QColor(themed(self.color)), 1.5))
         x = self.width() / 2
         y = min(14, self.height() / 2)
         painter.drawLine(QPointF(x, 0), QPointF(x, y if self.last else self.height()))
         painter.drawLine(QPointF(x, y), QPointF(self.width(), y))
-        painter.setBrush(QColor(self.color))
+        painter.setBrush(QColor(themed(self.color)))
         painter.drawEllipse(QPointF(self.width() - 2, y), 2, 2)
 
 
@@ -151,7 +184,8 @@ def _chip(text: str, color: str) -> QLabel:
     chip = QLabel(text)
     chip.setTextFormat(Qt.TextFormat.PlainText)
     chip.setStyleSheet(
-        f"background:#10233a; border:1px solid {color}; border-radius:3px; color:{color};"
+        f"background:{themed('#222c3d')}; border:1px solid {themed(color)};"
+        f"border-radius:3px; color:{themed(color)};"
         "font-size:10px; font-weight:600; padding:0px 3px;"
     )
     chip.setFixedHeight(15)
@@ -180,7 +214,7 @@ class _Guides(QWidget):
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        solid = QPen(QColor(self.color), 1.3)
+        solid = QPen(QColor(themed(self.color)), 1.3)
         painter.setPen(solid)
         height = self.height()
         for level, continues in enumerate(row.guides, start=1):
@@ -190,7 +224,7 @@ class _Guides(QWidget):
         x = (row.depth - 1) * _GUIDE + _GUIDE / 2
         y = min(_ELBOW, height / 2)
         painter.drawLine(QPointF(x, 0), QPointF(x, height if not row.last else y))
-        branch = QPen(QColor(self.color), 1.3)
+        branch = QPen(QColor(themed(self.color)), 1.3)
         if row.node.dashed:
             branch.setStyle(Qt.PenStyle.CustomDashLine)
             branch.setDashPattern([2.5, 2.0])
@@ -210,7 +244,9 @@ class _ElidedLabel(QLabel):
         super().__init__()
         self.full = ""
         self.setTextFormat(Qt.TextFormat.PlainText)
-        self.setStyleSheet(f"background:transparent; border:none; color:{color}; font-size:11px;")
+        self.setStyleSheet(
+            f"background:transparent; border:none; color:{themed(color)}; font-size:11px;"
+        )
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setMinimumWidth(24)
 
@@ -263,9 +299,10 @@ class _FlowBox(QFrame):
         color = _COLORS[tone] if node.kind == "stream" else _BOX_COLORS.get(node.kind, "")
         self.setProperty("kind", node.kind)
         style = "dashed" if node.dashed or not color else "solid"
-        border = f"1px {style} {color or '#3b5170'}"
+        border = f"1px {style} {themed(color or '#3a4660')}"
         self.setStyleSheet(
-            f"QFrame#flowBox {{background:#0f1f33; border:{border}; border-radius:5px;}}"
+            f"QFrame#flowBox {{background:{themed('#19212f')};"
+            f" border:{border}; border-radius:5px;}}"
         )
         if (self.chip.text() if self.chip else None) != node.chip:
             if self.chip is not None:
@@ -283,7 +320,7 @@ class _FlowBox(QFrame):
         if node.kind == "note":
             title_color = "#a5b4c9"
         self.title.setStyleSheet(
-            f"background:transparent; border:none; color:{title_color}; font-size:11px;"
+            f"background:transparent; border:none; color:{themed(title_color)}; font-size:11px;"
             + (
                 "font-weight:600;"
                 if node.kind in ("stream", "buffer", "decoder", "transcode")
@@ -531,16 +568,18 @@ class CameraDiagnostics(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("cameraDiagnostics")
-        self.setStyleSheet("""
-            QWidget#cameraDiagnostics, QWidget#cameraPart {background:transparent;}
-            QFrame#cameraDiagnostic {background:#0c192a; border:1px solid #2c435d;
-                                     border-radius:8px;}
-            QFrame#streamBranch {background:transparent; border:none;
-                                border-bottom:1px solid #25354a;}
-            QToolButton {background:transparent; color:#a5b4c9; border:none;
-                         padding:3px 5px; font-size:11px;}
-            QToolButton:hover {background:#192e45; color:#f1f5f9; border-radius:4px;}
-            QToolButton:focus {border:1px solid #67e8f9;}
+        self.setStyleSheet(f"""
+            QWidget#cameraDiagnostics, QWidget#cameraPart {{background:transparent;}}
+            QFrame#cameraDiagnostic {{background:{themed("#121824")};
+                border:1px solid {themed("#273146")};
+                                     border-radius:8px;}}
+            QFrame#streamBranch {{background:transparent; border:none;
+                                border-bottom:1px solid {themed("#273146")};}}
+            QToolButton {{background:transparent; color:{themed("#a5b4c9")}; border:none;
+                         padding:3px 5px; font-size:11px;}}
+            QToolButton:hover {{background:{themed("#222c3d")};
+                color:{themed("#f1f5f9")}; border-radius:4px;}}
+            QToolButton:focus {{border:1px solid {themed("#67e8f9")};}}
         """)
         self.cards: dict[str, _CameraCard] = {}
         self.layout_ = QGridLayout(self)

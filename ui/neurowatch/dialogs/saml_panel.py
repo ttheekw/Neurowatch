@@ -18,7 +18,6 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox,
     QFileDialog,
-    QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -31,7 +30,8 @@ from PySide6.QtWidgets import (
 )
 
 from neurowatch.dialogs.directory_panel import MappingRows, Run
-from neurowatch.theme import set_button_variant, set_label_role, set_status_tone
+from neurowatch.theme import as_switch, set_button_variant, set_label_role, set_status_tone
+from neurowatch.widgets.form_parts import settings_card, settings_form
 
 DEFAULT_SP_ENTITY_ID = "urn:neurowatch:recorder"
 DEFAULT_GROUPS_ATTRIBUTE = "groups"
@@ -128,10 +128,15 @@ class SamlPanel(MappingRows, QWidget):
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         outer.addWidget(scroll)
         body = QWidget()
+        body.setObjectName("settingsPage")
         scroll.setWidget(body)
         layout = QVBoxLayout(body)
-        layout.setSpacing(10)
+        layout.setContentsMargins(0, 0, 12, 0)
+        layout.setSpacing(14)
 
+        title = QLabel("SAML 2.0")
+        title.setObjectName("settingsPageTitle")
+        layout.addWidget(title)
         intro = QLabel(
             "Let people sign in with your organization's SAML 2.0 identity provider (for "
             "example Microsoft Entra ID, AD FS, Okta, Keycloak or Shibboleth) in their "
@@ -142,22 +147,27 @@ class SamlPanel(MappingRows, QWidget):
         intro.setWordWrap(True)
         set_label_role(intro, "hint")
         layout.addWidget(intro)
-        self.enabled = QCheckBox("Allow sign-in with SAML 2.0")
+        self.enabled = as_switch(QCheckBox("Allow sign-in with SAML 2.0"))
         layout.addWidget(self.enabled)
-        names = QFormLayout()
+        names_card, names_box, _ = settings_card(
+            "Sign-in",
+            "What the sign-in window calls this provider.",
+        )
+        layout.addWidget(names_card)
+        names = settings_form(names_box)
         self.label = QLineEdit()
         self.label.setMaxLength(64)
         self.label.setPlaceholderText("SAML single sign-on")
         self.label.setAccessibleName("IdP name shown at sign-in")
         names.addRow("Name at sign-in", self.label)
-        layout.addLayout(names)
 
         # --- this recorder (the SP) ---
-        sp_heading = QLabel("This recorder (service provider)")
-        set_label_role(sp_heading, "sectionLabel")
-        layout.addWidget(sp_heading)
-        sp = QFormLayout()
-        sp.setVerticalSpacing(8)
+        sp_card, sp_box, _ = settings_card(
+            "This recorder (service provider)",
+            "What to register with your identity provider.",
+        )
+        layout.addWidget(sp_card)
+        sp = settings_form(sp_box)
         self.sp_entity_id = QLineEdit()
         self.sp_entity_id.setPlaceholderText(DEFAULT_SP_ENTITY_ID)
         self.sp_entity_id.setAccessibleName("SP entity ID")
@@ -185,14 +195,14 @@ class SamlPanel(MappingRows, QWidget):
         self.copy_metadata = QPushButton("Copy SP Metadata XML")
         self.copy_metadata.clicked.connect(self._copy_sp_metadata)
         sp.addRow("", self._row(self.copy_metadata))
-        layout.addLayout(sp)
 
         # --- the IdP ---
-        idp_heading = QLabel("Identity provider")
-        set_label_role(idp_heading, "sectionLabel")
-        layout.addWidget(idp_heading)
-        idp = QFormLayout()
-        idp.setVerticalSpacing(8)
+        idp_card, idp_box, _ = settings_card(
+            "Identity provider",
+            "Import its metadata, or enter its details yourself.",
+        )
+        layout.addWidget(idp_card)
+        idp = settings_form(idp_box)
         self.metadata_url = QLineEdit()
         self.metadata_url.setPlaceholderText("https://idp.example.com/metadata")
         self.metadata_url.setAccessibleName("IdP metadata address")
@@ -230,6 +240,7 @@ class SamlPanel(MappingRows, QWidget):
         set_label_role(self.certificate_info, "hint")
         idp.addRow("", self.certificate_info)
         ca_row = QHBoxLayout()
+        ca_row.setSpacing(8)
         self.ca_file = QLineEdit()
         self.ca_file.setPlaceholderText("optional: the metadata address's CA certificate (PEM)")
         self.ca_file.setAccessibleName("CA certificate file")
@@ -244,13 +255,14 @@ class SamlPanel(MappingRows, QWidget):
         )
         self.fingerprint.setAccessibleName("Certificate fingerprint")
         idp.addRow("Fingerprint", self.fingerprint)
-        layout.addLayout(idp)
 
         # --- attributes ---
-        attributes_heading = QLabel("Attributes")
-        set_label_role(attributes_heading, "sectionLabel")
-        layout.addWidget(attributes_heading)
-        attributes = QFormLayout()
+        attributes_card, attributes_box, _ = settings_card(
+            "Attributes",
+            "Where the user name, groups and email are in the sign-in answer.",
+        )
+        layout.addWidget(attributes_card)
+        attributes = settings_form(attributes_box)
         self.username_attribute = QLineEdit()
         self.username_attribute.setPlaceholderText("empty: the NameID")
         self.username_attribute.setAccessibleName("User name attribute")
@@ -277,7 +289,6 @@ class SamlPanel(MappingRows, QWidget):
         attributes_help.setWordWrap(True)
         set_label_role(attributes_help, "hint")
         attributes.addRow("", attributes_help)
-        layout.addLayout(attributes)
 
         self._build_mappings(
             layout,
@@ -287,7 +298,12 @@ class SamlPanel(MappingRows, QWidget):
             "in.",
         )
 
-        more = QFormLayout()
+        more_card, more_box, _ = settings_card(
+            "Signed-in users",
+            "How SAML users stay signed in.",
+        )
+        layout.addWidget(more_card)
+        more = settings_form(more_box)
         self.trust_mfa = QCheckBox("Trust provider MFA")
         self.trust_mfa.setToolTip(TRUST_MFA_HELP)
         more.addRow("", self.trust_mfa)
@@ -305,9 +321,9 @@ class SamlPanel(MappingRows, QWidget):
             "(its SessionNotOnOrAfter)."
         )
         more.addRow("Longest session", self.max_session)
-        layout.addLayout(more)
 
         test_row = QHBoxLayout()
+        test_row.setSpacing(8)
         test_row.addStretch(1)
         self.test = QPushButton("Test Settings")
         self.test.clicked.connect(self._test)
@@ -332,6 +348,7 @@ class SamlPanel(MappingRows, QWidget):
     @staticmethod
     def _row(*widgets: QWidget) -> QHBoxLayout:
         row = QHBoxLayout()
+        row.setSpacing(8)
         for index, widget in enumerate(widgets):
             row.addWidget(widget, 1 if index == 0 and len(widgets) > 1 else 0)
         if len(widgets) == 1:

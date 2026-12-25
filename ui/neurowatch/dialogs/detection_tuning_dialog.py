@@ -486,6 +486,7 @@ class DetectionTuningDialog(QDialog):
         close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         close.rejected.connect(self.reject)
         style_button_box(close)
+        set_button_variant(close.button(QDialogButtonBox.StandardButton.Close), "secondary")
         layout.addWidget(close)
 
         guard_wheel(self, self.camera, self.kind, self.sort, *(f for _t, f in self._limit_fields))

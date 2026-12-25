@@ -40,6 +40,13 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   network when you turn it on.
 - **Fixed: the app froze for a moment with many cameras** at startup and
   whenever many cameras connected or disconnected together.
+- **Users & permissions, Restreaming and Diagnostics match the rest of the app.**
+  Users & permissions has a side menu like Settings, in place of tabs that did
+  not fit. Restreaming has cards and visible fields, uses the width of a large
+  window, and keeps **Save** in view. Diagnostics follows the light theme, where
+  parts of it could not be read.
+- **Fixed: the Alert rule window was cut off at the right**, and the status bar
+  had a white strip in the light theme.
 - **Hide the label on each camera.** Settings → Video Wall → **Show time, codec
   and frame rate on each camera** (on by default) turns off the dark label at
   the bottom of live cameras, in every window. Playback keeps its label.
