@@ -7,6 +7,15 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Licenses replace the separate Unlimited download.** There is one NeuroWatch
+  for everyone: up to 16 cameras free forever, and licenses for 32 to 256 cameras
+  (**Settings → License**, [docs/licensing.md](docs/licensing.md)). A recorder that
+  already has more cameras keeps every one of them recording; only adding more
+  needs a license. A free 30-day trial of a tier is available. After a trial ends,
+  every camera keeps recording for 14 more days, with warnings in the app and
+  through your alerts; then the cameras you added over your limit stop until you
+  add a license. Their settings and recordings are kept, and the recordings stay
+  viewable in Playback. Cameras you had before your first trial never stop.
 - **Talk works with more cameras and doorbells.** Speakers that take AAC sound
   can now be talked to from the desktop and the portal. When a camera offers
   several sound formats, the best one is used automatically, and the Talk window
@@ -15,10 +24,13 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 - **Restreaming: watch your cameras in VLC, on a TV or on a dashboard.** ≡ menu →
   **Restreaming** turns on a built-in RTSP server and lists an address to copy
   for every camera (main and sub stream) and for three combined views:
-  **Stitched View** (every camera in one grid), **Motion View** (only cameras
-  with recent motion) and **Smart View** (recent motion or object detection).
-  Camera streams are passed on as they are, without re-encoding, and the
-  recorder never opens a second connection to a camera. The combined views run
+  **Stitched View** (the cameras you include, in one grid), **Motion View**
+  (only cameras with recent motion) and **Smart View** (recent motion or object
+  detection). A combined view holds at most 36 cameras; the page says how many
+  are left out. Camera streams are passed on as they are, without re-encoding.
+  A stream NeuroWatch already has open is shared; one it does not have open (a
+  sub stream, for instance) is opened while a player watches it. A USB camera
+  can be restreamed only while it is being recorded. The combined views run
   only while a player watches them. Choose the port, the host name put in the
   addresses, an optional user name and password, and the views' size, frame
   rate, how long a camera stays after its last activity, and which cameras they

@@ -417,6 +417,7 @@ impl RpcHandler {
             "license.activate_online" => self.license_activate_online(params).await,
             "license.import_token" => self.license_import_token(params).await,
             "license.remove" => self.license_remove().await,
+            "license.check" => self.license_check().await,
             m if m.starts_with("camera.discovery.") => self.discovery_dispatch(m, params).await,
             m if m.starts_with("ptz.") => {
                 async {
@@ -755,6 +756,15 @@ impl RpcHandler {
             "license_kind": license_kind,
             "license_days_remaining": license_days_remaining,
             "license_is_expired": license_is_expired,
+            // Cameras an ended trial will stop, and when (`null`: none). A
+            // number only: this is read without signing in.
+            "license_trial_stop": st
+                .license
+                .trial_pending(&st.config.cameras, crate::license::now_epoch())
+                .map(|pending| json!({
+                    "cameras": pending.cameras.len(),
+                    "stops_at": crate::license::token::rfc3339(pending.stops_at),
+                })),
             "pricing_url": crate::license::PRICING_URL,
             "cameras_over_limit": st
                 .config
@@ -1541,8 +1551,19 @@ impl RpcHandler {
     }
 
     async fn license_status(&self) -> Result<Value, RpcError> {
-        let st = self.state.read().await;
-        Ok(st.license.status_json(st.config.cameras.len()))
+        Ok(self.state.read().await.license_status())
+    }
+
+    /// Ask the license portal now whether this license changed (an upgrade);
+    /// `license.status` with `updated`.
+    async fn license_check(&self) -> Result<Value, RpcError> {
+        let portal = crate::license::activate::DEFAULT_PORTAL_URL;
+        let updated = crate::license::checkin::check(&self.state, portal)
+            .await
+            .map_err(license_refused)?;
+        let mut status = self.state.read().await.license_status();
+        status.set("updated", json!(updated));
+        Ok(status)
     }
 
     async fn license_machine_id(&self) -> Result<Value, RpcError> {
@@ -1599,21 +1620,17 @@ impl RpcHandler {
 
     async fn install_license(&self, token: &str) -> Result<Value, RpcError> {
         let mut st = self.state.write().await;
-        st.license.install(token).map_err(license_refused)?;
-        // Cameras an older free version held back run within the new limit.
-        if st.promote_held_cameras() > 0 {
-            st.save_config()
-                .map_err(|e| RpcError::internal(e.to_string()))?;
-        }
-        Ok(st.license.status_json(st.config.cameras.len()))
+        // Held cameras run again within the new limit.
+        st.use_license(token).map_err(license_refused)?;
+        Ok(st.license_status())
     }
 
     /// Delete the license. New cameras are limited to the Free tier again;
-    /// cameras already added are never stopped or removed.
+    /// no camera is stopped by this (an ended trial still counts).
     async fn license_remove(&self) -> Result<Value, RpcError> {
         let mut st = self.state.write().await;
         st.license.remove().map_err(license_refused)?;
-        Ok(st.license.status_json(st.config.cameras.len()))
+        Ok(st.license_status())
     }
 
     /// Force an atomic re-save of the current in-memory config to disk.

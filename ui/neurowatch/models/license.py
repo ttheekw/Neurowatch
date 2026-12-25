@@ -5,7 +5,8 @@ Free tier (16 cameras, free forever); a license raises how many cameras can be
 added to its tier. A license is paid (it never ends) or a signed trial with an
 end date; once a trial ends, new cameras are limited to the Free tier again.
 A license never stops a camera: a recorder with more cameras than its tier
-keeps them all running (grandfathered), also after a trial ends.
+keeps them all running (grandfathered). The one exception is a trial: 14 days
+after it ends, cameras over the limit stop (``trial_stop``).
 """
 
 from __future__ import annotations
@@ -43,6 +44,22 @@ TRIAL_ENDED_BANNER = (
     "Your trial has ended. Existing cameras keep viewing and recording. New cameras "
     f"can be added up to the Free tier ({FREE_CAMERA_LIMIT} cameras) until a license key "
     "for your camera tier is entered. Choose Buy or Upgrade… to get one."
+)
+
+
+#: Shown before removing a trial license.
+REMOVE_TRIAL_CONFIRMATION = (
+    "Remove the trial license from this recorder?\n\n"
+    "No camera stops now, but new cameras are limited to the Free tier "
+    f"({FREE_CAMERA_LIMIT} cameras) at once. Removing the license does not cancel the end of "
+    "the trial: 14 days after it, cameras over your camera limit stop recording unless you "
+    "add a license."
+)
+
+#: What an activated trial leads to, said when it starts.
+TRIAL_END_NOTE = (
+    "After it ends, cameras you added over your camera limit keep recording for 14 more days, "
+    "then stop until you add a license."
 )
 
 
@@ -115,6 +132,13 @@ def _date_text(value: str) -> str:
     return f"{moment.day} {_MONTHS[moment.month - 1]} {moment.year}"
 
 
+def stop_text(cameras: int, stops_at: str) -> str:
+    """``24 cameras stop recording on 6 Feb 2027``."""
+    noun = "1 camera stops" if cameras == 1 else f"{cameras} cameras stop"
+    date = _date_text(stops_at)
+    return f"{noun} recording on {date}" if date else f"{noun} recording soon"
+
+
 @dataclass(frozen=True)
 class LicenseStatus:
     """``license.status``: the tier, the cameras against its limit, and
@@ -138,6 +162,9 @@ class LicenseStatus:
     warning: str = ""
     pricing_url: str = PRICING_URL
     paid_tiers: tuple[int, ...] = field(default=PAID_TIERS)
+    #: The cameras an ended trial will stop (names), and when (ISO-8601 UTC).
+    stopping: tuple[str, ...] = ()
+    stops_at: str = ""
 
     @classmethod
     def from_json(cls, raw: object) -> LicenseStatus:
@@ -149,7 +176,16 @@ class LicenseStatus:
         max_cameras = _int(raw.get("max_cameras"))
         kind = _text(raw.get("kind"))
         days = _int(raw.get("days_remaining"))
+        stop = raw.get("trial_stop")
+        stop = stop if isinstance(stop, dict) else {}
+        cameras = stop.get("cameras")
         return cls(
+            stopping=tuple(
+                _text(c.get("name")) or _text(c.get("id"))
+                for c in (cameras if isinstance(cameras, list) else [])
+                if isinstance(c, dict)
+            ),
+            stops_at=_text(stop.get("stops_at")),
             status=status if status in ("free", "active", "expired", "invalid") else "free",
             tier=_int(raw.get("tier")),
             max_cameras=max_cameras if max_cameras and max_cameras > 0 else FREE_CAMERA_LIMIT,
@@ -259,12 +295,19 @@ class LicenseStatus:
         """What to say once a license is activated."""
         if self.trial_active:
             ends = f", ends {self.expiry_date_text}" if self.expiry_date_text else ""
-            return f"Trial license activated: {self.tier_text}{ends}."
+            return f"Trial license activated: {self.tier_text}{ends}. {TRIAL_END_NOTE}"
         return f"License activated: {self.tier_text}."
 
     @property
     def banner(self) -> str:
         """The notice shown above the page; empty when all is well."""
+        if self.stopping:
+            text = (
+                f"Your trial has ended. {stop_text(len(self.stopping), self.stops_at)} unless "
+                f"you add a license: {', '.join(self.stopping)}. Settings and recordings are "
+                "kept. Choose Buy or Upgrade… to keep them all recording."
+            )
+            return f"{text} {self.warning}".strip()
         if self.trial_ended:
             return f"{TRIAL_ENDED_BANNER} {self.warning}".strip()
         return self.warning

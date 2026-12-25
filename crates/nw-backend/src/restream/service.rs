@@ -30,7 +30,8 @@ use crate::events::EventHub;
 
 use super::activity::{self, SharedActivity};
 use super::composite::CompositeViews;
-use super::config::{RestreamAccess, RestreamConfig, DEFAULT_PORT};
+use super::config::{CompositeConfig, RestreamAccess, RestreamConfig, DEFAULT_PORT};
+use super::layout::MAX_TILES;
 use super::net;
 use super::relay::{AppCameras, CameraRelays};
 use super::server::{self, Directory, Found, Options, Server};
@@ -70,11 +71,25 @@ pub struct RestreamStatus {
     pub host: String,
     pub port: u16,
     pub total_clients: usize,
+    /// Included cameras a composite view has no room for
+    /// ([`super::layout::MAX_TILES`]; [`RestreamStatus::with_left_out`]).
+    pub cameras_left_out: usize,
     /// The three composite views, then every camera stream with players.
     pub streams: Vec<StreamStatus>,
 }
 
 impl RestreamStatus {
+    /// With how many of `cameras` the composite views leave out: the last
+    /// included ones beyond a view's room.
+    pub fn with_left_out(mut self, cameras: &[CameraConfig], composite: &CompositeConfig) -> Self {
+        let included = cameras
+            .iter()
+            .filter(|camera| composite.includes(&camera.id))
+            .count();
+        self.cameras_left_out = included.saturating_sub(MAX_TILES);
+        self
+    }
+
     /// With each camera stream's camera id, found from its path among
     /// `cameras` (`None` for a camera no longer configured).
     pub fn with_camera_ids(mut self, cameras: &[CameraConfig]) -> Self {
@@ -277,6 +292,7 @@ impl RestreamService {
             host: base.host,
             port: base.port,
             total_clients,
+            cameras_left_out: 0,
             streams,
         }
     }

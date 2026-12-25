@@ -214,6 +214,10 @@ pub struct CameraUrls {
     pub main: String,
     /// Only for a camera with a sub stream of its own.
     pub sub: Option<String>,
+    /// Why `main` or `sub` cannot be played now (`None`: it can). Set by
+    /// `restream.get`, which knows what is being recorded.
+    pub main_unavailable: Option<String>,
+    pub sub_unavailable: Option<String>,
 }
 
 /// Every address, for `host` (as [`super::net::advertised_host`] gives it)
@@ -236,6 +240,8 @@ pub fn build_urls(host: &str, port: u16, cameras: &[CameraConfig]) -> RestreamUr
         .map(|(camera, (camera_id, slug))| CameraUrls {
             main: format!("{base}/cameras/{slug}"),
             sub: has_sub(camera).then(|| format!("{base}/cameras/{slug}/sub")),
+            main_unavailable: None,
+            sub_unavailable: None,
             camera_id,
             name: camera.name.clone(),
             slug,

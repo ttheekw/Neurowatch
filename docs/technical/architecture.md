@@ -46,7 +46,7 @@ The protocol and the plugins' own decoding are in [Analytics plugins](plugins.md
 <a id="start-up"></a>
 ## Start-up
 
-Opening NeuroWatch starts the service only if it is not already running. The service loads its settings, applies the free edition's 16-camera limit, finds out which hardware decoders work, connects every camera stream and opens the control socket. Recording starts as soon as video arrives, without decoding anything.
+Opening NeuroWatch starts the service only if it is not already running. The service loads its settings, reads the recorder's camera tier, finds out which hardware decoders work, connects every camera stream and opens the control socket. Recording starts as soon as video arrives, without decoding anything.
 
 **Starting NeuroWatch.** The recorder runs as a background service. Opening the app only starts it if needed; closing the window leaves recording running.
 
@@ -63,7 +63,7 @@ sequenceDiagram
     alt not running
         svc->>be: Start the recorder service<br/>starts at login (and at boot if chosen)
     end
-    be->>be: Load settings and check the computer<br/>config, the free edition's 16-camera limit, which hardware decoders work
+    be->>be: Load settings and check the computer<br/>config, the recorder's camera tier, which hardware decoders work
     be->>cam: Connect every camera stream<br/>one connection per stream, shared by everything that reads it
     cam-->>be: Video and sound start flowing<br/>recording starts at once#59; no decoding
     Note over be,cam: A camera that doesn't answer is retried after 1, 2, 4 … 30 s, without using the CPU

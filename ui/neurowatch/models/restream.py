@@ -239,13 +239,16 @@ class RestreamSettings:
         return None
 
     def warning(self) -> str | None:
-        """A note on settings that work but deserve a second look."""
-        if self.enabled and not self.require_login:
-            return (
-                "Anyone on your network can watch these streams. Turn on Require a login "
-                "to ask players for a user name and password."
-            )
-        return None
+        """A note on settings that work but deserve a second look; given before
+        restreaming is switched on too."""
+        if self.require_login:
+            return None
+        can = "can" if self.enabled else "will be able to"
+        return (
+            f"Warning: no password is set. Anyone on your network {can} watch your "
+            "cameras. Turn on Require a login under Access to ask players for a user "
+            "name and password."
+        )
 
 
 @dataclass(frozen=True)
@@ -271,6 +274,9 @@ class CameraUrls:
     main: str
     sub: str | None = None
     slug: str = ""
+    #: Why the address cannot be played now; ``None`` when it can.
+    main_unavailable: str | None = None
+    sub_unavailable: str | None = None
 
     @property
     def main_path(self) -> str:
@@ -330,6 +336,8 @@ class RestreamUrls:
                     main=main,
                     sub=sub if isinstance(sub, str) and sub else None,
                     slug=_str(camera.get("slug")),
+                    main_unavailable=_str(camera.get("main_unavailable")) or None,
+                    sub_unavailable=_str(camera.get("sub_unavailable")) or None,
                 )
             )
         return cls(views=tuple(views), cameras=tuple(cameras))
@@ -358,6 +366,8 @@ class RestreamStatus:
     host: str = ""
     port: int = DEFAULT_PORT
     total_clients: int = 0
+    #: Included cameras the composite views have no room for.
+    cameras_left_out: int = 0
     streams: tuple[StreamStatus, ...] = ()
 
     @classmethod
@@ -389,6 +399,7 @@ class RestreamStatus:
             host=_str(data.get("host")),
             port=_int(data.get("port"), 1, 65535, DEFAULT_PORT),
             total_clients=_int(data.get("total_clients"), 0, 1 << 31, 0),
+            cameras_left_out=_int(data.get("cameras_left_out"), 0, 1 << 31, 0),
             streams=tuple(streams),
         )
 
@@ -410,6 +421,18 @@ class RestreamStatus:
     @property
     def tone(self) -> str:
         return _TONES.get(self.state, "muted")
+
+    @property
+    def left_out_text(self) -> str:
+        """Which cameras do not fit on the composite views; empty when all do."""
+        count = self.cameras_left_out
+        if count <= 0:
+            return ""
+        cameras = "camera is" if count == 1 else "cameras are"
+        return (
+            f"{count} {cameras} not shown: a combined view holds 36, and the last ones "
+            "in your camera list are left out. Untick cameras below to choose which."
+        )
 
     @property
     def encoder_text(self) -> str:

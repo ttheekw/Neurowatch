@@ -105,7 +105,7 @@ def test_the_defaults_can_be_saved() -> None:
     settings = RestreamSettings()
     assert not settings.enabled and settings.port == 8554
     assert settings.problem() is None
-    assert settings.warning() is None, "nothing is offered while it is off"
+    assert settings.warning() is not None, "the open default is named before switching on"
 
 
 @pytest.mark.parametrize(
@@ -174,6 +174,8 @@ def test_a_kept_password_cannot_follow_a_new_user_name() -> None:
 def test_an_open_server_is_flagged() -> None:
     warning = RestreamSettings(enabled=True).warning()
     assert warning is not None and "Anyone on your network" in warning
+    before = RestreamSettings(enabled=False).warning()
+    assert before is not None and "will be able to watch" in before
     guarded = RestreamSettings(enabled=True, require_login=True, username="tv", password="x")
     assert guarded.warning() is None
 

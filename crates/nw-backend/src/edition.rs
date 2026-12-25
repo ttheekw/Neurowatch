@@ -9,9 +9,11 @@
 //! held back by an older free version may run again ([`promote_held`]).
 //! Loading the configuration never holds back a camera, whatever the license
 //! says: a recorder with more cameras than its tier keeps them all
-//! (grandfathered). [`AppConfig::cameras_over_limit`] holds only cameras an
-//! older version held back; they are kept as they were and run again when
-//! the limit leaves room.
+//! (grandfathered). The one exception is a trial: 14 days after it ends the
+//! cameras over the limit are held back ([`hold`], decided by
+//! [`crate::license::trial`]). [`AppConfig::cameras_over_limit`] holds those,
+//! and cameras an older version held back; they are kept as they were and run
+//! again when the limit leaves room.
 
 use nw_core::camera::CameraConfig;
 use nw_core::ipc::RpcError;
@@ -58,6 +60,30 @@ pub fn promote_held(config: &mut AppConfig, limit: usize) -> Vec<CameraConfig> {
     config.cameras.extend(promoted.iter().cloned());
     config.cameras_over_limit = still_held;
     promoted
+}
+
+/// The ids of the cameras over `limit` once a trial's grace is over. The
+/// cameras in `had` (there before the first trial) always stay; the places
+/// left up to `limit` go to the others in wall order.
+pub fn over_after_trial(cameras: &[CameraConfig], limit: usize, had: &[String]) -> Vec<String> {
+    let kept = |camera: &CameraConfig| had.contains(&camera.id);
+    let room = limit.saturating_sub(cameras.iter().filter(|c| kept(c)).count());
+    wall_order(cameras)
+        .into_iter()
+        .filter_map(|index| cameras.get(index))
+        .filter(|camera| !kept(camera))
+        .skip(room)
+        .map(|camera| camera.id.clone())
+        .collect()
+}
+
+/// Move the cameras named by `ids` from running to held, as they are.
+pub fn hold(config: &mut AppConfig, ids: &[String]) {
+    let (held, running): (Vec<_>, Vec<_>) = std::mem::take(&mut config.cameras)
+        .into_iter()
+        .partition(|camera| ids.contains(&camera.id));
+    config.cameras = running;
+    config.cameras_over_limit.extend(held);
 }
 
 /// Indexes of `cameras` in wall order: placed cameras by page, row and

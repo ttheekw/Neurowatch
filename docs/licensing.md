@@ -36,16 +36,23 @@ trial ends and the days left.
 When the trial ends (from the second in its signed `expires_at`, checked on
 the recorder's clock, without a restart):
 
-- **Every camera already added keeps viewing and recording.** Nothing is
-  stopped, paused, removed or held back, however many cameras there are;
-  cameras above 16 are grandfathered.
-- Only **new** cameras are limited: they can be added up to the Free tier's
-  16 until a license key for the recorder's camera tier is entered.
-- **Settings → License** shows a banner saying the trial has ended, that
-  existing cameras keep viewing and recording, and how to upgrade; the
-  status bar shows *Trial ended*. Neither blocks anything.
-- The ended trial is recognized as ended, not as a damaged license. It stays
-  on disk until a license replaces it or it is removed.
+- New cameras can be added up to the Free tier's 16 again.
+- **Every camera keeps recording for 14 more days.** The status bar and
+  **Settings → License** say which cameras are over the limit and the day they
+  stop. An alert (*Recording problem*) goes to your alert channels at the end
+  of the trial, 3 days before the stop, and at the stop.
+- **After those 14 days the cameras over the limit stop.** The limit is 16, or
+  the tier of a license you bought. Cameras the recorder already had before
+  its first trial never stop; the other places go to the cameras that come
+  first on the video wall.
+- Stopped cameras keep their settings, and their recordings stay viewable in
+  Playback until normal cleanup deletes the oldest. They start again by
+  themselves once a license (or a removed camera) leaves room.
+
+Only days the recorder is running count, so a computer that was off, or whose
+clock was wrong for a moment, still gets all 14. Removing the trial license
+does not cancel its end. What the recorder remembers about its trials is in
+`license-trial.json` beside the license.
 
 A trial license that has already ended is refused when activated, and the
 current license stays as it was.
@@ -56,12 +63,12 @@ A license only decides whether a camera may be **added**: from the camera
 dialog, from **Search Network**, or from the web portal. When the limit is
 reached, adding another camera is refused with an upgrade prompt.
 
-A license **never stops, pauses or removes a camera**:
+Apart from the end of a trial (above), a license **never stops, pauses or
+removes a camera**:
 
 - A recorder with more cameras than its tier (for example 20 cameras on the
-  Free tier, after a license is removed, or after a trial ends) keeps every
-  camera running and recording. They are *grandfathered*; only new cameras
-  are refused.
+  Free tier, or after a paid license is removed) keeps every camera running
+  and recording. They are *grandfathered*; only new cameras are refused.
 - A license file that is missing, damaged, signed by an unknown key or made
   for another machine is logged and shown as a warning in **Settings →
   License**. The last license that was valid (or the Free tier) then applies
@@ -70,7 +77,7 @@ A license **never stops, pauses or removes a camera**:
   unreachable license portal never affects live view, recording or the
   window.
 
-Cameras that an older free version of NeuroWatch held back over its limit are
+Cameras held back, after a trial or by an older free version of NeuroWatch, are
 kept as they were and start again by themselves when a license leaves room.
 
 ## Settings → License
@@ -91,8 +98,15 @@ kept as they were and start again by themselves when a license leaves room.
 - **Activate offline**: for a recorder without internet access. Send the
   machine ID to get a license file (`.nwlic`), then paste its text or choose
   **Import .nwlic File…** and **Activate Offline**.
-- **Remove License**: deletes the license. Every camera keeps running; only
-  new cameras are limited to the Free tier again.
+- **Check for Changes**: after an upgrade on the website, fetches the new
+  license at once. A recorder activated online also asks by itself once a day.
+  It sends the license and activation IDs, the signed license, the machine ID,
+  the install label and the NeuroWatch version to
+  `POST https://neurowatch.app/v1/licenses/heartbeat`. The answer can only give
+  the recorder more: it never lowers or removes a license, and no answer changes
+  nothing. A recorder activated offline never asks by itself.
+- **Remove License**: deletes the license. No camera stops because of it; new
+  cameras are limited to the Free tier again.
 
 The **≡** menu's **License** entry shows the status in one line, for example
 *Free (16 cameras)*, *64-Camera · Active*, *64-Camera Trial · 12 days left*,
@@ -107,7 +121,8 @@ waits on the recorder.
 On first start NeuroWatch derives the machine ID from the operating system's
 own identifier (Linux `/etc/machine-id`, Windows `MachineGuid`, macOS
 `IOPlatformUUID`), hashed with SHA-256 so the identifier itself never leaves
-the computer. Without one (a container, say) a random ID is made. Either way
+the computer. Without one, and always in a container (its `/etc/machine-id` is
+the image's, the same for everyone), a random ID is made. Either way
 it is saved as `install-id` beside the configuration and used from then on,
 so recreating a Docker container on the same `/data` volume, or an operating
 system change, keeps the activation.
@@ -154,7 +169,9 @@ day counted as one; 0 once ended) and `is_expired`. `system.status` carries
 the short form: `license_status`, `license_tier`, `license_warning`,
 `license_kind`, `license_days_remaining` and `license_is_expired`.
 
-When NeuroWatch is linked to NeuroWatch Cloud, its check-in carries the
-license ID, activation ID and the signed license, so the portal can show the
-recorder's tier (not once a trial has ended). A cloud refusal or outage has no effect on the local license
-or on recording.
+`license.status` also names the cameras an ended trial will stop (`trial_stop`:
+`stops_at` and `cameras`, `null` when none), and `system.status` how many
+(`license_trial_stop`).
+
+NeuroWatch Cloud plays no part in this: a linked recorder's reports to the
+cloud carry nothing about its license.

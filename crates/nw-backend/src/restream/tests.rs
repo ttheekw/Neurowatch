@@ -648,6 +648,75 @@ async fn pause_stops_the_flow_and_get_parameter_keeps_the_session() {
     assert_eq!(first[12] & 0x1f, 7);
 }
 
+/// A source that is described but sends nothing.
+fn silent(source: &FakeSource) {
+    assert!(source.fanout.start());
+    source.fanout.set_described(description());
+}
+
+fn short_sessions() -> Options {
+    Options {
+        session_timeout: Duration::from_millis(500),
+        ..Options::default()
+    }
+}
+
+#[tokio::test]
+async fn a_playing_client_that_vanished_while_nothing_flows_is_let_go() {
+    let (server, source) = start(RestreamAccess::default(), short_sessions()).await;
+    silent(&source);
+    let mut client = Client::connect(&server).await;
+    play_tcp(&mut client, &server).await;
+    assert!(client.closed_within(Duration::from_secs(4)).await);
+    until("the session was let go", || source.clients() == 0).await;
+}
+
+#[tokio::test]
+async fn keepalives_and_rtcp_or_flowing_media_keep_a_playing_session() {
+    let (server, source) = start(RestreamAccess::default(), short_sessions()).await;
+    silent(&source);
+    // Sends only RTCP reports over the connection.
+    let mut client = Client::connect(&server).await;
+    play_tcp(&mut client, &server).await;
+    for _ in 0..12 {
+        client.send_raw(&[b'$', 1, 0, 4, 0x80, 201, 0, 0]).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(source.clients(), 1);
+
+    // Sends nothing at all, but pictures reach it.
+    let (server, source) = start(RestreamAccess::default(), short_sessions()).await;
+    let mut watcher = Client::connect(&server).await;
+    play_tcp(&mut watcher, &server).await;
+    let until = tokio::time::Instant::now() + Duration::from_millis(1500);
+    while tokio::time::Instant::now() < until {
+        assert!(watcher.frame(Duration::from_secs(2)).await.is_some());
+    }
+    assert_eq!(source.clients(), 1);
+}
+
+#[tokio::test]
+async fn playing_a_source_that_ended_after_setup_says_so() {
+    let (server, source) = open().await;
+    let mut client = Client::connect(&server).await;
+    let base = uri(&server, "/cameras/fake");
+    client.request("DESCRIBE", &base, &[]).await;
+    let setup = client
+        .request(
+            "SETUP",
+            &format!("{base}/trackID=0"),
+            &[("Transport", "RTP/AVP/TCP;unicast;interleaved=0-1")],
+        )
+        .await;
+    let session = setup.session();
+    source.fanout.finish(None);
+    let play = client
+        .request("PLAY", &base, &[("Session", session.as_str())])
+        .await;
+    assert_eq!(play.status, 503);
+    assert!(client.closed_within(Duration::from_secs(2)).await);
+}
+
 #[tokio::test]
 async fn teardown_and_closing_detach_the_client() {
     let (server, source) = open().await;

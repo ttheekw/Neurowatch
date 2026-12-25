@@ -130,6 +130,11 @@ impl LicensePayload {
     }
 }
 
+/// Unix seconds as RFC 3339 text (UTC).
+pub fn rfc3339(epoch: i64) -> Option<String> {
+    timestamp::rfc3339(epoch)
+}
+
 /// A paid (perpetual) or trial (time-limited) license.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

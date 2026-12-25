@@ -62,6 +62,9 @@ const FIRST_SNAPSHOT_WAIT: Duration = Duration::from_millis(500);
 const REPORT_EVERY: Duration = Duration::from_secs(5);
 /// Pixels between neighbouring tiles (on each side of a tile).
 const TILE_GAP: u32 = 2;
+/// At most one tile of a view starts its own decoder in this long, so a
+/// large view does not start dozens at once.
+const DECODER_START_EVERY: Duration = Duration::from_millis(250);
 /// Largest composite picture accepted from the settings.
 const MAX_SIZE: (u32, u32) = (3840, 2160);
 
@@ -174,6 +177,8 @@ struct Compositor {
     snapshot: Option<Snapshot>,
     snapshot_at: Option<Instant>,
     tiles: Vec<Tile>,
+    /// When the next tile may start its own decoder.
+    next_decoder_start: Option<Instant>,
     canvas: Canvas,
 }
 
@@ -194,6 +199,7 @@ impl Compositor {
             snapshot: None,
             snapshot_at: None,
             tiles: Vec::new(),
+            next_decoder_start: None,
             canvas: Canvas::new(geometry.width, geometry.height),
         }
     }
@@ -265,7 +271,10 @@ impl Compositor {
         let cells = layout::tiles(self.tiles.len(), width, height);
         for (tile, cell) in self.tiles.iter_mut().zip(cells) {
             let inner = inset(cell, TILE_GAP);
-            tile.poll(inner, now);
+            let may_start = self.next_decoder_start.is_none_or(|at| now >= at);
+            if tile.poll(inner, now, may_start) {
+                self.next_decoder_start = Some(now + DECODER_START_EVERY);
+            }
             let scale = label_scale(inner.height);
             match tile.picture() {
                 Some(picture) => {
@@ -275,7 +284,12 @@ impl Compositor {
                 }
                 None => {
                     self.canvas.fill(inner, Yuv::PLACEHOLDER);
-                    self.canvas.label_centred("Connecting...", inner, scale);
+                    let text = if tile.unavailable() {
+                        "Not available"
+                    } else {
+                        "Connecting..."
+                    };
+                    self.canvas.label_centred(text, inner, scale);
                 }
             }
             let margin = scale.saturating_mul(2);

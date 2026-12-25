@@ -133,6 +133,7 @@ impl PlaybackHandler {
                         .config
                         .cameras
                         .iter()
+                        .chain(&state.config.cameras_over_limit)
                         .find(|cam| cam.id == camera_id)
                         .ok_or_else(|| RpcError::invalid_params("Unknown camera"))?;
                     (
@@ -613,7 +614,13 @@ impl PlaybackHandler {
     pub async fn index_segments(&self) {
         let camera_ids: Vec<String> = {
             let st = self.state.read().await;
-            st.config.cameras.iter().map(|c| c.id.clone()).collect()
+            // Held cameras too: their last recording is indexed after they stop.
+            st.config
+                .cameras
+                .iter()
+                .chain(&st.config.cameras_over_limit)
+                .map(|c| c.id.clone())
+                .collect()
         };
         let recent_day = (time::OffsetDateTime::now_utc() - time::Duration::days(2))
             .date()
@@ -802,7 +809,13 @@ impl PlaybackHandler {
     async fn scan_segments(&self, camera_id: &str, since_day: Option<&str>) {
         let (db, camera_roots, segment_duration_ms, archive_root) = {
             let st = self.state.read().await;
-            let cam = st.config.cameras.iter().find(|c| c.id == camera_id);
+            // A held camera's recordings stay viewable.
+            let cam = st
+                .config
+                .cameras
+                .iter()
+                .chain(&st.config.cameras_over_limit)
+                .find(|c| c.id == camera_id);
             let mut camera_roots = Vec::new();
             if let Some(cam) = cam {
                 // Manual/per-camera recording may use a custom path, while

@@ -381,7 +381,7 @@ Each link below opens the [downloads page](https://neurowatch.app/downloads) at 
 
 The desktop license and optional NeuroWatch Cloud plans are separate.
 
-A license only limits **adding** cameras: cameras already configured always keep running, even when there are more of them than the tier allows or the license file is missing or damaged. Adding another camera at the limit shows an upgrade prompt. See [Licensing](docs/licensing.md). Older versions, release notes and checksums are on the [Releases page](https://github.com/ttheekw/Neurowatch/releases). NeuroWatch is new: it works, but hasn't been tested on many computers yet, so please [report problems](https://github.com/ttheekw/Neurowatch/issues).
+A license only limits **adding** cameras: cameras already configured keep running, even when there are more of them than the tier allows or the license file is missing or damaged. The one exception is a free trial: 14 days after it ends, with warnings, the cameras added over your limit stop until you add a license; cameras you had before the trial never stop. Adding another camera at the limit shows an upgrade prompt. See [Licensing](docs/licensing.md). Older versions, release notes and checksums are on the [Releases page](https://github.com/ttheekw/Neurowatch/releases). NeuroWatch is new: it works, but hasn't been tested on many computers yet, so please [report problems](https://github.com/ttheekw/Neurowatch/issues).
 
 On Ubuntu, Debian, Linux Mint and Fedora you can **double-click** the downloaded package and choose **Install**; the terminal command next to it does the same, run in the folder you downloaded it to (usually `~/Downloads`):
 

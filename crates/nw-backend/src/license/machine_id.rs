@@ -3,8 +3,9 @@
 //! On first start the ID is derived from the operating system's own machine
 //! identifier (Linux `/etc/machine-id`, the Windows `MachineGuid` registry
 //! value, the macOS `IOPlatformUUID`), hashed with SHA-256 and a fixed salt
-//! so the raw identifier never leaves the computer. Without one (a container
-//! without `/etc/machine-id`, say) a random ID is made. Either way it is then
+//! so the raw identifier never leaves the computer. Without one, and always
+//! in a container (its `/etc/machine-id` comes from the image, the same for
+//! everyone who runs it), a random ID is made. Either way it is then
 //! written to [`INSTALL_ID_FILE`] in the data directory, and that file wins
 //! from then on: recreating a container on the same `/data` volume, or an
 //! operating system change that alters its identifier, keeps the ID and so
@@ -110,7 +111,16 @@ pub fn from_os_identifier(raw: &str) -> Option<MachineId> {
 /// the operating system's identifier, or random), stored for next time.
 /// Never fails: an ID that cannot be stored is still returned (and logged).
 pub fn load_or_create(data_dir: &Path) -> MachineId {
-    load_or_create_with(data_dir, os_identifier)
+    load_or_create_with(data_dir, || {
+        if in_container(
+            |path| Path::new(path).exists(),
+            |name| std::env::var_os(name).is_some(),
+        ) {
+            None
+        } else {
+            os_identifier()
+        }
+    })
 }
 
 /// [`load_or_create`] with `os` reading the operating system's identifier.
@@ -154,6 +164,17 @@ fn random() -> MachineId {
         return MachineId::from_bytes(&hash.finalize());
     }
     MachineId::from_bytes(&bytes)
+}
+
+/// Whether this runs in a container: Docker's and Podman's marker files,
+/// systemd's `container` variable, or a Kubernetes pod's environment.
+fn in_container(exists: impl Fn(&str) -> bool, has_env: impl Fn(&str) -> bool) -> bool {
+    ["/.dockerenv", "/run/.containerenv"]
+        .into_iter()
+        .any(exists)
+        || ["container", "KUBERNETES_SERVICE_HOST"]
+            .into_iter()
+            .any(has_env)
 }
 
 /// The operating system's machine identifier, if it has one.
@@ -284,6 +305,20 @@ mod tests {
         assert_ne!(first, other, "another installation has another ID");
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(elsewhere);
+    }
+
+    /// Every container made from one image has the image's `/etc/machine-id`:
+    /// derived from it, they would all share one machine ID, and so one license.
+    #[test]
+    fn a_container_is_recognised_so_the_images_identifier_is_not_used() {
+        assert!(in_container(|path| path == "/.dockerenv", |_| false));
+        assert!(in_container(|path| path == "/run/.containerenv", |_| false));
+        assert!(in_container(|_| false, |name| name == "container"));
+        assert!(in_container(
+            |_| false,
+            |name| name == "KUBERNETES_SERVICE_HOST"
+        ));
+        assert!(!in_container(|_| false, |_| false));
     }
 
     #[test]

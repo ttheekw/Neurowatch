@@ -416,6 +416,12 @@ async fn run() -> anyhow::Result<()> {
         Arc::clone(&state),
         crate::license::data_dir_for(&config_path),
     );
+    // Every hour: warn after a trial ended and stop its extra cameras 14 days
+    // later; once a day: a license upgraded on the website.
+    tokio::spawn(crate::license::trial::run(
+        Arc::clone(&state),
+        shutdown_tx.subscribe(),
+    ));
 
     // Build the native viewer runtime (probes for VideoOverlay-capable sinks).
     let viewer_caps = if pipeline::hwaccel::live_view_block_reason().is_some() {

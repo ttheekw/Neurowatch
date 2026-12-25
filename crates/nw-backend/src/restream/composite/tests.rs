@@ -545,3 +545,18 @@ async fn the_stitched_view_decodes_cameras_from_their_shared_connections() {
     };
     until("the tiles unsubscribed", || subscribers() == 0).await;
 }
+
+#[test]
+fn tile_decoders_start_one_at_a_time() {
+    let inputs = inputs(vec![camera("a"), camera("b"), camera("c")], None);
+    let activity = Arc::new(SharedActivity::default());
+    let mut view = compositor(ViewKind::Stitched, &inputs, &activity);
+    let start = Instant::now();
+    view.compose(start);
+    let due = start + tiles::SHARED_GRACE;
+    view.compose(due);
+    view.compose(due);
+    assert_eq!(inputs.opened.load(Ordering::SeqCst), 1);
+    view.compose(due + DECODER_START_EVERY);
+    assert_eq!(inputs.opened.load(Ordering::SeqCst), 2);
+}
