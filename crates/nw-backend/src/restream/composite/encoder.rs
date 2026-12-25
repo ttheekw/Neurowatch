@@ -6,9 +6,9 @@
 //! ([`production_factories`] is the whole list).
 //!
 //! An encoder that fails to start, reports an error, or gives nothing for
-//! [`transcode::TRIAL`] after its first picture went in is given up for the
-//! rest of the process and the next one is tried. The one that worked is
-//! remembered, so later views start with it at once.
+//! [`transcode::TRIAL`] after its first picture went in is given up for
+//! [`BAN`] and the next one is tried. The one that worked is remembered, so
+//! later views start with it at once.
 //!
 //! Isolation: pictures are pushed without waiting (one that does not fit
 //! the input queue is dropped) and encoded frames are pulled without
@@ -30,6 +30,9 @@ pub const VP8_LABEL: &str = "CPU (VP8)";
 const MAX_QUEUED_PICTURES: u64 = 3;
 /// Encoded frames kept for the view to pull; older ones are dropped.
 const MAX_ENCODED_FRAMES: u32 = 8;
+/// How long a failed encoder is left alone before it is tried again (it may
+/// have failed for a passing reason: a busy or reset GPU).
+pub const BAN: Duration = Duration::from_secs(5 * 60);
 
 /// What encodes a composite view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,16 +90,60 @@ pub fn give_up(failed: &mut Vec<Trial>, encoder: Encoder) {
 }
 
 /// What this process learned about its encoders.
+#[derive(Default)]
 struct Learned {
     proven: Option<Choice>,
-    failed: Vec<Trial>,
-    vp8_failed: bool,
+    /// Failed encoders and when.
+    failed: Vec<(Encoder, Instant)>,
+    vp8_failed: Option<Instant>,
+}
+
+impl Learned {
+    /// Forget failures older than [`BAN`].
+    fn expire(&mut self, now: Instant) {
+        let fresh = |at: Instant| now.saturating_duration_since(at) < BAN;
+        let before = self.failed.len();
+        self.failed.retain(|(_, at)| fresh(*at));
+        self.vp8_failed = self.vp8_failed.filter(|at| fresh(*at));
+        // VP8 stood in for a hardware encoder that may work again.
+        if self.failed.len() < before && self.proven == Some(Choice::Vp8) {
+            self.proven = None;
+        }
+    }
+
+    fn preferred(&mut self, installed: impl Fn(&str) -> bool, now: Instant) -> Option<Choice> {
+        self.expire(now);
+        if let Some(proven) = self.proven {
+            return Some(proven);
+        }
+        let mut given_up = Vec::new();
+        for (encoder, _) in &self.failed {
+            give_up(&mut given_up, *encoder);
+        }
+        match choose(&installed, &given_up) {
+            Choice::Vp8 if self.vp8_failed.is_some() || !installed(VP8_FACTORY) => None,
+            choice => Some(choice),
+        }
+    }
+
+    fn fail(&mut self, choice: Choice, now: Instant) {
+        if self.proven == Some(choice) {
+            self.proven = None;
+        }
+        match choice {
+            Choice::Hardware(encoder) => {
+                self.failed.retain(|(other, _)| *other != encoder);
+                self.failed.push((encoder, now));
+            }
+            Choice::Vp8 => self.vp8_failed = Some(now),
+        }
+    }
 }
 
 static LEARNED: Mutex<Learned> = Mutex::new(Learned {
     proven: None,
     failed: Vec::new(),
-    vp8_failed: false,
+    vp8_failed: None,
 });
 
 fn learned() -> std::sync::MutexGuard<'static, Learned> {
@@ -110,14 +157,7 @@ fn installed(factory: &str) -> bool {
 /// The encoder a view starts with now: the one that worked last, else the
 /// first not given up; `None` when even VP8 failed or is missing.
 pub fn preferred() -> Option<Choice> {
-    let learned = learned();
-    if let Some(proven) = learned.proven {
-        return Some(proven);
-    }
-    match choose(installed, &learned.failed) {
-        Choice::Vp8 if learned.vp8_failed || !installed(VP8_FACTORY) => None,
-        choice => Some(choice),
-    }
+    learned().preferred(installed, Instant::now())
 }
 
 /// `choice` produced pictures: later views start with it.
@@ -125,16 +165,9 @@ pub fn proven(choice: Choice) {
     learned().proven = Some(choice);
 }
 
-/// `choice` failed: never tried again by this process.
+/// `choice` failed: not tried again by this process for [`BAN`].
 pub fn failed(choice: Choice) {
-    let mut learned = learned();
-    if learned.proven == Some(choice) {
-        learned.proven = None;
-    }
-    match choice {
-        Choice::Hardware(encoder) => give_up(&mut learned.failed, encoder),
-        Choice::Vp8 => learned.vp8_failed = true,
-    }
+    learned().fail(choice, Instant::now());
 }
 
 /// One encoded frame: an H.264 access unit (Annex-B, parameter sets before
@@ -360,6 +393,28 @@ mod tests {
         give_up(&mut failed, ENCODERS[2]);
         assert_eq!(failed.len(), 2, "given up once, strict and relaxed");
         assert_eq!(choose(nvenc_or_v4l2, &failed).factory(), "v4l2h264enc");
+    }
+
+    #[test]
+    fn a_failed_encoder_is_tried_again_after_a_while() {
+        let start = Instant::now();
+        let hardware = Choice::Hardware(ENCODERS[0]);
+        let installed = |name: &str| name == ENCODERS[0].factory || name == VP8_FACTORY;
+        let mut learned = Learned::default();
+        learned.fail(hardware, start);
+        assert_eq!(learned.preferred(installed, start), Some(Choice::Vp8));
+        learned.proven = Some(Choice::Vp8);
+        let soon = start + BAN - Duration::from_secs(1);
+        assert_eq!(learned.preferred(installed, soon), Some(Choice::Vp8));
+        assert_eq!(learned.preferred(installed, start + BAN), Some(hardware));
+        // With everything failed there is none, until the bans end.
+        learned.fail(hardware, start + BAN);
+        learned.fail(Choice::Vp8, start + BAN);
+        assert_eq!(learned.preferred(installed, start + BAN), None);
+        assert_eq!(
+            learned.preferred(installed, start + BAN * 2),
+            Some(hardware)
+        );
     }
 
     #[test]

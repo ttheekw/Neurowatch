@@ -30,7 +30,9 @@ use tokio::sync::RwLock;
 
 use crate::app_state::AppState;
 use crate::streams::annexb::AnnexB;
-use crate::streams::{Delivery, Media, Phase, SharedUnit, SubscriberPolicy, Subscription, Unit};
+use crate::streams::{
+    Delivery, Media, Phase, SharedUnit, StreamHubs, SubscriberPolicy, Subscription, Unit,
+};
 
 use super::rtp::{nal_units, ntp_from_unix_us, Packetizer, Timeline};
 use super::server::{Directory, Found};
@@ -67,6 +69,26 @@ pub trait CameraSource: Send + Sync {
     ) -> BoxFuture<'a, Result<Subscription, String>>;
 }
 
+/// Whether the stream of `camera` at `url` has compressed video to restream
+/// without taking anything from anyone: the camera sends it, or it is a USB
+/// camera that is being recorded, whose shared connection encodes it (as
+/// `cloud::live_publish` decides for browser viewing). Subscribing to one
+/// that is not recorded would take its device from the video wall and start
+/// an encoder.
+pub(crate) fn forwards(streams: &StreamHubs, camera: &CameraConfig, url: &str) -> bool {
+    crate::pipeline::encoded::forwardable(url)
+        || (url == camera.url && streams.encodes_capture(camera))
+}
+
+/// Why the stream at `url`, which [`forwards`] refused, is not offered.
+pub(crate) fn not_forwarded(url: &str) -> &'static str {
+    if crate::pipeline::capture::capture_device(url).is_some() {
+        "Not available: a USB camera can be restreamed only while it is being recorded"
+    } else {
+        "Not available: this camera sends no H.264 or H.265 video"
+    }
+}
+
 /// The application's cameras and shared connections.
 pub struct AppCameras {
     state: Arc<RwLock<AppState>>,
@@ -89,11 +111,15 @@ impl CameraSource for AppCameras {
         stream: &'static str,
     ) -> BoxFuture<'a, Result<Subscription, String>> {
         Box::pin(async move {
-            self.state.read().await.subscribe_stream(
-                camera_id,
-                stream,
-                SubscriberPolicy::restream(),
-            )
+            let state = self.state.read().await;
+            if let Some(camera) = state.config.cameras.iter().find(|c| c.id == camera_id) {
+                if let Some(url) = camera.stream_url(stream) {
+                    if !forwards(&state.streams, camera, &url) {
+                        return Err(not_forwarded(&url).to_owned());
+                    }
+                }
+            }
+            state.subscribe_stream(camera_id, stream, SubscriberPolicy::restream())
         })
     }
 }

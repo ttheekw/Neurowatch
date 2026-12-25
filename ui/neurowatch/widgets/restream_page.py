@@ -130,6 +130,7 @@ class UrlRow(QWidget):
         super().__init__(parent)
         self.path = path
         self.url = url
+        self.unavailable = ""
         self.name = name
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -160,6 +161,15 @@ class UrlRow(QWidget):
         self.clients_label.setMinimumWidth(80)
         set_label_role(self.clients_label, "hint")
         layout.addWidget(self.clients_label)
+
+    def set_unavailable(self, reason: str) -> None:
+        """The address cannot be played now: say why, and offer no copy."""
+        self.unavailable = reason
+        self.hint_label.setText(reason)
+        self.hint_label.setWordWrap(True)
+        self.hint_label.show()
+        self.url_edit.setEnabled(False)
+        self.copy_button.setEnabled(False)
 
     def set_clients(self, count: int) -> None:
         text = clients_text(count)
@@ -228,6 +238,13 @@ class RestreamPage(QWidget):
 
         # -- Server ---------------------------------------------------------
         server_card, server_layout = _card("Server")
+        # Above the switch: read before restreaming is turned on.
+        self.access_warning = QLabel()
+        self.access_warning.setWordWrap(True)
+        self.access_warning.setStyleSheet("font-weight: 600;")
+        set_status_tone(self.access_warning, "warning")
+        self.access_warning.hide()
+        server_layout.addWidget(self.access_warning)
         server_form = QFormLayout()
         server_form.setSpacing(8)
         self.enable_switch = as_switch(QCheckBox("Offer cameras and views over RTSP"))
@@ -268,11 +285,6 @@ class RestreamPage(QWidget):
         self.password_edit.setAccessibleName("Restreaming password")
         access_form.addRow("Password:", self.password_edit)
         access_layout.addLayout(access_form)
-        self.access_warning = QLabel()
-        self.access_warning.setWordWrap(True)
-        set_status_tone(self.access_warning, "warning")
-        self.access_warning.hide()
-        access_layout.addWidget(self.access_warning)
         layout.addWidget(access_card)
 
         # -- Composite views --------------------------------------------------
@@ -306,6 +318,11 @@ class RestreamPage(QWidget):
         self.inactivity_spin.setAccessibleName("Inactivity window")
         views_form.addRow("Keep after activity:", self.inactivity_spin)
         views_layout.addLayout(views_form)
+        self.left_out_label = QLabel()
+        self.left_out_label.setWordWrap(True)
+        set_status_tone(self.left_out_label, "warning")
+        self.left_out_label.hide()
+        views_layout.addWidget(self.left_out_label)
         cameras_label = QLabel("Cameras in the composite views:")
         views_layout.addWidget(cameras_label)
         self.camera_list = QListWidget()
@@ -419,6 +436,7 @@ class RestreamPage(QWidget):
         self.url_rows = []
         self.urls_hint.hide()
         self.camera_list.clear()
+        self.access_warning.hide()
         self.username_edit.clear()
         self.password_edit.clear()
         self.error_label.setText("")
@@ -498,21 +516,27 @@ class RestreamPage(QWidget):
 
     def _show_urls(self, urls: RestreamUrls) -> None:
         self._urls = urls
-        wanted: list[tuple[str, str, str, str]] = [
-            (view.label, view.url, view.path, view.hint) for view in urls.views
+        # name, address, path, hint, why it cannot be played ("" when it can)
+        wanted: list[tuple[str, str, str, str, str]] = [
+            (view.label, view.url, view.path, view.hint, "") for view in urls.views
         ]
         for camera in urls.cameras:
-            wanted.append((camera.name, camera.main, camera.main_path, ""))
+            why = camera.main_unavailable or ""
+            wanted.append((camera.name, camera.main, camera.main_path, "", why))
             if camera.sub is not None and camera.sub_path is not None:
-                wanted.append((f"{camera.name} (sub stream)", camera.sub, camera.sub_path, ""))
-        current = [(row.name, row.url, row.path) for row in self.url_rows]
-        if current != [(name, url, path) for name, url, path, _ in wanted]:
+                name = f"{camera.name} (sub stream)"
+                why = camera.sub_unavailable or ""
+                wanted.append((name, camera.sub, camera.sub_path, "", why))
+        current = [(row.name, row.url, row.path, row.unavailable) for row in self.url_rows]
+        if current != [(name, url, path, why) for name, url, path, _, why in wanted]:
             for row in self.url_rows:
                 self._rows_layout.removeWidget(row)
                 row.deleteLater()
             self.url_rows = []
-            for name, url, path, hint in wanted:
+            for name, url, path, hint, why in wanted:
                 row = UrlRow(name, url, path, hint)
+                if why:
+                    row.set_unavailable(why)
                 row.copy_button.clicked.connect(lambda _c=False, r=row: self._copy(r))
                 self._rows_layout.addWidget(row)
                 self.url_rows.append(row)
@@ -536,6 +560,8 @@ class RestreamPage(QWidget):
             row.set_clients(status.clients_for(row.path))
         self.clients_label.setText(f"Players now: {clients_text(status.total_clients)}")
         self.encoder_label.setText(status.encoder_text)
+        self.left_out_label.setText(status.left_out_text)
+        self.left_out_label.setVisible(bool(status.left_out_text))
 
     def _update_warning(self) -> None:
         warning = self.settings().warning()
