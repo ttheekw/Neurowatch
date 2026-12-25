@@ -235,6 +235,7 @@ pub fn label(kind: EventKind) -> &'static str {
         EventKind::RecordingWarning => "Recording problem",
         EventKind::ArchiveFailed => "Archive failing",
         EventKind::IndexFailed => "Recording index not written",
+        EventKind::CameraMoved => "Camera address changed",
         EventKind::BackendStarted => "Recorder started",
         EventKind::Bookmark => "Bookmark",
     }

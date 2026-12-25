@@ -64,6 +64,7 @@ from neurowatch.ipc.quality_dispatcher import CameraQualityDispatcher
 from neurowatch.ipc.sync_client import BackendOfflineError, IpcError, SyncIpcClient
 from neurowatch.ipc.view_lease import ViewLeaseWorker
 from neurowatch.ipc.viewer_client import NativeViewerClient
+from neurowatch.models import camera_move
 from neurowatch.models.analytics import (
     CameraPlugin,
     Drawing,
@@ -123,6 +124,7 @@ from neurowatch.utils.threads import Worker, retire, wait_for_retired
 from neurowatch.widgets.alarm_view import AlarmViewController
 from neurowatch.widgets.alert_toasts import AlertToasts
 from neurowatch.widgets.backup_notice import BackupIndicator
+from neurowatch.widgets.camera_move_notice import CameraMoveController, CameraMoveNotice
 from neurowatch.widgets.camera_panel import CameraPanel
 from neurowatch.widgets.compact_bar import CompactTitleBar
 from neurowatch.widgets.decoder_notice import DecoderDriverNotice
@@ -188,6 +190,9 @@ class BackendUnavailableError(RuntimeError):
     def __init__(self, endpoint: str) -> None:
         super().__init__(f"Cannot connect to nw-backend at {endpoint}")
         self.endpoint = endpoint
+
+
+_METHOD_NOT_FOUND = -32601
 
 
 class _IpcCallWorker(Worker):
@@ -317,10 +322,27 @@ class _PollWorker(Worker):
     performance = Signal(object)
     #: ``system.status``, or None when the backend is unreachable.
     system = Signal(object)
+    #: ``camera.relocate.list`` (cameras found at a new address), read for
+    #: administrators only; None when it could not be read.
+    moves = Signal(object)
 
     def __init__(self, endpoint: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._endpoint = endpoint
+        # False once the recorder says it has no such method (an older one).
+        self._moves_supported = True
+
+    def _poll_moves(self, client: SyncIpcClient) -> None:
+        if not self._moves_supported or not may("admin"):
+            return
+        try:
+            self.moves.emit(client.call(camera_move.METHOD_LIST))
+        except IpcError as exc:
+            if exc.code == _METHOD_NOT_FOUND:
+                self._moves_supported = False
+            self.moves.emit(None)
+        except Exception:
+            self.moves.emit(None)
 
     def run(self) -> None:
         while not self.isInterruptionRequested():
@@ -350,6 +372,7 @@ class _PollWorker(Worker):
                     self.system.emit(client.call("system.status"))
                 except Exception:
                     self.system.emit(None)
+                self._poll_moves(client)
             except Exception:
                 self.poll_done.emit({}, {}, {}, False)
                 self.performance.emit(None)
@@ -601,6 +624,7 @@ class MainWindow(QMainWindow):
         self._wall.cell_bookmark_requested.connect(self._on_bookmark)
         self._wall.cell_talk_requested.connect(self._on_talk)
         self._wall.cell_remove_requested.connect(self._on_remove_camera)
+        self._wall.cell_find_requested.connect(self._on_find_camera)
         self._wall.set_auto_fit(True)
         self._wall.set_grid(_DEFAULT_ROWS, _DEFAULT_COLS)
 
@@ -612,6 +636,7 @@ class MainWindow(QMainWindow):
         self._camera_panel.refresh_clicked.connect(self._load_from_backend)
         self._camera_panel.edit_requested.connect(self._on_edit_camera)
         self._camera_panel.remove_requested.connect(self._on_remove_camera)
+        self._camera_panel.find_requested.connect(self._on_find_camera)
         self._camera_panel.fullscreen_requested.connect(self._on_expand_cell)
         self._wall.camera_status_changed.connect(self._camera_panel.set_camera_status)
         live_layout.addWidget(self._camera_panel)
@@ -645,6 +670,9 @@ class MainWindow(QMainWindow):
         self._content_stack.addWidget(self._plugins_view)  # index 4 — plugins
         self._content_stack.addWidget(self._floor_plans_view)  # index 5: floor plans
 
+        # "Camera 'Lobby' moved to 192.168.1.80. Update address?"
+        self._move_notice = CameraMoveNotice()
+        layout.addWidget(self._move_notice)
         layout.addWidget(self._content_stack, stretch=1)
 
         # Page dot strip (auto-hides when page_count == 1). The holder hides
@@ -717,6 +745,14 @@ class MainWindow(QMainWindow):
         self.add_status_indicator(self._transcode_notice)
         self._decoder_notice_shown = False  # the startup message, once per app start
         self._poll_worker.system.connect(self._on_system_status)
+        # Cameras found again after their IP address changed.
+        self._camera_moves = CameraMoveController(
+            self._move_notice,
+            reload=self._load_from_backend,
+            endpoint=endpoint or None,
+            parent=self,
+        )
+        self._poll_worker.moves.connect(self._camera_moves.update)
         self._poll_worker.start()
 
         # Events as they happen: tiles show MOTION while a camera reports it,
@@ -988,6 +1024,7 @@ class MainWindow(QMainWindow):
                 callback()
             except Exception:
                 logger.exception("An extension's shutdown callback failed")
+        self._camera_moves.shutdown()
         self._poll_worker.requestInterruption()
         self._poll_worker.wait()
         # Its long poll ends within seconds; it must not hold up closing.
@@ -1828,6 +1865,7 @@ class MainWindow(QMainWindow):
         window.wall.cell_bookmark_requested.connect(self._on_bookmark)
         window.wall.cell_talk_requested.connect(self._on_talk)
         window.wall.cell_remove_requested.connect(self._on_remove_camera)
+        window.wall.cell_find_requested.connect(self._on_find_camera)
         window.wall.camera_arrival_requested.connect(
             lambda cam_id, placements, spans, page, partner, w=window: self._apply_arrival(
                 w, cam_id, placements, spans, page, partner
@@ -3113,6 +3151,16 @@ class MainWindow(QMainWindow):
         marks = backup_tile_marks(status)
         for wall in self._walls():
             wall.set_backup(marks)
+
+    def _on_find_camera(self, cam_id: str) -> None:
+        """Find Camera: search the network for an offline camera by its
+        serial number or MAC address (the answer comes as a message)."""
+        cam = next((c for c in self._cameras if c.id == cam_id), None)
+        name = cam.name if cam is not None else cam_id
+        if not self._camera_moves.find(cam_id, name):
+            show_message(self, "Find Camera", f"A search for '{name}' is already running.")
+            return
+        logger.info("Searching the network for camera %s", cam_id)
 
     def add_status_indicator(self, widget: QWidget) -> None:
         """Show a widget in the bottom status bar, before the version."""

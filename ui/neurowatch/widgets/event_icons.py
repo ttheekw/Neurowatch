@@ -206,6 +206,16 @@ def _index_failed(p: QPainter) -> None:
     p.drawLine(QPointF(20.5, 14.5), QPointF(15.5, 19.5))
 
 
+def _camera_moved(p: QPainter) -> None:
+    """Two places and an arrow between them: the camera answered elsewhere."""
+    p.drawRect(QRectF(3.0, 4.0, 6.0, 6.0))
+    p.drawRect(QRectF(15.0, 14.0, 6.0, 6.0))
+    p.drawLine(QPointF(7.5, 13.0), QPointF(7.5, 17.0))
+    p.drawLine(QPointF(7.5, 17.0), QPointF(12.5, 17.0))
+    p.drawLine(QPointF(10.5, 15.0), QPointF(12.5, 17.0))
+    p.drawLine(QPointF(10.5, 19.0), QPointF(12.5, 17.0))
+
+
 def _backend_started(p: QPainter) -> None:
     arc = QRectF(4.0, 4.5, 16.0, 16.0)
     p.drawArc(arc, 125 * 16, 290 * 16)
@@ -247,6 +257,7 @@ _GLYPHS: dict[str, _Glyph] = {
     "recording_warning": _recording_warning,
     "archive_failed": _archive_failed,
     "index_failed": _index_failed,
+    "camera_moved": _camera_moved,
     "backend_started": _backend_started,
     "bookmark": _bookmark,
 }

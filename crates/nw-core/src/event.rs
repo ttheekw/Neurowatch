@@ -88,12 +88,16 @@ pub enum EventKind {
     /// recorder's data is full): new recordings do not show in playback and
     /// cleanup does not see them.
     IndexFailed,
+    /// A network camera was found at another IP address by its hardware
+    /// identity (`crate::camera_move`): suggested, or moved there. The detail
+    /// says which, with both addresses.
+    CameraMoved,
     BackendStarted,
     Bookmark,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 20] = [
+    pub const ALL: [EventKind; 21] = [
         Self::Motion,
         Self::Intrusion,
         Self::LineCrossing,
@@ -112,6 +116,7 @@ impl EventKind {
         Self::RecordingWarning,
         Self::ArchiveFailed,
         Self::IndexFailed,
+        Self::CameraMoved,
         Self::BackendStarted,
         Self::Bookmark,
     ];
@@ -144,6 +149,7 @@ impl EventKind {
             Self::RecordingWarning => "recording_warning",
             Self::ArchiveFailed => "archive_failed",
             Self::IndexFailed => "index_failed",
+            Self::CameraMoved => "camera_moved",
             Self::BackendStarted => "backend_started",
             Self::Bookmark => "bookmark",
         }

@@ -429,6 +429,14 @@ async fn run() -> anyhow::Result<()> {
         });
     }
 
+    // Offline network cameras found again at another IP address, in the
+    // background; it never holds up starting or anything a camera does.
+    tokio::spawn(crate::camera_recovery::run(
+        Arc::clone(&state),
+        Some(Arc::clone(&viewer_manager)),
+        shutdown_tx.subscribe(),
+    ));
+
     // Build stats collectors: real system/GPU probes + shared per-camera
     // health registry + shared IPC recorder.
     let ipc_recorder = IpcMetricsRecorder::new();

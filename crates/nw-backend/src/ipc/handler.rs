@@ -396,6 +396,7 @@ impl RpcHandler {
             "camera.set_positions" => self.camera_set_positions(params).await,
             "stats.get_performance" => self.stats_get_performance().await,
             m if m.starts_with("camera.discovery.") => self.discovery_dispatch(m, params).await,
+            m if m.starts_with("camera.relocate.") => self.relocate_dispatch(m, params).await,
             m if m.starts_with("ptz.") => {
                 async {
                     let id = params
@@ -605,6 +606,57 @@ impl RpcHandler {
         response
     }
 
+    /// Find my camera again (`crate::camera_recovery`):
+    ///   camera.relocate.list    — {} → {pending, moved, revision}
+    ///   camera.relocate.apply   — {camera_id, new_ip} → the move made
+    ///   camera.relocate.dismiss — {camera_id, new_ip} → {ok}
+    ///   camera.relocate.find    — {camera_id} → {status, camera_id, message,
+    ///                              new_ip?, matched_by?}
+    async fn relocate_dispatch(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        use nw_core::camera_move::{METHOD_APPLY, METHOD_DISMISS, METHOD_FIND, METHOD_LIST};
+        let relocation = Arc::clone(&self.state.read().await.relocation);
+        let camera_id = || {
+            params
+                .at("camera_id")
+                .as_str()
+                .filter(|id| valid_camera_id(id))
+                .map(str::to_owned)
+                .ok_or_else(|| RpcError::invalid_params("Missing 'camera_id'"))
+        };
+        let new_ip = || {
+            params
+                .at("new_ip")
+                .as_str()
+                .and_then(|ip| ip.trim().parse::<std::net::Ipv4Addr>().ok())
+                .ok_or_else(|| RpcError::invalid_params("'new_ip' must be an IPv4 address"))
+        };
+        match method {
+            METHOD_LIST => to_value(&relocation.list()),
+            METHOD_APPLY => {
+                let (id, ip) = (camera_id()?, new_ip()?);
+                let applied = relocation
+                    .apply(&self.state, Some(&self.viewer_manager), &id, ip)
+                    .await
+                    .map_err(RpcError::invalid_params)?;
+                to_value(&applied)
+            }
+            METHOD_DISMISS => {
+                let (id, ip) = (camera_id()?, new_ip()?);
+                relocation.dismiss(&id, ip);
+                Ok(json!({ "ok": true }))
+            }
+            METHOD_FIND => {
+                let id = camera_id()?;
+                let found = relocation
+                    .find(&self.state, Some(&self.viewer_manager), &id)
+                    .await
+                    .map_err(RpcError::invalid_params)?;
+                to_value(&found)
+            }
+            _ => Err(RpcError::method_not_found()),
+        }
+    }
+
     /// Two-way audio (`crate::talk`):
     ///   talk.start  — {camera_id, client_id, source?: "microphone" | "tone"} → {codec}
     ///   talk.renew  — {client_id} → {} (within `talk::LEASE` while the button is held)
@@ -792,6 +844,11 @@ impl RpcHandler {
     async fn add_camera(&self, mut cam: CameraConfig) -> Result<Value, RpcError> {
         crate::camera_credentials::validate_new_camera(&cam).map_err(RpcError::invalid_params)?;
         cam.normalize_stream_ids();
+        // What a network search said identifies the camera, in the saved form.
+        cam.hardware = cam
+            .hardware
+            .take()
+            .and_then(crate::camera_recovery::cleaned_hardware);
         if !valid_camera_id(&cam.id) {
             return Err(RpcError::invalid_params(
                 "camera id must be 1 to 64 letters, digits, '-' or '_'",
@@ -1125,6 +1182,15 @@ impl RpcHandler {
                 cam.watermark = old.watermark;
             }
         }
+        if let Some(old) = st.config.cameras.get(idx) {
+            // The hardware identity is the recorder's own (learned while the
+            // camera streamed): never changed by an edit.
+            cam.hardware = old.hardware.clone();
+            // Clients that do not know the choice keep it.
+            if params.get("auto_follow_ip").is_none() {
+                cam.auto_follow_ip = old.auto_follow_ip;
+            }
+        }
         let old = st
             .config
             .cameras
@@ -1241,6 +1307,9 @@ impl RpcHandler {
         // Always-on decoding follows within a second (`reconcile_always_decoders`):
         // the camera's connection and recording go on.
         pipeline_config.always_decode = old.always_decode.clone();
+        // Following the camera's address is the search's business, never the
+        // connection's.
+        pipeline_config.auto_follow_ip = old.auto_follow_ip;
         if pipeline_config == *old {
             // A policy-only edit needs the scheduler, not a new connection.
             // Persist first so a failed Save leaves memory and ingest alone.
@@ -3663,6 +3732,143 @@ mod tests {
         assert!(saved.enabled);
         assert_eq!(saved.opacity, 50);
         assert_eq!(saved.position, crate::export::watermark::Position::TopRight);
+    }
+
+    #[tokio::test]
+    async fn camera_update_keeps_the_hardware_identity_and_the_auto_follow_choice() {
+        let mut config = config_with_camera("cam-hw", "rtsp://192.0.2.10/a");
+        config.cameras[0].hardware = Some(nw_core::camera::HardwareIdentity {
+            mac: Some("bc:ba:c2:01:02:03".into()),
+            ..Default::default()
+        });
+        config.cameras[0].auto_follow_ip = true;
+        let (state, handler, cfg_path) = handler_with_config("keep-hw", config);
+        let stored = serde_json::to_value(&state.read().await.config.cameras[0]).unwrap();
+        // An older client: neither field.
+        let mut old_client = stored.clone();
+        old_client["name"] = json!("Renamed");
+        old_client.as_object_mut().unwrap().remove("hardware");
+        old_client.as_object_mut().unwrap().remove("auto_follow_ip");
+        let kept = dispatch(&handler, "camera.update", old_client).await;
+        let after_old = state.read().await.config.cameras[0].clone();
+        // A client trying to set the identity, and turning auto-follow off.
+        let mut edit = stored;
+        edit["hardware"] = json!({"mac": "aa:aa:aa:aa:aa:a0"});
+        edit["auto_follow_ip"] = json!(false);
+        let changed = dispatch(&handler, "camera.update", edit).await;
+        let after_edit = state.read().await.config.cameras[0].clone();
+        teardown(&state, &cfg_path).await;
+
+        assert!(kept["result"].is_object(), "{kept}");
+        assert!(after_old.auto_follow_ip);
+        assert_eq!(
+            after_old.hardware.as_ref().and_then(|h| h.mac.as_deref()),
+            Some("bc:ba:c2:01:02:03")
+        );
+        assert!(changed["result"].is_object(), "{changed}");
+        assert!(!after_edit.auto_follow_ip);
+        assert_eq!(
+            after_edit.hardware.and_then(|h| h.mac).as_deref(),
+            Some("bc:ba:c2:01:02:03"),
+            "the identity is the recorder's own"
+        );
+    }
+
+    #[tokio::test]
+    async fn camera_add_keeps_a_cleaned_hardware_identity() {
+        let (state, handler, cfg_path) = handler_with_config("add-hw", AppConfig::default());
+        let mut request = new_camera_params("cam-new-hw");
+        request["hardware"] = json!({"mac": "BC-BA-C2-01-02-03", "serial": " SN0001 "});
+        request["auto_follow_ip"] = json!(true);
+        let added = dispatch(&handler, "camera.add", request).await;
+        let mut junk = new_camera_params("cam-junk-hw");
+        junk["hardware"] = json!({"model": "C1"});
+        let junk_added = dispatch(&handler, "camera.add", junk).await;
+        let cameras = state.read().await.config.cameras.clone();
+        teardown(&state, &cfg_path).await;
+
+        assert!(added["result"].is_object(), "{added}");
+        assert!(junk_added["result"].is_object(), "{junk_added}");
+        let hardware = cameras[0].hardware.clone().unwrap();
+        assert_eq!(hardware.mac.as_deref(), Some("bc:ba:c2:01:02:03"));
+        assert_eq!(hardware.serial.as_deref(), Some("SN0001"));
+        assert!(cameras[0].auto_follow_ip);
+        assert_eq!(
+            cameras[1].hardware, None,
+            "a model alone identifies nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn camera_relocate_methods_check_their_parameters() {
+        let (state, handler, cfg_path) = handler_with_config(
+            "relocate",
+            config_with_camera("cam-rel", "rtsp://192.0.2.10/a"),
+        );
+        state
+            .write()
+            .await
+            .pretend_camera_state("cam-rel", "streaming");
+        let listed = dispatch(&handler, "camera.relocate.list", json!({})).await;
+        let no_id = dispatch(&handler, "camera.relocate.find", json!({})).await;
+        let bad_ip = dispatch(
+            &handler,
+            "camera.relocate.apply",
+            json!({"camera_id": "cam-rel", "new_ip": "cam.local"}),
+        )
+        .await;
+        let not_pending = dispatch(
+            &handler,
+            "camera.relocate.apply",
+            json!({"camera_id": "cam-rel", "new_ip": "192.0.2.77"}),
+        )
+        .await;
+        let online = dispatch(
+            &handler,
+            "camera.relocate.find",
+            json!({"camera_id": "cam-rel"}),
+        )
+        .await;
+        let dismissed = dispatch(
+            &handler,
+            "camera.relocate.dismiss",
+            json!({"camera_id": "cam-rel", "new_ip": "192.0.2.77"}),
+        )
+        .await;
+        let unknown = dispatch(&handler, "camera.relocate.nope", json!({})).await;
+        let url = state.read().await.config.cameras[0].url.clone();
+        teardown(&state, &cfg_path).await;
+
+        assert_eq!(
+            listed["result"],
+            json!({"pending": [], "moved": [], "revision": 0})
+        );
+        assert_eq!(error_code(&no_id), -32602);
+        assert_eq!(error_code(&bad_ip), -32602);
+        assert!(not_pending["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no longer suggested"));
+        assert!(online["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("online"));
+        assert_eq!(dismissed["result"], json!({"ok": true}));
+        assert_eq!(error_code(&unknown), -32601);
+        assert_eq!(url, "rtsp://192.0.2.10/a", "nothing moved");
+    }
+
+    #[test]
+    fn the_relocate_methods_need_an_administrator() {
+        use crate::accounts::{access::required_role, Role};
+        for method in [
+            "camera.relocate.list",
+            "camera.relocate.apply",
+            "camera.relocate.dismiss",
+            "camera.relocate.find",
+        ] {
+            assert_eq!(required_role(method), Role::Admin, "{method}");
+        }
     }
 
     #[tokio::test]

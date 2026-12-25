@@ -315,6 +315,7 @@ class VideoWallWidget(QWidget):
     cell_talk_requested = Signal(str)
     cell_edit_requested = Signal(str)  # cam_id (right-click → Edit)
     cell_remove_requested = Signal(str)  # cam_id (right-click → Remove)
+    cell_find_requested = Signal(str)  # cam_id (right-click → Find Camera, offline)
     # A tile held at the wall's edge brought another page into view (0-based);
     # the drag goes on there.
     drag_page_changed = Signal(int)
@@ -799,6 +800,7 @@ class VideoWallWidget(QWidget):
             cell.bookmark_requested.connect(self.cell_bookmark_requested)
             cell.talk_requested.connect(self.cell_talk_requested)
             cell.remove_requested.connect(self.cell_remove_requested)
+            cell.find_requested.connect(self.cell_find_requested)
             cell.stream_requested.connect(self.set_view_stream)
             cell.audio_toggle_requested.connect(self.listen_toggled)
             cell.plugin_drawings_toggle_requested.connect(self.plugin_drawings_toggled)

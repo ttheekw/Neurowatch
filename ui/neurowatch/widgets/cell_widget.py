@@ -41,6 +41,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QToolTip, QWidget
 
 from neurowatch.models.analytics import Drawing, DrawingHistory, TileInfo
 from neurowatch.models.camera import CameraConfig
+from neurowatch.models.camera_move import FIND_ACTION_TEXT, can_find
 from neurowatch.theme import mono_font, themed_menu, ui_font
 from neurowatch.utils import recorder_time
 from neurowatch.widgets.analytics_paint import backup_marker_pixmap, marker_pixmap, paint_drawings
@@ -182,6 +183,7 @@ class CellWidget(QWidget):
     talk_requested = Signal(str)  # cam_id: talk through its speaker
     edit_requested = Signal(str)  # cam_id
     remove_requested = Signal(str)  # cam_id
+    find_requested = Signal(str)  # cam_id: search the network for it (offline)
     stream_requested = Signal(str, object)  # cam_id, stream id or None for Auto
     # The speaker (or its menu item) was clicked: hear this camera, or stop.
     audio_toggle_requested = Signal(str)  # cam_id
@@ -1144,6 +1146,8 @@ class CellWidget(QWidget):
         if may("admin"):
             menu.addAction("Edit Camera", lambda: self.edit_requested.emit(cam_id))
             menu.addAction("Remove Camera", lambda: self.remove_requested.emit(cam_id))
+            if self._mode != "playback" and can_find(self._camera.url, self._status):
+                menu.addAction(FIND_ACTION_TEXT, lambda: self.find_requested.emit(cam_id))
             menu.addSeparator()
         if self._mode != "playback" and may("operator"):
             # The dialog asks the camera what it can do (ptz.capabilities).

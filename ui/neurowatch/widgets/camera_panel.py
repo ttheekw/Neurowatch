@@ -23,7 +23,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from neurowatch.ipc.auth import may
 from neurowatch.models.camera import CameraConfig, connection_status
+from neurowatch.models.camera_move import FIND_ACTION_TEXT, can_find
 from neurowatch.theme import arrow_rules, themed_menu
 
 _BG = "#111120"
@@ -231,6 +233,8 @@ class CameraPanel(QWidget):
     refresh_clicked = Signal()
     edit_requested = Signal(str)
     remove_requested = Signal(str)
+    #: Find Camera: search the network for an offline camera (cam_id).
+    find_requested = Signal(str)
     fullscreen_requested = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -517,6 +521,8 @@ class CameraPanel(QWidget):
         menu = themed_menu(self)
         menu.addAction("Edit", lambda: self.edit_requested.emit(cam_id))
         menu.addAction("Remove", lambda: self.remove_requested.emit(cam_id))
+        if may("admin") and can_find(cam.url, self._camera_statuses.get(cam_id, "offline")):
+            menu.addAction(FIND_ACTION_TEXT, lambda: self.find_requested.emit(cam_id))
         menu.addSeparator()
         menu.addAction("Open Full-Screen", lambda: self.fullscreen_requested.emit(cam_id))
         menu.addAction("Copy URL", lambda: QApplication.clipboard().setText(cam.url))

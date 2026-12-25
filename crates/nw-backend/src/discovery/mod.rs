@@ -576,6 +576,18 @@ impl DiscoveryService {
                 endpoint_reference: epr,
                 source: Some(main.profile.token.clone()),
             });
+        // What identifies it, so it can be found again should its address
+        // change (`crate::camera_recovery`).
+        camera.hardware = candidate
+            .sadp
+            .as_ref()
+            .map(|device| nw_core::camera::HardwareIdentity {
+                mac: device.mac.clone(),
+                serial: device.serial.clone(),
+                manufacturer: candidate.info.manufacturer.clone(),
+                model: device.model.clone(),
+            })
+            .and_then(crate::camera_recovery::cleaned_hardware);
         // The device service that answered is tried first (see `promote`).
         camera.onvif =
             candidate
@@ -1229,7 +1241,9 @@ async fn resolve(address: &str, from_portal: bool, allow_loopback: bool) -> Resu
     Ok(ip)
 }
 
-fn probe_socket(multicast_from: Option<Ipv4Addr>) -> std::io::Result<tokio::net::UdpSocket> {
+pub(crate) fn probe_socket(
+    multicast_from: Option<Ipv4Addr>,
+) -> std::io::Result<tokio::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_nonblocking(true)?;

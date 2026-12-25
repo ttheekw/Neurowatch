@@ -37,6 +37,7 @@ EVENT_LABELS: dict[str, str] = {
     "recording_warning": "Recording problem",
     "archive_failed": "Archive failing",
     "index_failed": "Recording index not written",
+    "camera_moved": "Camera address changed",
     "backend_started": "NeuroWatch started",
     "bookmark": "Bookmark",
 }
@@ -66,6 +67,7 @@ PLAYBACK_KINDS = frozenset(EVENT_LABELS) - {
     "recording_warning",
     "archive_failed",
     "index_failed",
+    "camera_moved",
     "backend_started",
 }
 EVENT_PRIORITY = {
@@ -96,6 +98,7 @@ EVENT_COLORS = {
     "recording_warning": "#f59e0b",
     "archive_failed": "#ef4444",
     "index_failed": "#ef4444",
+    "camera_moved": "#3b82f6",
     "backend_started": "#64748b",
 }
 #: Kinds about the system rather than the picture.
@@ -112,6 +115,7 @@ SYSTEM_KINDS = frozenset(
         "recording_warning",
         "archive_failed",
         "index_failed",
+        "camera_moved",
         "backend_started",
     }
 )

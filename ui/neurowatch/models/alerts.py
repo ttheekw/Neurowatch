@@ -36,6 +36,7 @@ KIND_CHOICES: tuple[tuple[str, str], ...] = (
     ("recording_warning", "Recording problem"),
     ("archive_failed", "Archive failing"),
     ("index_failed", "Recording index not written"),
+    ("camera_moved", "Camera address changed"),
     ("bookmark", "Bookmark added"),
     ("backend_started", "Recorder started"),
 )

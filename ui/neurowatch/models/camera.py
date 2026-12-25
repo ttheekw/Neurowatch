@@ -20,6 +20,21 @@ def connection_status(state: str) -> str:
     return "streaming" if state == "recording_ready" else state
 
 
+HARDWARE_FIELDS = ("mac", "serial", "manufacturer", "model")
+
+
+def hardware_identity(value: object) -> dict[str, str] | None:
+    """The text fields of a backend ``HardwareIdentity``, or None when empty."""
+    if not isinstance(value, dict):
+        return None
+    found = {
+        key: value[key].strip()
+        for key in HARDWARE_FIELDS
+        if isinstance(value.get(key), str) and value[key].strip()
+    }
+    return found or None
+
+
 @dataclass
 class WallPosition:
     """Top-left cell of a camera's wall tile, and the cells it covers."""
@@ -136,6 +151,14 @@ class CameraConfig:
     # rtsps:// certificate trust (``models.certificate``): ``pinned_sha256``
     # as the backend saved it, and ``skip_check``. Empty: left out of updates.
     tls: dict[str, Any] = field(default_factory=dict)
+    # Follow the camera to a new address on its own when its hardware
+    # identity is found there (``models.camera_move``). Off: the recorder
+    # asks first. Always sent, so turning it off takes effect.
+    auto_follow_ip: bool = False
+    # Serial number and MAC address the camera was recognised by (backend
+    # ``HardwareIdentity``). Sent only when adding a camera found by a search;
+    # the recorder keeps its own copy on later updates.
+    hardware: dict[str, str] | None = None
 
     def stream_options(self) -> list[CameraStream]:
         """Streams a viewer may pick; main and sub for a camera without a list."""
@@ -183,6 +206,9 @@ class CameraConfig:
             d.pop("privacy_masks", None)
         if not d.get("tls"):
             d.pop("tls", None)
+        if not d.get("hardware"):
+            d.pop("hardware", None)
+        d["auto_follow_ip"] = bool(d.get("auto_follow_ip"))
         return d
 
     @classmethod
@@ -196,8 +222,12 @@ class CameraConfig:
         onvif = data.pop("onvif", None)
         tls = data.pop("tls", None)
         watermark = data.pop("watermark", None)
+        hardware = data.pop("hardware", None)
+        auto_follow = data.pop("auto_follow_ip", None)
         obj = cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
         obj.watermark = camera_mode(watermark)
+        obj.auto_follow_ip = auto_follow is True
+        obj.hardware = hardware_identity(hardware)
         if isinstance(motion, dict):
             obj.motion = copy.deepcopy(motion)
         if isinstance(onvif, dict):
