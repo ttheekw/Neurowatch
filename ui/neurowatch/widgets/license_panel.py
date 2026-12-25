@@ -5,13 +5,13 @@ Every call to the recorder (``license.status``, ``license.activate_online``,
 ``license.import_token``, ``license.remove``) runs on a background worker, so
 neither the Settings dialog nor the live view waits on it; an online
 activation waits on the license portal for up to 15 seconds in the recorder.
-A failed call is shown in the panel and never raised. A license never stops a
-camera, whatever happens here.
+A failed call is shown in the panel and never raised. Nothing done here stops a
+camera at once.
 
 A signed trial shows a **Trial** badge, its end date and the days left; once
-it has ended, a banner says so (new cameras are limited to the Free tier,
-existing cameras keep viewing and recording). Both only show what
-``license.status`` reported; nothing here blocks or waits.
+it has ended, a banner says so, and names the cameras that stop 14 days later
+unless a license is added. Both only show what ``license.status`` reported;
+nothing here blocks or waits.
 """
 
 from __future__ import annotations
@@ -40,6 +40,7 @@ from neurowatch.ipc.sync_client import IpcError, SyncIpcClient
 from neurowatch.models.license import (
     PRICING_SUMMARY,
     REMOVE_CONFIRMATION,
+    REMOVE_TRIAL_CONFIRMATION,
     LicenseStatus,
     activation_params,
     clean_token,
@@ -130,6 +131,7 @@ class LicensePanel(QWidget):
         super().__init__(parent)
         self._rpc: LicenseRpc = rpc or _client_rpc(endpoint)
         self._busy = False
+        self._removing_trial = False
         self._status: LicenseStatus | None = None
 
         layout = QVBoxLayout(self)
@@ -145,8 +147,15 @@ class LicensePanel(QWidget):
 
         # -- Current license -------------------------------------------------
         card, body, heading = settings_card(
-            "Current license", "Only adding cameras is limited: cameras already added always run."
+            "Current license",
+            "Only adding cameras is limited. After a trial ends, cameras over the limit stop "
+            "14 days later.",
         )
+        self.check_button = QPushButton("Check for Changes")
+        self.check_button.setToolTip("Get an upgraded license from neurowatch.app now")
+        set_button_variant(self.check_button, "ghost")
+        self.check_button.clicked.connect(self._on_check)
+        heading.addWidget(self.check_button)
         self.buy_button = QPushButton("Buy or Upgrade…")
         self.buy_button.setToolTip("Opens neurowatch.app/pricing in the browser")
         set_button_variant(self.buy_button, "secondary")
@@ -294,6 +303,9 @@ class LicensePanel(QWidget):
             idle and loaded and self._status is not None and self._status.status != "free"
         )
         self.copy_button.setEnabled(bool(self._status and self._status.machine_id))
+        # An ended trial has nothing newer to fetch.
+        self.check_button.setVisible(bool(self._status and self._status.licensed))
+        self.check_button.setEnabled(idle)
 
     def _say(self, text: str, tone: str = "muted") -> None:
         self.message_label.setText(text)
@@ -310,6 +322,10 @@ class LicensePanel(QWidget):
             return
         QGuiApplication.clipboard().setText(self._status.machine_id)
         self._say("Machine ID copied.", "success")
+
+    def _on_check(self) -> None:
+        self._say("Asking the license portal…", "info")
+        self._run("license.check", {}, _ACTIVATE_TIMEOUT_S)
 
     def _on_activate_online(self) -> None:
         key = self.key_edit.text().strip()
@@ -339,16 +355,18 @@ class LicensePanel(QWidget):
         self._run("license.import_token", {"token": token}, _CHANGE_TIMEOUT_S)
 
     def _on_remove(self) -> None:
+        trial = self._status is not None and (self._status.is_trial or bool(self._status.stopping))
         if self._busy or not ask(
             self,
             "Remove License",
-            REMOVE_CONFIRMATION,
+            REMOVE_TRIAL_CONFIRMATION if trial else REMOVE_CONFIRMATION,
             yes_text="Remove License",
             no_text="Keep",
             default_yes=False,
             destructive=True,
         ):
             return
+        self._removing_trial = trial
         self._run("license.remove", {}, _CHANGE_TIMEOUT_S)
 
     # -- background RPC -------------------------------------------------------
@@ -385,9 +403,18 @@ class LicensePanel(QWidget):
                 self.token_edit.clear()
                 self._say(status.activated_text, "success")
             elif method == "license.remove":
+                running = "keeps running for now" if self._removing_trial else "keeps running"
                 self._say(
-                    "License removed. Every camera keeps running; new cameras are limited "
+                    f"License removed. Every camera {running}; new cameras are limited "
                     "to the Free tier.",
+                    "success",
+                )
+            elif method == "license.check":
+                updated = isinstance(result, dict) and result.get("updated") is True
+                self._say(
+                    f"License updated: {status.tier_text}."
+                    if updated
+                    else "Your license is up to date.",
                     "success",
                 )
             if method != "license.status":

@@ -7,6 +7,15 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Licenses replace the separate Unlimited download.** There is one NeuroWatch
+  for everyone: up to 16 cameras free forever, and licenses for 32 to 256 cameras
+  (**Settings → License**, [docs/licensing.md](docs/licensing.md)). A recorder that
+  already has more cameras keeps every one of them recording; only adding more
+  needs a license. A free 30-day trial of a tier is available. After a trial ends,
+  every camera keeps recording for 14 more days, with warnings in the app and
+  through your alerts; then the cameras you added over your limit stop until you
+  add a license. Their settings and recordings are kept, and the recordings stay
+  viewable in Playback. Cameras you had before your first trial never stop.
 - **Talk works with more cameras and doorbells.** Speakers that take AAC sound
   can now be talked to from the desktop and the portal. When a camera offers
   several sound formats, the best one is used automatically, and the Talk window

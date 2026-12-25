@@ -59,6 +59,20 @@ def test_an_ended_trial_shows_a_notice_that_cameras_keep_recording() -> None:
     assert "Free tier (16 cameras)" in edition.notice_detail
 
 
+def test_after_a_trial_the_status_bar_says_how_many_cameras_stop_and_when() -> None:
+    status = {
+        "camera_limit": 16,
+        "license_status": "expired",
+        "license_trial_stop": {"cameras": 24, "stops_at": "2027-02-06T00:00:00Z"},
+    }
+    edition = Edition.from_status(status)
+    assert edition.notice == "Trial ended: 24 cameras stop recording on 6 Feb 2027"
+    assert "keep them recording" in edition.notice_detail
+    later = {**status, "license_trial_stop": {"cameras": 24, "stops_at": "2027-02-06T00:59:00Z"}}
+    assert Edition.from_status(later) == edition, "no redraw while the day stays the same"
+    assert Edition.from_status({**status, "license_trial_stop": 5}).trial_stop == ""
+
+
 def test_an_older_recorder_or_odd_values_show_no_notice() -> None:
     assert Edition.from_status({"status": "running"}).notice == ""
     assert Edition.from_status(None).notice == ""

@@ -104,6 +104,8 @@ class _FakeRecorder:
             self.status = {**ACTIVE_32}
         elif method == "license.import_token":
             self.status = {**ACTIVE_32, "mode": "offline"}
+        elif method == "license.check":
+            self.status = {**self.status, "tier": 64, "max_cameras": 64, "updated": True}
         elif method == "license.remove":
             self.status = {**FREE, "camera_count": self.status["camera_count"]}
         return dict(self.status)
@@ -154,7 +156,7 @@ def test_a_signed_trial_is_read_with_its_end_and_days_left() -> None:
     assert trial.expiry_date_text == "23 Jan 2027"
     assert trial.expiry_text == "23 Jan 2027 (12 days left)"
     assert trial.status_text == "Trial active, 12 days left"
-    assert trial.activated_text == "Trial license activated: 64 Cameras, ends 23 Jan 2027."
+    assert trial.activated_text.startswith("Trial license activated: 64 Cameras, ends 23 Jan 2027.")
     assert trial.banner == ""
     assert LicenseStatus.from_json({**TRIAL_ACTIVE, "days_remaining": 1}).days_left_text == (
         "1 day left"
@@ -405,6 +407,68 @@ def test_an_ended_trial_shows_a_non_blocking_upgrade_banner(app, qtbot, monkeypa
     assert panel.banner.isHidden()
     assert panel.trial_badge.isHidden()
     assert panel.expires_label.text() == "—"
+
+
+TRIAL_STOPPING = {
+    **TRIAL_ENDED,
+    "warning": None,
+    "trial_stop": {
+        "stops_at": "2027-02-06T00:00:00Z",
+        "cameras": [{"id": "a", "name": "Gate"}, {"id": "b", "name": "Yard"}],
+    },
+}
+
+
+def test_an_ended_trial_names_the_cameras_that_stop_and_when(app, qtbot, monkeypatch) -> None:
+    panel = _panel(qtbot, _FakeRecorder(TRIAL_STOPPING))
+    text = panel.banner.text()
+    assert "2 cameras stop recording on 6 Feb 2027 unless you add a license: Gate, Yard" in text
+    assert "keep viewing and recording" not in text
+    assert panel.check_button.isHidden(), "an ended trial has nothing newer"
+    asked: list[str] = []
+    monkeypatch.setattr(panel_mod, "ask", lambda _p, _t, text, **_k: asked.append(text) or True)
+    panel.remove_button.click()
+    qtbot.waitUntil(lambda: "License removed" in panel.message_label.text())
+    assert "does not cancel the end of the trial" in asked[0]
+    assert "for now" in panel.message_label.text()
+
+
+def test_starting_a_trial_says_what_happens_after_it() -> None:
+    assert "14 more days, then stop" in LicenseStatus.from_json(TRIAL_ACTIVE).activated_text
+    assert "stop" not in LicenseStatus.from_json(ACTIVE_32).activated_text
+
+
+def test_check_for_changes_shows_an_upgraded_license(app, qtbot) -> None:
+    recorder = _FakeRecorder(ACTIVE_32)
+    panel = _panel(qtbot, recorder)
+    panel.check_button.click()
+    qtbot.waitUntil(lambda: panel.message_label.text() == "License updated: 64 Cameras.")
+    assert recorder.calls[-1][0] == "license.check"
+    assert _panel(qtbot, _FakeRecorder(FREE)).check_button.isHidden()
+
+
+def test_cameras_stopping_reload_the_camera_list_once(make_window) -> None:
+    window = make_window(SYSTEM_FREE)
+    window._config_reload_timer.stop()
+    window._on_system_status(dict(SYSTEM_FREE))
+    assert not window._config_reload_timer.isActive()
+    held = {**SYSTEM_FREE, "cameras_over_limit": [{"id": "h1", "name": "Gate"}]}
+    window._on_system_status(held)
+    assert window._config_reload_timer.isActive()
+    window._config_reload_timer.stop()
+    window._on_system_status(held)
+    assert not window._config_reload_timer.isActive(), "only a change reloads"
+
+
+def test_playback_lists_held_cameras_but_not_to_a_user_limited_to_some(make_window) -> None:
+    from neurowatch.ipc import auth
+
+    held = {**SYSTEM_FREE, "cameras_over_limit": [{"id": "h1", "name": "Gate"}]}
+    window = make_window(held)
+    assert window._cameras == []
+    assert [(c.id, c.name) for c in window._playback_view._cameras] == [("h1", "Gate (stopped)")]
+    auth.set_session("s", {"username": "u", "role": "viewer", "cameras": ["x"]})
+    assert window._playback_cameras() == []
 
 
 def test_a_recorder_that_cannot_be_reached_leaves_the_panel_usable(app, qtbot) -> None:

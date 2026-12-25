@@ -3,9 +3,10 @@
 Every NeuroWatch build is the same. The limit comes from the license at run
 time: the Free tier adds up to 16 cameras (free forever), a license 32, 64,
 96, 128 or 256 (``models.license``). Only adding cameras is limited: cameras
-already configured keep running whatever the license says. Cameras that an
-older free version held back are listed (``cameras_over_limit``) and run
-again when the limit leaves room. No Qt here.
+already configured keep running, except 14 days after a trial ended: those
+over the limit then stop. Stopped cameras, and those an older free version
+held back, are listed (``cameras_over_limit``) and run again when the limit
+leaves room. No Qt here.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from neurowatch.models.license import (
     PRICING_SUMMARY,
     PRICING_URL,
     license_menu_text,
+    stop_text,
 )
 
 #: JSON-RPC error code of ``camera.add`` refused by the camera limit.
@@ -26,8 +28,7 @@ CAMERA_LIMIT_REACHED = -32010
 
 @dataclass(frozen=True)
 class Edition:
-    """The recorder's camera limit, its license, and the cameras an older
-    version held back."""
+    """The recorder's camera limit, its license, and the cameras held back."""
 
     edition: str = "free"  # free or licensed
     camera_limit: int = FREE_CAMERA_LIMIT
@@ -42,6 +43,10 @@ class Edition:
     license_kind: str = ""
     license_days_remaining: int | None = None
     license_is_expired: bool = False
+    #: ``(id, name)`` of the held cameras: their recordings stay viewable.
+    held: tuple[tuple[str, str], ...] = ()
+    #: ``24 cameras stop recording on 6 Feb 2027`` after a trial; else empty.
+    trial_stop: str = ""
 
     @classmethod
     def from_status(cls, status: object) -> Edition:
@@ -54,6 +59,13 @@ class Edition:
             for c in (held if isinstance(held, list) else [])
             if isinstance(c, dict)
         )
+        ids = tuple(
+            (str(c["id"]), str(c.get("name") or c["id"]))
+            for c in (held if isinstance(held, list) else [])
+            if isinstance(c, dict) and c.get("id")
+        )
+        stop = status.get("license_trial_stop")
+        stopping = stop.get("cameras") if isinstance(stop, dict) else None
         url = status.get("pricing_url")
         if not (isinstance(url, str) and url.startswith("https://")):
             url = PRICING_URL
@@ -74,6 +86,12 @@ class Edition:
                 days if isinstance(days, int) and not isinstance(days, bool) and days >= 0 else None
             ),
             license_is_expired=status.get("license_is_expired") is True,
+            held=ids,
+            trial_stop=(
+                stop_text(stopping, str(stop.get("stops_at") or ""))
+                if isinstance(stop, dict) and isinstance(stopping, int) and stopping > 0
+                else ""
+            ),
         )
 
     @property
@@ -89,8 +107,10 @@ class Edition:
 
     @property
     def notice(self) -> str:
-        """Status-bar text while cameras are held back or the license file
-        has a problem; empty otherwise."""
+        """Status-bar text while cameras are held back or will be, or the
+        license file has a problem; empty otherwise."""
+        if self.trial_stop:
+            return f"Trial ended: {self.trial_stop}"
         count = len(self.over_limit)
         if count:
             noun = "camera" if count == 1 else "cameras"
@@ -103,6 +123,13 @@ class Edition:
 
     @property
     def notice_detail(self) -> str:
+        if self.trial_stop:
+            return (
+                f"Your trial has ended. {self.trial_stop} because they are over your camera "
+                "limit. Settings → License names them. Add a license to keep them recording; "
+                f"their settings and recordings are kept either way.\n{PRICING_SUMMARY}\n"
+                "Click to see the license tiers."
+            )
         if self.over_limit:
             return (
                 f"This recorder's license adds up to {self.camera_limit} cameras. "

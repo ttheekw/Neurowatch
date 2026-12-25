@@ -44,6 +44,11 @@ pub struct Request {
 /// The activation endpoint of `portal_url`: HTTPS, or plain HTTP to this
 /// computer only (a local test portal).
 pub fn endpoint(portal_url: &str) -> Result<url::Url, String> {
+    endpoint_at(portal_url, ACTIVATE_PATH)
+}
+
+/// [`endpoint`] for another path of the license portal.
+fn endpoint_at(portal_url: &str, path: &str) -> Result<url::Url, String> {
     let base = url::Url::parse(portal_url.trim())
         .map_err(|_| "The license portal address is not valid.".to_owned())?;
     let local = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
@@ -54,7 +59,7 @@ pub fn endpoint(portal_url: &str) -> Result<url::Url, String> {
         return Err("The license portal address must not carry a user name or password.".into());
     }
     let mut url = base;
-    let path = format!("{}{ACTIVATE_PATH}", url.path().trim_end_matches('/'));
+    let path = format!("{}{path}", url.path().trim_end_matches('/'));
     url.set_path(&path);
     url.set_query(None);
     url.set_fragment(None);
@@ -78,11 +83,16 @@ pub fn body(key: &str, machine_id: &str) -> Value {
     json!({
         "key": key,
         "machine_id": machine_id,
-        "install_label": install_label(&hostname()),
+        "install_label": this_install_label(),
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "app_version": env!("CARGO_PKG_VERSION"),
     })
+}
+
+/// This computer's install label.
+pub(super) fn this_install_label() -> String {
+    install_label(&hostname())
 }
 
 /// `raw` (the host name) as an install label the portal accepts: only
@@ -124,9 +134,22 @@ fn hostname() -> String {
 /// Ask the portal for a token, on a task of its own, within `timeout`.
 /// Returns the token text (not yet verified) or a message for the user.
 pub async fn fetch_token(request: Request, timeout: Duration) -> Result<String, String> {
+    let asked = body(&request.key, &request.machine_id);
+    let answer = ask(request.portal_url, ACTIVATE_PATH, asked, timeout).await?;
+    token_of(&answer).ok_or_else(|| "The license portal's answer carries no license.".into())
+}
+
+/// Post `asked` to `path` of the portal, on a task of its own, within
+/// `timeout`; its successful answer, or a message for the user.
+pub(super) async fn ask(
+    portal_url: String,
+    path: &'static str,
+    asked: Value,
+    timeout: Duration,
+) -> Result<Value, String> {
     let task =
         tokio::spawn(async move {
-            tokio::time::timeout(timeout, post(&request))
+            tokio::time::timeout(timeout, post(&portal_url, path, &asked))
                 .await
                 .unwrap_or_else(|_| {
                     Err("The license portal did not answer in time. Check the internet connection, \
@@ -138,25 +161,20 @@ pub async fn fetch_token(request: Request, timeout: Duration) -> Result<String, 
         .unwrap_or_else(|_| Err("The activation stopped unexpectedly.".into()))
 }
 
-async fn post(request: &Request) -> Result<String, String> {
-    let url = endpoint(&request.portal_url)?;
+async fn post(portal_url: &str, path: &str, asked: &Value) -> Result<Value, String> {
+    let url = endpoint_at(portal_url, path)?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .user_agent(concat!("NeuroWatch/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|error| format!("The activation could not start ({error})."))?;
-    let response = client
-        .post(url)
-        .json(&body(&request.key, &request.machine_id))
-        .send()
-        .await
-        .map_err(|error| {
-            tracing::info!(%error, "License activation: the portal could not be reached");
-            "The license portal could not be reached. Check the internet connection, or \
+    let response = client.post(url).json(asked).send().await.map_err(|error| {
+        tracing::info!(%error, "License activation: the portal could not be reached");
+        "The license portal could not be reached. Check the internet connection, or \
              activate offline."
-                .to_owned()
-        })?;
+            .to_owned()
+    })?;
     let status = response.status();
     let mut bytes = Vec::new();
     let mut response = response;
@@ -187,7 +205,7 @@ async fn post(request: &Request) -> Result<String, String> {
             None => format!("The activation was refused (HTTP {}).", status.as_u16()),
         });
     }
-    token_of(&answer).ok_or_else(|| "The license portal's answer carries no license.".into())
+    Ok(answer)
 }
 
 /// The token in a successful answer: `license_token`, or `token` from older

@@ -150,7 +150,8 @@ pub struct AppState {
     /// Which physical camera is behind each configured one (`camera_identity`).
     pub identities: Arc<crate::camera_identity::CameraIdentities>,
     /// The license: how many cameras may be added (`crate::license`). The
-    /// Free tier until startup has read it; never stops a running camera.
+    /// Free tier until startup has read it; only an ended trial stops a
+    /// running camera (`check_trial_end`).
     pub license: crate::license::LicenseState,
 }
 
@@ -1151,6 +1152,91 @@ impl AppState {
             self.spawn_supervisor(camera);
         }
         promoted.len()
+    }
+
+    /// Check, store and use the license `token`, start held cameras its limit
+    /// leaves room for, and bring the trial record up to date.
+    pub fn use_license(&mut self, token: &str) -> Result<(), String> {
+        // Before held cameras start: a trial's record names the cameras that
+        // ran without it.
+        let running = self.config.cameras.clone();
+        self.license.install(token)?;
+        let promoted = self.promote_held_cameras();
+        if self
+            .license
+            .active()
+            .is_some_and(crate::license::VerifiedLicense::is_trial)
+        {
+            self.license.note_installed(&running);
+        } else {
+            self.license.note_installed(&self.config.cameras);
+        }
+        if promoted > 0 {
+            self.save_config().map_err(|error| {
+                format!("The cameras that run again could not be saved ({error}).")
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Whether an ended trial has something due ([`crate::license::trial`]);
+    /// cameras whose grace is over are held back here.
+    pub fn check_trial_end(
+        &mut self,
+        now: i64,
+        ran: std::time::Duration,
+    ) -> Option<crate::license::trial::Step> {
+        let step = self.license.check_trial(&self.config.cameras, now, ran)?;
+        if let crate::license::trial::Step::Stop(ids) = &step {
+            self.hold_cameras(ids);
+        }
+        Some(step)
+    }
+
+    /// Stop the cameras named by `ids` as if removed, but keep them with all
+    /// their settings (`cameras_over_limit`) and their recordings.
+    fn hold_cameras(&mut self, ids: &[String]) {
+        for id in ids {
+            tracing::warn!(cam_id = %id, "Camera stopped: the trial has ended and it is over the camera limit");
+            self.stop_supervisor(id);
+            self.clear_live_stream(id);
+            self.stream_health.forget(id);
+            self.placement.forget(id);
+        }
+        crate::edition::hold(&mut self.config, ids);
+        if let Err(error) = self.save_config() {
+            // They stay stopped now, and the next start's check stops them again.
+            tracing::warn!(%error, "The stopped cameras could not be saved");
+        }
+    }
+
+    /// `license.status`, with the cameras an ended trial will stop
+    /// (`trial_stop`: `stops_at` RFC 3339, `cameras` with id and name).
+    pub fn license_status(&self) -> serde_json::Value {
+        let now = crate::license::now_epoch();
+        let mut status = self.license.status_json_at(self.config.cameras.len(), now);
+        let pending = self.license.trial_pending(&self.config.cameras, now);
+        if pending.is_some() {
+            // Not "they all keep running": only a problem with the file.
+            status.set("warning", serde_json::json!(self.license.warning()));
+        }
+        status.set(
+            "trial_stop",
+            pending.map_or(serde_json::Value::Null, |pending| {
+                let cameras: Vec<_> = self
+                    .config
+                    .cameras
+                    .iter()
+                    .filter(|camera| pending.cameras.contains(&camera.id))
+                    .map(|camera| serde_json::json!({ "id": camera.id, "name": camera.name }))
+                    .collect();
+                serde_json::json!({
+                    "stops_at": crate::license::token::rfc3339(pending.stops_at),
+                    "cameras": cameras,
+                })
+            }),
+        );
+        status
     }
 
     /// Atomically save config to disk.

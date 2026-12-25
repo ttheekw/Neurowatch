@@ -58,7 +58,7 @@ from neurowatch.dialogs.new_window_dialog import NewWindowDialog, PageSummary, W
 from neurowatch.dialogs.settings_dialog import SettingsDialog
 from neurowatch.ipc.alert_feed import AlertFeedWorker, open_alert_clip
 from neurowatch.ipc.analytics_feed import AnalyticsFeedWorker
-from neurowatch.ipc.auth import may
+from neurowatch.ipc.auth import current_user, may
 from neurowatch.ipc.event_feed import EventFeedWorker
 from neurowatch.ipc.quality_dispatcher import CameraQualityDispatcher
 from neurowatch.ipc.sync_client import BackendOfflineError, IpcError, SyncIpcClient
@@ -884,12 +884,26 @@ class MainWindow(QMainWindow):
         for window in list(self._detached):
             window.update_cameras(self._cameras)
         self._camera_panel.set_cameras(self._cameras)
-        self._playback_view.refresh_camera_list(self._cameras)
+        self._playback_view.refresh_camera_list(self._playback_cameras())
         self._events_view.set_cameras(self._cameras)
         self._plugins_view.set_cameras(self._cameras)
         self._floor_plans_view.set_cameras(self._cameras)
         self._performance_page.set_camera_names({c.id: c.name or c.id for c in self._cameras})
         self._alarm_view.cameras_changed(c.id for c in self._cameras)
+
+    def _playback_cameras(self) -> list[CameraConfig]:
+        """The cameras Playback lists: also those held over the camera limit,
+        whose recordings stay viewable (not for a user limited to some
+        cameras: the recorder decides those)."""
+        user = current_user()
+        if user is not None and user.get("cameras"):
+            return self._cameras
+        shown = {camera.id for camera in self._cameras}
+        return self._cameras + [
+            CameraConfig(id=cam_id, name=f"{name} (stopped)")
+            for cam_id, name in self._edition.held
+            if cam_id not in shown
+        ]
 
     def _refresh_walls(self, page: int | None = None) -> None:
         """Re-lay this window's wall only: the camera list itself is unchanged
@@ -1148,7 +1162,6 @@ class MainWindow(QMainWindow):
             self._title_bar.select_tab("events")
 
     def _on_desktop_alert(self, alert: dict) -> None:
-        from neurowatch.ipc.auth import current_user
 
         # The tray cannot read alerts of a recorder that requires sign-in.
         if not tray_running() or current_user() is not None:
@@ -2553,7 +2566,7 @@ class MainWindow(QMainWindow):
             self._content_stack.setCurrentIndex(1)
             self._toolbar.hide()
             self._page_strip.hide()
-            self._playback_view.refresh_camera_list(self._cameras)
+            self._playback_view.refresh_camera_list(self._playback_cameras())
         elif tab == "diagnostics":
             self._content_stack.setCurrentIndex(2)
             self._toolbar.hide()
@@ -2674,7 +2687,7 @@ class MainWindow(QMainWindow):
     def _play_event(self, camera_id: str, ts_ms: int) -> None:
         """An event's Play Recording: that moment of that camera in Playback."""
         self._title_bar.show_tab("playback")
-        self._playback_view.refresh_camera_list(self._cameras)
+        self._playback_view.refresh_camera_list(self._playback_cameras())
         self._playback_view.show_moment(camera_id, ts_ms)
 
     def _sync_view_demand(self, *_args: object) -> None:
@@ -3145,7 +3158,12 @@ class MainWindow(QMainWindow):
         try:
             edition = Edition.from_status(status)
             if edition != self._edition:
+                held_changed = edition.held != self._edition.held
                 self._set_edition(edition)
+                if held_changed:
+                    # Cameras stopped or started again: the same reload as for
+                    # a changed config file, which a remote app does not see.
+                    self._config_reload_timer.start()
         except Exception:
             logger.debug("The poll's license status could not be applied", exc_info=True)
 
