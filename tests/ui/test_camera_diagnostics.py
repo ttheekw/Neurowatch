@@ -1,5 +1,6 @@
 """Synthetic snapshots verify the combined camera flow without opening video."""
 
+import pytest
 from PySide6.QtWidgets import QLabel
 
 from neurowatch.widgets.camera_diagnostics import CameraDiagnostics
@@ -206,6 +207,90 @@ def test_decoding_shows_as_boxes_direct_or_shared_with_the_video_wall(qtbot):
     titles = [r.row.node.title for r in stream.rows]
     assert "H.265 decoder · in Motion" in titles
     assert all(not r.row.node.dashed for r in stream.rows)
+
+
+def _health(camera_id: str, status: str, findings=(), **stream) -> dict:
+    row = {"stream": "main", "state": "streaming", "gop_samples": 20, "observed_s": 120,
+           "keyframe_interval_s": {"latest": 2.0, "average": 2.0, "min": 2.0, "max": 2.0},
+           "audio_codec": "AAC", "disconnects": 0}
+    row.update(stream)
+    return {"camera_id": camera_id, "status": status, "findings": list(findings),
+            "streams": [row]}
+
+
+_KEYFRAME = {"code": "long_keyframe_interval", "severity": "warning", "stream": "main",
+             "summary": "Keyframe every 8.0 s: live view and clips start slowly.",
+             "advice": "Set the I-frame / keyframe interval to 1 to 2 seconds."}
+_H265 = {"code": "h265_compatibility_note", "severity": "info", "stream": "main",
+         "summary": "Main stream is H.265.", "advice": "Use H.264 for the widest compatibility."}
+
+
+def test_the_stream_health_badge_says_each_verdict(qtbot):
+    view = CameraDiagnostics()
+    qtbot.addWidget(view)
+    statuses = {"a": "healthy", "b": "advisory", "c": "warning", "d": "unknown"}
+    view.update_snapshot([], [], {key: key.upper() for key in statuses}, stream_health=[
+        _health(key, status) for key, status in statuses.items()])
+    badges = {key: view.cards[key].health_badge for key in statuses}
+    assert {key: badge.text() for key, badge in badges.items()} == {
+        "a": "Healthy", "b": "Tuning advised", "c": "Issues found", "d": "Waiting for data"}
+    assert all(not badge.isHidden() for badge in badges.values())
+    assert "#6ee7b7" in badges["a"].styleSheet(), "green"
+    assert "#fda4af" in badges["c"].styleSheet(), "red"
+    assert badges["a"].accessibleName() == "Stream health: Healthy"
+    metrics = view.cards["a"].stream_health
+    assert metrics.text() == "Keyframe 2.0 s · Audio AAC · 0 reconnects"
+    assert not metrics.isHidden()
+
+
+def test_an_older_backend_shows_no_health_check(qtbot):
+    view = CameraDiagnostics()
+    qtbot.addWidget(view)
+    view.update_snapshot([], [], {"a": "Gate"}, stream_health=[_health("a", "warning")])
+    card = view.cards["a"]
+    assert not card.health_badge.isHidden()
+    view.update_snapshot([], [], {"a": "Gate"})
+    assert card.health_badge.isHidden()
+    assert card.stream_health.text() == "" and card.advice.text() == ""
+    assert card.stream_health.isHidden() and card.advice.isHidden()
+    # Another camera's check never lands on this one.
+    view.update_snapshot([], [], {"a": "Gate"}, stream_health=[_health("b", "warning")])
+    assert card.health_badge.isHidden()
+
+
+def test_details_show_the_advice_and_notes(qtbot):
+    view = CameraDiagnostics()
+    qtbot.addWidget(view)
+    view.update_snapshot([], [], {"a": "Gate"}, stream_health=[
+        _health("a", "warning", [_KEYFRAME, _H265])])
+    card = view.cards["a"]
+    assert card.advice.text() == "• Keyframe every 8.0 s: live view and clips start slowly."
+    assert "Set the I-frame" not in card.advice.text()
+    card.details_button.click()
+    text = card.advice.text()
+    assert "→ Set the I-frame / keyframe interval to 1 to 2 seconds." in text
+    assert "• Main stream is H.265. → Use H.264" in text
+    view.update_snapshot([], [], {"a": "Gate"}, stream_health=[
+        _health("a", "warning", [_KEYFRAME, _H265])])
+    assert "Set the I-frame" in card.advice.text(), "Details stay open on refresh"
+    card.details_button.click()
+    assert "Set the I-frame" not in card.advice.text()
+
+
+@pytest.mark.parametrize("payload", [
+    "junk", {"camera_id": "a"}, [None, 1, "x"], [{"camera_id": "a", "status": None,
+                                                  "findings": "x", "streams": {"a": 1}}],
+    [{"camera_id": "a", "status": "warning", "findings": [{"severity": "warning",
+                                                          "summary": 5}]}],
+])
+def test_a_malformed_health_check_raises_nothing(qtbot, payload):
+    view = CameraDiagnostics()
+    qtbot.addWidget(view)
+    view.update_snapshot([], [], {"a": "Gate"}, stream_health=payload)
+    card = view.cards["a"]
+    assert card.advice.text() == ""
+    if not card.health_badge.isHidden():
+        assert card.health_badge.text() in ("Waiting for data", "Issues found")
 
 
 def test_a_plugin_sharing_another_streams_wall_and_older_recorders(qtbot):

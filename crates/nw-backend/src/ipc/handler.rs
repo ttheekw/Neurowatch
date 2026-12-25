@@ -1515,14 +1515,21 @@ impl RpcHandler {
 
     async fn stats_get_performance(&self) -> Result<Value, RpcError> {
         let snap = self.stats.snapshot();
-        let (hwaccel, views, mut streams, plugin_consumers) = {
+        let (hwaccel, views, mut streams, plugin_consumers, stream_health) = {
             let st = self.state.read().await;
+            let streams = st.streams.diagnostics(&st.config.cameras);
+            // Read from what the hubs already measured: synchronous, opens
+            // nothing, and nothing is held across an await.
+            let stream_health =
+                st.streams
+                    .health(&st.config.cameras, &streams, st.viewed_cameras().len());
             (
                 st.hwaccel,
                 st.active_views(),
-                st.streams.diagnostics(&st.config.cameras),
+                streams,
                 st.plugins
                     .stream_consumers(&st.config.plugins, &st.config.cameras),
+                stream_health,
             )
         };
         let mut value =
@@ -1546,6 +1553,13 @@ impl RpcHandler {
             "plugin_stream_consumers",
             serde_json::to_value(plugin_consumers)
                 .map_err(|e| RpcError::internal(e.to_string()))?,
+        );
+        // The stream health check, per camera. A field of its own (desktop
+        // only: the cloud snapshot's stream rows stay as they are); it never
+        // fails the call.
+        value.set(
+            "stream_health",
+            serde_json::to_value(stream_health).unwrap_or_else(|_| json!([])),
         );
         Ok(value)
     }
@@ -2191,6 +2205,8 @@ mod tests {
         assert_eq!(result["video_acceleration"]["kind"], json!("software"));
         assert_eq!(result["video_acceleration"]["hardware"], json!(false));
         assert_eq!(result["bottleneck"]["severity"], json!("ok"));
+        assert!(result["stream_health"].is_array(), "{response}");
+        assert!(result["stream_connections"].is_array(), "{response}");
         assert!(result.get("motion_decoders").is_none());
         assert!(result.get("motion").is_none());
     }
@@ -2286,6 +2302,9 @@ mod tests {
         let response = dispatch(&handler, "stats.get_performance", json!({})).await;
         state.write().await.stop_all();
         let _ = std::fs::remove_file(&cfg_path);
+        let health = &response["result"]["stream_health"];
+        assert_eq!(health[0]["camera_id"], json!("cam-leak-check"));
+        assert_eq!(health[0]["status"], json!("unknown"));
         let serialized = response.to_string();
         for forbidden in ["rtsp://", "example.invalid", "secret", "super"] {
             assert!(

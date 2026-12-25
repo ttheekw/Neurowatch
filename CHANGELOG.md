@@ -7,6 +7,15 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Stream health check for each camera.** Diagnostics → **Camera health &
+  connections** shows a verdict on each camera (Healthy, Tuning advised,
+  Issues found or Waiting for data), its keyframe interval, frame rate,
+  bitrate, audio and reconnects, and plain-English advice: a keyframe interval
+  that is too long, an unsteady frame rate, bitrate swings, timestamp jumps,
+  frequent reconnects, skipped frames, sound that recordings cannot keep, and
+  a grid decoding a 4K main stream when a substream is available. **Details**
+  adds what to change. It is worked out from the video already arriving: no
+  extra decoding and no extra camera connections.
 - **Fixed: the app froze for a moment with many cameras** at startup and
   whenever many cameras connected or disconnected together.
 - **Hide the label on each camera.** Settings → Video Wall → **Show time, codec

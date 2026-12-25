@@ -652,6 +652,7 @@ class PerformancePage(QWidget):
             self._names,
             plugin_consumers=snap.get("plugin_stream_consumers"),
             decoder=(snap.get("video_acceleration") or {}).get("label"),
+            stream_health=snap.get("stream_health"),
         )
 
         # Bottleneck

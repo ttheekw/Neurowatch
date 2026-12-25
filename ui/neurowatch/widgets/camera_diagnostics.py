@@ -19,9 +19,17 @@ from PySide6.QtWidgets import (
 )
 
 from neurowatch.models.stream_flow import FlowNode, FlowRow, flatten, stream_flow
+from neurowatch.models.stream_health import (
+    CameraStreamHealth,
+    finding_lines,
+    metrics_line,
+    parse_stream_health,
+)
 from neurowatch.utils.network import format_bitrate
 
 _COLORS = {"green": "#6ee7b7", "yellow": "#fcd34d", "red": "#fda4af", "unknown": "#94a3b8"}
+#: The stream health badge's colour by verdict.
+_HEALTH_TONES = {"healthy": "green", "advisory": "yellow", "warning": "red", "unknown": "unknown"}
 
 
 def _tone(state: object) -> str:
@@ -147,13 +155,17 @@ _GUIDE = 18  # px per tree level
 _ELBOW = 11  # px from a row's top to its box's first line
 
 
-def _chip(text: str, color: str) -> QLabel:
-    chip = QLabel(text)
-    chip.setTextFormat(Qt.TextFormat.PlainText)
-    chip.setStyleSheet(
+def _chip_style(color: str) -> str:
+    return (
         f"background:#10233a; border:1px solid {color}; border-radius:3px; color:{color};"
         "font-size:10px; font-weight:600; padding:0px 3px;"
     )
+
+
+def _chip(text: str, color: str) -> QLabel:
+    chip = QLabel(text)
+    chip.setTextFormat(Qt.TextFormat.PlainText)
+    chip.setStyleSheet(_chip_style(color))
     chip.setFixedHeight(15)
     chip.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
     return chip
@@ -428,8 +440,13 @@ class _CameraCard(QFrame):
         self.details_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.details_button.setArrowType(Qt.ArrowType.RightArrow)
         self.details_button.toggled.connect(self._show_details)
+        # The stream health check's verdict; hidden while the backend sends none.
+        self.health_badge = _chip("", _COLORS["unknown"])
+        self.health_badge.setParent(header)
+        self.health_badge.setVisible(False)
         header_layout.addWidget(self.icon)
         header_layout.addWidget(self.identity, 1)
+        header_layout.addWidget(self.health_badge)
         header_layout.addWidget(self.state)
         header_layout.addWidget(self.details_button)
         layout.addWidget(header)
@@ -446,6 +463,15 @@ class _CameraCard(QFrame):
         self.health_details = _label(color="#a5b4c9", size=11)
         self.health_details.setVisible(False)
         layout.addWidget(self.health_details)
+        # Stream health check: the key measurements, then findings (advice
+        # and notes with Details). Plain text: nothing is read as markup.
+        self.stream_health = _label(color="#a5b4c9", size=11)
+        self.stream_health.setVisible(False)
+        layout.addWidget(self.stream_health)
+        self.advice = _label(color="#dbe7f4", size=11)
+        self.advice.setVisible(False)
+        layout.addWidget(self.advice)
+        self.health_check: CameraStreamHealth | None = None
         self.stream_rows: list[_StreamRow] = []
         self.rails: list[_StreamRail] = []
 
@@ -456,6 +482,32 @@ class _CameraCard(QFrame):
         self.health_details.setVisible(shown)
         for row in self.stream_rows:
             row.cache_label.setVisible(shown)
+        self._show_health_check()
+
+    def _show_health_check(self) -> None:
+        """The verdict badge, measurements and findings; all hidden and
+        empty when the backend sent no health check for this camera."""
+        check = self.health_check
+        if check is None:
+            self.health_badge.setVisible(False)
+            self.health_badge.setText("")
+            self.stream_health.setText("")
+            self.advice.setText("")
+        else:
+            color = _COLORS[_HEALTH_TONES.get(check.status, "unknown")]
+            self.health_badge.setText(check.label)
+            self.health_badge.setStyleSheet(_chip_style(color))
+            self.health_badge.setAccessibleName(f"Stream health: {check.label}")
+            self.health_badge.setToolTip(
+                "Stream health check, from the video already arriving: keyframe "
+                "interval, frame rate, bitrate, timestamps and reconnects."
+            )
+            self.health_badge.setVisible(True)
+            self.stream_health.setText(metrics_line(check))
+            lines = finding_lines(check, self.details_button.isChecked())
+            self.advice.setText("\n".join(f"• {line}" for line in lines))
+        self.stream_health.setVisible(bool(self.stream_health.text()))
+        self.advice.setVisible(bool(self.advice.text()))
 
     def update_reading(
         self,
@@ -465,7 +517,11 @@ class _CameraCard(QFrame):
         reported: bool,
         plugins: dict[str, list[dict[str, Any]]],
         desktop_decoder: str | None = None,
+        *,
+        stream_health: CameraStreamHealth | None = None,
     ) -> None:
+        self.health_check = stream_health
+        self._show_health_check()
         tones = {_tone(row.get("state")) for row in streams}
         tone = next((key for key in ("green", "yellow", "red") if key in tones), "unknown")
         self.setProperty("tone", tone)
@@ -582,11 +638,15 @@ class CameraDiagnostics(QWidget):
         *,
         plugin_consumers: object = None,
         decoder: object = None,
+        stream_health: object = None,
     ) -> None:
         """Merge measured sources; plugin names are desktop-only active binding reports.
 
-        ``decoder``: what decodes the video wall (``video_acceleration.label``)."""
+        ``decoder``: what decodes the video wall (``video_acceleration.label``).
+        ``stream_health``: the backend's stream health check (``stream_health``),
+        parsed fail-closed; ``None`` (an older backend) shows none."""
         by_health = {str(row["camera_id"]): row for row in health if row.get("camera_id")}
+        checks = parse_stream_health(stream_health)
         by_stream: dict[str, list[dict[str, Any]]] = {}
         if isinstance(streams, list):
             for row in streams:
@@ -618,5 +678,6 @@ class CameraDiagnostics(QWidget):
                 isinstance(streams, list),
                 by_plugin.get(camera_id, {}),
                 decoder if isinstance(decoder, str) and decoder else None,
+                stream_health=checks.get(camera_id),
             )
         self._arrange()

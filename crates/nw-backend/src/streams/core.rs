@@ -7,6 +7,7 @@
 //! joins mid-stream starts on a keyframe at once instead of waiting for the
 //! camera's next one.
 
+use super::health::{HealthMeter, HealthSnapshot};
 use super::queue::ConsumerKind;
 use super::rates::{RateSample, Rates};
 use std::collections::BTreeMap;
@@ -32,12 +33,16 @@ pub struct HubCore<U> {
     codec: Option<&'static str>,
     /// The picture size of the latest keyframe.
     size: Option<(u32, u32)>,
+    /// Passive stream health measurements (fixed size, O(1) per unit).
+    health: HealthMeter,
 }
 
 impl<U: Unit> Default for HubCore<U> {
     fn default() -> Self {
+        let now = Instant::now();
         Self {
-            rates: Rates::new(Instant::now()),
+            rates: Rates::new(now),
+            health: HealthMeter::new(now),
             subscribers: Vec::new(),
             next_id: 1,
             gop: Vec::new(),
@@ -76,8 +81,19 @@ impl<U: Unit> HubCore<U> {
 
     /// A unit from the camera: cache it, hand it to every subscriber.
     pub fn publish(&mut self, unit: U) {
-        self.rates
-            .record(unit.media() == Media::Video, unit.bytes(), Instant::now());
+        let now = Instant::now();
+        let video = unit.media() == Media::Video;
+        self.rates.record(video, unit.bytes(), now);
+        if video {
+            // A few comparisons per unit; drop totals at most every 5 s.
+            let keyframe = unit.keyframe();
+            self.health
+                .observe(keyframe, unit.bytes(), unit.decode_time_ns(), now);
+            if keyframe && self.health.wants_drop_sample(now) {
+                let (recording, other) = self.drop_totals();
+                self.health.sample_drops(now, recording, other);
+            }
+        }
         self.cache(&unit);
         for (_, queue) in &self.subscribers {
             queue.push(unit.clone());
@@ -89,6 +105,7 @@ impl<U: Unit> HubCore<U> {
             // Once a GOP, and only a caps name: cheap on the source's thread.
             if let Some(codec) = unit.video_codec() {
                 self.codec = Some(codec);
+                self.health.set_profile(unit.video_profile());
             }
             if let Some(size) = unit.video_size() {
                 self.size = Some(size);
@@ -114,6 +131,7 @@ impl<U: Unit> HubCore<U> {
     /// The camera connection was lost: the cache is stale, and every
     /// subscriber learns that what follows is a new stream.
     pub fn disconnect(&mut self, reason: &str) {
+        self.health.disconnected(Instant::now());
         self.gop.clear();
         self.gop_bytes = 0;
         self.gop_overflowed = false;
@@ -140,6 +158,25 @@ impl<U: Unit> HubCore<U> {
             drops = drops.saturating_add(queue.dropped());
         }
         (roles, self.rates.snapshot(now), drops)
+    }
+
+    /// Units the recording's subscribers lost, and everyone else's, in total.
+    fn drop_totals(&self) -> (u64, u64) {
+        let (mut recording, mut other) = (0u64, 0u64);
+        for (_, queue) in &self.subscribers {
+            let total = if queue.policy().consumer == ConsumerKind::Recording {
+                &mut recording
+            } else {
+                &mut other
+            };
+            *total = total.saturating_add(queue.dropped());
+        }
+        (recording, other)
+    }
+
+    /// The stream health measurements over their windows. Read-only.
+    pub fn health(&self, now: Instant) -> HealthSnapshot {
+        self.health.snapshot(now)
     }
 
     /// Units and bytes in the GOP cache.
@@ -381,6 +418,85 @@ mod tests {
             vec![50],
             "the new joiner waits for the new stream's keyframe"
         );
+    }
+
+    #[test]
+    fn publishing_feeds_health_without_changing_delivery() {
+        let mut hub = HubCore::default();
+        let (_, recorder) = hub.subscribe(SubscriberPolicy::recorder());
+        // 25 fps with a keyframe every 2 s on the camera's clock: 4 GOPs.
+        let sent: Vec<u64> = (0..=200u64).map(|i| i * 40).collect();
+        for &ms in &sent {
+            hub.publish(video(ms, ms % 2000 == 0));
+            hub.publish(audio(ms + 5));
+        }
+        let delivered = units(&recorder);
+        let expected: Vec<u64> = sent.iter().flat_map(|&ms| [ms, ms + 5]).collect();
+        assert_eq!(delivered, expected, "every unit, in order");
+        assert_eq!(hub.cached(), (2, 110), "the GOP cache is as before");
+        let health = hub.health(Instant::now());
+        assert_eq!(health.gop_samples, 4);
+        assert_eq!(health.keyframe_interval_s.unwrap().average, 2.0);
+        assert_eq!(health.fps.unwrap().average, 25.0);
+        assert_eq!(health.timestamp_jumps, 0);
+        assert_eq!(health.disconnects, 0);
+        assert_eq!((health.recording_drops, health.other_drops), (0, 0));
+    }
+
+    #[test]
+    fn a_disconnect_after_video_is_recorded_for_health() {
+        let mut hub = HubCore::<Fake>::default();
+        hub.disconnect("refused");
+        assert_eq!(hub.health(Instant::now()).disconnects, 0, "no video yet");
+        hub.publish(video(0, true));
+        hub.disconnect("Stream ended (EOS)");
+        hub.disconnect("refused");
+        assert_eq!(hub.health(Instant::now()).disconnects, 1);
+        // The new connection's clock starts again: never a jump.
+        hub.publish(video(0, true));
+        assert_eq!(hub.health(Instant::now()).timestamp_jumps, 0);
+    }
+
+    #[test]
+    fn drop_totals_split_the_recording_from_everyone_else() {
+        let mut hub = HubCore::default();
+        let (_, _recorder) = hub.subscribe(SubscriberPolicy::recorder());
+        let (_, slow) = hub.subscribe(viewer());
+        for i in 0..20u64 {
+            hub.publish(video(i * 40, i % 10 == 0));
+        }
+        assert!(slow.dropped() > 0);
+        assert_eq!(hub.drop_totals(), (0, slow.dropped()));
+    }
+
+    #[test]
+    fn the_profile_is_the_latest_keyframes() {
+        #[derive(Clone)]
+        struct Profiled(Fake, &'static str);
+        impl Unit for Profiled {
+            fn media(&self) -> Media {
+                self.0.media()
+            }
+            fn keyframe(&self) -> bool {
+                self.0.keyframe()
+            }
+            fn bytes(&self) -> usize {
+                self.0.bytes()
+            }
+            fn time_ns(&self) -> Option<u64> {
+                self.0.time_ns()
+            }
+            fn video_codec(&self) -> Option<&'static str> {
+                Some("h265")
+            }
+            fn video_profile(&self) -> Option<&'static str> {
+                Some(self.1)
+            }
+        }
+        let mut hub = HubCore::default();
+        hub.publish(Profiled(video(0, true), "main-10"));
+        hub.publish(Profiled(video(40, false), "main"));
+        assert_eq!(hub.health(Instant::now()).profile, Some("main-10"));
     }
 
     #[test]

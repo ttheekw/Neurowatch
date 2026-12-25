@@ -442,6 +442,40 @@ def test_stream_connections_show_roles_rates_and_disconnected_streams(qtbot):
         assert value in text, (value, text)
 
 
+def test_the_stream_health_check_renders_with_and_without_the_field(qtbot):
+    rows = [{"camera_id": "cam-1", "stream": "main", "state": "streaming", "consumers": 1,
+             "roles": {"recording": 1}}]
+    health = [{
+        "camera_id": "cam-1", "status": "advisory",
+        "findings": [{"code": "long_keyframe_interval", "severity": "advisory",
+                      "stream": "main",
+                      "summary": "Keyframe every 5.0 s: live view and clips start slowly.",
+                      "advice": "Set the keyframe interval to 1 to 2 seconds."}],
+        "streams": [{"stream": "main", "state": "streaming", "gop_samples": 12,
+                     "keyframe_interval_s": {"latest": 5, "average": 5, "min": 5, "max": 5}}],
+    }]
+    page = PerformancePage(
+        ipc_client=_StubClient(_snapshot(stream_connections=rows, stream_health=health)),
+        refresh_interval_ms=0,
+    )
+    qtbot.addWidget(page)
+    page.set_camera_names({"cam-1": "Gate"})
+    _wait_render(qtbot, page)
+    text = page.snapshot_text()
+    assert "Tuning advised" in text
+    assert "Keyframe every 5.0 s" in text
+    assert "Keyframe 5.0 s" in text
+
+    older = PerformancePage(ipc_client=_StubClient(_snapshot(stream_connections=rows)),
+                            refresh_interval_ms=0)
+    qtbot.addWidget(older)
+    older.set_camera_names({"cam-1": "Gate"})
+    _wait_render(qtbot, older)
+    text = older.snapshot_text()
+    assert "Gate" in text
+    assert "Tuning advised" not in text and "Waiting for data" not in text
+
+
 def test_h265_on_the_cpu_of_an_arm_board_is_said_with_the_cameras(qtbot):
     rows = [
         {"camera_id": "gate", "stream": "main", "codec": "h265", "roles": {"desktop": 1}},

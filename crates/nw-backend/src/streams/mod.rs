@@ -29,6 +29,7 @@ pub(crate) mod decoded;
 pub mod diagnostics;
 pub mod feed;
 pub mod frames;
+pub mod health;
 pub mod local;
 pub mod privacy;
 pub mod queue;
@@ -127,6 +128,16 @@ impl Unit for SharedUnit {
         let width = structure.get::<i32>("width").ok()?;
         let height = structure.get::<i32>("height").ok()?;
         (width > 0 && height > 0).then_some((width as u32, height as u32))
+    }
+    fn decode_time_ns(&self) -> Option<u64> {
+        self.buffer
+            .dts()
+            .or_else(|| self.buffer.pts())
+            .map(gstreamer::ClockTime::nseconds)
+    }
+    fn video_profile(&self) -> Option<&'static str> {
+        let profile = self.caps.structure(0)?.get::<&str>("profile").ok()?;
+        Some(health::profile_name(profile))
     }
 }
 
