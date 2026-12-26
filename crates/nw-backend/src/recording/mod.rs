@@ -2,6 +2,7 @@
 //! (camera quotas and the disk threshold).
 
 pub mod archive;
+pub mod coverage;
 pub mod day_folders;
 pub mod event_retention;
 pub mod failover;

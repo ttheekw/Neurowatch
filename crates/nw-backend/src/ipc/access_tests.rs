@@ -586,3 +586,24 @@ async fn recording_proof_methods_are_admin_only() {
     state.write().await.stop_all();
     let _ = std::fs::remove_file(&path);
 }
+
+#[tokio::test]
+async fn security_recording_coverage_is_for_viewers_of_that_camera() {
+    // Coverage reads segments and recorder-wide events: any viewer of the
+    // camera may read it, a camera-limited user only for their cameras.
+    let (state, handler, path) = security_handler("coverage-camera-limit");
+    assert_eq!(
+        crate::accounts::access::required_role("playback.get_coverage"),
+        crate::accounts::Role::Viewer
+    );
+    let params = |camera: &str| json!({"camera_id": camera, "start_ms": 0, "end_ms": 60_000});
+    let viewer = security_login(&handler, "viewer").await;
+    let own = security_call(&handler, &viewer, "playback.get_coverage", params("cam-1")).await;
+    assert_eq!(own["result"]["camera_id"], "cam-1", "{own}");
+    let other = security_call(&handler, &viewer, "playback.get_coverage", params("cam-2")).await;
+    assert_eq!(other["error"]["code"], NOT_ALLOWED, "{other}");
+    let all = security_login(&handler, "all").await;
+    let any = security_call(&handler, &all, "playback.get_coverage", params("cam-2")).await;
+    assert_eq!(any["result"]["camera_id"], "cam-2", "{any}");
+    teardown(&state, &path).await;
+}

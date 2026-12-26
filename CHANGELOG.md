@@ -136,6 +136,16 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   confirm, a spot covers at most 30% of the picture, and something much larger
   than the spot still alerts. Saved spots are listed (and removed) in Alert Notifications →
   **Snoozed & ignored**. Recording and events are not affected.
+- **Recording gaps on the playback timeline.** Hatched blocks show where
+  nothing was recorded, and hovering one says when, for how long and why:
+  camera offline, drive missing, recording failed, stopped unexpectedly (a power
+  cut, crash or forced stop), recorder stopped, schedule off, no longer kept, or
+  not recorded. A pill under the timeline shows the
+  share of each day that was recorded (today counts only its hours so far),
+  and each camera's row shows its own. Recordings deleted to make
+  room are not counted as missed. If the causes cannot be read
+  (for example from an older recorder), the gaps still show as **Not
+  recorded** and playback works as before.
 - **Fixed: the app froze for a moment with many cameras** at startup and
   whenever many cameras connected or disconnected together.
 - **Opening a window holds up the video wall for less time.** Settings builds

@@ -76,21 +76,23 @@ fn name_of(camera: &CameraConfig) -> String {
 /// The configured cameras as a check needs them.
 pub fn cameras_of(st: &AppState) -> Vec<CameraInput> {
     let all = st.config.recording.local_all_cameras;
-    st.config
-        .cameras
-        .iter()
-        .map(|camera| CameraInput {
-            id: camera.id.clone(),
-            name: name_of(camera),
-            recording_on: camera.recording.local.enabled || all,
-            mode: camera.recording.mode,
-            rules: camera.recording.weekly_rules.clone(),
-            onvif: camera
-                .onvif
-                .as_ref()
-                .map(|endpoint| endpoint.device_url.clone()),
-        })
-        .collect()
+    let cameras = st.config.cameras.iter();
+    cameras.map(|camera| camera_input(camera, all)).collect()
+}
+
+/// One camera's; `all`: every camera is recorded (`local_all_cameras`).
+pub fn camera_input(camera: &CameraConfig, all: bool) -> CameraInput {
+    CameraInput {
+        id: camera.id.clone(),
+        name: name_of(camera),
+        recording_on: camera.recording.local.enabled || all,
+        mode: camera.recording.mode,
+        rules: camera.recording.weekly_rules.clone(),
+        onvif: camera
+            .onvif
+            .as_ref()
+            .map(|endpoint| endpoint.device_url.clone()),
+    }
 }
 
 impl Snapshot {

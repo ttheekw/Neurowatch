@@ -79,6 +79,11 @@ pub fn supervisor_pid() -> Option<u32> {
     std::env::var(SUPERVISOR_PID_ENV).ok()?.parse().ok()
 }
 
+/// How the "NeuroWatch started" event says the supervisor started the
+/// backend again after a crash. Stored history matches it, so it must not
+/// change.
+pub const UNEXPECTED_STOP_PHRASE: &str = "started again after the backend stopped unexpectedly";
+
 /// Why the previous backend stopped unexpectedly, and how many times it was
 /// started again, when the supervisor started this one after a crash.
 pub fn previous_exit() -> Option<(String, u32)> {

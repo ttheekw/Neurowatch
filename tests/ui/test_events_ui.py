@@ -745,6 +745,7 @@ def test_an_event_opens_its_moment_in_playback(qtbot, monkeypatch):
     calls: list[tuple[str, dict]] = []
     monkeypatch.setattr(view, "_start_worker", lambda batch, *_a, **_k: calls.extend(batch))
     monkeypatch.setattr(view, "_load_motion_events", lambda *_a: None)
+    monkeypatch.setattr(view, "_load_coverage", lambda *_a: None)
     moment = 1_791_900_000_000
     view.show_moment("cam-b", moment)
     assert view._checked_camera_ids() == ["cam-b"]
