@@ -782,8 +782,8 @@ class DetachedWallWindow(QWidget):
             self._exit_solo()
             return
         self._pre_solo = (self._rows, self._cols, self.wall.page)
+        # The wall's own tiles show it: no set_grid (it rebuilds them all).
         self.wall.set_solo_camera(cam_id)
-        self.wall.set_grid(1, 1)
         self._cycling_changed()  # cycling pauses while one camera is shown
 
     @property
@@ -799,8 +799,8 @@ class DetachedWallWindow(QWidget):
             return False
         if self._pre_solo is None:
             self._pre_solo = (self._rows, self._cols, self.wall.page)
+            # The wall's own tiles show it: no set_grid (it rebuilds them all).
             self.wall.set_solo_camera(cam_id)
-            self.wall.set_grid(1, 1)
         else:
             self.wall.set_solo_camera(cam_id)
         self._cycling_changed()  # cycling pauses while one camera is shown

@@ -929,6 +929,8 @@ class MainWindow(QMainWindow):
         if page is None:
             page = self._wall.page
         self._wall.set_cameras(self._main_wall_cameras(), page=page)
+        if self._pre_solo_grid is not None and self._wall.solo is False:
+            self._exit_solo()  # the camera shown alone is gone from this wall
         self._update_page_display()
 
     def _on_camera_selected(self, cam_id: str) -> None:
@@ -2322,8 +2324,8 @@ class MainWindow(QMainWindow):
         if holder == "main":
             if self._pre_solo_grid is None:
                 self._pre_solo_grid = (self._wall._rows, self._wall._cols, self._wall.page)
+                # The wall's own tiles show it: no set_grid (it rebuilds them all).
                 self._wall.set_solo_camera(camera_id)
-                self._wall.set_grid(1, 1)
                 previous = None
             else:
                 previous = self._wall.solo_camera_id
@@ -2397,8 +2399,8 @@ class MainWindow(QMainWindow):
             return
         self._pre_solo_grid = (self._wall._rows, self._wall._cols, self._wall.page)
         logger.debug("Entering solo mode for cam_id=%s", cam_id)
+        # The wall's own tiles show it: no set_grid (it rebuilds them all).
         self._wall.set_solo_camera(cam_id)
-        self._wall.set_grid(1, 1)
         self._update_page_display()
         if not self.isFullScreen():
             # One camera full screen: the extra windows stay as they are.

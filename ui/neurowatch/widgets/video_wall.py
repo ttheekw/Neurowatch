@@ -984,8 +984,8 @@ class VideoWallWidget(QWidget):
 
     @property
     def capacity(self) -> int:
-        """Grid cells per page (the most tiles a page can show)."""
-        return self._rows * self._cols
+        """The most tiles a page can show: the grid's cells, or the one camera."""
+        return 1 if self._solo_camera_id is not None else self._rows * self._cols
 
     @property
     def visible_count(self) -> int:
