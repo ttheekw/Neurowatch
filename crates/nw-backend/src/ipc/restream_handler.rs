@@ -418,13 +418,15 @@ mod tests {
         // Changing one leaves the other, and what is left out, alone.
         let changed = call(
             "restream.update_stream",
-            json!({"id": other, "stream": {"name": "Office TV", "fps": 5}}),
+            json!({"id": other, "stream": {"name": "Office TV", "fps": 5, "enlarged": "sub"}}),
         )
         .await
         .unwrap();
         assert_eq!(changed["streams"][0], second["streams"][0]);
         assert_eq!(changed["streams"][1]["name"], "Office TV");
         assert_eq!(changed["streams"][1]["path"], "shop-2", "the address stays");
+        assert_eq!(changed["streams"][0]["enlarged"], "main", "unless chosen");
+        assert_eq!(changed["streams"][1]["enlarged"], "sub");
         let on_disk = AppConfig::load_or_default(&cleanup.0).unwrap();
         assert_eq!(on_disk.restream.streams.len(), 2);
         assert_eq!(

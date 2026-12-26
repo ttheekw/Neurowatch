@@ -25,6 +25,7 @@ __all__ = [
     "DEFAULT_PORT",
     "DEFAULT_RESOLUTION",
     "DEFAULT_USERNAME",
+    "ENLARGED",
     "KEPT_SECRET",
     "LOGINS",
     "MAX_FPS",
@@ -108,6 +109,17 @@ VIEW_HINTS: dict[str, str] = {
     "motion": "Only the cameras with recent motion.",
     "smart": "Every chosen camera, zooming in on those with motion or a detection.",
 }
+#: What a Smart View shows of a camera it enlarges: the recorder's value, its
+#: label, what it means.
+ENLARGED: tuple[tuple[str, str, str], ...] = (
+    (
+        "main",
+        "Main stream",
+        "The sub stream is enlarged at once and the sharp main stream takes over when it is "
+        "ready. Uses more CPU while a camera is large.",
+    ),
+    ("sub", "Sub stream", "Enlarges the sub stream only: less sharp, and no extra work."),
+)
 #: A combined stream's state: its words and tone.
 _VIEW_STATES: dict[str, tuple[str, str]] = {
     "off": ("Off", "muted"),
@@ -321,6 +333,8 @@ class CombinedStream:
     #: One of :data:`VIDEO_FORMATS`.
     codec: str = "auto"
     inactivity_secs: int = DEFAULT_INACTIVITY_SECS
+    #: One of :data:`ENLARGED`.
+    enlarged: str = "main"
 
     @classmethod
     def from_json(cls, raw: object) -> CombinedStream:
@@ -351,6 +365,7 @@ class CombinedStream:
                 MAX_INACTIVITY_SECS,
                 DEFAULT_INACTIVITY_SECS,
             ),
+            enlarged="sub" if data.get("enlarged") == "sub" else "main",
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -371,6 +386,7 @@ class CombinedStream:
             "fps": self.fps,
             "codec": self.codec,
             "inactivity_secs": self.inactivity_secs,
+            "enlarged": self.enlarged,
         }
 
     def problem(self, others: Collection[CombinedStream] = ()) -> str | None:

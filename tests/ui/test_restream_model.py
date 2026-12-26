@@ -47,6 +47,7 @@ _STREAM = {
     "fps": 15,
     "codec": "h265",
     "inactivity_secs": 60,
+    "enlarged": "sub",
 }
 
 

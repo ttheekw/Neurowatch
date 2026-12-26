@@ -166,6 +166,18 @@ impl VideoFormat {
     }
 }
 
+/// What a Smart View shows of a camera it enlarges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EnlargedStream {
+    /// The main stream as soon as it is ready; the sub stream, enlarged,
+    /// until then.
+    #[default]
+    Main,
+    /// The sub stream, enlarged: no second stream is opened or decoded.
+    Sub,
+}
+
 /// A combined stream's cameras and picture.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -178,6 +190,7 @@ pub struct CompositeConfig {
     /// How long a camera stays in the Motion and Smart views after its last
     /// activity.
     pub inactivity_secs: u32,
+    pub enlarged: EnlargedStream,
     /// The cameras chosen; `None`: every camera, ones added later too.
     pub cameras: Option<Vec<CameraId>>,
 }
@@ -204,6 +217,7 @@ impl Default for CompositeConfig {
             fps: DEFAULT_FPS,
             codec: VideoFormat::Auto,
             inactivity_secs: DEFAULT_INACTIVITY_SECS,
+            enlarged: EnlargedStream::Main,
             cameras: None,
         }
     }

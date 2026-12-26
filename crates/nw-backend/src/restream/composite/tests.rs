@@ -84,7 +84,7 @@ impl ViewInputs for TestInputs {
         let hubs = self.hubs.as_ref().ok_or("no camera here")?;
         let mut source = camera.clone();
         source.url = camera.stream_url(stream).ok_or("no such stream")?;
-        hubs.subscribe(&source, SubscriberPolicy::restream_tile(), None)
+        hubs.subscribe(&source, tiles::tile_policy(), None)
     }
 
     fn decoded(&self, camera: &CameraConfig) -> Vec<Arc<decoded::Channel>> {
@@ -102,6 +102,7 @@ fn settings() -> CompositeConfig {
         fps: 10,
         codec: VideoFormat::Auto,
         inactivity_secs: 1,
+        enlarged: Default::default(),
         cameras: None,
     }
 }
@@ -831,5 +832,131 @@ fn a_stream_loads_before_it_is_ready_and_again_for_another_format() {
         one.view.codec = VideoFormat::Vp8;
         assert_eq!(views.sync(std::slice::from_ref(&one)).len(), 1);
         assert_eq!(view.state(), ViewState::Loading);
+    }
+}
+
+/// Which picture of a [`crate::streams::testing::CameraFile::one_keyframe`]
+/// camera a tile shows, from where its ball is: comparing the pictures
+/// themselves says that two differ, not by how much time. The path crosses
+/// itself, so of the places as near, the one closest to `about` is meant.
+fn ball_moment(tile: &Tile, about: f64) -> f64 {
+    let picture = tile.picture().expect("a picture");
+    let (mut sum, mut across, mut down) = (0f64, 0f64, 0f64);
+    for y in (0..480).step_by(4) {
+        for x in (0..640).step_by(4) {
+            let light = f64::from(picture.pixel(x, y).unwrap().y.saturating_sub(40));
+            sum += light;
+            across += light * f64::from(x) / 2.0;
+            down += light * f64::from(y) / 2.0;
+        }
+    }
+    let (across, down) = (across / sum, down / sum);
+    // `videotestsrc`'s path of a ball of radius 20 in 320 × 240.
+    let place = |turn: f64, room: f64| 20.0 + 0.5 * (1.0 + turn.sin()) * (room - 40.0);
+    let turn = std::f64::consts::TAU / 200.0;
+    let away = |frame: f64| {
+        (place(turn * frame, 320.0) - across)
+            .hypot(place(turn * std::f64::consts::SQRT_2 * frame, 240.0) - down)
+    };
+    let nearest = (0..750)
+        .map(|n| away(f64::from(n)))
+        .fold(f64::MAX, f64::min);
+    (0..750)
+        .map(f64::from)
+        .filter(|n| away(*n) <= nearest + 2.0)
+        .min_by(|a, b| (a - about).abs().total_cmp(&(b - about).abs()))
+        .unwrap()
+}
+
+/// A camera shown large: its small stream at once, then its main stream,
+/// without a gap and never a picture of the past, though the main stream's
+/// last keyframe is seconds back; then the small one again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_shown_large_changes_to_its_main_stream_unseen() {
+    use crate::restream::config::EnlargedStream;
+    use crate::streams::testing::CameraFile;
+    if !media_available() {
+        eprintln!("skipped: x264enc is not installed");
+        return;
+    }
+    let main = CameraFile::one_keyframe_sized(750, 1280, 960);
+    let sub = CameraFile::one_keyframe_sized(750, 320, 240);
+    let mut camera = main.camera.clone();
+    camera.sub_url = Some(sub.camera.url.clone());
+    let hubs = StreamHubs::default();
+    let recorder = SubscriberPolicy::recorder;
+    let _main_open = hubs.subscribe(&camera, recorder(), None).unwrap();
+    let mut small = camera.clone();
+    small.url = sub.camera.url.clone();
+    let _sub_open = hubs.subscribe(&small, recorder(), None).unwrap();
+    let inputs = inputs(vec![camera.clone()], Some(hubs));
+    let counters = Arc::new(Counters::default());
+    let tile = |at| {
+        let inputs = Arc::clone(&inputs) as Arc<dyn ViewInputs>;
+        Tile::new(camera.clone(), inputs, Arc::clone(&counters), 25, at)
+    };
+    let cell = Rect::new(0, 0, 640, 480);
+    let start = Instant::now();
+    // `usual` shows the small stream all along, to compare with.
+    let (mut shown, mut usual) = (tile(start), tile(start));
+    let tick = |ms| tokio::time::sleep(Duration::from_millis(ms));
+    // More than a second after its only keyframe, the small stream moves too.
+    while start.elapsed() < Duration::from_secs(5) {
+        let now = Instant::now();
+        shown.poll(cell, None, now, true);
+        usual.poll(cell, None, now, true);
+        tick(20).await;
+    }
+    let before = usual.picture().unwrap().bytes().to_vec();
+    tick(400).await;
+    usual.poll(cell, None, Instant::now(), true);
+    assert!(usual.picture().unwrap().bytes() != before, "it goes on");
+    // Set to the main stream while large.
+    let large = Some(EnlargedStream::Main);
+    let asked = Instant::now();
+    let (mut changed, mut seen) = (None, Vec::new());
+    while asked.elapsed() < Duration::from_secs(6) {
+        let now = Instant::now();
+        shown.poll(cell, large, now, true);
+        usual.poll(cell, None, now, true);
+        if shown.on_main() && changed.is_none() {
+            changed = Some(asked.elapsed());
+        }
+        assert!(
+            changed.is_none() || shown.on_main(),
+            "it stays on the main stream"
+        );
+        // Pictures played since the cameras started, 25 a second.
+        let about = start.elapsed().as_secs_f64() * 25.0;
+        let moments = (ball_moment(&shown, about), ball_moment(&usual, about));
+        seen.push((asked.elapsed(), moments.0, moments.1));
+        tick(20).await;
+    }
+    let changed = changed.expect("the main stream is shown");
+    let apart = |(_, a, b): &(Duration, f64, f64)| (a - b) * 40.0;
+    let most = seen.iter().map(apart).fold(f64::MIN, f64::max);
+    let least = seen.iter().map(apart).fold(f64::MAX, f64::min);
+    let back = seen
+        .windows(2)
+        .map(|w| w[0].1 - w[1].1)
+        .fold(0f64, f64::max)
+        * 40.0;
+    eprintln!("on the main stream after {changed:?}, {least:.0} to {most:.0} ms from the small one, {back:.0} ms back");
+    for (at, a, b) in seen.iter().step_by(12) {
+        eprintln!("  {at:.2?}: shown {a}, small {b}");
+    }
+    assert!(changed < Duration::from_secs(4), "{changed:?}");
+    assert!(
+        least > -200.0 && most < 200.0,
+        "a picture of another moment"
+    );
+    assert!(back <= 80.0, "time goes back at the change: {back} ms");
+    assert_eq!(counters.own_decoders.load(Ordering::SeqCst), 3);
+    // Set to the small stream, or small again: no main stream.
+    for not_main in [Some(EnlargedStream::Sub), None] {
+        shown.poll(cell, not_main, Instant::now(), true);
+        assert!(!shown.on_main() && shown.picture().is_some());
+        assert_eq!(counters.own_decoders.load(Ordering::SeqCst), 2);
+        shown.poll(cell, large, Instant::now(), true);
     }
 }

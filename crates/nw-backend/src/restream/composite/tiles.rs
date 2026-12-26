@@ -8,6 +8,12 @@
 //! camera's sub stream (its main stream when it has none) itself, from the
 //! shared camera connection: never a connection of its own.
 //!
+//! Shown large ([`Tile::poll`] with `large`), a tile whose pictures are too
+//! small for it adds a decoder of the camera's main stream. The small stream,
+//! enlarged, is shown until the main one's pictures are of now, then the main
+//! ones; the small one goes on underneath, so going back is as smooth and a
+//! main stream that stops shows nothing worse.
+//!
 //! Isolation:
 //! - The tile's subscription is bounded and droppable
 //!   ([`SubscriberPolicy::restream_tile`]): a tile that falls behind skips
@@ -30,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use gstreamer::prelude::*;
 use gstreamer_video::{VideoConverter, VideoFrameExt, VideoFrameRef, VideoInfo};
-use nw_core::camera::{CameraConfig, SUB_STREAM};
+use nw_core::camera::{CameraConfig, MAIN_STREAM, SUB_STREAM};
 use tokio::sync::RwLock;
 
 use crate::app_state::AppState;
@@ -38,7 +44,7 @@ use crate::streams::decoded;
 use crate::streams::feed::VideoFeed;
 use crate::streams::{Delivery, Media, Phase, SubscriberPolicy, Subscription, Unit};
 
-use super::super::config::CompositeConfig;
+use super::super::config::{CompositeConfig, EnlargedStream};
 use super::super::layout::{even, letterbox, Rect};
 use super::super::relay::{forwards, not_forwarded};
 use super::art::ease;
@@ -63,6 +69,22 @@ const BACKLOG_BYTES: u64 = 4 * 1024 * 1024;
 /// for (pictures are scaled again into the tile).
 const MAX_DECODE: (u32, u32) = (960, 540);
 const MIN_DECODE: (u32, u32) = (160, 90);
+/// The same for a large tile's main stream.
+const MAX_LARGE_DECODE: (u32, u32) = (1920, 1080);
+/// [`BACKLOG_BYTES`] until a decoder has caught up: it starts with everything
+/// since the camera's last keyframe, which may be ten seconds and more.
+const START_BACKLOG_BYTES: u64 = 24 * 1024 * 1024;
+/// A small stream's decoder that has not caught up by then shows what it has.
+const PATIENCE: Duration = Duration::from_secs(3);
+/// A unit that arrived at most this long ago is of now.
+const NOW_US: i64 = 300_000;
+/// A decoded picture at most this far behind the decoder's input is too.
+const BEHIND: gstreamer::ClockTime = gstreamer::ClockTime::from_mseconds(500);
+/// A decoder that has caught up shows its pictures after this long.
+const SETTLE: Duration = Duration::from_millis(150);
+/// A main stream without a new picture for this long gives way to the small
+/// one until it has one again.
+const LARGE_FRESH: Duration = Duration::from_millis(1500);
 
 /// What a composite view reads from the application (crate-only: the
 /// decoded-picture channels are).
@@ -121,7 +143,7 @@ impl ViewInputs for AppInputs {
                 return Err(not_forwarded(&url).to_owned());
             }
         }
-        state.subscribe_stream(&camera.id, stream, SubscriberPolicy::restream_tile())
+        state.subscribe_stream(&camera.id, stream, tile_policy())
     }
 
     fn can_open(&self, camera: &CameraConfig, stream: &'static str) -> bool {
@@ -143,6 +165,16 @@ impl ViewInputs for AppInputs {
             .try_read()
             .map(|state| state.streams.decoded_candidates(camera))
             .unwrap_or_default()
+    }
+}
+
+/// How a tile's decoder reads its camera: from what it sent since its last
+/// keyframe on. Without that, a tile of a camera with far keyframes stands
+/// still until the next one.
+pub fn tile_policy() -> SubscriberPolicy {
+    SubscriberPolicy {
+        whole_gop: true,
+        ..SubscriberPolicy::restream_tile()
     }
 }
 
@@ -257,6 +289,11 @@ impl Place {
             between(self.from.width, self.to.width),
             between(self.from.height, self.to.height),
         )
+    }
+
+    /// Whether it is shown large for its activity.
+    pub fn is_forward(&self) -> bool {
+        self.forward
     }
 
     /// Where it is going.
@@ -401,6 +438,14 @@ impl Scaler {
     }
 }
 
+/// How wide `sample`'s picture is (0: unknown).
+fn picture_width(sample: &gstreamer::Sample) -> u32 {
+    sample
+        .caps()
+        .and_then(|caps| VideoInfo::from_caps(caps).ok())
+        .map_or(0, |info| info.width())
+}
+
 /// Where a `width` × `height` picture goes in a tile the size of `cell`.
 fn fitted(width: u32, height: u32, cell: Rect) -> Rect {
     letterbox(
@@ -431,14 +476,31 @@ struct OwnDecoder {
     sink: gstreamer_app::AppSink,
     stop: Arc<AtomicBool>,
     ended: Arc<AtomicBool>,
+    most: (u32, u32),
+    started: Instant,
+    /// Since when its pictures are of now ([`Self::latest_of_now`]).
+    caught_up: Option<Instant>,
+    progress: Arc<Progress>,
+    src: gstreamer_app::AppSrc,
     _count: Counted,
 }
 
-/// The largest picture worth making for a tile the size of `cell`.
-fn largest_for(cell: Rect) -> (u32, u32) {
+/// How far a tile's decoder has got.
+#[derive(Default)]
+struct Progress {
+    /// It was given a picture of now: what it still has before that one is
+    /// in its input.
+    live: AtomicBool,
+    /// The time (ns) of the last picture that left its input.
+    taken: AtomicU64,
+}
+
+/// The largest picture worth making for a tile the size of `cell`, `most` at
+/// the most.
+fn largest_for(cell: Rect, most: (u32, u32)) -> (u32, u32) {
     (
-        cell.width.clamp(MIN_DECODE.0, MAX_DECODE.0),
-        cell.height.clamp(MIN_DECODE.1, MAX_DECODE.1),
+        cell.width.clamp(MIN_DECODE.0, most.0),
+        cell.height.clamp(MIN_DECODE.1, most.1),
     )
 }
 
@@ -460,23 +522,30 @@ fn size_caps((width, height): (u32, u32)) -> gstreamer::Caps {
 impl OwnDecoder {
     /// The tile is the size of `cell` now: the next pictures are made for it.
     fn fit(&mut self, cell: Rect) {
-        let largest = largest_for(cell);
+        let largest = largest_for(cell, self.most);
         if largest != self.largest {
             self.largest = largest;
             self.size.set_property("caps", size_caps(largest));
         }
     }
 
+    /// Decode `camera`'s `stream` (its sub stream is the main one when it has
+    /// none).
     fn start(
         camera: &CameraConfig,
+        stream: &'static str,
         inputs: &dyn ViewInputs,
         cell: Rect,
         fps: u32,
         counters: &Arc<Counters>,
     ) -> Result<Self, String> {
         gstreamer::init().map_err(|error| error.to_string())?;
-        // The sub stream (the main one when the camera has none).
-        let subscription = inputs.open(camera, SUB_STREAM)?;
+        let subscription = inputs.open(camera, stream)?;
+        let most = if stream == MAIN_STREAM {
+            MAX_LARGE_DECODE
+        } else {
+            MAX_DECODE
+        };
         // Pictures the view has no use for are dropped before the work of
         // converting and scaling them, not after.
         let description = format!(
@@ -497,9 +566,19 @@ impl OwnDecoder {
         let sink = element("sink")?
             .downcast::<gstreamer_app::AppSink>()
             .map_err(|_| "the tile decoder output is not an appsink".to_owned())?;
-        let largest = largest_for(cell);
+        let largest = largest_for(cell, most);
         let size = element("size")?;
         size.set_property("caps", size_caps(largest));
+        let progress = Arc::new(Progress::default());
+        if let Some(pad) = src.static_pad("src") {
+            let progress = Arc::clone(&progress);
+            pad.add_probe(gstreamer::PadProbeType::BUFFER, move |_, info| {
+                if let Some(time) = info.buffer().and_then(|buffer| buffer.pts()) {
+                    progress.taken.store(time.nseconds(), Ordering::SeqCst);
+                }
+                gstreamer::PadProbeReturn::Ok
+            });
+        }
         if pipeline.set_state(gstreamer::State::Playing).is_err() {
             let _ = pipeline.set_state(gstreamer::State::Null);
             return Err("the tile decoder could not start".into());
@@ -510,10 +589,11 @@ impl OwnDecoder {
             let stop = Arc::clone(&stop);
             let ended = Arc::clone(&ended);
             let camera_id = camera.id.clone();
+            let (src, progress) = (src.clone(), Arc::clone(&progress));
             std::thread::Builder::new()
                 .name("restream-tile".into())
                 .spawn(move || {
-                    feed(subscription, src, &stop, &camera_id);
+                    feed(subscription, src, &progress, &stop, &camera_id);
                     ended.store(true, Ordering::SeqCst);
                 })
         };
@@ -529,6 +609,11 @@ impl OwnDecoder {
             sink,
             stop,
             ended,
+            most,
+            started: Instant::now(),
+            caught_up: None,
+            progress,
+            src,
             _count: Counted::new(counters, |c| &c.own_decoders),
         })
     }
@@ -540,6 +625,24 @@ impl OwnDecoder {
             latest = Some(sample);
         }
         latest
+    }
+
+    /// As [`Self::latest`], but nothing until it has caught up: a decoder
+    /// that started with what the camera sent since its last keyframe goes
+    /// through that first, faster than it happened.
+    fn latest_of_now(&mut self) -> Option<gstreamer::Sample> {
+        let sample = self.latest()?;
+        if self.caught_up.is_none() {
+            let time = sample.buffer()?.pts()?;
+            let taken = self.progress.taken.load(Ordering::SeqCst);
+            let now = self.progress.live.load(Ordering::SeqCst)
+                && little_waits(&self.src)
+                && time + BEHIND >= gstreamer::ClockTime::from_nseconds(taken);
+            self.caught_up = now.then(Instant::now);
+        }
+        // What the decoder still held is gone through by then.
+        let settled = self.caught_up.is_some_and(|at| at.elapsed() >= SETTLE);
+        settled.then_some(sample)
     }
 
     /// Why it cannot go on, if it cannot.
@@ -566,23 +669,38 @@ impl Drop for OwnDecoder {
     }
 }
 
+/// Whether a decoder's input is down to its last pictures. Counted in
+/// pictures: those of a quiet scene are so small that seconds of them are few
+/// bytes.
+fn little_waits(src: &gstreamer_app::AppSrc) -> bool {
+    src.property::<u64>("current-level-buffers") <= 2
+}
+
 /// The feeder thread: the camera's pictures into the tile's decoder,
 /// skipping to the next keyframe when the decoder is behind.
 fn feed(
     subscription: Subscription,
     src: gstreamer_app::AppSrc,
+    progress: &Progress,
     stop: &AtomicBool,
     camera_id: &str,
 ) {
-    let mut feed = VideoFeed::new(src);
-    let mut skipping = false;
+    let mut feed = VideoFeed::new(src.clone());
+    let (mut skipping, mut caught_up) = (false, false);
     while !stop.load(Ordering::SeqCst) {
         match subscription.recv(POLL) {
             Some(Delivery::Unit { unit, after_gap }) => {
                 if unit.media != Media::Video {
                     continue;
                 }
-                if feed.backlog_bytes() > BACKLOG_BYTES {
+                let waiting = feed.backlog_bytes();
+                caught_up |= progress.live.load(Ordering::SeqCst) && little_waits(&src);
+                let most = if caught_up {
+                    BACKLOG_BYTES
+                } else {
+                    START_BACKLOG_BYTES
+                };
+                if waiting > most {
                     skipping = true;
                 }
                 let gap = after_gap || skipping;
@@ -595,6 +713,9 @@ fn feed(
                 if feed.push(&unit, gap, true).is_err() {
                     // The pipeline stopped.
                     break;
+                }
+                if super::now_unix_us().saturating_sub(unit.arrived_us) <= NOW_US {
+                    progress.live.store(true, Ordering::SeqCst);
                 }
             }
             Some(Delivery::Discontinuity { .. }) => feed.restart(),
@@ -615,12 +736,22 @@ pub struct Tile {
     checked: Option<Instant>,
     started: Instant,
     last_shared: Option<Instant>,
+    /// The widest shared picture used lately: pictures of a smaller stream
+    /// shared at the same time are left alone.
+    shared_width: u32,
     own: Option<OwnDecoder>,
     retry_at: Option<Instant>,
+    /// Shown large, the small stream's pictures are too small for it.
+    wants_main: bool,
+    main: Option<OwnDecoder>,
+    main_retry_at: Option<Instant>,
+    /// When the main stream's decoder last gave a picture.
+    last_main: Option<Instant>,
     /// It may not decode its camera and nothing shares pictures of it.
     unavailable: bool,
     picture: Option<Canvas>,
     scaler: Scaler,
+    main_scaler: Scaler,
     pub place: Place,
     _count: Counted,
 }
@@ -643,11 +774,17 @@ impl Tile {
             checked: None,
             started: now,
             last_shared: None,
+            shared_width: 0,
             own: None,
             retry_at: None,
+            wants_main: false,
+            main: None,
+            main_retry_at: None,
+            last_main: None,
             unavailable: false,
             picture: None,
             scaler: Scaler::default(),
+            main_scaler: Scaler::default(),
             place: Place::default(),
             _count: count,
         }
@@ -666,6 +803,7 @@ impl Tile {
             || self.camera.password_b64 != camera.password_b64;
         if reconnect {
             self.own = None;
+            self.small_again();
             self.receivers.clear();
             self.checked = None;
         }
@@ -693,13 +831,100 @@ impl Tile {
         self.own.is_some()
     }
 
+    /// Whether it shows its camera's main stream, decoded for it, now.
+    pub fn on_main(&self) -> bool {
+        self.main.is_some() && self.last_main.is_some()
+    }
+
+    /// Back to the small stream; its next picture replaces the main one's.
+    fn small_again(&mut self) {
+        self.wants_main = false;
+        self.main = None;
+        self.last_main = None;
+        self.main_retry_at = None;
+    }
+
+    /// Show `picture`, made for `cell` from one `width` wide.
+    fn take(&mut self, picture: Canvas, width: u32, large: bool) {
+        // It had to be enlarged, by more than anyone would not notice.
+        if large && picture.width() > width.saturating_add(width / 8) {
+            self.wants_main = true;
+        }
+        self.picture = Some(picture);
+    }
+
+    /// The main stream of a tile shown large: started when it is wanted
+    /// (`may_start`), its pictures shown once they are of now. Whether it
+    /// tried to start.
+    fn poll_main(&mut self, cell: Rect, now: Instant, may_start: bool) -> bool {
+        let mut started = false;
+        let due = self.main_retry_at.is_none_or(|at| now >= at);
+        if self.main.is_none() && due && may_start {
+            if self.inputs.decoding_blocked() || !self.inputs.can_open(&self.camera, MAIN_STREAM) {
+                self.main_retry_at = Some(now + RETRY_AFTER);
+            } else {
+                started = true;
+                match self.decode(MAIN_STREAM, cell) {
+                    Ok(main) => self.main = Some(main),
+                    Err(error) => {
+                        tracing::debug!(cam_id = %self.camera.id, %error, "Restreaming tile keeps the sub stream");
+                        self.main_retry_at = Some(now + RETRY_AFTER);
+                    }
+                }
+            }
+        }
+        let Some(main) = &mut self.main else {
+            return started;
+        };
+        main.fit(cell);
+        if let Some(sample) = main.latest_of_now() {
+            if let Some(picture) = self.main_scaler.picture(&sample, cell) {
+                self.picture = Some(picture);
+                self.last_main = Some(now);
+            }
+        }
+        if let Some(problem) = main.problem() {
+            tracing::debug!(cam_id = %self.camera.id, %problem, "Restreaming tile is back on the sub stream");
+            self.main = None;
+            self.main_retry_at = Some(now + RETRY_AFTER);
+        }
+        if self
+            .last_main
+            .is_some_and(|at| now.saturating_duration_since(at) >= LARGE_FRESH)
+        {
+            self.last_main = None;
+        }
+        started
+    }
+
     /// Look for a new picture to show in `cell`: a shared one first, else
     /// from its own decoder, which it starts and stops as needed (starting
-    /// one only when `may_start`; `true` when it tried to). Never waits.
-    pub fn poll(&mut self, cell: Rect, now: Instant, may_start: bool) -> bool {
+    /// one only when `may_start`; `true` when it tried to). `large`: it is
+    /// shown large and may use the camera's main stream. Never waits.
+    pub fn poll(
+        &mut self,
+        cell: Rect,
+        large: Option<EnlargedStream>,
+        now: Instant,
+        may_start: bool,
+    ) -> bool {
+        let large = large == Some(EnlargedStream::Main)
+            && self.camera.stream_url(SUB_STREAM).as_deref() != Some(self.camera.url.as_str());
+        if !large {
+            self.small_again();
+        }
+        let started = self.wants_main && self.poll_main(cell, now, may_start);
+        self.poll_small(cell, large, now, may_start && !started) || started
+    }
+
+    /// The pictures of the small stream (or whatever is shared), shown
+    /// unless the main stream's are.
+    fn poll_small(&mut self, cell: Rect, large: bool, now: Instant, may_start: bool) -> bool {
         self.refresh_candidates(now);
-        if let Some(picture) = self.take_shared(cell) {
-            self.picture = Some(picture);
+        if let Some((picture, width)) = self.take_shared(cell, now) {
+            if self.last_main.is_none() {
+                self.take(picture, width, large);
+            }
             self.last_shared = Some(now);
             self.counters
                 .shared_pictures
@@ -737,12 +962,18 @@ impl Tile {
         let mut failed = None;
         if let Some(own) = &mut self.own {
             own.fit(cell);
-            if let Some(sample) = own.latest() {
+            let sample = if own.started.elapsed() < PATIENCE {
+                own.latest_of_now()
+            } else {
+                own.latest()
+            }
+            .filter(|_| self.last_main.is_none());
+            failed = own.problem();
+            if let Some(sample) = sample {
                 if let Some(picture) = self.scaler.picture(&sample, cell) {
-                    self.picture = Some(picture);
+                    self.take(picture, picture_width(&sample), large);
                 }
             }
-            failed = own.problem();
         }
         if let Some(problem) = failed {
             tracing::debug!(cam_id = %self.camera.id, %problem, "Restreaming tile decoder failed; trying again later");
@@ -752,14 +983,19 @@ impl Tile {
         started
     }
 
-    fn start_own(&mut self, cell: Rect, now: Instant) {
-        match OwnDecoder::start(
+    fn decode(&self, stream: &'static str, cell: Rect) -> Result<OwnDecoder, String> {
+        OwnDecoder::start(
             &self.camera,
+            stream,
             self.inputs.as_ref(),
             cell,
             self.fps,
             &self.counters,
-        ) {
+        )
+    }
+
+    fn start_own(&mut self, cell: Rect, now: Instant) {
+        match self.decode(SUB_STREAM, cell) {
             Ok(own) => {
                 tracing::debug!(cam_id = %self.camera.id, "Restreaming tile decodes its camera's sub stream");
                 self.own = Some(own);
@@ -800,17 +1036,32 @@ impl Tile {
         }
     }
 
-    /// A fresh shared picture, scaled for `cell`, if one came.
-    fn take_shared(&mut self, cell: Rect) -> Option<Canvas> {
-        let mut found = None;
+    /// A fresh shared picture, scaled for `cell`, and how wide it was, if one
+    /// came. With both of the camera's streams shared, the larger one's.
+    fn take_shared(&mut self, cell: Rect, now: Instant) -> Option<(Canvas, u32)> {
+        if self
+            .last_shared
+            .is_none_or(|at| now.saturating_duration_since(at) >= SHARED_FRESH)
+        {
+            self.shared_width = 0;
+        }
+        let shown = self.last_main.is_none();
+        let mut found: Option<(Canvas, u32)> = None;
         for (_, receiver) in &mut self.receivers {
             let Some((frame, _stable)) = receiver.take() else {
                 continue;
             };
+            let width = picture_width(&frame.sample);
+            if width < self.shared_width {
+                continue;
+            }
+            // Under the main stream it only has to be there.
+            let cell = if shown { cell } else { Rect::new(0, 0, 2, 2) };
             // Scaled now and the sample let go at once: holding a decoder's
             // picture could starve its buffer pool.
             if let Some(picture) = self.scaler.picture(&frame.sample, cell) {
-                found = Some(picture);
+                self.shared_width = width;
+                found = Some((picture, width));
             }
         }
         found
@@ -993,7 +1244,7 @@ mod tests {
         while Instant::now() < deadline {
             // Only after the tile subscribed does the decoder share (it
             // shares nothing while nobody reads).
-            tile.poll(cell, Instant::now(), true);
+            tile.poll(cell, None, Instant::now(), true);
             publisher.publish(&nv12_sample(180));
             std::thread::sleep(Duration::from_millis(40));
         }
@@ -1025,14 +1276,14 @@ mod tests {
             start,
         );
         let cell = Rect::new(0, 0, 320, 180);
-        tile.poll(cell, start, true);
-        tile.poll(cell, start + SHARED_GRACE / 2, true);
+        tile.poll(cell, None, start, true);
+        tile.poll(cell, None, start + SHARED_GRACE / 2, true);
         assert_eq!(
             inputs.opened.load(Ordering::SeqCst),
             0,
             "waits for a shared picture"
         );
-        tile.poll(cell, start + SHARED_GRACE, true);
+        tile.poll(cell, None, start + SHARED_GRACE, true);
         assert_eq!(
             inputs.opened.load(Ordering::SeqCst),
             1,
@@ -1040,9 +1291,14 @@ mod tests {
         );
         // It could not: tried again only after a while.
         assert!(!tile.decoding());
-        tile.poll(cell, start + SHARED_GRACE + Duration::from_secs(1), true);
+        tile.poll(
+            cell,
+            None,
+            start + SHARED_GRACE + Duration::from_secs(1),
+            true,
+        );
         assert_eq!(inputs.opened.load(Ordering::SeqCst), 1);
-        tile.poll(cell, start + SHARED_GRACE + RETRY_AFTER, true);
+        tile.poll(cell, None, start + SHARED_GRACE + RETRY_AFTER, true);
         assert_eq!(inputs.opened.load(Ordering::SeqCst), 2);
         assert!(tile.picture().is_none());
         assert_eq!(counters.own_decoders.load(Ordering::SeqCst), 0);
@@ -1089,7 +1345,7 @@ mod tests {
                 start,
             );
             let cell = Rect::new(0, 0, 320, 180);
-            assert!(!tile.poll(cell, start + SHARED_GRACE, true));
+            assert!(!tile.poll(cell, None, start + SHARED_GRACE, true));
             assert!(tile.unavailable(), "blocked: {blocked}");
             assert!(!tile.decoding());
             assert_eq!(inner.opened.load(Ordering::SeqCst), 0);
@@ -1127,7 +1383,7 @@ mod tests {
             10,
             now,
         );
-        tile.poll(Rect::new(0, 0, 64, 36), now, true);
+        tile.poll(Rect::new(0, 0, 64, 36), None, now, true);
         assert_eq!(tile.receivers.len(), 1);
         let mut renamed = camera.clone();
         renamed.name = "Front gate".into();
@@ -1140,7 +1396,7 @@ mod tests {
         assert!(tile.receivers.is_empty());
         // Channels that went away are let go.
         inputs.channels.lock().unwrap().clear();
-        tile.poll(Rect::new(0, 0, 64, 36), now + CANDIDATES_EVERY, true);
+        tile.poll(Rect::new(0, 0, 64, 36), None, now + CANDIDATES_EVERY, true);
         assert!(tile.receivers.is_empty());
     }
 }

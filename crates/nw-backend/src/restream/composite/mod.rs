@@ -19,7 +19,8 @@
 //!    [`MAX_TILES`]),
 //! 2. keeps one [`Tile`] per camera, which reuses pictures already decoded
 //!    for the desktop and decodes the camera's sub stream itself only when
-//!    there are none ([`tiles`]),
+//!    there are none, and its main stream while it is shown large if the
+//!    stream is set to ([`tiles`]),
 //! 3. draws them letterboxed with their names ([`canvas`], [`art`]),
 //! 4. encodes the picture with a hardware H.264 encoder or VP8
 //!    ([`encoder`]) and hands the RTP packets to its players.
@@ -366,6 +367,10 @@ impl Compositor {
             Some(snapshot) => wanted(self.kind, snapshot, &self.activity, &forward),
             None => Vec::new(),
         };
+        let enlarged = self
+            .snapshot
+            .as_ref()
+            .map_or_else(Default::default, |snapshot| snapshot.settings.enlarged);
         let grow = !self.tiles.is_empty();
         self.reconcile(&cameras, now);
         if self.tiles.is_empty() {
@@ -400,7 +405,9 @@ impl Compositor {
                 continue;
             };
             let may_start = self.next_decoder_start.is_none_or(|at| now >= at);
-            if tile.poll(inset(tile.place.target(), TILE_GAP), now, may_start) {
+            let large = tile.place.is_forward().then_some(enlarged);
+            let cell = inset(tile.place.target(), TILE_GAP);
+            if tile.poll(cell, large, now, may_start) {
                 self.next_decoder_start = Some(now + DECODER_START_EVERY);
             }
             let inner = inset(tile.place.at(now), TILE_GAP);

@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
 from neurowatch.dialogs.confirm import confirm_action
 from neurowatch.models.restream import (
     DEFAULT_USERNAME,
+    ENLARGED,
     KEPT_SECRET,
     LOGINS,
     MAX_FPS,
@@ -116,7 +117,8 @@ class CombinedStreamDialog(QDialog):
     each; ``page``: the page's saved settings, whose login a stream can use;
     A ``stream`` without a path could not be read and is set up again.
     ``base``: how every address begins (``rtsp://192.168.1.20:8554``);
-    ``formats``: what this computer can encode, None when not known.
+    ``formats``: what this computer can encode, None when not known;
+    ``kinds``: the types to choose from (the Smart page's has one).
     """
 
     saved = Signal(object)  # the recorder's answer: all restreaming settings
@@ -131,10 +133,12 @@ class CombinedStreamDialog(QDialog):
         base: str,
         formats: Sequence[str] | None = None,
         stream: CombinedStream | None = None,
+        kinds: Sequence[str] = VIEW_KEYS,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._rpc = rpc
+        self._kinds = tuple(kinds)
         self._before = stream
         self._others = [other for other in others if stream is None or other.id != stream.id]
         self._page = page
@@ -149,7 +153,8 @@ class CombinedStreamDialog(QDialog):
         known = {camera_id for camera_id, _ in cameras}
         self._unlisted = [c for c in shown.cameras or [] if c not in known]
 
-        title = "Edit combined stream" if stream else "Add combined stream"
+        what = "smart stream" if self._kinds == ("smart",) else "combined stream"
+        title = f"Edit {what}" if stream else f"Add {what}"
         self.setWindowTitle(title)
         self.setMinimumWidth(520)
         apply_form_theme(self)
@@ -166,9 +171,13 @@ class CombinedStreamDialog(QDialog):
         column.setSpacing(8)
         layout.addWidget(area, 1)
 
-        self._section(column, "Type")
-        self.kind = Segmented((VIEW_LABELS[key], key) for key in VIEW_KEYS)
-        column.addWidget(self.kind)
+        self.kind = Segmented((VIEW_LABELS[key], key) for key in self._kinds)
+        if len(self._kinds) > 1:
+            self._section(column, "Type")
+            column.addWidget(self.kind)
+        else:
+            self.kind.setParent(self)
+            self.kind.hide()
         self.kind_hint = _hint()
         column.addWidget(self.kind_hint)
 
@@ -179,6 +188,7 @@ class CombinedStreamDialog(QDialog):
         column.addWidget(self.name_edit)
 
         self._build_cameras(column, cameras, shown)
+        self._build_enlarged(column, shown)
 
         self._section(column, "Address")
         address = QHBoxLayout()
@@ -225,7 +235,7 @@ class CombinedStreamDialog(QDialog):
     def _new(self, damaged: CombinedStream | None) -> CombinedStream:
         """What a new stream starts as: ready to add. ``damaged``: one that
         could not be read, set up again."""
-        kind = VIEW_KEYS[0]
+        kind = self._kinds[0]
         name = (damaged and damaged.name) or free_name(kind, {o.name for o in self._others})
         stream = CombinedStream(
             id=damaged.id if damaged else "",
@@ -320,6 +330,25 @@ class CombinedStreamDialog(QDialog):
         column.addWidget(self.picker)
         self.which.changed.connect(self._show_cameras)
         self.camera_list.itemChanged.connect(self._show_cameras)
+
+    def _build_enlarged(self, column: QVBoxLayout, shown: CombinedStream) -> None:
+        self.enlarged_part = QWidget()
+        part = QVBoxLayout(self.enlarged_part)
+        part.setContentsMargins(0, 8, 0, 0)
+        part.setSpacing(8)
+        self._section(part, "When a camera is enlarged, show its")
+        self.enlarged = Segmented((label, key) for key, label, _ in ENLARGED)
+        self.enlarged.set_value(shown.enlarged)
+        part.addWidget(self.enlarged)
+        self.enlarged_hint = _hint()
+        part.addWidget(self.enlarged_hint)
+        column.addWidget(self.enlarged_part)
+        self.enlarged.changed.connect(self._show_enlarged)
+        self._show_enlarged()
+
+    def _show_enlarged(self) -> None:
+        hints = {key: hint for key, _, hint in ENLARGED}
+        self.enlarged_hint.setText(hints[str(self.enlarged.value())])
 
     def _build_login(self, column: QVBoxLayout, shown: CombinedStream) -> None:
         self._section(column, "Login")
@@ -430,6 +459,7 @@ class CombinedStreamDialog(QDialog):
         kind = str(self.kind.value())
         self.kind_hint.setText(VIEW_HINTS[kind])
         self._advanced_form.setRowVisible(self.inactivity_spin, kind != "stitched")
+        self.enlarged_part.setVisible(kind == "smart")
 
     def _name_typed(self) -> None:
         self._own_name = True
@@ -558,6 +588,7 @@ class CombinedStreamDialog(QDialog):
             fps=self.fps_spin.value(),
             codec=str(self.format_combo.currentData()),
             inactivity_secs=self.inactivity_spin.value(),
+            enlarged=str(self.enlarged.value()),
         )
 
     def _show_error(self, text: str) -> None:

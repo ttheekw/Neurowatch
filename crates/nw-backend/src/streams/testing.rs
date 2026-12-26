@@ -22,8 +22,14 @@ impl CameraFile {
     /// A camera that sends one keyframe and then never another: `frames`
     /// pictures at 25 a second.
     pub fn one_keyframe(frames: u32) -> Self {
+        Self::one_keyframe_sized(frames, 320, 240)
+    }
+
+    /// The same pictures, `width` × `height`.
+    pub fn one_keyframe_sized(frames: u32, width: u32, height: u32) -> Self {
         Self::encoded(&format!(
             "videotestsrc num-buffers={frames} pattern=ball ! video/x-raw,format=I420,width=320,height=240,framerate=25/1 \
+             ! videoscale ! video/x-raw,width={width},height={height} \
              ! x264enc speed-preset=ultrafast tune=zerolatency key-int-max=100000 option-string=scenecut=0"
         ), 60)
     }
