@@ -207,6 +207,19 @@ impl SubscriberPolicy {
         }
     }
 
+    /// The pictures up to an event's moment
+    /// ([`super::StreamHubs::pictures_to`]): the hub's whole cached GOP,
+    /// then what arrives until that moment.
+    pub fn event_picture() -> Self {
+        Self {
+            consumer: ConsumerKind::Snapshot,
+            whole_gop: true,
+            media: Some(Media::Video),
+            linger: Duration::ZERO,
+            ..Self::live_video()
+        }
+    }
+
     /// The RTSP restreaming relay (`crate::restream::relay`): pictures and
     /// sound, bounded like a live viewer's (a relay that falls behind skips
     /// to the next keyframe; the camera's other subscribers never wait for

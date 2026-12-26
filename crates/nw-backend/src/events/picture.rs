@@ -68,6 +68,9 @@ pub struct Note {
     pub region: Option<[f32; 4]>,
     /// The event's box is drawn on it.
     pub boxed: bool,
+    /// The event's box is of another moment than this picture: not to be
+    /// outlined on it.
+    pub box_elsewhere: bool,
 }
 
 impl Note {
@@ -83,6 +86,8 @@ impl Note {
         }
         if self.boxed {
             text.push_str("; box=drawn");
+        } else if self.box_elsewhere {
+            text.push_str("; box=elsewhere");
         }
         text
     }
@@ -111,6 +116,7 @@ impl Note {
                         .filter(|rect| usable_rect(*rect));
                 }
                 Some(("box", "drawn")) => note.boxed = true,
+                Some(("box", "elsewhere")) => note.box_elsewhere = true,
                 _ => {}
             }
         }
@@ -216,6 +222,17 @@ pub fn render(
     style: Style,
     max_bytes: usize,
 ) -> Result<(Vec<u8>, Note), String> {
+    render_noting(frame, rect, false, style, max_bytes)
+}
+
+/// [`render`], its note saying `box_elsewhere` (see [`Note::box_elsewhere`]).
+pub fn render_noting(
+    frame: &RgbImage,
+    rect: Option<[f32; 4]>,
+    box_elsewhere: bool,
+    style: Style,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, Note), String> {
     let (frame_width, frame_height) = frame.dimensions();
     if frame_width == 0 || frame_height == 0 {
         return Err("the event picture is empty".into());
@@ -266,6 +283,7 @@ pub fn render(
         aspect: Some(f64::from(width) / f64::from(height)),
         region,
         boxed,
+        box_elsewhere,
     };
     // Room for the note too.
     let room = max_bytes.saturating_sub(note.text().len() + 4);
@@ -375,11 +393,27 @@ mod tests {
     }
 
     #[test]
+    fn a_note_says_when_the_box_is_of_another_moment() {
+        let note = Note {
+            aspect: Some(2.0),
+            box_elsewhere: true,
+            ..Note::default()
+        };
+        let text = "NeuroWatch event picture; aspect=2.0000; box=elsewhere";
+        assert_eq!(note.text(), text);
+        assert_eq!(Note::parse(text), Some(note));
+        let frame = RgbImage::from_pixel(64, 36, Rgb([9, 9, 9]));
+        let (jpeg, made) = render_noting(&frame, None, true, Style::default(), 100_000).unwrap();
+        assert!(made.box_elsewhere && note_of(&jpeg).unwrap().box_elsewhere);
+    }
+
+    #[test]
     fn notes_round_trip_and_ignore_other_comments() {
         let note = Note {
             aspect: Some(4.0 / 3.0),
             region: Some([0.1, 0.2, 0.3, 0.4]),
             boxed: true,
+            box_elsewhere: false,
         };
         let text = note.text();
         assert_eq!(

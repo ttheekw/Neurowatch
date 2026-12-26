@@ -95,6 +95,53 @@ pub fn keyframe_since(unit: &SharedUnit, min_us: i64) -> bool {
     unit.keyframe() && unit_time_us(unit) >= min_us
 }
 
+/// See [`StreamHubs::pictures_to`]: a keyframe and the pictures after it, the
+/// last one the picture asked for.
+#[derive(Debug, Clone)]
+pub struct PicturesTo {
+    pub caps: gstreamer::Caps,
+    pub buffers: Vec<gstreamer::Buffer>,
+    /// The last picture's time.
+    pub time_us: i64,
+}
+
+/// The pictures since the latest keyframe, as they are read, at most as many
+/// as a hub caches.
+#[derive(Default)]
+struct PictureRun {
+    caps: Option<gstreamer::Caps>,
+    buffers: Vec<gstreamer::Buffer>,
+    bytes: usize,
+}
+
+impl PictureRun {
+    /// Add `unit`; the run, once it has reached a picture at or after `at_us`.
+    fn push(&mut self, unit: SharedUnit, after_gap: bool, at_us: i64) -> Option<PicturesTo> {
+        if unit.media != Media::Video {
+            return None;
+        }
+        let keyframe = unit.keyframe();
+        let too_long = self.buffers.len() >= core::GOP_CACHE_UNITS
+            || self.bytes + unit.bytes() > core::GOP_CACHE_BYTES;
+        if keyframe || after_gap || too_long {
+            *self = Self::default();
+        }
+        if keyframe {
+            self.caps = Some(unit.caps.clone());
+        }
+        // Without its keyframe a picture cannot be decoded.
+        let caps = self.caps.as_ref()?;
+        let time_us = unit_time_us(&unit);
+        self.bytes += unit.bytes();
+        self.buffers.push(unit.buffer);
+        (time_us >= at_us).then(|| PicturesTo {
+            caps: caps.clone(),
+            buffers: std::mem::take(&mut self.buffers),
+            time_us,
+        })
+    }
+}
+
 impl Unit for SharedUnit {
     fn media(&self) -> Media {
         self.media
@@ -525,6 +572,38 @@ impl StreamHubs {
                 }
                 Some(_) => {}
                 None => return None,
+            }
+        }
+        None
+    }
+
+    /// What decodes to the first picture at or after `at_us` (µs since the
+    /// Unix epoch, the clock of [`frames::Identity::time_us`]) of a stream of
+    /// `camera` that is already streaming: the pictures from the keyframe
+    /// before it on. A camera may send a keyframe only every ten seconds or
+    /// more: the hub's cached GOP has the ones since the last. When that
+    /// began after `at_us`, its keyframe is the picture. Waits at most
+    /// `timeout`. Never opens a connection. Blocking.
+    pub fn pictures_to(
+        &self,
+        camera: &CameraConfig,
+        at_us: i64,
+        timeout: Duration,
+    ) -> Option<PicturesTo> {
+        let source = self.streaming_source(camera)?;
+        let subscription = self
+            .subscribe(&source, SubscriberPolicy::event_picture(), None)
+            .ok()?;
+        let deadline = Instant::now() + timeout;
+        let mut run = PictureRun::default();
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            match subscription.recv(left)? {
+                Delivery::Unit { unit, after_gap } => {
+                    if let Some(found) = run.push(unit, after_gap, at_us) {
+                        return Some(found);
+                    }
+                }
+                Delivery::Discontinuity { .. } => run = PictureRun::default(),
             }
         }
         None

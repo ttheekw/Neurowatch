@@ -333,7 +333,7 @@ def test_the_recorders_note_says_what_a_saved_picture_shows():
 
 
 def test_the_event_box_is_placed_on_the_picture_as_it_was_saved():
-    from neurowatch.models.event_images import PictureNote, box_on_picture
+    from neurowatch.models.event_images import PictureNote, box_on_picture, parse_note
 
     size = (640, 360)
     bbox = (0.25, 0.25, 0.5, 0.5)
@@ -355,6 +355,9 @@ def test_the_event_box_is_placed_on_the_picture_as_it_was_saved():
     close(box_on_picture(bbox, cropped, size), (0.05 / 0.6, 0.05 / 0.6, 0.5 / 0.6, 0.5 / 0.6))
     # Drawn on the picture already, outside the crop, or no box: none.
     assert box_on_picture(bbox, PictureNote(aspect=16 / 9, boxed=True), size) is None
+    other_moment = parse_note("NeuroWatch event picture; aspect=1.7778; box=elsewhere")
+    assert other_moment is not None and other_moment.box_elsewhere
+    assert box_on_picture(bbox, other_moment, size) is None
     assert box_on_picture((0.0, 0.0, 0.1, 0.1), cropped, size) is None
     assert box_on_picture(None, None, size) is None
     assert box_on_picture(bbox, None, (0, 0)) is None

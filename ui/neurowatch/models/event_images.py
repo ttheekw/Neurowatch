@@ -53,12 +53,14 @@ class PictureNote:
     ``aspect``: the camera picture's shape in it (it sits between black bars
     when not 16:9); ``region``: the part of the camera picture shown when it
     was cropped to the object (normalised ``x, y, width, height``);
-    ``boxed``: the event's box is drawn on it already.
+    ``boxed``: the event's box is drawn on it already; ``box_elsewhere``: that
+    box is of another moment than this picture, so it is not outlined.
     """
 
     aspect: float | None = None
     region: Rect | None = None
     boxed: bool = False
+    box_elsewhere: bool = False
 
 
 def _usable(rect: Rect) -> bool:
@@ -81,6 +83,7 @@ def parse_note(text: str) -> PictureNote | None:
     aspect: float | None = None
     region: Rect | None = None
     boxed = False
+    elsewhere = False
     for part in parts[1:]:
         name, _, value = part.partition("=")
         if name == "aspect":
@@ -100,7 +103,9 @@ def parse_note(text: str) -> PictureNote | None:
                 region = rect if _usable(rect) else None
         elif name == "box" and value == "drawn":
             boxed = True
-    return PictureNote(aspect=aspect, region=region, boxed=boxed)
+        elif name == "box" and value == "elsewhere":
+            elsewhere = True
+    return PictureNote(aspect=aspect, region=region, boxed=boxed, box_elsewhere=elsewhere)
 
 
 def picture_note(data: bytes) -> PictureNote | None:
@@ -131,7 +136,8 @@ def box_on_picture(
     """Where the event's ``bbox`` (normalised to the camera picture) is on
     its saved picture of ``size`` (width, height), normalised to that
     picture; None when there is nothing to outline: no box, a box drawn in
-    the picture already, or one outside a cropped picture.
+    the picture already, one of another moment, or one outside a cropped
+    picture.
 
     Without a note (a picture saved by an older recorder) the camera picture
     is taken to fill the saved one, as before.
@@ -139,7 +145,7 @@ def box_on_picture(
     width, height = size
     if bbox is None or width <= 0 or height <= 0:
         return None
-    if note is not None and note.boxed:
+    if note is not None and (note.boxed or note.box_elsewhere):
         return None
     shape = width / height
     aspect = note.aspect if note is not None and note.aspect else shape

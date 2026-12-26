@@ -22,10 +22,8 @@ const TAIL: &str = "videoconvert ! videoscale name=snapshot_scale ! video/x-raw,
 /// (the shape kept), for an event picture to be drawn on or cropped
 /// ([`crate::events::picture`]).
 const FRAME_TAIL: &str = "videoconvert ! videoscale ! video/x-raw,format=RGB,pixel-aspect-ratio=1/1,width=[16,1920],height=[16,1080] ! appsink name=snapshot_sink max-buffers=1 drop=true sync=false";
-/// A better picture of an event (its highest score) is taken from a keyframe
-/// at most this long before the scored picture…
-const BEST_BEFORE_US: i64 = 1_000_000;
-/// …or this long after it; later, the moment has passed.
+/// A better picture of an event (its highest score) is taken at most this
+/// long after the scored picture; later, the moment has passed.
 const BEST_AFTER_US: i64 = 2_500_000;
 /// A better picture must score at least this much more than the last one.
 const BEST_GAIN: f32 = 0.05;
@@ -88,10 +86,11 @@ impl Decoded {
     /// The event picture to save, and what it shows: a finished JPEG as it
     /// is (its note added), a frame made as `style` says with `rect` (the
     /// object's box on this very picture). A frame that cannot be made so
-    /// is saved whole.
+    /// is saved whole. `box_elsewhere`: the event's box is of another moment.
     pub fn event_picture(
         self,
         rect: Option<[f32; 4]>,
+        box_elsewhere: bool,
         style: crate::events::picture::Style,
     ) -> Result<(Vec<u8>, crate::events::picture::Note), String> {
         use crate::events::picture;
@@ -99,14 +98,18 @@ impl Decoded {
             Self::Jpeg(made) => {
                 let note = picture::Note {
                     aspect: made.aspect,
+                    box_elsewhere,
                     ..picture::Note::default()
                 };
                 Ok((picture::with_note(made.jpeg, &note, MAX_JPEG_BYTES), note))
             }
             Self::Frame(frame) => {
-                picture::render(&frame, rect, style, MAX_JPEG_BYTES).or_else(|_| {
-                    picture::render(&frame, None, picture::Style::default(), MAX_JPEG_BYTES)
-                })
+                picture::render_noting(&frame, rect, box_elsewhere, style, MAX_JPEG_BYTES).or_else(
+                    |_| {
+                        let whole = picture::Style::default();
+                        picture::render_noting(&frame, None, box_elsewhere, whole, MAX_JPEG_BYTES)
+                    },
+                )
             }
         }
     }
@@ -247,10 +250,10 @@ impl SnapshotService {
         }
     }
 
-    /// An event's picture: with `since_us`, of the first keyframe whose
-    /// time is at or after it (µs since the Unix epoch, the picture clock of
-    /// plugin drawings), with that time; it waits a few seconds for one on an
-    /// open stream. Without one in time (or without an open stream, or
+    /// An event's picture: with `since_us`, the first one whose time is at or
+    /// after it (µs since the Unix epoch, the picture clock of plugin
+    /// drawings), with that time, however long ago the camera's last keyframe
+    /// was; it waits a few seconds for it on an open stream. Without one in time (or without an open stream, or
     /// without `since_us`) it gives what [`Self::capture`] gives, with no
     /// time. Decoded to `output`.
     pub async fn capture_event(
@@ -263,9 +266,9 @@ impl SnapshotService {
         self.capture_inner(camera, shared, since_us, output).await
     }
 
-    /// A picture of the first keyframe of an open stream of `camera` whose
-    /// time is from `from_us` to `until_us`, with that time; `Ok(None)` when
-    /// there is none (the stream is not open, or no keyframe came in time).
+    /// The first picture of an open stream of `camera` whose time is from
+    /// `from_us` to `until_us`, with that time; `Ok(None)` when there is none
+    /// (the stream is not open, or no such picture came in time).
     /// Never opens a connection, never another picture: the better picture
     /// of an event, near its best-scored moment.
     pub async fn capture_between(
@@ -291,19 +294,13 @@ impl SnapshotService {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let wait = Duration::from_micros(wait as u64).min(KEYFRAME_WAIT);
-            let Some((caps, buffer, time_us)) = streams.keyframe_since(&camera, from_us, wait)
-            else {
+            let Some(found) = streams.pictures_to(&camera, from_us, wait) else {
                 return Ok(None);
             };
-            if time_us > until_us {
+            if found.time_us > until_us {
                 return Ok(None);
             }
-            let picked = Keyframe {
-                caps,
-                buffer,
-                seen: Instant::now(),
-            };
-            decode_keyframe(&picked, output).map(|decoded| Some((decoded, time_us)))
+            decode_last(&found, output).map(|decoded| Some((decoded, found.time_us)))
         })
         .await
         .map_err(|_| "Snapshot worker stopped".to_owned())?
@@ -326,16 +323,26 @@ impl SnapshotService {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             if let Some(min_us) = since_us.filter(|_| shared) {
-                if let Some((caps, buffer, time_us)) =
-                    streams.keyframe_since(&camera, min_us, KEYFRAME_WAIT)
-                {
-                    let picked = Keyframe {
-                        caps,
-                        buffer,
-                        seen: Instant::now(),
-                    };
-                    if let Ok(picture) = decode_keyframe(&picked, output) {
-                        return Ok((picture, Some(time_us)));
+                if let Some(found) = streams.pictures_to(&camera, min_us, KEYFRAME_WAIT) {
+                    match decode_last(&found, output) {
+                        Ok(picture) => return Ok((picture, Some(found.time_us))),
+                        Err(error) => tracing::debug!(
+                            cam_id = %camera.id, pictures = found.buffers.len(), %error,
+                            "Event picture: its moment could not be decoded"
+                        ),
+                    }
+                    // The next keyframe is a later moment, but a known one.
+                    if let Some((caps, buffer, time_us)) =
+                        streams.keyframe_since(&camera, min_us, KEYFRAME_WAIT)
+                    {
+                        let picked = Keyframe {
+                            caps,
+                            buffer,
+                            seen: Instant::now(),
+                        };
+                        if let Ok(picture) = decode_keyframe(&picked, output) {
+                            return Ok((picture, Some(time_us)));
+                        }
                     }
                 }
             }
@@ -438,8 +445,22 @@ impl KeyframeSink for KeyframeFanout {
 }
 
 fn decode_keyframe(frame: &Keyframe, output: Output) -> Result<Decoded, String> {
+    decode_last_of(&frame.caps, std::slice::from_ref(&frame.buffer), output)
+}
+
+/// The last of `pictures`: the others are decoded only for it.
+fn decode_last(pictures: &crate::streams::PicturesTo, output: Output) -> Result<Decoded, String> {
+    decode_last_of(&pictures.caps, &pictures.buffers, output)
+}
+
+fn decode_last_of(
+    caps: &gstreamer::Caps,
+    buffers: &[gstreamer::Buffer],
+    output: Output,
+) -> Result<Decoded, String> {
     let pipeline = crate::pipeline::builder::build(&format!(
-        "appsrc name=snapshot_source format=time ! decodebin ! {}",
+        "appsrc name=snapshot_source format=time ! decodebin \
+         ! identity name=snapshot_gate silent=true ! {}",
         output.tail()
     ))
     .map_err(|_| "Snapshot decoder unavailable".to_owned())?;
@@ -449,13 +470,46 @@ fn decode_keyframe(frame: &Keyframe, output: Output) -> Result<Decoded, String> 
         .ok_or("Snapshot source missing")?
         .downcast::<gstreamer_app::AppSrc>()
         .map_err(|_| "Invalid snapshot source")?;
-    source.set_caps(Some(&frame.caps));
-    let mut buffer = frame.buffer.copy();
-    buffer.make_mut().set_pts(gstreamer::ClockTime::ZERO);
-    buffer.make_mut().set_dts(gstreamer::ClockTime::ZERO);
-    source
-        .push_buffer(buffer)
-        .map_err(|_| "Snapshot input failed")?;
+    source.set_caps(Some(caps));
+    // From zero on, a camera's timestamps being whatever they are; without
+    // them, in order.
+    let first = buffers.first().and_then(|buffer| buffer.pts());
+    let time_of = |at: usize, buffer: &gstreamer::Buffer| match (first, buffer.pts()) {
+        (Some(first), Some(pts)) => pts.saturating_sub(first),
+        _ => gstreamer::ClockTime::from_mseconds(40 * at as u64),
+    };
+    let last = buffers
+        .last()
+        .map(|buffer| time_of(buffers.len() - 1, buffer))
+        .ok_or("Snapshot picture missing")?;
+    if buffers.len() > 1 {
+        // Pictures before the last go no further than the decoder.
+        let from = last.saturating_sub(gstreamer::ClockTime::from_mseconds(1));
+        pipeline
+            .by_name("snapshot_gate")
+            .and_then(|gate| gate.static_pad("sink"))
+            .ok_or("Snapshot output missing")?
+            .add_probe(gstreamer::PadProbeType::BUFFER, move |_, info| {
+                match info.buffer().and_then(|buffer| buffer.pts()) {
+                    Some(pts) if pts < from => gstreamer::PadProbeReturn::Drop,
+                    _ => gstreamer::PadProbeReturn::Ok,
+                }
+            });
+    }
+    for (at, buffer) in buffers.iter().enumerate() {
+        // The media itself is shared, not copied.
+        let mut buffer = buffer.copy();
+        let time = time_of(at, &buffer);
+        let buffer_mut = buffer.make_mut();
+        buffer_mut.set_pts(time);
+        buffer_mut.set_dts(gstreamer::ClockTime::NONE);
+        if at == 0 {
+            buffer_mut.set_dts(gstreamer::ClockTime::ZERO);
+        }
+        source
+            .push_buffer(buffer)
+            .map_err(|_| "Snapshot input failed")?;
+    }
     source
         .end_of_stream()
         .map_err(|_| "Snapshot input failed")?;
@@ -849,7 +903,16 @@ impl Makers {
         }
     }
 
-    /// The picture of a new event. A plugin's event: the first keyframe at
+    /// Whether the box `event` started with is of another moment than its
+    /// picture of `picture_us` (`None`: not known), which then has none.
+    fn box_elsewhere(event: &nw_core::event::EventRecord, picture_us: Option<i64>) -> bool {
+        let start_us = event.start_ms.saturating_mul(1000);
+        picture_us.is_none_or(|picture| {
+            picture.abs_diff(start_us) > crate::plugin_host::event_box::TOLERANCE_US as u64
+        })
+    }
+
+    /// The picture of a new event. A plugin's event: the first picture at
     /// or after its start, and its box the drawing of that picture.
     async fn first(
         self,
@@ -871,22 +934,7 @@ impl Makers {
         else {
             return nothing;
         };
-        // A finished JPEG is saved at once (a plugin's box is matched after).
-        let (decoded, early) = match decoded {
-            Decoded::Jpeg(_) => {
-                let Ok((jpeg, _)) = decoded.event_picture(None, self.style) else {
-                    return nothing;
-                };
-                (None, Some(jpeg))
-            }
-            frame => (Some(frame), None),
-        };
         let relative = crate::events::picture_name(id, event.start_ms);
-        if let Some(jpeg) = early {
-            if !Self::save(&relative, jpeg).await {
-                return nothing;
-            }
-        }
         let rect = match (picture_us, from_plugin) {
             (Some(picture_us), true) => {
                 let reference = self.hub.open_event(id).and_then(|open| open.bbox);
@@ -894,18 +942,17 @@ impl Makers {
             }
             _ => None,
         };
-        if let Some(frame) = decoded {
-            let made = tokio::task::spawn_blocking({
-                let style = self.style;
-                move || frame.event_picture(rect, style)
-            })
-            .await;
-            let Ok(Ok((jpeg, _))) = made else {
-                return nothing;
-            };
-            if !Self::save(&relative, jpeg).await {
-                return nothing;
-            }
+        let elsewhere = rect.is_none() && Self::box_elsewhere(&event, picture_us);
+        let made = tokio::task::spawn_blocking({
+            let style = self.style;
+            move || decoded.event_picture(rect, elsewhere, style)
+        })
+        .await;
+        let Ok(Ok((jpeg, _))) = made else {
+            return nothing;
+        };
+        if !Self::save(&relative, jpeg).await {
+            return nothing;
         }
         self.attach(id, relative, rect).await;
         Made {
@@ -914,8 +961,8 @@ impl Makers {
         }
     }
 
-    /// A better picture of an event that has one: the keyframe nearest its
-    /// best-scored moment, `best`. Kept only when it has the event's box, or
+    /// A better picture of an event that has one: the one of its best-scored
+    /// moment, `best`. Kept only when it has the event's box, or
     /// when the picture it replaces had none either.
     async fn better(
         self,
@@ -933,12 +980,7 @@ impl Makers {
         };
         let taken = self
             .pictures
-            .capture_between(
-                camera,
-                best.time_us - BEST_BEFORE_US,
-                best.time_us + BEST_AFTER_US,
-                output,
-            )
+            .capture_between(camera, best.time_us, best.time_us + BEST_AFTER_US, output)
             .await;
         let Ok(Some((decoded, picture_us))) = taken else {
             return nothing;
@@ -950,9 +992,10 @@ impl Makers {
         if rect.is_none() && followed.boxed {
             return nothing;
         }
+        let elsewhere = rect.is_none() && Self::box_elsewhere(&event, Some(picture_us));
         let made = tokio::task::spawn_blocking({
             let style = self.style;
-            move || decoded.event_picture(rect, style)
+            move || decoded.event_picture(rect, elsewhere, style)
         })
         .await;
         let Ok(Ok((jpeg, _))) = made else {
@@ -1228,6 +1271,7 @@ mod tests {
         let (jpeg, note) = Decoded::Jpeg(picture)
             .event_picture(
                 Some([0.1, 0.1, 0.2, 0.2]),
+                false,
                 crate::events::picture::Style::default(),
             )
             .unwrap();
@@ -1402,6 +1446,109 @@ mod tests {
             .unwrap();
         streams.shutdown();
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// A camera that sends a keyframe only every ten seconds or more: an
+    /// event's picture is still the one of its moment, at once, not the last
+    /// keyframe's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_events_picture_is_of_its_moment_between_far_keyframes() {
+        use crate::streams::{Delivery, StreamHubs, SubscriberPolicy};
+        gstreamer::init().unwrap();
+        if gstreamer::ElementFactory::find("x264enc").is_none() {
+            eprintln!("skipping: x264enc is not installed");
+            return;
+        }
+        let fixture = crate::streams::testing::CameraFile::one_keyframe(500);
+        let camera = fixture.camera.clone();
+        let streams = Arc::new(StreamHubs::default());
+        let service = SnapshotService::new(Arc::clone(&streams));
+        let open = streams
+            .subscribe(&camera, SubscriberPolicy::recorder(), None)
+            .unwrap();
+        // The times of the camera's pictures, from its first (only) keyframe.
+        let times = tokio::task::spawn_blocking(move || {
+            let mut times = Vec::new();
+            while times.len() < 80 {
+                match open.recv(Duration::from_secs(5)) {
+                    Some(Delivery::Unit { unit, .. }) => {
+                        times.push(crate::streams::unit_time_us(&unit));
+                    }
+                    _ => panic!("the camera stopped"),
+                }
+            }
+            (open, times)
+        });
+        let (_open, times) = times.await.unwrap();
+        for at in [30usize, 65] {
+            let asked = Instant::now();
+            // An event's start is in whole ms.
+            let since = times[at] / 1000 * 1000;
+            // From the shared connection, as an RTSP camera is.
+            let (decoded, time_us) = service
+                .capture_inner(camera.clone(), true, Some(since), Output::Frame)
+                .await
+                .unwrap();
+            assert_eq!(time_us, Some(times[at]), "its own picture");
+            assert!(asked.elapsed() < Duration::from_secs(3), "no waiting");
+            let Decoded::Frame(picture) = decoded else {
+                panic!("a frame was asked for");
+            };
+            // The ball is where it is on that picture.
+            let raw = |frame: usize| {
+                let pipeline = crate::pipeline::builder::build(&format!(
+                    "videotestsrc num-buffers={} pattern=ball \
+                     ! video/x-raw,format=I420,width=320,height=240,framerate=25/1 \
+                     ! identity name=last ! {FRAME_TAIL}",
+                    frame + 1
+                ))
+                .unwrap();
+                let seen = AtomicUsize::new(0);
+                pipeline
+                    .by_name("last")
+                    .unwrap()
+                    .static_pad("sink")
+                    .unwrap()
+                    .add_probe(gstreamer::PadProbeType::BUFFER, move |_, _| {
+                        if seen.fetch_add(1, Ordering::SeqCst) < frame {
+                            gstreamer::PadProbeReturn::Drop
+                        } else {
+                            gstreamer::PadProbeReturn::Ok
+                        }
+                    });
+                take_frame(&pipeline).unwrap()
+            };
+            let off = |other: &image::RgbImage| -> f64 {
+                let sum: u64 = picture
+                    .as_raw()
+                    .iter()
+                    .zip(other.as_raw())
+                    .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                    .sum();
+                sum as f64 / picture.as_raw().len() as f64
+            };
+            let (own, keyframe) = (off(&raw(at)), off(&raw(0)));
+            assert!(
+                own * 3.0 < keyframe,
+                "off by {own}, the keyframe {keyframe}"
+            );
+        }
+        streams.shutdown();
+    }
+
+    /// The event's own box is of its first moment: never on a picture of
+    /// another one, or of one not known.
+    #[test]
+    fn an_events_box_belongs_to_pictures_of_its_moment() {
+        let event: nw_core::event::EventRecord = serde_json::from_value(serde_json::json!({
+            "id": 1, "camera_id": "c", "kind": "object", "source": "plugin",
+            "start_ms": 10_000, "end_ms": null
+        }))
+        .unwrap();
+        assert!(!Makers::box_elsewhere(&event, Some(10_000_400)));
+        assert!(Makers::box_elsewhere(&event, Some(12_000_000)));
+        assert!(Makers::box_elsewhere(&event, Some(4_000_000)));
+        assert!(Makers::box_elsewhere(&event, None));
     }
 
     #[test]
@@ -2277,6 +2424,12 @@ mod tests {
                 event.thumbnail,
                 Some(crate::events::picture_name(id, event.start_ms))
             );
+            // A cached picture is of another moment than the box.
+            let path = data
+                .join("neurowatch/events")
+                .join(event.thumbnail.unwrap());
+            let note = crate::events::picture::note_of(&std::fs::read(path).unwrap()).unwrap();
+            assert!(note.box_elsewhere && !note.boxed);
         }
         shutdown.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), task)
