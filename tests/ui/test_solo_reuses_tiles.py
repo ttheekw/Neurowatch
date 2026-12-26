@@ -1,4 +1,4 @@
-"""One camera alone uses the wall's own tiles: rebuilding 64 of them stopped the window for half a second."""
+"""One camera alone uses the wall's own tiles: rebuilding 64 stopped the window."""
 
 from __future__ import annotations
 

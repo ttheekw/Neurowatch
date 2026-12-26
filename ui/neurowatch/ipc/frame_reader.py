@@ -311,8 +311,9 @@ class FrameReaderThread(Worker):
         self.set_max_emit_fps(max_emit_fps)
 
     # How often (seconds) to check whether the SHM file has been replaced
-    # by the backend restarting a pipeline.
-    _INODE_CHECK_INTERVAL = 2.0
+    # by the backend restarting a pipeline: a camera made full screen shows
+    # its old picture until this notices. One os.stat (about 2 us).
+    _INODE_CHECK_INTERVAL = 0.1
 
     def run(self) -> None:
         shm_path = (
