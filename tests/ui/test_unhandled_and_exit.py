@@ -117,6 +117,8 @@ def test_the_window_shuts_the_plugins_page_down_when_it_closes(monkeypatch) -> N
         _windows_save_pending=False,
         findChildren=lambda _kind: [],
         _shutdown_callbacks=[],
+        _camera_moves=SimpleNamespace(shutdown=lambda: None),
+        _reload_worker=None,
         _poll_worker=idle,
         _event_feed=idle,
         _alert_feed=idle,

@@ -19,12 +19,18 @@
 //!
 //! [`run`] reads the neighbour table every minute (a file read, no traffic)
 //! and asks ONVIF every 10 minutes, or at once when the address or MAC changed.
+//!
+//! What it learns about a camera that is streaming is saved with the camera
+//! (`CameraConfig::hardware`), so the camera can be found again by it after
+//! its IP address changed, also across a restart (`crate::camera_recovery`).
+//! Only then: what answers at the address of an offline camera may be
+//! another device that took its address.
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nw_core::camera::CameraConfig;
+use nw_core::camera::{CameraConfig, HardwareIdentity};
 use serde::Serialize;
 use tokio::sync::RwLock;
 
@@ -56,6 +62,93 @@ impl CameraHardware {
     }
 }
 
+impl From<&CameraHardware> for HardwareIdentity {
+    fn from(hardware: &CameraHardware) -> Self {
+        Self {
+            mac: hardware.mac.clone(),
+            serial: hardware.serial.clone(),
+            manufacturer: hardware.manufacturer.clone(),
+            model: hardware.model.clone(),
+        }
+    }
+}
+
+/// The identity to save for a camera that is streaming, given what is saved
+/// and what was just learned; None when nothing needs saving. A learned MAC
+/// or serial that differs from the saved one means another camera now
+/// stands in the slot: what was learned replaces the old identity entirely,
+/// so it never mixes two cameras' details. Otherwise the learned details
+/// fill in and update the saved ones.
+pub fn merged_identity(
+    saved: Option<&HardwareIdentity>,
+    learned: &CameraHardware,
+) -> Option<HardwareIdentity> {
+    if learned.is_empty() {
+        return None;
+    }
+    let learned = HardwareIdentity::from(learned);
+    let Some(saved) = saved else {
+        return Some(learned);
+    };
+    let differs =
+        |a: &Option<String>, b: &Option<String>| matches!((a, b), (Some(a), Some(b)) if a != b);
+    if differs(&saved.mac, &learned.mac) || differs(&saved.serial, &learned.serial) {
+        return Some(learned);
+    }
+    let merged = HardwareIdentity {
+        mac: learned.mac.or_else(|| saved.mac.clone()),
+        serial: learned.serial.or_else(|| saved.serial.clone()),
+        manufacturer: learned.manufacturer.or_else(|| saved.manufacturer.clone()),
+        model: learned.model.or_else(|| saved.model.clone()),
+    };
+    (merged != *saved).then_some(merged)
+}
+
+/// The other configured camera whose saved hardware was found at `camera`'s
+/// address, while `camera`'s own saved hardware differs: two cameras
+/// exchanged addresses (a router giving them out again), so this one now
+/// shows and records the other's picture. None for cameras on the same host
+/// (the channels of one recorder share their hardware).
+fn exchanged_with<'a>(
+    cameras: &'a [CameraConfig],
+    camera: &CameraConfig,
+    learned: &CameraHardware,
+) -> Option<&'a CameraConfig> {
+    use crate::camera_recovery::Identity;
+    let found = Identity::of(&HardwareIdentity::from(learned))?;
+    let own = Identity::of(camera.hardware.as_ref()?)?;
+    if same_hardware(&own, &found) != Some(false) {
+        return None;
+    }
+    let host = url_host(&camera.url);
+    cameras.iter().find(|other| {
+        other.id != camera.id
+            && url_host(&other.url) != host
+            && other
+                .hardware
+                .as_ref()
+                .and_then(Identity::of)
+                .is_some_and(|saved| same_hardware(&saved, &found) == Some(true))
+    })
+}
+
+/// Whether two identities are one device; None when they share nothing to
+/// compare. One that disagrees decides.
+fn same_hardware(
+    a: &crate::camera_recovery::Identity,
+    b: &crate::camera_recovery::Identity,
+) -> Option<bool> {
+    let agree = |a: &Option<String>, b: &Option<String>| match (a, b) {
+        (Some(a), Some(b)) => Some(a == b),
+        _ => None,
+    };
+    match (agree(&a.mac, &b.mac), agree(&a.serial, &b.serial)) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (None, None) => None,
+        _ => Some(true),
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct Learned {
     host: String,
@@ -79,6 +172,9 @@ impl Learned {
 #[derive(Default)]
 pub struct CameraIdentities {
     known: Mutex<HashMap<String, Learned>>,
+    /// Cameras showing another configured camera's picture (its id), told
+    /// once ([`exchanged_with`]).
+    exchanged: Mutex<HashMap<String, String>>,
 }
 
 impl CameraIdentities {
@@ -86,6 +182,40 @@ impl CameraIdentities {
     pub fn get(&self, camera_id: &str) -> Option<CameraHardware> {
         let known = self.known.lock().ok()?;
         Some(known.get(camera_id)?.hardware()).filter(|hardware| !hardware.is_empty())
+    }
+
+    /// [`Self::get`], with the host it was learned at.
+    fn learned_at(&self, camera_id: &str) -> Option<(String, CameraHardware)> {
+        let known = self.known.lock().ok()?;
+        let learned = known.get(camera_id)?;
+        Some((learned.host.clone(), learned.hardware())).filter(|(_, hw)| !hw.is_empty())
+    }
+
+    /// Whether the camera's address now belongs to another configured camera.
+    pub fn is_exchanged(&self, camera_id: &str) -> bool {
+        self.lock_exchanged().contains_key(camera_id)
+    }
+
+    fn lock_exchanged(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+        self.exchanged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub fn mark_exchanged(&self, camera_id: &str, other: &str) {
+        self.lock_exchanged()
+            .insert(camera_id.to_owned(), other.to_owned());
+    }
+
+    #[cfg(test)]
+    pub fn set_at(&self, camera_id: &str, host: &str, hardware: CameraHardware) {
+        self.set(camera_id, hardware);
+        if let Ok(mut known) = self.known.lock() {
+            if let Some(learned) = known.get_mut(camera_id) {
+                learned.host = host.to_owned();
+            }
+        }
     }
 
     #[cfg(test)]
@@ -135,22 +265,84 @@ pub fn normalize_mac(text: &str) -> Option<String> {
 
 /// The MAC of `ip` in a Linux `/proc/net/arp`, if complete.
 pub fn arp_lookup(table: &str, ip: Ipv4Addr) -> Option<String> {
+    arp_entries(table)
+        .into_iter()
+        .find_map(|(address, mac)| (address == ip).then_some(mac))
+}
+
+/// Every complete entry of a Linux `/proc/net/arp`: address and MAC.
+pub fn arp_entries(table: &str) -> Vec<(Ipv4Addr, String)> {
     const COMPLETE: u32 = 0x2;
-    table.lines().skip(1).find_map(|line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let [address, _kind, flags, mac, ..] = fields.as_slice() else {
-            return None;
-        };
-        let flags = u32::from_str_radix(flags.trim_start_matches("0x"), 16).ok()?;
-        (address.parse::<Ipv4Addr>().ok()? == ip && flags & COMPLETE != 0)
-            .then(|| normalize_mac(mac))
-            .flatten()
-    })
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [address, _kind, flags, mac, ..] = fields.as_slice() else {
+                return None;
+            };
+            let flags = u32::from_str_radix(flags.trim_start_matches("0x"), 16).ok()?;
+            if flags & COMPLETE == 0 {
+                return None;
+            }
+            Some((address.parse::<Ipv4Addr>().ok()?, normalize_mac(mac)?))
+        })
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn neighbour_mac(ip: Ipv4Addr) -> Option<String> {
     arp_lookup(&std::fs::read_to_string("/proc/net/arp").ok()?, ip)
+}
+
+/// Every neighbour this computer knows the MAC of (a file read, no traffic).
+#[cfg(target_os = "linux")]
+pub(crate) fn neighbours() -> Vec<(Ipv4Addr, String)> {
+    std::fs::read_to_string("/proc/net/arp")
+        .map(|table| arp_entries(&table))
+        .unwrap_or_default()
+}
+
+/// Every neighbour this computer knows the MAC of (no traffic).
+#[cfg(windows)]
+pub(crate) fn neighbours() -> Vec<(Ipv4Addr, String)> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIpNetTable2, MIB_IPNET_TABLE2,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+    let mut table: *mut MIB_IPNET_TABLE2 = std::ptr::null_mut();
+    // SAFETY: GetIpNetTable2 allocates the table, freed below with FreeMibTable.
+    if unsafe { GetIpNetTable2(AF_INET, &mut table) } != 0 || table.is_null() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    // SAFETY: the table holds NumEntries rows, valid until FreeMibTable.
+    unsafe {
+        let rows =
+            std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        for row in rows {
+            let address = Ipv4Addr::from(u32::from_be(row.Address.Ipv4.sin_addr.S_un.S_addr));
+            // As `neighbour_mac`: probe, delay, stale, reachable, permanent.
+            if row.PhysicalAddressLength == 6 && row.State >= 2 {
+                let mac = &row.PhysicalAddress[..6];
+                if let Some(mac) = normalize_mac(
+                    &mac.iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<Vec<_>>()
+                        .join(":"),
+                ) {
+                    found.push((address, mac));
+                }
+            }
+        }
+        FreeMibTable(table as *const _);
+    }
+    found
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+pub(crate) fn neighbours() -> Vec<(Ipv4Addr, String)> {
+    Vec::new()
 }
 
 #[cfg(windows)]
@@ -256,7 +448,10 @@ pub fn parse_interface_mac(reply: &str) -> Option<String> {
         .find_map(|mac| normalize_mac(mac))
 }
 
-async fn ask_onvif(device_url: &str, credentials: Option<&Credentials>) -> Option<CameraHardware> {
+pub(crate) async fn ask_onvif(
+    device_url: &str,
+    credentials: Option<&Credentials>,
+) -> Option<CameraHardware> {
     let mut client = SoapClient::new().ok()?;
     client.sync_clock(device_url).await;
     let info = tokio::time::timeout(
@@ -311,11 +506,111 @@ pub async fn run(
         if let Ok(mut known) = identities.known.lock() {
             known.retain(|id, _| targets.iter().any(|camera| &camera.id == id));
         }
+        save_learned(&state, &identities).await;
         tokio::select! {
             _ = shutdown.recv() => return,
             _ = tokio::time::sleep(CHECK_EVERY) => {}
         }
     }
+}
+
+/// Save the hardware learned for cameras streaming now, when it adds to or
+/// changes what is saved with them (one write for all; none when nothing
+/// changed). Cameras that exchanged addresses keep what is saved: replacing
+/// it would tie each name to the other's camera for good. They are told as an
+/// event instead, once each.
+pub(crate) async fn save_learned(state: &Arc<RwLock<AppState>>, identities: &CameraIdentities) {
+    let mut updates: Vec<(String, String, HardwareIdentity)> = Vec::new();
+    let mut told: Vec<(String, String)> = Vec::new();
+    let events = {
+        let st = state.read().await;
+        let states = st.supervisor_states();
+        let mut exchanged = identities.lock_exchanged();
+        exchanged.retain(|id, _| st.config.cameras.iter().any(|camera| &camera.id == id));
+        for camera in st.config.cameras.iter().filter(|camera| {
+            states
+                .get(&camera.id)
+                .is_some_and(|state| crate::camera_recovery::is_online(state))
+        }) {
+            let Some((host, learned)) = identities.learned_at(&camera.id) else {
+                continue;
+            };
+            if url_host(&camera.url).as_deref() != Some(host.as_str()) {
+                continue;
+            }
+            if let Some(other) = exchanged_with(&st.config.cameras, camera, &learned) {
+                if exchanged
+                    .insert(camera.id.clone(), other.id.clone())
+                    .as_ref()
+                    != Some(&other.id)
+                {
+                    told.push((camera.id.clone(), exchanged_text(camera, other, &host)));
+                }
+                continue;
+            }
+            exchanged.remove(&camera.id);
+            if let Some(merged) = merged_identity(camera.hardware.as_ref(), &learned) {
+                updates.push((camera.id.clone(), host, merged));
+            }
+        }
+        Arc::clone(&st.events)
+    };
+    for (camera_id, detail) in told {
+        tracing::warn!(cam_id = %camera_id, "Camera shows another configured camera's picture");
+        events.instant(
+            crate::events::NewEvent::new(
+                Some(camera_id),
+                nw_core::event::EventKind::CameraMoved,
+                nw_core::event::EventSource::System,
+            )
+            .detail(detail),
+            crate::events::now_ms(),
+        );
+    }
+    if updates.is_empty() {
+        return;
+    }
+    let mut st = state.write().await;
+    let mut changed = false;
+    for (id, host, identity) in updates {
+        // Still the same camera at the same address.
+        let Some(camera) = st.config.cameras.iter_mut().find(|camera| {
+            camera.id == id && url_host(&camera.url).as_deref() == Some(host.as_str())
+        }) else {
+            continue;
+        };
+        if camera.hardware.as_ref() != Some(&identity) {
+            tracing::info!(
+                camera = %id,
+                mac = identity.mac.as_deref().unwrap_or("-"),
+                serial_known = identity.serial.is_some(),
+                "Camera hardware identity saved"
+            );
+            camera.hardware = Some(identity);
+            changed = true;
+        }
+    }
+    if changed {
+        if let Err(error) = st.save_config() {
+            tracing::warn!(%error, "Could not save the cameras' hardware identity");
+        }
+    }
+}
+
+fn exchanged_text(camera: &CameraConfig, other: &CameraConfig, host: &str) -> String {
+    let name = |camera: &CameraConfig| {
+        if camera.name.trim().is_empty() {
+            camera.id.clone()
+        } else {
+            camera.name.clone()
+        }
+    };
+    format!(
+        "'{0}' now shows the camera saved as '{1}': the cameras changed addresses, and {host} \
+         belongs to '{1}'. Correct the addresses, or rename '{0}' to keep it as it is",
+        name(camera),
+        name(other)
+    )
 }
 
 async fn refresh(identities: &CameraIdentities, camera: &Target) {
@@ -361,6 +656,43 @@ async fn refresh(identities: &CameraIdentities, camera: &Target) {
 mod tests {
     use super::*;
 
+    const MAC_A: &str = "bc:ba:c2:01:02:03";
+    const MAC_B: &str = "bc:ba:c2:09:09:09";
+
+    fn slot(id: &str, host: &str, mac: &str) -> CameraConfig {
+        let mut camera = CameraConfig::new(id, format!("rtsp://{host}/live"));
+        camera.id = id.into();
+        camera.hardware = Some(HardwareIdentity {
+            mac: Some(mac.into()),
+            ..HardwareIdentity::default()
+        });
+        camera
+    }
+
+    fn seen(mac: &str) -> CameraHardware {
+        CameraHardware {
+            mac: Some(mac.into()),
+            ..CameraHardware::default()
+        }
+    }
+
+    #[test]
+    fn a_camera_showing_another_saved_camera_is_recognised() {
+        let cameras = vec![slot("a", "10.0.0.1", MAC_A), slot("b", "10.0.0.2", MAC_B)];
+        let other = exchanged_with(&cameras, &cameras[0], &seen(MAC_B)).unwrap();
+        assert_eq!(other.id, "b");
+        // Its own device, or one no camera is saved for (a replacement).
+        assert!(exchanged_with(&cameras, &cameras[0], &seen(MAC_A)).is_none());
+        assert!(exchanged_with(&cameras, &cameras[0], &seen("bc:ba:c2:07:07:07")).is_none());
+        // Nothing saved yet: nothing was exchanged.
+        let mut fresh = cameras.clone();
+        fresh[0].hardware = None;
+        assert!(exchanged_with(&fresh, &fresh[0], &seen(MAC_B)).is_none());
+        // Two channels of one recorder share its hardware.
+        let channels = vec![slot("a", "10.0.0.1", MAC_A), slot("b", "10.0.0.1", MAC_B)];
+        assert!(exchanged_with(&channels, &channels[0], &seen(MAC_B)).is_none());
+    }
+
     #[test]
     fn macs_are_written_one_way_and_unusable_ones_are_refused() {
         assert_eq!(
@@ -398,6 +730,147 @@ mod tests {
             None,
             "off the segment"
         );
+    }
+
+    #[test]
+    fn the_whole_neighbour_table_gives_every_complete_entry() {
+        let table = "IP address       HW type     Flags       HW address            Mask     Device\n\
+                     192.168.1.64     0x1         0x2         BC:BA:C2:01:02:03     *        eth0\n\
+                     192.168.1.65     0x1         0x0         00:00:00:00:00:00     *        eth0\n\
+                     192.168.1.66     0x1         0x6         bc:ba:c2:01:02:04     *        eth0\n\
+                     not-an-ip        0x1         0x2         bc:ba:c2:01:02:05     *        eth0\n\
+                     192.168.1.67     0x1         0x2         ff:ff:ff:ff:ff:ff     *        eth0\n";
+        assert_eq!(
+            arp_entries(table),
+            vec![
+                (
+                    Ipv4Addr::new(192, 168, 1, 64),
+                    "bc:ba:c2:01:02:03".to_owned()
+                ),
+                (
+                    Ipv4Addr::new(192, 168, 1, 66),
+                    "bc:ba:c2:01:02:04".to_owned()
+                ),
+            ]
+        );
+        assert!(arp_entries("").is_empty());
+    }
+
+    fn hardware(mac: Option<&str>, serial: Option<&str>) -> CameraHardware {
+        CameraHardware {
+            mac: mac.map(str::to_owned),
+            serial: serial.map(str::to_owned),
+            ..CameraHardware::default()
+        }
+    }
+
+    #[test]
+    fn learned_hardware_fills_in_the_saved_identity_and_replaces_another_cameras() {
+        // Nothing saved: what was learned.
+        let first = merged_identity(None, &hardware(Some("aa:aa:aa:aa:aa:a0"), None)).unwrap();
+        assert_eq!(first.mac.as_deref(), Some("aa:aa:aa:aa:aa:a0"));
+        // Nothing learned that identifies: nothing to save.
+        let model_only = CameraHardware {
+            model: Some("C1".into()),
+            ..CameraHardware::default()
+        };
+        assert_eq!(merged_identity(None, &model_only), None);
+        // The same again: nothing to save (no needless writes).
+        assert_eq!(
+            merged_identity(Some(&first), &hardware(Some("aa:aa:aa:aa:aa:a0"), None)),
+            None
+        );
+        // A serial learned later fills in, keeping the saved MAC.
+        let both = merged_identity(Some(&first), &hardware(None, Some("SN-1"))).unwrap();
+        assert_eq!(both.mac.as_deref(), Some("aa:aa:aa:aa:aa:a0"));
+        assert_eq!(both.serial.as_deref(), Some("SN-1"));
+        // Only the neighbour table's MAC now: the saved serial stays.
+        assert_eq!(
+            merged_identity(Some(&both), &hardware(Some("aa:aa:aa:aa:aa:a0"), None)),
+            None
+        );
+        // Another camera in the slot: its identity alone, never mixed.
+        let other =
+            merged_identity(Some(&both), &hardware(Some("bb:bb:bb:bb:bb:b0"), None)).unwrap();
+        assert_eq!(other.mac.as_deref(), Some("bb:bb:bb:bb:bb:b0"));
+        assert_eq!(other.serial, None);
+        let renamed = merged_identity(Some(&both), &hardware(None, Some("SN-2"))).unwrap();
+        assert_eq!(
+            (renamed.mac, renamed.serial.as_deref()),
+            (None, Some("SN-2"))
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_streaming_cameras_learned_identity_is_saved() {
+        let mut config = crate::config::AppConfig::default();
+        for (id, host) in [
+            ("live", "10.0.0.5"),
+            ("down", "10.0.0.6"),
+            ("moved", "10.0.0.7"),
+        ] {
+            let mut camera = CameraConfig::new(id, format!("rtsp://{host}/live"));
+            camera.id = id.into();
+            config.cameras.push(camera);
+        }
+        let dir = std::env::temp_dir().join(format!("nw-ident-save-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("config.json");
+        let state = Arc::new(RwLock::new(AppState::with_database(
+            config,
+            path.clone(),
+            crate::pipeline::hwaccel::HwAccelKind::Software,
+            crate::db::connection::open_in_memory().unwrap(),
+        )));
+        {
+            let mut st = state.write().await;
+            st.pretend_camera_state("live", "streaming");
+            st.pretend_camera_state("down", "offline");
+            st.pretend_camera_state("moved", "recording_ready");
+        }
+        let identities = CameraIdentities::default();
+        if let Ok(mut known) = identities.known.lock() {
+            for (id, host) in [
+                ("live", "10.0.0.5"),
+                ("down", "10.0.0.6"),
+                ("moved", "10.0.0.99"),
+            ] {
+                known.insert(
+                    id.into(),
+                    Learned {
+                        host: host.into(),
+                        arp_mac: Some("bc:ba:c2:01:02:03".into()),
+                        ..Learned::default()
+                    },
+                );
+            }
+        }
+        save_learned(&state, &identities).await;
+        let saved: crate::config::AppConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let hardware_of = |id: &str| {
+            saved
+                .cameras
+                .iter()
+                .find(|camera| camera.id == id)
+                .and_then(|camera| camera.hardware.clone())
+        };
+        assert_eq!(
+            hardware_of("live").and_then(|h| h.mac).as_deref(),
+            Some("bc:ba:c2:01:02:03")
+        );
+        assert_eq!(
+            hardware_of("down"),
+            None,
+            "an offline camera's address may be another device's"
+        );
+        assert_eq!(hardware_of("moved"), None, "learned at another address");
+        // Saved once: the same again writes nothing.
+        let st = state.read().await;
+        assert!(st.config.cameras[0].hardware.is_some());
+        drop(st);
+        save_learned(&state, &identities).await;
+        assert!(!path.exists(), "unchanged: not written again");
     }
 
     #[test]

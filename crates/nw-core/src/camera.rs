@@ -71,6 +71,40 @@ pub struct CameraConfig {
     /// Absent in configs written before it existed: nothing pinned, checked.
     #[serde(default, skip_serializing_if = "CameraTls::is_default")]
     pub tls: CameraTls,
+    /// The physical camera behind this slot (MAC, serial number, maker,
+    /// model), learned while it streamed or reported by the network search
+    /// it was added from. Lets the recorder find the camera again after its
+    /// IP address changed ([`crate::camera_move`]). Absent until something
+    /// identifies the camera.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<HardwareIdentity>,
+    /// Follow the camera to its new IP address without asking, once the
+    /// recorder found it there unambiguously ([`crate::camera_move`]). Off
+    /// by default: a found camera is suggested and an administrator confirms.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_follow_ip: bool,
+}
+
+/// What identifies a physical camera. `mac` is lower case
+/// `aa:bb:cc:dd:ee:ff`; text fields are as the camera reported them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manufacturer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl HardwareIdentity {
+    /// A MAC address or a serial number: something that can tell this camera
+    /// from another of the same model. A maker and model alone cannot.
+    pub fn identifies(&self) -> bool {
+        self.mac.is_some() || self.serial.is_some()
+    }
 }
 
 /// Trust in an `rtsps://` camera's certificate. A certificate the system's
@@ -240,6 +274,8 @@ impl CameraConfig {
             always_decode: Vec::new(),
             privacy_masks: Vec::new(),
             tls: CameraTls::default(),
+            hardware: None,
+            auto_follow_ip: false,
         }
     }
 
@@ -658,6 +694,54 @@ mod tests {
             serde_json::from_value(serde_json::json!({"skip_check": true})).unwrap();
         assert!(partial.skip_check);
         assert!(partial.pinned_sha256.is_none());
+    }
+
+    #[test]
+    fn a_camera_saved_before_hardware_identity_reads_and_writes_as_before() {
+        let old = serde_json::json!({
+            "id": "cam-1", "name": "Door", "url": "rtsp://10.0.0.5/a", "sub_url": null,
+            "username": null, "password_b64": null, "transport": "tcp", "notes": "",
+            "wall_position": null
+        });
+        let cam: CameraConfig = serde_json::from_value(old).unwrap();
+        assert!(cam.hardware.is_none());
+        assert!(!cam.auto_follow_ip);
+        let written = serde_json::to_value(&cam).unwrap();
+        assert!(written.get("hardware").is_none(), "{written}");
+        assert!(written.get("auto_follow_ip").is_none(), "{written}");
+    }
+
+    #[test]
+    fn hardware_identity_and_auto_follow_round_trip_and_skip_empty_fields() {
+        use super::HardwareIdentity;
+        let mut cam = CameraConfig::new("Cam", "rtsp://10.0.0.5/a");
+        cam.hardware = Some(HardwareIdentity {
+            mac: Some("bc:ba:c2:01:02:03".into()),
+            serial: Some("SN-1".into()),
+            ..HardwareIdentity::default()
+        });
+        cam.auto_follow_ip = true;
+        let saved = serde_json::to_value(&cam).unwrap();
+        assert_eq!(
+            saved["hardware"],
+            serde_json::json!({"mac": "bc:ba:c2:01:02:03", "serial": "SN-1"})
+        );
+        assert_eq!(saved["auto_follow_ip"], serde_json::json!(true));
+        let back: CameraConfig = serde_json::from_value(saved).unwrap();
+        assert_eq!(back.hardware, cam.hardware);
+        assert!(back.auto_follow_ip);
+        // Only a MAC or a serial tells cameras apart.
+        assert!(back.hardware.unwrap().identifies());
+        let model_only = HardwareIdentity {
+            manufacturer: Some("ACME".into()),
+            model: Some("C1".into()),
+            ..HardwareIdentity::default()
+        };
+        assert!(!model_only.identifies());
+        let partial: HardwareIdentity =
+            serde_json::from_value(serde_json::json!({"serial": "X"})).unwrap();
+        assert_eq!(partial.serial.as_deref(), Some("X"));
+        assert!(partial.mac.is_none());
     }
 
     #[test]

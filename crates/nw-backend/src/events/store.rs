@@ -477,6 +477,7 @@ pub fn list_in(
              WHEN 'recording_warning' THEN 'Recording problem' \
              WHEN 'archive_failed' THEN 'Archive failing' \
              WHEN 'index_failed' THEN 'Recording index not written' \
+             WHEN 'camera_moved' THEN 'Camera address changed' \
              WHEN 'backend_started' THEN 'NeuroWatch started' \
              WHEN 'tamper' THEN 'Tampering' ELSE replace(event_type, '_', ' ') END), {mark}) > 0"
         )];

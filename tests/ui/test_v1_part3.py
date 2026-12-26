@@ -337,7 +337,7 @@ def test_config_file_change_reload_prompts_before_applying(monkeypatch, qtbot):
     qtbot.addWidget(win)
     try:
         reload_calls: list[bool] = []
-        win._load_from_backend = lambda *a, **k: reload_calls.append(True)
+        win._reload_in_background = lambda: reload_calls.append(True)
 
         # Applied at once; asking would fail the test (tests/ui/conftest.py).
         win._reload_config_after_change()

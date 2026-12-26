@@ -95,6 +95,9 @@ const CONFIG_METHODS: &[&str] = &[
     "camera.update",
     "camera.remove",
     "camera.onvif.detect",
+    // A camera found at another address moves there (`camera_recovery`).
+    "camera.relocate.apply",
+    "camera.relocate.find",
 ];
 
 /// The attempted user name as a target: never anything a name cannot be
@@ -253,6 +256,10 @@ fn failure(method: &str, params: &Value, st: &AppState) -> (Action, String) {
                 .to_owned(),
         ),
         "camera.update" => (Action::CameraChanged, camera_name(text(params, "id"))),
+        "camera.relocate.apply" | "camera.relocate.find" => (
+            Action::CameraChanged,
+            camera_name(text(params, "camera_id")),
+        ),
         "camera.remove" => (Action::CameraRemoved, camera_name(text(params, "id"))),
         "accounts.set_user" => {
             let name = attempted_name(params);

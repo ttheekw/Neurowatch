@@ -158,6 +158,8 @@ pub struct AppState {
     /// Free tier until startup has read it; only an ended trial stops a
     /// running camera (`check_trial_end`).
     pub license: crate::license::LicenseState,
+    /// Offline cameras found at another address (`camera_recovery`).
+    pub relocation: Arc<crate::camera_recovery::CameraRecovery>,
 }
 
 impl AppState {
@@ -259,6 +261,7 @@ impl AppState {
             backup: Arc::default(),
             identities: Arc::default(),
             license: crate::license::LicenseState::unloaded(),
+            relocation: Arc::default(),
         };
         state.sync_pool();
         state

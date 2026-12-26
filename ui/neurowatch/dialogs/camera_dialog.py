@@ -57,8 +57,10 @@ from neurowatch.models.camera import (
     CameraStream,
     DiscoveryIdentity,
     LocalRecordingDest,
+    hardware_identity,
 )
 from neurowatch.models.camera_credentials import HIDDEN_VALUE_NOT_SAVED, has_hidden_address
+from neurowatch.models.camera_move import AUTO_FOLLOW_TEXT, AUTO_FOLLOW_TIP
 from neurowatch.models.certificate import (
     SKIP_CHECK_DETAIL,
     SKIP_CHECK_TEXT,
@@ -2189,7 +2191,16 @@ class AddEditCameraDialog(QDialog):
         notes_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
         self._notes = QLineEdit()
         self._notes.setPlaceholderText("Optional")
-        notes_form.addRow("Notes:", self._notes)
+        self._auto_follow = QCheckBox(AUTO_FOLLOW_TEXT)
+        self._auto_follow.setObjectName("cameraAutoFollowIp")
+        self._auto_follow.setToolTip(AUTO_FOLLOW_TIP)
+        # Beside the notes: a row of its own makes the dialog taller than a
+        # 600 px screen.
+        notes_row = QHBoxLayout()
+        notes_row.setSpacing(12)
+        notes_row.addWidget(self._notes, stretch=1)
+        notes_row.addWidget(self._auto_follow)
+        notes_form.addRow("Notes:", notes_row)
         vl.addLayout(notes_form)
         vl.addStretch(1)
 
@@ -3087,6 +3098,7 @@ class AddEditCameraDialog(QDialog):
             # one): shown as a field.
             self._pass.setText(url_password)
         self._notes.setText(cam.notes)
+        self._auto_follow.setChecked(cam.auto_follow_ip)
         self._a_url.setText(url)
         self._a_sub_url.setText(_split_credentials(cam.sub_url or "")[0])
         extra = [
@@ -4032,6 +4044,18 @@ class AddEditCameraDialog(QDialog):
         # the saved one (and clears it with the username).
         cam.password_b64 = _password_b64(password) if user else ""
         cam.notes = self._notes.text().strip()
+        cam.auto_follow_ip = self._auto_follow.isChecked()
+        # A camera added from a search keeps the serial number and MAC address
+        # it answered with, so it can be found again if its address changes.
+        if not self._is_edit and self._mode() == "onvif" and self._candidate is not None:
+            cam.hardware = hardware_identity(
+                {
+                    "serial": self._candidate.serial,
+                    "mac": self._candidate.mac,
+                    "manufacturer": self._candidate.manufacturer,
+                    "model": self._candidate.model,
+                }
+            )
         cam.onvif = self._onvif_endpoint(cam.url)
         # rtsps:// only. The pin is the recorder's own (first use, reset,
         # accept) and never sent from here.

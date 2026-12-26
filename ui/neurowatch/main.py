@@ -65,6 +65,7 @@ from neurowatch.ipc.smart_watch import SmartWatchWorker
 from neurowatch.ipc.sync_client import BackendOfflineError, IpcError, SyncIpcClient
 from neurowatch.ipc.view_lease import ViewLeaseWorker
 from neurowatch.ipc.viewer_client import NativeViewerClient
+from neurowatch.models import camera_move
 from neurowatch.models.analytics import (
     CameraPlugin,
     Drawing,
@@ -126,6 +127,7 @@ from neurowatch.utils.threads import Worker, retire, wait_for_retired
 from neurowatch.widgets.alarm_view import AlarmViewController
 from neurowatch.widgets.alert_toasts import AlertToasts
 from neurowatch.widgets.backup_notice import BackupIndicator
+from neurowatch.widgets.camera_move_notice import CameraMoveController, CameraMoveNotice
 from neurowatch.widgets.camera_panel import CameraPanel
 from neurowatch.widgets.compact_bar import CompactTitleBar
 from neurowatch.widgets.decoder_notice import DecoderDriverNotice
@@ -195,6 +197,9 @@ class BackendUnavailableError(RuntimeError):
         self.endpoint = endpoint
 
 
+_METHOD_NOT_FOUND = -32601
+
+
 class _IpcCallWorker(Worker):
     """Run one synchronous IPC call in a background thread."""
 
@@ -212,6 +217,44 @@ class _IpcCallWorker(Worker):
         try:
             client = SyncIpcClient(endpoint=self._endpoint)
             self.result.emit(client.call(self._method, self._params))
+        except Exception as e:
+            self.result.emit(e)
+
+
+#: After a change of the config file, and after a reload that failed.
+_RELOAD_DEBOUNCE_MS = 500
+_RELOAD_RETRY_MS = 5000
+
+#: ``system.status``, ``config.get`` and the cameras.
+_BackendState = tuple[dict, dict, list[CameraConfig]]
+
+
+def _read_backend(client: SyncIpcClient) -> _BackendState:
+    """What the window shows of the recorder."""
+    status = client.call("system.status") or {}
+    config = client.call("config.get") or {}
+    cameras = [CameraConfig.from_dict(c) for c in (client.call("camera.list") or [])]
+    return status, config, cameras
+
+
+def _shown_cameras(cameras: list[CameraConfig]) -> list[dict]:
+    """The cameras as compared after a reload: without the hardware details
+    the recorder learns and saves by itself, which no view shows."""
+    return [{k: v for k, v in c.to_dict().items() if k != "hardware"} for c in cameras]
+
+
+class _ReloadWorker(Worker):
+    """Read the cameras and settings off the main thread."""
+
+    result = Signal(object)  # _BackendState or Exception
+
+    def __init__(self, endpoint: str | None = None) -> None:
+        super().__init__()
+        self._endpoint = endpoint
+
+    def run(self) -> None:
+        try:
+            self.result.emit(_read_backend(SyncIpcClient(endpoint=self._endpoint)))
         except Exception as e:
             self.result.emit(e)
 
@@ -322,10 +365,27 @@ class _PollWorker(Worker):
     performance = Signal(object)
     #: ``system.status``, or None when the backend is unreachable.
     system = Signal(object)
+    #: ``camera.relocate.list`` (cameras found at a new address), read for
+    #: administrators only; None when it could not be read.
+    moves = Signal(object)
 
     def __init__(self, endpoint: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._endpoint = endpoint
+        # False once the recorder says it has no such method (an older one).
+        self._moves_supported = True
+
+    def _poll_moves(self, client: SyncIpcClient) -> None:
+        if not self._moves_supported or not may("admin"):
+            return
+        try:
+            self.moves.emit(client.call(camera_move.METHOD_LIST))
+        except IpcError as exc:
+            if exc.code == _METHOD_NOT_FOUND:
+                self._moves_supported = False
+            self.moves.emit(None)
+        except Exception:
+            self.moves.emit(None)
 
     def run(self) -> None:
         while not self.isInterruptionRequested():
@@ -355,6 +415,7 @@ class _PollWorker(Worker):
                     self.system.emit(client.call("system.status"))
                 except Exception:
                     self.system.emit(None)
+                self._poll_moves(client)
             except Exception:
                 self.poll_done.emit({}, {}, {}, False)
                 self.performance.emit(None)
@@ -610,6 +671,7 @@ class MainWindow(QMainWindow):
         self._wall.cell_bookmark_requested.connect(self._on_bookmark)
         self._wall.cell_talk_requested.connect(self._on_talk)
         self._wall.cell_remove_requested.connect(self._on_remove_camera)
+        self._wall.cell_find_requested.connect(self._on_find_camera)
         self._wall.set_auto_fit(True)
         self._wall.set_grid(_DEFAULT_ROWS, _DEFAULT_COLS)
 
@@ -621,6 +683,7 @@ class MainWindow(QMainWindow):
         self._camera_panel.refresh_clicked.connect(self._load_from_backend)
         self._camera_panel.edit_requested.connect(self._on_edit_camera)
         self._camera_panel.remove_requested.connect(self._on_remove_camera)
+        self._camera_panel.find_requested.connect(self._on_find_camera)
         self._camera_panel.fullscreen_requested.connect(self._on_expand_cell)
         self._wall.camera_status_changed.connect(self._camera_panel.set_camera_status)
         live_layout.addWidget(self._camera_panel)
@@ -661,6 +724,9 @@ class MainWindow(QMainWindow):
         self._content_stack.addWidget(self._restream_page)  # index 6: restreaming
         self._content_stack.addWidget(self._smart_page)  # index 7: smart streams
 
+        # "Camera 'Lobby' moved to 192.168.1.80. Update address?"
+        self._move_notice = CameraMoveNotice()
+        layout.addWidget(self._move_notice)
         layout.addWidget(self._content_stack, stretch=1)
 
         # Page dot strip (auto-hides when page_count == 1). The holder hides
@@ -739,6 +805,14 @@ class MainWindow(QMainWindow):
         self.add_status_indicator(self._transcode_notice)
         self._decoder_notice_shown = False  # the startup message, once per app start
         self._poll_worker.system.connect(self._on_system_status)
+        # Cameras found again after their IP address changed.
+        self._camera_moves = CameraMoveController(
+            self._move_notice,
+            reload=self._reload_in_background,
+            endpoint=endpoint or None,
+            parent=self,
+        )
+        self._poll_worker.moves.connect(self._camera_moves.update)
         self._poll_worker.start()
 
         # Events as they happen: tiles show MOTION while a camera reports it,
@@ -805,7 +879,10 @@ class MainWindow(QMainWindow):
         self._config_watcher.fileChanged.connect(self._on_config_file_changed)
         self._config_reload_timer = QTimer(self)
         self._config_reload_timer.setSingleShot(True)
-        self._config_reload_timer.setInterval(500)
+        self._config_reload_timer.setInterval(_RELOAD_DEBOUNCE_MS)
+        self._reload_worker: _ReloadWorker | None = None
+        self._reload_again = False
+        self._reload_from: tuple[dict, list[dict]] = ({}, [])
         self._config_reload_timer.timeout.connect(self._reload_config_after_change)
         # Recorder times follow the recorder's time zone (config.get and each
         # system.status); open views repaint when it changes.
@@ -827,10 +904,7 @@ class MainWindow(QMainWindow):
     def _load_from_backend(self, during_startup: bool = False) -> None:
         error: tuple[bool, str, str] | None
         try:
-            backend_status = self._ipc.call("system.status") or {}
-            self._config = self._ipc.call("config.get") or {}
-            raw_cams = self._ipc.call("camera.list")
-            self._cameras = [CameraConfig.from_dict(c) for c in (raw_cams or [])]
+            loaded = _read_backend(self._ipc)
         except BackendOfflineError:
             logger.warning("Backend offline while loading camera list")
             error = (
@@ -850,6 +924,10 @@ class MainWindow(QMainWindow):
                 self._show_load_error(error)
             return
 
+        self._apply_loaded(loaded)
+
+    def _apply_loaded(self, loaded: _BackendState) -> None:
+        backend_status, self._config, self._cameras = loaded
         logger.info("Camera list loaded from backend: %d camera(s)", len(self._cameras))
         if isinstance(backend_status, dict):
             acceleration = backend_status.get("video_acceleration", {})
@@ -858,6 +936,50 @@ class MainWindow(QMainWindow):
         self._set_edition(Edition.from_status(backend_status))
         self._apply_settings()
         self._refresh_all()
+
+    def _reload_in_background(self) -> None:
+        """Read the cameras and settings again after the recorder changed
+        them, without holding up the window (a camera that moved, the config
+        file). Nothing is redrawn when what the window shows is the same: the
+        recorder also saves details of its own, such as a camera's hardware."""
+        if self._shutting_down:
+            return
+        if self._reload_worker is not None:
+            self._reload_again = True  # what is being read may already be old
+            return
+        self._reload_again = False
+        self._reload_from = self._shown_state()
+        worker = _ReloadWorker(self._ipc_endpoint())
+        worker.result.connect(self._on_reloaded)
+        self._reload_worker = worker
+        worker.start()
+
+    def _shown_state(self) -> tuple[dict, list[dict]]:
+        return deepcopy(self._config), _shown_cameras(self._cameras)
+
+    def _on_reloaded(self, result: object) -> None:
+        self._reload_worker = None
+        if self._shutting_down:
+            return
+        if isinstance(result, Exception):
+            # The recorder's state shows in the status bar; a message box over
+            # the wall for a reload nobody asked for would only be in the way.
+            logger.warning("Could not reload the cameras: %s", result)
+            self._config_reload_timer.start(_RELOAD_RETRY_MS)
+            return
+        shown = self._shown_state()
+        if self._reload_again or shown != self._reload_from:
+            # Changed here or there meanwhile: never put an older list back.
+            self._reload_in_background()
+            return
+        assert isinstance(result, tuple)
+        loaded: _BackendState = result
+        if (loaded[1], _shown_cameras(loaded[2])) == shown:
+            for camera, read in zip(self._cameras, loaded[2], strict=True):
+                camera.hardware = read.hardware
+            self._set_edition(Edition.from_status(loaded[0]))
+            return
+        self._apply_loaded(loaded)
 
     def _show_load_error(self, error: tuple[bool, str, str]) -> None:
         critical, title, message = error
@@ -1026,6 +1148,9 @@ class MainWindow(QMainWindow):
                 callback()
             except Exception:
                 logger.exception("An extension's shutdown callback failed")
+        self._camera_moves.shutdown()
+        retire(self._reload_worker)
+        self._reload_worker = None
         self._poll_worker.requestInterruption()
         self._poll_worker.wait()
         # Its long poll ends within seconds; it must not hold up closing.
@@ -1873,6 +1998,7 @@ class MainWindow(QMainWindow):
         window.wall.cell_bookmark_requested.connect(self._on_bookmark)
         window.wall.cell_talk_requested.connect(self._on_talk)
         window.wall.cell_remove_requested.connect(self._on_remove_camera)
+        window.wall.cell_find_requested.connect(self._on_find_camera)
         window.wall.camera_arrival_requested.connect(
             lambda cam_id, placements, spans, page, partner, w=window: self._apply_arrival(
                 w, cam_id, placements, spans, page, partner
@@ -3259,6 +3385,16 @@ class MainWindow(QMainWindow):
         for wall in self._walls():
             wall.set_backup(marks)
 
+    def _on_find_camera(self, cam_id: str) -> None:
+        """Find Camera: search the network for an offline camera by its
+        serial number or MAC address (the answer comes as a message)."""
+        cam = next((c for c in self._cameras if c.id == cam_id), None)
+        name = cam.name if cam is not None else cam_id
+        if not self._camera_moves.find(cam_id, name):
+            show_message(self, "Find Camera", f"A search for '{name}' is already running.")
+            return
+        logger.info("Searching the network for camera %s", cam_id)
+
     def add_status_indicator(self, widget: QWidget) -> None:
         """Show a widget in the bottom status bar, before the version."""
         self._status_bar.add_indicator(widget)
@@ -3433,7 +3569,8 @@ class MainWindow(QMainWindow):
         # Applied without asking: the file changes when cameras are added from
         # a search, by the web portal or by hand, and the new settings are wanted.
         logger.info("Config file changed on disk — reloading cameras and settings")
-        self._load_from_backend()
+        self._config_reload_timer.setInterval(_RELOAD_DEBOUNCE_MS)
+        self._reload_in_background()
 
 
 # ---------------------------------------------------------------------------

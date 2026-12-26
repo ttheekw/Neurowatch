@@ -45,6 +45,7 @@ _FALLBACK_KINDS: tuple[tuple[str, str, str], ...] = (
     ("recording_warning", "Recording problem", GROUP_RECORDER),
     ("archive_failed", "Archive failing", GROUP_RECORDER),
     ("index_failed", "Recording index not written", GROUP_RECORDER),
+    ("camera_moved", "Camera address changed", GROUP_RECORDER),
     ("bookmark", "Bookmark added", GROUP_RECORDER),
     ("backend_started", "Recorder started", GROUP_RECORDER),
     ("backup_failed", "Cloud Backup failed", GROUP_CLOUD),
