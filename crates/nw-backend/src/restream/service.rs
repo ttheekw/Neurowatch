@@ -352,6 +352,14 @@ impl RestreamService {
         }
     }
 
+    /// Whether the stream `id` is being made for a player now.
+    pub fn plays(&self, id: &str) -> bool {
+        lock(&self.live)
+            .as_ref()
+            .and_then(|live| live.views.view(id))
+            .is_some_and(|view| view.running())
+    }
+
     /// The port listened on now (tests).
     #[cfg(test)]
     pub(crate) fn bound_port(&self) -> Option<u16> {
@@ -526,6 +534,7 @@ impl RestreamService {
         let views = Arc::new(CompositeViews::for_app(
             Arc::clone(state),
             Arc::clone(&self.activity),
+            Arc::clone(&self.wall),
         ));
         let app_cameras = Arc::new(AppCameras::new(Arc::clone(state)));
         let cameras = Arc::new(CameraRelays::new(app_cameras));

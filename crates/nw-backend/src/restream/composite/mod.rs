@@ -59,6 +59,7 @@ use super::source::{
 };
 use super::streams::CombinedStream;
 use super::urls::{resolve, Target, ViewKind};
+use super::wall::WallScreens;
 use art::{Lettering, Slate};
 use canvas::{Canvas, Yuv};
 use director::Director;
@@ -86,7 +87,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// A stream's cameras and picture as saved now; a change reaches the running
 /// view with its next look.
-pub(crate) type Settings = Arc<Mutex<CompositeConfig>>;
+type Settings = Arc<Mutex<CompositeConfig>>;
 
 /// The cameras and settings now, if they can be read at once.
 fn look(inputs: &dyn ViewInputs, settings: &Settings) -> Option<Snapshot> {
@@ -152,6 +153,21 @@ fn active(kind: ViewKind, snapshot: &Snapshot, activity: &SharedActivity) -> Vec
         Duration::from_secs(u64::from(snapshot.settings.inactivity_secs)),
         included(snapshot).map(|camera| camera.id.as_str()),
     )
+}
+
+/// The cameras the Smart View shows large at `now`; none in another view.
+pub(crate) fn bring_forward(
+    director: &mut Director,
+    kind: ViewKind,
+    snapshot: &Snapshot,
+    activity: &SharedActivity,
+    now: Instant,
+) -> Vec<String> {
+    if kind != ViewKind::Smart {
+        return Vec::new();
+    }
+    let present: Vec<&str> = included(snapshot).map(|c| c.id.as_str()).collect();
+    director.update(&active(kind, snapshot, activity), &present, now)
 }
 
 /// The cameras `kind` shows now, in configuration order and at most
@@ -322,12 +338,7 @@ impl Compositor {
         let Some(snapshot) = self.snapshot.as_ref() else {
             return Vec::new();
         };
-        if self.kind != ViewKind::Smart {
-            return Vec::new();
-        }
-        let present: Vec<&str> = included(snapshot).map(|c| c.id.as_str()).collect();
-        let active = active(self.kind, snapshot, &self.activity);
-        self.director.update(&active, &present, now)
+        bring_forward(&mut self.director, self.kind, snapshot, &self.activity, now)
     }
 
     /// Send every tile to its place: a grid, or `forward` large with the
@@ -450,64 +461,6 @@ impl Compositor {
     }
 }
 
-/// A combined stream's picture without a player: what the desktop's video
-/// wall shows ([`super::wall`]). New settings are taken up as it runs.
-pub(crate) struct Drawing {
-    settings: Settings,
-    compositor: Compositor,
-}
-
-impl Drawing {
-    pub fn new(
-        kind: ViewKind,
-        name: String,
-        inputs: Arc<dyn ViewInputs>,
-        settings: Settings,
-        activity: Arc<SharedActivity>,
-    ) -> Self {
-        let geometry = Geometry::of(&lock(&settings));
-        let compositor = Compositor::new(
-            (kind, name),
-            inputs,
-            Arc::clone(&settings),
-            activity,
-            Arc::default(),
-            geometry,
-        );
-        Self {
-            settings,
-            compositor,
-        }
-    }
-
-    /// Between two pictures.
-    pub fn interval(&self) -> Duration {
-        self.compositor.geometry.frame()
-    }
-
-    pub fn draw(&mut self, now: Instant) -> &Canvas {
-        let old = &self.compositor;
-        let geometry = Geometry::of(&lock(&self.settings));
-        if geometry != old.geometry {
-            self.compositor = Compositor::new(
-                (old.kind, old.name.clone()),
-                Arc::clone(&old.inputs),
-                Arc::clone(&self.settings),
-                Arc::clone(&old.activity),
-                Arc::clone(&old.counters),
-                geometry,
-            );
-        }
-        if self.compositor.refresh(now) == Refresh::Restart {
-            // Only the video format, which nothing here uses.
-            if let Some(snapshot) = look(self.compositor.inputs.as_ref(), &self.settings) {
-                self.compositor.accept(snapshot, now);
-            }
-        }
-        self.compositor.compose(now)
-    }
-}
-
 /// µs since the Unix epoch now.
 fn now_unix_us() -> i64 {
     std::time::SystemTime::now()
@@ -613,6 +566,9 @@ impl Output {
 
 /// What a view's thread works with.
 struct ViewThread {
+    /// The stream's id.
+    id: String,
+    wall: Arc<WallScreens>,
     kind: ViewKind,
     name: String,
     inputs: Arc<dyn ViewInputs>,
@@ -644,6 +600,7 @@ impl ViewThread {
         let view = self.name.as_str();
         tracing::info!(view, "Restreaming composite view started");
         let ended = self.compose_until_done();
+        self.wall.ended(&self.id);
         *lock(&self.encoder) = None;
         match ended {
             Ended::Unwanted => {
@@ -743,6 +700,7 @@ impl ViewThread {
                 }
             }
             let canvas = compositor.compose(now);
+            self.wall.show(&self.id, canvas);
             let mut problem = None;
             if let Some((pipeline, _)) = running.as_mut() {
                 pipeline.push(canvas.bytes());
@@ -809,6 +767,7 @@ pub struct CompositeView {
     stream: CombinedStream,
     settings: Settings,
     inputs: Arc<dyn ViewInputs>,
+    wall: Arc<WallScreens>,
     activity: Arc<SharedActivity>,
     counters: Arc<Counters>,
     fanout: Arc<Fanout>,
@@ -872,6 +831,8 @@ impl CompositeView {
 
     fn spawn(&self) {
         let thread = ViewThread {
+            id: self.stream.id.clone(),
+            wall: Arc::clone(&self.wall),
             kind: self.stream.kind,
             name: self.stream.name.clone(),
             inputs: Arc::clone(&self.inputs),
@@ -926,6 +887,8 @@ impl MediaSource for CompositeView {
 pub struct CompositeViews {
     views: Mutex<Vec<Arc<CompositeView>>>,
     inputs: Arc<dyn ViewInputs>,
+    /// Desktops showing these pictures too.
+    wall: Arc<WallScreens>,
     activity: Arc<SharedActivity>,
     counters: Arc<Counters>,
     describe_linger: Duration,
@@ -938,8 +901,12 @@ impl CompositeViews {
     pub fn for_app(
         state: Arc<tokio::sync::RwLock<crate::app_state::AppState>>,
         activity: Arc<SharedActivity>,
+        wall: Arc<WallScreens>,
     ) -> Self {
-        Self::new(Arc::new(tiles::AppInputs::new(state)), activity)
+        Self {
+            wall,
+            ..Self::new(Arc::new(tiles::AppInputs::new(state)), activity)
+        }
     }
 
     pub(crate) fn new(inputs: Arc<dyn ViewInputs>, activity: Arc<SharedActivity>) -> Self {
@@ -957,6 +924,7 @@ impl CompositeViews {
         Self {
             views: Mutex::default(),
             inputs,
+            wall: Arc::default(),
             activity,
             counters: Arc::new(Counters::default()),
             describe_linger,
@@ -996,6 +964,7 @@ impl CompositeViews {
                         settings: Arc::new(Mutex::new(stream.view.clone())),
                         stream: stream.clone(),
                         inputs: Arc::clone(&self.inputs),
+                        wall: Arc::clone(&self.wall),
                         activity: Arc::clone(&self.activity),
                         counters: Arc::clone(&self.counters),
                         fanout: Fanout::with_linger(self.linger),

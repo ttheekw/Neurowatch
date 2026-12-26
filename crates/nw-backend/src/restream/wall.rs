@@ -1,20 +1,25 @@
 //! Smart streams on the desktop's video wall.
 //!
-//! A smart stream switched on for the wall is drawn into a frame ring of its
-//! own (`smart_<id>`), which the desktop reads as it reads a camera's: no
-//! encoding, no player, and restreaming may be off. It is not a camera:
-//! nothing here is in the camera list, the view lease (`view.update`) or a
-//! camera's pipeline.
+//! No picture is made for the wall. While a stream is being made for a
+//! player anyway, its picture is also written into a frame ring of its own
+//! (`smart_<id>`), which the desktop reads as it reads a camera's. Otherwise
+//! the wall shows the stream's name, and one opened large is laid out by the
+//! desktop from the cameras' own tiles: this says only which cameras, and
+//! which of them are forward ([`WallScreens::watch`]), by the same rules as
+//! the picture.
 //!
-//! It is drawn only while a desktop asks for it (`restream.watch`, renewed
-//! every few seconds): one that crashes stops asking and the drawing ends
-//! with its lease. Each runs on a thread of its own that never waits on a
-//! camera.
+//! A smart stream is not a camera: nothing here is in the camera list, the
+//! view lease (`view.update`) or a camera's pipeline.
+//!
+//! A desktop asks again every few seconds (`restream.watch`): one that
+//! crashes stops asking, and what was done for it ends with its lease.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use nw_core::event::EventNotice;
+use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::events::EventHub;
@@ -22,8 +27,10 @@ use crate::shm::ring_buffer::ShmRingBufferWriter;
 
 use super::activity::{self, SharedActivity};
 use super::composite::canvas::Canvas;
-use super::composite::tiles::ViewInputs;
-use super::composite::{Drawing, Settings};
+use super::composite::director::Director;
+use super::composite::tiles::Snapshot;
+use super::composite::{bring_forward, wanted};
+use super::config::EnlargedStream;
 use super::streams::CombinedStream;
 use super::urls::ViewKind;
 
@@ -31,8 +38,10 @@ use super::urls::ViewKind;
 pub const MAX_LEASE: Duration = Duration::from_secs(30);
 /// Desktops asking at once.
 const MAX_CLIENTS: usize = 32;
-/// Smart streams drawn at once, whatever is asked for.
-const MAX_SCREENS: usize = 16;
+/// Pictures handed over at once, whatever is asked for.
+const MAX_RINGS: usize = 16;
+/// How often the feed of events checks that a desktop still asks.
+const IDLE_CHECK: Duration = Duration::from_secs(2);
 /// The canvas's colours (BT.601, limited range) for the desktop's shader.
 const NV12_DESCRIPTOR: u32 = 1;
 
@@ -51,209 +60,181 @@ pub fn on_wall(stream: &CombinedStream) -> bool {
     stream.wall.shown && stream.kind == ViewKind::Smart && ring_key(&stream.id).is_some()
 }
 
+/// A smart stream a desktop lays out itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Opened {
+    pub id: String,
+    /// The cameras to show, in order.
+    pub cameras: Vec<String>,
+    /// Those to show large, in the order they came forward.
+    pub forward: Vec<String>,
+    /// Which stream a large one shows.
+    pub enlarged: EnlargedStream,
+}
+
 struct Lease {
     ids: Vec<String>,
+    open: Option<String>,
     until: Instant,
 }
 
 #[derive(Default)]
 struct Inner {
     leases: HashMap<String, Lease>,
-    /// The settings of each one being drawn, by id.
-    screens: HashMap<String, Settings>,
-    /// Ends the follower of motion and detections.
-    follow: Option<CancellationToken>,
+    /// Who is forward in each opened stream.
+    directors: HashMap<String, Director>,
+    /// The events are followed ([`SharedActivity`]).
+    following: bool,
 }
 
 impl Inner {
-    fn wanted(&self, id: &str, now: Instant) -> bool {
-        self.leases
-            .values()
-            .any(|lease| lease.until > now && lease.ids.iter().any(|leased| leased == id))
-    }
-
-    fn unfollow_if_idle(&mut self) {
-        if self.screens.is_empty() {
-            if let Some(follow) = self.follow.take() {
-                follow.cancel();
-            }
-        }
+    /// Forget leases that lapsed, and what was kept for them.
+    fn tidy(&mut self, now: Instant) {
+        self.leases.retain(|_, lease| lease.until > now);
+        let leases = &self.leases;
+        self.directors
+            .retain(|id, _| leases.values().any(|lease| lease.open.as_ref() == Some(id)));
     }
 }
 
-/// The smart streams drawn for desktops now.
+/// What desktops show of the smart streams now.
 #[derive(Default)]
 pub struct WallScreens {
     inner: Mutex<Inner>,
-    /// Leases ended: a screen waiting for its next picture looks at once.
-    changed: Condvar,
+    /// Pictures handed over, by stream. Here and not with the threads that
+    /// make them: a recorder that stops is gone before those have ended, and
+    /// would leave the ring in memory.
+    rings: Mutex<HashMap<String, (ShmRingBufferWriter, Vec<u8>)>>,
     activity: Arc<SharedActivity>,
 }
 
-impl WallScreens {
-    fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
-    }
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
-    /// `client` shows exactly `streams` for the next `lease`. Call it on the
-    /// runtime (it follows the events while anything is shown).
+impl WallScreens {
+    /// `client` shows `streams` for the next `lease`, and has `open` large
+    /// (with the cameras and its settings now). Call it on the runtime: the
+    /// events are followed while anything is shown.
     pub(crate) fn watch(
         self: &Arc<Self>,
         client: &str,
         streams: &[CombinedStream],
+        open: Option<(&CombinedStream, &Snapshot)>,
         lease: Duration,
-        inputs: &Arc<dyn ViewInputs>,
         hub: &EventHub,
-    ) {
+    ) -> Option<Opened> {
         let now = Instant::now();
-        let mut inner = self.inner();
-        inner.leases.retain(|_, lease| lease.until > now);
-        let streams: Vec<&CombinedStream> = streams.iter().filter(|s| on_wall(s)).collect();
-        if streams.is_empty() {
-            inner.leases.remove(client);
-            self.changed.notify_all();
-            return;
+        let mut inner = lock(&self.inner);
+        let ids: Vec<String> = streams
+            .iter()
+            .filter(|stream| on_wall(stream))
+            .map(|stream| stream.id.clone())
+            .collect();
+        let open = open.filter(|(stream, _)| on_wall(stream));
+        inner.leases.remove(client);
+        if !(ids.is_empty() && open.is_none()) && inner.leases.len() < MAX_CLIENTS {
+            inner.leases.insert(
+                client.to_owned(),
+                Lease {
+                    ids,
+                    open: open.map(|(stream, _)| stream.id.clone()),
+                    until: now + lease.min(MAX_LEASE),
+                },
+            );
         }
-        if inner.leases.len() >= MAX_CLIENTS && !inner.leases.contains_key(client) {
-            return;
+        inner.tidy(now);
+        if !inner.leases.is_empty() && !inner.following {
+            inner.following = true;
+            tokio::spawn(Arc::clone(self).follow(hub.subscribe()));
         }
-        inner.leases.insert(
-            client.to_owned(),
-            Lease {
-                ids: streams.iter().map(|stream| stream.id.clone()).collect(),
-                until: now + lease.min(MAX_LEASE),
-            },
+        let (stream, snapshot) = open.filter(|_| inner.leases.contains_key(client))?;
+        let director = inner.directors.entry(stream.id.clone()).or_default();
+        let forward = bring_forward(director, stream.kind, snapshot, &self.activity, now);
+        let cameras = wanted(stream.kind, snapshot, &self.activity, &forward);
+        Some(Opened {
+            id: stream.id.clone(),
+            cameras: cameras.into_iter().map(|camera| camera.id).collect(),
+            forward,
+            enlarged: snapshot.settings.enlarged,
+        })
+    }
+
+    /// Follow the events until no desktop asks any more.
+    async fn follow(self: Arc<Self>, notices: tokio::sync::broadcast::Receiver<EventNotice>) {
+        let feed = activity::follow(
+            notices,
+            Arc::clone(&self.activity),
+            CancellationToken::new(),
         );
-        for stream in streams {
-            if let Some(settings) = inner.screens.get(&stream.id) {
-                *settings.lock().unwrap_or_else(PoisonError::into_inner) = stream.view.clone();
-                continue;
-            }
-            if inner.screens.len() >= MAX_SCREENS {
-                break;
-            }
-            if inner.follow.is_none() {
-                let follow = CancellationToken::new();
-                tokio::spawn(activity::follow(
-                    hub.subscribe(),
-                    Arc::clone(&self.activity),
-                    follow.clone(),
-                ));
-                inner.follow = Some(follow);
-            }
-            let settings: Settings = Arc::new(Mutex::new(stream.view.clone()));
-            let screen = Screen {
-                id: stream.id.clone(),
-                name: stream.name.clone(),
-                settings: Arc::clone(&settings),
-                inputs: Arc::clone(inputs),
-                activity: Arc::clone(&self.activity),
-                owner: Arc::downgrade(self),
-            };
-            let started = std::thread::Builder::new()
-                .name("smart-wall".into())
-                .spawn(move || screen.run());
-            match started {
-                Ok(_) => {
-                    inner.screens.insert(stream.id.clone(), settings);
+        tokio::pin!(feed);
+        loop {
+            tokio::select! {
+                () = &mut feed => {
+                    lock(&self.inner).following = false;
+                    return;
                 }
-                Err(error) => {
-                    tracing::warn!(stream = %stream.name, %error, "A smart stream could not start on the video wall");
+                () = tokio::time::sleep(IDLE_CHECK) => {
+                    let mut inner = lock(&self.inner);
+                    inner.tidy(Instant::now());
+                    if inner.leases.is_empty() {
+                        inner.following = false;
+                        return;
+                    }
                 }
             }
         }
-        inner.unfollow_if_idle();
+    }
+
+    /// `canvas` is the picture of `id` now: hand it to the desktops showing
+    /// it. For the thread that makes it; costs nothing when there are none.
+    pub(crate) fn show(&self, id: &str, canvas: &Canvas) {
+        let now = Instant::now();
+        let shown = lock(&self.inner)
+            .leases
+            .values()
+            .any(|lease| lease.until > now && lease.ids.iter().any(|leased| leased == id));
+        let mut rings = lock(&self.rings);
+        if !shown {
+            rings.remove(id);
+            return;
+        }
+        if !rings.contains_key(id) {
+            if rings.len() >= MAX_RINGS {
+                return;
+            }
+            let ring = ring_key(id).map(|key| ShmRingBufferWriter::create(&key));
+            match ring {
+                Some(Ok(ring)) => {
+                    rings.insert(id.to_owned(), (ring, Vec::new()));
+                }
+                Some(Err(error)) => {
+                    tracing::debug!(stream = %id, %error, "No shared memory for a smart stream on the video wall");
+                    return;
+                }
+                None => return,
+            }
+        }
+        if let Some((ring, packed)) = rings.get_mut(id) {
+            write(ring, canvas, packed);
+        }
+    }
+
+    /// The pictures of `id` are over.
+    pub(crate) fn ended(&self, id: &str) {
+        lock(&self.rings).remove(id);
     }
 
     /// Nothing is shown any more (the recorder stops).
     pub fn stop(&self) {
-        self.inner().leases.clear();
-        self.changed.notify_all();
+        lock(&self.inner).leases.clear();
+        lock(&self.rings).clear();
     }
 
-    /// Smart streams being drawn now.
-    pub fn running(&self) -> usize {
-        self.inner().screens.len()
-    }
-
-    /// Wait until `next` while `id` is wanted; `false` once, when its thread
-    /// must end. That is noticed at once: a recorder that stops is gone
-    /// within a few hundredths of a second, and the ring must be gone too.
-    fn goes_on(&self, id: &str, next: Instant) -> bool {
-        let mut inner = self.inner();
-        loop {
-            let now = Instant::now();
-            if !inner.wanted(id, now) {
-                break;
-            }
-            let Some(wait) = next.checked_duration_since(now).filter(|w| !w.is_zero()) else {
-                return true;
-            };
-            inner = self
-                .changed
-                .wait_timeout(inner, wait)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
-        inner.screens.remove(id);
-        inner.unfollow_if_idle();
-        false
-    }
-
-    fn failed(&self, id: &str) {
-        let mut inner = self.inner();
-        inner.screens.remove(id);
-        inner.unfollow_if_idle();
-    }
-}
-
-/// One smart stream being drawn.
-struct Screen {
-    id: String,
-    name: String,
-    settings: Settings,
-    inputs: Arc<dyn ViewInputs>,
-    activity: Arc<SharedActivity>,
-    owner: Weak<WallScreens>,
-}
-
-impl Screen {
-    fn run(self) {
-        let ring = ring_key(&self.id).ok_or_else(|| std::io::Error::other("an unusable id"));
-        let mut ring = match ring.and_then(|key| ShmRingBufferWriter::create(&key)) {
-            Ok(ring) => ring,
-            Err(error) => {
-                // Tried again with the desktop's next request.
-                tracing::warn!(stream = %self.name, %error, "No shared memory for a smart stream on the video wall");
-                if let Some(owner) = self.owner.upgrade() {
-                    owner.failed(&self.id);
-                }
-                return;
-            }
-        };
-        tracing::info!(stream = %self.name, "Smart stream on the video wall started");
-        let mut drawing = Drawing::new(
-            ViewKind::Smart,
-            self.name.clone(),
-            Arc::clone(&self.inputs),
-            Arc::clone(&self.settings),
-            Arc::clone(&self.activity),
-        );
-        let mut packed = Vec::new();
-        let mut next = Instant::now();
-        while self
-            .owner
-            .upgrade()
-            .is_some_and(|o| o.goes_on(&self.id, next))
-        {
-            let now = Instant::now();
-            let interval = drawing.interval();
-            write(&mut ring, drawing.draw(now), &mut packed);
-            next = (next + interval).max(Instant::now());
-        }
-        // Before the cameras' decoders, which take longer to end.
-        drop(ring);
-        tracing::info!(stream = %self.name, "Smart stream on the video wall stopped");
+    /// Pictures handed over now (tests).
+    #[cfg(test)]
+    pub(crate) fn rings(&self) -> usize {
+        lock(&self.rings).len()
     }
 }
 
@@ -318,5 +299,43 @@ mod tests {
         for id in ["", "../x", "a/b", "a b", &"x".repeat(65)] {
             assert_eq!(ring_key(id), None, "{id}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_picture_is_handed_over_only_to_a_desktop_that_asks() {
+        let screens = Arc::new(WallScreens::default());
+        let database = crate::db::connection::open_in_memory().unwrap();
+        let hub = EventHub::new(Arc::new(Mutex::new(database)));
+        let id = format!("test-{}", uuid::Uuid::new_v4());
+        let stream: CombinedStream = serde_json::from_value(serde_json::json!({
+            "id": id, "name": "Shop", "kind": "smart", "path": "shop", "wall": {"shown": true}
+        }))
+        .unwrap();
+        let streams = [stream];
+        let canvas = Canvas::new(64, 36);
+        screens.show(&id, &canvas);
+        assert_eq!(screens.rings(), 0, "nobody asks");
+        let ask = |lease: Duration| screens.watch("ui", &streams, None, lease, &hub);
+        ask(Duration::from_secs(10));
+        screens.show(&id, &canvas);
+        assert_eq!(screens.rings(), 1);
+        // The desktop crashed: with its lease the picture goes.
+        ask(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(40));
+        screens.show(&id, &canvas);
+        assert_eq!(screens.rings(), 0);
+        // The recorder stops: nothing is left in memory, though the thread
+        // that makes the picture has not ended.
+        ask(Duration::from_secs(10));
+        screens.show(&id, &canvas);
+        #[cfg(target_os = "linux")]
+        let path = crate::shm::ring_buffer::ring_path(&format!("smart_{id}"));
+        #[cfg(target_os = "linux")]
+        assert!(std::path::Path::new(&path).exists());
+        screens.stop();
+        screens.show(&id, &canvas);
+        assert_eq!(screens.rings(), 0);
+        #[cfg(target_os = "linux")]
+        assert!(!std::path::Path::new(&path).exists());
     }
 }

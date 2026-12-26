@@ -43,7 +43,7 @@ impl ViewKind {
         match self {
             ViewKind::Stitched => "Stitched View",
             ViewKind::Motion => "Motion View",
-            ViewKind::Smart => "Smart View",
+            ViewKind::Smart => "SMARTV",
         }
     }
 }

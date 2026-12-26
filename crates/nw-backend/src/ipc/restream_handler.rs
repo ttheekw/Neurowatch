@@ -22,11 +22,14 @@
 //!   restream.update_stream — {id, stream: {..}} → as `restream.get`; fields
 //!                     left out keep their saved value (administrators)
 //!   restream.remove_stream — {id} → as `restream.get` (administrators)
-//!   restream.watch  — {client_id, ids, ttl_ms} → {tiles: [{id, name, key,
-//!                     position}]}: a desktop shows the smart streams `ids`
-//!                     on its video wall for `ttl_ms` (none: it shows no
-//!                     more); `tiles` are all those switched on for the wall,
-//!                     `key` the frame ring each is drawn into (viewers;
+//!   restream.watch  — {client_id, ids, open, ttl_ms} → {tiles: [{id, name,
+//!                     key, position, playing}], opened}: a desktop shows the
+//!                     smart streams `ids` on its video wall for `ttl_ms`
+//!                     (none: it shows no more); `tiles` are all those
+//!                     switched on for the wall, `key` the frame ring with
+//!                     its picture while it is `playing`, made for a player.
+//!                     `opened`: for `open`, laid out by the desktop, {id,
+//!                     cameras, forward, enlarged} (viewers;
 //!                     [`crate::restream::wall`])
 //!   restream.place_tiles   — {tiles: [{id, position}]} → {placed}: where
 //!                     they are on the wall (operators). Nothing restarts.
@@ -46,7 +49,7 @@ use tokio::sync::RwLock;
 
 use crate::app_state::AppState;
 use crate::restream::composite::encoder;
-use crate::restream::composite::tiles::{AppInputs, ViewInputs};
+use crate::restream::composite::tiles::Snapshot;
 use crate::restream::config::{RestreamConfig, VideoFormat};
 use crate::restream::relay::{forwards, not_forwarded};
 use crate::restream::streams::{
@@ -203,32 +206,50 @@ impl RestreamHandler {
         if request.client_id.is_empty() || request.client_id.len() > 128 {
             return Err(RpcError::invalid_params("Invalid client_id"));
         }
-        let (service, hub, on_wall) = {
+        let (service, hub, on_wall, cameras) = {
             let st = self.state.read().await;
             let on_wall: Vec<CombinedStream> = streams::read(&st.config.restream.streams)
                 .into_iter()
                 .filter_map(|entry| entry.stream.ok())
                 .filter(wall::on_wall)
                 .collect();
-            (Arc::clone(&st.restream), Arc::clone(&st.events), on_wall)
+            // Only an opened stream is laid out.
+            let cameras = request.open.as_ref().map(|_| st.config.cameras.clone());
+            (
+                Arc::clone(&st.restream),
+                Arc::clone(&st.events),
+                on_wall,
+                cameras.unwrap_or_default(),
+            )
         };
         let tiles: Vec<Value> = on_wall
             .iter()
             .map(|stream| {
                 json!({"id": stream.id, "name": stream.name,
-                    "key": wall::ring_key(&stream.id), "position": stream.wall.position})
+                    "key": wall::ring_key(&stream.id), "position": stream.wall.position,
+                    "playing": service.plays(&stream.id)})
             })
             .collect();
         let shown: Vec<CombinedStream> = on_wall
-            .into_iter()
+            .iter()
             .filter(|stream| request.ids.contains(&stream.id))
+            .cloned()
             .collect();
-        let inputs: Arc<dyn ViewInputs> = Arc::new(AppInputs::new(Arc::clone(&self.state)));
-        let lease = Duration::from_millis(request.ttl_ms);
-        service
-            .wall
-            .watch(&request.client_id, &shown, lease, &inputs, &hub);
-        Ok(json!({"tiles": tiles}))
+        let open = on_wall
+            .iter()
+            .find(|stream| Some(&stream.id) == request.open.as_ref())
+            .map(|stream| {
+                let settings = stream.view.clone();
+                (stream, Snapshot { cameras, settings })
+            });
+        let opened = service.wall.watch(
+            &request.client_id,
+            &shown,
+            open.as_ref().map(|(stream, snapshot)| (*stream, snapshot)),
+            Duration::from_millis(request.ttl_ms),
+            &hub,
+        );
+        Ok(json!({"tiles": tiles, "opened": opened}))
     }
 
     async fn place_tiles(&self, params: &Value) -> Result<Value, RpcError> {
@@ -299,6 +320,8 @@ struct Watch {
     client_id: String,
     #[serde(default)]
     ids: Vec<String>,
+    #[serde(default)]
+    open: Option<String>,
     #[serde(default)]
     ttl_ms: u64,
 }
@@ -555,82 +578,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_smart_stream_on_the_wall_is_drawn_while_a_desktop_asks_for_it() {
-        let id = format!("test-{}", uuid::Uuid::new_v4());
+    async fn a_smart_stream_on_the_wall_is_laid_out_without_making_a_picture() {
         let mut config = config_with_cameras();
         // Restreaming stays off: the wall needs no server.
         config.restream.streams = vec![
-            json!({"id": id, "name": "Shop", "kind": "smart", "path": "shop", "width": 640,
-                "height": 360, "fps": 10, "wall": {"shown": true}}),
+            json!({"id": "a", "name": "Shop", "kind": "smart", "path": "shop", "enlarged": "sub",
+                "wall": {"shown": true}}),
             json!({"id": "b", "name": "Hidden", "kind": "smart", "path": "hidden"}),
             json!({"id": "c", "name": "Grid", "kind": "stitched", "path": "grid", "wall": {"shown": true}}),
             json!({"id": "../d", "name": "Odd", "kind": "smart", "path": "odd", "wall": {"shown": true}}),
         ];
         let (handler, state, cleanup) = handler_with(config);
-        let service = Arc::clone(&state.read().await.restream);
-        let watch = |ids: Value, ttl: u64| {
-            let params = json!({"client_id": "ui-1", "ids": ids, "ttl_ms": ttl});
+        let (service, hub) = {
+            let st = state.read().await;
+            (Arc::clone(&st.restream), Arc::clone(&st.events))
+        };
+        let id = "a";
+        let watch = |ids: Value, open: Value| {
+            let params = json!({"client_id": "ui-1", "ids": ids, "open": open, "ttl_ms": 10_000});
             let handler = &handler;
             async move { handler.dispatch("restream.watch", &params).await.unwrap() }
         };
-        let reply = watch(json!([]), 10_000).await;
+        let reply = watch(json!(["a", "b", "../d"]), Value::Null).await;
         let tiles = reply["tiles"].as_array().unwrap();
         assert_eq!(tiles.len(), 1, "only a smart one switched on: {reply}");
-        assert_eq!(tiles[0]["key"], format!("smart_{id}"));
+        assert_eq!(tiles[0]["key"], "smart_a");
         assert_eq!(tiles[0]["position"], Value::Null);
-        assert_eq!(service.wall.running(), 0, "not looked at, not drawn");
-
-        watch(json!([id, "b", "../d"]), 700).await;
-        assert_eq!(service.wall.running(), 1);
-        #[cfg(target_os = "linux")]
-        {
-            let path = crate::shm::ring_buffer::ring_path(&format!("smart_{id}"));
-            let mut picture = None;
-            for _ in 0..50 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                let Ok(ring) = std::fs::read(&path) else {
-                    continue;
-                };
-                let number = |at: usize| u32::from_le_bytes(ring[at..at + 4].try_into().unwrap());
-                let slot = nw_core::frame::shm::HEADER_BYTES
-                    + number(0) as usize * nw_core::frame::shm::SLOT_SIZE;
-                if number(slot) > 0 {
-                    picture = Some((number(slot), number(slot + 4), number(slot + 8)));
-                    break;
-                }
-            }
-            assert_eq!(picture, Some((640, 360, 640 * 360 * 3)), "RGB unless asked");
+        assert_eq!(tiles[0]["playing"], false);
+        assert_eq!(reply["opened"], Value::Null);
+        for not_on_the_wall in ["b", "c", "../d", "gone"] {
+            let reply = watch(json!([]), json!(not_on_the_wall)).await;
+            assert_eq!(reply["opened"], Value::Null, "{not_on_the_wall}");
         }
-        // The desktop crashed: it asks no more, and the drawing ends.
+
+        let opened = watch(json!([]), json!("a")).await["opened"].clone();
+        let calm =
+            json!({"id": "a", "cameras": ["cam-1", "cam-2"], "forward": [], "enlarged": "sub"});
+        assert_eq!(opened, calm);
+        hub.start(crate::events::NewEvent::new(
+            Some("cam-2".into()),
+            nw_core::event::EventKind::Object,
+            nw_core::event::EventSource::Onvif,
+        ));
+        let mut forward = Value::Null;
         for _ in 0..100 {
-            if service.wall.running() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            forward = watch(json!([]), json!("a")).await["opened"]["forward"].clone();
+            if forward == json!(["cam-2"]) {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(30)).await;
         }
-        assert_eq!(service.wall.running(), 0);
-
-        // The recorder stops: the ring goes at once, not with the next
-        // picture (a second away here), or it would be left in memory.
-        let slow = json!({"id": id, "stream": {"fps": 1, "codec": "vp8"}});
-        let slowed = handler.dispatch("restream.update_stream", &slow).await;
-        watch(json!([id]), 10_000).await;
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        assert_eq!(service.wall.running(), 1);
-        service.wall.stop();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(service.wall.running(), 0, "{}", slowed.is_ok());
-        #[cfg(target_os = "linux")]
-        {
-            let path = crate::shm::ring_buffer::ring_path(&format!("smart_{id}"));
-            assert!(!std::path::Path::new(&path).exists());
-        }
+        assert_eq!(
+            forward,
+            json!(["cam-2"]),
+            "a detection brings its camera forward"
+        );
+        assert_eq!(service.wall.rings(), 0, "and no picture was made");
 
         let position = json!({"page": 1, "row": 0, "col": 2, "row_span": 2, "col_span": 2});
         let place = json!({"tiles": [{"id": id, "position": position}, {"id": "gone", "position": position}]});
         let placed = handler.dispatch("restream.place_tiles", &place).await;
         assert_eq!(placed.unwrap(), json!({"placed": 1}));
-        assert_eq!(watch(json!([]), 0).await["tiles"][0]["position"], position);
+        assert_eq!(
+            watch(json!([]), Value::Null).await["tiles"][0]["position"],
+            position
+        );
         let on_disk = AppConfig::load_or_default(&cleanup.0).unwrap();
         assert_eq!(on_disk.restream.streams[0]["wall"]["position"], position);
         // An edit that does not name it leaves it where it is.

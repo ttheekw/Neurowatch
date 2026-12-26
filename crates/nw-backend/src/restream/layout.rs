@@ -349,4 +349,36 @@ mod tests {
         let huge = letterbox(u32::MAX, 1, Rect::new(0, 0, u32::MAX - 1, u32::MAX - 1));
         assert!(huge.width <= u32::MAX - 1);
     }
+
+    /// The desktop lays an opened SMARTV out itself: the same places.
+    #[test]
+    fn the_desktop_and_the_picture_agree() {
+        #[derive(serde::Deserialize)]
+        struct Case {
+            big: usize,
+            small: usize,
+            width: u32,
+            height: u32,
+            large: Vec<[u32; 4]>,
+            around: Vec<[u32; 4]>,
+        }
+        let plain = |rects: Vec<Rect>| -> Vec<[u32; 4]> {
+            rects
+                .iter()
+                .map(|r| [r.x, r.y, r.width, r.height])
+                .collect()
+        };
+        let cases: Vec<Case> =
+            serde_json::from_str(include_str!("fixtures/smart_layout.json")).unwrap();
+        for case in cases {
+            let (large, around) = if case.big == 0 {
+                (Vec::new(), tiles(case.small, case.width, case.height))
+            } else {
+                focus(case.big, case.small, case.width, case.height)
+            };
+            let what = format!("{} large, {} small", case.big, case.small);
+            assert_eq!(plain(large), case.large, "{what}");
+            assert_eq!(plain(around), case.around, "{what}");
+        }
+    }
 }

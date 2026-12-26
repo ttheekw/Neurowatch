@@ -164,6 +164,7 @@ pub fn check_cameras(session: &Session, method: &str, params: &mut Value) -> Res
     if method == "restream.watch" {
         if let Some(object) = params.as_object_mut() {
             object.insert("ids".into(), serde_json::json!([]));
+            object.remove("open");
         }
     }
     if method == "events.list"
@@ -366,6 +367,9 @@ pub fn filter_result(session: &Session, method: &str, mut result: Value) -> Resu
         "restream.watch" => {
             if let Some(tiles) = result.get_mut("tiles").and_then(Value::as_array_mut) {
                 tiles.clear();
+            }
+            if let Some(fields) = result.as_object_mut() {
+                fields.remove("opened");
             }
         }
         // Only the user's cameras' addresses; no combined stream (it may
@@ -762,10 +766,11 @@ mod tests {
     fn smart_streams_on_the_wall_are_not_for_camera_limited_users() {
         assert_eq!(required_role("restream.watch"), Role::Viewer);
         assert_eq!(required_role("restream.place_tiles"), Role::Operator);
-        let mut asked = json!({"client_id": "ui", "ids": ["s1"], "ttl_ms": 1000});
+        let mut asked = json!({"client_id": "ui", "ids": ["s1"], "open": "s1", "ttl_ms": 1000});
         check_cameras(&limited(), "restream.watch", &mut asked).unwrap();
         assert_eq!(asked["ids"], json!([]), "it may show any camera");
-        let tiles = json!({"tiles": [{"id": "s1", "name": "Shop"}]});
+        assert_eq!(asked.get("open"), None);
+        let tiles = json!({"tiles": [{"id": "s1", "name": "Shop"}], "opened": {"id": "s1"}});
         let shown = filter_result(&limited(), "restream.watch", tiles).unwrap();
         assert_eq!(shown, json!({"tiles": []}));
         assert!(check_cameras(&limited(), "restream.place_tiles", &mut json!({})).is_err());
