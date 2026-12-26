@@ -952,14 +952,14 @@ fn wire_appsink(
                 .map_err(|_| gstreamer::FlowError::Error)?;
 
             if let Ok(mut w) = writer_cb.lock() {
-                w.set_identity(buffer.pts().map(|pts| {
-                    crate::streams::frames::Identity {
-                        observed_us: 0,
-                        seq: 0,
-                        time_us: origin_ms
-                            .saturating_mul(1000)
-                            .saturating_add(i64::try_from(pts.useconds()).unwrap_or(i64::MAX)),
-                    }
+                // The place in the recording, not the picture's timestamp: a
+                // later file's go on from the run's start, and joined files'
+                // begin at 1000 s.
+                let into = crate::cloud::encoded_replay::stream_time_us(sample);
+                w.set_identity(into.map(|into| crate::streams::frames::Identity {
+                    observed_us: 0,
+                    seq: 0,
+                    time_us: origin_ms.saturating_mul(1000).saturating_add(into),
                 }));
                 w.write_frame(width, height, stride, pixels);
             }
@@ -1417,6 +1417,50 @@ mod tests {
         let worst = times.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
         assert!(worst <= 110, "a {worst} ms jump: {times:?}");
         assert!(times.last().copied().unwrap_or(0) >= 9_800);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The view stops a clip and places drawings by the time each picture
+    /// says it is from. A recording's later files continue the run's clock,
+    /// and joined files are given one that starts at 1000 s: neither is the
+    /// time in the recording.
+    #[cfg(unix)]
+    #[test]
+    fn every_picture_says_when_it_was_recorded() {
+        use nw_core::frame::shm::{FRAME_IDENTITIES_OFFSET, FRAME_IDENTITY_BYTES};
+
+        let (dir, segments) = recorded_run("clock");
+        let joined = super::play_units(&segments);
+        let alone = super::play_units(segments.get(1..2).expect("a later file"));
+        assert!(joined[0].paths.len() > 1 && alone[0].paths.len() == 1);
+        for (unit, seek_ms) in [
+            (&joined[0], 0),
+            (&joined[0], 6_500),
+            (&alone[0], 0),
+            (&alone[0], 1_000),
+        ] {
+            let key = format!("pb_clock_test_{}", uuid::Uuid::new_v4());
+            let sink = super::SegmentSink::Shm(Arc::new(Mutex::new(
+                crate::shm::ring_buffer::ShmRingBufferWriter::create(&key).expect("create ring"),
+            )));
+            let audio = Arc::new(AudioState::default());
+            // Opened paused: the picture shown is the one asked for.
+            let ready =
+                super::prepare_unit(&key, unit, seek_ms, true, &sink, &audio).expect("open");
+            let file =
+                std::fs::File::open(crate::shm::ring_buffer::ring_path(&key)).expect("open ring");
+            let ring = unsafe { memmap2::Mmap::map(&file) }.expect("map ring");
+            let slot = u32::from_le_bytes(ring[..4].try_into().unwrap()) as usize;
+            let at = FRAME_IDENTITIES_OFFSET + slot * FRAME_IDENTITY_BYTES + 8;
+            let time_us = i64::from_le_bytes(ring[at..at + 8].try_into().unwrap());
+            let off_ms = time_us / 1000 - (unit.start_ts + seek_ms);
+            assert!(
+                off_ms.abs() <= 110,
+                "{} files, {seek_ms} ms in: {off_ms} ms off",
+                unit.paths.len()
+            );
+            ready.discard();
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
