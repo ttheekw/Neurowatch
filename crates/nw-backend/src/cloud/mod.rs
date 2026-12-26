@@ -22,6 +22,7 @@ pub mod media_publish;
 pub mod playback_publish;
 pub mod previews;
 pub mod remote_config;
+pub mod restream_config;
 pub mod services;
 pub mod snapshots;
 pub mod thumbnails;

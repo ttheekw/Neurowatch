@@ -62,6 +62,11 @@
 //!   cancel`) are set up only by an owner or admin, as the device list says,
 //!   with each method's own fields; what they change is audited as that
 //!   portal user and device;
+//! * restreaming (`restream.get|update|add_stream|update_stream|
+//!   remove_stream`) is set up only by an owner or admin, as the device list
+//!   says ([`crate::cloud::restream_config`]): never where it listens, and
+//!   nothing is opened to the network without a login. Its passwords are
+//!   never sent back;
 //! * a camera's export watermark choice is changed only by an owner or admin,
 //!   as the device list says; the audit log names that portal user and
 //!   device. The recorder's own watermark setting (`exports`) is not
@@ -84,6 +89,7 @@ use crate::cloud::link::device_trust::{
     PortalActor,
 };
 use crate::cloud::mcp_policy::{self, McpGrant, Refusal};
+use crate::cloud::restream_config;
 use crate::ipc::handler::{IpcTransport, RpcHandler};
 use nw_core::json::ValueExt;
 
@@ -701,6 +707,16 @@ impl RemoteConfig {
             m if m.starts_with("plugins.official.") => {
                 let (request, caller) = official_request(m, params, actor)?;
                 self.call_as(m, Value::Object(request), &caller).await
+            }
+            m if m.starts_with("restream.") => {
+                if !is_manager(actor) {
+                    return Err(RESTREAM_FOR_MANAGERS.to_owned());
+                }
+                let request = {
+                    let state = self.state.read().await;
+                    restream_config::request(m, params, &state.config.restream)?
+                };
+                self.call(m, Value::Object(request), actor).await
             }
             "config.get" => self.config_get(actor).await,
             "config.set" => self.config_set(params, actor).await,
@@ -1624,6 +1640,11 @@ fn plugin_request(
 const PLUGINS_FOR_MANAGERS: &str =
     "Only an owner or admin of this recorder in NeuroWatch Cloud can manage its plugins";
 
+/// Why a portal user who is not an owner or admin cannot see or change
+/// restreaming.
+const RESTREAM_FOR_MANAGERS: &str =
+    "Only an owner or admin of this recorder in NeuroWatch Cloud can set up restreaming";
+
 /// Why a portal user who is not an owner or admin cannot set up NeuroWatch's
 /// own plugins.
 const OFFICIAL_FOR_MANAGERS: &str =
@@ -2052,6 +2073,63 @@ mod tests {
         );
         assert!(settings["recording"].is_object());
         assert!(listed.is_ok());
+    }
+
+    /// Restreaming is set up by an owner or admin, audited as that portal
+    /// user, with no password in any answer; nobody else sees it, even past
+    /// the role map.
+    #[tokio::test]
+    async fn managers_set_up_restreaming_and_nobody_else_sees_it() {
+        let (remote, state, path) = remote("restream");
+        for method in restream_config::METHODS {
+            for by in [
+                actor(DeviceRole::Viewer),
+                recovery_key(),
+                device(DeviceKind::Mcp, Some(DeviceRole::Owner)),
+            ] {
+                let asked = remote.execute(method, &json!({"id": "a"}), &by).await;
+                assert_eq!(
+                    asked.err().as_deref(),
+                    Some(RESTREAM_FOR_MANAGERS),
+                    "{method}"
+                );
+                let asked = remote
+                    .execute_from_portal(method, &json!({"id": "a"}), &by)
+                    .await;
+                assert_eq!(asked.err().as_deref(), Some(ROLE_NOT_ALLOWED), "{method}");
+            }
+        }
+        let by = actor(DeviceRole::Admin);
+        let on = json!({"config": {"enabled": true}});
+        let open = remote
+            .execute_from_portal("restream.update", &on, &by)
+            .await;
+        let login = json!({"config": {"access":
+            {"require_login": true, "username": "tv", "password": "s3cret-pw"}}});
+        let closed = remote
+            .execute_from_portal("restream.update", &login, &by)
+            .await;
+        let added = remote
+            .execute_from_portal(
+                "restream.add_stream",
+                &json!({"stream": {"name": "Shop", "kind": "smart", "wall": {"shown": true}}}),
+                &by,
+            )
+            .await;
+        let restream = state.read().await.config.restream.clone();
+        let logged = format!("{:?}", audit_entries(&state).await);
+        done(&state, &path).await;
+
+        assert!(open.unwrap_err().contains("user name and password"));
+        assert!(!restream.enabled && restream.access.require_login);
+        let added = added.unwrap();
+        assert_eq!(added["streams"][0]["name"], "Shop");
+        assert_eq!(added["streams"][0]["wall"]["shown"], false);
+        let answers = format!("{} {added}", closed.unwrap());
+        for secret in ["s3cret-pw", restream.access.password_ha1.as_str()] {
+            assert!(!answers.contains(secret) && !logged.contains(secret));
+        }
+        assert!(logged.contains(&format!("portal:{PORTAL_USER_ID}")));
     }
 
     /// The handler checks the role map itself, first: a role the map does
