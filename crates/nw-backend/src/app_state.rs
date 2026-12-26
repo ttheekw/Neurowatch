@@ -203,6 +203,7 @@ impl AppState {
         )));
         crate::camera_tls::sync_all(config.cameras.iter().chain(&config.cameras_over_limit));
         let signing_key = crate::export::signing::key_path(&config_path);
+        let unfinished_pack = config_path.with_file_name("evidence-pack.unfinished.json");
         let mut state = Self {
             config,
             config_path,
@@ -250,7 +251,8 @@ impl AppState {
             exports: Arc::new(
                 crate::export::ExportService::new()
                     .with_drawing_history(plugins.overlays.history.clone())
-                    .with_signing_key(signing_key),
+                    .with_signing_key(signing_key)
+                    .with_unfinished_pack_note(unfinished_pack),
             ),
             events,
             onvif_events: Arc::new(crate::onvif_events::OnvifEvents::new()),

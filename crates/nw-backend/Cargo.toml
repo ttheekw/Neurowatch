@@ -36,6 +36,11 @@ nw-backup-client = { workspace = true }
 nw-release-verify  = { workspace = true }
 flate2             = "1"
 rustls-native-certs = "0.8"
+# Evidence packs as one archive (src/export/pack/zip.rs): stored entries only
+# (clips and JPEGs do not compress) with ZIP64 for packs over 4 GiB, and the
+# reader `export.verify` checks an archive with. The version the build tree
+# already holds (third_party/webrtc-sys-build), without its compressors.
+zip                = { version = "9.7", default-features = false }
 
 tokio              = { workspace = true }
 serde              = { workspace = true }

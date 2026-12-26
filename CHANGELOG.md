@@ -146,6 +146,15 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   room are not counted as missed. If the causes cannot be read
   (for example from an older recorder), the gaps still show as **Not
   recorded** and playback works as before.
+- **Evidence packs.** **Evidence Pack…** in the Export Video window, beside an
+  event's **Export Clip…** and on bookmarks saves an incident from up to 16
+  cameras as one folder or `.zip`: a clip per camera, a contact sheet, a
+  summary with each camera's gaps, events and clock offset, and one signed
+  manifest for all of it. Choose **Original video** (as recorded, the default) or
+  **Play anywhere** (H.264), and whether to burn in the timestamp. It runs in the background with
+  progress and **Cancel**. **Verify Export…**, `nw-backend --verify-export` and
+  `scripts/verify_export.py` check a pack folder or `.zip`; single exports'
+  manifests are unchanged. See [Evidence packs](docs/signed-exports.md#evidence-packs).
 - **Fixed: the app froze for a moment with many cameras** at startup and
   whenever many cameras connected or disconnected together.
 - **Opening a window holds up the video wall for less time.** Settings builds

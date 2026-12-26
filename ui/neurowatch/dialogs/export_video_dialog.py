@@ -7,8 +7,10 @@ the playhead), then **Export…** asks where to save the file. The backend
 writes the MP4 (``export.start``, ``crates/nw-backend/src/export``); the
 dialog follows its progress (``export.status``) and can cancel it
 (``export.cancel``). A finished export says whether the recorder signed it.
-**Verify Export…** checks an exported clip against its signed manifest
-(``export.verify``). Every IPC call runs on a worker thread.
+**Verify Export…** checks an exported clip or evidence pack against its
+signed manifest (``export.verify``). **Evidence Pack…** opens the evidence
+pack window (``dialogs/evidence_pack_dialog.py``) for this camera and clip.
+Every IPC call runs on a worker thread.
 """
 
 from __future__ import annotations
@@ -39,7 +41,7 @@ from PySide6.QtWidgets import (
 from neurowatch.dialogs.message import ask
 from neurowatch.ipc.frame_reader import FrameReaderThread
 from neurowatch.ipc.sync_client import SyncIpcClient
-from neurowatch.models import clip_export, export_verify, watermark
+from neurowatch.models import clip_export, evidence_pack, export_verify, watermark
 from neurowatch.models.camera import CameraConfig
 from neurowatch.models.event_clips import camera_padding, clip_notes, event_clip
 from neurowatch.models.events import Event
@@ -376,6 +378,14 @@ class ExportVideoDialog(QDialog):
         )
         set_button_variant(self.verify_button, "secondary")
         self.verify_button.clicked.connect(self._on_verify)
+        self.pack_button = QPushButton("Evidence Pack…")
+        self.pack_button.setAccessibleName("Make an evidence pack")
+        self.pack_button.setToolTip(
+            "Save this time from several cameras as one signed folder or .zip, "
+            "with a contact sheet and a summary"
+        )
+        set_button_variant(self.pack_button, "secondary")
+        self.pack_button.clicked.connect(self._on_evidence_pack)
         self.close_button = QPushButton("Close")
         set_button_variant(self.close_button, "secondary")
         self.close_button.clicked.connect(self.reject)
@@ -386,6 +396,7 @@ class ExportVideoDialog(QDialog):
         row.addWidget(self.show_button)
         row.addWidget(self.cancel_export_button)
         row.addWidget(self.verify_button)
+        row.addWidget(self.pack_button)
         row.addStretch()
         row.addWidget(self.close_button)
         row.addWidget(self.export_button)
@@ -869,6 +880,51 @@ class ExportVideoDialog(QDialog):
         answer = result[0] if isinstance(result, list) and result else result
         text, tone = export_verify.verification_text(answer)
         self._set_status(text, tone)
+
+    def evidence_pack_prefill(self) -> evidence_pack.Prefill:
+        """What the evidence pack window starts with: this camera, and the clip
+        once recordings are loaded (else the range)."""
+        camera_id = self._loaded[0] if self._loaded else self.camera_combo.currentData()
+        clip = self.clip()
+        start, end = (
+            clip if clip else (_ms(self.from_edit.dateTime()), _ms(self.to_edit.dateTime()))
+        )
+        preset = self._event_preset[0] if self._event_preset else None
+        source = "custom"
+        ids: tuple[int, ...] = ()
+        if preset is not None and preset.camera_id == camera_id:
+            member_ids = getattr(preset, "member_ids", None)
+            if isinstance(member_ids, tuple) and member_ids:
+                source, ids = "review_item", tuple(member_ids)
+            else:
+                source = "bookmark" if preset.kind == "bookmark" else "event"
+                ids = (preset.id,)
+        return evidence_pack.Prefill(
+            camera_ids=(str(camera_id),) if camera_id else (),
+            start_ms=int(start),
+            end_ms=int(end),
+            source_kind=source,
+            event_ids=ids,
+        )
+
+    def _on_evidence_pack(self) -> None:
+        from neurowatch.dialogs.evidence_pack_dialog import EvidencePackDialog
+        from neurowatch.utils.dialogs import run_dialog
+
+        if self._session_id is not None:
+            self.timeline.stop_playback()
+            self._control("playback.set_playing", playing=False)
+        dialog = EvidencePackDialog(
+            self._cameras,
+            self._endpoint,
+            self,
+            prefill=self.evidence_pack_prefill(),
+            watermark_default=self._watermark_default,
+        )
+        try:
+            run_dialog(dialog)
+        finally:
+            dialog.shutdown()
 
     def _show_in_folder(self) -> None:
         if self._job is not None and self._job.path:

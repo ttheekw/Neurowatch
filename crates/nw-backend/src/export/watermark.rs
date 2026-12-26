@@ -208,12 +208,16 @@ impl WatermarkConfig {
 pub enum Made {
     Export,
     Snapshot,
+    /// Not a watermark: the time a user asked to burn onto an evidence
+    /// pack's clips (`export.pack_start`), shown as the camera and the
+    /// picture's recorded time only ([`Watermark::shown_lines`]).
+    Timestamp,
 }
 
 impl Made {
     fn verb(self) -> &'static str {
         match self {
-            Self::Export => "exported",
+            Self::Export | Self::Timestamp => "exported",
             Self::Snapshot => "snapshot",
         }
     }
@@ -304,6 +308,17 @@ impl Watermark {
             format!("{site} | {verb} {made} by {user}")
         };
         [format!("{camera} | {picture}"), second]
+    }
+
+    /// The lines drawn on a picture recorded at `picture_ms`: both
+    /// [`Self::lines`], or only the first (camera and picture time) for a
+    /// burned-in time ([`Made::Timestamp`]).
+    pub fn shown_lines(&self, picture_ms: i64) -> Vec<String> {
+        let [first, second] = self.lines(picture_ms);
+        match self.made {
+            Made::Timestamp => vec![first],
+            Made::Export | Made::Snapshot => vec![first, second],
+        }
     }
 }
 
@@ -499,7 +514,7 @@ impl Stamper {
     }
 
     fn overlay(&mut self, picture_ms: i64, width: u32, height: u32) -> Result<&Overlay, String> {
-        let lines = self.watermark.lines(picture_ms);
+        let lines = self.watermark.shown_lines(picture_ms);
         let key = lines.join("\n");
         let stale = self
             .cached
@@ -725,6 +740,14 @@ impl Burn {
     }
 }
 
+/// This computer's first working H.264 encoder as an encoder chain (the
+/// one watermarked exports use, [`choose_encoder`]), for an evidence pack's
+/// burned-in times and conversions to H.264. Trying the encoders can take a
+/// few seconds: a pack asks once. [`NO_ENCODER`] when none works.
+pub(crate) fn choose_h264_encoder() -> Result<String, String> {
+    choose_encoder()
+}
+
 /// The encoder `factory`, named [`ENCODER`], and its parser.
 pub(crate) fn encoder_chain(factory: &str) -> String {
     format!("{factory} name={ENCODER} ! h264parse")
@@ -870,8 +893,12 @@ pub(crate) fn whole_pictures_in(pipeline: &gstreamer::Bin) {
 /// about twice its bit rate, a keyframe every [`EXPORT_GOP`] pictures.
 /// Properties the encoder does not have are left alone.
 pub(crate) fn configure_encoder(encoder: &gstreamer::Element, width: u32, height: u32) {
-    let kbps = crate::streams::transcode::target_kbps(width, height, 0).saturating_mul(2);
-    crate::streams::transcode::configure_unsteered(encoder, kbps, EXPORT_GOP);
+    crate::streams::transcode::configure_unsteered(encoder, export_kbps(width, height), EXPORT_GOP);
+}
+
+/// The bitrate of a clip encoded again.
+pub(crate) fn export_kbps(width: u32, height: u32) -> u32 {
+    crate::streams::transcode::target_kbps(width, height, 0).saturating_mul(2)
 }
 
 /// Recorded times of the pictures going into a watermarked export, by the
