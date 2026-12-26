@@ -25,15 +25,13 @@ use std::time::{Duration, Instant};
 
 use nw_core::encoded::{EncodedAccessUnit, VideoCodec};
 use tokio::sync::RwLock;
-use tokio_util::sync::CancellationToken;
 
 use super::canvas::Canvas;
 use super::encoder::{self, Choice, EncoderPipeline};
 use super::tiles::{AppInputs, Counted, Counters, ViewInputs};
 use super::{lock, now_unix_us, Compositor, Geometry, Refresh, Settings};
 use crate::app_state::AppState;
-use crate::events::EventHub;
-use crate::restream::activity::{self, SharedActivity};
+use crate::restream::activity::SharedActivity;
 use crate::restream::config::{CompositeConfig, VideoFormat, WebPicture};
 use crate::restream::layout::{even, Rect};
 use crate::restream::streams::{self, CombinedStream};
@@ -160,8 +158,6 @@ struct Inner {
     screens: HashMap<String, Screen>,
     /// Numbers for runs and viewers.
     last: u64,
-    /// Ends the feed of events; there is one while anything is watched.
-    follow: Option<CancellationToken>,
 }
 
 impl Inner {
@@ -176,13 +172,7 @@ impl Inner {
     }
 
     fn remove(&mut self, id: &str) -> Option<Screen> {
-        let gone = self.screens.remove(id);
-        if self.screens.is_empty() {
-            if let Some(follow) = self.follow.take() {
-                follow.cancel();
-            }
-        }
-        gone
+        self.screens.remove(id)
     }
 }
 
@@ -190,7 +180,7 @@ impl Inner {
 #[derive(Default)]
 pub struct WebScreens {
     inner: Mutex<Inner>,
-    activity: Arc<SharedActivity>,
+    pub(in crate::restream) activity: Arc<SharedActivity>,
     counters: Arc<Counters>,
 }
 
@@ -224,13 +214,11 @@ impl WebScreens {
     }
 
     /// Send the stream `id` to `out`. Returns at once; a stream that cannot
-    /// be shown fails `out` a little later. Call it on the runtime: the
-    /// events are followed while anything is watched.
+    /// be shown fails `out` a little later.
     pub(crate) fn watch(
         self: &Arc<Self>,
         id: &str,
         streams: Arc<dyn WebStreams>,
-        hub: &EventHub,
         out: Arc<dyn TranscodeSink>,
     ) -> Result<WebViewer, String> {
         if ring_key(id).is_none() {
@@ -265,15 +253,6 @@ impl WebScreens {
                     encoder: None,
                 },
             );
-            if inner.follow.is_none() {
-                let follow = CancellationToken::new();
-                tokio::spawn(activity::follow(
-                    hub.subscribe(),
-                    Arc::clone(&self.activity),
-                    follow.clone(),
-                ));
-                inner.follow = Some(follow);
-            }
         }
         drop(inner);
         Ok(WebViewer {
@@ -706,12 +685,6 @@ mod tests {
         }
     }
 
-    fn hub() -> EventHub {
-        EventHub::new(Arc::new(Mutex::new(
-            crate::db::connection::open_in_memory().unwrap(),
-        )))
-    }
-
     async fn until(what: &str, done: impl Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !done() {
@@ -746,18 +719,13 @@ mod tests {
 
     #[tokio::test]
     async fn one_drawing_serves_every_viewer_and_ends_with_the_last() {
-        let (screens, hub) = (Arc::new(WebScreens::default()), hub());
+        let screens = Arc::new(WebScreens::default());
         let streams = Fake::new(WebPicture::Reduced);
         let (one, two) = (Arc::new(Seen::default()), Arc::new(Seen::default()));
         let watch = |seen: &Arc<Seen>| {
             let out = Arc::clone(seen) as Arc<dyn TranscodeSink>;
             screens
-                .watch(
-                    "shop",
-                    Arc::clone(&streams) as Arc<dyn WebStreams>,
-                    &hub,
-                    out,
-                )
+                .watch("shop", Arc::clone(&streams) as Arc<dyn WebStreams>, out)
                 .unwrap()
         };
         let first = watch(&one);
@@ -781,13 +749,12 @@ mod tests {
         until("nothing runs", || drawn(&screens) == 0).await;
         assert!(screens.counters().idle());
         assert_eq!(screens.encoder("shop"), None);
-        assert!(lock(&screens.inner).follow.is_none());
         assert!(!one.failed.load(Ordering::SeqCst) && !two.failed.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
     async fn a_picture_drawn_for_players_is_not_drawn_again() {
-        let (screens, hub) = (Arc::new(WebScreens::default()), hub());
+        let screens = Arc::new(WebScreens::default());
         let mut canvas = Canvas::new(1280, 720);
         canvas.clear(Yuv {
             y: 77,
@@ -800,7 +767,6 @@ mod tests {
             .watch(
                 "shop",
                 Fake::new(WebPicture::Full),
-                &hub,
                 Arc::clone(&seen) as Arc<dyn TranscodeSink>,
             )
             .unwrap();
@@ -824,11 +790,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_stream_that_is_gone_or_switched_off_ends_its_sessions() {
-        let (screens, hub) = (Arc::new(WebScreens::default()), hub());
+        let screens = Arc::new(WebScreens::default());
         let watch = |streams: Arc<Fake>| {
             let seen = Arc::new(Seen::default());
             let out = Arc::clone(&seen) as Arc<dyn TranscodeSink>;
-            (screens.watch("shop", streams, &hub, out).unwrap(), seen)
+            (screens.watch("shop", streams, out).unwrap(), seen)
         };
         let (_viewer, seen) = watch(Fake::new(WebPicture::Off));
         until("switched off", || seen.failed.load(Ordering::SeqCst)).await;
@@ -841,7 +807,7 @@ mod tests {
         until("nothing runs", || drawn(&screens) == 0).await;
         // An id the settings could not have got from NeuroWatch.
         let out = Arc::new(Seen::default());
-        assert!(screens.watch("../x", streams, &hub, out).is_err());
+        assert!(screens.watch("../x", streams, out).is_err());
     }
 
     #[tokio::test]
@@ -850,7 +816,7 @@ mod tests {
         if hardware().is_none() {
             return; // no graphics card encoder here
         }
-        let (screens, hub) = (Arc::new(WebScreens::default()), hub());
+        let screens = Arc::new(WebScreens::default());
         let Saved::Stream(stream, _) = lock(&Fake::new(WebPicture::Off).saved).clone() else {
             unreachable!()
         };
@@ -861,7 +827,7 @@ mod tests {
         });
         let seen = Arc::new(Seen::default());
         let out = Arc::clone(&seen) as Arc<dyn TranscodeSink>;
-        let viewer = screens.watch("shop", streams, &hub, out).unwrap();
+        let viewer = screens.watch("shop", streams, out).unwrap();
         until("units", || {
             lock(&seen.units).len() > 5 || seen.failed.load(Ordering::SeqCst)
         })

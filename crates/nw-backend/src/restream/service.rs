@@ -2,10 +2,10 @@
 //! RTSP server while they say so ([`RestreamService::run`]).
 //!
 //! Isolation:
-//! - Switched off (the default) it does nothing at all: no socket, no task
-//!   besides its own wait for a settings change.
-//! - Switched on with no player it listens and follows the event hub for
-//!   the Motion and Smart views (cheap); cameras are relayed and views
+//! - Switched off (the default) it has no socket and touches no camera: it
+//!   waits for a settings change and notes which cameras have activity, from
+//!   the event hub (cheap), for smart streams on desktops and in browsers.
+//! - Switched on with no player it listens; cameras are relayed and views
 //!   composed only while a player watches them.
 //! - A listen address that cannot be had (a port in use, a missing
 //!   address) leaves the status at `error` with the reason, tried again on
@@ -30,7 +30,6 @@ use tokio::sync::{broadcast, Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::app_state::AppState;
-use crate::events::EventHub;
 use crate::streams::transcode::TranscodeSink;
 
 use super::activity::{self, SharedActivity};
@@ -151,13 +150,10 @@ struct Live {
     endpoint: Endpoint,
     server: Server,
     views: Arc<CompositeViews>,
-    /// Ends the event hub follower.
-    follow: CancellationToken,
 }
 
 impl Live {
     async fn stop(self) {
-        self.follow.cancel();
         self.server.stop().await;
     }
 }
@@ -190,7 +186,10 @@ pub struct RestreamService {
     live: Mutex<Option<Live>>,
     changed: Notify,
     /// Recent motion and detections per camera, for the Motion and Smart
-    /// views. Kept across listener restarts; fed only while switched on.
+    /// views: one for the players, the desktops and the browsers, fed as long
+    /// as the recorder runs. Each having its own, fed only while watched, a
+    /// view opened after the motion showed other cameras large than one that
+    /// was open, and one that missed an end kept its camera large.
     activity: Arc<SharedActivity>,
     options: Options,
     /// Smart streams shown on desktop video walls; they need no server.
@@ -246,9 +245,9 @@ impl RestreamService {
             live: Mutex::new(None),
             changed: Notify::new(),
             web: Arc::new(WebScreens::new(Arc::clone(&activity))),
+            wall: Arc::new(WallScreens::new(Arc::clone(&activity))),
             activity,
             options,
-            wall: Arc::default(),
         }
     }
 
@@ -259,11 +258,10 @@ impl RestreamService {
         &self,
         id: &str,
         state: &Arc<RwLock<AppState>>,
-        hub: &EventHub,
         out: Arc<dyn TranscodeSink>,
     ) -> Result<WebViewer, String> {
         let streams = Arc::new(AppStreams::new(Arc::clone(state)));
-        self.web.watch(id, streams, hub, out)
+        self.web.watch(id, streams, out)
     }
 
     /// The settings changed: apply them now.
@@ -404,9 +402,16 @@ impl RestreamService {
         mut shutdown: broadcast::Receiver<()>,
     ) {
         let hub = Arc::clone(&state.read().await.events);
+        let followed = CancellationToken::new();
+        let _ended = followed.clone().drop_guard();
+        tokio::spawn(activity::follow(
+            hub.subscribe(),
+            Arc::clone(&self.activity),
+            followed,
+        ));
         loop {
             let config = state.read().await.config.restream.clone();
-            let retry = self.apply(&state, &hub, &config).await;
+            let retry = self.apply(&state, &config).await;
             let retry_wait = async {
                 if retry {
                     tokio::time::sleep(RETRY_AFTER).await;
@@ -440,12 +445,7 @@ impl RestreamService {
 
     /// Bring the server in line with `config`; `true` when it should be
     /// tried again later (the listener could not start).
-    async fn apply(
-        &self,
-        state: &Arc<RwLock<AppState>>,
-        hub: &Arc<EventHub>,
-        config: &RestreamConfig,
-    ) -> bool {
+    async fn apply(&self, state: &Arc<RwLock<AppState>>, config: &RestreamConfig) -> bool {
         let host = advertised(config).await;
         if !config.enabled {
             self.stop_live().await;
@@ -498,7 +498,7 @@ impl RestreamService {
             host: host.clone(),
             port: config.port,
         });
-        match self.start(state, hub, endpoint) {
+        match self.start(state, endpoint) {
             Ok(bound) => {
                 tracing::info!(bind = %bound, "Restreaming started");
                 self.set_base(Base {
@@ -551,7 +551,6 @@ impl RestreamService {
     fn start(
         &self,
         state: &Arc<RwLock<AppState>>,
-        hub: &Arc<EventHub>,
         endpoint: Endpoint,
     ) -> Result<SocketAddr, String> {
         let address = endpoint.address;
@@ -571,17 +570,10 @@ impl RestreamService {
         let server = Server::start(listener, directory, endpoint.access.clone(), self.options)
             .map_err(|error| bind_problem(address, &error))?;
         let bound = server.local_addr();
-        let follow = CancellationToken::new();
-        tokio::spawn(activity::follow(
-            hub.subscribe(),
-            Arc::clone(&self.activity),
-            follow.clone(),
-        ));
         *lock(&self.live) = Some(Live {
             endpoint,
             server,
             views,
-            follow,
         });
         Ok(bound)
     }
@@ -982,6 +974,70 @@ mod tests {
         assert_eq!(status.state, "error");
         assert!(status.detail.unwrap().contains("could not be read"));
         assert_eq!(running.service.bound_port(), None);
+        end(running).await;
+    }
+
+    #[tokio::test]
+    async fn a_smart_stream_opened_after_the_motion_shows_what_an_open_one_does() {
+        use crate::events::NewEvent;
+        use crate::restream::composite::bring_forward;
+        use crate::restream::composite::director::Director;
+        use crate::restream::composite::tiles::Snapshot;
+        use crate::restream::urls::ViewKind;
+
+        let mut config = AppConfig::default();
+        config.cameras = vec![CameraConfig::new("Yard", "rtsp://127.0.0.1:9/yard")];
+        let camera = config.cameras[0].id.clone();
+        let cameras = config.cameras.clone();
+        let running = start(config);
+        // Restreaming stays off.
+        wait_for("running", || !lock(&running.service.base).host.is_empty()).await;
+        let stream: CombinedStream = serde_json::from_value(serde_json::json!({
+            "id": "smartv", "name": "SMARTV", "kind": "smart", "path": "smartv",
+            "wall": {"shown": true}
+        }))
+        .unwrap();
+        let snapshot = Snapshot {
+            cameras,
+            settings: stream.view.clone(),
+        };
+        let desktop = |lease| {
+            let open = Some((&stream, &snapshot));
+            let opened = running.service.wall.watch("ui", &[], open, lease);
+            opened.unwrap().forward
+        };
+        let browser = |director: &mut Director| {
+            let seen = &running.service.web.activity;
+            bring_forward(
+                director,
+                ViewKind::Smart,
+                &snapshot,
+                seen,
+                std::time::Instant::now(),
+            )
+        };
+        // A desktop looked once and turned to something else.
+        assert!(desktop(Duration::from_millis(1)).is_empty());
+        let mut open_all_along = Director::default();
+        assert!(browser(&mut open_all_along).is_empty());
+
+        let hub = Arc::clone(&running.state.read().await.events);
+        let event = hub.start(NewEvent::new(
+            Some(camera.clone()),
+            nw_core::event::EventKind::Motion,
+            nw_core::event::EventSource::Plugin,
+        ));
+        wait_for("the browser's view", || {
+            browser(&mut open_all_along) == [camera.as_str()]
+        })
+        .await;
+        hub.end(event.id);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Within the time a camera is kept, every view shows it large.
+        assert_eq!(browser(&mut open_all_along), [camera.as_str()]);
+        assert_eq!(browser(&mut Director::default()), [camera.as_str()]);
+        assert_eq!(desktop(Duration::from_secs(10)), [camera.as_str()]);
         end(running).await;
     }
 }

@@ -11,7 +11,6 @@ use tokio::sync::RwLock;
 
 use super::media_publish::{EncodedSubmitter, LiveSourceRun, PublishError, SmartSourceOpener};
 use crate::app_state::AppState;
-use crate::events::EventHub;
 use crate::restream::composite::web::WebViewer;
 use crate::restream::RestreamService;
 use crate::streams::transcode::TranscodeSink;
@@ -20,19 +19,18 @@ pub struct CombinedStreams {
     state: Arc<RwLock<AppState>>,
     /// Read from `state` once, right after the start: [`Self::open`] must
     /// not wait for it.
-    parts: Arc<OnceLock<(Arc<RestreamService>, Arc<EventHub>)>>,
+    service: Arc<OnceLock<Arc<RestreamService>>>,
 }
 
 impl CombinedStreams {
     /// Call it on the runtime.
     pub fn new(state: Arc<RwLock<AppState>>) -> Self {
-        let parts = Arc::new(OnceLock::new());
-        let (filled, app) = (Arc::clone(&parts), Arc::clone(&state));
+        let service = Arc::new(OnceLock::new());
+        let (filled, app) = (Arc::clone(&service), Arc::clone(&state));
         tokio::spawn(async move {
-            let app = app.read().await;
-            let _ = filled.set((Arc::clone(&app.restream), Arc::clone(&app.events)));
+            let _ = filled.set(Arc::clone(&app.read().await.restream));
         });
-        Self { state, parts }
+        Self { state, service }
     }
 }
 
@@ -52,10 +50,10 @@ impl SmartSourceOpener for CombinedStreams {
         stream_id: &str,
         units: Arc<EncodedSubmitter>,
     ) -> Result<Box<dyn LiveSourceRun>, PublishError> {
-        let (service, hub) = self.parts.get().ok_or(PublishError::StreamUnavailable)?;
+        let service = self.service.get().ok_or(PublishError::StreamUnavailable)?;
         let out = units as Arc<dyn TranscodeSink>;
         let viewer = service
-            .watch_on_web(stream_id, &self.state, hub, out)
+            .watch_on_web(stream_id, &self.state, out)
             .map_err(|error| {
                 tracing::warn!(stream = %stream_id, %error, "Combined stream not shown on the web");
                 PublishError::StreamUnavailable

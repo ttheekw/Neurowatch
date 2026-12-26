@@ -18,14 +18,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use nw_core::event::EventNotice;
 use serde::Serialize;
-use tokio_util::sync::CancellationToken;
 
-use crate::events::EventHub;
 use crate::shm::ring_buffer::ShmRingBufferWriter;
 
-use super::activity::{self, SharedActivity};
+use super::activity::SharedActivity;
 use super::composite::canvas::Canvas;
 use super::composite::director::Director;
 use super::composite::tiles::Snapshot;
@@ -40,8 +37,6 @@ pub const MAX_LEASE: Duration = Duration::from_secs(30);
 const MAX_CLIENTS: usize = 32;
 /// Pictures handed over at once, whatever is asked for.
 const MAX_RINGS: usize = 16;
-/// How often the feed of events checks that a desktop still asks.
-const IDLE_CHECK: Duration = Duration::from_secs(2);
 /// The canvas's colours (BT.601, limited range) for the desktop's shader.
 const NV12_DESCRIPTOR: u32 = 1;
 
@@ -83,8 +78,6 @@ struct Inner {
     leases: HashMap<String, Lease>,
     /// Who is forward in each opened stream.
     directors: HashMap<String, Director>,
-    /// The events are followed ([`SharedActivity`]).
-    following: bool,
 }
 
 impl Inner {
@@ -113,16 +106,23 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl WallScreens {
+    /// `activity`: the one every view of the streams goes by, so that they
+    /// show the same cameras large.
+    pub fn new(activity: Arc<SharedActivity>) -> Self {
+        Self {
+            activity,
+            ..Self::default()
+        }
+    }
+
     /// `client` shows `streams` for the next `lease`, and has `open` large
-    /// (with the cameras and its settings now). Call it on the runtime: the
-    /// events are followed while anything is shown.
+    /// (with the cameras and its settings now).
     pub(crate) fn watch(
-        self: &Arc<Self>,
+        &self,
         client: &str,
         streams: &[CombinedStream],
         open: Option<(&CombinedStream, &Snapshot)>,
         lease: Duration,
-        hub: &EventHub,
     ) -> Option<Opened> {
         let now = Instant::now();
         let mut inner = lock(&self.inner);
@@ -144,10 +144,6 @@ impl WallScreens {
             );
         }
         inner.tidy(now);
-        if !inner.leases.is_empty() && !inner.following {
-            inner.following = true;
-            tokio::spawn(Arc::clone(self).follow(hub.subscribe()));
-        }
         let (stream, snapshot) = open.filter(|_| inner.leases.contains_key(client))?;
         let director = inner.directors.entry(stream.id.clone()).or_default();
         let forward = bring_forward(director, stream.kind, snapshot, &self.activity, now);
@@ -158,32 +154,6 @@ impl WallScreens {
             forward,
             enlarged: snapshot.settings.enlarged,
         })
-    }
-
-    /// Follow the events until no desktop asks any more.
-    async fn follow(self: Arc<Self>, notices: tokio::sync::broadcast::Receiver<EventNotice>) {
-        let feed = activity::follow(
-            notices,
-            Arc::clone(&self.activity),
-            CancellationToken::new(),
-        );
-        tokio::pin!(feed);
-        loop {
-            tokio::select! {
-                () = &mut feed => {
-                    lock(&self.inner).following = false;
-                    return;
-                }
-                () = tokio::time::sleep(IDLE_CHECK) => {
-                    let mut inner = lock(&self.inner);
-                    inner.tidy(Instant::now());
-                    if inner.leases.is_empty() {
-                        inner.following = false;
-                        return;
-                    }
-                }
-            }
-        }
     }
 
     /// `canvas` is the picture of `id` now: hand it to the desktops showing
@@ -301,11 +271,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_picture_is_handed_over_only_to_a_desktop_that_asks() {
+    #[test]
+    fn a_picture_is_handed_over_only_to_a_desktop_that_asks() {
         let screens = Arc::new(WallScreens::default());
-        let database = crate::db::connection::open_in_memory().unwrap();
-        let hub = EventHub::new(Arc::new(Mutex::new(database)));
         let id = format!("test-{}", uuid::Uuid::new_v4());
         let stream: CombinedStream = serde_json::from_value(serde_json::json!({
             "id": id, "name": "Shop", "kind": "smart", "path": "shop", "wall": {"shown": true}
@@ -315,7 +283,7 @@ mod tests {
         let canvas = Canvas::new(64, 36);
         screens.show(&id, &canvas);
         assert_eq!(screens.rings(), 0, "nobody asks");
-        let ask = |lease: Duration| screens.watch("ui", &streams, None, lease, &hub);
+        let ask = |lease: Duration| screens.watch("ui", &streams, None, lease);
         ask(Duration::from_secs(10));
         screens.show(&id, &canvas);
         assert_eq!(screens.rings(), 1);

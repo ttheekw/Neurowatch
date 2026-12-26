@@ -206,7 +206,7 @@ impl RestreamHandler {
         if request.client_id.is_empty() || request.client_id.len() > 128 {
             return Err(RpcError::invalid_params("Invalid client_id"));
         }
-        let (service, hub, on_wall, cameras) = {
+        let (service, on_wall, cameras) = {
             let st = self.state.read().await;
             let on_wall: Vec<CombinedStream> = streams::read(&st.config.restream.streams)
                 .into_iter()
@@ -217,7 +217,6 @@ impl RestreamHandler {
             let cameras = request.open.as_ref().map(|_| st.config.cameras.clone());
             (
                 Arc::clone(&st.restream),
-                Arc::clone(&st.events),
                 on_wall,
                 cameras.unwrap_or_default(),
             )
@@ -247,7 +246,6 @@ impl RestreamHandler {
             &shown,
             open.as_ref().map(|(stream, snapshot)| (*stream, snapshot)),
             Duration::from_millis(request.ttl_ms),
-            &hub,
         );
         Ok(json!({"tiles": tiles, "opened": opened}))
     }
@@ -593,6 +591,16 @@ mod tests {
             let st = state.read().await;
             (Arc::clone(&st.restream), Arc::clone(&st.events))
         };
+        // It follows the events, restreaming or not.
+        let (_running, stop) = tokio::sync::broadcast::channel(1);
+        tokio::spawn(Arc::clone(&service).run(Arc::clone(&state), stop));
+        while service
+            .status(&RestreamConfig::default(), &[])
+            .host
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let id = "a";
         let watch = |ids: Value, open: Value| {
             let params = json!({"client_id": "ui-1", "ids": ids, "open": open, "ttl_ms": 10_000});
