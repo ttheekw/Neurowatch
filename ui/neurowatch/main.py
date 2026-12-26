@@ -699,6 +699,7 @@ class MainWindow(QMainWindow):
         self._performance_page = PerformancePage(
             client_factory=lambda: SyncIpcClient(endpoint=endpoint),
             refresh_interval_ms=2000,
+            security_client_factory=lambda: SyncIpcClient(endpoint=endpoint),
         )
         self._performance_page.test_system_requested.connect(lambda: self._open_test_system())
         self._performance_page.test_system_button.setVisible(may("admin"))

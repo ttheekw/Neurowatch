@@ -95,6 +95,12 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   address on the recorder's network with its admin password, after you
   confirm, then searches again so you can add it. Dahua-family cameras are
   found only. More brands will be added over time.
+- **Camera security check.** ≡ menu → **Diagnostics** → **Camera security**
+  (administrators only) checks each camera for a default, empty or short saved
+  password, video or control without encryption, a certificate that changed, a
+  firmware version that changed, and a public internet address, and says what to
+  do about each. Passwords are compared with a list on this computer; nothing is
+  tried on the cameras. It cannot see port forwarding on your router.
 - **Stream health check for each camera.** Diagnostics → **Camera health &
   connections** shows a verdict on each camera (Healthy, Tuning advised,
   Issues found or Waiting for data), its keyframe interval, frame rate,

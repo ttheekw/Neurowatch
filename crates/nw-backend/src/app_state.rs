@@ -163,6 +163,8 @@ pub struct AppState {
     /// The recording proof's on-demand check and latest results
     /// (`recording::proof`).
     pub proof: Arc<crate::recording::proof::ProofService>,
+    /// Each camera's security check (`camera_security`).
+    pub security: Arc<crate::camera_security::CameraSecurity>,
 }
 
 impl AppState {
@@ -266,6 +268,7 @@ impl AppState {
             license: crate::license::LicenseState::unloaded(),
             relocation: Arc::default(),
             proof: Arc::default(),
+            security: Arc::default(),
         };
         state.sync_pool();
         state

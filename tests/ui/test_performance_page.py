@@ -544,3 +544,26 @@ def test_restreaming_says_who_watches_and_what_it_costs(qtbot):
     client.restream = _restream([{**view, "clients": 0, "encoder": None}], "off")
     _wait_render(qtbot, page)
     assert not any(label.isVisibleTo(page) for row in page._restream_rows for label in row)
+
+
+def test_the_camera_security_section_is_built_only_with_its_client(qtbot):
+    page = PerformancePage(ipc_client=_StubClient(_snapshot()), refresh_interval_ms=0)
+    qtbot.addWidget(page)
+    assert page.security_section is None
+
+    secure = PerformancePage(
+        ipc_client=_StubClient([_snapshot(), _snapshot()]),
+        refresh_interval_ms=0,
+        security_client_factory=_StubClient,
+    )
+    qtbot.addWidget(secure)
+    section = secure.security_section
+    assert section is not None
+    # Read once each time the view opens, not on the stats timer.
+    with qtbot.waitSignal(section.reports_rendered, timeout=2000):
+        secure.start_refresh()
+    secure.set_camera_names({"cam-1": "Garden"})
+    assert section._names == {"cam-1": "Garden"}
+    secure.stop_refresh()
+    secure.close()
+    assert not section.is_busy()

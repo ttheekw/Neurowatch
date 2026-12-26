@@ -423,7 +423,8 @@ async fn ask_devices(probes: Vec<(Ipv4Addr, onvif::ProbeMatch)>) -> Vec<Device> 
                 tokio::time::timeout(ASK_ONE, crate::camera_identity::ask_onvif(&url, None))
                     .await
                     .ok()
-                    .flatten();
+                    .flatten()
+                    .map(|(hardware, _)| hardware);
             Some(Device {
                 ip,
                 serial: hardware.as_ref().and_then(|h| h.serial.clone()),
@@ -512,7 +513,7 @@ impl Lan for RealLan {
                 }
             }
             if let Some(url) = &check.device_url {
-                if let Some(hardware) = crate::camera_identity::ask_onvif(url, None).await {
+                if let Some((hardware, _)) = crate::camera_identity::ask_onvif(url, None).await {
                     return Verification::Accepted {
                         serial: hardware.serial,
                     };

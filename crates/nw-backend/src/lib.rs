@@ -12,6 +12,7 @@ mod camera_auth;
 mod camera_credentials;
 pub mod camera_identity;
 pub mod camera_recovery;
+pub mod camera_security;
 pub mod camera_tls;
 pub mod cli;
 pub mod cloud;
