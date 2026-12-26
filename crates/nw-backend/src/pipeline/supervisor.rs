@@ -155,8 +155,9 @@ pub struct PipelineSupervisor {
     /// reconnect the camera.
     subscription: Option<crate::streams::Subscription>,
     feed: Option<crate::streams::feed::VideoFeed>,
-    /// This view's stream was just switched: start at the present.
-    catch_up_place: Option<super::catch_up::Place>,
+    /// Until this view first subscribed: start at the present if the
+    /// connection is open (`true`: the user just switched its stream).
+    catch_up_places: Option<(super::catch_up::Places, bool)>,
     /// `catch_up::LIMIT` (tests: shorter).
     catch_up_limit: Duration,
     /// Decoding what the hub kept, out of sight; `(first unit's time, it)`.
@@ -245,7 +246,7 @@ impl PipelineSupervisor {
             shared_any: false,
             subscription: None,
             feed: None,
-            catch_up_place: None,
+            catch_up_places: None,
             catch_up_limit: super::catch_up::LIMIT,
             catch_up: None,
             frame_ids: Arc::default(),
@@ -270,10 +271,11 @@ impl PipelineSupervisor {
         self
     }
 
-    /// This view replaces one of another stream of the camera: start at the
-    /// present, not at the camera's next keyframe (`pipeline::catch_up`).
-    pub fn with_catch_up(mut self, place: Option<super::catch_up::Place>) -> Self {
-        self.catch_up_place = place;
+    /// Start at the present, not at the camera's next keyframe, when the
+    /// connection is already open (`pipeline::catch_up`). `switched`: the user
+    /// just changed this camera's stream.
+    pub fn with_catch_up(mut self, places: super::catch_up::Places, switched: bool) -> Self {
+        self.catch_up_places = Some((places, switched));
         self
     }
 
@@ -452,15 +454,22 @@ impl PipelineSupervisor {
             self.subscription = None;
         }
         self.borrowing = borrowing;
+        let place = if shared && self.subscription.is_none() {
+            self.take_turn(borrowing)
+        } else {
+            None
+        };
+        if *self.stop_rx.borrow() {
+            return; // stopped while it waited for its turn
+        }
         if shared && self.subscription.is_none() {
             let Some(hubs) = &self.hubs else {
                 return;
             };
-            let place = self.catch_up_place.take().filter(|_| !borrowing);
             let policy = if borrowing {
                 crate::streams::SubscriberPolicy::shared_view()
             } else if place.is_some() {
-                crate::streams::SubscriberPolicy::desktop_switch()
+                crate::streams::SubscriberPolicy::desktop_catch_up()
             } else {
                 crate::streams::SubscriberPolicy::desktop_view()
             };
@@ -1151,13 +1160,31 @@ impl PipelineSupervisor {
     fn follow_catch_up(&mut self) -> Option<State> {
         let (_, catch_up) = self.catch_up.as_ref()?;
         if catch_up.reached() {
-            tracing::info!(cam_id = %self.cam_id, after_ms = catch_up.elapsed().as_millis() as u64, "Switched view reached the present");
+            tracing::info!(cam_id = %self.cam_id, after_ms = catch_up.elapsed().as_millis() as u64, "Desktop view reached the present");
             self.end_catch_up();
         } else if catch_up.too_slow(self.catch_up_limit) {
             tracing::warn!(cam_id = %self.cam_id, "Too slow to catch up with the camera; the view starts at its next keyframe");
             return self.start_over();
         }
         None
+    }
+
+    /// A place to catch up with a connection that holds pictures, waiting a
+    /// moment for one; `None`: start the ordinary way. Asked once per view.
+    fn take_turn(&mut self, borrowing: bool) -> Option<super::catch_up::Place> {
+        let (places, switched) = self.catch_up_places.take()?;
+        let hubs = Arc::clone(self.hubs.as_ref()?);
+        if borrowing || !hubs.has_pictures(&self.config) {
+            return None;
+        }
+        let until = Instant::now() + super::catch_up::TURN;
+        loop {
+            let place = places.take(switched);
+            if place.is_some() || Instant::now() >= until || *self.stop_rx.borrow() {
+                return place;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// The limits of an ordinary view again, and its place given back.
@@ -2210,7 +2237,7 @@ pub(crate) mod tests {
     /// The times (camera's, ms) of the pictures a view shows and when it
     /// showed them, joining a recorded camera 3 s after its only keyframe
     /// for 10 s (the bug: full screen stood still until the next one).
-    fn pictures_after_a_switch(limit: Duration, watch: Duration) -> Vec<(u64, u64)> {
+    fn pictures_after_a_switch(busy: usize, limit: Duration, watch: Duration) -> Vec<(u64, u64)> {
         use gstreamer::prelude::*;
         use std::sync::{Arc, Mutex};
 
@@ -2261,7 +2288,10 @@ pub(crate) mod tests {
         let (state_tx, _state) = tokio::sync::watch::channel(String::new());
         let (info_tx, _info) = tokio::sync::watch::channel(super::StreamInfo::default());
         let seen = Arc::new(Seen(Instant::now(), Mutex::default()));
-        let place: super::super::catch_up::Place = Arc::default();
+        let places = super::super::catch_up::Places::default();
+        let held: Vec<_> = std::iter::from_fn(|| places.take(false))
+            .take(busy)
+            .collect();
         let mut supervisor = super::PipelineSupervisor::new(
             camera,
             crate::pipeline::hwaccel::HwAccelKind::Software,
@@ -2274,7 +2304,7 @@ pub(crate) mod tests {
         .with_headless(true)
         .with_frame_tap(seen.clone())
         .with_stream_hubs(Arc::clone(&hubs))
-        .with_catch_up(Some(Arc::clone(&place)))
+        .with_catch_up(places.clone(), false)
         .with_shared_any();
         supervisor.catch_up_limit = limit;
         let view = std::thread::spawn(move || supervisor.run());
@@ -2282,7 +2312,7 @@ pub(crate) mod tests {
         while Instant::now() < until {
             recorder.recv(Duration::from_millis(20)); // it writes as it comes
         }
-        assert_eq!(Arc::strong_count(&place), 1, "its place is given back");
+        assert_eq!(places.taken(), held.len(), "its place is given back");
         stop_tx.send(true).unwrap();
         view.join().unwrap();
         assert_eq!(recorder.dropped(), 0, "the recorder never waits for a view");
@@ -2293,9 +2323,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_switched_view_shows_the_present_at_once_and_keeps_moving() {
-        let shown =
-            pictures_after_a_switch(super::super::catch_up::LIMIT, Duration::from_millis(3500));
+    fn a_view_of_an_open_connection_shows_the_present_at_once_and_keeps_moving() {
+        let shown = pictures_after_a_switch(
+            0,
+            super::super::catch_up::LIMIT,
+            Duration::from_millis(3500),
+        );
         let (first, at) = shown[0];
         assert!(first >= 2500, "the first picture shown is old: {first} ms");
         assert!(at < 2000, "nothing shown for {at} ms");
@@ -2306,8 +2339,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_view_without_a_turn_starts_as_before_after_a_second() {
+        let limit = super::super::catch_up::LIMIT;
+        let shown = pictures_after_a_switch(usize::MAX, limit, Duration::from_millis(2500));
+        let (first, at) = shown[0];
+        assert!(first < 1000, "from the last keyframe, as any view: {first}");
+        assert!((900..2200).contains(&at), "it waited {at} ms");
+    }
+
+    #[test]
     fn a_view_too_slow_to_catch_up_starts_at_the_next_keyframe() {
-        let shown = pictures_after_a_switch(Duration::ZERO, Duration::from_millis(9500));
+        let shown = pictures_after_a_switch(0, Duration::ZERO, Duration::from_millis(9500));
         assert!(shown[0].0 < 1000, "from the last keyframe, as any view");
         // The keyframe 10 s into the camera, 7 s after the switch.
         let moving = shown.iter().filter(|(_, at)| *at > 7500).count();

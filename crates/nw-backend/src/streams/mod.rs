@@ -649,6 +649,16 @@ impl StreamHubs {
         None
     }
 
+    /// Whether the camera's connection is open and holds pictures a new
+    /// subscriber can start from.
+    pub(crate) fn has_pictures(&self, camera: &CameraConfig) -> bool {
+        let hub = {
+            let hubs = lock(&self.hubs);
+            hubs.get(&SourceKey::of(&self.current(camera))).cloned()
+        };
+        hub.is_some_and(|hub| !hub.closed.load(Ordering::SeqCst) && lock(&hub.core).cached().0 > 0)
+    }
+
     /// Existing channels only: asking never opens or decodes another stream.
     pub(crate) fn decoded_candidates(&self, camera: &CameraConfig) -> Vec<Arc<decoded::Channel>> {
         let masks = privacy::mask_key(&self.current(camera));

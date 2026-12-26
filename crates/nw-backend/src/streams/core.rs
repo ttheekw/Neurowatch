@@ -287,7 +287,7 @@ mod tests {
             hub.publish(video(i * 40, i == 0));
         }
         let (_, tile) = hub.subscribe(SubscriberPolicy::desktop_view());
-        let (_, switched) = hub.subscribe(SubscriberPolicy::desktop_switch());
+        let (_, switched) = hub.subscribe(SubscriberPolicy::desktop_catch_up());
         assert_eq!(switched.started_with(), Some((0, 224 * 40 * 1_000_000)));
         assert_eq!(tile.started_with(), None);
         // 4 s arrive before it has decoded that: still nothing is lost.

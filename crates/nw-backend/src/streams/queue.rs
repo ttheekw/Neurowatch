@@ -158,12 +158,12 @@ impl SubscriberPolicy {
         }
     }
 
-    /// A desktop view just switched to this stream (a camera made full
-    /// screen): the hub's whole cached GOP, so it reaches the present without
+    /// A desktop view that starts on a connection already open (a camera made
+    /// full screen, the wall's tiles when it goes back): the hub's whole cached GOP, so it reaches the present without
     /// waiting for the camera's next keyframe, and room for what arrives
     /// while it catches up. Then it follows as [`Self::desktop_view`]
     /// (`pipeline::catch_up`).
-    pub fn desktop_switch() -> Self {
+    pub fn desktop_catch_up() -> Self {
         Self {
             max_units: 512,
             max_span: Duration::from_secs(6),
@@ -276,8 +276,10 @@ impl SubscriberPolicy {
     }
 }
 
-/// How long a viewer's connection stays open after the last viewer left.
-pub const LIVE_LINGER: Duration = Duration::from_secs(10);
+/// How long a viewer's connection stays open after the last viewer left: back
+/// from one camera to the wall within a minute, no camera reconnects (the
+/// user's choice, 2026-12-26; it was 10 s). Only traffic: nothing is decoded.
+pub const LIVE_LINGER: Duration = Duration::from_secs(60);
 
 /// One item a subscriber receives.
 #[derive(Debug, Clone)]
