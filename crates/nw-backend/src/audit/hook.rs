@@ -86,6 +86,7 @@ const CONFIG_METHODS: &[&str] = &[
     "restream.update_stream",
     "restream.remove_stream",
     "alerts.set",
+    "recording.proof.config.set",
     "plugins.set",
     "plugins.add",
     "plugins.approve",

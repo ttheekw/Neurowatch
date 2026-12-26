@@ -9,6 +9,7 @@ pub mod floor_plans_handler;
 pub mod handler;
 pub mod mqtt_handler;
 pub mod plugins_handler;
+pub mod proof_handler;
 pub mod recording_handler;
 pub mod restream_handler;
 #[cfg(test)]

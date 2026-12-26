@@ -96,6 +96,8 @@ class TitleBar(QWidget):
     # ≡ → License → Manage License…: Settings, opened on its License page.
     license_requested = Signal()
     alerts_requested = Signal()
+    # "Test My System…": check that every camera recorded (admin).
+    test_system_requested = Signal()
     users_requested = Signal()
     audit_log_requested = Signal()
     change_password_requested = Signal()
@@ -375,6 +377,7 @@ class TitleBar(QWidget):
         if admin:
             menu.addAction("Settings", lambda: self.settings_requested.emit())
             menu.addAction("Alert Notifications…", lambda: self.alerts_requested.emit())
+            menu.addAction("Test My System…", lambda: self.test_system_requested.emit())
             menu.addAction("Users && Permissions…", lambda: self.users_requested.emit())
             menu.addAction("Audit Log…", lambda: self.audit_log_requested.emit())
         self._add_license_menu(menu, admin)

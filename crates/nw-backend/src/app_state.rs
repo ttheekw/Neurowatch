@@ -160,6 +160,9 @@ pub struct AppState {
     pub license: crate::license::LicenseState,
     /// Offline cameras found at another address (`camera_recovery`).
     pub relocation: Arc<crate::camera_recovery::CameraRecovery>,
+    /// The recording proof's on-demand check and latest results
+    /// (`recording::proof`).
+    pub proof: Arc<crate::recording::proof::ProofService>,
 }
 
 impl AppState {
@@ -262,6 +265,7 @@ impl AppState {
             identities: Arc::default(),
             license: crate::license::LicenseState::unloaded(),
             relocation: Arc::default(),
+            proof: Arc::default(),
         };
         state.sync_pool();
         state
