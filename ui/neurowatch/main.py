@@ -2877,10 +2877,11 @@ class MainWindow(QMainWindow):
         self._plugins_view.apply_theme(theme)
         self._playback_view.apply_key_theme(theme)
         root = self.centralWidget()
-        if root is not None:
-            root.setStyleSheet(
-                "background-color: #f3f6fb;" if theme == "light" else "background-color: #12121c;"
-            )
+        # Only when it changes: setting it again restyles every widget of the
+        # window, which stopped the video for 1.1 s with 64 cameras.
+        sheet = "background-color: #f3f6fb;" if theme == "light" else "background-color: #12121c;"
+        if root is not None and root.styleSheet() != sheet:
+            root.setStyleSheet(sheet)
         self._title_bar.set_site_name(self._config.get("site_name", "My Site"))
         grid = self._config.get("wall", {})
         # Grids are square: an older shape (8×4, custom) shows as the

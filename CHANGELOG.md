@@ -92,6 +92,8 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   the page you see and adds the others while the video plays on, Diagnostics
   fills in a few cameras at a time, and saving a camera no longer builds the
   whole camera list again.
+- **Fixed: the video wall stopped for a second or more after saving Settings**
+  with many cameras. The window is restyled only when the theme changes.
 - **Users & permissions, Restreaming and Diagnostics match the rest of the app.**
   Users & permissions has a side menu like Settings, in place of tabs that did
   not fit. Restreaming has cards and visible fields, uses the width of a large

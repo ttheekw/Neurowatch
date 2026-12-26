@@ -7,7 +7,7 @@ from typing import ClassVar
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, Qt
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtGui import QKeyEvent, QPalette
 from PySide6.QtWidgets import QApplication, QLabel, QMenu, QPushButton
 
 from neurowatch.dialogs.new_window_dialog import NewWindowDialog, PageSummary, WindowSummary
@@ -887,6 +887,58 @@ def test_the_tile_label_setting_reaches_this_window_and_every_other(win) -> None
     window._config["ui"]["show_tile_info"] = True
     window._apply_settings()
     assert all(cell._info_shown for wall in window._walls() for cell in wall._cells)
+
+
+def test_settings_restyle_the_window_only_when_the_theme_changes(win, qtbot, monkeypatch) -> None:
+    """Setting the window's style sheet again, though the same, restyled every
+    widget in it: the video stopped for 1.1 s with 64 cameras."""
+    from PySide6.QtWidgets import QWidget
+
+    from neurowatch.theme import apply_app_theme
+
+    window = win
+    _load(window, 10)
+    assert window._open_detached_window(1) is not None
+    window.show()
+    window._content_stack.setCurrentWidget(window._playback_view)
+    root = window.centralWidget()
+    applied: list[str] = []
+    real = root.setStyleSheet
+    monkeypatch.setattr(root, "setStyleSheet", lambda sheet: (applied.append(sheet), real(sheet)))
+
+    def colours() -> dict[QWidget, tuple[str, ...]]:
+        """Of every widget in this window and the extra one, Playback too."""
+        roles = (QPalette.ColorRole.Window, QPalette.ColorRole.WindowText, QPalette.ColorRole.Text)
+        return {
+            widget: tuple(widget.palette().color(role).name() for role in roles)
+            for top in (window, *window._detached)
+            for widget in (top, *top.findChildren(QWidget))
+        }
+
+    def use(theme: str) -> None:
+        window._config.setdefault("ui", {})["theme"] = theme
+        window._apply_settings()
+
+    try:
+        use("dark")
+        applied.clear()
+        window._config["site_name"] = "Other name"
+        use("dark")
+        assert applied == [], "nothing to restyle"
+        shown = {}
+        for count, theme in enumerate(("light", "dark"), start=1):
+            use(theme)
+            use(theme)  # saving Settings applies them twice
+            assert len(applied) == count
+            shown[theme] = colours()
+            # The same as styled from scratch: nothing kept an old colour.
+            sheet = root.styleSheet()
+            real("")
+            real(sheet)
+            assert colours() == shown[theme]
+        assert shown["light"][root] != shown["dark"][root]
+    finally:
+        apply_app_theme(QApplication.instance(), "dark")
 
 
 def test_counts_stay_on_their_own_tile_and_the_plugins_page_shares_the_choice(
