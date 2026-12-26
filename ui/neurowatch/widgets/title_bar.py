@@ -71,7 +71,7 @@ QPushButton {
 QPushButton:hover, QPushButton:focus { background: #2a2a40; color: white; }
 """
 
-TABS = ("live", "playback", "events", "floorplans", "plugins", "settings")
+TABS = ("live", "playback", "events", "floorplans", "smart", "plugins", "settings")
 #: Views opened from the ≡ menu rather than a tab of their own.
 MENU_VIEWS = ("diagnostics", "restreaming")
 #: Tab names that are not just the key capitalized.

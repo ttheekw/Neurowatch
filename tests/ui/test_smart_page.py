@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from PySide6.QtGui import QGuiApplication
 from test_restream_page import FakeRecorder, _stream
+from test_wall_layouts_window import layouts_file, make_win, messages, win  # noqa: F401
 
 from neurowatch.dialogs.combined_stream_dialog import CombinedStreamDialog
 from neurowatch.widgets import restream_page, smart_page
@@ -122,3 +123,13 @@ def test_many_smart_streams_are_paged(recorder, open_page) -> None:
     assert len(page.rows) == 8 and page.pager.isVisible()
     page.pager.next.click()
     assert page.rows[0].name == "View 08"
+
+
+def test_the_smart_tab_opens_its_page_and_leaves_it(win, monkeypatch) -> None:  # noqa: F811
+    monkeypatch.setattr(win._smart_page, "_run", lambda *args: None)
+    win._title_bar.show_tab("smart")
+    assert win._content_stack.currentWidget() is win._smart_page and win._toolbar.isHidden()
+    stops: list[bool] = []
+    monkeypatch.setattr(win._smart_page, "stop", lambda: stops.append(True))
+    win._title_bar.show_tab("live")
+    assert stops == [True] and win._content_stack.currentIndex() == 0

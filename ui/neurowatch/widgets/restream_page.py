@@ -49,6 +49,7 @@ from neurowatch.models.restream import (
     DEFAULT_PORT,
     KEPT_SECRET,
     MAX_STREAMS,
+    VIEW_KEYS,
     CameraUrls,
     CombinedStream,
     RestreamSettings,
@@ -896,6 +897,17 @@ class RestreamPage(QWidget):
         damaged = CombinedStream(id=row.stream_id, name=row.name)
         self._open_stream(self._streams.get(row.stream_id, damaged))
 
+    @staticmethod
+    def _kinds_for(stream: CombinedStream | None) -> tuple[str, ...]:
+        """New smart streams are added in the Smart tab; one that cannot be
+        read may have been of any kind."""
+        if stream is None:
+            return tuple(key for key in VIEW_KEYS if key != "smart")
+        if not stream.path:
+            return VIEW_KEYS
+        smart = stream.kind == "smart"
+        return tuple(key for key in VIEW_KEYS if (key == "smart") == smart)
+
     def _open_stream(self, stream: CombinedStream | None) -> None:
         if not self._can_edit() or self._saved is None:
             return
@@ -907,6 +919,7 @@ class RestreamPage(QWidget):
             base=self._urls.base or f"rtsp://{self.lan_label.text()}:{self._saved.port}",
             formats=self._formats,
             stream=stream,
+            kinds=self._kinds_for(stream),
             parent=self,
         )
         dialog.saved.connect(self._take_saved)
