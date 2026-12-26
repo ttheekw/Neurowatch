@@ -87,6 +87,10 @@ const CONFIG_METHODS: &[&str] = &[
     "restream.remove_stream",
     "alerts.set",
     "recording.proof.config.set",
+    "alerts.snooze",
+    "alerts.unsnooze",
+    "alerts.add_ignore_spot",
+    "alerts.remove_ignore_spot",
     "plugins.set",
     "plugins.add",
     "plugins.approve",
@@ -585,6 +589,62 @@ mod tests {
                 "{method} must not be audited nor wait for a lock"
             );
         }
+    }
+
+    /// Snoozing a camera's alerts and changing ignore spots are audited as
+    /// configuration changes, with what changed.
+    #[tokio::test]
+    async fn alert_snoozes_and_ignore_spots_are_audited() {
+        let state = Arc::new(RwLock::new(AppState::new(
+            AppConfig::default(),
+            std::env::temp_dir().join(format!("nw-audit-hook-{}.json", uuid::Uuid::new_v4())),
+            HwAccelKind::Software,
+        )));
+        for method in [
+            "alerts.snooze",
+            "alerts.unsnooze",
+            "alerts.add_ignore_spot",
+            "alerts.remove_ignore_spot",
+        ] {
+            assert!(
+                matches!(
+                    before(method, &json!({"camera_id": "cam-1"}), &state).await,
+                    Some(Pending::Config { .. })
+                ),
+                "{method}"
+            );
+        }
+        assert!(before("alerts.explain", &json!({"event_id": 1}), &state)
+            .await
+            .is_none());
+        let pending = before("alerts.snooze", &json!({"camera_id": "cam-1"}), &state)
+            .await
+            .unwrap();
+        state.write().await.config.alerts.snoozes.insert(
+            "cam-1".into(),
+            crate::alerts::AlertSnooze { until_ms: 5_000 },
+        );
+        after(pending, &Caller::system(), &Ok(json!({})), &state).await;
+        let audit = Arc::clone(&state.read().await.audit);
+        audit.flush().await;
+        let entries = {
+            let st = state.read().await;
+            let db = st.db.lock().unwrap();
+            crate::audit::store::list(
+                &db,
+                &crate::audit::store::Filter {
+                    limit: 5,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.target == "alerts.snoozes.cam-1.until_ms"),
+            "{entries:?}"
+        );
     }
 
     /// A watermarked export says so in its audit entry; any other export's

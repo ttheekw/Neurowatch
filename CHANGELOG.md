@@ -121,6 +121,21 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   cameras, whose video NeuroWatch encodes itself, are only told about the frame
   rate. **Dismiss** hides a suggestion on that camera, for example one kept at
   30 fps on purpose for license plates; **Restore dismissed** brings them back.
+- **Why did (or didn't) this alert?** Select an event on the Events tab and
+  click **Why?** to see which rule sent its alert, or what kept it back: a rule
+  turned off, another camera, outside its hours, its quiet time, a snooze or
+  an ignored spot.
+- **Snooze a camera's alerts for an hour** with **Snooze 1h** on an alert in
+  the window or on an event. **Unsnooze** ends it, on the event or in Alert
+  Notifications → **Snoozed & ignored**. Only motion and detection alerts are
+  held back: a camera going offline, being covered or not recording still
+  alerts, and so do emails set up in the web portal. Recording and events go on
+  as before.
+- **"This was nothing."** On an event with a location box, this offers to
+  stop alerts for that kind of object in that spot. Nothing is saved until you
+  confirm, a spot covers at most 30% of the picture, and something much larger
+  than the spot still alerts. Saved spots are listed (and removed) in Alert Notifications →
+  **Snoozed & ignored**. Recording and events are not affected.
 - **Fixed: the app froze for a moment with many cameras** at startup and
   whenever many cameras connected or disconnected together.
 - **Opening a window holds up the video wall for less time.** Settings builds
