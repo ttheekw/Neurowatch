@@ -226,10 +226,26 @@ def test_a_restreamed_stream_is_in_use_and_passed_on_as_it_is():
     assert box.detail == "2 clients · as the camera sends it"
 
 
-def test_a_stream_decoded_for_a_combined_view_shows_the_decoder():
-    row = {"roles": {"recording": 1}, "restreamed": True}
-    root = _flow(row, restream_players=0, restream_views=("Stitched View",))
-    recording, decoder = root.children[0].children
-    assert recording.title == "Recording"
-    assert decoder.kind == "decoder" and "restreamed view" in decoder.title
-    assert [child.title for child in decoder.children] == ["Stitched View"]
+def test_a_combined_stream_is_drawn_where_its_pictures_come_from():
+    def drawn(**row):
+        boxes = _flow({"codec": "h264", "roles": {}, **row}).children[0].children
+        return [(box.title, [(n.title, n.detail) for n in box.children]) for box in boxes]
+
+    def smart(pictures):
+        return [{"name": "SMARTV", "kind": "smart", "pictures": pictures}]
+
+    wall, shared = ("Video wall", ""), ("SMARTV", "Uses these decoded pictures")
+    # The wall is open: its decoder serves both.
+    assert drawn(roles={"desktop": 1}, combined=smart("shared")) == [
+        ("H.264 decoder · video wall", [wall, shared])
+    ]
+    # Closed: a decoder of its own.
+    own = ("H.264 decoder · SMARTV", [("SMARTV", "")])
+    assert drawn(state="idle", restreamed=True, combined=smart("own")) == [own]
+    # Players on the camera's own address as well.
+    both = drawn(restreamed=True, relayed=True, combined=smart("own"))
+    assert [title for title, _ in both] == ["Restreaming", "H.264 decoder · SMARTV"]
+    assert drawn(always_decoded=True, shared_views=1, combined=smart("shared")) == [
+        ("H.264 decoder · always on", [wall, shared])
+    ]
+    assert drawn(combined=smart("shared")) == [("SMARTV", [])]

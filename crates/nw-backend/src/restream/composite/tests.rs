@@ -961,3 +961,92 @@ async fn a_camera_shown_large_changes_to_its_main_stream_unseen() {
         shown.poll(cell, large, Instant::now(), true);
     }
 }
+
+/// Diagnostics: a stream names the combined streams showing it, also while
+/// they take the pictures the video wall decodes already.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_stream_names_the_combined_streams_showing_it() {
+    use crate::restream::config::EnlargedStream;
+    use crate::streams::diagnostics::with_combined;
+    use crate::streams::testing::CameraFile;
+    if !media_available() {
+        eprintln!("skipped: x264enc is not installed");
+        return;
+    }
+    let main = CameraFile::one_keyframe_sized(750, 1280, 960);
+    let sub = CameraFile::one_keyframe_sized(750, 320, 240);
+    let mut camera = main.camera.clone();
+    camera.sub_url = Some(sub.camera.url.clone());
+    let hubs = StreamHubs::default();
+    let mut small = camera.clone();
+    small.url = sub.camera.url.clone();
+    let _recorded = hubs.subscribe(&small, SubscriberPolicy::recorder(), None);
+    let inputs = inputs(vec![camera.clone()], Some(hubs.clone()));
+    {
+        let mut settings = inputs.settings.lock().unwrap();
+        (settings.width, settings.height) = (1280, 720);
+        settings.enlarged = EnlargedStream::Main;
+        settings.inactivity_secs = 60;
+    }
+    let activity = Arc::new(SharedActivity::default());
+    let mut view = compositor(ViewKind::Smart, &inputs, &activity);
+    let counters = Arc::clone(&view.counters);
+    // What each row says: the stream, `restreamed`, `relayed`, who shows it.
+    let said = |stream: &str| {
+        let mut rows = hubs.diagnostics(std::slice::from_ref(&camera));
+        with_combined(&mut rows, &counters.uses());
+        let row = rows.into_iter().find(|row| row.stream == stream).unwrap();
+        let combined: Vec<_> = row.combined.iter().map(|c| (c.kind, c.pictures)).collect();
+        (row.restreamed, row.relayed, combined)
+    };
+    let mut watch = |what: &str, publish: Option<&decoded::Publisher>, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "never: {what}");
+            view.compose(Instant::now());
+            if let Some(publisher) = publish {
+                publisher.publish(&grey(320, 240));
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    };
+    assert_eq!(said("sub"), (false, false, vec![]));
+    let own = (true, false, vec![("smart", "own")]);
+    watch("it decodes the small stream", None, &|| said("sub") == own);
+    assert_eq!(said("main"), (false, false, vec![]));
+    // An RTSP player on the camera's own address too.
+    let player = hubs.subscribe(&small, SubscriberPolicy::restream(), None);
+    assert_eq!(said("sub"), (true, true, vec![("smart", "own")]));
+    drop(player);
+
+    // The video wall opens and decodes the small stream.
+    let channel = hubs.decoded_candidates(&small).pop().unwrap();
+    let wall = decoded::Publisher::new(channel, &gstreamer::Pipeline::new());
+    let shared = (false, false, vec![("smart", "shared")]);
+    watch("it takes the wall's pictures", Some(&wall), &|| {
+        said("sub") == shared
+    });
+    assert_eq!(said("main"), (false, false, vec![]));
+
+    // Shown large: the main stream as well.
+    activity.observe(&notice(1, &camera.id, EventKind::Motion, EventPhase::Start));
+    watch("it decodes the main stream too", Some(&wall), &|| {
+        said("main") == own && said("sub") == shared
+    });
+
+    drop(view);
+    assert!(counters.uses().is_empty(), "gone with the drawing");
+}
+
+/// A grey picture.
+fn grey(width: usize, height: usize) -> gstreamer::Sample {
+    gstreamer::init().unwrap();
+    let caps = format!("video/x-raw,format=NV12,width={width},height={height},framerate=25/1");
+    gstreamer::Sample::builder()
+        .buffer(&gstreamer::Buffer::from_slice(vec![
+            128u8;
+            width * height * 3 / 2
+        ]))
+        .caps(&caps.parse().unwrap())
+        .build()
+}

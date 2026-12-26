@@ -30,8 +30,9 @@
 //!   cannot run the desktop wall's decoders; it shows shared pictures or a
 //!   placeholder.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use gstreamer::prelude::*;
@@ -193,6 +194,10 @@ pub struct Counters {
     pub own_decoder_starts: AtomicU64,
     /// Shared decoded pictures used so far.
     pub shared_pictures: AtomicU64,
+    /// What each drawing takes its pictures from now ([`UsesSlot`]).
+    uses: Mutex<HashMap<u64, Vec<Use>>>,
+    /// Numbers for the drawings.
+    drawings: AtomicU64,
 }
 
 impl Counters {
@@ -726,6 +731,67 @@ fn feed(
     tracing::debug!(cam_id = %camera_id, "Restreaming tile decoder stopped");
 }
 
+/// Where a tile's pictures come from.
+#[derive(Debug, Clone)]
+pub(crate) enum Pictures {
+    /// Decoded already for something else, on the connection of this channel.
+    Shared(Weak<decoded::Channel>),
+    /// Decoded for the tile, from this stream of the camera.
+    Own(&'static str),
+}
+
+/// A camera stream a combined stream shows, for Diagnostics.
+#[derive(Debug, Clone)]
+pub(crate) struct Use {
+    pub name: String,
+    pub kind: &'static str,
+    pub camera_id: String,
+    pub pictures: Pictures,
+}
+
+impl Counters {
+    /// What the drawings take their pictures from now.
+    pub(crate) fn uses(&self) -> Vec<Use> {
+        let uses = self.uses.lock().unwrap_or_else(PoisonError::into_inner);
+        uses.values().flatten().cloned().collect()
+    }
+}
+
+/// One drawing's entry in [`Counters::uses`], gone with it.
+pub(crate) struct UsesSlot {
+    counters: Arc<Counters>,
+    drawing: u64,
+}
+
+impl UsesSlot {
+    pub fn new(counters: &Arc<Counters>) -> Self {
+        Self {
+            counters: Arc::clone(counters),
+            drawing: counters.drawings.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    /// Held only to put the list down: the reader waits for no drawing.
+    pub fn set(&self, uses: Vec<Use>) {
+        let mut all = self
+            .counters
+            .uses
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        all.insert(self.drawing, uses);
+    }
+}
+
+impl Drop for UsesSlot {
+    fn drop(&mut self) {
+        self.counters
+            .uses
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.drawing);
+    }
+}
+
 /// One camera's tile on a running view.
 pub struct Tile {
     camera: CameraConfig,
@@ -736,6 +802,8 @@ pub struct Tile {
     checked: Option<Instant>,
     started: Instant,
     last_shared: Option<Instant>,
+    /// Whose picture that was.
+    shared_from: Option<Weak<decoded::Channel>>,
     /// The widest shared picture used lately: pictures of a smaller stream
     /// shared at the same time are left alone.
     shared_width: u32,
@@ -774,6 +842,7 @@ impl Tile {
             checked: None,
             started: now,
             last_shared: None,
+            shared_from: None,
             shared_width: 0,
             own: None,
             retry_at: None,
@@ -834,6 +903,19 @@ impl Tile {
     /// Whether it shows its camera's main stream, decoded for it, now.
     pub fn on_main(&self) -> bool {
         self.main.is_some() && self.last_main.is_some()
+    }
+
+    /// What it takes its pictures from now.
+    pub(crate) fn pictures(&self, now: Instant) -> impl Iterator<Item = Pictures> {
+        let shared = self
+            .last_shared
+            .is_some_and(|at| now.saturating_duration_since(at) < SHARED_FRESH);
+        let shared = self.shared_from.clone().filter(|_| shared);
+        let main = self.main.is_some().then_some(Pictures::Own(MAIN_STREAM));
+        let sub = self.own.is_some().then_some(Pictures::Own(SUB_STREAM));
+        [shared.map(Pictures::Shared), main, sub]
+            .into_iter()
+            .flatten()
     }
 
     /// Back to the small stream; its next picture replaces the main one's.
@@ -1047,7 +1129,7 @@ impl Tile {
         }
         let shown = self.last_main.is_none();
         let mut found: Option<(Canvas, u32)> = None;
-        for (_, receiver) in &mut self.receivers {
+        for (channel, receiver) in &mut self.receivers {
             let Some((frame, _stable)) = receiver.take() else {
                 continue;
             };
@@ -1061,6 +1143,7 @@ impl Tile {
             // picture could starve its buffer pool.
             if let Some(picture) = self.scaler.picture(&frame.sample, cell) {
                 self.shared_width = width;
+                self.shared_from = Some(Arc::downgrade(channel));
                 found = Some((picture, width));
             }
         }

@@ -433,7 +433,6 @@ class _StreamRow(QFrame):
         desktop_fps: object = None,
         shared_elsewhere: str | None = None,
         restream_players: int | None = None,
-        restream_views: tuple[str, ...] = (),
     ) -> None:
         tone = _tone(stream_state(row))
         self.setProperty("tone", tone)
@@ -447,7 +446,6 @@ class _StreamRow(QFrame):
                 desktop_fps=desktop_fps,
                 shared_elsewhere=shared_elsewhere,
                 restream_players=restream_players,
-                restream_views=restream_views,
             )
         )
         while len(self.rows) > len(flow):
@@ -575,9 +573,6 @@ class _CameraCard(QFrame):
                 )
                 if restream
                 else None,
-                restream_views=tuple(v.name or v.path for v in restream.running_views)
-                if restream
-                else (),
             )
             rail = self.rails[index]
             rail.color = _COLORS[_tone(stream_state(stream))]

@@ -122,7 +122,6 @@ def stream_flow(
     desktop_fps: object = None,
     shared_elsewhere: str | None = None,
     restream_players: int | None = None,
-    restream_views: tuple[str, ...] = (),
 ) -> FlowNode:
     """The tree of one stream.
 
@@ -131,9 +130,8 @@ def stream_flow(
     the video wall (``video_acceleration.label``). ``shared_elsewhere``: the
     stream whose video wall decoder a shared plugin uses when this stream has
     none on screen (the recorder may lend another stream's pictures).
-    ``restream_players``: players of this stream's own restreaming address, and
-    ``restream_views``: the combined views being made (``restream.status``;
-    ``None`` and empty when not reported).
+    ``restream_players``: players of this stream's own restreaming address
+    (``restream.status``; ``None`` when not reported).
     """
     state = stream_state(row)
     available = state != "unavailable"
@@ -191,8 +189,12 @@ def stream_flow(
                 "(compressed; nothing is decoded for it).",
             )
         )
-    if row.get("restreamed") is True:
-        branches.append(_restreaming(codec, restream_players, restream_views))
+    views = [view for view in row.get("combined") or [] if isinstance(view, dict)]
+    shared_views = [str(v.get("name", "")) for v in views if v.get("pictures") == "shared"]
+    own_views = [str(v.get("name", "")) for v in views if v.get("pictures") != "shared"]
+    if row.get("restreamed") is True and (row.get("relayed") is True or not own_views):
+        branches.append(_restreaming(restream_players))
+    branches.extend(_decoding_view(name, codec) for name in own_views)
     desktop = int(roles.get("desktop", 0) or 0)
     always = row.get("always_decoded") is True
     if always:
@@ -208,6 +210,7 @@ def stream_flow(
         walls = int(row.get("shared_views", 0) or 0)
         box.children = [
             *([FlowNode("consumer", "Video wall" + _times(walls))] if walls else []),
+            *(_shared_view(name) for name in shared_views),
             *(_shared_plugin(plugin) for plugin in shared),
         ] or [FlowNode("note", "Nothing uses these pictures yet")]
         branches.append(box)
@@ -226,6 +229,7 @@ def stream_flow(
         )
         wall.children.append(FlowNode("consumer", "Video wall" + _times(desktop)))
         if not always:
+            wall.children.extend(_shared_view(name) for name in shared_views)
             for plugin in shared:
                 wall.children.append(_shared_plugin(plugin))
         branches.append(wall)
@@ -249,6 +253,11 @@ def stream_flow(
         branches.append(box)
     for plugin in own:
         branches.append(_decoding_plugin(plugin, codec))
+    if not desktop and not always:
+        branches.extend(
+            _shared_view(name, "Uses pictures the recorder already decodes")
+            for name in shared_views
+        )
     if shared and not desktop and not always:
         for plugin in shared:
             node = _shared_plugin(plugin)
@@ -277,18 +286,32 @@ def stream_flow(
     return root
 
 
-def _restreaming(codec: str | None, players: int | None, views: tuple[str, ...]) -> FlowNode:
-    """What restreaming does with a stream: passes it on as it is, or (nobody
-    plays its own address while a combined view runs) decodes it for the view."""
-    if not players and views:
-        box = FlowNode(
-            "decoder",
-            _decoder_title(codec, "restreamed view"),
-            description=f"The recorder decodes this stream's {codec or 'video'} to draw it into "
-            "a combined view, because no video wall already decodes it.",
-        )
-        box.children = [FlowNode("consumer", name) for name in views]
-        return box
+def _decoding_view(name: str, codec: str | None) -> FlowNode:
+    """A combined stream the recorder decodes this stream for."""
+    box = FlowNode(
+        "decoder",
+        _decoder_title(codec, name),
+        description=f"The recorder decodes this stream's {codec or 'video'} to draw it into "
+        f"{name}, because nothing else has it decoded.",
+    )
+    box.children = [FlowNode("consumer", name)]
+    return box
+
+
+def _shared_view(name: str, detail: str = "Uses these decoded pictures") -> FlowNode:
+    """A combined stream drawn with pictures decoded already."""
+    return FlowNode(
+        "consumer",
+        name,
+        detail,
+        dashed=True,
+        description=f"{name} is drawn with pictures the recorder already decodes: "
+        "no second decoder.",
+    )
+
+
+def _restreaming(players: int | None) -> FlowNode:
+    """Players on the stream's own address: it is passed on as it is."""
     count = f"{clients_text(players)} · " if players else ""
     return FlowNode(
         "consumer",

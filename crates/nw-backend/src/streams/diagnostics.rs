@@ -3,8 +3,11 @@ use super::{lock, queue::ConsumerKind, Phase, SourceKey, StreamHubs, VideoFormat
 use nw_core::camera::CameraConfig;
 use nw_core::json::ValueExt;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Weak};
 use std::time::Instant;
+
+use crate::restream::composite::tiles::{Pictures, Use};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StreamConnection {
@@ -47,6 +50,20 @@ pub struct StreamConnection {
     /// subscription, however many players).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub restreamed: bool,
+    /// RTSP players play this stream itself, passed on as the camera sends
+    /// it (`restreamed` also covers a combined stream decoding it).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub relayed: bool,
+    /// The combined streams showing pictures of this one. See
+    /// [`with_combined`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub combined: Vec<StreamCombined>,
+    /// Restreaming's subscriptions, those of combined streams included.
+    #[serde(skip)]
+    restream_subscriptions: u32,
+    /// The decoded pictures of its connection (only compared).
+    #[serde(skip)]
+    channel: Option<Weak<super::decoded::Channel>>,
     /// A transcode (H.265 to H.264 or VP8, for browsers) reads this stream.
     /// Not a role: its own subscription counts under `browser`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -71,6 +88,17 @@ pub struct StreamPlugin {
     /// `VA-API`, `NVDEC`, …, `CPU`), once known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared_source: Option<super::decoded::SharedSource>,
+}
+
+/// A combined stream (stitched, motion or smart) on a stream, for Diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StreamCombined {
+    pub name: String,
+    /// `stitched`, `motion` or `smart`.
+    pub kind: &'static str,
+    /// `shared`: pictures decoded already (the video wall's or the always-on
+    /// decoder's); `own`: decoded for it.
+    pub pictures: &'static str,
 }
 
 /// Longest plugin name or decoder text a stream row carries (characters).
@@ -122,6 +150,40 @@ pub fn with_plugins(
         if paths != PluginPaths::default() {
             row.plugin_paths = Some(paths);
         }
+    }
+}
+/// The combined streams showing each stream, and whether players read it too.
+pub(crate) fn with_combined(rows: &mut [StreamConnection], uses: &[Use]) {
+    // A camera with one address has one row, whichever stream was asked for.
+    let with_sub: HashSet<String> = rows
+        .iter()
+        .filter(|row| row.stream == "sub")
+        .map(|row| row.camera_id.clone())
+        .collect();
+    for row in rows.iter_mut() {
+        let only = matches!(row.stream.as_str(), "main" | "main+sub")
+            && !with_sub.contains(&row.camera_id);
+        let mut own = 0u32;
+        for used in uses.iter().filter(|used| used.camera_id == row.camera_id) {
+            let pictures = match &used.pictures {
+                Pictures::Shared(from) => row
+                    .channel
+                    .as_ref()
+                    .is_some_and(|channel| channel.ptr_eq(from))
+                    .then_some("shared"),
+                Pictures::Own(stream) => (row.stream == *stream || only).then_some("own"),
+            };
+            let Some(pictures) = pictures else { continue };
+            own = own.saturating_add(u32::from(pictures == "own"));
+            row.combined.push(StreamCombined {
+                name: short(&used.name),
+                kind: used.kind,
+                pictures,
+            });
+        }
+        row.combined
+            .sort_by(|a, b| (&a.name, a.pictures).cmp(&(&b.name, b.pictures)));
+        row.relayed = row.restream_subscriptions > own;
     }
 }
 impl StreamHubs {
@@ -234,6 +296,10 @@ impl StreamHubs {
                     shared_views: 0,
                     cloud_backup: false,
                     restreamed: false,
+                    relayed: false,
+                    combined: Vec::new(),
+                    restream_subscriptions: 0,
+                    channel: None,
                     transcode: self.transcodes.row(&key),
                 };
                 if let Some((_, hub)) = open.iter().find(|(source, _)| source == &key) {
@@ -242,7 +308,9 @@ impl StreamHubs {
                     row.always_decoded = roles.remove(&ConsumerKind::AlwaysDecode).is_some();
                     row.shared_views = roles.remove(&ConsumerKind::SharedView).unwrap_or(0);
                     row.cloud_backup = roles.remove(&ConsumerKind::CloudBackup).is_some();
-                    row.restreamed = roles.remove(&ConsumerKind::Restream).is_some();
+                    row.restream_subscriptions = roles.remove(&ConsumerKind::Restream).unwrap_or(0);
+                    row.restreamed = row.restream_subscriptions > 0;
+                    row.channel = Some(Arc::downgrade(&hub.decoded));
                     row.consumers = roles.values().copied().fold(0u32, u32::saturating_add);
                     row.roles = roles;
                     (row.buffer_units, row.buffer_bytes) = core.cached();

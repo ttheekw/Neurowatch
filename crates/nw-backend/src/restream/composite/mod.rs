@@ -65,7 +65,7 @@ use art::{Lettering, Slate};
 use canvas::{Canvas, Yuv};
 use director::Director;
 use encoder::{Choice, Encoded, EncoderPipeline};
-use tiles::{Counted, Counters, Snapshot, Tile, ViewInputs};
+use tiles::{Counted, Counters, Snapshot, Tile, Use, UsesSlot, ViewInputs};
 use web::WebScreens;
 
 const VIDEO_PT: u8 = 96;
@@ -73,6 +73,8 @@ const VIDEO_PT: u8 = 96;
 const SNAPSHOT_EVERY: Duration = Duration::from_secs(1);
 /// How long a starting view waits for its first look at the settings.
 const FIRST_SNAPSHOT_WAIT: Duration = Duration::from_millis(500);
+/// How often a drawing says what it takes its pictures from.
+const TELL_EVERY: Duration = Duration::from_millis(250);
 /// How often the view's RTCP sender report goes out.
 const REPORT_EVERY: Duration = Duration::from_secs(5);
 /// Pixels between neighbouring tiles (on each side of a tile).
@@ -249,6 +251,9 @@ struct Compositor {
     slate: Slate,
     director: Director,
     started: Instant,
+    /// What it takes its pictures from, for Diagnostics, and when last told.
+    uses: UsesSlot,
+    told: Option<Instant>,
 }
 
 impl Compositor {
@@ -266,6 +271,8 @@ impl Compositor {
             inputs,
             settings,
             activity,
+            uses: UsesSlot::new(&counters),
+            told: None,
             counters,
             geometry,
             snapshot: None,
@@ -373,6 +380,26 @@ impl Compositor {
         }
     }
 
+    /// Say what the tiles take their pictures from, now and then.
+    fn tell_uses(&mut self, now: Instant) {
+        if self
+            .told
+            .is_some_and(|at| now.saturating_duration_since(at) < TELL_EVERY)
+        {
+            return;
+        }
+        self.told = Some(now);
+        let uses = self.tiles.iter().flat_map(|tile| {
+            tile.pictures(now).map(|pictures| Use {
+                name: self.name.clone(),
+                kind: self.kind.key(),
+                camera_id: tile.camera().id.clone(),
+                pictures,
+            })
+        });
+        self.uses.set(uses.collect());
+    }
+
     /// Draw the picture of `now`.
     fn compose(&mut self, now: Instant) -> &Canvas {
         let forward = self.forward(now);
@@ -386,6 +413,7 @@ impl Compositor {
             .map_or_else(Default::default, |snapshot| snapshot.settings.enlarged);
         let grow = !self.tiles.is_empty();
         self.reconcile(&cameras, now);
+        self.tell_uses(now);
         if self.tiles.is_empty() {
             let any = self
                 .snapshot

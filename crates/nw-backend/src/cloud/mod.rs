@@ -558,6 +558,7 @@ fn launch(
                     &st.plugins
                         .stream_consumers(&st.config.plugins, &st.config.cameras),
                 );
+                crate::streams::diagnostics::with_combined(&mut streams, &st.restream.uses());
                 (
                     st.hwaccel,
                     link::reported_camera_ids(&st.config.cameras),

@@ -33,6 +33,7 @@ use crate::app_state::AppState;
 use crate::streams::transcode::TranscodeSink;
 
 use super::activity::{self, SharedActivity};
+use super::composite::tiles::Use;
 use super::composite::web::{AppStreams, WebScreens, WebViewer};
 use super::composite::{CompositeViews, ViewState};
 use super::config::{RestreamAccess, RestreamConfig, DEFAULT_PORT};
@@ -380,6 +381,16 @@ impl RestreamService {
             .as_ref()
             .and_then(|live| live.views.view(id))
             .is_some_and(|view| view.running())
+    }
+
+    /// Which camera streams the combined streams made now show, and whose
+    /// pictures of them. Waits only for short locks.
+    pub(crate) fn uses(&self) -> Vec<Use> {
+        let mut uses = self.web.counters().uses();
+        if let Some(live) = lock(&self.live).as_ref() {
+            uses.extend(live.views.counters().uses());
+        }
+        uses
     }
 
     /// The port listened on now (tests).

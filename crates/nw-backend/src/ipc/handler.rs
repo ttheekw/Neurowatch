@@ -1646,7 +1646,7 @@ impl RpcHandler {
 
     async fn stats_get_performance(&self) -> Result<Value, RpcError> {
         let snap = self.stats.snapshot();
-        let (hwaccel, views, mut streams, plugin_consumers) = {
+        let (hwaccel, views, mut streams, plugin_consumers, combined) = {
             let st = self.state.read().await;
             (
                 st.hwaccel,
@@ -1654,6 +1654,7 @@ impl RpcHandler {
                 st.streams.diagnostics(&st.config.cameras),
                 st.plugins
                     .stream_consumers(&st.config.plugins, &st.config.cameras),
+                st.restream.uses(),
             )
         };
         let mut value =
@@ -1668,6 +1669,7 @@ impl RpcHandler {
             json!(views + self.viewer_manager.session_count()),
         );
         crate::streams::diagnostics::with_plugins(&mut streams, &plugin_consumers);
+        crate::streams::diagnostics::with_combined(&mut streams, &combined);
         value.set(
             "stream_connections",
             serde_json::to_value(streams).map_err(|e| RpcError::internal(e.to_string()))?,

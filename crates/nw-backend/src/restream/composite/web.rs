@@ -289,7 +289,6 @@ impl WebScreens {
     }
 
     /// What is drawn and decoded for the web.
-    #[cfg(test)]
     pub(crate) fn counters(&self) -> &Arc<Counters> {
         &self.counters
     }
