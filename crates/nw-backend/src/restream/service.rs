@@ -41,6 +41,7 @@ use super::server::{self, Directory, Found, Options, Server};
 use super::source::MediaSource;
 use super::streams::{self, CombinedStream};
 use super::urls::{resolve, Target};
+use super::wall::WallScreens;
 
 /// A listener that could not start is tried again this often.
 pub const RETRY_AFTER: Duration = Duration::from_secs(30);
@@ -188,6 +189,8 @@ pub struct RestreamService {
     /// views. Kept across listener restarts; fed only while switched on.
     activity: Arc<SharedActivity>,
     options: Options,
+    /// Smart streams shown on desktop video walls; they need no server.
+    pub wall: Arc<WallScreens>,
 }
 
 impl Default for RestreamService {
@@ -237,6 +240,7 @@ impl RestreamService {
             changed: Notify::new(),
             activity: Arc::new(SharedActivity::default()),
             options,
+            wall: Arc::default(),
         }
     }
 
@@ -384,6 +388,7 @@ impl RestreamService {
                 _ = retry_wait => {}
             }
         }
+        self.wall.stop();
         self.stop_live().await;
         let port = lock(&self.base).port;
         self.set_base(Base {

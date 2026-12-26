@@ -42,6 +42,7 @@ pub mod source;
 pub mod streams;
 pub mod transport;
 pub mod urls;
+pub mod wall;
 
 #[cfg(test)]
 mod tests;

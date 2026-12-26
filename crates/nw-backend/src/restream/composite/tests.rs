@@ -54,6 +54,7 @@ fn stream(id: &str, kind: ViewKind) -> CombinedStream {
         name: kind.label().into(),
         kind,
         path: id.into(),
+        wall: Default::default(),
         access: Default::default(),
         view: settings(),
     }

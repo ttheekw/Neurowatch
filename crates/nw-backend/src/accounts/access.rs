@@ -77,6 +77,8 @@ pub fn required_role(method: &str) -> Role {
         // address into a TV or player); `restream.update` is admin.
         "restream.get",
         "restream.status",
+        // Their pictures on the video wall, as `view.update` for cameras.
+        "restream.watch",
         "accounts.me",
         "auth.change_password",
         // A user's own two-step sign-in (`accounts.reset_two_step`, for
@@ -92,6 +94,7 @@ pub fn required_role(method: &str) -> Role {
         "recording.start",
         "recording.stop",
         "camera.set_positions",
+        "restream.place_tiles",
     ];
     if VIEWER.contains(&method) || method.starts_with("playback.") || method.starts_with("viewer.")
     {
@@ -153,6 +156,15 @@ pub fn check_cameras(session: &Session, method: &str, params: &mut Value) -> Res
         .find(|id| !session.sees(id))
     {
         return Err(format!("you may not use camera '{denied}'"));
+    }
+    // A smart stream may show any camera: none for a camera-limited user.
+    if method == "restream.place_tiles" {
+        return Err("you may not use smart streams".into());
+    }
+    if method == "restream.watch" {
+        if let Some(object) = params.as_object_mut() {
+            object.insert("ids".into(), serde_json::json!([]));
+        }
     }
     if method == "events.list"
         && params
@@ -351,6 +363,11 @@ pub fn filter_result(session: &Session, method: &str, mut result: Value) -> Resu
             }
         }
         "restream.status" => limit_restream_status(session, &mut result),
+        "restream.watch" => {
+            if let Some(tiles) = result.get_mut("tiles").and_then(Value::as_array_mut) {
+                tiles.clear();
+            }
+        }
         // Only the user's cameras' addresses; no combined stream (it may
         // show any camera), nor which cameras it shows.
         "restream.get" => {
@@ -739,6 +756,19 @@ mod tests {
             assert_eq!(required_role(admin), Role::Admin, "{admin}");
             assert!(!open(admin), "{admin}");
         }
+    }
+
+    #[test]
+    fn smart_streams_on_the_wall_are_not_for_camera_limited_users() {
+        assert_eq!(required_role("restream.watch"), Role::Viewer);
+        assert_eq!(required_role("restream.place_tiles"), Role::Operator);
+        let mut asked = json!({"client_id": "ui", "ids": ["s1"], "ttl_ms": 1000});
+        check_cameras(&limited(), "restream.watch", &mut asked).unwrap();
+        assert_eq!(asked["ids"], json!([]), "it may show any camera");
+        let tiles = json!({"tiles": [{"id": "s1", "name": "Shop"}]});
+        let shown = filter_result(&limited(), "restream.watch", tiles).unwrap();
+        assert_eq!(shown, json!({"tiles": []}));
+        assert!(check_cameras(&limited(), "restream.place_tiles", &mut json!({})).is_err());
     }
 
     #[test]

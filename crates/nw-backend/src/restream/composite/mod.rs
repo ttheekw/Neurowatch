@@ -86,7 +86,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// A stream's cameras and picture as saved now; a change reaches the running
 /// view with its next look.
-type Settings = Arc<Mutex<CompositeConfig>>;
+pub(crate) type Settings = Arc<Mutex<CompositeConfig>>;
 
 /// The cameras and settings now, if they can be read at once.
 fn look(inputs: &dyn ViewInputs, settings: &Settings) -> Option<Snapshot> {
@@ -450,6 +450,64 @@ impl Compositor {
     }
 }
 
+/// A combined stream's picture without a player: what the desktop's video
+/// wall shows ([`super::wall`]). New settings are taken up as it runs.
+pub(crate) struct Drawing {
+    settings: Settings,
+    compositor: Compositor,
+}
+
+impl Drawing {
+    pub fn new(
+        kind: ViewKind,
+        name: String,
+        inputs: Arc<dyn ViewInputs>,
+        settings: Settings,
+        activity: Arc<SharedActivity>,
+    ) -> Self {
+        let geometry = Geometry::of(&lock(&settings));
+        let compositor = Compositor::new(
+            (kind, name),
+            inputs,
+            Arc::clone(&settings),
+            activity,
+            Arc::default(),
+            geometry,
+        );
+        Self {
+            settings,
+            compositor,
+        }
+    }
+
+    /// Between two pictures.
+    pub fn interval(&self) -> Duration {
+        self.compositor.geometry.frame()
+    }
+
+    pub fn draw(&mut self, now: Instant) -> &Canvas {
+        let old = &self.compositor;
+        let geometry = Geometry::of(&lock(&self.settings));
+        if geometry != old.geometry {
+            self.compositor = Compositor::new(
+                (old.kind, old.name.clone()),
+                Arc::clone(&old.inputs),
+                Arc::clone(&self.settings),
+                Arc::clone(&old.activity),
+                Arc::clone(&old.counters),
+                geometry,
+            );
+        }
+        if self.compositor.refresh(now) == Refresh::Restart {
+            // Only the video format, which nothing here uses.
+            if let Some(snapshot) = look(self.compositor.inputs.as_ref(), &self.settings) {
+                self.compositor.accept(snapshot, now);
+            }
+        }
+        self.compositor.compose(now)
+    }
+}
+
 /// µs since the Unix epoch now.
 fn now_unix_us() -> i64 {
     std::time::SystemTime::now()
@@ -797,10 +855,12 @@ impl CompositeView {
     }
 
     /// Whether `stream` is this one with at most other cameras or picture
-    /// settings, which a running view takes up by itself.
+    /// settings, which a running view takes up by itself, or another place
+    /// on the video wall, which is nothing to its players.
     fn serves(&self, stream: &CombinedStream) -> bool {
         CombinedStream {
             view: self.stream.view.clone(),
+            wall: self.stream.wall,
             ..stream.clone()
         } == self.stream
     }

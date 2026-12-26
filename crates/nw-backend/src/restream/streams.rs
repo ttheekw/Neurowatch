@@ -46,6 +46,38 @@ pub struct StreamAccess {
     pub password_ha1: String,
 }
 
+/// Where a tile is on the desktop's video wall, as a camera's
+/// `wall_position`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TilePosition {
+    pub page: u32,
+    pub row: u32,
+    pub col: u32,
+    pub row_span: u32,
+    pub col_span: u32,
+}
+
+impl TilePosition {
+    pub fn validate(&self) -> Result<(), String> {
+        let spans = [self.row_span, self.col_span];
+        let fits = self.page <= 9999
+            && self.row < 64
+            && self.col < 64
+            && spans.iter().all(|span| (1..=64).contains(span));
+        fits.then_some(())
+            .ok_or_else(|| "A tile cannot be placed there".to_owned())
+    }
+}
+
+/// A smart stream on the desktop's video wall ([`super::wall`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WallTile {
+    pub shown: bool,
+    /// `None`: the first free place.
+    pub position: Option<TilePosition>,
+}
+
 /// One combined stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CombinedStream {
@@ -57,6 +89,8 @@ pub struct CombinedStream {
     pub path: String,
     #[serde(default)]
     pub access: StreamAccess,
+    #[serde(default)]
+    pub wall: WallTile,
     /// Its cameras and picture.
     #[serde(flatten)]
     pub view: CompositeConfig,
@@ -132,6 +166,9 @@ impl CombinedStream {
                 return Err("The stored password is damaged; enter it again".into());
             }
         }
+        if let Some(position) = self.wall.position {
+            position.validate()?;
+        }
         self.view.validate()
     }
 }
@@ -147,6 +184,8 @@ pub struct StreamChanges {
     pub path: String,
     #[serde(default)]
     pub access: StreamAccessChanges,
+    #[serde(default)]
+    pub wall: WallTile,
     #[serde(flatten)]
     pub view: CompositeConfig,
 }
@@ -212,6 +251,7 @@ impl StreamChanges {
             kind: self.kind,
             path,
             access,
+            wall: self.wall,
             view: self.view.tidied(),
         };
         stream.validate()?;
