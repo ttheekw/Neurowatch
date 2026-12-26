@@ -287,18 +287,31 @@ class CombinedStreamDialog(QDialog):
             button.setAutoDefault(False)
             button.clicked.connect(lambda _c=False, s=state: self._tick(s))
             tools.addWidget(button)
+        self.ticked_only = QPushButton("Ticked Only")
+        set_button_variant(self.ticked_only, "secondary")
+        self.ticked_only.setCheckable(True)
+        self.ticked_only.setAutoDefault(False)
+        self.ticked_only.setToolTip("List only the cameras in this stream")
+        self.ticked_only.setVisible(len(cameras) > _SEARCH_FROM)
+        self.ticked_only.toggled.connect(self._filter)
+        tools.addWidget(self.ticked_only)
         if len(cameras) <= _SEARCH_FROM:
             tools.addStretch(1)
         picker.addLayout(tools)
         self.camera_list = QListWidget()
         self.camera_list.setAccessibleName("Cameras in this stream")
-        ticked = {c for c, _ in cameras} if shown.cameras is None else set(shown.cameras)
+        self.camera_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # From all cameras to some: more than fit in the picture start unticked,
+        # or picking 4 of 256 would begin with unticking them.
+        every = {c for c, _ in cameras} if len(cameras) <= MAX_TILES else set()
+        ticked = every if shown.cameras is None else set(shown.cameras)
         for camera_id, name in cameras:
             item = QListWidgetItem(name)
             item.setData(Qt.ItemDataRole.UserRole, camera_id)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             on = camera_id in ticked
             item.setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
+            item.setToolTip(name)  # a long name ends in "…"
             self.camera_list.addItem(item)
         rows = max(1, min(_ROWS_SHOWN, self.camera_list.count()))
         row = max(self.camera_list.sizeHintForRow(0), 26)
@@ -454,8 +467,10 @@ class CombinedStreamDialog(QDialog):
 
     def _filter(self) -> None:
         words = self.search.text().strip().casefold()
+        only = self.ticked_only.isChecked()
         for item in self._items():
-            item.setHidden(words not in item.text().casefold())
+            ticked = item.checkState() == Qt.CheckState.Checked
+            item.setHidden(words not in item.text().casefold() or (only and not ticked))
 
     def _tick(self, state: Qt.CheckState) -> None:
         """Tick or untick the cameras the search shows (all without one)."""

@@ -824,6 +824,8 @@ class PerformancePage(QWidget):
 
     def set_camera_names(self, names: dict[str, str]) -> None:
         """Show cameras by name rather than by id."""
+        if names == self._names:
+            return  # sent again after every camera change
         self._names = dict(names)
         if self._last_snapshot is not None:
             self._render_snapshot(self._last_snapshot)

@@ -2,11 +2,23 @@
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
-from PySide6.QtCore import QPointF, QSize, Qt
-from PySide6.QtGui import QColor, QPainter, QPaintEvent, QPen, QPolygonF, QResizeEvent
+from PySide6.QtCore import QPointF, QSize, Qt, QTimer
+from PySide6.QtGui import (
+    QColor,
+    QHideEvent,
+    QPainter,
+    QPaintEvent,
+    QPen,
+    QPolygonF,
+    QResizeEvent,
+    QShowEvent,
+)
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -105,6 +117,13 @@ def camera_health_readout(
     return CameraHealthReadout(decode, render, decode_drops, render_drops, latency, summary)
 
 
+def _restyle(widget: QWidget, sheet: str) -> None:
+    """Set a style sheet only when it changes: Qt restyles the widget and all
+    in it every time, and this page reads its values again every 2 s."""
+    if widget.styleSheet() != sheet:
+        widget.setStyleSheet(sheet)
+
+
 def _part(parent: QWidget) -> QWidget:
     widget = QWidget(parent)
     widget.setObjectName("cameraPart")
@@ -177,6 +196,12 @@ _BOX_COLORS = {
     "plugin": "#c4b5fd",
     "consumer": "#64748b",
 }
+#: Cards filled as soon as a reading arrives, and between two of the others: a
+#: recorder may have 256 cameras, and filling every card at once stopped the
+#: window for seconds.
+_CARDS_AT_ONCE = 6
+_CARD_EVERY_MS = 10
+_CARDS_TURN_S = 0.010
 _GUIDE = 18  # px per tree level
 _ELBOW = 11  # px from a row's top to its box's first line
 
@@ -301,9 +326,10 @@ class _FlowBox(QFrame):
         self.setProperty("kind", node.kind)
         style = "dashed" if node.dashed or not color else "solid"
         border = f"1px {style} {themed(color or '#3a4660')}"
-        self.setStyleSheet(
+        _restyle(
+            self,
             f"QFrame#flowBox {{background:{themed('#19212f')};"
-            f" border:{border}; border-radius:5px;}}"
+            f" border:{border}; border-radius:5px;}}",
         )
         if (self.chip.text() if self.chip else None) != node.chip:
             if self.chip is not None:
@@ -320,13 +346,14 @@ class _FlowBox(QFrame):
         title_color = _COLORS[tone] if node.kind == "stream" else "#dbe7f4"
         if node.kind == "note":
             title_color = "#a5b4c9"
-        self.title.setStyleSheet(
+        _restyle(
+            self.title,
             f"background:transparent; border:none; color:{themed(title_color)}; font-size:11px;"
             + (
                 "font-weight:600;"
                 if node.kind in ("stream", "buffer", "decoder", "transcode")
                 else ""
-            )
+            ),
         )
         self.detail.set_full(node.detail)
         self.detail.setVisible(bool(node.detail))
@@ -604,17 +631,28 @@ class CameraDiagnostics(QWidget):
         self.layout_.addWidget(self.empty, 0, 0)
         self._order: list[str] = []
         self._columns = 0
+        #: Fills a camera's card with its newest reading; the cards waiting
+        #: for that, the top ones first.
+        self._fill: dict[str, Callable[[], None]] = {}
+        self._waiting: list[str] = []
+        self._fill_timer = QTimer(self)
+        self._fill_timer.setInterval(_CARD_EVERY_MS)
+        self._fill_timer.timeout.connect(self._fill_some)
 
     def _arrange(self) -> None:
         columns = 3 if self.width() >= 1020 else 2 if self.width() >= 680 else 1
         order = sorted(self.cards, key=lambda key: self.cards[key].identity.text().lower())
         if columns == self._columns and order == self._order:
             return
+        # Cards added below the others leave those where they are.
+        kept = len(self._order) if columns == self._columns else 0
+        if order[:kept] != self._order[:kept]:
+            kept = 0
         self._columns, self._order = columns, order
         self.layout_.removeWidget(self.empty)
-        for card in self.cards.values():
-            self.layout_.removeWidget(card)
-        for index, camera_id in enumerate(order):
+        for camera_id in order[kept:]:
+            self.layout_.removeWidget(self.cards[camera_id])
+        for index, camera_id in enumerate(order[kept:], start=kept):
             self.layout_.addWidget(
                 self.cards[camera_id], index // columns, index % columns, Qt.AlignmentFlag.AlignTop
             )
@@ -662,16 +700,58 @@ class CameraDiagnostics(QWidget):
             card.setParent(None)
             card.deleteLater()
         self.empty.setVisible(not ids)
-        for camera_id in ids:
+        reported = isinstance(streams, list)
+        shown_decoder = decoder if isinstance(decoder, str) and decoder else None
+
+        def fill(camera_id: str) -> None:
             if camera_id not in self.cards:
                 self.cards[camera_id] = _CameraCard(self)
             self.cards[camera_id].update_reading(
                 names.get(camera_id, camera_id),
                 by_health.get(camera_id),
                 by_stream.get(camera_id, []),
-                isinstance(streams, list),
+                reported,
                 by_plugin.get(camera_id, {}),
-                decoder if isinstance(decoder, str) and decoder else None,
+                shown_decoder,
                 restream,
             )
+
+        self._fill = {camera_id: partial(fill, camera_id) for camera_id in ids}
+        # One still waiting keeps its turn, now for this reading: a reading
+        # every 2 s must not start over at the top each time.
+        self._waiting = [camera_id for camera_id in self._waiting if camera_id in ids]
+        waiting = set(self._waiting)
+        self._waiting += sorted(ids - waiting, key=lambda key: (names.get(key) or key).lower())
+        self._fill_cards(_CARDS_AT_ONCE)
+
+    def _fill_some(self) -> None:
+        """As many cards as fit in one short turn: a new card takes all of
+        it, dozens fit when only their values change."""
+        started = time.monotonic()
+        count = 0
+        while count < len(self._waiting) and time.monotonic() - started < _CARDS_TURN_S:
+            self._fill[self._waiting[count]]()
+            count += 1
+        self._filled(count)
+
+    def _fill_cards(self, count: int) -> None:
+        for camera_id in self._waiting[:count]:
+            self._fill[camera_id]()
+        self._filled(count)
+
+    def _filled(self, count: int) -> None:
+        del self._waiting[:count]
         self._arrange()
+        if not self._waiting:
+            self._fill_timer.stop()
+        elif self.isVisible() and not self._fill_timer.isActive():
+            self._fill_timer.start()
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        if self._waiting:
+            self._fill_timer.start()
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        self._fill_timer.stop()  # nobody looks: go on when shown again
+        super().hideEvent(event)

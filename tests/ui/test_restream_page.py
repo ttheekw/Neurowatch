@@ -761,3 +761,37 @@ def test_changes_not_saved_are_said_until_saved(qtbot, recorder, make_page) -> N
     qtbot.waitUntil(lambda: page.unsaved_label.isHidden(), timeout=3000)
     assert page.urls_off_label.isHidden()
     assert _row(page, "Yard").url_edit.isEnabled()
+
+
+def test_many_combined_streams_are_paged(qtbot, recorder, make_page, monkeypatch) -> None:
+    recorder.config["enabled"] = True
+    recorder.status["state"] = "running"
+    recorder.streams = [_stream(f"s{i}", f"View {i:02}", "smart") for i in range(14)]
+    recorder.now["s9"] = {"state": "error", "detail": "No camera is left"}
+    page = _open(qtbot, make_page(recorder))
+
+    def names() -> list[str]:
+        return [row.name for row in page.stream_rows]
+
+    assert names() == [f"View {i:02}" for i in range(6)]
+    label = page.streams_pager.label.text()
+    assert label == "Combined streams 1 to 6 of 14 · errors on other pages: 1"
+    page.streams_pager.next.click()
+    assert names() == [f"View {i:02}" for i in range(6, 12)]
+    assert "errors" not in page.streams_pager.label.text(), "it is on this page"
+
+    # One just added is shown, whatever page was open.
+    def add(dialog: CombinedStreamDialog) -> None:
+        dialog.copy_button.click()  # else it asks
+        dialog._submit()
+        qtbot.waitUntil(lambda: dialog.result() == 1)
+
+    monkeypatch.setattr(restream_page, "run_dialog", add)
+    page.streams_pager.previous.click()
+    page.add_button.click()
+    assert len(names()) == 3 and names()[:2] == ["View 12", "View 13"]
+    # Its page is gone with it: the last one left is shown.
+    recorder.streams = recorder.streams[:3]
+    page._run("restream.get", {})
+    qtbot.waitUntil(lambda: page.streams_pager.isHidden(), timeout=3000)
+    assert names() == ["View 00", "View 01", "View 02"]

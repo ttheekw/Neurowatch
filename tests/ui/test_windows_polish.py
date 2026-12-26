@@ -124,6 +124,26 @@ def test_windows_taskbar_icon_is_loaded_at_the_screens_scale(qtbot) -> None:
     assert windows_icon.icon_sizes(96) == (32, 16) and windows_icon.icon_sizes(0) == (32, 16)
 
 
+def test_each_window_gets_the_taskbar_icon_once(qtbot) -> None:
+    from PySide6.QtWidgets import QWidget
+
+    from neurowatch import windows_icon
+
+    first, second = QWidget(), QWidget()
+    for window in (first, second):
+        qtbot.addWidget(window)
+        window.show()
+    win32 = _FakeWin32()
+    windows_icon.apply_to_window(first.windowHandle(), "x.ico", win32)
+    once = len(win32.calls)
+    assert once
+    windows_icon.apply_to_window(first.windowHandle(), "x.ico", win32)
+    windows_icon.apply_to_window(None, "x.ico", win32)
+    assert len(win32.calls) == once
+    windows_icon.apply_to_window(second.windowHandle(), "x.ico", win32)
+    assert len(win32.calls) == 2 * once
+
+
 def test_the_taskbar_icon_hook_does_nothing_off_windows(qtbot) -> None:
     from PySide6.QtWidgets import QApplication, QWidget
 

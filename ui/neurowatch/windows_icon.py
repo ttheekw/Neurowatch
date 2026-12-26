@@ -2,7 +2,7 @@
 
 Qt gives a frameless window its icon through its own conversion of the
 window icon; the taskbar showed the desktop's generic icon instead. Here each
-top-level window, as it is shown, gets the logo from ``neurowatch.ico`` (it
+top-level window, when it first becomes active, gets the logo from ``neurowatch.ico`` (it
 ships in the package) at the sizes its screen's scaling needs: ``WM_SETICON``
 for the window and the window class's icons, which Windows falls back to.
 No-op elsewhere.
@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import sys
 
-from PySide6.QtCore import QEvent, QObject
+from PySide6.QtGui import QWindow
 from PySide6.QtWidgets import QApplication, QWidget
 
 logger = logging.getLogger(__name__)
@@ -91,30 +91,26 @@ def apply_icon(window: QWidget, ico_path: str, win32: _Win32 | None = None) -> b
     return True
 
 
-class _TaskbarIcons(QObject):
-    """Applies the logo to every top-level window when it is first shown."""
-
-    def __init__(self, app: QApplication, ico_path: str) -> None:
-        super().__init__(app)
-        self._ico_path = ico_path
-        app.installEventFilter(self)
-
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
-        if (
-            event.type() == QEvent.Type.Show
-            and isinstance(watched, QWidget)
-            and watched.isWindow()
-            and not watched.property(_APPLIED)
-        ):
-            watched.setProperty(_APPLIED, True)
-            apply_icon(watched, self._ico_path)
-        return False
+def apply_to_window(window: QWindow | None, ico_path: str, win32: _Win32 | None = None) -> None:
+    """Give the widget shown in ``window`` the logo, once."""
+    if window is None:
+        return
+    for widget in QApplication.topLevelWidgets():
+        if widget.windowHandle() is window:
+            if not widget.property(_APPLIED):
+                widget.setProperty(_APPLIED, True)
+                apply_icon(widget, ico_path, win32)
+            return
 
 
 def install(app: QApplication, ico_path: str) -> bool:
-    """On Windows, give every NeuroWatch window the logo on the taskbar."""
+    """On Windows, give every NeuroWatch window the logo on the taskbar, when
+    it first becomes the active one. Windows that never do take their class's
+    icon, which the first one set. Not an event filter on the application:
+    written in Python, it ran for every event of every widget and slowed
+    everything the window draws."""
     if sys.platform != "win32":
         return False
-    _TaskbarIcons(app, ico_path)
+    app.focusWindowChanged.connect(lambda window: apply_to_window(window, ico_path))
     logger.info("Taskbar icon: %s", ico_path)
     return True

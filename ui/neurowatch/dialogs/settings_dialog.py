@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import logging
 import sys
+from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
+from typing import Any
 
-from PySide6.QtCore import QSize, Qt, QTime, QUrl, Signal
+from PySide6.QtCore import QSize, Qt, QTime, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -235,6 +237,8 @@ _MIN_WIDTH = 900
 _MIN_PAGE_HEIGHT = 480
 #: Each sidebar row's height.
 _NAV_ROW_HEIGHT = 38
+#: Between two cards built after the window opened: time to draw the video wall.
+_BUILD_EVERY_MS = 25
 
 
 class SettingsDialog(QDialog):
@@ -297,6 +301,10 @@ class SettingsDialog(QDialog):
         self._use_worker: _UseLocationWorker | None = None
         self._decoder_worker: _DecoderStatusWorker | None = None
         self._chosen_drive: Drive | None = None
+        self._has_failover_setting = supports_failover(self._config)
+        self._failover_worker: _FailoverStatusWorker | None = None
+        #: Answers of the recorder for pages not built yet.
+        self._answers: list[Callable[[], None]] = []
         apply_dialog_theme(self)
 
         layout = install_dialog_chrome(self, "Settings", resizable=True)
@@ -331,6 +339,123 @@ class SettingsDialog(QDialog):
         body.addWidget(self._stack, stretch=1)
         layout.addLayout(body, stretch=1)
 
+        prefs = startup or StartupPrefs()
+        archive = self._config.get("recording", {}).get("archive")
+        #: What is still to be built, a card at a time, by page.
+        self._to_build: list[tuple[str, Callable[[], QFrame | None]]] = [
+            ("general", self._build_site),
+            ("general", lambda: self._build_updates(update_check, update_check_forced_off)),
+            ("wall", self._build_wall_layout),
+            ("wall", self._build_preview_rates),
+            ("wall", self._build_wall_drawings),
+            ("wall", self._build_decoder),
+            ("recording", self._build_storage),
+            ("recording", self._build_exports),
+            ("recording", self._build_event_pictures),
+            ("recording", self._build_audit),
+            ("recording", self._build_watermark),
+            ("recording", self._build_calculator),
+            ("archive", lambda: self._build_archive(archive)),
+            ("startup", lambda: self._build_startup(prefs, startup_note)),
+            ("cloud", self._build_cloud),
+            ("home_assistant", self._build_home_assistant),
+            ("license", self._build_license),
+            ("debug", self._build_debug),
+        ]
+        self._build_timer = QTimer(self)
+        self._build_timer.setInterval(_BUILD_EVERY_MS)
+        self._build_timer.timeout.connect(self._build_next)
+
+        first = initial_tab if initial_tab in TABS else tab
+        if first not in TABS:
+            first = next(iter(TABS))
+        self._nav.setCurrentRow(list(TABS).index(first))
+        self._on_tab_changed(self._nav.currentRow())
+        self._nav.currentRowChanged.connect(self._on_tab_changed)
+
+        btns = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        btns.button(QDialogButtonBox.StandardButton.Ok).setText("Save")
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        style_button_box(btns)
+        layout.addWidget(btns)
+        resize_window(self, self._opening_size.expandedTo(self.minimumSizeHint()))
+        self._build_timer.start()
+        self._scan_drives()
+        self._read_archive_status()
+        self._read_failover_status()
+        self._read_decoder_status()
+
+    # -- building, a card at a time ------------------------------------------
+    #
+    # The window opens over the video wall, and Qt draws both on this thread.
+    # All pages at once stopped the video for up to 0.7 s, so only the page
+    # shown is built before the window opens; the others follow one card at a
+    # time, with the wall drawn in between.
+
+    def _build_card(self, key: str, build: Callable[[], QFrame | None]) -> None:
+        card = build()
+        page = self._pages[key]
+        if card is not None:
+            page.addWidget(card)
+        if not any(other == key for other, _ in self._to_build):
+            page.addStretch(1)
+        holder = page.parentWidget()
+        # Fields keep their own width; only text and folder fields stretch.
+        for form in holder.findChildren(QFormLayout):
+            form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        for label in holder.findChildren(QLabel):
+            if label.wordWrap():  # notes use the card's width, not their own
+                policy = label.sizePolicy()
+                policy.setHorizontalPolicy(QSizePolicy.Policy.Expanding)
+                label.setSizePolicy(policy)
+
+    def _build_page(self, key: str) -> None:
+        """Build what is missing of a page about to be shown."""
+        for step in [step for step in self._to_build if step[0] == key]:
+            self._to_build.remove(step)
+            self._build_card(*step)
+
+    def _build_next(self) -> None:
+        if self._to_build:
+            self._build_card(*self._to_build.pop(0))
+        if not self._to_build:
+            self._all_built()
+
+    def build_all(self) -> None:
+        """Build the pages not opened yet: their values are about to be read."""
+        while self._to_build:
+            self._build_card(*self._to_build.pop(0))
+        self._all_built()
+
+    def _all_built(self) -> None:
+        self._build_timer.stop()
+        answers, self._answers = self._answers, []
+        for answer in answers:
+            answer()
+
+    def _hold(self, answer: Callable[[], None]) -> bool:
+        """Keep a recorder's answer until every page is there: it fills
+        controls on several of them. False once they are."""
+        if not self._to_build:
+            return False
+        self._answers.append(answer)
+        return True
+
+    def __getattr__(self, name: str) -> Any:
+        """A control of a page not built yet: build the pages, then find it.
+        So nothing can read or save a window that is only partly there."""
+        if name.startswith("_") and not name.startswith("__"):
+            if self.__dict__.get("_to_build"):
+                self.build_all()
+                if name in self.__dict__:
+                    return self.__dict__[name]
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def _build_site(self) -> QFrame:
+        """The site's name and time zone, the theme and the fullscreen overlay."""
         general, general_form = self._card(
             "Site and appearance", "The name shown in the title bar, and how NeuroWatch looks."
         )
@@ -390,9 +515,10 @@ class SettingsDialog(QDialog):
         self._fullscreen_status.toggled.connect(opacity_row.setEnabled)
         opacity_row.setEnabled(self._fullscreen_status.isChecked())
         general_form.addRow("Overlay opacity:", opacity_row)
-        self._pages["general"].addWidget(general)
-        self._pages["general"].addWidget(self._build_updates(update_check, update_check_forced_off))
+        return general
 
+    def _build_wall_layout(self) -> QFrame:
+        """The wall's grid, paging and tile labels."""
         wall_cfg = self._config.get("wall", {})
         wall, wall_form = self._card("Layout", "How the wall arranges and pages your cameras.")
         self._interval = QSpinBox()
@@ -422,9 +548,10 @@ class SettingsDialog(QDialog):
             self._config.get("ui", {}).get("show_tile_info", True) is not False
         )
         wall_form.addRow(self._show_tile_info)
-        self._pages["wall"].addWidget(wall)
+        return wall
 
-        # Live preview frame rates: what the desktop wall paints, per case.
+    def _build_preview_rates(self) -> QFrame:
+        """Live preview frame rates: what the desktop wall paints, per case."""
         preview = PreviewFps.from_config(self._config.get("ui", {}))
         preview_box, preview_form = self._card(
             "Live preview frame rate",
@@ -478,13 +605,10 @@ class SettingsDialog(QDialog):
         preview_hint.setWordWrap(True)
         set_label_role(preview_hint, "hint")
         preview_form.addRow(preview_hint)
-        self._pages["wall"].addWidget(preview_box)
-        self._pages["wall"].addWidget(self._build_wall_drawings())
-        self._pages["wall"].addWidget(self._build_decoder())
+        return preview_box
 
-        # ------------------------------------------------------------------
-        # Recording
-        # ------------------------------------------------------------------
+    def _build_storage(self) -> QFrame:
+        """Where recordings are saved, and when the oldest are deleted."""
         rec_cfg = self._config.get("recording", {})
         recording, rec_form = self._card(
             "Storage", "Where recordings are saved, and when the oldest are deleted."
@@ -563,20 +687,10 @@ class SettingsDialog(QDialog):
         self._rec_storage.textChanged.connect(self._update_threshold_hint)
         self._update_threshold_hint()
 
-        self._pages["recording"].addWidget(recording)
-        self._pages["archive"].addWidget(self._build_archive(rec_cfg.get("archive")))
-        self._pages["recording"].addWidget(self._build_exports())
-        event_pictures = self._build_event_pictures()
-        if event_pictures is not None:
-            self._pages["recording"].addWidget(event_pictures)
-        audit = self._build_audit()
-        if audit is not None:
-            self._pages["recording"].addWidget(audit)
-        self._pages["recording"].addWidget(self._build_watermark())
+        return recording
 
-        # ------------------------------------------------------------------
-        # Storage Calculator
-        # ------------------------------------------------------------------
+    def _build_calculator(self) -> QFrame:
+        """How much space recordings need."""
         calc, calc_form = self._card(
             "Storage calculator", "Estimate how much space your recordings need."
         )
@@ -606,46 +720,7 @@ class SettingsDialog(QDialog):
         set_label_role(self._calc_result, "emphasis")
         calc_form.addRow("Estimated:", self._calc_result)
         self._update_calc()
-        self._pages["recording"].addWidget(calc)
-
-        # ------------------------------------------------------------------
-        # Debug
-        # ------------------------------------------------------------------
-        self._build_debug()
-
-        self._build_startup(startup or StartupPrefs(), startup_note)
-        self._build_cloud()
-        self._build_home_assistant()
-        self._build_license()
-        for page_layout in self._pages.values():
-            page_layout.addStretch(1)
-        # Fields keep their own width; only text and folder fields stretch.
-        for form in self.findChildren(QFormLayout):
-            form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-        for label in self.findChildren(QLabel):
-            if label.wordWrap():  # notes use the card's width, not their own
-                policy = label.sizePolicy()
-                policy.setHorizontalPolicy(QSizePolicy.Policy.Expanding)
-                label.setSizePolicy(policy)
-        self._nav.currentRowChanged.connect(self._on_tab_changed)
-        first = initial_tab if initial_tab in TABS else tab
-        self._nav.setCurrentRow(list(TABS).index(first) if first in TABS else 0)
-        if self.current_page() == "license":
-            self._show_license_panel()  # made once, whichever way the page was picked
-
-        btns = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        btns.button(QDialogButtonBox.StandardButton.Ok).setText("Save")
-        btns.accepted.connect(self.accept)
-        btns.rejected.connect(self.reject)
-        style_button_box(btns)
-        layout.addWidget(btns)
-        resize_window(self, self._opening_size.expandedTo(self.minimumSizeHint()))
-        self._scan_drives()
-        self._read_archive_status()
-        self._read_failover_status()
-        self._read_decoder_status()
+        return calc
 
     def _build_wall_drawings(self) -> QFrame:
         """Which analytics plugin drawings the video wall shows: none, each
@@ -810,6 +885,7 @@ class SettingsDialog(QDialog):
         self._timezone_note.setText(f"{in_force} Saving switches to {chosen}{offset}.")
 
     def accept(self) -> None:
+        self.build_all()  # the caller reads every page's values next
         if self._has_timezone_setting and self.timezone_setting() is None:
             self._nav.setCurrentRow(list(TABS).index("general"))
             self._update_timezone_note()
@@ -901,6 +977,8 @@ class SettingsDialog(QDialog):
 
     def _on_decoder_status(self, result: object) -> None:
         self._decoder_worker = None
+        if self._hold(lambda: self._on_decoder_status(result)):
+            return
         if not isinstance(result, DecoderStatus):
             self._decoder_now.setText("The decoder in use could not be read.")
             return
@@ -1131,6 +1209,7 @@ class SettingsDialog(QDialog):
     def _on_tab_changed(self, index: int) -> None:
         if index < 0:
             return
+        self._build_page(list(TABS)[index])
         self._stack.setCurrentIndex(index)
         if list(TABS)[index] == "license":
             self._show_license_panel()
@@ -1368,6 +1447,7 @@ class SettingsDialog(QDialog):
         return [self._rec_storage.text().strip(), *self._extra_drives]
 
     def _add_drive(self) -> None:
+        self.build_all()  # the drives found may be waiting for the pages
         if self._scan is None:
             return
         picker = DrivePickerDialog(self._scan, "", self, adding_to=self._recording_folders())
@@ -1398,8 +1478,6 @@ class SettingsDialog(QDialog):
     def _build_failover(self, form: QFormLayout) -> None:
         """A second folder recording continues in while the recording folder
         cannot be used. Disabled for a recorder without the setting."""
-        self._has_failover_setting = supports_failover(self._config)
-        self._failover_worker: _FailoverStatusWorker | None = None
         row = QWidget()
         hl = QHBoxLayout(row)
         hl.setContentsMargins(0, 0, 0, 0)
@@ -1449,6 +1527,8 @@ class SettingsDialog(QDialog):
 
     def _on_failover_status(self, result: object) -> None:
         self._failover_worker = None
+        if self._hold(lambda: self._on_failover_status(result)):
+            return
         if not isinstance(result, FailoverStatus):
             # An older recorder, or none: say nothing.
             self._failover_status.setVisible(False)
@@ -1635,6 +1715,8 @@ class SettingsDialog(QDialog):
 
     def _on_archive_status(self, result: object) -> None:
         self._archive_worker = None
+        if self._hold(lambda: self._on_archive_status(result)):
+            return
         if not isinstance(result, ArchiveStatus):
             # An older recorder without the archive: say nothing.
             return
@@ -1707,6 +1789,8 @@ class SettingsDialog(QDialog):
 
     def _on_drives(self, result: object) -> None:
         self._scan_worker = None
+        if self._hold(lambda: self._on_drives(result)):
+            return
         if isinstance(result, StorageScan):
             self._scan = result
             self._choose_drive_btn.setEnabled(bool(result.drives))
@@ -1747,6 +1831,7 @@ class SettingsDialog(QDialog):
         )
 
     def _choose_drive(self) -> None:
+        self.build_all()  # the drives found may be waiting for the pages
         if self._scan is None:
             return
         picker = DrivePickerDialog(self._scan, self._rec_storage.text().strip(), self)
@@ -1800,6 +1885,7 @@ class SettingsDialog(QDialog):
         self._decoder_worker = None
 
     def done(self, result: int) -> None:
+        self._build_timer.stop()
         self._stop_scan()
         super().done(result)
 

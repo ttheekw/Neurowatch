@@ -10,7 +10,14 @@ regression fails these tests instead of the machine running them.
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, Qt
-from PySide6.QtWidgets import QApplication, QLabel, QToolTip, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QFormLayout,
+    QLabel,
+    QToolTip,
+    QVBoxLayout,
+    QWidget,
+)
 
 from neurowatch import plain_text
 from neurowatch.theme import apply_app_theme
@@ -86,3 +93,31 @@ def test_a_tooltip_is_shown_as_written(qtbot) -> None:
             assert tip.textFormat() == Qt.TextFormat.PlainText
     finally:
         QToolTip.hideText()
+
+
+def test_labels_in_styled_windows_and_those_qt_makes_are_plain_too(qtbot) -> None:
+    """The rule is part of the application's style sheet: a window's or a
+    label's own sheet, and a theme change, must not switch it off."""
+    app = QApplication.instance()
+    assert isinstance(app, QApplication)
+    apply_app_theme(app)
+    styled = QLabel(HOSTILE)
+    styled.setStyleSheet("color: #fff; font-size: 11px;")
+    window = QWidget()
+    window.setStyleSheet("QLabel { color: red; }")
+    form = QFormLayout(window)
+    form.addRow(HOSTILE, styled)  # Qt makes the label of the row itself
+    qtbot.addWidget(window)
+    window.show()
+    QApplication.processEvents()
+    made = form.labelForField(styled)
+    assert isinstance(made, QLabel)
+    assert made.textFormat() == Qt.TextFormat.PlainText
+    assert styled.textFormat() == Qt.TextFormat.PlainText
+    try:
+        apply_app_theme(app, "light")
+        late = QLabel(HOSTILE)
+        shown = _shown(qtbot, late)
+        assert shown.isVisible() and late.textFormat() == Qt.TextFormat.PlainText
+    finally:
+        apply_app_theme(app, "dark")

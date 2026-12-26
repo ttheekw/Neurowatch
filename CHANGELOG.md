@@ -62,8 +62,9 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   not need are dropped before they are scaled.
 - **Restreaming with many cameras.** The page lists 15 cameras' addresses at a
   time, with a search field; with 256 cameras it opened after about nine seconds,
-  now in well under one. Cameras for a combined stream can be found by name and
-  ticked together. The page says **Not saved yet** until you press Save, and that
+  now in well under one. Combined streams are listed six at a time. Cameras for
+  one can be found by name and ticked together, **Ticked Only** lists just those
+  chosen, and with more than 36 cameras you start with none ticked. The page says **Not saved yet** until you press Save, and that
   the addresses do not work while restreaming is off.
 - **Diagnostics shows restreaming**: who is watching, which streams are passed on
   as the camera sends them, and which are decoded and encoded for a combined stream.
@@ -87,6 +88,10 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   tried.
 - **Fixed: the app froze for a moment with many cameras** at startup and
   whenever many cameras connected or disconnected together.
+- **Opening a window holds up the video wall for less time.** Settings builds
+  the page you see and adds the others while the video plays on, Diagnostics
+  fills in a few cameras at a time, and saving a camera no longer builds the
+  whole camera list again.
 - **Users & permissions, Restreaming and Diagnostics match the rest of the app.**
   Users & permissions has a side menu like Settings, in place of tabs that did
   not fit. Restreaming has cards and visible fields, uses the width of a large

@@ -110,6 +110,8 @@ class _CameraItem(QWidget):
     def __init__(self, cam: CameraConfig, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.cam_id = cam.id
+        self.cam_name = cam.name
+        self.label = cam.name or cam.url
         self._status = "offline"
         self._styled = False  # first set_status() always applies its style
         self._recording = "idle"
@@ -129,18 +131,14 @@ class _CameraItem(QWidget):
         self._recording_dot.hide()
         layout.addWidget(self._recording_dot)
 
-        name_lbl = _ElidedLabel(cam.name or cam.url)
+        name_lbl = _ElidedLabel(self.label)
         name_lbl.setStyleSheet(f"color: {_TEXT}; font-size: 11px;")
-        name_lbl.setToolTip(cam.name or cam.url)
+        name_lbl.setToolTip(self.label)
         layout.addWidget(name_lbl, 1)
 
         self._badge = QLabel()
         self._badge.setFixedHeight(16)
-        self._badge.setStyleSheet(
-            "font-size: 9px; font-weight: bold; padding: 0 5px; border-radius: 3px;"
-        )
         layout.addWidget(self._badge)
-        self._set_badge("offline")
 
         self._motion = QLabel("Motion")
         self._motion.setFixedHeight(16)
@@ -243,6 +241,7 @@ class CameraPanel(QWidget):
         self._search = ""
         self._sort_key = "name_asc"
         self._item_widgets: dict[str, _CameraItem] = {}
+        self._row_height = 0
         self._selected_id: str | None = None
         self._camera_statuses: dict[str, str] = {}
         self._recording_states: dict[str, str] = {}
@@ -360,6 +359,7 @@ class CameraPanel(QWidget):
 
     def _make_list(self) -> QListWidget:
         self._list = _CameraListWidget()
+        self._list.setUniformItemSizes(True)  # else each row added lays out all others
         self._list.setStyleSheet(
             f"QListWidget {{ background: {_BG}; border: none; }}"
             f"QListWidget::item {{ border-bottom: 1px solid #181828; padding: 0; }}"
@@ -461,29 +461,65 @@ class CameraPanel(QWidget):
             )
         return cameras
 
-    def _rebuild_list(self) -> None:
-        self._list.clear()
-        self._item_widgets.clear()
-
+    def _shown_cameras(self) -> list[CameraConfig]:
+        """The cameras the filter leaves, in the chosen order; the search hides rows."""
+        shown = []
         for cam in self._sorted_for_display(self._all_cameras):
-            if self._search and self._search not in cam.name.lower():
+            online = self._camera_statuses.get(cam.id, "offline") in _ONLINE_STATUSES
+            if (self._filter == "online" and not online) or (self._filter == "offline" and online):
                 continue
-            status = self._camera_statuses.get(cam.id, "offline")
-            if self._filter == "online" and status not in _ONLINE_STATUSES:
-                continue
-            if self._filter == "offline" and status in _ONLINE_STATUSES:
-                continue
-            item_widget = _CameraItem(cam)
-            item_widget.set_status(status)
-            item_widget.set_recording(self._recording_states.get(cam.id, "idle"))
-            item_widget.set_motion(self._motion_ids.get(cam.id, ()))
-            item = QListWidgetItem()
-            # As wide as the panel, whatever the name's length.
-            item.setSizeHint(QSize(1, item_widget.sizeHint().height()))
-            item.setData(Qt.ItemDataRole.UserRole, cam.id)
-            self._list.addItem(item)
-            self._list.setItemWidget(item, item_widget)
-            self._item_widgets[cam.id] = item_widget
+            shown.append(cam)
+        return shown
+
+    def _rebuild_list(self) -> None:
+        """Show the cameras wanted now. Rows that stay are kept: a row costs
+        about 7 ms to make, and making them all again after every saved camera
+        stopped the video wall for half a second with 64 cameras."""
+        wanted = self._shown_cameras()
+        label = {cam.id: cam.name or cam.url for cam in wanted}
+        # Rows not wanted any more, or under another name.
+        for index in range(self._list.count() - 1, -1, -1):
+            cam_id = self._list.item(index).data(Qt.ItemDataRole.UserRole)
+            if self._item_widgets[cam_id].label != label.get(cam_id):
+                self._list.takeItem(index)
+                del self._item_widgets[cam_id]
+        kept = [
+            self._list.item(index).data(Qt.ItemDataRole.UserRole)
+            for index in range(self._list.count())
+        ]
+        if kept != [cam.id for cam in wanted if cam.id in self._item_widgets]:
+            # Another order: a list cannot move a row that holds a widget.
+            self._list.clear()
+            self._item_widgets.clear()
+        self._list.setUpdatesEnabled(False)
+        for index, cam in enumerate(wanted):
+            if cam.id not in self._item_widgets:
+                self._insert_row(index, cam)
+        self._list.setUpdatesEnabled(True)
+        self._apply_search()
+
+    def _apply_search(self) -> None:
+        """Hide the rows the search does not find. Not removed: making them
+        again when the search is cleared took over a second with 256 cameras."""
+        for index in range(self._list.count()):
+            item = self._list.item(index)
+            row = self._item_widgets[item.data(Qt.ItemDataRole.UserRole)]
+            item.setHidden(self._search not in row.cam_name.lower())
+
+    def _insert_row(self, index: int, cam: CameraConfig) -> None:
+        row = _CameraItem(cam)
+        row.set_status(self._camera_statuses.get(cam.id, "offline"))
+        row.set_recording(self._recording_states.get(cam.id, "idle"))
+        row.set_motion(self._motion_ids.get(cam.id, ()))
+        item = QListWidgetItem()
+        # As wide as the panel, whatever the name's length.
+        if not self._row_height:
+            self._row_height = row.sizeHint().height()  # the same for every row
+        item.setSizeHint(QSize(1, self._row_height))
+        item.setData(Qt.ItemDataRole.UserRole, cam.id)
+        self._list.insertItem(index, item)
+        self._list.setItemWidget(item, row)
+        self._item_widgets[cam.id] = row
 
     def _on_item_click(self, item: QListWidgetItem) -> None:
         cam_id = item.data(Qt.ItemDataRole.UserRole)
@@ -498,7 +534,7 @@ class CameraPanel(QWidget):
 
     def _on_search(self, text: str) -> None:
         self._search = text.lower().strip()
-        self._rebuild_list()
+        self._apply_search()
 
     def _on_context_menu(self, pos) -> None:
         item = self._list.itemAt(pos)

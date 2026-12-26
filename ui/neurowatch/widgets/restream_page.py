@@ -87,6 +87,9 @@ _NAME_WIDTH = 230
 #: Cameras whose addresses are shown at once: a recorder may have 256, and a
 #: row for every stream made the page slow to open.
 _CAMERAS_PER_PAGE = 15
+#: Combined streams shown at once: all 32 would push the cameras' addresses
+#: several screens down.
+_STREAMS_PER_PAGE = 6
 _GET = "restream.get"
 _UPDATE = "restream.update"
 _STATUS = "restream.status"
@@ -286,6 +289,33 @@ class CombinedRow(QFrame):
         QTimer.singleShot(_COPIED_MS, self, lambda: self.copy_button.setText("Copy"))
 
 
+class _Pager(QWidget):
+    """What of a long list is shown, with Previous and Next. Hidden until
+    there is more than one page."""
+
+    turned = Signal(int)  # -1 or 1
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        self.label = QLabel()
+        set_label_role(self.label, "hint")
+        layout.addWidget(self.label, 1)
+        self.previous = QPushButton("Previous")
+        self.next = QPushButton("Next")
+        for button, step in ((self.previous, -1), (self.next, 1)):
+            set_button_variant(button, "secondary")
+            button.clicked.connect(lambda _c=False, by=step: self.turned.emit(by))
+            layout.addWidget(button)
+        self.hide()
+
+    def show_page(self, page: int, pages: int) -> None:
+        self.previous.setEnabled(page > 0)
+        self.next.setEnabled(page < pages - 1)
+
+
 class RestreamPage(QWidget):
     """The Restreaming page (≡ menu → Restreaming)."""
 
@@ -319,6 +349,7 @@ class RestreamPage(QWidget):
         self._streams: dict[str, CombinedStream] = {}
         self._formats: list[str] | None = None
         self._url_page = 0
+        self._streams_page = 0
         self._urls = RestreamUrls()
         self._status = RestreamStatus()
         self.url_rows: list[UrlRow] = []
@@ -475,6 +506,9 @@ class RestreamPage(QWidget):
         self._stream_rows_layout = QVBoxLayout()
         self._stream_rows_layout.setSpacing(10)
         combined_layout.addLayout(self._stream_rows_layout)
+        self.streams_pager = _Pager()
+        self.streams_pager.turned.connect(self._turn_streams)
+        combined_layout.addWidget(self.streams_pager)
         streams.addWidget(combined_card)
 
         # -- Stream addresses -------------------------------------------------
@@ -507,20 +541,10 @@ class RestreamPage(QWidget):
         self._rows_layout = QVBoxLayout()
         self._rows_layout.setSpacing(10)
         urls_layout.addLayout(self._rows_layout)
-        self._pager = QWidget()
-        pager = QHBoxLayout(self._pager)
-        pager.setContentsMargins(0, 0, 0, 0)
-        pager.setSpacing(8)
-        self.page_label = QLabel()
-        set_label_role(self.page_label, "hint")
-        pager.addWidget(self.page_label, 1)
-        self.previous_button = QPushButton("Previous")
-        self.next_button = QPushButton("Next")
-        for button, step in ((self.previous_button, -1), (self.next_button, 1)):
-            set_button_variant(button, "secondary")
-            button.clicked.connect(lambda _c=False, by=step: self._turn_page(by))
-            pager.addWidget(button)
-        self._pager.hide()
+        self._pager = _Pager()
+        self._pager.turned.connect(self._turn_page)
+        self.page_label = self._pager.label
+        self.previous_button, self.next_button = self._pager.previous, self._pager.next
         urls_layout.addWidget(self._pager)
         streams.addWidget(urls_card)
 
@@ -707,7 +731,18 @@ class RestreamPage(QWidget):
     def _show_streams(self) -> None:
         """A row for every combined stream, made again only when one was
         added, removed, renamed or moved to another address."""
-        views = self._status.views
+        every = self._status.views
+        pages = max(1, -(-len(every) // _STREAMS_PER_PAGE))
+        self._streams_page = min(self._streams_page, pages - 1)
+        first = self._streams_page * _STREAMS_PER_PAGE
+        views = every[first : first + _STREAMS_PER_PAGE]
+        elsewhere = sum(v.state == "error" for v in (*every[:first], *every[first + len(views) :]))
+        shown = f"Combined streams {first + 1} to {first + len(views)} of {len(every)}"
+        if elsewhere:
+            shown += f" · errors on other pages: {elsewhere}"
+        self.streams_pager.label.setText(shown)
+        self.streams_pager.show_page(self._streams_page, pages)
+        self.streams_pager.setVisible(pages > 1)
         urls = {view.key: view.url for view in self._urls.views}
         wanted = [(view.id, view.name, urls.get(view.id, "")) for view in views]
         if wanted != [(row.stream_id, row.name, row.url) for row in self.stream_rows]:
@@ -727,6 +762,10 @@ class RestreamPage(QWidget):
             row.show_status(view)
         self.no_streams_label.setVisible(self._loaded and not views)
 
+    def _turn_streams(self, by: int) -> None:
+        self._streams_page = max(0, self._streams_page + by)
+        self._show_streams()
+
     def _show_urls(self, urls: RestreamUrls) -> None:
         self._urls = urls
         # name, address, path, why it cannot be played ("" when it can)
@@ -743,8 +782,7 @@ class RestreamPage(QWidget):
             if shown
             else "No camera has that name."
         )
-        self.previous_button.setEnabled(self._url_page > 0)
-        self.next_button.setEnabled(self._url_page < pages - 1)
+        self._pager.show_page(self._url_page, pages)
         for camera in shown:
             why = camera.main_unavailable or ""
             wanted.append((camera.name, camera.main, camera.main_path, why))
@@ -819,7 +857,7 @@ class RestreamPage(QWidget):
         self.password_edit.setEnabled(login)
         self.save_button.setEnabled(ready)
         self.save_button.setVisible(editable)
-        full = len(self.stream_rows) >= MAX_STREAMS
+        full = len(self._status.views) >= MAX_STREAMS
         self.add_button.setVisible(editable)
         self.add_button.setEnabled(ready and not full)
         self.add_button.setToolTip(
@@ -871,7 +909,7 @@ class RestreamPage(QWidget):
             stream=stream,
             parent=self,
         )
-        dialog.saved.connect(self._take)
+        dialog.saved.connect(self._take_saved)
         run_dialog(dialog)
 
     def _remove_stream(self, row: CombinedRow) -> None:
@@ -943,6 +981,15 @@ class RestreamPage(QWidget):
         else:
             self._show_error("The recorder sent an answer NeuroWatch cannot read.")
         self._update_controls()
+
+    def _take_saved(self, result: dict[str, Any]) -> None:
+        """A stream was added or changed: turn to the page a new one is on."""
+        before = {view.id for view in self._status.views}
+        views = RestreamStatus.from_json(result.get("status")).views
+        added = [index for index, view in enumerate(views) if view.id not in before]
+        if added:
+            self._streams_page = added[-1] // _STREAMS_PER_PAGE
+        self._take(result)
 
     def _take(self, result: dict[str, Any], form: bool = False) -> None:
         """Show what the recorder answered. Edits of the server and login not

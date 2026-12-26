@@ -11,30 +11,25 @@ label that needs rich text asks for it with
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, QObject, Qt
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtWidgets import QApplication
 
+#: Asked for by property, so anyone can see the application is covered.
 _INSTALLED = "nwPlainText"
 
-
-class _PlainLabels(QObject):
-    """Sets plain text on each label still on Qt's guess when it is first
-    styled, which is before it measures or paints its text. Tooltips are
-    labels too (Qt's own), so they are covered."""
-
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
-        if (
-            event.type() == QEvent.Type.Polish
-            and isinstance(watched, QLabel)
-            and watched.textFormat() == Qt.TextFormat.AutoText
-        ):
-            watched.setTextFormat(Qt.TextFormat.PlainText)
-        return False
+#: Qt applies it to every label still on its guess when it first styles it,
+#: which is before it measures or paints the text. Tooltips are labels too, by
+#: another name. A style rule and not an event filter: a filter written in
+#: Python ran for every event of every widget, a third of the time a settings
+#: window took to open, with the video wall standing still meanwhile.
+RULE = """
+QLabel[textFormat="AutoText"], QToolTip[textFormat="AutoText"] {
+    qproperty-textFormat: PlainText;
+}
+"""
 
 
 def install(app: QApplication) -> None:
     """Show every label's and tooltip's text as written, from now on."""
-    if app.property(_INSTALLED):
-        return
+    if RULE not in app.styleSheet():
+        app.setStyleSheet(RULE + app.styleSheet())
     app.setProperty(_INSTALLED, True)
-    app.installEventFilter(_PlainLabels(app))

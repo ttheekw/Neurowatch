@@ -141,11 +141,20 @@ def test_many_cameras_are_searched_and_those_without_room_counted(open_dialog) -
     dialog = open_dialog(cameras=[(f"cam-{i}", f"Camera {i:03}") for i in range(256)])
     assert "last 220" in dialog.cameras_hint.text()
     dialog.which.set_value(False)
-    dialog.untick_button.click()
+    dialog._show_cameras()
+    assert dialog.cameras_hint.text() == "0 of 256 ticked.", "picking 4 starts from none"
     dialog.search.setText("camera 01")
     dialog.tick_button.click()
     assert dialog.cameras_hint.text() == "10 of 256 ticked."
     assert dialog.search.isVisible() and not open_dialog().search.isVisible()
+    # What was picked, without looking through all of them.
+    dialog.search.clear()
+    dialog.ticked_only.setChecked(True)
+    shown = [item.text() for item in dialog._items() if not item.isHidden()]
+    assert shown == [f"Camera {i:03}" for i in range(10, 20)]
+    dialog.ticked_only.setChecked(False)
+    assert not any(item.isHidden() for item in dialog._items())
+    assert open_dialog().ticked_only.isHidden(), "a few cameras need no such button"
 
 
 def test_editing_keeps_what_is_not_shown(qtbot, recorder, open_dialog) -> None:
