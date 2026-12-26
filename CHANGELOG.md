@@ -42,6 +42,9 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 - **Fixed: "Camera offline" for a camera that was only still connecting** when
   NeuroWatch started. A camera now has a minute to answer after a start before it
   is reported; one that has answered is reported as quickly as before.
+- **Fixed: a healthy recorder with very many cameras could restart itself.** The
+  check for a recorder that is stuck could mistake its own regular work for being
+  stuck. One that really is stuck still restarts after two minutes.
 - **Fixed: an event's clip showed the time now** in the picture's corner instead
   of the time it was recorded.
 - **Choose the video format of the combined views** (Stitched, Motion and Smart

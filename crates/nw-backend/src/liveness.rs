@@ -8,7 +8,10 @@
 //! runtime nor the state, checks both every second:
 //!
 //! * the runtime: a task counts up four times a second;
-//! * the shared state: it can be read.
+//! * the shared state: it can be read. The recorder's own jobs hold it for a
+//!   moment every second too, so a check that finds it taken looks again a few
+//!   times ([`LOOK_AGAIN`]): checks in step with such a job would otherwise
+//!   find it taken for two minutes on a healthy recorder.
 //!
 //! Stuck for [`HANG_LIMIT`], the recorder says why (log, and the "NeuroWatch
 //! started" event of the next start) and ends itself, so whatever runs it
@@ -30,6 +33,16 @@ use crate::app_state::AppState;
 pub const HANG_LIMIT: Duration = Duration::from_secs(120);
 const CHECK_EVERY: Duration = Duration::from_secs(1);
 const BEAT_EVERY: Duration = Duration::from_millis(250);
+/// The pauses before a check that found the state taken looks again. Uneven,
+/// and together far longer than any job holds it (up to ~50 ms measured with
+/// 256 cameras), yet well within [`CHECK_EVERY`].
+const LOOK_AGAIN: [Duration; 5] = [
+    Duration::from_millis(7),
+    Duration::from_millis(23),
+    Duration::from_millis(61),
+    Duration::from_millis(113),
+    Duration::from_millis(197),
+];
 /// The checking thread itself did not run for this long: the machine slept,
 /// or the process was stopped. Nothing can be concluded from that gap.
 const GAP: Duration = Duration::from_secs(15);
@@ -92,6 +105,15 @@ impl Tracker {
     }
 }
 
+/// Whether the state is free (`free`) now or at one of the looks after it.
+fn free_within_a_check(mut free: impl FnMut() -> bool, mut pause: impl FnMut(Duration)) -> bool {
+    free()
+        || LOOK_AGAIN.into_iter().any(|wait| {
+            pause(wait);
+            free()
+        })
+}
+
 /// Start the check. Call inside the runtime, once the state exists.
 pub fn spawn(state: Arc<RwLock<AppState>>) {
     let beats = Arc::new(AtomicU64::new(0));
@@ -120,8 +142,8 @@ fn watch(state: &RwLock<AppState>, beats: &AtomicU64, alive_file: Option<PathBuf
     let mut last_sign: Option<Instant> = None;
     loop {
         std::thread::sleep(CHECK_EVERY);
+        let state_free = free_within_a_check(|| state.try_read().is_ok(), std::thread::sleep);
         let now = Instant::now();
-        let state_free = state.try_read().is_ok();
         match tracker.observe(beats.load(Ordering::Relaxed), state_free, now) {
             Verdict::Alive => {
                 let due = last_sign.is_none_or(|at| now.duration_since(at) >= ALIVE_EVERY);
@@ -246,6 +268,64 @@ mod tests {
             tracker.observe(2880, false, at(start, 720)),
             Verdict::Hung("its shared state stayed locked", Duration::from_secs(120))
         );
+    }
+
+    /// Ten minutes of checks one second apart, each in step with a job that
+    /// holds the state for the first `held` of every second.
+    fn checks_in_step_with_a_job(held: Duration) -> Option<Verdict> {
+        let start = Instant::now();
+        let mut tracker = Tracker::new(start, HANG_LIMIT);
+        (1..=600u64).find_map(|second| {
+            let into = std::cell::Cell::new(Duration::ZERO);
+            let free =
+                free_within_a_check(|| into.get() >= held, |wait| into.set(into.get() + wait));
+            assert!(into.get() < CHECK_EVERY, "a check ends before the next");
+            let verdict = tracker.observe(second * 4, free, at(start, second));
+            (verdict != Verdict::Alive).then_some(verdict)
+        })
+    }
+
+    /// 2026-12-26: 256 healthy cameras, ended after 71 minutes because every
+    /// check fell into the ~20 ms its own job held the state.
+    #[test]
+    fn checks_in_step_with_a_job_that_holds_the_state_are_not_a_hang() {
+        for held in [1, 20, 50, 200] {
+            assert_eq!(
+                checks_in_step_with_a_job(Duration::from_millis(held)),
+                None,
+                "held {held} ms"
+            );
+        }
+        // Held all the time: still a hang after the limit.
+        assert_eq!(
+            checks_in_step_with_a_job(Duration::from_secs(3600)),
+            Some(Verdict::Hung(
+                "its shared state stayed locked",
+                Duration::from_secs(120)
+            ))
+        );
+    }
+
+    #[test]
+    fn a_check_looks_again_at_the_real_lock() {
+        let state = RwLock::new(());
+        let mut guard = state.try_write().ok();
+        let mut looks = 0;
+        assert!(!free_within_a_check(
+            || state.try_read().is_ok(),
+            |_| looks += 1
+        ));
+        assert_eq!(looks, LOOK_AGAIN.len());
+        // Let go between two looks: free.
+        assert!(free_within_a_check(
+            || state.try_read().is_ok(),
+            |_| drop(guard.take())
+        ));
+        // A free state is not waited for.
+        assert!(free_within_a_check(
+            || state.try_read().is_ok(),
+            |_| panic!("no need to look again")
+        ));
     }
 
     /// A laptop that slept for an hour did not hang for an hour.
