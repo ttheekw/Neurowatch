@@ -607,3 +607,75 @@ async fn security_recording_coverage_is_for_viewers_of_that_camera() {
     assert_eq!(any["result"]["camera_id"], "cam-2", "{any}");
     teardown(&state, &path).await;
 }
+
+/// Picture health: viewers read status (only their cameras' and their
+/// cameras' pictures), operators ask for checks, only admins confirm a view
+/// or change the settings.
+#[tokio::test]
+async fn security_picture_health_follows_roles_and_camera_limits() {
+    let (_state, handler, path) = security_handler("picture-health");
+    let viewer = security_login(&handler, "viewer").await;
+    let operator = security_login(&handler, "operator").await;
+    let admin = security_login(&handler, "admin").await;
+    let status = security_call(&handler, &viewer, "picture_health.status", json!({})).await;
+    let cameras = status["result"]["cameras"].as_object().unwrap();
+    assert!(cameras.contains_key("cam-1"), "{status}");
+    assert!(!cameras.contains_key("cam-2"), "{status}");
+    let own = security_call(
+        &handler,
+        &viewer,
+        "picture_health.status",
+        json!({"camera_id": "cam-1", "pictures": true}),
+    )
+    .await;
+    assert!(own["result"]["cameras"]["cam-1"].is_object(), "{own}");
+    for method in ["picture_health.status", "picture_health.check_now"] {
+        let denied = security_call(
+            &handler,
+            &operator,
+            method,
+            json!({"camera_id": "cam-2", "pictures": true}),
+        )
+        .await;
+        assert_eq!(denied["error"]["code"], NOT_ALLOWED, "{method}: {denied}");
+    }
+    for method in [
+        "picture_health.check_now",
+        "picture_health.set_reference",
+        "picture_health.configure",
+    ] {
+        let denied = security_call(&handler, &viewer, method, json!({"camera_id": "cam-1"})).await;
+        assert_eq!(denied["error"]["code"], NOT_ALLOWED, "{method}: {denied}");
+    }
+    let on = security_call(
+        &handler,
+        &admin,
+        "picture_health.configure",
+        json!({"enabled": true}),
+    )
+    .await;
+    assert_eq!(on["result"]["settings"]["enabled"], true, "{on}");
+    let asked = security_call(
+        &handler,
+        &operator,
+        "picture_health.check_now",
+        json!({"camera_id": "cam-1"}),
+    )
+    .await;
+    assert_eq!(asked["result"]["queued"], true, "{asked}");
+    for method in ["picture_health.set_reference", "picture_health.configure"] {
+        let denied = security_call(&handler, &operator, method, json!({"camera_id": "cam-1"})).await;
+        assert_eq!(denied["error"]["code"], NOT_ALLOWED, "{method}: {denied}");
+    }
+    let confirmed = security_call(
+        &handler,
+        &admin,
+        "picture_health.set_reference",
+        json!({"camera_id": "cam-2"}),
+    )
+    .await;
+    assert_eq!(confirmed["result"]["queued"], true, "{confirmed}");
+    let all = security_call(&handler, &admin, "picture_health.status", json!({})).await;
+    assert_eq!(all["result"]["cameras"].as_object().unwrap().len(), 2);
+    let _ = std::fs::remove_file(path);
+}

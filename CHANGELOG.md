@@ -155,6 +155,14 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   progress and **Cancel**. **Verify Export…**, `nw-backend --verify-export` and
   `scripts/verify_export.py` check a pack folder or `.zip`; single exports'
   manifests are unchanged. See [Evidence packs](docs/signed-exports.md#evidence-packs).
+- **Camera picture health.** NeuroWatch now and then compares each camera's
+  picture with a reference picture, and warns when a camera may be covered,
+  blinded, partly blocked, moved, out of focus or stuck in night mode, as a
+  Tampering event. Right-click a camera and choose **Picture Health…** to see
+  the before and after pictures, check now, or confirm the view. It only uses
+  pictures the recorder already has, so it never adds a camera connection.
+  Off until you turn it on in Settings → General → **Camera picture checks**. See
+  [Camera picture health](docs/picture-health.md).
 - **Fixed: the app froze for a moment with many cameras** at startup and
   whenever many cameras connected or disconnected together.
 - **Opening a window holds up the video wall for less time.** Settings builds

@@ -234,6 +234,7 @@ class CameraPanel(QWidget):
     #: Find Camera: search the network for an offline camera (cam_id).
     find_requested = Signal(str)
     fullscreen_requested = Signal(str)
+    picture_health_requested = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -562,6 +563,7 @@ class CameraPanel(QWidget):
         menu.addSeparator()
         menu.addAction("Open Full-Screen", lambda: self.fullscreen_requested.emit(cam_id))
         menu.addAction("Copy URL", lambda: QApplication.clipboard().setText(cam.url))
+        menu.addAction("Picture Health…", lambda: self.picture_health_requested.emit(cam_id))
         return menu
 
     def _set_filter(self, key: str) -> None:

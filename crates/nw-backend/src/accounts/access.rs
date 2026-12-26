@@ -62,6 +62,9 @@ pub fn required_role(method: &str) -> Role {
         "events.acknowledge",
         "snapshot.capture",
         "motion.status",
+        // A camera's picture health and its before / after pictures; asking
+        // for a check is an operator's, confirming the view an admin's.
+        "picture_health.status",
         "plugins.cameras",
         "plugins.overlays",
         "plugins.history",
@@ -96,6 +99,7 @@ pub fn required_role(method: &str) -> Role {
         "recording.stop",
         "camera.set_positions",
         "restream.place_tiles",
+        "picture_health.check_now",
     ];
     if VIEWER.contains(&method) || method.starts_with("playback.") || method.starts_with("viewer.")
     {
@@ -274,7 +278,7 @@ pub fn filter_result(session: &Session, method: &str, mut result: Value) -> Resu
                 map.retain(|id, _| session.sees(id));
             }
         }
-        "motion.status" | "plugins.cameras" | "events.sources" => {
+        "motion.status" | "plugins.cameras" | "events.sources" | "picture_health.status" => {
             if let Some(map) = result.get_mut("cameras").and_then(Value::as_object_mut) {
                 map.retain(|id, _| session.sees(id));
             }
