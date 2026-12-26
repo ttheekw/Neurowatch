@@ -1,0 +1,71 @@
+"""A smart stream shown on the video wall.
+
+Not a camera, on purpose: it has no main and sub stream, no sound, recording,
+PTZ or plugins, and the recorder knows no camera by its id. The wall keeps
+these apart from its cameras, and a tile showing one has no camera
+(``CellWidget.camera`` is None), so nothing meant for a camera can be sent for
+it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from neurowatch.models.camera import WallPosition
+
+#: What a tile's id starts with; no camera's id does.
+SMART_PREFIX = "smart:"
+
+
+@dataclass(frozen=True)
+class SmartTile:
+    """``key``: the frame ring the recorder draws it into. ``position``: its
+    (page, row, col, row span, col span); None: the first free place."""
+
+    stream_id: str
+    name: str
+    key: str
+    position: tuple[int, int, int, int, int] | None = None
+
+    @property
+    def tile_id(self) -> str:
+        """Its id among the wall's tiles."""
+        return SMART_PREFIX + self.stream_id
+
+    @property
+    def tile_span(self) -> tuple[int, int]:
+        return (1, 1) if self.position is None else (self.position[3], self.position[4])
+
+    @property
+    def wall_position(self) -> WallPosition | None:
+        return None if self.position is None else WallPosition(*self.position)
+
+
+def is_smart(tile_id: str) -> bool:
+    return tile_id.startswith(SMART_PREFIX)
+
+
+def smart_tiles(reply: object) -> list[SmartTile]:
+    """The tiles of a ``restream.watch`` answer; what cannot be read is left out."""
+    raw = reply.get("tiles") if isinstance(reply, dict) else None
+    tiles: list[SmartTile] = []
+    for entry in raw if isinstance(raw, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        stream_id, name, key = (entry.get(part) for part in ("id", "name", "key"))
+        if not (isinstance(stream_id, str) and stream_id and isinstance(key, str) and key):
+            continue
+        tiles.append(
+            SmartTile(stream_id, str(name or "Smart stream"), key, _position(entry.get("position")))
+        )
+    return tiles
+
+
+def _position(raw: object) -> tuple[int, int, int, int, int] | None:
+    if not isinstance(raw, dict):
+        return None
+    values = [raw.get(part) for part in ("page", "row", "col", "row_span", "col_span")]
+    if not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in values):
+        return None
+    page, row, col, row_span, col_span = (int(v) for v in values if isinstance(v, int))
+    return (page, row, col, max(1, row_span), max(1, col_span))

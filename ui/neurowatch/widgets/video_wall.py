@@ -37,8 +37,15 @@ from neurowatch.models.analytics import (
     picture_gap_us,
     picture_time,
 )
-from neurowatch.models.camera import MAIN_STREAM, SUB_STREAM, CameraConfig, connection_status
+from neurowatch.models.camera import (
+    MAIN_STREAM,
+    SUB_STREAM,
+    CameraConfig,
+    WallPosition,
+    connection_status,
+)
 from neurowatch.models.preview_fps import PreviewFps
+from neurowatch.models.smart_tile import SmartTile, is_smart
 from neurowatch.models.wall_layout import (
     Placement,
     Slot,
@@ -79,6 +86,8 @@ _ANALYSED_BEHIND_US = 1_000_000
 # After an outage, pictures may come back a moment before the backend's
 # camera status does; for this long after they resume, fresh pictures win.
 _RECOVERY_GRACE_S = 10.0
+# A smart stream on screen without a new picture for this long has stopped.
+_SMART_STALE_S = 5.0
 # Shape of one grid cell. Cells keep it so a camera's picture fills its tile
 # and every gap between tiles is the same; space the wall has to spare is one
 # black margin around the whole grid, not bars inside each tile.
@@ -294,6 +303,10 @@ class VideoWallWidget(QWidget):
 
     cell_expand_requested = Signal(str)  # cam_id (double-click)
     cell_single_click = Signal(str)  # cam_id (single-click)
+    # Smart streams' tiles (tile ids), apart from every camera signal.
+    smart_expand_requested = Signal(str)
+    smart_clicked = Signal(str)
+    smart_open_requested = Signal(str)
     cell_add_camera_requested = Signal()
     camera_status_changed = Signal(str, str)  # cam_id, status
     # A drag, drop or resize changed the wall layout: (placements:
@@ -346,6 +359,16 @@ class VideoWallWidget(QWidget):
         self._cameras: list[CameraConfig] = []
         self._page = 0
         self._solo_camera_id: str | None = None
+        # Smart streams by tile id, never among the cameras: they are laid
+        # out with them and share nothing else.
+        self._smart: dict[str, SmartTile] = {}
+        self._solo_smart_id: str | None = None
+        self._cell_by_smart: dict[str, int] = {}
+        self._smart_readers: dict[str, FrameReaderThread] = {}
+        self._smart_frames: dict[str, tuple[bytes, int, int, str]] = {}
+        self._smart_frame_at: dict[str, float] = {}
+        self._smart_pending: dict[str, tuple[bytes, int, int, str]] = {}
+        self._smart_demand: tuple[str, ...] = ()
         self._cells: list[CellWidget] = []
         self._demand: tuple[str, ...] = ()
         self._readers: dict[str, FrameReaderThread] = {}
@@ -580,13 +603,142 @@ class VideoWallWidget(QWidget):
         """Show one camera without discarding the wall's hidden-page streams."""
         if cam_id is not None and not any(cam.id == cam_id for cam in self._cameras):
             return
-        if self._solo_camera_id == cam_id:
+        if self._solo_camera_id == cam_id and self._solo_smart_id is None:
             return
         self._end_layout_drag()
         self._solo_camera_id = cam_id
+        self._solo_smart_id = None
         self._page = 0
         self._view_stream.clear()
         self._assign_cameras()
+
+    # ------------------------------------------------------------------
+    # Smart streams: tiles that are not cameras
+    # ------------------------------------------------------------------
+
+    def set_smart_tiles(self, tiles: Iterable[SmartTile]) -> bool:
+        """The smart streams this wall shows beside its cameras; whether that
+        changed anything (not while a tile is dragged: ask again)."""
+        smart = {tile.tile_id: tile for tile in tiles}
+        if smart == self._smart or self._layout_drag is not None:
+            return False
+        for tile_id in list(self._smart_readers):
+            old, new = self._smart.get(tile_id), smart.get(tile_id)
+            if old is None or new is None or old.key != new.key:
+                self._smart_readers.pop(tile_id).stop()
+                self._smart_frames.pop(tile_id, None)
+                self._smart_pending.pop(tile_id, None)
+        self._smart = smart
+        if self._solo_smart_id not in smart:
+            self._solo_smart_id = None
+        self._update_placements()
+        self._page = max(0, min(self._page, self.page_count - 1))
+        self._assign_cameras()
+        return True
+
+    @property
+    def smart_tiles(self) -> list[SmartTile]:
+        return list(self._smart.values())
+
+    def smart_places(self, placements: Iterable[Placement] | None = None) -> dict[str, tuple]:
+        """Stream id -> position, of those in ``placements`` (default: now)."""
+        return {
+            self._smart[p.cam_id].stream_id: (p.page, *p.slot)
+            for p in (self._placement_list if placements is None else placements)
+            if p.cam_id in self._smart
+        }
+
+    def place_smart(self, places: Mapping[str, tuple] | None) -> None:
+        """Their places from the next layout on; None: any free one."""
+        for tile_id, tile in self._smart.items():
+            position = None if places is None else places.get(tile.stream_id, tile.position)
+            self._smart[tile_id] = replace(tile, position=position)
+
+    def set_solo_smart(self, tile_id: str) -> None:
+        """Show one smart stream alone, as ``set_solo_camera`` does a camera."""
+        if tile_id not in self._smart or tile_id == self._solo_smart_id:
+            return
+        self._end_layout_drag()
+        self._solo_camera_id = None
+        self._solo_smart_id = tile_id
+        self._page = 0
+        self._view_stream.clear()
+        self._assign_cameras()
+
+    @property
+    def solo(self) -> bool:
+        """One tile is shown alone, a camera's or a smart stream's."""
+        return self._solo_camera_id is not None or self._solo_smart_id is not None
+
+    def smart_demand(self) -> list[str]:
+        """The smart streams (not tile ids) on this wall's shown page."""
+        return sorted(
+            self._smart[tile_id].stream_id
+            for tile_id in self._page_tile_ids()
+            if tile_id in self._smart
+        )
+
+    def check_smart(self) -> None:
+        """Say so on a shown tile whose pictures have stopped."""
+        now = time.monotonic()
+        for tile_id, index in self._cell_by_smart.items():
+            last = self._smart_frame_at.get(tile_id)
+            if last is not None and now - last > _SMART_STALE_S and index < len(self._cells):
+                self._cells[index].set_status(CellStatus.RECONNECTING)
+
+    def _assign_smart(self, index: int, tile: SmartTile, editable: bool) -> None:
+        cell, tile_id = self._cells[index], tile.tile_id
+        cell.set_smart(tile)
+        placement = self._placements.get(tile_id)
+        span = placement.span if placement is not None else (1, 1)
+        cell.set_layout_state(editable, span, (self._rows, self._cols))
+        self._cell_by_smart[tile_id] = index
+        cached = self._smart_frames.get(tile_id)
+        if cached is not None:
+            cell.update_frame(*cached)
+            age = time.monotonic() - self._smart_frame_at.get(tile_id, -math.inf)
+            cell.set_refreshing(age > _FRESH_FRAME_S)
+
+    def _run_smart_readers(self, fps: float) -> None:
+        """One reader each; those of other pages wait at the hidden rate."""
+        for tile_id, tile in self._smart.items():
+            rate = fps if tile_id in self._cell_by_smart else float(self._preview_fps.hidden)
+            reader = self._smart_readers.get(tile_id)
+            if reader is not None:
+                reader.set_max_emit_fps(rate)
+                continue
+            reader = FrameReaderThread(tile.key, max_emit_fps=rate)
+            if hasattr(reader, "set_accept_nv12"):
+                reader.set_accept_nv12(self._gpu_enabled)
+            reader.frame_ready.connect(self._on_smart_frame)
+            reader.start()
+            self._smart_readers[tile_id] = reader
+
+    def _on_smart_frame(
+        self, key: str, data: bytes, width: int, height: int, pixel_format: str
+    ) -> None:
+        tile_id = next((i for i, tile in self._smart.items() if tile.key == key), None)
+        if tile_id is None or (pixel_format.startswith("nv12:") and not self._gpu_enabled):
+            return
+        first = tile_id not in self._smart_frames
+        frame = (data, width, height, pixel_format)
+        self._smart_frames[tile_id] = frame
+        self._smart_frame_at[tile_id] = time.monotonic()
+        if tile_id not in self._cell_by_smart:
+            return
+        if first:
+            self._render_smart(tile_id, frame)
+        else:
+            self._smart_pending[tile_id] = frame  # painted by the next tick
+
+    def _render_smart(self, tile_id: str, frame: tuple[bytes, int, int, str]) -> None:
+        index = self._cell_by_smart.get(tile_id)
+        if index is None or index >= len(self._cells):
+            return
+        cell = self._cells[index]
+        cell.set_stream_info(f"{frame[1]}×{frame[2]}", self._update_fps(tile_id))
+        cell.update_frame(*frame)
+        cell.set_refreshing(False)
 
     def set_page(self, page: int) -> None:
         page = max(0, min(page, self.page_count - 1))
@@ -637,7 +789,7 @@ class VideoWallWidget(QWidget):
 
     @property
     def page_count(self) -> int:
-        if self._solo_camera_id is not None or not self._placement_list:
+        if self.solo or not self._placement_list:
             return 1
         return self._placement_list[-1].page + 1
 
@@ -652,8 +804,9 @@ class VideoWallWidget(QWidget):
         return len(self._page_cameras())
 
     def placements(self) -> list[Placement]:
-        """Every camera's tile, in wall order, for the current grid."""
-        return list(self._placement_list)
+        """Every camera's tile, in wall order, for the current grid (smart
+        streams' are ``smart_places``)."""
+        return [p for p in self._placement_list if not is_smart(p.cam_id)]
 
     def desktop_demand(self) -> list[str]:
         """Cameras the backend must decode for this wall: those visible in a
@@ -670,14 +823,14 @@ class VideoWallWidget(QWidget):
         an automatic page change lets that page open on current pictures.
         None in solo view, or while native overlays draw this wall (they
         decode on their own once attached)."""
-        if self._solo_camera_id is not None or self._native_surfaces:
+        if self.solo or self._native_surfaces:
             return []
-        return sorted(p.cam_id for p in self._placement_list if p.page == page)
+        return sorted(p.cam_id for p in self.placements() if p.page == page)
 
     def _publish_demand(self) -> None:
-        demand = tuple(self.desktop_demand())
-        if demand != self._demand:
-            self._demand = demand
+        demand, smart = tuple(self.desktop_demand()), tuple(self.smart_demand())
+        if (demand, smart) != (self._demand, self._smart_demand):
+            self._demand, self._smart_demand = demand, smart
             self.view_demand_changed.emit(list(demand))
 
     @property
@@ -685,35 +838,51 @@ class VideoWallWidget(QWidget):
         """True while any visible cell is drawn by a native overlay window."""
         return bool(self._native_surfaces)
 
-    def _page_cameras(self) -> list[CameraConfig]:
+    def _page_tile_ids(self) -> list[str]:
+        """The tiles shown, cameras and smart streams, one per cell in order."""
+        if self._solo_smart_id is not None:
+            return [self._solo_smart_id]
         if self._solo_camera_id is not None:
-            cam = self._cam_by_id.get(self._solo_camera_id)
-            return [cam] if cam is not None else []
-        return [self._cam_by_id[p.cam_id] for p in self._placement_list if p.page == self._page]
+            return [self._solo_camera_id] if self._solo_camera_id in self._cam_by_id else []
+        return [p.cam_id for p in self._placement_list if p.page == self._page]
+
+    def _page_cameras(self) -> list[CameraConfig]:
+        """Only the cameras among them."""
+        return [self._cam_by_id[i] for i in self._page_tile_ids() if i in self._cam_by_id]
 
     def _update_placements(self) -> None:
-        self._placement_list = self.placements_for_grid(self._rows, self._cols)
+        self._placement_list = self._tiles_for_grid(self._rows, self._cols)
         self._placements = {p.cam_id: p for p in self._placement_list}
 
     def placements_for_grid(self, rows: int, cols: int) -> list[Placement]:
         """Every camera's tile as this wall lays it out in ``rows`` x ``cols``,
         changing nothing (``placements`` is this for the current grid). While
         one camera is shown alone the wall is 1x1; this gives its grid's."""
+        return [p for p in self._tiles_for_grid(rows, cols) if not is_smart(p.cam_id)]
+
+    def _tiles_for_grid(self, rows: int, cols: int) -> list[Placement]:
+        """Cameras' and smart streams' tiles together."""
         order, spans = self._layout_order_spans()
-        saved = {
-            c.id: (c.wall_position.page, c.wall_position.row, c.wall_position.col)
-            for c in self._cameras
-            if c.wall_position is not None
-        }
+        saved = {tile_id: (at.page, at.row, at.col) for tile_id, at in self._saved_places() if at}
         return restore(order, saved, spans, rows, cols)
 
+    def _saved_places(self) -> list[tuple[str, WallPosition | None]]:
+        """Every tile and its saved place, in wall order, those without last."""
+        tiles = [(c.id, c.wall_position) for c in self._cameras]
+        if self._smart:
+            tiles += [(tile_id, tile.wall_position) for tile_id, tile in self._smart.items()]
+            tiles.sort(key=lambda t: (0, t[1].page, t[1].row, t[1].col) if t[1] else (1, 0, 0, 0))
+        return tiles
+
     def _layout_order_spans(self) -> tuple[list[str], dict[str, Span]]:
-        return [c.id for c in self._cameras], {c.id: c.tile_span for c in self._cameras}
+        spans = {c.id: c.tile_span for c in self._cameras}
+        spans |= {tile_id: tile.tile_span for tile_id, tile in self._smart.items()}
+        return [tile_id for tile_id, _ in self._saved_places()], spans
 
     def _page_slots(self) -> list[Slot]:
         """Slots of the shown page: its tiles (in _page_cameras order), then
         one empty slot per free grid cell."""
-        if self._solo_camera_id is not None:
+        if self.solo:
             return [(0, 0, self._rows, self._cols)]
         return page_slots(self._placement_list, self._page, self._rows, self._cols)
 
@@ -760,7 +929,9 @@ class VideoWallWidget(QWidget):
         # backend GStreamer pipeline and stalls that stream for seconds on
         # X11. self._rows/_cols/_page already reflect the new geometry here,
         # so _page_cameras() predicts the post-rebuild assignment.
-        next_cell = {cam.id: i for i, cam in enumerate(self._page_cameras())}
+        next_cell = {
+            tile_id: i for i, tile_id in enumerate(self._page_tile_ids()) if not is_smart(tile_id)
+        }
         preserved_surfaces: dict[str, NativeViewerSurface] = {}
         for cam_id, surface in list(self._native_surfaces.items()):
             if next_cell.get(cam_id) == self._cell_by_cam_id.get(cam_id):
@@ -773,6 +944,7 @@ class VideoWallWidget(QWidget):
         self._native_fallback.clear()
         self._no_sub_ids.clear()
         self._cell_by_cam_id.clear()
+        self._cell_by_smart.clear()
 
         # Remove old widgets now: a hidden-but-parented cell would linger
         # (with its last frame) until the event loop runs deleteLater.
@@ -792,6 +964,9 @@ class VideoWallWidget(QWidget):
             cell.gpu_failed.connect(self._disable_gpu)
             cell.expand_requested.connect(self.cell_expand_requested)
             cell.single_click_requested.connect(self.cell_single_click)
+            cell.smart_expand_requested.connect(self.smart_expand_requested)
+            cell.smart_clicked.connect(self.smart_clicked)
+            cell.smart_open_requested.connect(self.smart_open_requested)
             cell.add_camera_requested.connect(self.cell_add_camera_requested)
             cell.camera_drop_requested.connect(lambda cam_id, idx=i: self.drop_camera(cam_id, idx))
             cell.edit_requested.connect(self.cell_edit_requested)
@@ -844,6 +1019,7 @@ class VideoWallWidget(QWidget):
         """Map the current page and keep every other page warm at low FPS."""
         cap = self._rows * self._cols
         self._apply_geometry()
+        page_tiles = self._page_tile_ids()
         page_cams = self._page_cameras()
         editable = self._layout_editable()
         grid = (self._rows, self._cols)
@@ -860,13 +1036,14 @@ class VideoWallWidget(QWidget):
         # Empty grid slots cost nothing.  Base the preview rate on cameras that
         # are actually visible, not the preset's theoretical capacity (for
         # example, the default 4x8 layout with only 16 cameras).
-        self._shown_count, self._single_view = len(page_cams), cap <= 1
+        self._shown_count, self._single_view = len(page_tiles), cap <= 1
         target_fps = self._target_ui_fps(self._shown_count, single_view=self._single_view)
         # Sample at twice the delivery rate.  This avoids phase-locking a 15
         # FPS producer to a 15 FPS GUI timer and accidentally rendering every
         # other frame, while the reader remains the actual FPS limiter.
         self._render_timer.setInterval(max(8, round(500.0 / target_fps)))
         self._pending_frames.clear()
+        self._smart_pending.clear()
 
         current_ids = {cam.id for cam in self._cameras}
 
@@ -879,7 +1056,7 @@ class VideoWallWidget(QWidget):
                 self._streaming_ids.discard(cam_id)
                 self._fps_state.pop(cam_id, None)
 
-        next_cell = {cam.id: i for i, cam in enumerate(page_cams)}
+        next_cell = {i: at for at, i in enumerate(page_tiles) if i in self._cam_by_id}
         for cam_id in list(self._native_surfaces.keys()):
             # A surface is a child of its cell, so a camera that moves to
             # another cell must re-attach there instead of keeping video in
@@ -913,8 +1090,13 @@ class VideoWallWidget(QWidget):
 
         # Assign cameras to cells
         self._cell_by_cam_id.clear()
+        self._cell_by_smart.clear()
         for i, cell in enumerate(self._cells):
-            cam = page_cams[i] if i < len(page_cams) else None
+            tile_id = page_tiles[i] if i < len(page_tiles) else ""
+            if tile_id in self._smart:
+                self._assign_smart(i, self._smart[tile_id], editable)
+                continue
+            cam = self._cam_by_id.get(tile_id)
             if cam is not None and (cell.camera is None or cell.camera.id != cam.id):
                 # Coming into view: what it held is old, and it opens afresh.
                 held = self._analysed.get(cam.id)
@@ -1008,6 +1190,7 @@ class VideoWallWidget(QWidget):
                 self._readers[cam.id] = reader
             else:
                 self._readers[cam.id].set_max_emit_fps(reader_fps)
+        self._run_smart_readers(target_fps)
         self._publish_demand()
 
     # ------------------------------------------------------------------
@@ -1029,11 +1212,7 @@ class VideoWallWidget(QWidget):
         self._assign_cameras()
 
     def _layout_editable(self) -> bool:
-        return (
-            self._layout_editing_enabled
-            and self._solo_camera_id is None
-            and self._rows * self._cols > 1
-        )
+        return self._layout_editing_enabled and not self.solo and self._rows * self._cols > 1
 
     @property
     def layout_drag_active(self) -> bool:
@@ -1094,11 +1273,13 @@ class VideoWallWidget(QWidget):
             return None
         origin = known[1]
         spans = self._layout_order_spans()[1]
-        page_cams = self._page_cameras()
+        page_tiles = self._page_tile_ids()
         if slot_index is not None and not 0 <= slot_index < len(self._slot_geometry):
             return None
-        if slot_index is not None and slot_index < len(page_cams):
-            target = page_cams[slot_index].id
+        if slot_index is not None and slot_index < len(page_tiles):
+            target = page_tiles[slot_index]
+            if is_smart(target):
+                return None  # it stays in this window: there is no swap
             placements = [
                 replace(p, cam_id=cam_id) if p.cam_id == target else p for p in self._placement_list
             ]
@@ -1117,8 +1298,9 @@ class VideoWallWidget(QWidget):
 
     def _drag_leaves_window(self, global_pos: QPoint) -> bool:
         """The pointer left this wall's window while other windows could take
-        the tile."""
-        if not self._move_targets:
+        the tile (a smart stream's stays in this one)."""
+        drag = self._layout_drag
+        if not self._move_targets or (drag is not None and is_smart(drag.cam_id)):
             return False
         window = self.window()
         return not window.rect().contains(window.mapFromGlobal(global_pos))
@@ -1174,9 +1356,9 @@ class VideoWallWidget(QWidget):
     def _move_result(self, cam_id: str, slot_index: int) -> _LayoutResult | None:
         if cam_id not in self._placements or not 0 <= slot_index < len(self._slot_geometry):
             return None
-        page_cams = self._page_cameras()
-        if slot_index < len(page_cams):
-            target = page_cams[slot_index].id
+        page_tiles = self._page_tile_ids()
+        if slot_index < len(page_tiles):
+            target = page_tiles[slot_index]
             if target == cam_id:
                 return None
             spans = self._layout_order_spans()[1]
@@ -1203,7 +1385,7 @@ class VideoWallWidget(QWidget):
             notes.append(f"{self._camera_name(cam_id)} moves to page {landing + 1}")
         if origin is not None and partner is not None:
             notes.append(f"{self._camera_name(partner)} goes to {origin}")
-        before = {c.id for c in self._page_cameras()}
+        before = set(self._page_tile_ids())
         after = {p.cam_id for p in placements if p.page == self._page}
         left = sorted(before - after - {cam_id} - ({partner} if origin else set()))
         if left:
@@ -1442,6 +1624,8 @@ class VideoWallWidget(QWidget):
         return _Preview(tiles, empty, ghost, "  ·  ".join(parts), edges)
 
     def _camera_name(self, cam_id: str) -> str:
+        if cam_id in self._smart:
+            return self._smart[cam_id].name
         cam = self._cam_by_id.get(cam_id)
         if cam is None:
             known = self._arrival(cam_id)
@@ -1460,7 +1644,7 @@ class VideoWallWidget(QWidget):
 
         In solo view the one tile spans the whole grid, so it is the tile
         that keeps the shape."""
-        rows, cols = (1, 1) if self._solo_camera_id is not None else (self._rows, self._cols)
+        rows, cols = (1, 1) if self.solo else (self._rows, self._cols)
         width = self.width() - 2 * _GRID_MARGIN - (cols - 1) * _GRID_SPACING
         height = self.height() - 2 * _GRID_MARGIN - (rows - 1) * _GRID_SPACING
         if width <= 0 or height <= 0:
@@ -1639,9 +1823,12 @@ class VideoWallWidget(QWidget):
 
     def _disable_gpu(self) -> None:
         self._gpu_enabled = False
-        for reader in self._readers.values():
+        for reader in (*self._readers.values(), *self._smart_readers.values()):
             if hasattr(reader, "set_accept_nv12"):
                 reader.set_accept_nv12(False)
+        for frames in (self._smart_frames, self._smart_pending):
+            for tile_id in [i for i, frame in frames.items() if frame[3].startswith("nv12:")]:
+                del frames[tile_id]
         # A queued/cached YUV frame must not re-enable a failed renderer.
         self._pending_frames = {
             key: value
@@ -1661,6 +1848,9 @@ class VideoWallWidget(QWidget):
 
     def _flush_pending_frames(self) -> None:
         """Render at most one current frame per visible camera per timer pass."""
+        smart, self._smart_pending = self._smart_pending, {}
+        for tile_id, picture in smart.items():
+            self._render_smart(tile_id, picture)
         if not self._pending_frames:
             return
         pending = self._pending_frames
@@ -2113,6 +2303,7 @@ class VideoWallWidget(QWidget):
         self._render_timer.setInterval(max(8, round(500.0 / target)))
         for cam_id, reader in self._readers.items():
             reader.set_max_emit_fps(target if cam_id in self._shown_ids else float(limits.hidden))
+        self._run_smart_readers(target)
 
     def mark_quality_unsynced(self, cam_id: str) -> None:
         """Force a quality re-sync on next camera assignment."""
@@ -2128,6 +2319,9 @@ class VideoWallWidget(QWidget):
         for reader in self._readers.values():
             reader.stop()
         self._readers.clear()
+        for reader in self._smart_readers.values():
+            reader.stop()
+        self._smart_readers.clear()
         for cam_id in list(self._native_surfaces):
             self._release_native_surface(cam_id)
 

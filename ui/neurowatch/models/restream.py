@@ -335,6 +335,8 @@ class CombinedStream:
     inactivity_secs: int = DEFAULT_INACTIVITY_SECS
     #: One of :data:`ENLARGED`.
     enlarged: str = "main"
+    #: Shown on the desktop's video wall (smart streams only).
+    on_wall: bool = False
 
     @classmethod
     def from_json(cls, raw: object) -> CombinedStream:
@@ -366,6 +368,7 @@ class CombinedStream:
                 DEFAULT_INACTIVITY_SECS,
             ),
             enlarged="sub" if data.get("enlarged") == "sub" else "main",
+            on_wall=_dict(data.get("wall")).get("shown") is True,
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -387,6 +390,8 @@ class CombinedStream:
             "codec": self.codec,
             "inactivity_secs": self.inactivity_secs,
             "enlarged": self.enlarged,
+            # Its place on the wall is left out, so it stays.
+            "wall": {"shown": self.on_wall and self.kind == "smart"},
         }
 
     def problem(self, others: Collection[CombinedStream] = ()) -> str | None:

@@ -61,6 +61,7 @@ from neurowatch.ipc.analytics_feed import AnalyticsFeedWorker
 from neurowatch.ipc.auth import current_user, may
 from neurowatch.ipc.event_feed import EventFeedWorker
 from neurowatch.ipc.quality_dispatcher import CameraQualityDispatcher
+from neurowatch.ipc.smart_watch import SmartWatchWorker
 from neurowatch.ipc.sync_client import BackendOfflineError, IpcError, SyncIpcClient
 from neurowatch.ipc.view_lease import ViewLeaseWorker
 from neurowatch.ipc.viewer_client import NativeViewerClient
@@ -590,6 +591,9 @@ class MainWindow(QMainWindow):
         self._wall = VideoWallWidget(viewer_client=self._viewer_client)
         self._wall.cell_expand_requested.connect(self._on_expand_cell)
         self._wall.cell_single_click.connect(self._on_cell_single_click)
+        self._wall.smart_expand_requested.connect(self._on_expand_smart)
+        self._wall.smart_clicked.connect(self._on_cell_single_click)
+        self._wall.smart_open_requested.connect(lambda _id: self._title_bar.select_tab("smart"))
         self._wall.cell_add_camera_requested.connect(self._on_add_camera)
         self._wall.layout_edit_requested.connect(self._on_wall_layout_edit)
         self._wall.camera_arrival_requested.connect(
@@ -682,6 +686,11 @@ class MainWindow(QMainWindow):
         # Only the cameras this wall shows are decoded, and only while it shows them.
         self._view_lease = ViewLeaseWorker(endpoint, self)
         self._view_lease.start()
+        # Smart streams on this wall, apart from the cameras' lease.
+        self._smart_watch = SmartWatchWorker(endpoint, self)
+        self._smart_watch.tiles.connect(self._on_smart_tiles)
+        self._smart_page.changed.connect(self._smart_watch.refresh)
+        self._smart_watch.start()
         # The camera heard live (one for the whole app), or None.
         self._listening: str | None = None
         self._wall.listen_toggled.connect(self._toggle_listen)
@@ -1041,6 +1050,7 @@ class MainWindow(QMainWindow):
             retire(ack_worker)
         self._motion_ack_workers.clear()
         self._view_lease.stop()
+        self._smart_watch.stop()
         self._quality_dispatcher.shutdown()
         worker = self._add_worker
         if worker is not None and worker.isRunning():
@@ -1161,6 +1171,7 @@ class MainWindow(QMainWindow):
         self._layouts_menu.apply_role()
         self._restream_page.apply_role()
         self._smart_page.apply_role()
+        self._smart_watch.refresh()
         self._compact_bar.set_layouts_visible(may("operator"))
         self._load_from_backend()
 
@@ -1566,8 +1577,10 @@ class MainWindow(QMainWindow):
         return [cam for cam in self._cameras if cam.id not in detached]
 
     def _can_open_window(self) -> bool:
-        """A page can move out only while this wall keeps another one."""
-        return self._pre_solo_grid is None and self._wall.page_count > 1
+        """A page can move out only while this wall keeps another one (with
+        cameras: a page of smart streams alone does not count)."""
+        pages = {p.page for p in self._wall.placements()}
+        return self._pre_solo_grid is None and self._wall.page_count > 1 and len(pages) > 1
 
     def _on_new_window(self, target: object = None) -> None:
         """Ask which page to move, and where: a new window or an open one
@@ -2211,6 +2224,8 @@ class MainWindow(QMainWindow):
 
             # The main wall: its cameras listed first, then its grid.
             self._wall.adopt(pool.take(p.cam_id for p in plan.main))
+            # A layout names cameras only: smart streams go to its free places.
+            self._wall.place_smart(None)
             self._place_main_cameras(list(plan.main))
             wall_config = self._config.setdefault("wall", {})
             wall_config["rows"], wall_config["cols"] = plan.rows, plan.cols
@@ -2228,6 +2243,7 @@ class MainWindow(QMainWindow):
             self._change_page(plan.page)
             self._save_wall_config()
             self._save_wall_positions()
+            self._keep_smart_places(self._wall.smart_places())
             completed = True
         finally:
             if not completed:
@@ -2386,6 +2402,37 @@ class MainWindow(QMainWindow):
             # One camera full screen: the extra windows stay as they are.
             self._enter_fullscreen_mode(with_windows=False)
 
+    # ------------------------------------------------------------------
+    # Smart streams on the wall (never in self._cameras)
+    # ------------------------------------------------------------------
+
+    def _on_smart_tiles(self, tiles: object, generation: int) -> None:
+        """What the recorder says is switched on for the wall."""
+        if self._shutting_down or generation != self._smart_watch.generation:
+            return  # from before a tile was moved here
+        if isinstance(tiles, list) and self._wall.set_smart_tiles(tiles):
+            if self._pre_solo_grid is not None and not self._wall.solo:
+                self._exit_solo()  # the one shown alone was switched off
+            self._update_page_display()
+        if self._smart_watch.shown:
+            self._wall.check_smart()
+
+    def _keep_smart_places(self, places: dict[str, tuple]) -> None:
+        self._wall.place_smart(places)
+        self._smart_watch.place(places)
+
+    def _on_expand_smart(self, tile_id: str) -> None:
+        """As ``_on_expand_cell``, for a smart stream."""
+        if self._pre_solo_grid is not None:
+            self._exit_solo()
+            return
+        self._pre_solo_grid = (self._wall._rows, self._wall._cols, self._wall.page)
+        self._wall.set_solo_smart(tile_id)
+        self._wall.set_grid(1, 1)
+        self._update_page_display()
+        if not self.isFullScreen():
+            self._enter_fullscreen_mode(with_windows=False)
+
     def _open_live_from_plan(self, cam_id: str) -> None:
         """A camera clicked on a floor plan: that camera live, on its own
         (as the camera list's full screen does)."""
@@ -2444,6 +2491,9 @@ class MainWindow(QMainWindow):
         reordered += self._park_detached_cameras(by_id, next_page)
         reordered += by_id.values()  # cameras added meanwhile take free spots
         self._cameras = reordered
+        self._keep_smart_places(
+            self._wall.smart_places(p for p in placements if isinstance(p, Placement))
+        )
         self._refresh_all(page=page)
         self._save_wall_positions()
 
@@ -2721,6 +2771,7 @@ class MainWindow(QMainWindow):
         if self._content_stack.currentIndex() == 4 and not self.isMinimized():
             demand.update(self._plugins_view.desktop_demand())
         self._view_lease.set_cameras(demand)
+        self._smart_watch.set_shown(self._wall.smart_demand() if shown else [])
         # Live audio follows the camera on screen: a page change, another
         # tab, a minimized window or a closed one ends it.
         if self._listening is not None and self._listening not in self._on_screen(shown):

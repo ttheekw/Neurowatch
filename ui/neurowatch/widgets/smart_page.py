@@ -75,6 +75,7 @@ class SmartPage(QWidget):
 
     #: Show the Restreaming page (its server is off).
     open_restreaming = Signal()
+    changed = Signal()  # the smart streams, by this page (the video wall reads them)
 
     def __init__(
         self,
@@ -395,3 +396,4 @@ class SmartPage(QWidget):
         self._formats = [str(f) for f in formats] if isinstance(formats, list) else None
         self._show_error("")
         self._show()
+        self.changed.emit()

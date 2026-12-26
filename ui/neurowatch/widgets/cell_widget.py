@@ -41,6 +41,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QToolTip, QWidget
 
 from neurowatch.models.analytics import Drawing, DrawingHistory, TileInfo
 from neurowatch.models.camera import CameraConfig
+from neurowatch.models.smart_tile import SmartTile
 from neurowatch.theme import mono_font, themed_menu, ui_font
 from neurowatch.utils import recorder_time
 from neurowatch.widgets.analytics_paint import backup_marker_pixmap, marker_pixmap, paint_drawings
@@ -70,6 +71,7 @@ _BG = QColor(18, 18, 28)
 _NAME_BG = QColor(20, 60, 24)  # dark green label bg
 _NAME_TEXT = QColor(240, 250, 240)
 _LIVE_BG = QColor(22, 163, 74)  # bright green badge
+_SMART_BG = QColor(109, 74, 214)  # violet: a smart stream, not a camera
 _LIVE_TEXT = QColor(255, 255, 255)
 _OFFLINE_BG = QColor(20, 20, 30, 180)  # semi-transparent dark overlay
 _OFFLINE_TEXT = QColor(234, 88, 12)  # orange
@@ -88,6 +90,7 @@ _ZOOM_STEP = 0.25
 
 _FALLBACK_HINT = "Scroll to zoom · middle-drag to pan · double-click for single view"
 _NATIVE_HINT = "Double-click for single view"
+_SMART_HINT = "Smart stream: a camera with motion or a detection is enlarged"
 _LAYOUT_HINT = "Drag to move · drag the corner to resize"
 
 CAMERA_MIME_PREFIX = "neurowatch/cam_id:"
@@ -175,6 +178,10 @@ class CellWidget(QWidget):
     gpu_failed = Signal()
     expand_requested = Signal(str)  # cam_id (double-click)
     single_click_requested = Signal(str)  # cam_id (single left-click)
+    # A smart stream's tile, never a camera's signals: its tile id.
+    smart_expand_requested = Signal(str)
+    smart_clicked = Signal(str)
+    smart_open_requested = Signal(str)
     add_camera_requested = Signal()
     camera_drop_requested = Signal(str)
     ptz_requested = Signal(str)
@@ -206,6 +213,8 @@ class CellWidget(QWidget):
         super().__init__(parent)
         self._refreshing = False
         self._camera: CameraConfig | None = None
+        # A smart stream in place of a camera: one of the two is None.
+        self._smart: SmartTile | None = None
         self._pixmap: QPixmap | None = None
         self._gpu_surface: GpuVideoSurface | None = None
         self._gpu_disabled = False
@@ -315,6 +324,7 @@ class CellWidget(QWidget):
         # Hidden, it no longer shows the previous camera's picture.
         self._hide_gpu_surface()
         self._camera = cam
+        self._smart = None
         self._stream_choice = None
         self._end_gesture()
         self._refresh_tooltip()
@@ -343,9 +353,31 @@ class CellWidget(QWidget):
         self._refresh_tooltip()
         self.update()
 
+    def set_smart(self, tile: SmartTile) -> None:
+        """Show a smart stream. The tile then has no camera, so what belongs
+        to one (sound, PTZ, streams, recording, plugins) is not there."""
+        if self._smart is None or self._smart.tile_id != tile.tile_id:
+            self.set_camera(None)
+            self._status = CellStatus.CONNECTING
+        self._smart = tile
+        self._refresh_tooltip()
+        self.update()
+
     @property
     def camera(self) -> CameraConfig | None:
         return self._camera
+
+    @property
+    def smart(self) -> SmartTile | None:
+        return self._smart
+
+    @property
+    def tile_id(self) -> str | None:
+        """What the wall's layout knows this tile by: its camera's id or its
+        smart stream's tile id. Only for moving and sizing tiles."""
+        if self._camera is not None:
+            return self._camera.id
+        return self._smart.tile_id if self._smart is not None else None
 
     def set_waiting_for_analysis(self, waiting: bool) -> None:
         """Says so on an empty tile while its first analysed picture is on its way."""
@@ -687,7 +719,7 @@ class CellWidget(QWidget):
 
     @property
     def layout_editable(self) -> bool:
-        return self._layout_editable and self._camera is not None
+        return self._layout_editable and self.tile_id is not None
 
     def grip_rect(self) -> QRect:
         """Hit area of the corner resize grip (bottom-right)."""
@@ -739,6 +771,10 @@ class CellWidget(QWidget):
         self.update()
 
     def _refresh_tooltip(self) -> None:
+        if self._smart is not None:
+            hint = f"{_SMART_HINT}\n{_FALLBACK_HINT}"
+            self.setToolTip(f"{hint}\n{_LAYOUT_HINT}" if self.layout_editable else hint)
+            return
         if self._camera is None:
             self.setToolTip("")
             return
@@ -796,7 +832,7 @@ class CellWidget(QWidget):
         if not gpu:
             painter.fillRect(rect, _BG)
 
-        if self._camera is None:
+        if self.tile_id is None:
             self._draw_empty(painter, rect)
         else:
             if gpu:
@@ -933,19 +969,23 @@ class CellWidget(QWidget):
                 self.update()
                 event.accept()
                 return
+            tile_id = self.tile_id
             if (
-                self._camera
+                tile_id
                 and self._can_resize()
                 and self.grip_rect().contains(event.position().toPoint())
             ):
                 # Resizing starts at once: the grip is an explicit handle.
                 self._gesture = "resizing"
                 self.setCursor(Qt.CursorShape.SizeFDiagCursor)
-                self.resize_drag_started.emit(self._camera.id, event.globalPosition().toPoint())
+                self.resize_drag_started.emit(tile_id, event.globalPosition().toPoint())
                 event.accept()
                 return
-            if self._camera:
-                self.single_click_requested.emit(self._camera.id)
+            if tile_id:
+                if self._camera is not None:
+                    self.single_click_requested.emit(self._camera.id)
+                else:
+                    self.smart_clicked.emit(tile_id)
                 if self.layout_editable:
                     # A move starts only past the drag distance, so clicks and
                     # double-clicks keep working.
@@ -1021,11 +1061,12 @@ class CellWidget(QWidget):
         global_pos = event.globalPosition().toPoint()
         if self._gesture == "move":
             moved = (event.position().toPoint() - self._press_pos).manhattanLength()
-            if moved < QApplication.startDragDistance() or self._camera is None:
+            tile_id = self.tile_id
+            if moved < QApplication.startDragDistance() or tile_id is None:
                 return
             self._gesture = "moving"
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
-            self.move_drag_started.emit(self._camera.id, global_pos)
+            self.move_drag_started.emit(tile_id, global_pos)
         self.layout_drag_moved.emit(global_pos)
 
     def _update_grip_hover(self, pos: QPoint) -> None:
@@ -1099,6 +1140,10 @@ class CellWidget(QWidget):
         ):
             event.accept()
             return
+        if self._smart is not None and event.button() == Qt.MouseButton.LeftButton:
+            self.smart_expand_requested.emit(self._smart.tile_id)
+            event.accept()
+            return
         if self._camera and event.button() == Qt.MouseButton.LeftButton:
             self.expand_requested.emit(self._camera.id)
             event.accept()
@@ -1106,12 +1151,23 @@ class CellWidget(QWidget):
         super().mouseDoubleClickEvent(event)
 
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:
-        if self._camera is None:
+        if self._smart is not None:
+            menu = self._build_smart_menu(self._smart.tile_id)
+        elif self._camera is not None:
+            menu = self._build_context_menu()
+        else:
             return
-        menu = self._build_context_menu()
         menu.exec(event.globalPos())
         menu.deleteLater()
         event.accept()
+
+    def _build_smart_menu(self, tile_id: str) -> QMenu:
+        """A smart stream's own menu: nothing in it is for a camera."""
+        menu = themed_menu(self)
+        menu.addAction("Smart Streams…", lambda: self.smart_open_requested.emit(tile_id))
+        self._add_tile_size_menu(menu, tile_id)
+        self._add_picture_menu(menu)
+        return menu
 
     def _build_context_menu(self) -> QMenu:
         assert self._camera is not None
@@ -1153,19 +1209,21 @@ class CellWidget(QWidget):
         self._add_stream_menu(menu, cam_id)
         self._add_tile_size_menu(menu, cam_id)
         self._add_move_menu(menu, cam_id)
-        if self.zoom_supported:
-            reset = menu.addAction("Reset Zoom", self._reset_zoom)
-            reset.setEnabled(self._zoom > 1.0)
-        else:
+        self._add_picture_menu(menu)
+        return menu
+
+    def _add_picture_menu(self, menu: QMenu) -> None:
+        if not self.zoom_supported:
             # Aspect lock is also a Qt-side transform the overlay cannot follow.
-            return menu
+            return
+        reset = menu.addAction("Reset Zoom", self._reset_zoom)
+        reset.setEnabled(self._zoom > 1.0)
         aspect_menu = menu.addMenu("Aspect Ratio")
         for mode, label in [("free", "Free"), ("16:9", "16:9"), ("4:3", "4:3")]:
             action = aspect_menu.addAction(label)
             action.setCheckable(True)
             action.setChecked(self._aspect == mode)
             action.triggered.connect(lambda _c, m=mode: self.set_aspect(m))
-        return menu
 
     def set_stream_choice(self, stream_id: str | None) -> None:
         """Mark which stream this view picked (None = Auto) for the menu."""
@@ -1322,7 +1380,7 @@ class CellWidget(QWidget):
         if self._status == CellStatus.STREAMING and self._refreshing:
             return "REFRESHING", QColor(70, 90, 120)
         if self._status == CellStatus.STREAMING:
-            return "LIVE", _LIVE_BG
+            return ("SMART", _SMART_BG) if self._smart is not None else ("LIVE", _LIVE_BG)
         if self._status == CellStatus.CONNECTING:
             return "CONNECTING", QColor(100, 100, 40)
         if self._status == CellStatus.RECONNECTING:
@@ -1348,9 +1406,10 @@ class CellWidget(QWidget):
         return cached[1]
 
     def _draw_name_label(self, painter: QPainter, rect: QRect) -> None:
-        if not self._camera:
+        shown = self._camera or self._smart
+        if shown is None:
             return
-        name = self._camera.name or "Camera"
+        name = shown.name or "Camera"
         badge_label, badge_bg = self._badge()
         dpr = self.devicePixelRatioF()
         motion = self._motion

@@ -342,6 +342,16 @@ class CombinedStreamDialog(QDialog):
         part.addWidget(self.enlarged)
         self.enlarged_hint = _hint()
         part.addWidget(self.enlarged_hint)
+        self._section(part, "Video wall")
+        self.on_wall = Segmented((("Show as a tile", True), ("Do not show", False)))
+        self.on_wall.set_value(shown.on_wall)
+        part.addWidget(self.on_wall)
+        wall_hint = _hint()
+        wall_hint.setText(
+            "A tile marked SMART on the main window's video wall, to move and size like the "
+            "others. Uses more CPU while it is on screen."
+        )
+        part.addWidget(wall_hint)
         column.addWidget(self.enlarged_part)
         self.enlarged.changed.connect(self._show_enlarged)
         self._show_enlarged()
@@ -589,6 +599,7 @@ class CombinedStreamDialog(QDialog):
             codec=str(self.format_combo.currentData()),
             inactivity_secs=self.inactivity_spin.value(),
             enlarged=str(self.enlarged.value()),
+            on_wall=self.on_wall.value() is True,
         )
 
     def _show_error(self, text: str) -> None:
