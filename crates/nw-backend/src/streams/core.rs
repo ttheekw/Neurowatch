@@ -280,6 +280,35 @@ mod tests {
     }
 
     #[test]
+    fn a_view_switched_late_in_a_long_gop_gets_all_of_it_and_then_follows() {
+        // A keyframe every 12 s, 9 s ago: full screen stood still for 3 s.
+        let mut hub = HubCore::default();
+        for i in 0..225u64 {
+            hub.publish(video(i * 40, i == 0));
+        }
+        let (_, tile) = hub.subscribe(SubscriberPolicy::desktop_view());
+        let (_, switched) = hub.subscribe(SubscriberPolicy::desktop_switch());
+        assert_eq!(switched.started_with(), Some((0, 224 * 40 * 1_000_000)));
+        assert_eq!(tile.started_with(), None);
+        // 4 s arrive before it has decoded that: still nothing is lost.
+        for i in 225..325u64 {
+            hub.publish(video(i * 40, false));
+        }
+        assert!(units(&tile).len() < 40, "a page's tiles start as before");
+        assert_eq!(
+            units(&switched),
+            (0..325u64).map(|i| i * 40).collect::<Vec<_>>()
+        );
+        // Caught up: at most a second behind again, like any desktop view.
+        switched.follow(SubscriberPolicy::desktop_view());
+        for i in 325..425u64 {
+            hub.publish(video(i * 40, false));
+        }
+        assert!(units(&switched).len() <= 27);
+        assert!(switched.dropped() > 0);
+    }
+
+    #[test]
     fn diagnostics_count_subscription_roles_without_changing_delivery() {
         let mut hub = HubCore::default();
         let (recording, recorder) = hub.subscribe(SubscriberPolicy::recorder());

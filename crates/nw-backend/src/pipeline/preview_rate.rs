@@ -48,7 +48,10 @@ impl PreviewPacer {
 /// Find the raw converter's input, staying within the preview's linear branch.
 /// A publication tee using RGB needs every converted frame, so that case gates
 /// only the appsink input and avoids SHM copies without throttling publication.
-fn input_pad(appsink: &gstreamer_app::AppSink, convert_shared: bool) -> Option<gstreamer::Pad> {
+pub(super) fn input_pad(
+    appsink: &gstreamer_app::AppSink,
+    convert_shared: bool,
+) -> Option<gstreamer::Pad> {
     let sink = appsink.static_pad("sink")?;
     if convert_shared {
         return Some(sink);

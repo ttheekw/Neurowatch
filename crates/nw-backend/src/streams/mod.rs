@@ -432,6 +432,16 @@ impl Subscription {
         self.queue.pop(timeout)
     }
 
+    /// Follow with `policy`'s limits from now on.
+    pub(crate) fn follow(&self, policy: SubscriberPolicy) {
+        self.queue.follow(policy);
+    }
+
+    /// See [`queue::SubscriberQueue::started_with`].
+    pub(crate) fn started_with(&self) -> Option<(u64, u64)> {
+        self.queue.started_with()
+    }
+
     pub fn state(&self) -> HubState {
         self.hub.state()
     }

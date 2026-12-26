@@ -158,6 +158,20 @@ impl SubscriberPolicy {
         }
     }
 
+    /// A desktop view just switched to this stream (a camera made full
+    /// screen): the hub's whole cached GOP, so it reaches the present without
+    /// waiting for the camera's next keyframe, and room for what arrives
+    /// while it catches up. Then it follows as [`Self::desktop_view`]
+    /// (`pipeline::catch_up`).
+    pub fn desktop_switch() -> Self {
+        Self {
+            max_units: 512,
+            max_span: Duration::from_secs(6),
+            whole_gop: true,
+            ..Self::desktop_view()
+        }
+    }
+
     /// A desktop view of a stream the recorder decodes all the time: it only
     /// follows the connection's state (its units are discarded, not decoded).
     pub fn shared_view() -> Self {
@@ -322,6 +336,28 @@ impl<U: Unit> SubscriberQueue<U> {
 
     pub fn policy(&self) -> SubscriberPolicy {
         self.lock().policy
+    }
+
+    /// Follow with `policy`'s limits from now on.
+    pub fn follow(&self, policy: SubscriberPolicy) {
+        self.lock().policy = policy;
+    }
+
+    /// The times of the first and the newest unit this subscriber started
+    /// with (a `whole_gop` policy, before anything is taken); `None` when the
+    /// hub had nothing cached.
+    pub fn started_with(&self) -> Option<(u64, u64)> {
+        let inner = self.lock();
+        let mut times = inner
+            .items
+            .iter()
+            .take(inner.exempt)
+            .filter_map(|item| match item {
+                Delivery::Unit { unit, .. } => unit.time_ns(),
+                Delivery::Discontinuity { .. } => None,
+            });
+        let first = times.next()?;
+        Some((first, times.fold(first, u64::max)))
     }
 
     /// Hand `unit` to this subscriber. Never blocks.

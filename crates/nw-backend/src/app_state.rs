@@ -32,6 +32,10 @@ use crate::stats::StreamHealthRegistry;
 use crate::taps::{FrameTap, KeyframeSink};
 use nw_core::json::ValueExt;
 
+/// Most views catching up with a switched stream at once; others start at the
+/// camera's next keyframe.
+const CATCH_UPS: usize = 4;
+
 pub struct AppState {
     pub config: AppConfig,
     pub config_path: PathBuf,
@@ -56,6 +60,11 @@ pub struct AppState {
     /// Live-view stream per camera: a selector for `CameraConfig::stream_url`.
     /// Absent means the sub stream, which keeps multi-camera walls light.
     live_stream: HashMap<CameraId, String>,
+    /// Cameras whose stream was switched and whose view has not started since:
+    /// it starts at the present (`pipeline::catch_up`).
+    switched: HashSet<CameraId>,
+    /// Held once here and once by each view that is catching up.
+    catching_up: crate::pipeline::catch_up::Place,
     /// Encoded ingest per camera: status and recording.
     ingest: HashMap<CameraId, IngestHandle>,
     /// Cameras whose desktop view (decoder) is running.
@@ -207,6 +216,8 @@ impl AppState {
             supervisor_state_rx: HashMap::new(),
             supervisor_stream_info_rx: HashMap::new(),
             live_stream: HashMap::new(),
+            switched: HashSet::new(),
+            catching_up: Arc::default(),
             ingest: HashMap::new(),
             views: HashSet::new(),
             view_ended: HashMap::new(),
@@ -477,6 +488,12 @@ impl AppState {
         );
     }
 
+    /// A place for one more view to catch up with its new stream. At most
+    /// [`CATCH_UPS`]: a page of 64 cameras must not decode 64 whole GOPs.
+    fn catch_up_place(&self) -> Option<crate::pipeline::catch_up::Place> {
+        (Arc::strong_count(&self.catching_up) <= CATCH_UPS).then(|| Arc::clone(&self.catching_up))
+    }
+
     /// Start the camera's desktop view: decode it for the desktop wall.
     fn spawn_view(&mut self, cam: &CameraConfig) {
         if crate::pipeline::hwaccel::live_view_block_reason().is_some() {
@@ -496,6 +513,11 @@ impl AppState {
         // Its stream decoded all the time: show those pictures, decode nothing.
         let borrow = self.always_decodes(&cam.id, &effective_cam.url);
         self.view_borrows.insert(cam.id.clone(), borrow);
+        let catch_up = self
+            .switched
+            .remove(&cam.id)
+            .then(|| self.catch_up_place())
+            .flatten();
         let health_counters = self.stream_health.counters_for(&cam.id);
         let mut supervisor = PipelineSupervisor::new(
             effective_cam,
@@ -509,7 +531,8 @@ impl AppState {
         .with_health_counters(Arc::clone(&health_counters))
         .with_headless(self.headless)
         .with_stream_hubs(Arc::clone(&self.streams))
-        .with_borrowed_pictures(borrow);
+        .with_borrowed_pictures(borrow)
+        .with_catch_up(catch_up);
         if let Some(tap) = self.frame_tap.clone() {
             supervisor = supervisor.with_frame_tap(tap);
         }
@@ -1311,6 +1334,7 @@ impl AppState {
             return Ok(());
         }
         tracing::info!(cam_id = %cam_id, stream = selector, "Live stream changed");
+        self.switched.insert(cam.id.clone());
         // Only the desktop view decodes this stream; recording and browser
         // live view keep running.
         if self.views.contains(&cam.id) {
@@ -1321,6 +1345,7 @@ impl AppState {
 
     pub fn clear_live_stream(&mut self, cam_id: &str) {
         self.live_stream.remove(cam_id);
+        self.switched.remove(cam_id);
     }
 
     /// Merge top-level config keys (site_name, timezone, wall, ui, debug, video,
@@ -3765,6 +3790,38 @@ mod tests {
         );
         assert!(ingest_before.same_channel(&st.ingest[&cam.id].stop_tx));
         assert_eq!(st.active_views(), 1);
+        st.stop_all();
+    }
+
+    #[tokio::test]
+    async fn only_a_switched_view_catches_up_and_only_a_few_at_once() {
+        init_gstreamer();
+        let cams: Vec<_> = (0..super::CATCH_UPS + 2)
+            .map(|i| {
+                let mut cam = camera(&format!("cam-catch-{i}"));
+                cam.sub_url = Some("rtsp://example.invalid/sub".into());
+                cam
+            })
+            .collect();
+        let mut st = configured(&cams);
+        for cam in &cams {
+            st.set_live_stream(&cam.id, "main").unwrap();
+        }
+        assert_eq!(st.switched.len(), cams.len());
+        // Asked for before the view runs (alarm view): it still counts.
+        let held: Vec<_> = std::iter::from_fn(|| st.catch_up_place()).collect();
+        assert_eq!(
+            held.len(),
+            super::CATCH_UPS,
+            "the rest start the ordinary way"
+        );
+        drop(held);
+        st.spawn_view(&cams[0]);
+        assert!(!st.switched.contains(&cams[0].id));
+        assert!(st.catch_up_place().is_some());
+        // The same stream again is no switch.
+        st.set_live_stream(&cams[0].id, "main").unwrap();
+        assert!(!st.switched.contains(&cams[0].id));
         st.stop_all();
     }
 
