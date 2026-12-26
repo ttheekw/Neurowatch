@@ -6,12 +6,17 @@ and bitrate per GOP, timestamp jumps, reconnects and skipped frames. This
 module only reads it. Anything missing or malformed is left out, and parsing
 never raises: an older backend, or a payload this version does not know,
 shows no health check instead of breaking the page.
+
+Optimization suggestions (``suggestions``) are a tier of their own: settings
+that would save storage, bandwidth or CPU on a camera that works. They never
+change the verdict, and their savings are rough estimates, said as such.
 """
 
 from __future__ import annotations
 
 import math
 import unicodedata
+from collections.abc import Collection
 from dataclasses import dataclass
 
 from neurowatch.utils.network import format_bitrate
@@ -28,6 +33,9 @@ TEXT_LIMIT = 240
 #: Most findings and streams kept per camera (the backend sends far fewer).
 _MAX_FINDINGS = 32
 _MAX_STREAMS = 16
+_MAX_SUGGESTIONS = 16
+#: What a suggestion's estimate is a share of.
+SAVES = ("storage", "bandwidth")
 #: Findings shown without Details, before "+N more".
 INLINE_FINDINGS = 3
 #: Per-GOP frame rate this steady (coefficient of variation) reads "steady".
@@ -42,6 +50,36 @@ class HealthFinding:
     stream: str
     summary: str
     advice: str
+
+
+@dataclass(frozen=True)
+class SavingsEstimate:
+    """A rough estimate of what a suggestion would save; never a measurement."""
+
+    #: ``storage`` (the main stream's recordings) or ``bandwidth``.
+    of: str
+    low_pct: int
+    high_pct: int
+    #: Days of recordings the camera's size limit would keep on top; only
+    #: when the backend could work them out (else ``None``, never guessed).
+    extra_days_low: float | None = None
+    extra_days_high: float | None = None
+
+
+@dataclass(frozen=True)
+class HealthSuggestion:
+    code: str
+    stream: str
+    summary: str
+    advice: str
+    estimate: SavingsEstimate | None = None
+
+    @property
+    def key(self) -> str:
+        """What a dismissal remembers: the suggestion and its stream, not its
+        numbers, so a camera kept at 30 fps on purpose is not asked again at
+        29 fps."""
+        return f"{self.code}:{self.stream}"
 
 
 @dataclass(frozen=True)
@@ -80,6 +118,8 @@ class CameraStreamHealth:
     streams: tuple[StreamHealthMetrics, ...] = ()
     #: The recorder encodes this camera's video itself (privacy masks, USB).
     reencoded: bool = False
+    #: Optimization suggestions: apart from the findings, never the verdict.
+    suggestions: tuple[HealthSuggestion, ...] = ()
 
     @property
     def label(self) -> str:
@@ -143,6 +183,47 @@ def _finding(value: object) -> HealthFinding | None:
     )
 
 
+def _days(value: object) -> tuple[float, float] | None:
+    if not isinstance(value, dict):
+        return None
+    low, high = _number(value.get("low")), _number(value.get("high"))
+    if low is None or high is None or not 0 <= low <= high:
+        return None
+    return low, high
+
+
+def _estimate(value: object) -> SavingsEstimate | None:
+    if not isinstance(value, dict) or value.get("of") not in SAVES:
+        return None
+    low, high = _number(value.get("low_pct")), _number(value.get("high_pct"))
+    if low is None or high is None or not 0 <= low <= high <= 100 or high < 1:
+        return None
+    days = _days(value.get("extra_days"))
+    return SavingsEstimate(
+        of=str(value["of"]),
+        low_pct=round(low),
+        high_pct=round(high),
+        extra_days_low=days[0] if days else None,
+        extra_days_high=days[1] if days else None,
+    )
+
+
+def _suggestion(value: object) -> HealthSuggestion | None:
+    if not isinstance(value, dict):
+        return None
+    code = _text(value.get("code"))
+    summary = _text(value.get("summary"))
+    if not code or not summary:
+        return None
+    return HealthSuggestion(
+        code=code,
+        stream=_text(value.get("stream")),
+        summary=summary,
+        advice=_text(value.get("advice")),
+        estimate=_estimate(value.get("estimate")),
+    )
+
+
 def _stream(value: object) -> StreamHealthMetrics | None:
     if not isinstance(value, dict):
         return None
@@ -181,7 +262,23 @@ def _camera(entry: dict[object, object]) -> CameraStreamHealth:
         findings=tuple(f for f in parsed_findings if f is not None)[:_MAX_FINDINGS],
         streams=tuple(s for s in parsed_streams if s is not None)[:_MAX_STREAMS],
         reencoded=entry.get("reencoded") is True,
+        suggestions=_suggestions(entry.get("suggestions")),
     )
+
+
+def _suggestions(value: object) -> tuple[HealthSuggestion, ...]:
+    """Older backends send none; anything malformed is left out, alone."""
+    try:
+        if not isinstance(value, list):
+            return ()
+        parsed = (_suggestion(item) for item in value[: _MAX_SUGGESTIONS * 4])
+        kept: dict[str, HealthSuggestion] = {}
+        for suggestion in parsed:
+            if suggestion is not None and suggestion.key not in kept:
+                kept[suggestion.key] = suggestion
+        return tuple(kept.values())[:_MAX_SUGGESTIONS]
+    except Exception:
+        return ()
 
 
 def parse_stream_health(payload: object) -> dict[str, CameraStreamHealth]:
@@ -270,3 +367,51 @@ def finding_lines(health: CameraStreamHealth | None, details: bool) -> list[str]
     if len(issues) > INLINE_FINDINGS:
         shown.append(f"+{len(issues) - INLINE_FINDINGS} more")
     return shown
+
+
+def _range(low: float, high: float, digits: int) -> str:
+    low_text, high_text = f"{low:.{digits}f}", f"{high:.{digits}f}"
+    return low_text if low_text == high_text else f"{low_text}–{high_text}"
+
+
+def _day_digits(days: float) -> int:
+    return 1 if days < 10 else 0
+
+
+def estimate_text(estimate: SavingsEstimate | None) -> str:
+    """The estimate in plain words, labelled as one: "~24–48% est. storage
+    savings · ~+1.6–4.6 est. retention days". Retention days only when the
+    backend sent them; ``""`` without an estimate."""
+    if estimate is None:
+        return ""
+    text = f"~{_range(estimate.low_pct, estimate.high_pct, 0)}% est. {estimate.of} savings"
+    low, high = estimate.extra_days_low, estimate.extra_days_high
+    if low is not None and high is not None and high > 0:
+        days = _range(low, high, _day_digits(high))
+        if days not in ("0", "0.0"):
+            text += f" · ~+{days} est. retention days"
+    return text
+
+
+def suggestion_text(suggestion: HealthSuggestion, details: bool) -> str:
+    """The summary, its estimate on the next line, and with ``details`` what
+    to change."""
+    lines = [suggestion.summary]
+    estimate = estimate_text(suggestion.estimate)
+    if estimate:
+        lines.append(estimate)
+    if details and suggestion.advice:
+        lines.append(f"→ {suggestion.advice}")
+    return "\n".join(lines)
+
+
+def visible_suggestions(
+    health: CameraStreamHealth | None, dismissed: Collection[str]
+) -> tuple[list[HealthSuggestion], int]:
+    """The suggestions still shown, in the backend's order, and how many of
+    this check's suggestions were dismissed (dismissals of suggestions no
+    longer made are not counted)."""
+    if health is None:
+        return [], 0
+    shown = [s for s in health.suggestions if s.key not in dismissed]
+    return shown, len(health.suggestions) - len(shown)

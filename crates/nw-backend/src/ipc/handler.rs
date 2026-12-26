@@ -1520,9 +1520,12 @@ impl RpcHandler {
             let streams = st.streams.diagnostics(&st.config.cameras);
             // Read from what the hubs already measured: synchronous, opens
             // nothing, and nothing is held across an await.
-            let stream_health =
-                st.streams
-                    .health(&st.config.cameras, &streams, st.viewed_cameras().len());
+            let stream_health = st.streams.health(
+                &st.config.cameras,
+                &streams,
+                st.viewed_cameras().len(),
+                st.config.recording.local_all_cameras,
+            );
             (
                 st.hwaccel,
                 st.active_views(),
@@ -2305,6 +2308,7 @@ mod tests {
         let health = &response["result"]["stream_health"];
         assert_eq!(health[0]["camera_id"], json!("cam-leak-check"));
         assert_eq!(health[0]["status"], json!("unknown"));
+        assert_eq!(health[0]["suggestions"], json!([]), "nothing measured yet");
         let serialized = response.to_string();
         for forbidden in ["rtsp://", "example.invalid", "secret", "super"] {
             assert!(

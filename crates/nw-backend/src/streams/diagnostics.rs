@@ -240,14 +240,17 @@ impl StreamHubs {
     /// Each camera's stream health check, from what its open connections
     /// already measured. `rows` are this moment's [`Self::diagnostics`] (for
     /// each stream's state, desktop readers and codec); `viewed_cameras` is
-    /// how many cameras the desktop shows (2 or more: a grid). Like
-    /// `diagnostics`, reading opens, subscribes to and drains nothing; each
-    /// hub's lock is held only to copy its measurements.
+    /// how many cameras the desktop shows (2 or more: a grid); `record_all`:
+    /// every camera records (for retention estimates, from each camera's own
+    /// size limit). Like `diagnostics`, reading opens, subscribes to and
+    /// drains nothing, and reads no file; each hub's lock is held only to
+    /// copy its measurements.
     pub fn health(
         &self,
         cameras: &[CameraConfig],
         rows: &[StreamConnection],
         viewed_cameras: usize,
+        record_all: bool,
     ) -> Vec<health::CameraHealth> {
         let open: Vec<_> = lock(&self.hubs)
             .iter()
@@ -286,6 +289,7 @@ impl StreamHubs {
                 camera_id: camera.id.clone(),
                 reencoded: current.is_masked() || super::local::is_device(camera),
                 viewed_cameras,
+                retention_budget_bytes: health::retention_budget(camera, record_all),
                 streams,
             }));
         }
@@ -440,13 +444,17 @@ mod tests {
         );
         camera.sub_url = Some("rtsp://private-host/sub".into());
         let rows = hubs.diagnostics(std::slice::from_ref(&camera));
-        let report = hubs.health(std::slice::from_ref(&camera), &rows, 4);
+        let report = hubs.health(std::slice::from_ref(&camera), &rows, 4, true);
         assert_eq!(hubs.open_count(), 0, "reading opened nothing");
         assert_eq!(report.len(), 1);
         let health = &report[0];
         assert_eq!(health.camera_id, camera.id);
         assert_eq!(health.status, health::Status::Unknown, "waiting for data");
         assert!(health.findings.is_empty(), "no false alarms");
+        assert!(
+            health.suggestions.is_empty(),
+            "nothing measured, nothing suggested"
+        );
         let streams: Vec<_> = health
             .streams
             .iter()

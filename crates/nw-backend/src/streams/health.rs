@@ -10,10 +10,17 @@
 //! ([`evaluate`]) is worked out only then, from the snapshot and the
 //! camera's configuration.
 //!
+//! Optimization suggestions ([`Suggestion`]) are a tier of their own, apart
+//! from the findings: settings that would save storage, bandwidth or CPU on
+//! a stream that works (a high frame rate, H.264 where H.265 would do, a
+//! large bitrate). They never change the verdict, need a minute of steady
+//! measurements, and carry a rough estimate of what they would save.
+//!
 //! What leaves this module is credential-free: the camera id, the stream's
 //! name (`main`, `sub`, `other_N`), fixed codes, numbers, and text built
 //! from fixed templates and those numbers.
 
+use nw_core::camera::{CameraConfig, RecordingMode};
 use serde::Serialize;
 use std::time::{Duration, Instant};
 
@@ -62,6 +69,65 @@ const RECONNECTS_WARNING: u32 = 6;
 const OTHER_DROPS_ADVISORY: u64 = 25;
 /// A main stream this tall is costly to decode in every grid tile.
 const GRID_ADVISORY_HEIGHT: u32 = 1440;
+
+/// Suggestions need a minute of steady video, so a short spike or the first
+/// seconds after a reconnect suggest nothing.
+const SUGGEST_MIN_GOPS: u32 = 8;
+const SUGGEST_MIN_SECONDS: f64 = 60.0;
+/// A frame rate above this is more than security monitoring needs...
+const HIGH_FPS: f64 = 20.0;
+/// ...and these are suggested instead.
+const TARGET_FPS_LOW: f64 = 10.0;
+const TARGET_FPS_HIGH: f64 = 15.0;
+/// Fewer frames save less than their share (each remaining frame carries
+/// more change): the share of the dropped frames saved, at least and at most.
+const FRAME_SAVING_LOW: f64 = 0.6;
+const FRAME_SAVING_HIGH: f64 = 0.8;
+/// An H.264 main stream this large (or above [`HIGH_FPS`]) is worth moving
+/// to H.265, which keeps the same picture in roughly this much less space.
+const H265_MIN_BPS: f64 = 4_000_000.0;
+const H265_SAVING_PCT: (u8, u8) = (30, 50);
+/// Keyframes closer together than this take space for nothing...
+const SHORT_KEYFRAME_S: f64 = 0.75;
+/// ...as a keyframe is this many times a P-frame's size, at least and at most.
+const KEYFRAME_WEIGHT_LOW: f64 = 6.0;
+const KEYFRAME_WEIGHT_HIGH: f64 = 10.0;
+/// Estimates this small are not worth a suggestion; none is above this.
+const MIN_SAVING_PCT: f64 = 5.0;
+const MAX_SAVING_PCT: f64 = 90.0;
+/// Retention estimates stop here (a tiny bitrate under a big limit).
+const MAX_RETENTION_DAYS: f64 = 3650.0;
+
+/// By picture size (most pixels): the bitrate that is a lot for it, and the
+/// cap suggested instead (lowest, highest), in bits a second. A stream of
+/// unknown size is judged as the largest.
+const BITRATE_TIERS: [BitrateTier; 3] = [
+    BitrateTier {
+        max_pixels: 1920 * 1088,
+        oversized_bps: 8_000_000.0,
+        cap_bps: (4_000_000.0, 6_000_000.0),
+        advice: BITRATE_CAP_HD_ADVICE,
+    },
+    BitrateTier {
+        max_pixels: 2592 * 1944,
+        oversized_bps: 10_000_000.0,
+        cap_bps: (6_000_000.0, 8_000_000.0),
+        advice: BITRATE_CAP_5MP_ADVICE,
+    },
+    BitrateTier {
+        max_pixels: u64::MAX,
+        oversized_bps: 12_000_000.0,
+        cap_bps: (8_000_000.0, 10_000_000.0),
+        advice: BITRATE_CAP_UHD_ADVICE,
+    },
+];
+
+struct BitrateTier {
+    max_pixels: u64,
+    oversized_bps: f64,
+    cap_bps: (f64, f64),
+    advice: &'static str,
+}
 
 /// A fixed-size ring: pushing overwrites the oldest entry, never allocates.
 #[derive(Debug, Clone, Copy)]
@@ -439,6 +505,49 @@ pub struct Finding {
     pub advice: &'static str,
 }
 
+/// What a suggestion's estimate is a share of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Saves {
+    /// The stream's recordings (the main stream).
+    Storage,
+    /// What the stream sends and every reader decodes (a substream, which
+    /// is not recorded).
+    Bandwidth,
+}
+
+/// Days, at least and at most.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct DayRange {
+    pub low: f64,
+    pub high: f64,
+}
+
+/// A rough estimate of what a suggestion would save. Never a measurement.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Estimate {
+    pub of: Saves,
+    /// The share saved, at least and at most (percent).
+    pub low_pct: u8,
+    pub high_pct: u8,
+    /// Days of recordings the camera's own size limit would keep on top,
+    /// when it has one and records all the time (else unknown, and absent).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_days: Option<DayRange>,
+}
+
+/// A setting that would save storage, bandwidth or CPU. Not a problem: it
+/// never changes the verdict.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Suggestion {
+    pub code: &'static str,
+    pub stream: String,
+    pub summary: String,
+    pub advice: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimate: Option<Estimate>,
+}
+
 /// One stream's measurements, as sent.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StreamHealth {
@@ -483,6 +592,9 @@ pub struct CameraHealth {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reencoded: bool,
     pub findings: Vec<Finding>,
+    /// Optimization suggestions: apart from the findings, and never part of
+    /// the verdict.
+    pub suggestions: Vec<Suggestion>,
     pub streams: Vec<StreamHealth>,
 }
 
@@ -512,7 +624,25 @@ pub struct EvalInput {
     pub reencoded: bool,
     /// Cameras the desktop shows now (2 or more: a grid).
     pub viewed_cameras: usize,
+    /// Bytes of recordings the camera's own size limit keeps, when it
+    /// records all the time ([`retention_budget`]); for retention estimates.
+    pub retention_budget_bytes: Option<u64>,
     pub streams: Vec<StreamInput>,
+}
+
+/// The bytes of recordings `camera`'s own size limit keeps, when it records
+/// all the time (`record_all`: every camera records, as in the recording
+/// settings). From the configuration only: nothing is read from disk.
+pub fn retention_budget(camera: &CameraConfig, record_all: bool) -> Option<u64> {
+    let recording = &camera.recording;
+    let continuous = recording.mode == RecordingMode::Continuous
+        && recording.weekly_rules.is_empty()
+        && (recording.local.enabled || record_all);
+    let gb = recording
+        .local
+        .quota_gb
+        .filter(|gb| *gb > 0 && continuous)?;
+    Some(u64::from(gb).saturating_mul(1024 * 1024 * 1024))
 }
 
 const LONG_KEYFRAME_INTERVAL: &str = "long_keyframe_interval";
@@ -550,6 +680,33 @@ const OTHER_DROPS_ADVICE: &str =
     "Use the substream for viewing, or lower resolution or frame rate.";
 const AUDIO_ADVICE: &str = "Set the camera's audio to AAC or G.711.";
 const H265_ADVICE: &str = "Browsers need it converted and some computers decode it on the CPU; use H.264 for the widest compatibility.";
+
+const HIGH_FRAME_RATE: &str = "high_frame_rate";
+const H264_TO_H265: &str = "h264_to_h265";
+const OVERSIZED_BITRATE: &str = "oversized_bitrate";
+const SHORT_KEYFRAME_INTERVAL: &str = "short_keyframe_interval";
+const SUBSTREAM_FRAME_RATE: &str = "substream_frame_rate";
+
+/// Suggestions come in this order (then by stream).
+const SUGGESTION_ORDER: [&str; 5] = [
+    HIGH_FRAME_RATE,
+    H264_TO_H265,
+    OVERSIZED_BITRATE,
+    SHORT_KEYFRAME_INTERVAL,
+    SUBSTREAM_FRAME_RATE,
+];
+
+const HIGH_FPS_ADVICE: &str = "Set the main stream to 10–15 fps in the camera's video settings to save storage, bandwidth and CPU. Keep 25–30 fps only where fast motion matters (license plates, cash desks). If the keyframe interval is set in frames, lower it too so keyframes stay 1–2 s apart.";
+/// The recorder encodes the video itself (privacy masks, USB cameras): only
+/// the frame rate it is given is the camera's.
+const HIGH_FPS_REENCODED_ADVICE: &str = "Lower the frame rate this camera sends to 10–15 fps, in its own settings (or the capture mode of a USB camera). The recorder encodes this camera's video itself, so fewer frames save its CPU as well as storage. Keep 25–30 fps only where fast motion matters.";
+const H265_SWITCH_ADVICE: &str = "Switch the main stream to H.265 (HEVC) in the camera's video settings. Check first that this computer's graphics hardware and the browsers you use can decode H.265 (browsers otherwise get it converted). Staying on H.264? Lowering the frame rate still saves a lot of storage.";
+const BITRATE_CAP_HD_ADVICE: &str = "Use VBR (variable bitrate) with a cap of 4–6 Mbit/s in the camera's video settings: plenty for 1080p, and quiet scenes take far less.";
+const BITRATE_CAP_5MP_ADVICE: &str = "Use VBR (variable bitrate) with a cap of 6–8 Mbit/s in the camera's video settings: plenty up to 5 MP, and quiet scenes take far less.";
+const BITRATE_CAP_UHD_ADVICE: &str = "Use VBR (variable bitrate) with a cap of 8–10 Mbit/s in the camera's video settings: plenty for 4K, and quiet scenes take far less.";
+const SHORT_KEYFRAME_ADVICE: &str = "Set the I-frame / keyframe interval to 1 to 2 seconds (or the GOP to 1-2x the frame rate): keyframes are the largest frames, so fewer of them take less space.";
+const SUBSTREAM_FPS_ADVICE: &str = "Set the substream to 10–15 fps in the camera's video settings: plenty for the grid and for detection, with less to send and decode. If its keyframe interval is set in frames, lower it too so keyframes stay 1–2 s apart.";
+const SUBSTREAM_FPS_REENCODED_ADVICE: &str = "Set the substream to 10–15 fps in the camera's own settings: plenty for the grid and for detection, with less to send and decode.";
 
 /// A fixed name for a video profile from the parser's caps: never the
 /// caps' own text.
@@ -681,12 +838,251 @@ pub fn evaluate(input: &EvalInput) -> CameraHealth {
         _ if evidence => Status::Healthy,
         _ => Status::Unknown,
     };
+    // Worked out after the verdict, and never part of it.
+    let suggestions = suggestions(input);
     CameraHealth {
         camera_id: input.camera_id.clone(),
         status,
         reencoded: input.reencoded,
         findings,
+        suggestions,
         streams: input.streams.iter().map(stream_health).collect(),
+    }
+}
+
+fn is_main(stream: &str) -> bool {
+    matches!(stream, "main" | "main+sub")
+}
+
+/// A connected stream with a minute of steady measurements.
+fn settled(stream: &StreamInput) -> bool {
+    matches!(stream.state, "streaming" | "idle")
+        && stream.snapshot.gop_samples >= SUGGEST_MIN_GOPS
+        && stream.snapshot.observed_s >= SUGGEST_MIN_SECONDS
+}
+
+fn suggestion_rank(code: &str) -> usize {
+    SUGGESTION_ORDER
+        .iter()
+        .position(|known| *known == code)
+        .unwrap_or(SUGGESTION_ORDER.len())
+}
+
+/// The camera's optimization suggestions, in a fixed order. Pure.
+fn suggestions(input: &EvalInput) -> Vec<Suggestion> {
+    let mut suggestions = Vec::new();
+    for stream in input.streams.iter().filter(|stream| settled(stream)) {
+        stream_suggestions(input.reencoded, stream, &mut suggestions);
+    }
+    suggestions.sort_by(|a, b| {
+        suggestion_rank(a.code)
+            .cmp(&suggestion_rank(b.code))
+            .then_with(|| stream_rank(&a.stream).cmp(&stream_rank(&b.stream)))
+    });
+    if let Some(days) = retention_days(input) {
+        for suggestion in suggestions.iter_mut().filter(|s| is_main(&s.stream)) {
+            if let Some(estimate) = suggestion.estimate.as_mut() {
+                if estimate.of == Saves::Storage {
+                    estimate.extra_days = Some(extra_days(days, estimate));
+                }
+            }
+        }
+    }
+    suggestions
+}
+
+/// Days of recordings the camera's own size limit holds at the main
+/// stream's measured bitrate (an estimate: audio and scene changes aside).
+fn retention_days(input: &EvalInput) -> Option<f64> {
+    let budget = input.retention_budget_bytes? as f64;
+    let main = input
+        .streams
+        .iter()
+        .find(|stream| is_main(&stream.stream) && settled(stream))?;
+    let bps = main.snapshot.video_bps?.average;
+    let days = budget / (bps / 8.0 * 86_400.0);
+    (bps > 0.0 && days.is_finite() && days > 0.0).then(|| days.min(MAX_RETENTION_DAYS))
+}
+
+/// The days the same limit would keep on top, once the estimate is saved.
+fn extra_days(days: f64, estimate: &Estimate) -> DayRange {
+    let more = |pct: u8| {
+        let share = f64::from(pct) / 100.0;
+        round((days * share / (1.0 - share)).min(MAX_RETENTION_DAYS), 1)
+    };
+    DayRange {
+        low: more(estimate.low_pct),
+        high: more(estimate.high_pct),
+    }
+}
+
+/// A range of shares (0 to 1) as whole percent; nothing when even the
+/// larger one is too small to matter.
+fn percent_range(low: f64, high: f64) -> Option<(u8, u8)> {
+    if !low.is_finite() || !high.is_finite() {
+        return None;
+    }
+    let pct = |share: f64| (share * 100.0).round().clamp(0.0, MAX_SAVING_PCT);
+    let (low, high) = (pct(low), pct(high));
+    (high >= MIN_SAVING_PCT).then(|| (low.min(high) as u8, high as u8))
+}
+
+/// What going from `fps` to 10–15 fps saves.
+fn fewer_frames(fps: f64) -> Option<(u8, u8)> {
+    percent_range(
+        (1.0 - TARGET_FPS_HIGH / fps) * FRAME_SAVING_LOW,
+        (1.0 - TARGET_FPS_LOW / fps) * FRAME_SAVING_HIGH,
+    )
+}
+
+/// What spacing keyframes `interval_s` apart to 1–2 s saves, at `fps`. A
+/// keyframe weighs as much as `weight` P-frames.
+fn fewer_keyframes(interval_s: f64, fps: f64) -> Option<(u8, u8)> {
+    let per_frame = |weight: f64, gop_frames: f64| {
+        let frames = gop_frames.max(1.0);
+        (weight + frames - 1.0) / frames
+    };
+    let now = interval_s * fps;
+    percent_range(
+        1.0 - per_frame(KEYFRAME_WEIGHT_LOW, fps) / per_frame(KEYFRAME_WEIGHT_LOW, now),
+        1.0 - per_frame(KEYFRAME_WEIGHT_HIGH, 2.0 * fps) / per_frame(KEYFRAME_WEIGHT_HIGH, now),
+    )
+}
+
+/// What a cap of `cap_bps` (lowest, highest) saves on `bps`.
+fn lower_cap(bps: f64, cap_bps: (f64, f64)) -> Option<(u8, u8)> {
+    percent_range(1.0 - cap_bps.1 / bps, 1.0 - cap_bps.0 / bps)
+}
+
+fn bitrate_tier(size: Option<(u32, u32)>) -> Option<&'static BitrateTier> {
+    let pixels = size.map_or(u64::MAX, |(width, height)| {
+        u64::from(width) * u64::from(height)
+    });
+    BITRATE_TIERS.iter().find(|tier| pixels <= tier.max_pixels)
+}
+
+/// One settled stream's suggestions. A camera whose video the recorder
+/// encodes itself (`reencoded`: privacy masks, USB) gets no advice for an
+/// encoder that is not the camera's: no codec, bitrate or keyframe changes.
+fn stream_suggestions(reencoded: bool, stream: &StreamInput, suggestions: &mut Vec<Suggestion>) {
+    let snap = &stream.snapshot;
+    let name = stream.stream.as_str();
+    let of = if is_main(name) {
+        Saves::Storage
+    } else {
+        Saves::Bandwidth
+    };
+    let mut add = |code, summary: String, advice, saving: Option<(u8, u8)>| {
+        suggestions.push(Suggestion {
+            code,
+            stream: stream.stream.clone(),
+            summary,
+            advice,
+            estimate: saving.map(|(low_pct, high_pct)| Estimate {
+                of,
+                low_pct,
+                high_pct,
+                extra_days: None,
+            }),
+        });
+    };
+    // Per-GOP rates: the average over the window and the latest GOP must
+    // both be high, so a burst does not count.
+    let high_fps = snap
+        .fps
+        .filter(|fps| fps.average > HIGH_FPS && fps.latest > HIGH_FPS);
+
+    if let (true, Some(fps)) = (is_main(name), high_fps) {
+        add(
+            HIGH_FRAME_RATE,
+            format!(
+                "{} runs at {:.0} fps; 10–15 fps is enough for most security monitoring.",
+                stream_title(name),
+                fps.average
+            ),
+            if reencoded {
+                HIGH_FPS_REENCODED_ADVICE
+            } else {
+                HIGH_FPS_ADVICE
+            },
+            fewer_frames(fps.average),
+        );
+    }
+
+    if is_main(name) && !reencoded && stream.codec == Some("h264") {
+        let bps = snap.video_bps.map(|bps| bps.average);
+        let fps = snap.fps.map(|fps| fps.average);
+        let large = bps.is_some_and(|bps| bps >= H265_MIN_BPS);
+        if large || high_fps.is_some() {
+            let measured: Vec<String> = fps
+                .map(|fps| format!("{fps:.0} fps"))
+                .into_iter()
+                .chain(bps.map(rate))
+                .collect();
+            add(
+                H264_TO_H265,
+                format!(
+                    "{} is H.264 at {}; H.265 keeps the same picture in less space.",
+                    stream_title(name),
+                    measured.join(" and ")
+                ),
+                H265_SWITCH_ADVICE,
+                Some(H265_SAVING_PCT),
+            );
+        }
+    }
+
+    if let (false, Some(bps), Some(tier)) = (reencoded, snap.video_bps, bitrate_tier(stream.size)) {
+        if bps.average >= tier.oversized_bps {
+            if let Some(saving) = lower_cap(bps.average, tier.cap_bps) {
+                let summary = match stream.size {
+                    Some((width, height)) => format!(
+                        "{} uses {}, a lot for {width}×{height}.",
+                        stream_title(name),
+                        rate(bps.average)
+                    ),
+                    None => format!(
+                        "{} uses {}, more than most cameras need.",
+                        stream_title(name),
+                        rate(bps.average)
+                    ),
+                };
+                add(OVERSIZED_BITRATE, summary, tier.advice, Some(saving));
+            }
+        }
+    }
+
+    if let (false, Some(keyframes), Some(fps)) = (reencoded, snap.keyframe_interval_s, snap.fps) {
+        if keyframes.average < SHORT_KEYFRAME_S && fps.average > 0.0 {
+            if let Some(saving) = fewer_keyframes(keyframes.average, fps.average) {
+                add(
+                    SHORT_KEYFRAME_INTERVAL,
+                    format!(
+                        "Keyframe every {:.1} s{}: more keyframes than needed.",
+                        keyframes.average,
+                        on(name)
+                    ),
+                    SHORT_KEYFRAME_ADVICE,
+                    Some(saving),
+                );
+            }
+        }
+    }
+
+    if let (true, Some(fps)) = (name == "sub", high_fps) {
+        add(
+            SUBSTREAM_FRAME_RATE,
+            format!(
+                "Substream runs at {:.0} fps; 10–15 fps is enough for the grid and detection.",
+                fps.average
+            ),
+            if reencoded {
+                SUBSTREAM_FPS_REENCODED_ADVICE
+            } else {
+                SUBSTREAM_FPS_ADVICE
+            },
+            fewer_frames(fps.average),
+        );
     }
 }
 
@@ -1185,6 +1581,7 @@ mod tests {
             camera_id: "cam-1".into(),
             reencoded: false,
             viewed_cameras: 1,
+            retention_budget_bytes: None,
             streams,
         }
     }
@@ -1586,5 +1983,410 @@ mod tests {
             value["findings"][0]["summary"],
             "Recording skipped 1 frame in the last minute."
         );
+    }
+
+    // Optimization suggestions.
+
+    fn suggested(health: &CameraHealth) -> Vec<(&'static str, &str)> {
+        health
+            .suggestions
+            .iter()
+            .map(|s| (s.code, s.stream.as_str()))
+            .collect()
+    }
+
+    fn suggestion<'a>(health: &'a CameraHealth, code: &str) -> Option<&'a Suggestion> {
+        health.suggestions.iter().find(|s| s.code == code)
+    }
+
+    fn saving(health: &CameraHealth, code: &str) -> Option<(Saves, u8, u8)> {
+        suggestion(health, code)
+            .and_then(|s| s.estimate)
+            .map(|e| (e.of, e.low_pct, e.high_pct))
+    }
+
+    /// A steady main stream at `fps` and `bps`, H.264 1080p.
+    fn steady(fps: f64, bps: f64) -> StreamInput {
+        with(healthy("main"), |s| {
+            s.snapshot.fps = Some(spread(fps));
+            s.snapshot.video_bps = Some(spread(bps));
+        })
+    }
+
+    #[test]
+    fn suggestions_are_a_tier_of_their_own_and_never_change_the_verdict() {
+        let health = evaluate(&camera(vec![healthy("main"), healthy("sub")]));
+        assert_eq!(health.status, Status::Healthy, "suggestions only: healthy");
+        assert!(health.findings.is_empty(), "{:?}", health.findings);
+        assert_eq!(
+            suggested(&health),
+            [
+                (HIGH_FRAME_RATE, "main"),
+                (H264_TO_H265, "main"),
+                (SUBSTREAM_FRAME_RATE, "sub"),
+            ]
+        );
+        let fps = suggestion(&health, HIGH_FRAME_RATE).unwrap();
+        assert_eq!(
+            fps.summary,
+            "Main stream runs at 25 fps; 10–15 fps is enough for most security monitoring."
+        );
+        assert_eq!(fps.advice, HIGH_FPS_ADVICE);
+        // 25 to 15 fps saves 60% of 40%; 25 to 10 fps 80% of 60%.
+        assert_eq!(
+            saving(&health, HIGH_FRAME_RATE),
+            Some((Saves::Storage, 24, 48))
+        );
+        assert_eq!(
+            saving(&health, H264_TO_H265),
+            Some((Saves::Storage, 30, 50))
+        );
+        let sub = suggestion(&health, SUBSTREAM_FRAME_RATE).unwrap();
+        assert_eq!(
+            sub.summary,
+            "Substream runs at 25 fps; 10–15 fps is enough for the grid and detection."
+        );
+        assert_eq!(sub.advice, SUBSTREAM_FPS_ADVICE);
+        assert_eq!(
+            saving(&health, SUBSTREAM_FRAME_RATE),
+            Some((Saves::Bandwidth, 24, 48)),
+            "a substream is not recorded"
+        );
+        // With problems as well, the verdict is the problems' alone.
+        let warning = evaluate(&camera(vec![with(healthy("main"), |s| {
+            s.snapshot.recording_drops = 3;
+        })]));
+        assert_eq!(warning.status, Status::Warning);
+        assert_eq!(codes(&warning), [(QUEUE_DROPS, Severity::Warning)]);
+        assert_eq!(warning.suggestions.len(), 2);
+        assert_eq!(
+            evaluate(&camera(vec![healthy("main"), healthy("sub")])),
+            health,
+            "deterministic"
+        );
+    }
+
+    #[test]
+    fn a_camera_already_tuned_gets_no_suggestions() {
+        let tuned = evaluate(&camera(vec![
+            steady(15.0, 2_000_000.0),
+            with(steady(12.0, 512_000.0), |s| s.stream = "sub".into()),
+        ]));
+        assert_eq!(tuned.status, Status::Healthy);
+        assert!(tuned.suggestions.is_empty(), "{:?}", tuned.suggestions);
+        let h265 = evaluate(&camera(vec![with(steady(15.0, 3_000_000.0), |s| {
+            s.codec = Some("h265");
+        })]));
+        assert!(h265.suggestions.is_empty(), "{:?}", h265.suggestions);
+    }
+
+    #[test]
+    fn suggestions_wait_for_a_steady_minute() {
+        let main = |change: fn(&mut StreamInput)| {
+            let health = evaluate(&camera(vec![with(steady(30.0, 2_000_000.0), change)]));
+            health
+                .suggestions
+                .iter()
+                .map(|s| s.code)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(main(|_| {}), [HIGH_FRAME_RATE, H264_TO_H265]);
+        assert!(
+            main(|s| s.snapshot.observed_s = 59.0).is_empty(),
+            "under a minute"
+        );
+        assert!(
+            main(|s| s.snapshot.gop_samples = 7).is_empty(),
+            "too few GOPs"
+        );
+        assert!(main(|s| s.state = "retrying").is_empty(), "not connected");
+        assert!(main(|s| s.state = "disconnected").is_empty());
+        assert_eq!(
+            main(|s| s.state = "idle").len(),
+            2,
+            "connected, nobody reading"
+        );
+        // A burst: high on average, but the latest GOP is back down.
+        assert!(main(|s| {
+            s.snapshot.fps = Some(Spread {
+                latest: 15.0,
+                average: 21.0,
+                min: 15.0,
+                max: 30.0,
+            });
+        })
+        .is_empty());
+        // Exactly 20 fps is fine.
+        assert!(main(|s| s.snapshot.fps = Some(spread(20.0))).is_empty());
+        assert_eq!(
+            main(|s| s.snapshot.fps = Some(spread(20.5))),
+            [HIGH_FRAME_RATE, H264_TO_H265]
+        );
+    }
+
+    #[test]
+    fn h264_to_h265_on_a_large_bitrate_or_a_high_frame_rate() {
+        let h264 = |fps: f64, bps: f64| evaluate(&camera(vec![steady(fps, bps)]));
+        assert!(suggestion(&h264(15.0, 3_900_000.0), H264_TO_H265).is_none());
+        let large = h264(15.0, 4_000_000.0);
+        assert_eq!(suggested(&large), [(H264_TO_H265, "main")]);
+        let switch = suggestion(&large, H264_TO_H265).unwrap();
+        assert_eq!(
+            switch.summary,
+            "Main stream is H.264 at 15 fps and 4.0 Mbit/s; H.265 keeps the same picture in less space."
+        );
+        assert_eq!(switch.advice, H265_SWITCH_ADVICE);
+        assert!(switch.advice.contains("can decode H.265"));
+        assert!(switch
+            .advice
+            .contains("Lowering the frame rate still saves"));
+        assert!(suggestion(&h264(25.0, 1_000_000.0), H264_TO_H265).is_some());
+        // Not for a substream: it is not recorded, and browsers read it.
+        let sub = evaluate(&camera(vec![with(steady(25.0, 6_000_000.0), |s| {
+            s.stream = "sub".into();
+        })]));
+        assert!(suggestion(&sub, H264_TO_H265).is_none());
+    }
+
+    #[test]
+    fn an_oversized_bitrate_by_picture_size() {
+        let at = |size: Option<(u32, u32)>, bps: f64| {
+            evaluate(&camera(vec![with(steady(15.0, bps), |s| s.size = size)]))
+        };
+        let hd = Some((1920, 1080));
+        assert!(suggestion(&at(hd, 7_900_000.0), OVERSIZED_BITRATE).is_none());
+        let large = at(hd, 8_000_000.0);
+        let cap = suggestion(&large, OVERSIZED_BITRATE).unwrap();
+        assert_eq!(
+            cap.summary,
+            "Main stream uses 8.0 Mbit/s, a lot for 1920×1080."
+        );
+        assert_eq!(cap.advice, BITRATE_CAP_HD_ADVICE);
+        // A 4-6 Mbit/s cap on 8 Mbit/s.
+        assert_eq!(
+            saving(&large, OVERSIZED_BITRATE),
+            Some((Saves::Storage, 25, 50))
+        );
+        assert_eq!(large.status, Status::Healthy);
+        let five = Some((2592, 1944));
+        assert!(suggestion(&at(five, 9_900_000.0), OVERSIZED_BITRATE).is_none());
+        assert_eq!(
+            suggestion(&at(five, 10_000_000.0), OVERSIZED_BITRATE)
+                .unwrap()
+                .advice,
+            BITRATE_CAP_5MP_ADVICE
+        );
+        let uhd = Some((3840, 2160));
+        assert!(suggestion(&at(uhd, 10_000_000.0), OVERSIZED_BITRATE).is_none());
+        let big = at(uhd, 12_000_000.0);
+        assert_eq!(
+            saving(&big, OVERSIZED_BITRATE),
+            Some((Saves::Storage, 17, 33))
+        );
+        assert_eq!(
+            suggestion(&at(None, 12_000_000.0), OVERSIZED_BITRATE)
+                .unwrap()
+                .summary,
+            "Main stream uses 12.0 Mbit/s, more than most cameras need."
+        );
+    }
+
+    #[test]
+    fn keyframes_too_close_together() {
+        let interval = |seconds: f64| {
+            evaluate(&camera(vec![with(steady(25.0, 2_000_000.0), |s| {
+                s.snapshot.keyframe_interval_s = Some(spread(seconds));
+            })]))
+        };
+        assert!(suggestion(&interval(0.75), SHORT_KEYFRAME_INTERVAL).is_none());
+        assert!(suggestion(&interval(2.0), SHORT_KEYFRAME_INTERVAL).is_none());
+        let short = interval(0.5);
+        let keyframes = suggestion(&short, SHORT_KEYFRAME_INTERVAL).unwrap();
+        assert_eq!(
+            keyframes.summary,
+            "Keyframe every 0.5 s: more keyframes than needed."
+        );
+        assert_eq!(keyframes.advice, SHORT_KEYFRAME_ADVICE);
+        // 12.5-frame GOPs to 25 (keyframe 6x a P-frame) or 50 (10x).
+        assert_eq!(
+            saving(&short, SHORT_KEYFRAME_INTERVAL),
+            Some((Saves::Storage, 14, 31))
+        );
+        assert!(short.findings.is_empty(), "never the long keyframe finding");
+        let sub = evaluate(&camera(vec![with(steady(12.0, 400_000.0), |s| {
+            s.stream = "sub".into();
+            s.snapshot.keyframe_interval_s = Some(spread(0.4));
+        })]));
+        assert_eq!(
+            suggestion(&sub, SHORT_KEYFRAME_INTERVAL).unwrap().summary,
+            "Keyframe every 0.4 s on the substream: more keyframes than needed."
+        );
+        assert_eq!(
+            saving(&sub, SHORT_KEYFRAME_INTERVAL).map(|(of, _, _)| of),
+            Some(Saves::Bandwidth)
+        );
+    }
+
+    #[test]
+    fn a_reencoded_camera_gets_no_advice_for_the_recorders_encoder() {
+        let streams = vec![
+            with(steady(30.0, 14_000_000.0), |s| {
+                s.snapshot.keyframe_interval_s = Some(spread(0.5));
+            }),
+            with(steady(25.0, 400_000.0), |s| s.stream = "sub".into()),
+        ];
+        let plain = evaluate(&camera(streams.clone()));
+        assert_eq!(
+            suggested(&plain),
+            [
+                (HIGH_FRAME_RATE, "main"),
+                (H264_TO_H265, "main"),
+                (OVERSIZED_BITRATE, "main"),
+                (SHORT_KEYFRAME_INTERVAL, "main"),
+                (SUBSTREAM_FRAME_RATE, "sub"),
+            ]
+        );
+        let masked = evaluate(&EvalInput {
+            reencoded: true,
+            ..camera(streams)
+        });
+        // Only the frame rate the camera sends: no codec, bitrate or
+        // keyframe advice for an encoder that is not the camera's.
+        assert_eq!(
+            suggested(&masked),
+            [(HIGH_FRAME_RATE, "main"), (SUBSTREAM_FRAME_RATE, "sub")]
+        );
+        assert_eq!(masked.suggestions[0].advice, HIGH_FPS_REENCODED_ADVICE);
+        assert_eq!(masked.suggestions[1].advice, SUBSTREAM_FPS_REENCODED_ADVICE);
+        for suggestion in &masked.suggestions {
+            for encoder_advice in ["H.265", "VBR", "bitrate", "keyframe"] {
+                assert!(
+                    !suggestion.advice.contains(encoder_advice),
+                    "{encoder_advice}: {}",
+                    suggestion.advice
+                );
+            }
+        }
+        assert_eq!(masked.findings, plain.findings, "findings as before");
+        assert_eq!(masked.status, Status::Healthy);
+    }
+
+    #[test]
+    fn retention_estimates_need_the_cameras_own_size_limit() {
+        let streams = vec![healthy("main"), healthy("sub")];
+        let limited = evaluate(&EvalInput {
+            retention_budget_bytes: Some(100 * 1024 * 1024 * 1024),
+            ..camera(streams.clone())
+        });
+        // 100 GiB at 2 Mbit/s: about 5 days now.
+        let days = |code: &str| {
+            suggestion(&limited, code)
+                .and_then(|s| s.estimate)
+                .and_then(|e| e.extra_days)
+        };
+        assert_eq!(
+            days(HIGH_FRAME_RATE),
+            Some(DayRange {
+                low: 1.6,
+                high: 4.6
+            })
+        );
+        assert_eq!(
+            days(H264_TO_H265),
+            Some(DayRange {
+                low: 2.1,
+                high: 5.0
+            })
+        );
+        assert_eq!(days(SUBSTREAM_FRAME_RATE), None, "not recorded");
+        let unknown = evaluate(&camera(streams));
+        assert!(unknown
+            .suggestions
+            .iter()
+            .all(|s| s.estimate.is_some_and(|e| e.extra_days.is_none())));
+        let value = serde_json::to_value(&unknown).unwrap();
+        assert!(value["suggestions"][0]["estimate"]
+            .get("extra_days")
+            .is_none());
+        // A budget, but no steady main stream: no estimate.
+        let early = evaluate(&EvalInput {
+            retention_budget_bytes: Some(1024 * 1024 * 1024),
+            ..camera(vec![with(healthy("main"), |s| {
+                s.snapshot.observed_s = 30.0
+            })])
+        });
+        assert!(early.suggestions.is_empty());
+    }
+
+    #[test]
+    fn the_retention_budget_is_a_continuously_recording_cameras_own_limit() {
+        let mut camera = CameraConfig::new("test", "rtsp://example.invalid/main");
+        assert_eq!(retention_budget(&camera, true), None, "no limit");
+        camera.recording.local.quota_gb = Some(0);
+        assert_eq!(retention_budget(&camera, true), None);
+        camera.recording.local.quota_gb = Some(2);
+        assert_eq!(retention_budget(&camera, false), None, "not recording");
+        assert_eq!(
+            retention_budget(&camera, true),
+            Some(2 * 1024 * 1024 * 1024)
+        );
+        camera.recording.local.enabled = true;
+        assert_eq!(
+            retention_budget(&camera, false),
+            Some(2 * 1024 * 1024 * 1024)
+        );
+        camera.recording.mode = RecordingMode::Events;
+        assert_eq!(retention_budget(&camera, true), None, "events only");
+        camera.recording.mode = RecordingMode::Continuous;
+        camera
+            .recording
+            .weekly_rules
+            .push(nw_core::camera::ScheduleRule {
+                days: vec![0],
+                start: "08:00".into(),
+                end: "18:00".into(),
+                mode: RecordingMode::Off,
+            });
+        assert_eq!(retention_budget(&camera, true), None, "on a schedule");
+    }
+
+    #[test]
+    fn suggestions_on_the_wire() {
+        let health = evaluate(&EvalInput {
+            retention_budget_bytes: Some(100 * 1024 * 1024 * 1024),
+            ..camera(vec![healthy("main")])
+        });
+        let value = serde_json::to_value(&health).unwrap();
+        assert_eq!(value["status"], "healthy");
+        assert_eq!(value["findings"], serde_json::json!([]));
+        let first = &value["suggestions"][0];
+        assert_eq!(first["code"], "high_frame_rate");
+        assert_eq!(first["stream"], "main");
+        assert_eq!(first["estimate"]["of"], "storage");
+        assert_eq!(first["estimate"]["low_pct"], 24);
+        assert_eq!(first["estimate"]["high_pct"], 48);
+        assert_eq!(first["estimate"]["extra_days"]["low"], 1.6);
+        let none = serde_json::to_value(evaluate(&camera(Vec::new()))).unwrap();
+        assert_eq!(none["suggestions"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn estimates_stay_in_range() {
+        assert_eq!(percent_range(f64::NAN, 0.5), None);
+        assert_eq!(percent_range(0.01, 0.04), None, "too small to matter");
+        assert_eq!(percent_range(-1.0, 2.0), Some((0, 90)));
+        assert_eq!(percent_range(0.6, 0.4), Some((40, 40)));
+        assert_eq!(fewer_frames(1e9), Some((60, 80)));
+        assert!(fewer_keyframes(0.0, 25.0).is_some_and(|(low, high)| low <= high));
+        let days = extra_days(
+            MAX_RETENTION_DAYS,
+            &Estimate {
+                of: Saves::Storage,
+                low_pct: 90,
+                high_pct: 90,
+                extra_days: None,
+            },
+        );
+        assert_eq!(days.high, MAX_RETENTION_DAYS);
     }
 }

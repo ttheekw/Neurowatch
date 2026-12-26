@@ -11,9 +11,13 @@ from neurowatch.models.stream_health import (
     STATUS_LABELS,
     TEXT_LIMIT,
     CameraStreamHealth,
+    SavingsEstimate,
+    estimate_text,
     finding_lines,
     metrics_line,
     parse_stream_health,
+    suggestion_text,
+    visible_suggestions,
 )
 
 
@@ -226,3 +230,146 @@ def test_finding_lines_truncate_and_details_add_advice_and_notes():
     note = parse_stream_health([_camera(findings=findings[-1:])])["cam-1"]
     assert finding_lines(note, details=False) == []
     assert finding_lines(None, details=True) == []
+
+
+# Optimization suggestions.
+
+
+def _suggestion(code: str = "high_frame_rate", stream: str = "main", **overrides: object) -> dict:
+    base: dict = {
+        "code": code,
+        "stream": stream,
+        "summary": "Main stream runs at 30 fps; 10–15 fps is enough for most security monitoring.",
+        "advice": "Set the main stream to 10–15 fps in the camera's video settings.",
+        "estimate": {"of": "storage", "low_pct": 30, "high_pct": 53},
+    }
+    base.update(overrides)
+    return base
+
+
+def test_suggestions_are_their_own_tier_and_never_the_verdict():
+    parsed = parse_stream_health(
+        [{**_camera(), "suggestions": [_suggestion(), _suggestion("h264_to_h265")]}]
+    )["cam-1"]
+    assert parsed.status == "healthy" and parsed.label == "Healthy"
+    assert parsed.findings == ()
+    assert [s.key for s in parsed.suggestions] == ["high_frame_rate:main", "h264_to_h265:main"]
+    first = parsed.suggestions[0]
+    assert first.estimate == SavingsEstimate("storage", 30, 53)
+    # Suggestions are never findings: the lines of findings stay empty.
+    assert finding_lines(parsed, details=False) == []
+    assert finding_lines(parsed, details=True) == []
+
+
+@pytest.mark.parametrize("suggestions", [None, "x", 5, {"code": "a"}, [None, 1, "x"]])
+def test_missing_or_malformed_suggestions_are_none(suggestions):
+    entry = _camera()
+    if suggestions is not None:
+        entry["suggestions"] = suggestions
+    parsed = parse_stream_health([entry])["cam-1"]
+    assert parsed.suggestions == ()
+    assert parsed.status == "healthy"
+
+
+def test_a_bad_suggestion_is_left_out_alone_and_a_bad_estimate_dropped():
+    parsed = parse_stream_health(
+        [
+            {
+                **_camera(),
+                "suggestions": [
+                    _suggestion(code=""),
+                    _suggestion(summary=5),
+                    _suggestion(estimate={"of": "money", "low_pct": 1, "high_pct": 2}),
+                    _suggestion(
+                        "oversized_bitrate",
+                        estimate={"of": "storage", "low_pct": 60, "high_pct": 20},
+                    ),
+                    _suggestion(
+                        "short_keyframe_interval",
+                        estimate={"of": "storage", "low_pct": True, "high_pct": 20},
+                    ),
+                    _suggestion(
+                        "substream_frame_rate",
+                        "sub",
+                        estimate={
+                            "of": "bandwidth",
+                            "low_pct": 24,
+                            "high_pct": 48,
+                            "extra_days": {"low": 9, "high": float("nan")},
+                        },
+                    ),
+                    _suggestion(),  # the same key again
+                ],
+            }
+        ]
+    )["cam-1"]
+    assert [s.key for s in parsed.suggestions] == [
+        "high_frame_rate:main",
+        "oversized_bitrate:main",
+        "short_keyframe_interval:main",
+        "substream_frame_rate:sub",
+    ]
+    assert parsed.suggestions[0].estimate is None, "unknown kind of saving"
+    assert parsed.suggestions[1].estimate is None, "low above high"
+    assert parsed.suggestions[2].estimate is None, "not a number"
+    sub = parsed.suggestions[3].estimate
+    assert sub == SavingsEstimate("bandwidth", 24, 48), "bad days are left out"
+
+
+def test_suggestion_text_is_cut_and_cleaned():
+    parsed = parse_stream_health(
+        [{**_camera(), "suggestions": [_suggestion(summary="x‮" * 500, advice="\x00do it")]}]
+    )["cam-1"]
+    suggestion = parsed.suggestions[0]
+    assert len(suggestion.summary) == TEXT_LIMIT and "‮" not in suggestion.summary
+    assert suggestion.advice == "do it"
+
+
+def test_estimates_are_said_as_estimates():
+    assert estimate_text(None) == ""
+    assert estimate_text(SavingsEstimate("storage", 30, 53)) == "~30–53% est. storage savings"
+    assert estimate_text(SavingsEstimate("storage", 30, 30)) == "~30% est. storage savings"
+    assert estimate_text(SavingsEstimate("bandwidth", 24, 48)) == ("~24–48% est. bandwidth savings")
+    assert estimate_text(SavingsEstimate("storage", 24, 48, 1.6, 4.6)) == (
+        "~24–48% est. storage savings · ~+1.6–4.6 est. retention days"
+    )
+    assert estimate_text(SavingsEstimate("storage", 30, 50, 12.4, 30.2)) == (
+        "~30–50% est. storage savings · ~+12–30 est. retention days"
+    )
+    assert estimate_text(SavingsEstimate("storage", 30, 50, 0.0, 0.0)) == (
+        "~30–50% est. storage savings"
+    ), "no days to speak of"
+    parsed = parse_stream_health(
+        [
+            {
+                **_camera(),
+                "suggestions": [
+                    _suggestion(
+                        estimate={
+                            "of": "storage",
+                            "low_pct": 24,
+                            "high_pct": 48,
+                            "extra_days": {"low": 1.6, "high": 4.6},
+                        }
+                    )
+                ],
+            }
+        ]
+    )
+    estimate = parsed["cam-1"].suggestions[0].estimate
+    assert estimate is not None and estimate.extra_days_low == 1.6
+
+
+def test_suggestion_text_and_what_is_still_shown():
+    parsed = parse_stream_health(
+        [{**_camera(), "suggestions": [_suggestion(), _suggestion("h264_to_h265", estimate=None)]}]
+    )["cam-1"]
+    first, second = parsed.suggestions
+    assert suggestion_text(first, details=False) == (
+        f"{first.summary}\n~30–53% est. storage savings"
+    )
+    assert suggestion_text(first, details=True).endswith(f"\n→ {first.advice}")
+    assert suggestion_text(second, details=False) == second.summary
+    assert visible_suggestions(parsed, frozenset()) == ([first, second], 0)
+    assert visible_suggestions(parsed, {"high_frame_rate:main", "gone:main"}) == ([second], 1)
+    assert visible_suggestions(None, set()) == ([], 0)

@@ -16,6 +16,17 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   a grid decoding a 4K main stream when a substream is available. **Details**
   adds what to change. It is worked out from the video already arriving: no
   extra decoding and no extra camera connections.
+  **Optimization suggestions** are listed apart from the problems and never
+  change the verdict: 10–15 fps instead of 25–30 fps on the main stream or
+  substream, H.265 instead of H.264 for a large or fast stream (once you have
+  checked that your computers and browsers can decode it), a lower bitrate cap
+  with VBR for a very large bitrate, and keyframes 1–2 seconds apart instead of
+  more often. Each comes with a rough estimate of the storage (or, on a
+  substream, bandwidth) it would save, and the extra days of recordings a
+  camera with its own size limit would keep. Cameras with privacy masks and USB
+  cameras, whose video NeuroWatch encodes itself, are only told about the frame
+  rate. **Dismiss** hides a suggestion on that camera, for example one kept at
+  30 fps on purpose for license plates; **Restore dismissed** brings them back.
 - **Fixed: the app froze for a moment with many cameras** at startup and
   whenever many cameras connected or disconnected together.
 - **Hide the label on each camera.** Settings → Video Wall → **Show time, codec
