@@ -866,6 +866,17 @@ pub trait LiveSourceOpener: Send + Sync {
     }
 }
 
+/// Opens one of the recorder's combined streams for the web.
+pub trait SmartSourceOpener: Send + Sync {
+    /// Start feeding `units` with the stream `stream_id`. Returns at once;
+    /// one that is gone, or cannot be shown, fails `units` a little later.
+    fn open(
+        &self,
+        stream_id: &str,
+        units: std::sync::Arc<EncodedSubmitter>,
+    ) -> Result<Box<dyn LiveSourceRun>, PublishError>;
+}
+
 /// A running dedicated live source. Stopping it is idempotent.
 pub trait LiveSourceRun: Send + Sync {
     fn stop(&self);
@@ -2516,7 +2527,7 @@ impl<C: GrantConsumer, B: MediaBridge> LiveKitPublisher<C, B> {
             || self.config.node_id.as_deref() != Some(grant.scope.site_id.as_str())
             || !matches!(
                 grant.scope.action,
-                MediaAction::Live | MediaAction::Playback
+                MediaAction::Live | MediaAction::Playback | MediaAction::Smart
             )
         {
             return Err(PublishError::ScopeMismatch);
@@ -2592,6 +2603,7 @@ pub struct PublisherSupervisor {
     connector: std::sync::Arc<dyn RoomConnector>,
     playback: Option<std::sync::Arc<dyn PlaybackOpener>>,
     live_sources: Option<std::sync::Arc<dyn LiveSourceOpener>>,
+    smart: Option<std::sync::Arc<dyn SmartSourceOpener>>,
     /// Analytics drawings for live viewers.
     overlays: Option<std::sync::Arc<OverlayStore>>,
     active: Mutex<HashMap<String, ActivePublication>>,
@@ -2707,6 +2719,7 @@ impl PublisherSupervisor {
             connector: std::sync::Arc::new(LiveKitRoomConnector::default()),
             playback: None,
             live_sources: None,
+            smart: None,
             overlays: None,
             active: Mutex::new(HashMap::new()),
             status: Mutex::new(HashMap::new()),
@@ -2732,6 +2745,12 @@ impl PublisherSupervisor {
     /// Serve live directives from the cameras' own compressed streams.
     pub fn with_live_sources(mut self, opener: std::sync::Arc<dyn LiveSourceOpener>) -> Self {
         self.live_sources = Some(opener);
+        self
+    }
+
+    /// Serve directives for the combined streams.
+    pub fn with_smart(mut self, opener: std::sync::Arc<dyn SmartSourceOpener>) -> Self {
+        self.smart = Some(opener);
         self
     }
 
@@ -2774,6 +2793,8 @@ impl PublisherSupervisor {
         // must, and needs a playback engine on this node.
         let playback_control = match (grant.scope.action, directive.playback.clone()) {
             (MediaAction::Live, None) => None,
+            // Never a camera: only a combined stream has this action.
+            (MediaAction::Smart, None) if self.smart.is_some() && !directive.transcode => None,
             (MediaAction::Playback, Some(control)) if self.playback.is_some() => Some(control),
             _ => return Err(PublishError::InvalidDirective),
         };
@@ -2835,6 +2856,16 @@ impl PublisherSupervisor {
                         std::sync::Arc::clone(&playback) as std::sync::Arc<dyn DataControl>
                     );
                     (Box::new(bridge), cancel, Some(playback), None)
+                }
+                _ if grant.scope.action == MediaAction::Smart => {
+                    let opener = self.smart.as_ref().ok_or(PublishError::UnsupportedSource)?;
+                    let (submitter, feed) = encoded_channel();
+                    let run =
+                        opener.open(&grant.scope.camera_id, std::sync::Arc::new(submitter))?;
+                    // No drawings: they are a camera's, and its pictures here
+                    // are parts of another one.
+                    let (bridge, cancel) = EncodedMediaBridge::new(feed, connector);
+                    (Box::new(bridge), cancel, None, Some(run))
                 }
                 _ => {
                     let opener = self
@@ -6432,5 +6463,78 @@ mod tests {
             frames.packetized(1_000 + seq, seq as u32, seq as u32);
         }
         assert_eq!(frames.sent.len(), 96, "sent frames are bounded");
+    }
+
+    // -- combined streams ----------------------------------------------------------------
+
+    struct FakeSmartOpener(
+        std::sync::Arc<PlaybackLog>,
+        Mutex<Vec<std::sync::Arc<EncodedSubmitter>>>,
+    );
+    impl SmartSourceOpener for FakeSmartOpener {
+        fn open(
+            &self,
+            stream_id: &str,
+            units: std::sync::Arc<EncodedSubmitter>,
+        ) -> Result<Box<dyn LiveSourceRun>, PublishError> {
+            self.0.push(format!("smart {stream_id}"));
+            self.1.lock().unwrap().push(units);
+            Ok(Box::new(FakeLiveRun(std::sync::Arc::clone(&self.0))))
+        }
+    }
+
+    fn smart_directive(signing: &SigningKey, id: &str) -> PublishDirective {
+        signed_directive_for(
+            signing,
+            id,
+            "session-smart",
+            MediaAction::Smart,
+            Representation::Main,
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_combined_stream_is_never_opened_as_a_camera() {
+        // `camera-1` is a camera here; the action alone decides.
+        let (supervisor, opener, log, signing) = live_supervisor(None);
+        assert!(
+            supervisor
+                .start(smart_directive(&signing, "d-1"), Some("node-1"))
+                .is_err(),
+            "a recorder without combined streams"
+        );
+        assert!(log.entries().is_empty());
+
+        let smart = std::sync::Arc::new(FakeSmartOpener(
+            std::sync::Arc::clone(&log),
+            Mutex::default(),
+        ));
+        let supervisor = std::sync::Arc::new(
+            std::sync::Arc::into_inner(supervisor)
+                .unwrap()
+                .with_smart(std::sync::Arc::clone(&smart) as std::sync::Arc<dyn SmartSourceOpener>),
+        );
+        let mut odd = smart_directive(&signing, "d-2");
+        odd.transcode = true;
+        assert!(supervisor.start(odd, Some("node-1")).is_err());
+        supervisor
+            .start(smart_directive(&signing, "d-3"), Some("node-1"))
+            .unwrap();
+        // Its renewal keeps the one that runs; a camera's session is apart.
+        supervisor
+            .start(smart_directive(&signing, "d-4"), Some("node-1"))
+            .unwrap();
+        supervisor
+            .start(
+                live_directive(&signing, "session-main", Representation::Main),
+                Some("node-1"),
+            )
+            .unwrap();
+        assert_eq!(log.entries(), vec!["smart camera-1", "open camera-1 main"]);
+        assert_eq!(opener.units.lock().unwrap().len(), 1);
+        assert_eq!(supervisor.active.lock().unwrap().len(), 2);
+        supervisor.cancel_all().await;
+        assert_eq!(settle(&log, 4).await.len(), 4, "both sources stopped");
     }
 }

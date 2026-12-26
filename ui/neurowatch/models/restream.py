@@ -221,6 +221,15 @@ def _valid_host(host: str) -> bool:
     return allowed and not host.startswith((".", "-")) and not host.endswith("-")
 
 
+#: What the web shows of combined streams while no graphics card encodes them
+#: (``web_picture``), as (value, words).
+WEB_PICTURES = (
+    ("reduced", "Smaller picture (less processor use)"),
+    ("full", "Full picture"),
+    ("off", "Do not show on the web"),
+)
+
+
 @dataclass
 class RestreamSettings:
     """The ``restream`` section as the page edits it.
@@ -237,11 +246,14 @@ class RestreamSettings:
     require_login: bool = False
     username: str = ""
     password: str = ""
+    #: One of :data:`WEB_PICTURES`.
+    web_picture: str = "reduced"
 
     @classmethod
     def from_json(cls, raw: object) -> RestreamSettings:
         data = _dict(raw)
         access = _dict(data.get("access"))
+        web_picture = _str(data.get("web_picture"))
         return cls(
             enabled=data.get("enabled") is True,
             bind_address=_str(data.get("bind_address")).strip() or DEFAULT_BIND_ADDRESS,
@@ -250,6 +262,7 @@ class RestreamSettings:
             require_login=access.get("require_login") is True,
             username=_str(access.get("username")),
             password=_str(access.get("password")),
+            web_picture=web_picture if web_picture in dict(WEB_PICTURES) else "reduced",
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -260,6 +273,7 @@ class RestreamSettings:
             "bind_address": self.bind_address.strip() or DEFAULT_BIND_ADDRESS,
             "port": self.port,
             "advertise_host": host or None,
+            "web_picture": self.web_picture,
             "access": {
                 "require_login": self.require_login,
                 "username": self.username.strip(),
@@ -539,6 +553,8 @@ class StreamStatus:
     clients: int = 0
     #: What encodes a running combined stream; ``None`` for cameras.
     encoder: str | None = None
+    #: What encodes it for the web while somebody watches it there.
+    web_encoder: str | None = None
     #: A combined stream's id, kind (:data:`VIEW_KEYS`) and state (``off``,
     #: ``loading``, ``ready``, ``starting``, ``running``, ``error``).
     id: str = ""
@@ -605,6 +621,7 @@ class RestreamStatus:
             if not path and not stream_id:
                 continue
             camera_id, encoder = stream.get("camera_id"), stream.get("encoder")
+            web_encoder = _str(stream.get("web_encoder")) or None
             streams.append(
                 StreamStatus(
                     path=path,
@@ -613,6 +630,7 @@ class RestreamStatus:
                     camera_id=camera_id if isinstance(camera_id, str) else None,
                     clients=_int(stream.get("clients"), 0, 1 << 31, 0),
                     encoder=encoder if isinstance(encoder, str) and encoder else None,
+                    web_encoder=web_encoder,
                     id=stream_id,
                     view=_str(stream.get("view")),
                     state=_str(stream.get("state")),
@@ -640,7 +658,7 @@ class RestreamStatus:
     @property
     def running_views(self) -> tuple[StreamStatus, ...]:
         """The combined streams being made now."""
-        return tuple(s for s in self.views if s.encoder or s.clients > 0)
+        return tuple(s for s in self.views if s.encoder or s.web_encoder or s.clients > 0)
 
     def camera_players(self, camera_id: str, stream: str) -> int:
         """Players of a camera's own address; ``stream``: ``main``, ``sub`` or
@@ -679,6 +697,11 @@ class RestreamStatus:
             f"{stream.name or stream.path}: {stream.encoder}"
             for stream in self.views
             if stream.encoder
+        ]
+        running += [
+            f"{stream.name or stream.path} for the web: {stream.web_encoder}"
+            for stream in self.views
+            if stream.web_encoder
         ]
         if not running:
             return "Combined streams are encoded only while a player watches them."

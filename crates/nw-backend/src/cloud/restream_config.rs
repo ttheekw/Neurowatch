@@ -1,7 +1,8 @@
 //! What the web portal may change about restreaming.
 //!
-//! The portal sets up the cameras' restreaming (on or off, and its login)
-//! and the combined streams. Where the recorder listens (its address and
+//! The portal sets up the cameras' restreaming (on or off, and its login),
+//! the combined streams, and what the web shows of those without a graphics
+//! card. Where the recorder listens (its address and
 //! port, and the host put in the addresses) is set only in the app on the
 //! recorder's computer.
 //!
@@ -107,7 +108,7 @@ fn update(
         return Err(NEEDS_LOGIN.to_owned());
     }
     let mut config = Map::new();
-    for field in ["enabled", "access"] {
+    for field in ["enabled", "access", "web_picture"] {
         if let Some(value) = sent.get(field) {
             config.insert(field.to_owned(), value.clone());
         }
@@ -248,5 +249,14 @@ mod tests {
                 NOT_FROM_PORTAL
             );
         }
+    }
+
+    #[test]
+    fn what_the_web_shows_without_a_graphics_card_is_the_webs_to_set() {
+        let sent = json!({"config": {"web_picture": "off"}});
+        assert_eq!(
+            ask("restream.update", sent.clone(), &saved(false, false)).unwrap(),
+            sent
+        );
     }
 }

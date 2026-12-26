@@ -632,3 +632,15 @@ fn a_playback_control_with_unknown_fields_is_refused() {
     let raw = r#"{"position_at_utc":"2026-09-25T11:58:00Z","speed_percent":100,"playing":true,"revision":1,"path":"/srv/rec.mkv"}"#;
     assert!(serde_json::from_str::<PlaybackControl>(raw).is_err());
 }
+
+#[test]
+fn a_combined_streams_grant_matches_the_portals_bytes() {
+    let vector = include_str!("../../crates/nw-cloud-protocol/fixtures/media_grant_smart_v1.json");
+    let mut smart = grant();
+    smart.scope.action = MediaAction::Smart;
+    smart.scope.camera_id = "shop-overview".into();
+    smart.scope.representation = Representation::Main;
+    smart.max_bitrate_kbps = 4000;
+    assert_eq!(smart.canonical_json().unwrap(), vector.trim());
+    assert!(MediaAction::Smart.is_implemented());
+}

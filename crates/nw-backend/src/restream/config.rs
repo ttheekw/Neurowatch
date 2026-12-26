@@ -60,6 +60,9 @@ pub struct RestreamConfig {
     /// Who may watch. Not called "auth": the audit log treats every field
     /// with that in its name as a secret.
     pub access: RestreamAccess,
+    /// What the web portal shows of the combined streams where no graphics
+    /// card can encode them.
+    pub web_picture: WebPicture,
     /// The combined streams, each as it was written ([`super::streams::read`]).
     pub streams: Vec<Value>,
     /// Why the section in the settings file could not be read (restreaming is
@@ -77,6 +80,7 @@ struct Stored {
     port: u16,
     advertise_host: Option<String>,
     access: RestreamAccess,
+    web_picture: WebPicture,
 }
 
 impl Default for Stored {
@@ -88,6 +92,7 @@ impl Default for Stored {
             port: config.port,
             advertise_host: config.advertise_host,
             access: config.access,
+            web_picture: config.web_picture,
         }
     }
 }
@@ -109,6 +114,7 @@ impl From<Value> for RestreamConfig {
                 port: stored.port,
                 advertise_host: stored.advertise_host,
                 access: stored.access,
+                web_picture: stored.web_picture,
                 streams,
                 problem: None,
             },
@@ -166,6 +172,20 @@ impl VideoFormat {
     }
 }
 
+/// What the web portal shows of a combined stream where the processor has to
+/// encode it: no graphics card here does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebPicture {
+    /// A smaller picture, fewer times a second ([`super::composite::web`]).
+    #[default]
+    Reduced,
+    /// The size and rate of the stream's settings.
+    Full,
+    /// Nothing: combined streams are not watched on the web.
+    Off,
+}
+
 /// What a Smart View shows of a camera it enlarges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -203,6 +223,7 @@ impl Default for RestreamConfig {
             port: DEFAULT_PORT,
             advertise_host: None,
             access: RestreamAccess::default(),
+            web_picture: WebPicture::default(),
             streams: Vec::new(),
             problem: None,
         }
@@ -285,6 +306,7 @@ pub struct RestreamChanges {
     pub port: u16,
     pub advertise_host: Option<String>,
     pub access: AccessChanges,
+    pub web_picture: WebPicture,
 }
 
 /// What `restream.get` returns: the same shape a client sends back.
@@ -363,6 +385,7 @@ impl RestreamConfig {
                     KEPT_SECRET.to_owned()
                 }),
             },
+            web_picture: self.web_picture,
         }
     }
 
@@ -393,6 +416,7 @@ impl RestreamConfig {
                 username,
                 password_ha1,
             },
+            web_picture: changes.web_picture,
             streams: self.streams.clone(),
             problem: None,
         };
@@ -777,5 +801,21 @@ mod tests {
         assert!(view.includes("a") && view.includes("added later"));
         view.cameras = Some(vec!["a".into()]);
         assert!(view.includes("a") && !view.includes("b"));
+    }
+
+    #[test]
+    fn the_web_picture_is_reduced_until_chosen_and_kept_by_other_changes() {
+        // Settings from before there was a choice.
+        let older = RestreamConfig::from(serde_json::json!({"enabled": true}));
+        assert_eq!(older.web_picture, WebPicture::Reduced);
+        assert!(older.enabled && older.problem.is_none());
+        let mut chosen = older.masked();
+        chosen.web_picture = WebPicture::Off;
+        let saved = older.replaced_by(chosen).unwrap();
+        assert_eq!(saved.web_picture, WebPicture::Off);
+        let stored = serde_json::to_value(&saved).unwrap();
+        assert_eq!(stored["web_picture"], "off");
+        assert_eq!(RestreamConfig::from(stored).web_picture, WebPicture::Off);
+        assert_eq!(saved.replaced_by(saved.masked()).unwrap(), saved);
     }
 }

@@ -171,6 +171,10 @@ pub enum MediaAction {
     /// Receive recorded video, played back by the node from its own
     /// recordings at the position a [`PlaybackControl`] names.
     Playback,
+    /// Receive a combined stream of the recorder (stitched, motion or smart),
+    /// drawn from several cameras. The scope's `camera_id` is that stream's
+    /// id, which is no camera's.
+    Smart,
     /// Reserved for export. Refused: no such media path exists.
     Export,
 }
@@ -180,7 +184,7 @@ impl MediaAction {
     /// refused with a specific reason instead of a parse error, and so adding
     /// them later is not a wire break.
     pub fn is_implemented(self) -> bool {
-        matches!(self, Self::Live | Self::Playback)
+        matches!(self, Self::Live | Self::Playback | Self::Smart)
     }
 }
 

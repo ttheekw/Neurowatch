@@ -209,11 +209,14 @@ def restream_lines(status: RestreamStatus, names: dict[str, str]) -> list[tuple[
     with most players first."""
     lines: list[tuple[str, str, str]] = []
     for view in status.running_views:
-        work = f"encodes it with {view.encoder}" if view.encoder else "is starting it"
+        encoders = [f"encodes it with {view.encoder}"] if view.encoder else []
+        if view.web_encoder:
+            encoders.append(f"encodes it for the web with {view.web_encoder}")
+        work = " and ".join(encoders) or "is starting it"
         lines.append(
             (
                 view.name or view.path,
-                clients_text(view.clients),
+                clients_text(view.clients) + (" · on the web" if view.web_encoder else ""),
                 f"NeuroWatch draws the cameras into one picture and {work}, once for all players",
             )
         )

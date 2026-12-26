@@ -18,11 +18,13 @@ use nw_core::json::ValueExt;
 
 pub const SERVICE_TICKETS_OPERATION: &str = "service_tickets";
 pub const HOSTED_HEALTH_OPERATION: &str = "hosted_health";
+pub const SMART_STREAMS_OPERATION: &str = "smart_streams";
 pub const BACKUP_SERVICE: &str = "backup_ingest";
 const MAX_TICKET_BYTES: usize = 64 * 1024;
 const MAX_SERVICES: usize = 32;
 const MAX_CAMERAS: usize = 1024;
 const MAX_HEALTH_BYTES: usize = 64 * 1024;
+const MAX_SMART_BYTES: usize = 1024 * 1024;
 const MAX_PERMISSIONS: usize = 16;
 /// The highest part number taken (a recorder is split into a few parts).
 pub const MAX_PART: u32 = 31;
@@ -212,6 +214,63 @@ impl CloudNode {
     /// Report the hosted plugins' trouble as this recorder sees it (C10): the
     /// whole current state, `{"troubles": [...]}`; an empty list clears it.
     /// Over the node WebSocket when it is up, else HTTP.
+    /// Tell the portal which combined streams there are, as `report`
+    /// ([`crate::cloud::smart_streams`]). A portal that does not take them
+    /// answers [`CloudError::NotOffered`], which says nothing about the link.
+    pub async fn push_smart_streams(&self, report: &Value) -> Result<()> {
+        let report_json =
+            serde_json::to_string(report).map_err(|e| CloudError::Invalid(e.to_string()))?;
+        if report_json.len() > MAX_SMART_BYTES {
+            return Err(CloudError::Invalid("too many combined streams".into()));
+        }
+        let (endpoint, key, status) = {
+            let i = self.lock()?;
+            (
+                i.active_endpoint()?,
+                i.key.clone(),
+                i.persisted.status.clone(),
+            )
+        };
+        if status.phase != LinkPhase::Linked {
+            return Err(CloudError::State);
+        }
+        let client = self.control_client(&endpoint).await?;
+        let operation = SMART_STREAMS_OPERATION;
+        let challenge = self
+            .node_challenge_noting(&client, &endpoint, &key, &status, operation, false)
+            .await
+            .map_err(|error| match error {
+                // Over plain HTTPS an older portal refuses the challenge of an
+                // operation it does not know, as `device_ops` explains.
+                CloudError::Refused(_) if client.is_some() => {
+                    CloudError::NotOffered(operation.to_owned())
+                }
+                other => other,
+            })?;
+        let node_id = status.node_id.clone().ok_or(CloudError::State)?;
+        let issued = self.clock.now();
+        let mut body = json!({
+            "protocol_version":1,"tenant_id":status.tenant_id,"node_id":node_id,
+            "audience":NODE_AUDIENCE,"auth_epoch":status.auth_epoch,
+            "issued_at":fmt_time(issued)?,"expires_at":fmt_time(issued+TimeDuration::seconds(60))?,
+            "challenge":challenge,"report_json":report_json,"signature":""
+        });
+        body.set(
+            "signature",
+            Value::String(sign_value(&key, &without_signature(&body))?),
+        );
+        let url = endpoint.join(&format!("v1/nodes/{node_id}/smart-streams"))?;
+        let answer = self
+            .control_post_json_noting(&endpoint, &client, url, &body, false)
+            .await?;
+        self.mark_contact();
+        if answer.at("accepted").as_bool() == Some(true) {
+            Ok(())
+        } else {
+            Err(CloudError::Network("invalid smart streams response".into()))
+        }
+    }
+
     pub async fn push_hosted_health(&self, report: &Value) -> Result<()> {
         let outcome = self.request_hosted_health(report).await;
         self.note(&outcome);

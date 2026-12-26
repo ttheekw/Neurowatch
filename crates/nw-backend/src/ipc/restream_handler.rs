@@ -917,6 +917,7 @@ mod tests {
             camera_id: None,
             clients: 1,
             encoder: None,
+            web_encoder: None,
             cameras: 1,
             cameras_left_out: 0,
         };

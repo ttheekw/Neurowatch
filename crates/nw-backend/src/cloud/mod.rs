@@ -24,6 +24,8 @@ pub mod previews;
 pub mod remote_config;
 pub mod restream_config;
 pub mod services;
+pub mod smart_publish;
+pub mod smart_streams;
 pub mod snapshots;
 pub mod thumbnails;
 
@@ -370,11 +372,13 @@ fn launch(
             Arc::clone(&state),
             Arc::clone(&stream_codecs),
         );
+        let combined_streams = smart_publish::CombinedStreams::new(Arc::clone(&state));
         Arc::new(
             media_publish::PublisherSupervisor::new(media_policy)
                 .with_clock(node.clock())
                 .with_playback(Arc::new(opener))
                 .with_live_sources(Arc::new(live_sources))
+                .with_smart(Arc::new(combined_streams))
                 .with_overlays(overlays)
                 .with_talk(Arc::new(CameraSpeaker {
                     state: Arc::clone(&state),
@@ -686,6 +690,12 @@ fn launch(
         backup_stopped.clone(),
     ));
     tokio::spawn(hosted_health::run_loop(
+        node.shared(),
+        Arc::clone(&state),
+        backup_stopped.clone(),
+    ));
+    // The combined streams, for the portal's own list of them.
+    tokio::spawn(smart_streams::run_loop(
         node.shared(),
         Arc::clone(&state),
         backup_stopped.clone(),

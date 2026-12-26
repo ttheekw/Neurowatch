@@ -31,8 +31,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app_state::AppState;
 use crate::events::EventHub;
+use crate::streams::transcode::TranscodeSink;
 
 use super::activity::{self, SharedActivity};
+use super::composite::web::{AppStreams, WebScreens, WebViewer};
 use super::composite::{CompositeViews, ViewState};
 use super::config::{RestreamAccess, RestreamConfig, DEFAULT_PORT};
 use super::net;
@@ -72,6 +74,8 @@ pub struct StreamStatus {
     /// What encodes a running composite view (`VA-API`, `CPU (VP8)`, …);
     /// `None` for cameras (never re-encoded) and views not running.
     pub encoder: Option<String>,
+    /// What encodes a combined stream for the web portal's viewers now.
+    pub web_encoder: Option<String>,
     /// Cameras a combined stream includes, and how many of those it has no
     /// room for ([`super::layout::MAX_TILES`]).
     pub cameras: usize,
@@ -191,6 +195,8 @@ pub struct RestreamService {
     options: Options,
     /// Smart streams shown on desktop video walls; they need no server.
     pub wall: Arc<WallScreens>,
+    /// Combined streams watched in browsers; they need no server either.
+    pub web: Arc<WebScreens>,
 }
 
 impl Default for RestreamService {
@@ -234,14 +240,30 @@ impl RestreamService {
 
     /// With other server limits (tests).
     pub fn with_options(options: Options) -> Self {
+        let activity: Arc<SharedActivity> = Arc::default();
         Self {
             base: Mutex::new(Base::default()),
             live: Mutex::new(None),
             changed: Notify::new(),
-            activity: Arc::new(SharedActivity::default()),
+            web: Arc::new(WebScreens::new(Arc::clone(&activity))),
+            activity,
             options,
             wall: Arc::default(),
         }
+    }
+
+    /// Send the combined stream `id` to `out`, a browser's session, until the
+    /// viewer returned is dropped. Restreaming may be off: nothing listens on
+    /// the network for it. Call it on the runtime.
+    pub fn watch_on_web(
+        &self,
+        id: &str,
+        state: &Arc<RwLock<AppState>>,
+        hub: &EventHub,
+        out: Arc<dyn TranscodeSink>,
+    ) -> Result<WebViewer, String> {
+        let streams = Arc::new(AppStreams::new(Arc::clone(state)));
+        self.web.watch(id, streams, hub, out)
     }
 
     /// The settings changed: apply them now.
@@ -301,6 +323,7 @@ impl RestreamService {
                     }
                 };
                 StreamStatus {
+                    web_encoder: self.web.encoder(&entry.id).map(str::to_owned),
                     clients: clients
                         .iter()
                         .find(|client| !path.is_empty() && client.key == path)
@@ -336,6 +359,7 @@ impl RestreamService {
                     camera_id: None,
                     clients: stream.clients,
                     encoder: None,
+                    web_encoder: None,
                     cameras: 1,
                     cameras_left_out: 0,
                 }),
@@ -397,6 +421,7 @@ impl RestreamService {
             }
         }
         self.wall.stop();
+        self.web.stop();
         self.stop_live().await;
         let port = lock(&self.base).port;
         self.set_base(Base {
@@ -535,6 +560,7 @@ impl RestreamService {
             Arc::clone(state),
             Arc::clone(&self.activity),
             Arc::clone(&self.wall),
+            Arc::clone(&self.web),
         ));
         let app_cameras = Arc::new(AppCameras::new(Arc::clone(state)));
         let cameras = Arc::new(CameraRelays::new(app_cameras));

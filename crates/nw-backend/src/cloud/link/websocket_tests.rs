@@ -1280,6 +1280,65 @@ async fn an_operation_the_portal_does_not_offer_is_never_asked_for() {
 }
 
 #[tokio::test]
+async fn combined_streams_go_only_to_a_portal_that_takes_them() {
+    for offered in [true, false] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (node, dir) = ws_node(&format!("http://{}/", listener.local_addr().unwrap()));
+        let public = URL_SAFE_NO_PAD.encode(node.lock().unwrap().key.verifying_key().to_bytes());
+        let operation = services::SMART_STREAMS_OPERATION;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let operations = if offered {
+                json!([INVENTORY_OPERATION, operation])
+            } else {
+                json!([INVENTORY_OPERATION])
+            };
+            handshake_with(&mut ws, &public, json!({ "operations": operations })).await;
+            let mut asked = Vec::new();
+            if offered {
+                let challenge = read_request(&mut ws).await;
+                asked.push(challenge["method"].clone());
+                respond(
+                    &mut ws,
+                    &challenge,
+                    201,
+                    challenge_reply(&json!(operation), TimeDuration::ZERO),
+                )
+                .await;
+                let report = read_request(&mut ws).await;
+                asked.push(report["method"].clone());
+                asked.push(report["body"]["report_json"].clone());
+                respond(&mut ws, &report, 200, json!({"accepted": true})).await;
+            }
+            until_closed(&mut ws).await;
+            asked
+        });
+        let report = json!({"streams": [], "encoder": "CPU", "picture": "reduced"});
+        let pushed = tokio::time::timeout(Duration::from_secs(5), node.push_smart_streams(&report))
+            .await
+            .unwrap();
+        // An older portal says nothing about the link.
+        assert_eq!(node.report().unwrap().cloud_problem, None);
+        node.close_websocket().await;
+        let asked = server.await.unwrap();
+        if offered {
+            pushed.unwrap();
+            assert_eq!(asked[..2], [json!("challenge"), json!(operation)]);
+            let sent: Value = serde_json::from_str(asked[2].as_str().unwrap()).unwrap();
+            assert_eq!(sent, report);
+        } else {
+            assert!(
+                matches!(&pushed, Err(CloudError::NotOffered(op)) if op == operation),
+                "{pushed:?}"
+            );
+            assert!(asked.is_empty());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn a_portal_that_no_longer_accepts_the_node_still_ends_the_link() {
     // Revocation (unlinked in the portal) closes the connection with 4401:
     // that, and only that, means "refused this node".

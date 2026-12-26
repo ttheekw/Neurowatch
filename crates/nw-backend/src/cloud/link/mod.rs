@@ -60,9 +60,9 @@ pub use inventory::camera_inventory;
 // The system zone's name and the shape of a zone name, shared with the
 // recorder's time zone setting (`crate::local_time`).
 pub use inventory::{
-    camera_coverage, camera_inventory_with_live, mark_held, report_event_sources, report_transcode,
-    reported_camera_ids, CameraCoverage, CameraSnapshot, StreamVideo, TranscodeSupport,
-    MAX_COVERAGE_RANGES,
+    camera_coverage, camera_inventory_with_live, mark_held, plain_name, report_event_sources,
+    report_transcode, reported_camera_ids, CameraCoverage, CameraSnapshot, StreamVideo,
+    TranscodeSupport, MAX_COVERAGE_RANGES, MAX_REPORTED_CAMERAS,
 };
 pub(crate) use inventory::{is_timezone_name, system_timezone};
 
@@ -2119,6 +2119,7 @@ impl CloudNode {
                     "backup-tickets" => backup::BACKUP_TICKET_OPERATION,
                     "service-tickets" => services::SERVICE_TICKETS_OPERATION,
                     "hosted-health" => services::HOSTED_HEALTH_OPERATION,
+                    "smart-streams" => services::SMART_STREAMS_OPERATION,
                     "departures" => DEPARTURE_OPERATION,
                     "unlink-indications" => UNLINK_OPERATION,
                     _ => return Err(CloudError::Invalid("unsupported control operation".into())),

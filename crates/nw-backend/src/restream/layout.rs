@@ -347,7 +347,7 @@ mod tests {
         assert_eq!(letterbox(640, 480, Rect::default()), Rect::default());
         // Huge numbers do not overflow.
         let huge = letterbox(u32::MAX, 1, Rect::new(0, 0, u32::MAX - 1, u32::MAX - 1));
-        assert!(huge.width <= u32::MAX - 1);
+        assert!(huge.width < u32::MAX);
     }
 
     /// The desktop lays an opened SMARTV out itself: the same places.

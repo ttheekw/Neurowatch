@@ -29,6 +29,7 @@ from PySide6.QtGui import QGuiApplication, QResizeEvent
 from PySide6.QtWidgets import (
     QBoxLayout,
     QCheckBox,
+    QComboBox,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -50,6 +51,7 @@ from neurowatch.models.restream import (
     KEPT_SECRET,
     MAX_STREAMS,
     VIEW_KEYS,
+    WEB_PICTURES,
     CameraUrls,
     CombinedStream,
     RestreamSettings,
@@ -490,6 +492,23 @@ class RestreamPage(QWidget):
         access_form.addRow("Password:", self.password_edit)
         layout.addWidget(access_card)
 
+        # -- On the web ---------------------------------------------------------
+        web_card, web_layout, _ = settings_card(
+            "Combined streams on the web",
+            "Managers of this recorder, and people an administrator chooses in the web portal, can "
+            "watch combined streams there. Without a graphics card that encodes video, this "
+            "computer's processor makes the picture while someone watches, which can keep several "
+            "cores busy. This choice is for that case.",
+        )
+        web_form = _form(web_layout)
+        self.web_combo = QComboBox()
+        self.web_combo.setFixedWidth(_FIELD_WIDTH)
+        self.web_combo.setAccessibleName("Picture on the web without a graphics card encoder")
+        for value, words in WEB_PICTURES:
+            self.web_combo.addItem(words, value)
+        web_form.addRow("Picture:", self.web_combo)
+        layout.addWidget(web_card)
+
         # -- Combined streams -------------------------------------------------
         combined_card, combined_layout, combined_heading = settings_card(
             "Combined streams",
@@ -572,6 +591,7 @@ class RestreamPage(QWidget):
             self.login_check.toggled,
             self.username_edit.textChanged,
             self.password_edit.textChanged,
+            self.web_combo.currentIndexChanged,
         ):
             changed.connect(self._update_unsaved)
 
@@ -703,6 +723,7 @@ class RestreamPage(QWidget):
             require_login=self.login_check.isChecked(),
             username=self.username_edit.text(),
             password=self.password_edit.text(),
+            web_picture=self.web_combo.currentData(),
         )
 
     def _show_settings(self, settings: RestreamSettings, lan_address: str) -> None:
@@ -715,6 +736,7 @@ class RestreamPage(QWidget):
         self.login_check.setChecked(settings.require_login)
         self.username_edit.setText(settings.username)
         self.password_edit.setText(settings.password)
+        self.web_combo.setCurrentIndex(max(0, self.web_combo.findData(settings.web_picture)))
         self.password_edit.setPlaceholderText(
             "Saved (type to change)" if settings.password == KEPT_SECRET else ""
         )
@@ -851,6 +873,7 @@ class RestreamPage(QWidget):
             self.host_edit,
             self.port_spin,
             self.login_check,
+            self.web_combo,
         ):
             widget.setEnabled(ready)
         login = ready and self.login_check.isChecked()

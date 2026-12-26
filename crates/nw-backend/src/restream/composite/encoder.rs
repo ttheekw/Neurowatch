@@ -322,9 +322,44 @@ impl EncoderPipeline {
         if !installed(choice.factory()) {
             return Err(format!("{} is not installed", choice.factory()));
         }
-        let fps = fps.max(1);
         let description = pipeline_description(choice, width, height, fps);
-        let pipeline = crate::pipeline::builder::build(&description).map_err(|e| e.to_string())?;
+        let kbps = choice.kbps(width, height);
+        Self::launch(choice, &description, (width, height, fps), kbps)
+    }
+
+    /// The same for the web portal: H.264 from `encoder` at `kbps` at most,
+    /// with `strict` in a profile every browser decodes.
+    pub fn start_for_web(
+        encoder: Encoder,
+        width: u32,
+        height: u32,
+        fps: u32,
+        kbps: u32,
+        strict: bool,
+    ) -> Result<Self, String> {
+        gstreamer::init().map_err(|error| error.to_string())?;
+        if !installed(encoder.factory) {
+            return Err(format!("{} is not installed", encoder.factory));
+        }
+        let choice = Choice::Hardware(encoder);
+        let mut description = pipeline_description(choice, width, height, fps);
+        if strict {
+            let profiles = transcode::FRIENDLY_PROFILES;
+            description =
+                description.replacen("name=enc !", &format!("name=enc ! {profiles} !"), 1);
+        }
+        let kbps = transcode::target_kbps(width, height, kbps);
+        Self::launch(choice, &description, (width, height, fps), kbps)
+    }
+
+    fn launch(
+        choice: Choice,
+        description: &str,
+        (width, height, fps): (u32, u32, u32),
+        kbps: u32,
+    ) -> Result<Self, String> {
+        let fps = fps.max(1);
+        let pipeline = crate::pipeline::builder::build(description).map_err(|e| e.to_string())?;
         let element = |name: &str| {
             pipeline
                 .by_name(name)
@@ -338,11 +373,7 @@ impl EncoderPipeline {
             .map_err(|_| "the encoder output is not an appsink".to_owned())?;
         if choice != Choice::Vp8 {
             if let Some(encoder) = pipeline.by_name("enc") {
-                transcode::configure_unsteered(
-                    &encoder,
-                    choice.kbps(width, height),
-                    fps.saturating_mul(2),
-                );
+                transcode::configure_unsteered(&encoder, kbps, fps.saturating_mul(2));
             }
         }
         let picture_bytes = u64::from(width) * u64::from(height) * 3 / 2;

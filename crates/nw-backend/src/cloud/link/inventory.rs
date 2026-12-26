@@ -310,6 +310,12 @@ fn replacement_id(index: usize, used: &mut HashSet<String>) -> String {
 }
 
 fn safe_name(name: &str, index: usize) -> String {
+    plain_name(name).unwrap_or_else(|| format!("Camera {}", index + 1))
+}
+
+/// `name` as the portal takes one, or `None` for one that could hold an
+/// address or a login.
+pub fn plain_name(name: &str) -> Option<String> {
     let name: String = name.trim().chars().take(MAX_NAME_CHARS).collect();
     let name = name.trim_end();
     let unsafe_text = name.is_empty()
@@ -317,11 +323,7 @@ fn safe_name(name: &str, index: usize) -> String {
         || name.contains('@')
         || name.chars().any(char::is_control)
         || contains_ipv4(name);
-    if unsafe_text {
-        format!("Camera {}", index + 1)
-    } else {
-        name.to_owned()
-    }
+    (!unsafe_text).then(|| name.to_owned())
 }
 
 /// True if the text contains four dot-separated groups of 1–3 digits.

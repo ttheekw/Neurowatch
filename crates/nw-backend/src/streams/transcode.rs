@@ -1043,7 +1043,8 @@ const HEAD: &str =
                     decodebin name=decode ! videoconvert !";
 
 /// The output profiles a browser decodes in every WebRTC build.
-const FRIENDLY_PROFILES: &str = "video/x-h264,profile=(string){constrained-baseline,baseline,main}";
+pub(crate) const FRIENDLY_PROFILES: &str =
+    "video/x-h264,profile=(string){constrained-baseline,baseline,main}";
 
 /// The pipeline description of `mode`.
 fn description(mode: Mode) -> String {

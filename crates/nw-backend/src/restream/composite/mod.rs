@@ -35,6 +35,7 @@ pub mod canvas;
 pub mod director;
 pub mod encoder;
 pub mod tiles;
+pub mod web;
 
 #[cfg(test)]
 mod tests;
@@ -65,6 +66,7 @@ use canvas::{Canvas, Yuv};
 use director::Director;
 use encoder::{Choice, Encoded, EncoderPipeline};
 use tiles::{Counted, Counters, Snapshot, Tile, ViewInputs};
+use web::WebScreens;
 
 const VIDEO_PT: u8 = 96;
 /// How often a running view reads the cameras and settings again.
@@ -569,6 +571,7 @@ struct ViewThread {
     /// The stream's id.
     id: String,
     wall: Arc<WallScreens>,
+    web: Arc<WebScreens>,
     kind: ViewKind,
     name: String,
     inputs: Arc<dyn ViewInputs>,
@@ -701,6 +704,7 @@ impl ViewThread {
             }
             let canvas = compositor.compose(now);
             self.wall.show(&self.id, canvas);
+            self.web.show(&self.id, canvas);
             let mut problem = None;
             if let Some((pipeline, _)) = running.as_mut() {
                 pipeline.push(canvas.bytes());
@@ -768,6 +772,7 @@ pub struct CompositeView {
     settings: Settings,
     inputs: Arc<dyn ViewInputs>,
     wall: Arc<WallScreens>,
+    web: Arc<WebScreens>,
     activity: Arc<SharedActivity>,
     counters: Arc<Counters>,
     fanout: Arc<Fanout>,
@@ -833,6 +838,7 @@ impl CompositeView {
         let thread = ViewThread {
             id: self.stream.id.clone(),
             wall: Arc::clone(&self.wall),
+            web: Arc::clone(&self.web),
             kind: self.stream.kind,
             name: self.stream.name.clone(),
             inputs: Arc::clone(&self.inputs),
@@ -889,6 +895,8 @@ pub struct CompositeViews {
     inputs: Arc<dyn ViewInputs>,
     /// Desktops showing these pictures too.
     wall: Arc<WallScreens>,
+    /// Browsers watching these pictures too.
+    web: Arc<WebScreens>,
     activity: Arc<SharedActivity>,
     counters: Arc<Counters>,
     describe_linger: Duration,
@@ -902,9 +910,11 @@ impl CompositeViews {
         state: Arc<tokio::sync::RwLock<crate::app_state::AppState>>,
         activity: Arc<SharedActivity>,
         wall: Arc<WallScreens>,
+        web: Arc<WebScreens>,
     ) -> Self {
         Self {
             wall,
+            web,
             ..Self::new(Arc::new(tiles::AppInputs::new(state)), activity)
         }
     }
@@ -925,6 +935,7 @@ impl CompositeViews {
             views: Mutex::default(),
             inputs,
             wall: Arc::default(),
+            web: Arc::default(),
             activity,
             counters: Arc::new(Counters::default()),
             describe_linger,
@@ -965,6 +976,7 @@ impl CompositeViews {
                         stream: stream.clone(),
                         inputs: Arc::clone(&self.inputs),
                         wall: Arc::clone(&self.wall),
+                        web: Arc::clone(&self.web),
                         activity: Arc::clone(&self.activity),
                         counters: Arc::clone(&self.counters),
                         fanout: Fanout::with_linger(self.linger),

@@ -708,15 +708,9 @@ impl RemoteConfig {
                 let (request, caller) = official_request(m, params, actor)?;
                 self.call_as(m, Value::Object(request), &caller).await
             }
-            m if m.starts_with("restream.") => {
-                if !is_manager(actor) {
-                    return Err(RESTREAM_FOR_MANAGERS.to_owned());
-                }
-                let request = {
-                    let state = self.state.read().await;
-                    restream_config::request(m, params, &state.config.restream)?
-                };
-                self.call(m, Value::Object(request), actor).await
+            "restream.get" | "restream.update" => self.restream(method, params, actor).await,
+            "restream.add_stream" | "restream.update_stream" | "restream.remove_stream" => {
+                self.restream(method, params, actor).await
             }
             "config.get" => self.config_get(actor).await,
             "config.set" => self.config_set(params, actor).await,
@@ -781,6 +775,24 @@ impl RemoteConfig {
     ) -> Outcome {
         let (request, caller) = plugin_request(method, params, actor)?;
         self.call_as(method, Value::Object(request), &caller).await
+    }
+
+    /// Restreaming's settings ([`restream_config::request`]), for an owner or
+    /// admin only.
+    async fn restream(
+        &self,
+        method: &str,
+        params: &Map<String, Value>,
+        actor: &PortalActor,
+    ) -> Outcome {
+        if !is_manager(actor) {
+            return Err(RESTREAM_FOR_MANAGERS.to_owned());
+        }
+        let request = {
+            let state = self.state.read().await;
+            restream_config::request(method, params, &state.config.restream)?
+        };
+        self.call(method, Value::Object(request), actor).await
     }
 
     /// [`Self::call`], named `caller` in the audit log.

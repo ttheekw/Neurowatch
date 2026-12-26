@@ -304,6 +304,18 @@ def test_a_new_password_is_sent_once_then_shown_masked(qtbot, recorder, make_pag
     assert page.password_edit.text() == KEPT_SECRET, "the saved password is never shown"
 
 
+def test_the_web_picture_can_be_chosen(qtbot, recorder, make_page) -> None:
+    page = _open(qtbot, make_page(recorder))
+    assert page.web_combo.currentData() == "reduced", "an answer without it: the default"
+    assert not page.unsaved()
+    page.web_combo.setCurrentIndex(page.web_combo.findData("off"))
+    assert page.unsaved()
+    page.save_button.click()
+    qtbot.waitUntil(lambda: recorder.methods()[-1] == "restream.update" and not page.busy())
+    assert recorder.config["web_picture"] == "off"
+    assert not page.unsaved() and page.web_combo.currentData() == "off"
+
+
 def test_the_open_network_warning_follows_the_switches(qtbot, recorder, make_page) -> None:
     page = _open(qtbot, make_page(recorder))
     assert page.access_warning.isVisible()
@@ -430,6 +442,7 @@ def test_a_viewer_sees_read_only_settings_and_can_copy(qtbot, recorder, make_pag
         page.host_edit,
         page.port_spin,
         page.login_check,
+        page.web_combo,
         page.username_edit,
         page.password_edit,
     ):

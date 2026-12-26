@@ -5670,3 +5670,21 @@ mod device_ops_tests;
 
 #[path = "assistant_route_tests.rs"]
 mod assistant_route_tests;
+
+#[tokio::test]
+async fn combined_streams_refused_by_an_older_portal_over_https_leave_the_link_alone() {
+    let (endpoint, captured, server) = serve_scripted(vec![(401, None)]);
+    let dir = temp_dir("smart-streams-older");
+    let mut node = CloudNode::open(dir.clone()).unwrap();
+    node.install_linked_for_test(&endpoint, TENANT, "6ba7b812-9dad-11d1-80b4-00c04fd430c8", 3)
+        .unwrap();
+    let pushed = node.push_smart_streams(&json!({"streams": []})).await;
+    server.join().unwrap();
+    assert!(
+        matches!(&pushed, Err(CloudError::NotOffered(op)) if op == "smart_streams"),
+        "{pushed:?}"
+    );
+    assert_eq!(captured.lock().unwrap()[0]["operation"], "smart_streams");
+    assert_eq!(node.report().unwrap().cloud_problem, None);
+    let _ = std::fs::remove_dir_all(dir);
+}

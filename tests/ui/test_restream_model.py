@@ -26,12 +26,14 @@ from neurowatch.models.restream import (
     generate_password,
     resolution_label,
 )
+from neurowatch.widgets.performance_page import restream_lines
 
 _GET_CONFIG = {
     "enabled": True,
     "bind_address": "0.0.0.0",
     "port": 9554,
     "advertise_host": "nvr.local",
+    "web_picture": "full",
     "access": {"require_login": True, "username": "tv", "password": KEPT_SECRET},
 }
 
@@ -71,8 +73,10 @@ def test_bad_or_missing_values_fall_back_to_the_defaults() -> None:
             "port": "abc",
             "advertise_host": None,
             "access": "open",
+            "web_picture": "huge",
         }
     )
+    assert settings.web_picture == "reduced"
     assert settings.enabled is False, "only true turns it on"
     assert settings.port == DEFAULT_PORT
     assert settings.advertise_host == ""
@@ -355,6 +359,15 @@ def test_status_text_tone_and_client_counts() -> None:
     assert status.streams[2].camera_id == "cam-2"
     assert [v.name for v in status.running_views] == ["Shop floor"]
     assert status.encoder_text == "Encoding Shop floor: VA-API."
+
+    web = RestreamStatus.from_json(
+        {"streams": [_view("ready", name="Yard", clients=0, encoder=None, web_encoder="CPU (VP8)")]}
+    )
+    assert [v.name for v in web.running_views] == ["Yard"], "watched on the web only"
+    assert web.encoder_text == "Encoding Yard for the web: CPU (VP8)."
+    [(name, players, work)] = restream_lines(web, {})
+    assert name == "Yard" and players.endswith("on the web")
+    assert "for the web with CPU (VP8)" in work and "starting" not in work
 
     error = RestreamStatus.from_json({"state": "error", "detail": "Port 8554 is in use"})
     assert error.text == "Not running: Port 8554 is in use." and error.tone == "error"
