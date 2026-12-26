@@ -149,12 +149,12 @@ pub fn arp_lookup(table: &str, ip: Ipv4Addr) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn neighbour_mac(ip: Ipv4Addr) -> Option<String> {
+pub(crate) fn neighbour_mac(ip: Ipv4Addr) -> Option<String> {
     arp_lookup(&std::fs::read_to_string("/proc/net/arp").ok()?, ip)
 }
 
 #[cfg(windows)]
-fn neighbour_mac(ip: Ipv4Addr) -> Option<String> {
+pub(crate) fn neighbour_mac(ip: Ipv4Addr) -> Option<String> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         FreeMibTable, GetIpNetTable2, MIB_IPNET_TABLE2,
     };
@@ -191,7 +191,7 @@ fn neighbour_mac(ip: Ipv4Addr) -> Option<String> {
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn neighbour_mac(_ip: Ipv4Addr) -> Option<String> {
+pub(crate) fn neighbour_mac(_ip: Ipv4Addr) -> Option<String> {
     None
 }
 

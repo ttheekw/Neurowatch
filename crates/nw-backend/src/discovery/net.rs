@@ -508,6 +508,39 @@ pub fn default_route_interface(route_table: &str) -> Option<String> {
         .map(|(_, name)| name)
 }
 
+/// The default gateway of the interface named `name`, from
+/// `/proc/net/route` (its addresses in the machine's byte order).
+pub fn default_gateway(route_table: &str, name: &str) -> Option<Ipv4Addr> {
+    route_table.lines().skip(1).find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let (iface, destination, gateway, mask) = (
+            fields.first()?,
+            fields.get(1)?,
+            fields.get(2)?,
+            fields.get(7)?,
+        );
+        if *iface != name || *destination != "00000000" || *mask != "00000000" {
+            return None;
+        }
+        let value = u32::from_str_radix(gateway, 16).ok()?;
+        Some(Ipv4Addr::from(value.to_ne_bytes())).filter(|g| !g.is_unspecified())
+    })
+}
+
+/// The default gateway of the interface with this id, when the system
+/// says (Linux); an address change offers it to the camera.
+#[cfg(not(windows))]
+pub fn interface_gateway(id: &str) -> Option<Ipv4Addr> {
+    let route = std::fs::read_to_string("/proc/net/route").ok()?;
+    default_gateway(&route, id)
+}
+
+/// Windows: not read; the first address of the network is offered instead.
+#[cfg(windows)]
+pub fn interface_gateway(_id: &str) -> Option<Ipv4Addr> {
+    None
+}
+
 /// The machine's up IPv4 interfaces.
 #[cfg(unix)]
 pub fn system_interfaces() -> Vec<RawInterface> {
@@ -882,6 +915,22 @@ mod tests {
             ]
         );
         assert!(eligible_interfaces(&[], None).is_empty());
+    }
+
+    #[test]
+    fn an_interfaces_default_gateway_is_read_from_the_route_table() {
+        let route = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
+                     wlp3s0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\n\
+                     wlp3s0\t0001A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\n\
+                     enp2s0\t0032A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\n";
+        let expected = Ipv4Addr::from(0x0101_A8C0_u32.to_ne_bytes());
+        assert_eq!(default_gateway(route, "wlp3s0"), Some(expected));
+        if cfg!(target_endian = "little") {
+            assert_eq!(expected, Ipv4Addr::new(192, 168, 1, 1));
+        }
+        // No default route on that interface.
+        assert_eq!(default_gateway(route, "enp2s0"), None);
+        assert_eq!(default_gateway("", "wlp3s0"), None);
     }
 
     fn hosts_of(text: &str) -> (String, u64, Option<Ipv4Addr>, Option<Ipv4Addr>) {

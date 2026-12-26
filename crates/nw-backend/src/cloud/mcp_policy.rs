@@ -1559,6 +1559,8 @@ fn project_scan(scan: &Value) -> Value {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
+        // Devices on another subnet stay on the recorder's own desktop.
+        .filter(|c| c.get("wrong_subnet").and_then(Value::as_bool) != Some(true))
         .map(project_candidate)
         .collect();
     out.insert("candidates".into(), Value::Array(candidates));

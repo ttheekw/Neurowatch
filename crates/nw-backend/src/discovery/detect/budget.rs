@@ -11,9 +11,10 @@
 //! What a check spent is remembered per camera address for
 //! [`REMEMBER_FOR`], so loading the streams again with the same password does
 //! not start from zero; another password starts a new budget. Turning RTSP
-//! on with the camera's own local sign-in (`discovery::setup`) draws on the
-//! same budget, so a camera is never asked with a wrong password more than
-//! twice across ONVIF, RTSP and that sign-in.
+//! on with the camera's own local sign-in (`discovery::setup`) and changing a
+//! wrong-subnet camera's address over its maker's discovery protocol
+//! (`discovery::ip_fix`) draw on the same budget, so a camera is never asked
+//! with a wrong password more than twice across all of them.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -35,6 +36,8 @@ pub(crate) enum Service {
     /// The camera's own local sign-in used to turn RTSP and ONVIF on
     /// (a Reolink web API login, an EZVIZ port 8000 login).
     Setup,
+    /// The maker's discovery protocol (an address change).
+    AddressChange,
 }
 
 /// What a check (and the checks before it, within [`REMEMBER_FOR`]) sent.
@@ -44,11 +47,13 @@ pub(crate) struct Tally {
     pub onvif_sent: u32,
     pub rtsp_sent: u32,
     pub setup_sent: u32,
+    pub address_sent: u32,
     /// Of those, the ones the camera refused outright (401/403, or an ONVIF
     /// "not authorized"); the rest got no clear answer.
     pub onvif_refused: u32,
     pub rtsp_refused: u32,
     pub setup_refused: u32,
+    pub address_refused: u32,
     /// Sent by earlier checks of the same address and password.
     pub earlier: u32,
     /// A request that needed the password was not sent: the budget was spent.
@@ -56,16 +61,17 @@ pub(crate) struct Tally {
     pub onvif_accepted: bool,
     pub rtsp_accepted: bool,
     pub setup_accepted: bool,
+    pub address_accepted: bool,
 }
 
 impl Tally {
     /// Password-bearing requests the camera did not accept.
     pub fn sent(&self) -> u32 {
-        self.onvif_sent + self.rtsp_sent + self.setup_sent
+        self.onvif_sent + self.rtsp_sent + self.setup_sent + self.address_sent
     }
 
     pub fn refused(&self) -> u32 {
-        self.onvif_refused + self.rtsp_refused + self.setup_refused
+        self.onvif_refused + self.rtsp_refused + self.setup_refused + self.address_refused
     }
 
     fn accepted(&self, service: Service) -> bool {
@@ -73,6 +79,7 @@ impl Tally {
             Service::Onvif => self.onvif_accepted,
             Service::Rtsp => self.rtsp_accepted,
             Service::Setup => self.setup_accepted,
+            Service::AddressChange => self.address_accepted,
         }
     }
 }
@@ -102,6 +109,7 @@ impl AuthBudget {
             onvif_accepted: false,
             rtsp_accepted: false,
             setup_accepted: false,
+            address_accepted: false,
             ..t
         });
         Self {
@@ -145,6 +153,7 @@ impl AuthBudget {
                 Service::Onvif => t.onvif_sent += 1,
                 Service::Rtsp => t.rtsp_sent += 1,
                 Service::Setup => t.setup_sent += 1,
+                Service::AddressChange => t.address_sent += 1,
             }
             Some(Spend {
                 service,
@@ -172,6 +181,11 @@ impl AuthBudget {
                 t.setup_sent = 0;
                 t.setup_refused = 0;
             }
+            Service::AddressChange => {
+                t.address_accepted = true;
+                t.address_sent = 0;
+                t.address_refused = 0;
+            }
         });
     }
 
@@ -184,6 +198,7 @@ impl AuthBudget {
             Service::Onvif => t.onvif_refused += 1,
             Service::Rtsp => t.rtsp_refused += 1,
             Service::Setup => t.setup_refused += 1,
+            Service::AddressChange => t.address_refused += 1,
         });
     }
 
@@ -295,6 +310,9 @@ pub(crate) fn refused_message(tally: &Tally, max: u32) -> String {
     if tally.setup_refused > 0 {
         over.push("at its local sign-in");
     }
+    if tally.address_refused > 0 {
+        over.push("over its maker's discovery protocol");
+    }
     let first = if over.is_empty() {
         "The camera did not accept that username and password (it gave no clear answer after the password was sent)".to_owned()
     } else {
@@ -400,6 +418,48 @@ mod tests {
         sign_ins.record(address, wrong, budget.tally(), None, false);
         sign_ins.age_for_test(address, REMEMBER_FOR);
         assert!(sign_ins.recall(address, wrong).is_none());
+    }
+
+    #[test]
+    fn an_address_change_spends_the_same_budget_as_a_camera_check() {
+        let mut sign_ins = SignIns::default();
+        let address = Ipv4Addr::new(192, 0, 0, 64);
+        let wrong = sign_ins.key(Some(&creds("wrong")));
+        // A camera check of the address refused the password once…
+        let check = AuthBudget::new(2, None);
+        let spend = check.spend(Service::Onvif, u32::MAX).unwrap();
+        check.refused(spend);
+        sign_ins.record(address, wrong, check.tally(), None, false);
+        // …so an address change with it may send it once more, then stops.
+        let earlier = sign_ins.recall(address, wrong).expect("remembered");
+        let change = AuthBudget::new(2, Some(earlier.tally));
+        let spend = change
+            .spend(Service::AddressChange, u32::MAX)
+            .expect("one left");
+        change.refused(spend);
+        assert_eq!(change.spend(Service::AddressChange, u32::MAX), None);
+        let tally = change.tally();
+        assert_eq!((tally.sent(), tally.address_refused), (2, 1));
+        assert!(tally.held_back);
+        let text = refused_message(&tally, 2);
+        assert!(
+            text.contains("over its maker's discovery protocol"),
+            "{text}"
+        );
+        assert!(text.contains("stops there"), "{text}");
+        // And what the change spent is remembered for the next check.
+        sign_ins.record(address, wrong, tally, Some(earlier.at), false);
+        let next = sign_ins.recall(address, wrong).expect("remembered");
+        assert_eq!(
+            AuthBudget::new(2, Some(next.tally)).spend(Service::Rtsp, u32::MAX),
+            None
+        );
+        // Accepted over the discovery protocol: no longer counted there.
+        let ok = AuthBudget::new(2, None);
+        let spend = ok.spend(Service::AddressChange, u32::MAX).unwrap();
+        ok.accepted(spend);
+        assert_eq!(ok.tally().sent(), 0);
+        assert!(ok.is_accepted(Service::AddressChange));
     }
 
     #[test]

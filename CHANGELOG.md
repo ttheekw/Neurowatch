@@ -86,6 +86,15 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   streams looked for at the usual RTSP addresses. ONVIF is also tried on port
   2020 (TP-Link Tapo), and two more Hikvision and EZVIZ stream addresses are
   tried.
+- **Cameras on the wrong subnet are found, and can be moved.** Search Network
+  now also finds Hikvision / Annke / EZVIZ, Dahua / Amcrest / Lorex IP / Imou
+  and Xiongmai / XMeye / iCSee cameras (and ONVIF cameras that answer) that
+  sit on another subnet, such as a factory 192.0.0.64 or a 169.254.x.x
+  address. They show a **Wrong subnet** badge with their MAC address. For
+  Hikvision- and Xiongmai-family cameras, **Fix IP** gives the camera an
+  address on the recorder's network with its admin password, after you
+  confirm, then searches again so you can add it. Dahua-family cameras are
+  found only. More brands will be added over time.
 - **Fixed: the app froze for a moment with many cameras** at startup and
   whenever many cameras connected or disconnected together.
 - **Opening a window holds up the video wall for less time.** Settings builds
