@@ -812,7 +812,7 @@ class EventDelegate(QStyledItemDelegate):
             parts.append(f"{len(event.members)} events")
         lasted = elapsed_text(event)
         if lasted:
-            parts.append(f"for {lasted}" if event.going_on else lasted)
+            parts.append(f"for {lasted}" if event.going_on else f"lasted {lasted}")
         clip_text = self._model.clip_text(event)
         if clip_text:
             parts.append(clip_text)
