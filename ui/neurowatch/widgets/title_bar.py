@@ -75,7 +75,7 @@ TABS = ("live", "playback", "events", "floorplans", "smart", "plugins", "setting
 #: Views opened from the ≡ menu rather than a tab of their own.
 MENU_VIEWS = ("diagnostics", "restreaming")
 #: Tab names that are not just the key capitalized.
-_TAB_LABELS = {"floorplans": "Floor plans"}
+_TAB_LABELS = {"floorplans": "Floor plans", "smart": "SMARTV"}
 
 
 def tab_label(key: str) -> str:

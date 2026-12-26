@@ -2,7 +2,7 @@
 and ``restream.add_stream|update_stream|remove_stream``).
 
 The recorder offers every camera, and the combined streams the user added
-(each a Stitched, Motion or Smart View of its own cameras), as RTSP streams on
+(each a Stitched, Motion View or SMARTV of its own cameras), as RTSP streams on
 the local network. This module reads and writes what the Restreaming page
 shows; it has no Qt, so tests read it directly.
 """
@@ -101,7 +101,7 @@ VIEW_KEYS: tuple[str, ...] = ("stitched", "motion", "smart")
 VIEW_LABELS: dict[str, str] = {
     "stitched": "Stitched View",
     "motion": "Motion View",
-    "smart": "Smart View",
+    "smart": "SMARTV",
 }
 #: What each kind of combined stream shows.
 VIEW_HINTS: dict[str, str] = {
@@ -109,7 +109,7 @@ VIEW_HINTS: dict[str, str] = {
     "motion": "Only the cameras with recent motion.",
     "smart": "Every chosen camera, zooming in on those with motion or a detection.",
 }
-#: What a Smart View shows of a camera it enlarges: the recorder's value, its
+#: What a SMARTV shows of a camera it enlarges: the recorder's value, its
 #: label, what it means.
 ENLARGED: tuple[tuple[str, str, str], ...] = (
     (
@@ -161,7 +161,7 @@ def free_path(name: str, kind: str, taken: Collection[str]) -> str:
 
 
 def free_name(kind: str, taken: Collection[str]) -> str:
-    """``Smart View``, or ``Smart View 2`` when there is one."""
+    """``SMARTV``, or ``SMARTV 2`` when there is one."""
     base = VIEW_LABELS[kind]
     name, number = base, 2
     while name in taken:
@@ -335,7 +335,7 @@ class CombinedStream:
     inactivity_secs: int = DEFAULT_INACTIVITY_SECS
     #: One of :data:`ENLARGED`.
     enlarged: str = "main"
-    #: Shown on the desktop's video wall (smart streams only).
+    #: Shown on the desktop's video wall (SMARTV only).
     on_wall: bool = False
 
     @classmethod
@@ -560,7 +560,7 @@ class StreamStatus:
 
     @property
     def summary(self) -> str:
-        """``Smart View · 12 cameras``; empty when it cannot be read."""
+        """``SMARTV · 12 cameras``; empty when it cannot be read."""
         if self.view not in VIEW_LABELS:
             return ""
         cameras = "1 camera" if self.cameras == 1 else f"{self.cameras} cameras"

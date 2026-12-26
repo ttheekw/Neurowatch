@@ -70,20 +70,20 @@ def test_a_smart_stream_is_added_with_what_an_enlarged_camera_shows(
     assert page.empty_label.isVisible() and not page.off_part.isVisible()
 
     def add(dialog: CombinedStreamDialog) -> None:
-        assert dialog.windowTitle() == "Add smart stream"
+        assert dialog.windowTitle() == "Add SMARTV"
         dialog.show()
         assert not dialog.kind.isVisible(), "there is nothing to choose"
         assert dialog.enlarged.value() == "main" and dialog.enlarged_part.isVisible()
         dialog.enlarged.set_value("sub")
         stream = dialog.stream()
-        assert (stream.kind, stream.name) == ("smart", "Smart View")
+        assert (stream.kind, stream.name) == ("smart", "SMARTV")
         page._rpc("restream.add_stream", {"stream": stream.to_json()}, 1.0)
         dialog.saved.emit(recorder._get())
         dialog.close()
 
     _dialogs(monkeypatch, add)
     page.add_button.click()
-    assert [row.name for row in page.rows] == ["Smart View"]
+    assert [row.name for row in page.rows] == ["SMARTV"]
     assert recorder.streams[0]["enlarged"] == "sub"
     shown: list[Any] = []
     _dialogs(monkeypatch, lambda dialog: shown.append(dialog.enlarged.value()))

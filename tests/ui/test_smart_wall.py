@@ -3,7 +3,12 @@ laid out with the cameras, and out of everything that is meant for one."""
 
 from __future__ import annotations
 
+import json
+import math
+import time
 from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -20,14 +25,24 @@ from test_wall_layouts_window import (  # noqa: F401
 )
 
 from neurowatch.ipc.smart_watch import SmartWatchWorker
+from neurowatch.models import smart_layout
 from neurowatch.models.camera import WallPosition
 from neurowatch.models.restream import CombinedStream
-from neurowatch.models.smart_tile import SMART_PREFIX, SmartTile, is_smart, smart_tiles
+from neurowatch.models.smart_tile import (
+    SMART_PREFIX,
+    SmartScene,
+    SmartTile,
+    is_smart,
+    smart_scene,
+    smart_tiles,
+)
 from neurowatch.widgets.cell_widget import CellStatus
 from neurowatch.widgets.video_wall import VideoWallWidget
 
 SHOP = SmartTile("s1", "Shop", "smart_s1", (0, 0, 1, 1, 1))
 TILE = SHOP.tile_id
+#: The same while somebody plays it over restreaming.
+PLAYED = replace(SHOP, playing=True)
 
 
 def _smart_wall(qtbot, cameras: int = 3, tile: SmartTile = SHOP, **grid: int) -> VideoWallWidget:
@@ -38,6 +53,7 @@ def _smart_wall(qtbot, cameras: int = 3, tile: SmartTile = SHOP, **grid: int) ->
     cells = ((n // (grid.get("rows", 3) * cols), n // cols % 3, n % cols) for n in range(99))
     for cam, (page, row, col) in zip(cams, (c for c in cells if c != taken), strict=False):
         cam.wall_position = WallPosition(page, row, col)
+        cam.sub_url = f"rtsp://10.0.0.1/{cam.id}/sub"
     wall = _wall(qtbot, cams, **grid)
     assert wall.set_smart_tiles([tile])
     return wall
@@ -63,7 +79,7 @@ def test_the_answer_of_the_recorder_is_read_and_junk_left_out() -> None:
     tiles = smart_tiles({"tiles": raw})
     assert tiles == [
         SmartTile("a", "Shop", "smart_a", (1, 0, 2, 2, 3)),
-        SmartTile("c", "Smart stream", "smart_c", None),
+        SmartTile("c", "SMARTV", "smart_c", None),
     ]
     assert tiles[0].tile_id == SMART_PREFIX + "a" and tiles[0].tile_span == (2, 3)
     assert smart_tiles(None) == [] and smart_tiles({"ok": True}) == []
@@ -85,16 +101,16 @@ def test_a_smart_tile_is_in_the_layout_and_in_nothing_made_for_cameras(qtbot) ->
 
 
 def test_a_smart_tile_says_what_it_is(qtbot) -> None:
-    wall = _smart_wall(qtbot)
+    wall = _smart_wall(qtbot, tile=PLAYED)
     cell = _cell(wall)
     assert cell._badge()[0] != "LIVE"
     _picture(wall)
     assert cell._status == CellStatus.STREAMING
-    assert cell._badge()[0] == "SMART"
-    assert "Smart stream" in cell.toolTip()
+    assert cell._badge()[0] == "SMARTV"
+    assert "SMARTV" in cell.toolTip()
     menu = cell._build_smart_menu(TILE)
     texts = [action.text() for action in menu.actions() if not action.isSeparator()]
-    assert texts[0] == "Smart Streams…"
+    assert texts[0] == "SMARTV…"
     for camera_only in ("Edit", "Remove", "PTZ", "Stream", "Bookmark", "Snapshot", "Record"):
         assert not any(text.startswith(camera_only) for text in texts), texts
     menu.deleteLater()
@@ -148,19 +164,190 @@ def test_only_a_page_that_is_shown_is_drawn(qtbot) -> None:
     assert wall._cells[0].tile_id == TILE
 
 
-def test_alone_and_back(qtbot) -> None:
-    wall = _smart_wall(qtbot)
+# -- one opened large --------------------------------------------------------
+
+
+CAMS = ("cam-0", "cam-1", "cam-2")
+
+
+def _open(wall: VideoWallWidget) -> None:
+    """As the window does it."""
     wall.set_solo_smart(TILE)
-    wall.set_grid(1, 1)
-    assert wall.solo and wall.smart_demand() == ["s1"] and wall.desktop_demand() == []
-    assert wall._solo_camera_id is None and wall._cells[0].tile_id == TILE
+
+
+def _close(wall: VideoWallWidget) -> None:
     wall.set_grid(3, 3)
     wall.set_solo_camera(None)
-    assert not wall.solo and set(wall.desktop_demand()) == {"cam-0", "cam-1", "cam-2"}
+
+
+def _shown(wall: VideoWallWidget) -> list[str | None]:
+    return [cell.tile_id for cell in wall._cells if not cell.isHidden()]
+
+
+def _scene(wall: VideoWallWidget, *forward: str, main: bool = True, cameras=CAMS) -> None:
+    wall.set_smart_scene(SmartScene("s1", tuple(cameras), forward, main), wall._cameras)
+
+
+def test_the_app_and_the_recorder_lay_out_alike() -> None:
+    root = Path(__file__).parents[2] / "crates/nw-backend/src/restream/fixtures"
+    for case in json.loads((root / "smart_layout.json").read_text()):
+        size = case["width"], case["height"]
+        if case["big"] == 0:
+            large, around = [], smart_layout.grid(case["small"], *size)
+        else:
+            large, around = smart_layout.focus(case["big"], case["small"], *size)
+        assert [list(r) for r in large] == case["large"], case
+        assert [list(r) for r in around] == case["around"], case
+
+
+def test_a_stream_nobody_plays_shows_its_card_and_reads_no_picture(qtbot) -> None:
+    wall = _smart_wall(qtbot)
+    cell = _cell(wall)
+    assert cell.shows_card and not wall._smart_readers
+    _picture(wall)
+    assert cell.shows_card, "a late picture is not shown"
+    wall.set_smart_tiles([PLAYED])
+    assert set(wall._smart_readers) == {TILE}
+    _picture(wall)
+    assert not cell.shows_card and _cell(wall) is cell
+    wall.set_smart_tiles([SHOP])
+    assert cell.shows_card and not wall._smart_readers and not wall._smart_frames
+
+
+def test_opened_it_is_made_of_the_cameras_own_tiles(qtbot) -> None:
+    wall = _smart_wall(qtbot, 4)
+    readers = dict(wall._readers)
+    demands: list[list[str]] = []
+    wall.view_demand_changed.connect(demands.append)
+    _open(wall)
+    assert wall.solo and wall.smart_open == "s1" and wall._cells[0].shows_card
+    assert set(wall.desktop_demand()) == {*CAMS, "cam-3"}, "none stops to start again"
+    kept = list(wall._cells)
+    _scene(wall)
+    assert _shown(wall) == list(CAMS) and wall._cells == kept, "no tile is built again"
+    assert wall.desktop_demand() == list(CAMS) and wall.smart_demand() == []
+    assert all(CAMS[0] in demand for demand in demands), demands
+    assert all(wall._readers[i] is readers[i] for i in readers), "no reader started again"
+    _close(wall)
+    assert not wall.solo and wall.smart_open is None and wall._cells == kept
+    assert set(wall.desktop_demand()) == {*CAMS, "cam-3"} and TILE in wall._cell_by_smart
+
+
+def test_a_camera_comes_forward_in_the_same_tile_on_its_main_stream(qtbot) -> None:
+    wall = _smart_wall(qtbot, 8)
+    cams = [c.id for c in wall._cameras]
+    _open(wall)
+    _scene(wall, cameras=cams)
+    cells = list(wall._cells)
+    asked: list[tuple[str, str]] = []
+    wall.camera_quality_requested.connect(lambda *what: asked.append(what))
+    _scene(wall, "cam-5", cameras=cams)
+    assert wall._cells == cells and asked == [("cam-5", "main")]
+    wall._glide_from = -math.inf
+    wall._glide_on()
+    areas = {c.tile_id: c.width() * c.height() for c in cells}
+    assert areas["cam-5"] > 4 * max(a for i, a in areas.items() if i != "cam-5")
+    assert not wall._glide_timer.isActive()
+    assert wall._reader_fps("cam-5") >= wall._reader_fps("cam-1")
+    _scene(wall, cameras=cams)
+    assert asked == [("cam-5", "main"), ("cam-5", "sub")]
+    asked.clear()
+    _scene(wall, "cam-2", cameras=cams, main=False)
+    assert asked == [], "enlarged on the sub stream"
+    _scene(wall, "cam-2", cameras=cams)
+    _close(wall)
+    assert asked == [("cam-2", "main"), ("cam-2", "sub")], "closed: as before"
+
+
+def test_every_way_out_gives_the_grid_back(qtbot) -> None:
+    ways: list[Callable[[VideoWallWidget], object]] = [
+        _close,
+        lambda wall: (wall.set_smart_tiles([]), wall.set_grid(3, 3)),
+        lambda wall: (wall.set_solo_camera("cam-1"), _close(wall)),
+    ]
+    for leave in ways:
+        wall = _smart_wall(qtbot)
+        _open(wall)
+        _scene(wall, "cam-1")
+        leave(wall)
+        assert not wall.solo and wall.smart_open is None and not wall._glide_timer.isActive()
+        assert len(wall._cells) == 9 and wall._cells[0].minimumSize().width() == 120
+        assert set(wall._quality_by_id.values()) == {"sub"}, wall._quality_by_id
+        assert set(wall.desktop_demand()) == set(CAMS)
+        assert all(wall._grid.indexOf(cell) >= 0 for cell in wall._cells)
+
+
+def test_an_answer_for_a_closed_one_changes_nothing(qtbot) -> None:
+    wall = _smart_wall(qtbot)
+    _scene(wall, "cam-1")
+    assert not wall.solo and _cell(wall).shows_card
+    _open(wall)
+    wall.set_smart_scene(SmartScene("other", CAMS), wall._cameras)
+    assert wall._cells[0].shows_card
+
+
+def test_one_that_is_played_shows_the_ready_picture_until_nobody_does(qtbot) -> None:
+    wall = _smart_wall(qtbot, tile=PLAYED)
+    _open(wall)
+    assert wall.smart_demand() == ["s1"] and wall.smart_open is None
+    _scene(wall, "cam-1")
+    assert wall.desktop_demand() == [], "no camera is decoded for it"
+    _picture(wall)
+    wall.set_smart_tiles([SHOP])
+    assert wall.smart_open == "s1" and not wall._cells[0].shows_card
+    _scene(wall)
+    assert wall.desktop_demand() == list(CAMS), "decoded behind the last picture"
+    assert not wall._cells[0].shows_card
+    now = time.monotonic()
+    wall._last_frame_at.update(dict.fromkeys(CAMS, now))
+    _scene(wall)
+    assert _shown(wall) == list(CAMS)
+
+
+def test_more_cameras_than_tiles_get_their_surfaces_a_few_at_a_time(qtbot, monkeypatch) -> None:
+    wall = _smart_wall(qtbot, 9, rows=2, cols=2)
+    cams = [c.id for c in wall._cameras]
+    frame = (bytes(24), 4, 4, "nv12:1")
+    wall._gpu_enabled = True
+    wall._last_frame_by_id.update(dict.fromkeys(cams, frame))
+    painted: list[str] = []
+    monkeypatch.setattr(wall, "_render_frame", lambda cam_id, _frame: painted.append(cam_id))
+    _open(wall)
+    _scene(wall, cameras=cams)
+    assert _shown(wall) == cams and painted == [] and wall._fill_timer.isActive()
+    wall._fill_on()
+    assert painted == cams[:2]
+    for _ in cams:
+        wall._fill_on()
+    assert painted == cams and not wall._fill_timer.isActive()
+    _close(wall)
+    assert len(wall._cells) == 9
+
+
+def test_a_camera_of_another_window_is_shown_but_keeps_its_stream(qtbot) -> None:
+    wall = _smart_wall(qtbot)
+    elsewhere = replace(_cams(1)[0], id="cam-9")
+    asked: list[tuple[str, str]] = []
+    wall.camera_quality_requested.connect(lambda *what: asked.append(what))
+    _open(wall)
+    scene = SmartScene("s1", ("cam-0", "cam-9"), ("cam-9",), True)
+    wall.set_smart_scene(scene, [*wall._cameras, elsewhere])
+    assert _shown(wall) == ["cam-0", "cam-9"]
+    assert wall.desktop_demand() == ["cam-0", "cam-9"] and asked == []
+    _close(wall)
+    assert "cam-9" not in wall._readers and "cam-9" not in wall._cam_by_id
+    assert "cam-9" not in {p.cam_id for p in wall.placements()}
+
+
+def test_the_opened_stream_of_an_answer_is_read() -> None:
+    raw = {"id": "s1", "cameras": ["a", 7, "b"], "forward": ["b"], "enlarged": "main"}
+    assert smart_scene({"opened": raw}) == SmartScene("s1", ("a", "b"), ("b",), True)
+    for junk in (None, {}, {"opened": None}, {"opened": {"id": 3}}):
+        assert smart_scene(junk) is None
 
 
 def test_a_tile_switched_off_goes_and_its_reader_stops(qtbot, monkeypatch) -> None:
-    wall = _smart_wall(qtbot)
+    wall = _smart_wall(qtbot, tile=PLAYED)
     _picture(wall)
     stopped: list[bool] = []
     monkeypatch.setattr(wall._smart_readers[TILE], "stop", lambda: stopped.append(True))
@@ -170,7 +357,7 @@ def test_a_tile_switched_off_goes_and_its_reader_stops(qtbot, monkeypatch) -> No
 
 
 def test_a_tile_whose_pictures_stop_says_so(qtbot, monkeypatch) -> None:
-    wall = _smart_wall(qtbot)
+    wall = _smart_wall(qtbot, tile=PLAYED)
     _picture(wall)
     wall.check_smart()
     assert _cell(wall)._status == CellStatus.STREAMING
@@ -207,7 +394,10 @@ def test_no_camera_request_ever_carries_a_smart_stream(win, qtbot, monkeypatch) 
     assert result is not None
     win._on_wall_layout_edit(result.placements, result.spans, result.page)
     win._on_expand_smart(TILE)
+    win._on_smart_scene(SmartScene("s1", tuple(c.id for c in win._cameras), ("cam-1",), True))
+    assert len(wall.desktop_demand()) == 4
     win._on_cell_single_click(TILE)
+    assert not wall.solo and win._pre_solo_grid is None
     win._sync_view_demand()
     qtbot.wait(50)
     assert placed and placed[-1]["s1"][:3] == (0, 0, 0)
@@ -289,6 +479,20 @@ def test_a_recorder_that_is_away_costs_nothing(qtbot, watch) -> None:
     worker.refresh()
     qtbot.waitUntil(lambda: len(recorder.calls) >= 2)
     assert seen == [] and worker.isRunning(), "the wall keeps what it shows"
+
+
+def test_an_opened_one_is_asked_for_often_and_answered(qtbot, watch) -> None:
+    worker, recorder = watch
+    opened = {"id": "s1", "cameras": ["cam-0"], "forward": [], "enlarged": "sub"}
+    recorder.answer = lambda: {"tiles": [], "opened": opened}
+    seen: list[object] = []
+    worker.scene.connect(seen.append)
+    worker.set_shown([], "s1")
+    worker.start()
+    qtbot.waitUntil(lambda: len(seen) >= 2, timeout=2000)
+    assert recorder.calls[0][1]["open"] == "s1" and seen[0] == SmartScene("s1", ("cam-0",))
+    worker.set_shown([])
+    qtbot.waitUntil(lambda: recorder.calls[-1][1].get("open") is None)
 
 
 def test_the_switch_is_saved_for_smart_streams_only() -> None:

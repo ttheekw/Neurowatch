@@ -153,7 +153,7 @@ class CombinedStreamDialog(QDialog):
         known = {camera_id for camera_id, _ in cameras}
         self._unlisted = [c for c in shown.cameras or [] if c not in known]
 
-        what = "smart stream" if self._kinds == ("smart",) else "combined stream"
+        what = "SMARTV" if self._kinds == ("smart",) else "combined stream"
         title = f"Edit {what}" if stream else f"Add {what}"
         self.setWindowTitle(title)
         self.setMinimumWidth(520)
@@ -348,7 +348,7 @@ class CombinedStreamDialog(QDialog):
         part.addWidget(self.on_wall)
         wall_hint = _hint()
         wall_hint.setText(
-            "A tile marked SMART on the main window's video wall, to move and size like the "
+            "A tile marked SMARTV on the main window's video wall, to move and size like the "
             "others. Uses more CPU while it is on screen."
         )
         part.addWidget(wall_hint)
@@ -428,7 +428,7 @@ class CombinedStreamDialog(QDialog):
         self.inactivity_spin.setValue(shown.inactivity_secs)
         self.inactivity_spin.setAccessibleName("Keep after activity")
         self.inactivity_spin.setToolTip(
-            "How long a camera stays in Motion View, or zoomed in on Smart View, after its last "
+            "How long a camera stays in Motion View, or zoomed in on SMARTV, after its last "
             "activity"
         )
         for text, field in (

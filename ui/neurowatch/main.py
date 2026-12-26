@@ -85,6 +85,7 @@ from neurowatch.models.events import ACTIVITY_KINDS, SYSTEM_KINDS, ActivityTrack
 from neurowatch.models.license import LICENSE_MENU_UNKNOWN
 from neurowatch.models.plugins import offline_plugin_names
 from neurowatch.models.preview_fps import PreviewFps
+from neurowatch.models.smart_tile import SmartScene
 from neurowatch.models.video_decoder import DRIVER_MISSING_TITLE, restart_reply
 from neurowatch.models.wall_layout import Placement, square_grid
 from neurowatch.models.wall_layouts import (
@@ -689,6 +690,7 @@ class MainWindow(QMainWindow):
         # Smart streams on this wall, apart from the cameras' lease.
         self._smart_watch = SmartWatchWorker(endpoint, self)
         self._smart_watch.tiles.connect(self._on_smart_tiles)
+        self._smart_watch.scene.connect(self._on_smart_scene)
         self._smart_page.changed.connect(self._smart_watch.refresh)
         self._smart_watch.start()
         # The camera heard live (one for the whole app), or None.
@@ -2417,6 +2419,10 @@ class MainWindow(QMainWindow):
         if self._smart_watch.shown:
             self._wall.check_smart()
 
+    def _on_smart_scene(self, scene: object) -> None:
+        if isinstance(scene, SmartScene) and not self._shutting_down and not self._applying_layout:
+            self._wall.set_smart_scene(scene, self._cameras)
+
     def _keep_smart_places(self, places: dict[str, tuple]) -> None:
         self._wall.place_smart(places)
         self._smart_watch.place(places)
@@ -2427,8 +2433,7 @@ class MainWindow(QMainWindow):
             self._exit_solo()
             return
         self._pre_solo_grid = (self._wall._rows, self._wall._cols, self._wall.page)
-        self._wall.set_solo_smart(tile_id)
-        self._wall.set_grid(1, 1)
+        self._wall.set_solo_smart(tile_id)  # keeps the grid and its tiles
         self._update_page_display()
         if not self.isFullScreen():
             self._enter_fullscreen_mode(with_windows=False)
@@ -2771,7 +2776,9 @@ class MainWindow(QMainWindow):
         if self._content_stack.currentIndex() == 4 and not self.isMinimized():
             demand.update(self._plugins_view.desktop_demand())
         self._view_lease.set_cameras(demand)
-        self._smart_watch.set_shown(self._wall.smart_demand() if shown else [])
+        self._smart_watch.set_shown(
+            self._wall.smart_demand() if shown else [], self._wall.smart_open if shown else None
+        )
         # Live audio follows the camera on screen: a page change, another
         # tab, a minimized window or a closed one ends it.
         if self._listening is not None and self._listening not in self._on_screen(shown):

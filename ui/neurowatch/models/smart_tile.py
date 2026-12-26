@@ -1,4 +1,4 @@
-"""A smart stream shown on the video wall.
+"""A SMARTV (a smart stream) shown on the video wall.
 
 Not a camera, on purpose: it has no main and sub stream, no sound, recording,
 PTZ or plugins, and the recorder knows no camera by its id. The wall keeps
@@ -19,13 +19,15 @@ SMART_PREFIX = "smart:"
 
 @dataclass(frozen=True)
 class SmartTile:
-    """``key``: the frame ring the recorder draws it into. ``position``: its
-    (page, row, col, row span, col span); None: the first free place."""
+    """``key``: the frame ring with its picture while it is ``playing``, made
+    by the recorder for a player. ``position``: its (page, row, col, row span,
+    col span); None: the first free place."""
 
     stream_id: str
     name: str
     key: str
     position: tuple[int, int, int, int, int] | None = None
+    playing: bool = False
 
     @property
     def tile_id(self) -> str:
@@ -39,6 +41,30 @@ class SmartTile:
     @property
     def wall_position(self) -> WallPosition | None:
         return None if self.position is None else WallPosition(*self.position)
+
+
+@dataclass(frozen=True)
+class SmartScene:
+    """What an opened SMARTV shows, for the app to lay out from its own camera
+    tiles: its cameras in order, those ``forward`` (large, in the order they
+    came), and whether a large one shows its main stream."""
+
+    stream_id: str
+    cameras: tuple[str, ...]
+    forward: tuple[str, ...] = ()
+    main_stream: bool = False
+
+
+def smart_scene(reply: object) -> SmartScene | None:
+    """The opened stream of a ``restream.watch`` answer, if there is one."""
+    raw = reply.get("opened") if isinstance(reply, dict) else None
+    if not isinstance(raw, dict) or not isinstance(raw.get("id"), str):
+        return None
+    cameras, forward = (
+        tuple(i for i in raw.get(part) or () if isinstance(i, str))
+        for part in ("cameras", "forward")
+    )
+    return SmartScene(raw["id"], cameras, forward, raw.get("enlarged") == "main")
 
 
 def is_smart(tile_id: str) -> bool:
@@ -56,7 +82,13 @@ def smart_tiles(reply: object) -> list[SmartTile]:
         if not (isinstance(stream_id, str) and stream_id and isinstance(key, str) and key):
             continue
         tiles.append(
-            SmartTile(stream_id, str(name or "Smart stream"), key, _position(entry.get("position")))
+            SmartTile(
+                stream_id,
+                str(name or "SMARTV"),
+                key,
+                _position(entry.get("position")),
+                entry.get("playing") is True,
+            )
         )
     return tiles
 

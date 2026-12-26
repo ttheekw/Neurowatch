@@ -251,7 +251,7 @@ def test_opening_shows_the_settings_and_every_address(qtbot, recorder, make_page
     ]
     assert all(row.url_edit.isReadOnly() for row in (*page.url_rows, *page.stream_rows))
     shop = _combined(page, "Shop")
-    assert shop.summary_label.text() == "Smart View · 2 cameras · no clients"
+    assert shop.summary_label.text() == "SMARTV · 2 cameras · no clients"
     assert shop.copy_button.accessibleName() == "Copy the Shop address"
     assert page.status_label.text().startswith("Off.")
     assert page.access_warning.isVisible(), "warned before switching on"

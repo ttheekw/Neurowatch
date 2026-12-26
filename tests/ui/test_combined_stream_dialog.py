@@ -114,7 +114,7 @@ def test_a_made_password_is_never_lost_unseen(qtbot, recorder, open_dialog, monk
 def test_the_name_and_address_follow_until_typed(qtbot, open_dialog) -> None:
     dialog = open_dialog()
     dialog.kind.set_value("smart")
-    assert (dialog.name_edit.text(), dialog.path_edit.text()) == ("Smart View", "smart-view")
+    assert (dialog.name_edit.text(), dialog.path_edit.text()) == ("SMARTV", "smartv")
     dialog.name_edit.clear()
     qtbot.keyClicks(dialog.name_edit, "Shop Floor")
     dialog.kind.set_value("motion")

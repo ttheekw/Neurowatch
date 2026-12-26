@@ -90,7 +90,7 @@ _ZOOM_STEP = 0.25
 
 _FALLBACK_HINT = "Scroll to zoom · middle-drag to pan · double-click for single view"
 _NATIVE_HINT = "Double-click for single view"
-_SMART_HINT = "Smart stream: a camera with motion or a detection is enlarged"
+_SMART_HINT = "SMARTV: double-click to open it; a camera with motion or a detection is enlarged"
 _LAYOUT_HINT = "Drag to move · drag the corner to resize"
 
 CAMERA_MIME_PREFIX = "neurowatch/cam_id:"
@@ -355,9 +355,14 @@ class CellWidget(QWidget):
 
     def set_smart(self, tile: SmartTile) -> None:
         """Show a smart stream. The tile then has no camera, so what belongs
-        to one (sound, PTZ, streams, recording, plugins) is not there."""
+        to one (sound, PTZ, streams, recording, plugins) is not there. It has
+        a picture only while it is played over restreaming; else its card."""
         if self._smart is None or self._smart.tile_id != tile.tile_id:
             self.set_camera(None)
+            self._status = CellStatus.CONNECTING
+        if not tile.playing:
+            self._hide_gpu_surface()
+            self._pixmap = None
             self._status = CellStatus.CONNECTING
         self._smart = tile
         self._refresh_tooltip()
@@ -636,6 +641,10 @@ class CellWidget(QWidget):
         else:
             super().update(*args)
 
+    def needs_surface(self, pixel_format: str) -> bool:
+        """Its next picture has to make a GPU surface first (slow)."""
+        return pixel_format.startswith("nv12:") and self._gpu_surface is None
+
     def _hide_gpu_surface(self) -> None:
         if self._gpu_surface is not None:
             self._gpu_surface.hide()
@@ -834,6 +843,8 @@ class CellWidget(QWidget):
 
         if self.tile_id is None:
             self._draw_empty(painter, rect)
+        elif self.shows_card and not gpu:
+            self._draw_smart_card(painter, rect)
         else:
             if gpu:
                 pass
@@ -1164,7 +1175,7 @@ class CellWidget(QWidget):
     def _build_smart_menu(self, tile_id: str) -> QMenu:
         """A smart stream's own menu: nothing in it is for a camera."""
         menu = themed_menu(self)
-        menu.addAction("Smart Streams…", lambda: self.smart_open_requested.emit(tile_id))
+        menu.addAction("SMARTV…", lambda: self.smart_open_requested.emit(tile_id))
         self._add_tile_size_menu(menu, tile_id)
         self._add_picture_menu(menu)
         return menu
@@ -1321,6 +1332,42 @@ class CellWidget(QWidget):
         for y in range(rect.top(), rect.bottom(), step):
             painter.drawLine(rect.left(), y, rect.right(), y)
 
+    @property
+    def shows_card(self) -> bool:
+        """A SMARTV without a picture: the logo and its name."""
+        if self._smart is None or (self._pixmap is not None and not self._pixmap.isNull()):
+            return False
+        return self._gpu_surface is None or self._gpu_surface.isHidden()
+
+    def _draw_smart_card(self, painter: QPainter, rect: QRect) -> None:
+        name = self._smart.name if self._smart is not None else ""
+        dpr = self.devicePixelRatioF()
+
+        def render() -> QPixmap:
+            from neurowatch.theme import app_icon
+
+            card = QPixmap(round(rect.width() * dpr), round(rect.height() * dpr))
+            card.setDevicePixelRatio(dpr)
+            card.fill(_BG)
+            side = max(24, min(128, rect.height() * 2 // 5))
+            line = max(16, min(34, rect.height() // 8))
+            top = rect.top() + (rect.height() - side - line * 3 // 2) // 2
+            inside = QPainter(card)
+            logo = QRect(rect.center().x() - side // 2, top, side, side)
+            app_icon().paint(inside, logo)
+            inside.setPen(QColor(226, 232, 240))
+            inside.setFont(ui_font(max(8, line // 2), QFont.Weight.DemiBold))
+            text = QRect(rect.left() + 8, logo.bottom() + line // 2, rect.width() - 16, line)
+            title = inside.fontMetrics().elidedText(
+                f"SMARTV - {name}", Qt.TextElideMode.ElideRight, text.width()
+            )
+            inside.drawText(text, Qt.AlignmentFlag.AlignCenter, title)
+            inside.end()
+            return card
+
+        key = (name, rect.width(), rect.height(), dpr)
+        painter.drawPixmap(rect.topLeft(), self._cached_strip("smart", key, render))
+
     def _draw_empty(self, painter: QPainter, rect: QRect) -> None:
         self._draw_grid_placeholder(painter, rect)
         painter.setPen(_EMPTY_TEXT)
@@ -1380,7 +1427,7 @@ class CellWidget(QWidget):
         if self._status == CellStatus.STREAMING and self._refreshing:
             return "REFRESHING", QColor(70, 90, 120)
         if self._status == CellStatus.STREAMING:
-            return ("SMART", _SMART_BG) if self._smart is not None else ("LIVE", _LIVE_BG)
+            return ("SMARTV", _SMART_BG) if self._smart is not None else ("LIVE", _LIVE_BG)
         if self._status == CellStatus.CONNECTING:
             return "CONNECTING", QColor(100, 100, 40)
         if self._status == CellStatus.RECONNECTING:

@@ -220,7 +220,7 @@ def test_a_combined_streams_kept_password_cannot_follow_a_new_user_name() -> Non
 
 
 def test_a_new_streams_name_address_and_password() -> None:
-    assert free_name("smart", ["Smart View"]) == "Smart View 2"
+    assert free_name("smart", ["SMARTV"]) == "SMARTV 2"
     assert free_name("motion", []) == "Motion View"
     assert free_path("Shop Floor #1", "smart", []) == "shop-floor-1"
     assert free_path("Shop", "smart", ["shop", "shop-2"]) == "shop-3"
@@ -277,7 +277,7 @@ def test_view_labels_name_the_three_kinds() -> None:
     assert VIEW_LABELS == {
         "stitched": "Stitched View",
         "motion": "Motion View",
-        "smart": "Smart View",
+        "smart": "SMARTV",
     }
     assert resolution_label(*RESOLUTIONS[1]) == "1280×720"
 
@@ -317,7 +317,7 @@ def test_each_combined_streams_state_is_put_in_words() -> None:
     ]
     *_, broken, full = status.views
     assert broken.note == "Its settings cannot be read." and broken.summary == ""
-    assert full.summary == "Smart View · 40 cameras"
+    assert full.summary == "SMARTV · 40 cameras"
     assert "4 cameras are not shown" in full.note and "room for 36" in full.note
     assert status.views[2].note == ""
 

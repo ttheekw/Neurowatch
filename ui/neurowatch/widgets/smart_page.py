@@ -112,7 +112,7 @@ class SmartPage(QWidget):
         heading.setSpacing(16)
         titles = QVBoxLayout()
         titles.setSpacing(4)
-        title = QLabel("Smart streams")
+        title = QLabel("SMARTV")
         title.setObjectName("pageTitle")
         titles.addWidget(title)
         intro = QLabel(
@@ -123,7 +123,7 @@ class SmartPage(QWidget):
         set_label_role(intro, "hint")
         titles.addWidget(intro)
         heading.addLayout(titles, 1)
-        self.add_button = QPushButton("Add Smart Stream")
+        self.add_button = QPushButton("Add SMARTV")
         set_button_variant(self.add_button, "primary")
         self.add_button.clicked.connect(self._add)
         heading.addWidget(self.add_button, 0, Qt.AlignmentFlag.AlignBottom)
@@ -145,7 +145,7 @@ class SmartPage(QWidget):
         column = QVBoxLayout(body)
         column.setContentsMargins(0, 0, 12, 18)
         card, layout, _ = settings_card(
-            "Your smart streams",
+            "Your SMARTVs",
             "Each has its own address, like a camera. This computer makes one only while it is "
             "watched.",
         )
@@ -163,7 +163,7 @@ class SmartPage(QWidget):
         off.addWidget(self.restreaming_button)
         self.off_part.hide()
         layout.addWidget(self.off_part)
-        self.empty_label = QLabel("Reading the smart streams…")
+        self.empty_label = QLabel("Reading the SMARTVs…")
         self.empty_label.setWordWrap(True)
         set_label_role(self.empty_label, "hint")
         layout.addWidget(self.empty_label)
@@ -251,9 +251,7 @@ class SmartPage(QWidget):
         self._page = min(self._page, pages - 1)
         first = self._page * _PER_PAGE
         views = every[first : first + _PER_PAGE]
-        self.pager.label.setText(
-            f"Smart streams {first + 1} to {first + len(views)} of {len(every)}"
-        )
+        self.pager.label.setText(f"SMARTVs {first + 1} to {first + len(views)} of {len(every)}")
         self.pager.show_page(self._page, pages)
         self.pager.setVisible(pages > 1)
         urls = {view.key: view.url for view in self._urls.views}
@@ -275,9 +273,7 @@ class SmartPage(QWidget):
         loaded = self._settings is not None
         self.off_part.setVisible(loaded and bool(every) and self._status.state != "running")
         self.empty_label.setText(
-            "No smart streams yet. Add one and choose its cameras."
-            if loaded
-            else "Reading the smart streams…"
+            "No SMARTV yet. Add one and choose its cameras." if loaded else "Reading the SMARTVs…"
         )
         self.empty_label.setVisible(not every)
         self._update_controls()
@@ -336,7 +332,7 @@ class SmartPage(QWidget):
     def _remove(self, row: CombinedRow) -> None:
         if self._can_edit() and confirm_action(
             self,
-            "Remove smart stream",
+            "Remove SMARTV",
             f"Remove “{row.name}”?",
             confirm_text="Remove",
             destructive=True,
@@ -369,7 +365,7 @@ class SmartPage(QWidget):
         self._job = None
         if not isinstance(result, dict):
             logger.info("%s failed: %s", method, result)
-            what = "Not removed" if method == _REMOVE else "Could not read the smart streams"
+            what = "Not removed" if method == _REMOVE else "Could not read the SMARTVs"
             self._show_error(f"{what}: {result}")
             return
         if method != _STATUS:
