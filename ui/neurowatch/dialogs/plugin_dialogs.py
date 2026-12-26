@@ -1222,7 +1222,7 @@ class BindingEditor(QWidget):
             set_label_role(note, "hint")
             layout.addWidget(note)
         # Lanes, lines or areas: all of them together on one picture. A plugin with
-        # zones alone (motion) keeps the simpler editor beside its settings.
+        # zones alone (motion) keeps the simpler editor under its settings.
         drawn = [f for f in self._fields if f.kind in DRAWN_KINDS]
         if any(f.kind != "zones" for f in drawn):
             card, body, _ = settings_card(
@@ -1234,7 +1234,8 @@ class BindingEditor(QWidget):
             )
             body.addWidget(self._shapes)
             layout.addWidget(card)
-        # Settings beside the zones, so the camera picture gets the height.
+        # The settings, then the camera picture under them at full width: the same
+        # for every plugin with zones, whatever its settings need.
         columns = QHBoxLayout()
         columns.setSpacing(12)
         stacked = QVBoxLayout()
@@ -1254,16 +1255,8 @@ class BindingEditor(QWidget):
             for item in settings_fields:
                 body.addWidget(self._block(item, config, with_title=title != item.title))
             body.addStretch(1)
-            wide = any(f.kind == "classes" for f in settings_fields)
-            if zones_field is not None and wide:
-                # A class list with its own fields needs the width: the picture
-                # goes under the settings instead of beside them.
-                row = QHBoxLayout()
-                row.addWidget(card, 1)
-                row.addStretch(0)
-                stacked.addLayout(row)
-            elif zones_field is not None:
-                columns.addWidget(card, 2, Qt.AlignmentFlag.AlignTop)
+            if zones_field is not None:
+                stacked.addWidget(card)
             else:
                 columns.addWidget(card, 1)
                 columns.addStretch(0)
@@ -1282,7 +1275,7 @@ class BindingEditor(QWidget):
             self._suggest_kinds()
             self._zones_key = zones_field.key
             body.addWidget(self._zones)
-            columns.addWidget(card, 5)
+            columns.addWidget(card, 1)
         layout.addLayout(stacked)
         layout.addLayout(columns)
         self._folds: list[tuple[Fold, list[tuple[FormField, Any]]]] = []

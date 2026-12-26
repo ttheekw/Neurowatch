@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtWidgets import QCheckBox
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtWidgets import QCheckBox, QScrollArea
 
-from neurowatch.dialogs.plugin_dialogs import BindingEditor
+from neurowatch.dialogs.plugin_dialogs import BindingEditor, Camera
 from neurowatch.models.plugins import (
+    Manifest,
+    PluginBinding,
     apply_order,
     chosen_first,
     extra_fields,
@@ -15,6 +18,7 @@ from neurowatch.models.plugins import (
     needs_scroll,
 )
 from neurowatch.widgets.choice_list import ChoiceList
+from neurowatch.widgets.zone_canvas import ZoneCanvas
 from neurowatch.widgets.zone_editor import ZoneEditor
 
 SQUARE = [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]]
@@ -379,3 +383,74 @@ def test_an_areas_fine_tuning_is_folded_and_offers_the_detected_kinds(qtbot) -> 
     assert [c for c, b in kinds.boxes.items() if not b.isHidden()] == ["kind7"]
     editor._inputs["classes"].boxes["kind9"].setChecked(True)
     assert [c for c, b in kinds.boxes.items() if not b.isHidden()] == ["kind7", "kind9"]
+
+
+def _areas_schema(kind: str) -> dict[str, Any]:
+    """A plugin with areas: one short setting, or a table of kinds and areas
+    with settings of their own."""
+    areas: dict[str, Any] = {
+        "id": {"type": "string"},
+        "points": {"type": "array"},
+    }
+    if kind == "kinds":
+        areas |= {
+            f"n{i}": {"type": "integer", "minimum": 0, "maximum": 9, "title": f"Field {i}"}
+            for i in range(6)
+        }
+        first = {
+            "type": "array",
+            "x-nw-widget": "nw:classes",
+            "items": {"properties": {"id": {"enum": ["person", "car"]}}},
+        }
+    else:
+        first = {"type": "integer", "minimum": 1, "maximum": 10, "title": "Sensitivity"}
+    return {
+        "x-nw-order": ["first", "zones"],
+        "properties": {
+            "first": first,
+            "zones": {
+                "type": "array",
+                "x-nw-widget": "nw:zones",
+                "items": {"type": "object", "properties": areas},
+            },
+        },
+    }
+
+
+def _open_editor(qtbot, kind: str) -> BindingEditor:
+    manifest = Manifest(id="nw.x", name="X", config_schema=_areas_schema(kind))
+    editor = BindingEditor(manifest, [Camera("c1", "Gate", {})], PluginBinding("nw.x", "c1"))
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setWidget(editor)
+    qtbot.addWidget(scroll)
+    scroll.resize(1100, 700)
+    scroll.show()
+    editor.scroll = scroll  # type: ignore[attr-defined]
+    qtbot.wait(50)
+    assert editor.zones is not None
+    return editor
+
+
+def test_every_plugin_with_areas_lays_its_settings_out_the_same(qtbot) -> None:
+    pictures = []
+    for kind in ("number", "kinds"):
+        editor = _open_editor(qtbot, kind)
+        canvas = editor.zones.canvas
+        first = editor._inputs["first"]
+        below = first.mapTo(editor, first.rect().bottomLeft()).y()
+        assert canvas.mapTo(editor, canvas.rect().topLeft()).y() > below
+        pictures.append((canvas.width(), canvas.mapTo(editor, canvas.rect().topLeft()).x()))
+    assert pictures[0] == pictures[1], "the same picture in the same place"
+
+
+def test_the_first_corner_is_where_the_mouse_clicked(qtbot) -> None:
+    # The click makes the area; its settings then appear below and squeeze the
+    # picture while they are laid out. The corner belongs to the picture as clicked.
+    canvas = ZoneCanvas()
+    qtbot.addWidget(canvas)
+    canvas.resize(800, 450)
+    canvas.show()
+    canvas.changed.connect(lambda: canvas.resize(400, 300))
+    qtbot.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=QPoint(240, 135))
+    assert canvas.zones()[0]["points"] == [[0.3, 0.3]]

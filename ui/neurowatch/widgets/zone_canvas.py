@@ -162,13 +162,16 @@ class ZoneCanvas(SnapshotCanvas):
         ]
 
     def append_point(self, point: QPointF) -> None:
+        # Where it is on the picture as clicked: a new area shows its settings
+        # below, and the picture is resized while they are laid out.
+        corner = self.image_point(point)
         if not self._zones:
             # Clicking an empty picture starts a watched zone.
             self.add_zone("include")
         points = self._zones[self.selected]["points"]
         if len(points) >= MAX_POINTS:
             return
-        points.append(self.image_point(point))
+        points.append(corner)
         self.changed.emit()
         self.update()
 
