@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
-from PySide6.QtCore import QPointF, QSize, Qt, QTimer
+from PySide6.QtCore import QPointF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QHideEvent,
@@ -32,8 +33,19 @@ from PySide6.QtWidgets import (
 
 from neurowatch.models.restream import RestreamStatus
 from neurowatch.models.stream_flow import FlowNode, FlowRow, flatten, stream_flow, stream_state
+from neurowatch.models.stream_health import (
+    CameraStreamHealth,
+    finding_lines,
+    metrics_line,
+    parse_stream_health,
+    suggestion_text,
+    visible_suggestions,
+)
+from neurowatch.models.suggestion_dismissals import SuggestionDismissals, shared_dismissals
 from neurowatch.theme import LIGHT_COLORS, active_colors
 from neurowatch.utils.network import format_bitrate
+
+logger = logging.getLogger(__name__)
 
 #: The light theme's colour for each colour below, which are the dark theme's.
 _LIGHT = {
@@ -66,6 +78,8 @@ def themed(color: str) -> str:
 
 
 _COLORS = {"green": "#6ee7b7", "yellow": "#fcd34d", "red": "#fda4af", "unknown": "#94a3b8"}
+#: The stream health badge's colour by verdict.
+_HEALTH_TONES = {"healthy": "green", "advisory": "yellow", "warning": "red", "unknown": "unknown"}
 
 
 def _tone(state: object) -> str:
@@ -206,14 +220,18 @@ _GUIDE = 18  # px per tree level
 _ELBOW = 11  # px from a row's top to its box's first line
 
 
-def _chip(text: str, color: str) -> QLabel:
-    chip = QLabel(text)
-    chip.setTextFormat(Qt.TextFormat.PlainText)
-    chip.setStyleSheet(
+def _chip_style(color: str) -> str:
+    return (
         f"background:{themed('#222c3d')}; border:1px solid {themed(color)};"
         f"border-radius:3px; color:{themed(color)};"
         "font-size:10px; font-weight:600; padding:0px 3px;"
     )
+
+
+def _chip(text: str, color: str) -> QLabel:
+    chip = QLabel(text)
+    chip.setTextFormat(Qt.TextFormat.PlainText)
+    chip.setStyleSheet(_chip_style(color))
     chip.setFixedHeight(15)
     chip.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
     return chip
@@ -472,9 +490,50 @@ class _StreamRow(QFrame):
         return [(w.row.node.kind, w.row.node.title, w.row.node.detail) for w in self.rows if w.row]
 
 
-class _CameraCard(QFrame):
+class _SuggestionRow(QWidget):
+    """One optimization suggestion and its Dismiss button."""
+
+    dismissed = Signal(str)
+
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
+        self.setObjectName("cameraPart")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        self.key = ""
+        self.text = _label(color="#dbe7f4", size=11)
+        self.dismiss_button = QToolButton(self)
+        self.dismiss_button.setText("Dismiss")
+        self.dismiss_button.setToolTip(
+            "Hide this suggestion on this camera (for example a camera kept at "
+            "30 fps on purpose). Restore it at any time."
+        )
+        self.dismiss_button.clicked.connect(self._dismiss)
+        layout.addWidget(self.text, 1)
+        layout.addWidget(self.dismiss_button, 0, Qt.AlignmentFlag.AlignTop)
+
+    def show_suggestion(self, key: str, text: str, summary: str, dismissible: bool) -> None:
+        self.key = key
+        self.text.setText(text)
+        self.dismiss_button.setAccessibleName(f"Dismiss suggestion: {summary}")
+        self.dismiss_button.setVisible(dismissible)
+
+    def _dismiss(self) -> None:
+        self.dismissed.emit(self.key)
+
+
+class _CameraCard(QFrame):
+    def __init__(
+        self,
+        parent: QWidget,
+        camera_id: str = "",
+        dismissals: SuggestionDismissals | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.camera_id = camera_id
+        #: Dismissed suggestions (memory only here); ``None``: none can be.
+        self.dismissals = dismissals
         self.setObjectName("cameraDiagnostic")
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         layout = QVBoxLayout(self)
@@ -495,8 +554,14 @@ class _CameraCard(QFrame):
         self.details_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.details_button.setArrowType(Qt.ArrowType.RightArrow)
         self.details_button.toggled.connect(self._show_details)
+        # The stream health check's verdict; hidden while the backend sends none.
+        self.health_badge = _chip("", _COLORS["unknown"])
+        self.health_badge.setParent(header)
+        self.health_badge.setVisible(False)
+        self._badge_color = _COLORS["unknown"]
         header_layout.addWidget(self.icon)
         header_layout.addWidget(self.identity, 1)
+        header_layout.addWidget(self.health_badge)
         header_layout.addWidget(self.state)
         header_layout.addWidget(self.details_button)
         layout.addWidget(header)
@@ -513,6 +578,41 @@ class _CameraCard(QFrame):
         self.health_details = _label(color="#a5b4c9", size=11)
         self.health_details.setVisible(False)
         layout.addWidget(self.health_details)
+        # Stream health check: the key measurements, then findings (advice
+        # and notes with Details). Plain text: nothing is read as markup.
+        self.stream_health = _label(color="#a5b4c9", size=11)
+        self.stream_health.setVisible(False)
+        layout.addWidget(self.stream_health)
+        self.advice = _label(color="#dbe7f4", size=11)
+        self.advice.setVisible(False)
+        layout.addWidget(self.advice)
+        # Optimization suggestions: a section of their own, apart from the
+        # findings above, and never part of the verdict.
+        self.suggestions_box = _part(self)
+        suggestions_layout = QVBoxLayout(self.suggestions_box)
+        suggestions_layout.setContentsMargins(0, 3, 0, 0)
+        suggestions_layout.setSpacing(2)
+        self.suggestions_title = _label("Optimization suggestions", color="#7dd3fc", size=11)
+        self.suggestions_title.setToolTip(
+            "Optional settings that would save storage, bandwidth or CPU. They are not "
+            "problems and never change the camera's health verdict. Savings are rough "
+            "estimates from the video already arriving."
+        )
+        suggestions_layout.addWidget(self.suggestions_title)
+        self.suggestion_list = _part(self.suggestions_box)
+        self.suggestion_layout = QVBoxLayout(self.suggestion_list)
+        self.suggestion_layout.setContentsMargins(0, 0, 0, 0)
+        self.suggestion_layout.setSpacing(2)
+        suggestions_layout.addWidget(self.suggestion_list)
+        self.restore_button = QToolButton(self.suggestions_box)
+        self.restore_button.setAccessibleName("Restore dismissed suggestions for this camera")
+        self.restore_button.clicked.connect(self._restore)
+        self.restore_button.setVisible(False)
+        suggestions_layout.addWidget(self.restore_button, 0, Qt.AlignmentFlag.AlignLeft)
+        self.suggestions_box.setVisible(False)
+        layout.addWidget(self.suggestions_box)
+        self.suggestion_rows: list[_SuggestionRow] = []
+        self.health_check: CameraStreamHealth | None = None
         self.stream_rows: list[_StreamRow] = []
         self.rails: list[_StreamRail] = []
 
@@ -523,6 +623,93 @@ class _CameraCard(QFrame):
         self.health_details.setVisible(shown)
         for row in self.stream_rows:
             row.cache_label.setVisible(shown)
+        self._show_health_check()
+
+    def _show_health_check(self) -> None:
+        """The verdict badge, measurements and findings; all hidden and
+        empty when the backend sent no health check for this camera."""
+        check = self.health_check
+        if check is None:
+            self.health_badge.setVisible(False)
+            self.health_badge.setText("")
+            self.stream_health.setText("")
+            self.advice.setText("")
+        else:
+            color = _COLORS[_HEALTH_TONES.get(check.status, "unknown")]
+            self.health_badge.setText(check.label)
+            if color != self._badge_color:  # a new sheet lays the card out again
+                self._badge_color = color
+                self.health_badge.setStyleSheet(_chip_style(color))
+            self.health_badge.setAccessibleName(f"Stream health: {check.label}")
+            self.health_badge.setToolTip(
+                "Stream health check, from the video already arriving: keyframe "
+                "interval, frame rate, bitrate, timestamps and reconnects."
+            )
+            self.health_badge.setVisible(True)
+            self.stream_health.setText(metrics_line(check))
+            lines = finding_lines(check, self.details_button.isChecked())
+            self.advice.setText("\n".join(f"• {line}" for line in lines))
+        self.stream_health.setVisible(bool(self.stream_health.text()))
+        self.advice.setVisible(bool(self.advice.text()))
+        self.show_suggestions()
+
+    def show_suggestions(self) -> None:
+        """The suggestions not dismissed, each with Dismiss, and "Restore
+        dismissed (N)". Hidden until the dismissals are known (read in the
+        background), and on any error: a suggestion is never worth a broken
+        card."""
+        try:
+            self._show_suggestions()
+        except Exception:
+            logger.debug("Optimization suggestions not shown", exc_info=True)
+            self.suggestions_box.setVisible(False)
+
+    def _show_suggestions(self) -> None:
+        check = self.health_check
+        store = self.dismissals
+        if check is None or not check.suggestions or (store is not None and not store.loaded):
+            self.suggestions_box.setVisible(False)
+            return
+        dismissed = store.dismissed(self.camera_id) if store is not None else frozenset()
+        shown, hidden = visible_suggestions(check, dismissed)
+        while len(self.suggestion_rows) > len(shown):
+            row = self.suggestion_rows.pop()
+            self.suggestion_layout.removeWidget(row)
+            row.setParent(None)
+            row.deleteLater()
+        while len(self.suggestion_rows) < len(shown):
+            row = _SuggestionRow(self.suggestion_list)
+            row.dismissed.connect(self._dismiss)
+            self.suggestion_rows.append(row)
+            self.suggestion_layout.addWidget(row)
+        details = self.details_button.isChecked()
+        for row, suggestion in zip(self.suggestion_rows, shown, strict=True):
+            row.show_suggestion(
+                suggestion.key,
+                suggestion_text(suggestion, details),
+                suggestion.summary,
+                store is not None,
+            )
+        self.suggestion_list.setVisible(bool(shown))
+        self.restore_button.setText(f"Restore dismissed ({hidden})")
+        self.restore_button.setVisible(hidden > 0)
+        self.suggestions_box.setVisible(bool(shown) or hidden > 0)
+
+    def _dismiss(self, key: str) -> None:
+        try:
+            if self.dismissals is not None and key:
+                self.dismissals.dismiss(self.camera_id, key)
+        except Exception:
+            logger.debug("Suggestion not dismissed", exc_info=True)
+        self.show_suggestions()
+
+    def _restore(self) -> None:
+        try:
+            if self.dismissals is not None:
+                self.dismissals.restore(self.camera_id)
+        except Exception:
+            logger.debug("Suggestions not restored", exc_info=True)
+        self.show_suggestions()
 
     def update_reading(
         self,
@@ -533,7 +720,11 @@ class _CameraCard(QFrame):
         plugins: dict[str, list[dict[str, Any]]],
         desktop_decoder: str | None = None,
         restream: RestreamStatus | None = None,
+        *,
+        stream_health: CameraStreamHealth | None = None,
     ) -> None:
+        self.health_check = stream_health
+        self._show_health_check()
         tones = {_tone(stream_state(row)) for row in streams}
         tone = next((key for key in ("green", "yellow", "red") if key in tones), "unknown")
         self.setProperty("tone", tone)
@@ -599,10 +790,23 @@ class _CameraCard(QFrame):
 
 
 class CameraDiagnostics(QWidget):
-    """Stable compact camera cards, with up to three columns when there is room."""
+    """Stable compact camera cards, with up to three columns when there is room.
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    ``dismissals``: the optimization suggestions dismissed on each camera
+    (the desktop's shared store, read in the background, by default)."""
+
+    def __init__(
+        self, parent: QWidget | None = None, *, dismissals: SuggestionDismissals | None = None
+    ) -> None:
         super().__init__(parent)
+        self.dismissals = dismissals if dismissals is not None else shared_dismissals()
+        # Suggestions show once the dismissals are known; until then (the
+        # file is read on another thread) the rest of each card shows as usual.
+        self._dismissals_timer = QTimer(self)
+        self._dismissals_timer.setInterval(100)
+        self._dismissals_timer.timeout.connect(self._dismissals_known)
+        if not self.dismissals.loaded:
+            self._dismissals_timer.start()
         self.setObjectName("cameraDiagnostics")
         self.setStyleSheet(f"""
             QWidget#cameraDiagnostics, QWidget#cameraPart {{background:transparent;}}
@@ -660,6 +864,13 @@ class CameraDiagnostics(QWidget):
         super().resizeEvent(event)
         self._arrange()
 
+    def _dismissals_known(self) -> None:
+        if not self.dismissals.loaded:
+            return
+        self._dismissals_timer.stop()
+        for card in self.cards.values():
+            card.show_suggestions()
+
     def update_snapshot(
         self,
         health: list[dict[str, Any]],
@@ -669,11 +880,15 @@ class CameraDiagnostics(QWidget):
         plugin_consumers: object = None,
         decoder: object = None,
         restream: RestreamStatus | None = None,
+        stream_health: object = None,
     ) -> None:
         """Merge measured sources; plugin names are desktop-only active binding reports.
 
-        ``decoder``: what decodes the video wall (``video_acceleration.label``)."""
+        ``decoder``: what decodes the video wall (``video_acceleration.label``).
+        ``stream_health``: the backend's stream health check (``stream_health``),
+        parsed fail-closed; ``None`` (an older backend) shows none."""
         by_health = {str(row["camera_id"]): row for row in health if row.get("camera_id")}
+        checks = parse_stream_health(stream_health)
         by_stream: dict[str, list[dict[str, Any]]] = {}
         if isinstance(streams, list):
             for row in streams:
@@ -700,7 +915,7 @@ class CameraDiagnostics(QWidget):
 
         def fill(camera_id: str) -> None:
             if camera_id not in self.cards:
-                self.cards[camera_id] = _CameraCard(self)
+                self.cards[camera_id] = _CameraCard(self, camera_id, self.dismissals)
             self.cards[camera_id].update_reading(
                 names.get(camera_id, camera_id),
                 by_health.get(camera_id),
@@ -709,6 +924,7 @@ class CameraDiagnostics(QWidget):
                 by_plugin.get(camera_id, {}),
                 shown_decoder,
                 restream,
+                stream_health=checks.get(camera_id),
             )
 
         self._fill = {camera_id: partial(fill, camera_id) for camera_id in ids}

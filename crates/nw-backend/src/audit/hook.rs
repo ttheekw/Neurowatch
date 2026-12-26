@@ -567,6 +567,7 @@ mod tests {
             "playback.frame",
             "viewer.attach",
             "stats.get_performance",
+            "stats.stream_health",
             "camera.status_all",
             "camera.set_positions",
             "system.status",

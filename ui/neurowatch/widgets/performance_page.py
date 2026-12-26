@@ -121,8 +121,8 @@ _RESTREAM_CAMERAS = 12
 
 
 class _StatsWorker(Worker):
-    """Runs one ``stats.get_performance`` call (and ``restream.status``) and
-    emits the result."""
+    """Runs one ``stats.get_performance`` call (with ``stats.stream_health``
+    and ``restream.status``) and emits the result."""
 
     snapshot_ready = Signal(object)  # dict OR Exception
 
@@ -135,6 +135,13 @@ class _StatsWorker(Worker):
             client = self._factory()
             result = client.call("stats.get_performance")
             if isinstance(result, dict):
+                try:
+                    health = client.call("stats.stream_health")
+                    if isinstance(health, dict):
+                        result = {**result, "stream_health": health.get("stream_health")}
+                except Exception as error:
+                    # An older recorder: the cards show no verdict.
+                    logger.debug("No stream health: %s", error)
                 try:
                     result = {**result, "restream": client.call("restream.status")}
                 except Exception as error:
@@ -712,6 +719,7 @@ class PerformancePage(QWidget):
             plugin_consumers=snap.get("plugin_stream_consumers"),
             decoder=(snap.get("video_acceleration") or {}).get("label"),
             restream=restream,
+            stream_health=snap.get("stream_health"),
         )
 
         # Bottleneck

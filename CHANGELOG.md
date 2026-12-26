@@ -95,6 +95,26 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   address on the recorder's network with its admin password, after you
   confirm, then searches again so you can add it. Dahua-family cameras are
   found only. More brands will be added over time.
+- **Stream health check for each camera.** Diagnostics → **Camera health &
+  connections** shows a verdict on each camera (Healthy, Tuning advised,
+  Issues found or Waiting for data), its keyframe interval, frame rate,
+  bitrate, audio and reconnects, and plain-English advice: a keyframe interval
+  that is too long, an unsteady frame rate, bitrate swings, timestamp jumps,
+  frequent reconnects, skipped frames, sound that recordings cannot keep, and
+  a grid decoding a 4K main stream when a substream is available. **Details**
+  adds what to change. It is worked out from the video already arriving: no
+  extra decoding and no extra camera connections.
+  **Optimization suggestions** are listed apart from the problems and never
+  change the verdict: 10–15 fps instead of 25–30 fps on the main stream or
+  substream, H.265 instead of H.264 for a large or fast stream (once you have
+  checked that your computers and browsers can decode it), a lower bitrate cap
+  with VBR for a very large bitrate, and keyframes 1–2 seconds apart instead of
+  more often. Each comes with a rough estimate of the storage (or, on a
+  substream, bandwidth) it would save, and the extra days of recordings a
+  camera with its own size limit would keep. Cameras with privacy masks and USB
+  cameras, whose video NeuroWatch encodes itself, are only told about the frame
+  rate. **Dismiss** hides a suggestion on that camera, for example one kept at
+  30 fps on purpose for license plates; **Restore dismissed** brings them back.
 - **Fixed: the app froze for a moment with many cameras** at startup and
   whenever many cameras connected or disconnected together.
 - **Opening a window holds up the video wall for less time.** Settings builds

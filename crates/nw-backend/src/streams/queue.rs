@@ -33,6 +33,16 @@ pub trait Unit: Clone + Send + 'static {
     fn video_size(&self) -> Option<(u32, u32)> {
         None
     }
+    /// Decode time in nanoseconds (else the presentation time): rises unit
+    /// after unit even with B-frames, for the stream health check.
+    fn decode_time_ns(&self) -> Option<u64> {
+        self.time_ns()
+    }
+    /// The video profile (`main`, `high`, `main-10`, …), for diagnostics;
+    /// read on keyframes only.
+    fn video_profile(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// What a full queue drops.

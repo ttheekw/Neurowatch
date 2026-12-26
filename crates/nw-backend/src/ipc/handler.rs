@@ -412,6 +412,7 @@ impl RpcHandler {
             "config.save" => self.config_save().await,
             "camera.set_positions" => self.camera_set_positions(params).await,
             "stats.get_performance" => self.stats_get_performance().await,
+            "stats.stream_health" => self.stats_stream_health().await,
             "license.status" => self.license_status().await,
             "license.machine_id" => self.license_machine_id().await,
             "license.activate_online" => self.license_activate_online(params).await,
@@ -1759,6 +1760,25 @@ impl RpcHandler {
         Ok(value)
     }
 
+    /// `stats.stream_health`: each camera's stream health check, from what its
+    /// open connections already measured. A request of its own, for the pages
+    /// that show it: `stats.get_performance` is read every few seconds by the
+    /// window and the tray. Worked out off the state lock.
+    async fn stats_stream_health(&self) -> Result<Value, RpcError> {
+        let (hubs, cameras, viewed, record_all) = {
+            let st = self.state.read().await;
+            (
+                Arc::clone(&st.streams),
+                st.config.cameras.clone(),
+                st.viewed_cameras().len(),
+                st.config.recording.local_all_cameras,
+            )
+        };
+        let rows = hubs.diagnostics(&cameras);
+        let health = hubs.health(&cameras, &rows, viewed, record_all);
+        Ok(json!({ "stream_health": health }))
+    }
+
     async fn camera_set_positions(&self, params: &Value) -> Result<Value, RpcError> {
         let entries = params
             .as_array()
@@ -2549,6 +2569,11 @@ mod tests {
         assert_eq!(result["video_acceleration"]["kind"], json!("software"));
         assert_eq!(result["video_acceleration"]["hardware"], json!(false));
         assert_eq!(result["bottleneck"]["severity"], json!("ok"));
+        assert!(
+            result.get("stream_health").is_none(),
+            "asked for apart, not every two seconds: {response}"
+        );
+        assert!(result["stream_connections"].is_array(), "{response}");
         assert!(result.get("motion_decoders").is_none());
         assert!(result.get("motion").is_none());
     }
@@ -2642,9 +2667,14 @@ mod tests {
         )));
         let handler = RpcHandler::new(Arc::clone(&state), test_viewer_manager(), test_aggregator());
         let response = dispatch(&handler, "stats.get_performance", json!({})).await;
+        let checks = dispatch(&handler, "stats.stream_health", json!({})).await;
         state.write().await.stop_all();
         let _ = std::fs::remove_file(&cfg_path);
-        let serialized = response.to_string();
+        let health = &checks["result"]["stream_health"];
+        assert_eq!(health[0]["camera_id"], json!("cam-leak-check"));
+        assert_eq!(health[0]["status"], json!("unknown"));
+        assert_eq!(health[0]["suggestions"], json!([]), "nothing measured yet");
+        let serialized = format!("{response}{checks}");
         for forbidden in ["rtsp://", "example.invalid", "secret", "super"] {
             assert!(
                 !serialized.contains(forbidden),

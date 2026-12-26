@@ -49,6 +49,7 @@ pub fn required_role(method: &str) -> Role {
         "camera.list",
         "camera.codec_all",
         "camera.stream_info_all",
+        "stats.stream_health",
         "camera.set_stream",
         "view.update",
         "view.release",
@@ -293,6 +294,21 @@ pub fn filter_result(session: &Session, method: &str, mut result: Value) -> Resu
             }
             if let Some(map) = result.get_mut("figures").and_then(Value::as_object_mut) {
                 map.retain(|id, _| session.sees(id));
+            }
+        }
+        "stats.get_performance" | "stats.stream_health" => {
+            for key in [
+                "stream_health",
+                "stream_connections",
+                "plugin_stream_consumers",
+            ] {
+                if let Some(rows) = result.get_mut(key).and_then(Value::as_array_mut) {
+                    rows.retain(|row| {
+                        row.get("camera_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| session.sees(id))
+                    });
+                }
             }
         }
         "events.list" | "events.open" => {
@@ -658,6 +674,20 @@ mod tests {
         .unwrap();
         assert_eq!(events["notices"].as_array().unwrap().len(), 2);
         assert!(filter_result(&session, "events.get", json!({"camera_id": "cam-2"})).is_err());
+        // Diagnostics: only their own cameras' connections and health.
+        for (method, key) in [
+            ("stats.get_performance", "stream_connections"),
+            ("stats.get_performance", "plugin_stream_consumers"),
+            ("stats.stream_health", "stream_health"),
+        ] {
+            let mut answer = json!({});
+            answer[key] = json!([{"camera_id": "cam-1"}, {"camera_id": "cam-2"}, {}]);
+            assert_eq!(
+                filter_result(&session, method, answer).unwrap()[key],
+                json!([{"camera_id": "cam-1"}]),
+                "{method} {key}"
+            );
+        }
         let verified =
             |camera: &str| json!({"status": "valid", "manifest": {"camera": {"id": camera}}});
         assert!(filter_result(&session, "export.verify", verified("cam-2")).is_err());

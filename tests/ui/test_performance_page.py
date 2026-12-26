@@ -39,8 +39,13 @@ class _StubClient:
         self._responses = list(responses)
         self.calls: list[tuple[str, dict | None]] = []
         self.restream: dict[str, Any] | None = None
+        self.stream_health: list[dict[str, Any]] | None = None
 
     def call(self, method: str, params: dict | None = None) -> Any:
+        if method == "stats.stream_health":
+            if self.stream_health is None:
+                raise RuntimeError("an older recorder")
+            return {"stream_health": self.stream_health}
         if method == "restream.status":
             if self.restream is None:
                 raise RuntimeError("an older recorder")
@@ -445,6 +450,39 @@ def test_stream_connections_show_roles_rates_and_disconnected_streams(qtbot):
         "1.0 MiB · 25 frames · 3 drops",
     ):
         assert value in text, (value, text)
+
+
+def test_the_stream_health_check_renders_with_and_without_the_field(qtbot):
+    rows = [{"camera_id": "cam-1", "stream": "main", "state": "streaming", "consumers": 1,
+             "roles": {"recording": 1}}]
+    health = [{
+        "camera_id": "cam-1", "status": "advisory",
+        "findings": [{"code": "long_keyframe_interval", "severity": "advisory",
+                      "stream": "main",
+                      "summary": "Keyframe every 5.0 s: live view and clips start slowly.",
+                      "advice": "Set the keyframe interval to 1 to 2 seconds."}],
+        "streams": [{"stream": "main", "state": "streaming", "gop_samples": 12,
+                     "keyframe_interval_s": {"latest": 5, "average": 5, "min": 5, "max": 5}}],
+    }]
+    client = _StubClient(_snapshot(stream_connections=rows))
+    client.stream_health = health
+    page = PerformancePage(ipc_client=client, refresh_interval_ms=0)
+    qtbot.addWidget(page)
+    page.set_camera_names({"cam-1": "Gate"})
+    _wait_render(qtbot, page)
+    text = page.snapshot_text()
+    assert "Tuning advised" in text
+    assert "Keyframe every 5.0 s" in text
+    assert "Keyframe 5.0 s" in text
+
+    older = PerformancePage(ipc_client=_StubClient(_snapshot(stream_connections=rows)),
+                            refresh_interval_ms=0)
+    qtbot.addWidget(older)
+    older.set_camera_names({"cam-1": "Gate"})
+    _wait_render(qtbot, older)
+    text = older.snapshot_text()
+    assert "Gate" in text
+    assert "Tuning advised" not in text and "Waiting for data" not in text
 
 
 def test_h265_on_the_cpu_of_an_arm_board_is_said_with_the_cameras(qtbot):

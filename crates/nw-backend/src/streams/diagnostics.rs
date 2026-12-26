@@ -1,9 +1,9 @@
 //! Bounded, credential-free diagnostics of existing shared camera connections.
-use super::{lock, queue::ConsumerKind, Phase, SourceKey, StreamHubs, VideoFormat};
+use super::{health, lock, queue::ConsumerKind, Hub, Phase, SourceKey, StreamHubs, VideoFormat};
 use nw_core::camera::CameraConfig;
 use nw_core::json::ValueExt;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
@@ -246,33 +246,7 @@ impl StreamHubs {
         let now = Instant::now();
         let mut rows = Vec::new();
         for camera in cameras {
-            let mut sources = vec![(SourceKey::of(camera), "main".to_owned())];
-            if let Some(url) = camera.sub_url.as_ref().filter(|url| !url.is_empty()) {
-                if url == &camera.url {
-                    if let Some(main) = sources.first_mut() {
-                        main.1 = "main+sub".into();
-                    }
-                } else {
-                    let mut sub = camera.clone();
-                    sub.url = url.clone();
-                    sources.push((SourceKey::of(&sub), "sub".into()));
-                }
-            }
-            for (index, stream) in camera.streams.iter().enumerate() {
-                let mut source = camera.clone();
-                source.url = stream.url.clone();
-                let key = SourceKey::of(&source);
-                if !sources.iter().any(|(known, _)| known == &key) {
-                    sources.push((key, format!("other_{}", index + 1)));
-                }
-            }
-            // Include a previous source still lingering after a stream/configuration change.
-            for (key, _) in open.iter().filter(|(key, _)| key.camera_id == camera.id) {
-                if !sources.iter().any(|(known, _)| known == key) {
-                    sources.push((key.clone(), format!("other_{}", sources.len() + 1)));
-                }
-            }
-            for (key, stream) in sources {
+            for (key, stream) in sources(camera, &open) {
                 let mut row = StreamConnection {
                     camera_id: camera.id.clone(),
                     stream,
@@ -335,6 +309,105 @@ impl StreamHubs {
         }
         rows
     }
+
+    /// Each camera's stream health check, from what its open connections
+    /// already measured. `rows` are this moment's [`Self::diagnostics`] (for
+    /// each stream's state, desktop readers and codec); `viewed_cameras` is
+    /// how many cameras the desktop shows (2 or more: a grid); `record_all`:
+    /// every camera records (for retention estimates, from each camera's own
+    /// size limit). Like `diagnostics`, reading opens, subscribes to and
+    /// drains nothing, and reads no file; each hub's lock is held only to
+    /// copy its measurements.
+    pub fn health(
+        &self,
+        cameras: &[CameraConfig],
+        rows: &[StreamConnection],
+        viewed_cameras: usize,
+        record_all: bool,
+    ) -> Vec<health::CameraHealth> {
+        let mut open: HashMap<String, Vec<(SourceKey, Arc<Hub>)>> = HashMap::new();
+        for (key, hub) in lock(&self.hubs).iter() {
+            open.entry(key.camera_id.clone())
+                .or_default()
+                .push((key.clone(), Arc::clone(hub)));
+        }
+        let mut by_camera: HashMap<&str, Vec<&StreamConnection>> = HashMap::new();
+        for row in rows {
+            by_camera.entry(&row.camera_id).or_default().push(row);
+        }
+        let now = Instant::now();
+        let mut report = Vec::with_capacity(cameras.len());
+        for camera in cameras {
+            let open = open.get(&camera.id).map_or(&[][..], Vec::as_slice);
+            let rows = by_camera
+                .get(camera.id.as_str())
+                .map_or(&[][..], Vec::as_slice);
+            let mut streams = Vec::new();
+            for (key, stream) in sources(camera, open) {
+                let Some(row) = rows.iter().find(|row| row.stream == stream) else {
+                    continue;
+                };
+                let mut input = health::StreamInput {
+                    stream,
+                    state: row.state,
+                    desktop_views: row.roles.get(&ConsumerKind::Desktop).copied().unwrap_or(0),
+                    codec: row.codec,
+                    queue_drops: row.queue_drops,
+                    ..health::StreamInput::default()
+                };
+                if let Some((_, hub)) = open.iter().find(|(source, _)| source == &key) {
+                    let core = lock(&hub.core);
+                    input.snapshot = core.health(now);
+                    input.size = core.size();
+                    drop(core);
+                    input.audio = lock(&hub.audio_label).clone();
+                }
+                streams.push(input);
+            }
+            let current = self.current(camera);
+            report.push(health::evaluate(&health::EvalInput {
+                camera_id: camera.id.clone(),
+                reencoded: current.is_masked() || super::local::is_device(camera),
+                viewed_cameras,
+                retention_budget_bytes: health::retention_budget(camera, record_all),
+                streams,
+            }));
+        }
+        report
+    }
+}
+
+/// The sources diagnostics reports for `camera`, with each one's stream
+/// name: `main` (`main+sub` when the sub stream has the same URL), `sub`,
+/// its other streams, then any previous source of the camera still open.
+fn sources(camera: &CameraConfig, open: &[(SourceKey, Arc<Hub>)]) -> Vec<(SourceKey, String)> {
+    let mut sources = vec![(SourceKey::of(camera), "main".to_owned())];
+    if let Some(url) = camera.sub_url.as_ref().filter(|url| !url.is_empty()) {
+        if url == &camera.url {
+            if let Some(main) = sources.first_mut() {
+                main.1 = "main+sub".into();
+            }
+        } else {
+            let mut sub = camera.clone();
+            sub.url = url.clone();
+            sources.push((SourceKey::of(&sub), "sub".into()));
+        }
+    }
+    for (index, stream) in camera.streams.iter().enumerate() {
+        let mut source = camera.clone();
+        source.url = stream.url.clone();
+        let key = SourceKey::of(&source);
+        if !sources.iter().any(|(known, _)| known == &key) {
+            sources.push((key, format!("other_{}", index + 1)));
+        }
+    }
+    // Include a previous source still lingering after a stream/configuration change.
+    for (key, _) in open.iter().filter(|(key, _)| key.camera_id == camera.id) {
+        if !sources.iter().any(|(known, _)| known == key) {
+            sources.push((key.clone(), format!("other_{}", sources.len() + 1)));
+        }
+    }
+    sources
 }
 
 /// Fit the additive stream details inside the existing signed snapshot size limit.
@@ -440,6 +513,61 @@ mod tests {
         }
         assert_eq!(hubs.open_count(), 0);
         assert_eq!(hubs.video_formats(&camera).get("main"), Some(&format));
+    }
+
+    #[test]
+    fn health_reading_never_opens_a_stream_or_exposes_source_details() {
+        let hubs = StreamHubs::default();
+        let mut camera = CameraConfig::new(
+            "private camera name",
+            "rtsp://private-user:private-password@private-host:554/main",
+        );
+        camera.sub_url = Some("rtsp://private-host/sub".into());
+        let rows = hubs.diagnostics(std::slice::from_ref(&camera));
+        let report = hubs.health(std::slice::from_ref(&camera), &rows, 4, true);
+        assert_eq!(hubs.open_count(), 0, "reading opened nothing");
+        assert_eq!(report.len(), 1);
+        let health = &report[0];
+        assert_eq!(health.camera_id, camera.id);
+        assert_eq!(health.status, health::Status::Unknown, "waiting for data");
+        assert!(health.findings.is_empty(), "no false alarms");
+        assert!(
+            health.suggestions.is_empty(),
+            "nothing measured, nothing suggested"
+        );
+        let streams: Vec<_> = health
+            .streams
+            .iter()
+            .map(|s| (s.stream.as_str(), s.state))
+            .collect();
+        assert_eq!(streams, [("main", "disconnected"), ("sub", "disconnected")]);
+        let text = serde_json::to_string(&report).unwrap();
+        for forbidden in ["private", "rtsp", "554", "password", "user"] {
+            assert!(!text.contains(forbidden), "{forbidden}: {text}");
+        }
+    }
+
+    #[test]
+    fn stream_connection_wire_keys_are_unchanged() {
+        let hubs = StreamHubs::default();
+        let camera = CameraConfig::new("test", "rtsp://example.invalid/main");
+        let rows = hubs.diagnostics(&[camera]);
+        let value = serde_json::to_value(&rows[0]).unwrap();
+        let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "buffer_bytes",
+                "buffer_units",
+                "camera_id",
+                "consumers",
+                "queue_drops",
+                "roles",
+                "state",
+                "stream"
+            ]
+        );
     }
 
     #[test]
