@@ -95,6 +95,23 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   address on the recorder's network with its admin password, after you
   confirm, then searches again so you can add it. Dahua-family cameras are
   found only. More brands will be added over time.
+- **A camera whose IP address changed is found again.** When a camera stops
+  answering, NeuroWatch looks for the same camera (its serial number or MAC
+  address) at another address on your network and asks you to confirm the move;
+  every setting and recording stays with the camera. **Find Camera…** looks at
+  once. **Auto-follow IP address changes** in Edit Camera does it without asking
+  (off by default). Two cameras that exchanged addresses are reported in Events.
+- **Test My System: did every camera record?** ≡ menu → **Test My System…**
+  compares each camera's recording schedule with what is on disk, opens its latest
+  recording, and looks at the recording drives, alert delivery and the cameras'
+  clocks. Settings → Recording Proof can send the result every day through
+  your alert channels (off by default).
+- **The recorder's checks in the web portal.** A recorder's Health page shows
+  stream health, picture health and recording gaps to everyone who may see its
+  cameras, and to its managers also Test My System, the days of footage kept and,
+  on the Events page, why an event alerted or did not. Managers can snooze a
+  camera's alerts there. The settings and the camera security check stay in the
+  app. Shown only for a browser paired with the recorder.
 - **Camera security check.** ≡ menu → **Diagnostics** → **Camera security**
   (administrators only) checks each camera for a default, empty or short saved
   password, video or control without encryption, a certificate that changed, a

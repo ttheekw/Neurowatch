@@ -67,6 +67,11 @@
 //!   says ([`crate::cloud::restream_config`]): never where it listens, and
 //!   nothing is opened to the network without a login. Its passwords are
 //!   never sent back;
+//! * the recorder's own checks ([`crate::cloud::recorder_checks`]): stream
+//!   health, picture health and recording gaps are open to viewers; the
+//!   recording proof, "Test My System", the days of footage kept, why an
+//!   event alerted, and snoozing a camera's alerts are for an owner or
+//!   admin. Their settings are not reachable;
 //! * a camera's export watermark choice is changed only by an owner or admin,
 //!   as the device list says; the audit log names that portal user and
 //!   device. The recorder's own watermark setting (`exports`) is not
@@ -89,7 +94,7 @@ use crate::cloud::link::device_trust::{
     PortalActor,
 };
 use crate::cloud::mcp_policy::{self, McpGrant, Refusal};
-use crate::cloud::restream_config;
+use crate::cloud::{recorder_checks, restream_config};
 use crate::ipc::handler::{IpcTransport, RpcHandler};
 use nw_core::json::ValueExt;
 
@@ -435,6 +440,7 @@ impl RemoteConfig {
         if method == "camera.snapshot"
             || method == "talk.probe"
             || method == "events.bookmark"
+            || recorder_checks::handles(method)
             || method.starts_with("ptz.")
         {
             let named = params
@@ -708,6 +714,17 @@ impl RemoteConfig {
                 let (request, caller) = official_request(m, params, actor)?;
                 self.call_as(m, Value::Object(request), &caller).await
             }
+            // The recorder's own checks ([`recorder_checks`]).
+            "stats.stream_health" | "playback.get_coverage" | "picture_health.status" => {
+                self.recorder_check(method, params, actor).await
+            }
+            "recording.proof.last_report" | "recording.proof.start" | "recording.proof.status" => {
+                self.recorder_check(method, params, actor).await
+            }
+            "storage.retention_forecast" => self.recorder_check(method, params, actor).await,
+            "alerts.explain" | "alerts.snooze" | "alerts.unsnooze" => {
+                self.recorder_check(method, params, actor).await
+            }
             "restream.get" | "restream.update" => self.restream(method, params, actor).await,
             "restream.add_stream" | "restream.update_stream" | "restream.remove_stream" => {
                 self.restream(method, params, actor).await
@@ -793,6 +810,25 @@ impl RemoteConfig {
             restream_config::request(method, params, &state.config.restream)?
         };
         self.call(method, Value::Object(request), actor).await
+    }
+
+    /// One of the recorder's own checks ([`recorder_checks`]).
+    async fn recorder_check(
+        &self,
+        method: &str,
+        params: &Map<String, Value>,
+        actor: &PortalActor,
+    ) -> Outcome {
+        if recorder_checks::MANAGER_METHODS.contains(&method) && !is_manager(actor) {
+            return Err(ROLE_NOT_ALLOWED.to_owned());
+        }
+        let request = recorder_checks::request(method, params)?;
+        let answer = self.call(method, Value::Object(request), actor).await?;
+        if method == "alerts.explain" {
+            self.check_shown(answer.at("camera_id").as_str()).await?;
+        }
+        let hidden = self.hidden_cameras().await;
+        Ok(recorder_checks::answer(method, params, &answer, &hidden))
     }
 
     /// [`Self::call`], named `caller` in the audit log.
@@ -2151,6 +2187,72 @@ mod tests {
             assert!(!answers.contains(secret) && !logged.contains(secret));
         }
         assert!(logged.contains(&format!("portal:{PORTAL_USER_ID}")));
+    }
+
+    /// Viewers read the per-camera checks; the rest, and every change, is an
+    /// owner's or admin's, audited as that portal user. Settings stay out of
+    /// reach, and so does the camera security check.
+    #[tokio::test]
+    async fn the_recorders_checks_follow_roles_and_change_only_snoozes() {
+        let (remote, state, path) = remote("checks");
+        with_cameras(&state, &["cam-1"]).await;
+        let camera = json!({"camera_id": "cam-1", "start_ms": 0, "end_ms": 60_000,
+            "event_id": 1, "duration_sec": 3600});
+        let viewer = actor(DeviceRole::Viewer);
+        for method in recorder_checks::VIEWER_METHODS {
+            let read = remote.execute_from_portal(method, &camera, &viewer).await;
+            assert!(read.is_ok(), "{method}: {read:?}");
+        }
+        for method in recorder_checks::MANAGER_METHODS {
+            for by in [&viewer, &recovery_key()] {
+                assert_eq!(
+                    remote.execute_from_portal(method, &camera, by).await.err(),
+                    Some(ROLE_NOT_ALLOWED.to_owned()),
+                    "{method}"
+                );
+                // Even past the role map.
+                assert!(
+                    remote.execute(method, &camera, by).await.is_err(),
+                    "{method}"
+                );
+            }
+        }
+        for method in [
+            "recording.proof.config.set",
+            "recording.proof.send_digest",
+            "picture_health.configure",
+            "picture_health.set_reference",
+            "camera.security",
+        ] {
+            assert_eq!(
+                remote
+                    .execute_from_portal(method, &camera, &owner())
+                    .await
+                    .err(),
+                Some(NOT_FROM_PORTAL.to_owned()),
+                "{method}"
+            );
+        }
+        let health = remote.as_owner("stats.stream_health", &json!({})).await;
+        let forecast = remote
+            .as_owner("storage.retention_forecast", &json!({}))
+            .await;
+        let report = remote
+            .as_owner("recording.proof.last_report", &json!({}))
+            .await;
+        let snoozed = remote.as_owner("alerts.snooze", &camera).await;
+        let logged = format!("{:?}", audit_entries(&state).await);
+        let woken = remote.as_owner("alerts.unsnooze", &camera).await;
+        done(&state, &path).await;
+        assert_eq!(health.unwrap()["cameras"][0]["camera_id"], "cam-1");
+        assert_eq!(forecast.unwrap()["available"], false);
+        assert_eq!(report.unwrap()["report"], Value::Null);
+        assert!(snoozed.unwrap()["snoozes"]["cam-1"]["until_ms"].is_i64());
+        assert!(
+            logged.contains(&format!("portal:{PORTAL_USER_ID}")),
+            "{logged}"
+        );
+        assert_eq!(woken.unwrap()["snoozes"], json!({}));
     }
 
     /// The handler checks the role map itself, first: a role the map does

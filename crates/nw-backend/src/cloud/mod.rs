@@ -21,6 +21,7 @@ pub mod mcp_policy;
 pub mod media_publish;
 pub mod playback_publish;
 pub mod previews;
+pub mod recorder_checks;
 pub mod remote_config;
 pub mod restream_config;
 pub mod services;
