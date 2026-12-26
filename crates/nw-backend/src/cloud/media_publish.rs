@@ -329,14 +329,7 @@ impl EncodedSubmitter {
             return SubmitOutcome::DroppedQueueFull;
         }
         let size = unit.payload.len();
-        let (max_units, max_bytes) = if self.steady.load(Ordering::Relaxed) {
-            (ENCODED_QUEUE_UNITS, ENCODED_QUEUE_BYTES)
-        } else {
-            (ENCODED_START_UNITS, ENCODED_START_BYTES)
-        };
-        if self.queued_units.load(Ordering::Relaxed) >= max_units
-            || self.queued_bytes.load(Ordering::Relaxed) + size > max_bytes
-        {
+        if self.full_for(size) {
             return self.drop_until_keyframe();
         }
         let timestamp_us = unit.timestamp_us;
@@ -359,6 +352,26 @@ impl EncodedSubmitter {
                 }
             }
         }
+    }
+
+    /// Whether the queue has no room for `size` more bytes now.
+    fn full_for(&self, size: usize) -> bool {
+        let (max_units, max_bytes) = if self.steady.load(Ordering::Relaxed) {
+            (ENCODED_QUEUE_UNITS, ENCODED_QUEUE_BYTES)
+        } else {
+            (ENCODED_START_UNITS, ENCODED_START_BYTES)
+        };
+        self.queued_units.load(Ordering::Relaxed) >= max_units
+            || self.queued_bytes.load(Ordering::Relaxed) + size > max_bytes
+    }
+
+    /// Whether [`Self::submit`] would drop `unit` only because the queue is
+    /// full now. A recording can wait for room; a camera cannot. False when
+    /// waiting changes nothing: the viewer is gone, or a keyframe is due.
+    pub fn must_wait(&self, unit: &EncodedAccessUnit) -> bool {
+        !self.sender.is_closed()
+            && (unit.keyframe || !self.awaiting_keyframe.load(Ordering::Relaxed))
+            && self.full_for(unit.payload.len())
     }
 
     /// Resume at the next keyframe, e.g. after the camera connection was rebuilt.

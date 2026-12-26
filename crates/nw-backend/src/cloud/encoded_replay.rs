@@ -8,6 +8,8 @@
 //! - **Seek**: the file is entered at the keyframe before the asked moment;
 //!   pictures before the moment are sent quickly ([`CATCH_UP_SPEED`]) so the
 //!   browser arrives there, and paced playback starts at the moment itself.
+//!   A queue filled meanwhile is waited for ([`ROOM_TIMEOUT`]), never dropped
+//!   from at once: the pictures up to the next keyframe would go with it.
 //! - **Speed**: units are paced at `speed × real time`; a change re-anchors
 //!   the clock at the current unit. **Pause** stops pulling, which holds the
 //!   file where it is; a replay opened (or sought) while paused still sends
@@ -45,6 +47,12 @@ const CATCH_UP_STAMP_US: i64 = 1_000;
 const SLICE: Duration = Duration::from_millis(20);
 /// Longest wait for a file to start delivering.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest wait for a full queue to take the next picture. A viewer joining is
+/// sent its start again, which holds the queue up for a moment while a catch-up
+/// fills it; a slow uplink holds it longer, and then skips to a keyframe.
+const ROOM_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often a full queue is looked at again.
+const ROOM_POLL: Duration = Duration::from_millis(5);
 const DEMUX: &str = "replay_demux";
 /// The speed at which sound is played.
 const AUDIO_SPEED_PERCENT: u32 = 100;
@@ -423,6 +431,18 @@ fn play(
             }
             std::thread::sleep(SLICE.min(due.saturating_duration_since(Instant::now())));
         }
+        // A full queue loses every picture up to the next keyframe: wait for
+        // room, and pace what follows from when there was some.
+        if units.must_wait(&unit) {
+            let until = Instant::now() + ROOM_TIMEOUT;
+            while units.must_wait(&unit) && Instant::now() < until {
+                if controls.stop.load(Ordering::Relaxed) {
+                    return Outcome::Stopped;
+                }
+                std::thread::sleep(ROOM_POLL);
+            }
+            anchor = Some((Instant::now(), pts, speed));
+        }
         let now_us = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_micros() as i64);
@@ -467,12 +487,17 @@ mod tests {
     /// Write a recording like the recorder does: an H.264 Matroska file, here
     /// from a test encoder, `seconds` long at 25 fps with a keyframe a second.
     fn recording(seconds: u32) -> String {
+        recording_with_keyframes(seconds, 25)
+    }
+
+    /// [`recording`] with a keyframe every `every` pictures.
+    fn recording_with_keyframes(seconds: u32, every: u32) -> String {
         gstreamer::init().unwrap();
         let path =
             std::env::temp_dir().join(format!("nw-replay-{}.mkv", uuid::Uuid::new_v4().simple()));
         let pipeline = builder::build(&format!(
             "videotestsrc num-buffers={} ! video/x-raw,format=I420,width=160,height=120,framerate=25/1 ! \
-             x264enc key-int-max=25 bframes=0 ! h264parse ! matroskamux ! filesink location=\"{}\"",
+             x264enc key-int-max={every} bframes=0 ! h264parse ! matroskamux ! filesink location=\"{}\"",
             seconds * 25,
             path.display()
         ))
@@ -652,6 +677,72 @@ mod tests {
         let catch_up = got[14].0 - got[0].0;
         assert!(catch_up < Duration::from_millis(150), "{catch_up:?}");
         std::fs::remove_file(file).unwrap();
+    }
+
+    /// A clip starting long after its keyframe: the browser's start is sent
+    /// again meanwhile, so nothing reads the queue while it fills. Dropping
+    /// would lose every picture up to the next keyframe, seconds later.
+    #[tokio::test]
+    async fn a_long_catch_up_waits_for_a_busy_viewer_and_loses_no_picture() {
+        let path = recording_with_keyframes(12, 300);
+        let (submitter, feed) = encoded_channel();
+        let submitter = Arc::new(submitter);
+        let replay = EncodedReplay::spawn(
+            vec![segment(&path, 1_000_000)],
+            8_000,
+            100,
+            true,
+            Arc::clone(&submitter),
+        );
+        let mut got = receive(&feed, Duration::from_millis(300)).await;
+        assert!(
+            feed.steady() && got.len() < 150,
+            "catching up: {}",
+            got.len()
+        );
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        got.extend(receive(&feed, Duration::from_millis(1_000)).await);
+        replay.stop();
+        assert_eq!(submitter.dropped(), 0);
+        assert!(got.len() > 205, "past the moment asked for: {}", got.len());
+        let times: Vec<i64> = got.iter().filter_map(|(_, unit)| unit.pts_us).collect();
+        assert!(
+            times.windows(2).all(|pair| pair[1] - pair[0] < 60_000),
+            "every picture in turn"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Waiting for a viewer that takes nothing neither holds a stop up nor
+    /// lasts: past [`ROOM_TIMEOUT`] it skips to the next keyframe.
+    #[tokio::test]
+    async fn a_replay_waiting_for_room_still_stops_and_does_not_wait_for_ever() {
+        let path = recording_with_keyframes(12, 300);
+        for (wait, dropping) in [
+            (Duration::from_millis(800), false),
+            (ROOM_TIMEOUT + Duration::from_millis(800), true),
+        ] {
+            let (submitter, feed) = encoded_channel();
+            let submitter = Arc::new(submitter);
+            let replay = EncodedReplay::spawn(
+                vec![segment(&path, 1_000_000)],
+                11_000,
+                100,
+                true,
+                Arc::clone(&submitter),
+            );
+            receive(&feed, Duration::from_millis(300)).await;
+            assert!(feed.steady());
+            tokio::time::sleep(wait).await;
+            assert_eq!(submitter.dropped() > 0, dropping, "after {wait:?}");
+            replay.stop();
+            let asked = Instant::now();
+            while Arc::strong_count(&submitter) > 1 {
+                assert!(asked.elapsed() < Duration::from_millis(500), "stopped");
+                tokio::time::sleep(SLICE).await;
+            }
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]
