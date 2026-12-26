@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -67,6 +68,11 @@ from neurowatch.models.recording_failover import (
     FailoverStatus,
     failover_path,
     supports_failover,
+)
+from neurowatch.models.retention_forecast import (
+    RetentionForecast,
+    RetentionTarget,
+    parse_target_days,
 )
 from neurowatch.models.storage import extra_drives, same_folder, supports_drives
 from neurowatch.models.video_decoder import (
@@ -189,6 +195,31 @@ class _DecoderStatusWorker(Worker):
         except Exception as exc:
             self.done.emit(exc)
 
+
+class _RetentionForecastWorker(Worker):
+    """Reads the recorder's cached retention forecast
+    (``storage.retention_forecast``) off the UI thread."""
+
+    done = Signal(object)  # RetentionForecast, or Exception
+
+    def __init__(self, endpoint: str) -> None:
+        super().__init__()
+        self._endpoint = endpoint
+
+    def run(self) -> None:
+        try:
+            result = SyncIpcClient(endpoint=self._endpoint).call("storage.retention_forecast", {})
+            self.done.emit(RetentionForecast.from_json(result))
+        except Exception as exc:
+            self.done.emit(exc)
+
+
+#: The retention forecast is read again this often while its page is shown
+#: (the recorder measures it twice an hour; reading is cheap).
+FORECAST_REFRESH_MS = 60_000
+#: With more cameras than this, each camera's row waits for a click, and rows
+#: are added this many at a time, so the video wall behind never stops.
+FORECAST_ROWS = 16
 
 #: The tabs, in order: key → title (``SettingsDialog(tab=key)`` opens one).
 #: The most days exported clips can be kept (the recorder's limit).
@@ -317,6 +348,7 @@ class SettingsDialog(QDialog):
         self._decoder_worker: _DecoderStatusWorker | None = None
         self._picture_worker: picture_health_panel._PictureHealthWorker | None = None
         self._picture_loaded: PictureCheckSettings | None = None
+        self._forecast_worker: _RetentionForecastWorker | None = None
         self._chosen_drive: Drive | None = None
         self._has_failover_setting = supports_failover(self._config)
         self._failover_worker: _FailoverStatusWorker | None = None
@@ -368,6 +400,10 @@ class SettingsDialog(QDialog):
             ("wall", self._build_wall_drawings),
             ("wall", self._build_decoder),
             ("recording", self._build_storage),
+            (
+                "recording",
+                lambda: self._build_retention(self._config.get("recording", {})),
+            ),
             ("recording", self._build_exports),
             ("recording", self._build_event_pictures),
             ("recording", self._build_audit),
@@ -407,6 +443,12 @@ class SettingsDialog(QDialog):
         self._read_failover_status()
         self._read_decoder_status()
         self._read_picture_checks()
+        self._read_retention_forecast()
+        self._forecast_timer = QTimer(self)
+        self._forecast_timer.setInterval(FORECAST_REFRESH_MS)
+        self._forecast_timer.timeout.connect(self._refresh_retention_forecast)
+        if self._endpoint is not None:
+            self._forecast_timer.start()
 
     # -- building, a card at a time ------------------------------------------
     #
@@ -1037,6 +1079,11 @@ class SettingsDialog(QDialog):
             self._update_timezone_note()
             self._timezone.setFocus()
             return
+        bad = self._invalid_target()
+        if bad is not None:
+            self._nav.setCurrentRow(list(TABS).index("recording"))
+            bad.setFocus()
+            return
         self._save_picture_checks()
         super().accept()
 
@@ -1401,6 +1448,255 @@ class SettingsDialog(QDialog):
 
         self._cloud_panel = CloudLinkPanel(endpoint=self._endpoint)
         self._pages["cloud"].insertWidget(1, self._cloud_panel)  # under the page's title
+
+    # ------------------------------------------------------------------
+    # Retention forecast
+    # ------------------------------------------------------------------
+
+    def _build_retention(self, rec_cfg: dict) -> QFrame:
+        """Recording → Retention: the days of footage kept, and kept at the
+        current rate (``storage.retention_forecast``, read in a worker and
+        again every minute while the page is shown), with optional targets
+        for the whole recorder and each camera. A recorder that cannot answer
+        leaves the rest of the page as it is."""
+        self._has_retention_setting = "retention_target" in rec_cfg
+        self._retention_target = RetentionTarget.from_json(rec_cfg.get("retention_target"))
+        self._camera_target_edits: dict[str, QLineEdit] = {}
+        self._camera_row_labels: dict[str, list[QLabel]] = {}
+        self._forecast: RetentionForecast | None = None
+        card, form = self._card(
+            "Retention",
+            "How many days of footage are kept, and how many will be at the current rate.",
+        )
+        self._retention_card = card
+        self._forecast_summary = QLabel(
+            "Measuring… the forecast is ready a minute or two after the recorder starts."
+            if self._endpoint is not None
+            else "The retention forecast needs a running recorder."
+        )
+        self._forecast_summary.setObjectName("retentionSummary")
+        self._forecast_summary.setWordWrap(True)
+        set_label_role(self._forecast_summary, "emphasis")
+        form.addRow(self._forecast_summary)
+        self._forecast_detail = QLabel()
+        self._forecast_detail.setObjectName("retentionDetail")
+        self._forecast_detail.setWordWrap(True)
+        set_label_role(self._forecast_detail, "hint")
+        self._forecast_detail.setVisible(False)
+        form.addRow(self._forecast_detail)
+        self._forecast_warning = QLabel()
+        self._forecast_warning.setObjectName("retentionWarning")
+        self._forecast_warning.setWordWrap(True)
+        set_status_tone(self._forecast_warning, "warning")
+        self._forecast_warning.setVisible(False)
+        form.addRow(self._forecast_warning)
+        self._forecast_causes = QLabel()
+        self._forecast_causes.setObjectName("retentionCauses")
+        self._forecast_causes.setWordWrap(True)
+        self._forecast_causes.setVisible(False)
+        form.addRow(self._forecast_causes)
+
+        target_row = QWidget()
+        target_layout = QHBoxLayout(target_row)
+        target_layout.setContentsMargins(0, 0, 0, 0)
+        target_layout.setSpacing(6)
+        self._target_days = QLineEdit(
+            str(self._retention_target.days) if self._retention_target.days else ""
+        )
+        self._target_days.setObjectName("retentionTarget")
+        self._target_days.setPlaceholderText("No target")
+        self._target_days.setAccessibleName("Retention target in days")
+        self._target_days.setToolTip(
+            "Warn when the recorder keeps, or will keep at the current rate, fewer days of"
+            " footage than this. Leave empty for no target. Cleanup does not change."
+        )
+        self._target_days.setMaximumWidth(120)
+        self._target_days.textChanged.connect(self._check_targets)
+        target_layout.addWidget(self._target_days)
+        target_layout.addWidget(QLabel("days"))
+        target_layout.addStretch(1)
+        form.addRow("Keep at least:", target_row)
+        self._target_error = QLabel()
+        self._target_error.setObjectName("retentionTargetError")
+        self._target_error.setWordWrap(True)
+        set_status_tone(self._target_error, "error")
+        self._target_error.setVisible(False)
+        form.addRow("", self._target_error)
+        target_row.setEnabled(self._has_retention_setting)
+
+        self._camera_forecasts = QWidget()
+        self._camera_forecasts.setObjectName("retentionCameras")
+        grid = QGridLayout(self._camera_forecasts)
+        grid.setContentsMargins(0, 4, 0, 0)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(6)
+        for column, title in enumerate(
+            ("Camera", "Footage kept", "Per day", "Share", "At this rate", "Target (days)")
+        ):
+            header = QLabel(title)
+            set_label_role(header, "sectionLabel")
+            grid.addWidget(header, 0, column)
+        self._camera_grid = grid
+        self._camera_forecasts.setVisible(False)
+        self._each_camera = QPushButton("Show Each Camera")
+        self._each_camera.setObjectName("retentionEachCamera")
+        set_button_variant(self._each_camera, "secondary")
+        self._each_camera.setAutoDefault(False)
+        self._each_camera.clicked.connect(self._show_each_camera)
+        self._each_camera.setVisible(False)
+        self._each_camera_shown = False
+        form.addRow(self._each_camera)
+        form.addRow(self._camera_forecasts)
+        card.setVisible(self._endpoint is not None or self._has_retention_setting)
+        return card
+
+    def _read_retention_forecast(self) -> None:
+        if self._endpoint is None or self._forecast_worker is not None:
+            return
+        worker = _RetentionForecastWorker(self._endpoint)
+        worker.done.connect(self._on_retention_forecast)
+        worker.finished.connect(worker.deleteLater)
+        self._forecast_worker = worker
+        worker.start()
+
+    def _refresh_retention_forecast(self) -> None:
+        """The timer: read again only while the Recording page is shown."""
+        if self.isVisible() and self.current_page() == "recording":
+            self._read_retention_forecast()
+
+    def _on_retention_forecast(self, result: object) -> None:
+        if self._hold(lambda: self._on_retention_forecast(result)):
+            return
+        self._forecast_worker = None
+        if not isinstance(result, RetentionForecast):
+            # A recorder without the forecast, or one not answering: keep
+            # what is shown (an older recorder without targets hides it).
+            if self._forecast is None:
+                if not self._has_retention_setting:
+                    self._retention_card.setVisible(False)
+                    self._forecast_timer.stop()
+                else:
+                    self._forecast_summary.setText("The retention forecast is not available.")
+            return
+        self._forecast = result
+        self._show_forecast(result)
+
+    def _show_forecast(self, forecast: RetentionForecast) -> None:
+        if not forecast.available:
+            self._forecast_summary.setText(forecast.message)
+            self._forecast_detail.setVisible(False)
+            self._forecast_warning.setVisible(False)
+            self._forecast_causes.setVisible(False)
+            return
+        self._forecast_summary.setText(forecast.summary)
+        detail = " ".join(part for part in (forecast.detail_text(), *forecast.notes) if part)
+        self._forecast_detail.setText(detail)
+        self._forecast_detail.setVisible(bool(detail))
+        warnings = list(forecast.warnings)
+        self._forecast_warning.setText("\n".join(warnings))
+        self._forecast_warning.setVisible(bool(warnings))
+        causes = forecast.causes
+        self._forecast_causes.setText("Why: " + " ".join(causes) if causes else "")
+        self._forecast_causes.setVisible(bool(causes))
+        self._fill_camera_forecasts(forecast)
+
+    def _fill_camera_forecasts(self, forecast: RetentionForecast) -> None:
+        """One row per camera; target fields keep what was typed."""
+        grid = self._camera_grid
+        many = len(forecast.cameras) > FORECAST_ROWS and not self._each_camera_shown
+        self._each_camera.setText(f"Show Each of {len(forecast.cameras)} Cameras")
+        self._each_camera.setVisible(many)
+        if many:
+            return
+        added = 0
+        for camera in forecast.cameras:
+            labels = self._camera_row_labels.get(camera.id)
+            if labels is None:
+                if added == FORECAST_ROWS:
+                    # The rest after the wall was drawn again.
+                    QTimer.singleShot(0, self, self._more_camera_rows)
+                    break
+                added += 1
+                row = len(self._camera_row_labels) + 1
+                labels = [QLabel() for _ in range(5)]
+                for column, label in enumerate(labels):
+                    grid.addWidget(label, row, column)
+                edit = QLineEdit()
+                saved = self._retention_target.cameras.get(camera.id)
+                edit.setText(str(saved) if saved else "")
+                edit.setPlaceholderText("None")
+                edit.setMaximumWidth(90)
+                edit.setAccessibleName(f"Retention target for {camera.name} in days")
+                edit.setEnabled(self._has_retention_setting)
+                edit.textChanged.connect(self._check_targets)
+                grid.addWidget(edit, row, 5)
+                self._camera_row_labels[camera.id] = labels
+                self._camera_target_edits[camera.id] = edit
+            name, kept, rate, share, projected = labels
+            name.setText(camera.name)
+            kept.setText(camera.kept_text())
+            rate.setText(camera.rate_text())
+            share.setText(f"{camera.share_percent:.0f}%")
+            projected.setText(camera.projected_text())
+            if camera.warning:
+                projected.setToolTip(camera.warning)
+                set_status_tone(projected, "warning")
+            else:
+                projected.setToolTip("")
+                set_status_tone(projected, "muted")
+        self._camera_forecasts.setVisible(bool(self._camera_row_labels))
+
+    def _show_each_camera(self) -> None:
+        self._each_camera_shown = True
+        self._more_camera_rows()
+
+    def _more_camera_rows(self) -> None:
+        if self._forecast is not None and self._forecast.available:
+            self._fill_camera_forecasts(self._forecast)
+
+    def _target_fields(self) -> list[tuple[str | None, QLineEdit]]:
+        """Every target field: the recorder's (``None``) and each camera's."""
+        fields: list[tuple[str | None, QLineEdit]] = [(None, self._target_days)]
+        fields.extend(self._camera_target_edits.items())
+        return fields
+
+    def _invalid_target(self) -> QLineEdit | None:
+        """The first target field that is not a valid target, after showing why."""
+        if not self._has_retention_setting:
+            return None
+        for _, edit in self._target_fields():
+            try:
+                parse_target_days(edit.text())
+            except ValueError as error:
+                self._target_error.setText(str(error))
+                self._target_error.setVisible(True)
+                return edit
+        self._target_error.setVisible(False)
+        return None
+
+    def _check_targets(self) -> None:
+        self._invalid_target()
+
+    def retention_target(self) -> RetentionTarget | None:
+        """The targets as edited (unchanged fields keep their saved value);
+        None for a recorder without the setting."""
+        if not self._has_retention_setting:
+            return None
+        try:
+            days = parse_target_days(self._target_days.text())
+        except ValueError:
+            days = self._retention_target.days
+        cameras = dict(self._retention_target.cameras)
+        for camera_id, edit in self._camera_target_edits.items():
+            try:
+                value = parse_target_days(edit.text())
+            except ValueError:
+                continue
+            if value is None:
+                cameras.pop(camera_id, None)
+            else:
+                cameras[camera_id] = value
+        return RetentionTarget(days=days, cameras=cameras)
 
     # ------------------------------------------------------------------
     # Archive
@@ -2028,6 +2324,7 @@ class SettingsDialog(QDialog):
                 | _ArchiveStatusWorker
                 | _UseLocationWorker
                 | _DecoderStatusWorker
+                | _RetentionForecastWorker
                 | None,
                 object,
             ],
@@ -2037,7 +2334,11 @@ class SettingsDialog(QDialog):
             (self._archive_worker, self._on_archive_status),
             (self._use_worker, self._on_location_used),
             (self._decoder_worker, self._on_decoder_status),
+            (self._forecast_worker, self._on_retention_forecast),
         )
+        timer = getattr(self, "_forecast_timer", None)
+        if timer is not None:
+            timer.stop()
         for worker, slot in workers:
             if worker is None:
                 continue
@@ -2052,6 +2353,7 @@ class SettingsDialog(QDialog):
         self._archive_worker = None
         self._use_worker = None
         self._decoder_worker = None
+        self._forecast_worker = None
 
     def done(self, result: int) -> None:
         self._build_timer.stop()
@@ -2117,6 +2419,9 @@ class SettingsDialog(QDialog):
             ]
         if self._has_failover_setting:
             cfg["recording"]["failover_path"] = self._failover_path.text().strip()
+        target = self.retention_target()
+        if target is not None:
+            cfg["recording"]["retention_target"] = target.to_json()
         cfg.setdefault("debug", {})
         cfg["debug"]["gst_log"] = self._gst_log.currentText()
         cfg["debug"]["extended"] = self._extended_debug.isChecked()

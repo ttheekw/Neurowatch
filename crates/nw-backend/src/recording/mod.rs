@@ -14,6 +14,7 @@ pub mod progress;
 pub mod proof;
 pub mod quota;
 pub mod retention;
+pub mod retention_forecast;
 pub mod segment_tracker;
 pub mod supervisor;
 pub mod watchdog;

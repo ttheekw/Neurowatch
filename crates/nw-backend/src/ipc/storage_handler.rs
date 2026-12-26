@@ -12,6 +12,9 @@
 //! itself only), `storage.remove` stops recording to one (its recordings
 //! stay where they are). `storage.list` reports every drive in use with its
 //! state and the cameras writing there (`pool`).
+//!
+//! `storage.retention_forecast` reads the retention forecast the background
+//! task keeps (how many days are kept and will be, and why).
 
 use std::sync::Arc;
 
@@ -39,8 +42,23 @@ impl StorageHandler {
             "storage.add" => self.add(params).await,
             "storage.add_folder" => self.add_folder(params).await,
             "storage.remove" => self.remove(params).await,
+            "storage.retention_forecast" => Ok(self.retention_forecast().await),
             _ => Err(RpcError::method_not_found()),
         }
+    }
+
+    /// The cached retention forecast (`recording::retention_forecast`) with
+    /// the current targets applied. Never measures anything: before the
+    /// first background measurement it says the forecast is not available.
+    async fn retention_forecast(&self) -> Value {
+        let (cache, targets) = {
+            let st = self.state.read().await;
+            (
+                Arc::clone(&st.retention_forecast),
+                st.config.recording.retention_target.targets(),
+            )
+        };
+        crate::recording::retention_forecast::snapshot_json(cache.get().as_deref(), &targets)
     }
 
     /// Mounted drives, the current recording location and the folder a

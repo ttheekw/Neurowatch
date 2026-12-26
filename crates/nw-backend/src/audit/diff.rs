@@ -302,7 +302,7 @@ fn cameras(caller: &Caller, before: &Value, after: &Value, out: &mut Vec<NewEntr
 /// defaults (`skip_serializing_if`), by JSON pointer, with those defaults.
 /// A parent comes before the sections inside it. A section added to the
 /// configuration with `skip_serializing_if` belongs here too.
-fn omitted_sections() -> [(&'static str, Value); 8] {
+fn omitted_sections() -> [(&'static str, Value); 9] {
     fn default_of<T: Default + serde::Serialize>() -> Value {
         serde_json::to_value(T::default()).unwrap_or_default()
     }
@@ -315,6 +315,10 @@ fn omitted_sections() -> [(&'static str, Value); 8] {
         (
             "/recording/archive",
             default_of::<crate::config::ArchiveConfig>(),
+        ),
+        (
+            "/recording/retention_target",
+            default_of::<crate::config::RetentionTargetConfig>(),
         ),
         ("/alerts", default_of::<crate::alerts::AlertsConfig>()),
         ("/mqtt", default_of::<crate::mqtt::MqttConfig>()),

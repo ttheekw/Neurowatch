@@ -347,6 +347,13 @@ async fn run() -> anyhow::Result<()> {
             shutdown_tx.subscribe(),
         ));
     }
+    // How many days of footage are kept and will be (read only, low
+    // priority, twice an hour; `storage.retention_forecast`).
+    tokio::spawn(crate::recording::retention_forecast::run(
+        Arc::clone(&state),
+        Some(crate::logging::state_dir().join(crate::recording::retention_forecast::FILE_NAME)),
+        shutdown_tx.subscribe(),
+    ));
     // Older recordings move to the archive tier, when one is configured.
     tokio::spawn(crate::recording::archive::run(
         Arc::clone(&state),
