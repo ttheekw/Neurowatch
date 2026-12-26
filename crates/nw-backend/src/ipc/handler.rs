@@ -395,7 +395,9 @@ impl RpcHandler {
             "config.save" => self.config_save().await,
             "camera.set_positions" => self.camera_set_positions(params).await,
             "stats.get_performance" => self.stats_get_performance().await,
-            m if m.starts_with("camera.discovery.") => self.discovery_dispatch(m, params).await,
+            m if m.starts_with("camera.discovery.") => {
+                self.discovery_dispatch(m, params, caller).await
+            }
             m if m.starts_with("ptz.") => {
                 async {
                     let id = params
@@ -1591,9 +1593,28 @@ impl RpcHandler {
 /// `_portal: true` marks a request from the web portal (set by
 /// `remote_config`): searches stay inside private networks and stream URLs
 /// are left out of answers.
+///
+/// `camera.discovery.ip_fix*` (changing a wrong-subnet camera's address)
+/// is for this recorder's own desktop only: never the web portal (which
+/// does not forward it either), an assistant or another computer. Like every
+/// unlisted method it needs an administrator when sign-in is on
+/// (`accounts::access`).
 impl RpcHandler {
-    async fn discovery_dispatch(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
+    async fn discovery_dispatch(
+        &self,
+        method: &str,
+        params: &Value,
+        caller: &Caller,
+    ) -> Result<Value, RpcError> {
         let from_portal = params.at("_portal").as_bool().unwrap_or(false);
+        if method.starts_with("camera.discovery.ip_fix") && !local_desktop(caller, from_portal) {
+            tracing::info!(method = %method, source = %caller.source, "Refused: camera address change from outside this recorder's desktop");
+            return Err(RpcError {
+                code: NOT_ALLOWED as i32,
+                message: discovery::ip_fix::LOCAL_ONLY.into(),
+                data: None,
+            });
+        }
         let text = |key: &str| {
             params[key]
                 .as_str()
@@ -1719,6 +1740,62 @@ impl RpcHandler {
                     .map_err(failed)?;
                 Ok(json!({ "cancelled": true }))
             }
+            "camera.discovery.ip_fix_plan" => {
+                let cameras = self.state.read().await.config.cameras.clone();
+                let plan = self
+                    .discovery
+                    .ip_fix_plan(required("candidate_id")?, &cameras)
+                    .map_err(failed)?;
+                to_value(&plan)
+            }
+            "camera.discovery.ip_fix" => {
+                let address = |key: &str| -> Result<Option<std::net::Ipv4Addr>, RpcError> {
+                    text(key)
+                        .map(|a| {
+                            a.parse().map_err(|_| {
+                                RpcError::invalid_params(format!("'{key}' is not an IPv4 address"))
+                            })
+                        })
+                        .transpose()
+                };
+                let mode = match text("mode").unwrap_or("static") {
+                    "static" => nw_core::camera_discovery::IpFixMode::Static,
+                    "dhcp" => nw_core::camera_discovery::IpFixMode::Dhcp,
+                    _ => return Err(RpcError::invalid_params("mode must be static or dhcp")),
+                };
+                let request = discovery::ip_fix::IpFixRequest {
+                    candidate_id: required("candidate_id")?.to_owned(),
+                    confirm_mac: required("confirm_mac")?.to_owned(),
+                    mode,
+                    address: address("address")?,
+                    subnet_mask: address("subnet_mask")?,
+                    gateway: address("gateway")?,
+                    credentials: discovery::onvif::Credentials {
+                        username: text("username").unwrap_or("admin").to_owned(),
+                        password: decode_password(params.at("password_b64").as_str()),
+                        allow_password_text: false,
+                    },
+                };
+                let cameras = self.state.read().await.config.cameras.clone();
+                let status = self
+                    .discovery
+                    .ip_fix_start(request, &cameras)
+                    .map_err(failed)?;
+                to_value(&status)
+            }
+            "camera.discovery.ip_fix_status" => {
+                let status = self
+                    .discovery
+                    .ip_fix_status(required("fix_id")?)
+                    .map_err(failed)?;
+                to_value(&status)
+            }
+            "camera.discovery.ip_fix_cancel" => {
+                self.discovery
+                    .ip_fix_cancel(required("fix_id")?)
+                    .map_err(failed)?;
+                Ok(json!({ "cancelled": true }))
+            }
             "camera.discovery.add" => {
                 let candidate_id = required("candidate_id")?;
                 let mut camera = self
@@ -1738,6 +1815,16 @@ impl RpcHandler {
             _ => Err(RpcError::method_not_found()),
         }
     }
+}
+
+/// A request made on this recorder's own desktop: not the web portal, not an
+/// assistant, not another computer (its audit source is empty only for this
+/// computer).
+fn local_desktop(caller: &Caller, from_portal: bool) -> bool {
+    !from_portal
+        && caller.source.is_empty()
+        && caller.label.is_none()
+        && !caller.actor.starts_with("portal")
 }
 
 /// An optional `port` parameter: absent or null, else 1 to 65535.
@@ -3333,6 +3420,98 @@ mod tests {
             portal_done["result"]["outcome"], "credentials_needed",
             "{portal_done}"
         );
+    }
+
+    /// Changing a wrong-subnet camera's address: this recorder's desktop
+    /// only. The web portal, an assistant and another computer are refused
+    /// before anything is looked up; the local desktop reaches the service.
+    #[tokio::test]
+    async fn camera_address_changes_are_for_this_recorders_desktop_only() {
+        use super::NOT_ALLOWED;
+        use crate::audit::Caller;
+        use crate::discovery;
+        let (state, handler, cfg_path) = handler_with_config("ip-fix-local", AppConfig::default());
+        let request = |method: &str, params: Value| json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let methods = [
+            ("camera.discovery.ip_fix_plan", json!({"candidate_id": "c"})),
+            (
+                "camera.discovery.ip_fix",
+                json!({"candidate_id": "c", "confirm_mac": "bc:ba:c2:01:02:03",
+                       "mode": "static", "address": "192.168.1.20",
+                       "subnet_mask": "255.255.255.0", "gateway": "192.168.1.1",
+                       "password_b64": "c2VjcmV0"}),
+            ),
+            ("camera.discovery.ip_fix_status", json!({"fix_id": "f"})),
+            ("camera.discovery.ip_fix_cancel", json!({"fix_id": "f"})),
+        ];
+        let callers = [
+            Caller::portal(),
+            Caller {
+                actor: "ana".into(),
+                source: "192.168.1.40".into(),
+                label: None,
+            },
+            Caller {
+                actor: "unknown".into(),
+                source: "local".into(),
+                label: Some("assistant".into()),
+            },
+        ];
+        let mut refused = Vec::new();
+        let mut local = Vec::new();
+        for (method, params) in &methods {
+            for caller in &callers {
+                refused.push(
+                    handler
+                        .dispatch_as(
+                            &request(method, params.clone()),
+                            IpcTransport::Protected,
+                            caller,
+                        )
+                        .await,
+                );
+            }
+            // Marked as a portal request, even on the local socket.
+            let mut portal = params.clone();
+            portal["_portal"] = json!(true);
+            refused.push(dispatch(&handler, method, portal).await);
+            local.push(dispatch(&handler, method, params.clone()).await);
+        }
+        let bad_mode = dispatch(
+            &handler,
+            "camera.discovery.ip_fix",
+            json!({"candidate_id": "c", "confirm_mac": "x", "mode": "bootp"}),
+        )
+        .await;
+        let bad_address = dispatch(
+            &handler,
+            "camera.discovery.ip_fix",
+            json!({"candidate_id": "c", "confirm_mac": "x", "address": "camera"}),
+        )
+        .await;
+        teardown(&state, &cfg_path).await;
+
+        for answer in &refused {
+            assert_eq!(answer["error"]["code"], NOT_ALLOWED, "{answer}");
+            assert_eq!(
+                answer["error"]["message"],
+                discovery::ip_fix::LOCAL_ONLY,
+                "{answer}"
+            );
+        }
+        for answer in &local {
+            let message = answer["error"]["message"].as_str().unwrap_or_default();
+            assert_ne!(message, discovery::ip_fix::LOCAL_ONLY, "{answer}");
+            assert!(message.contains("expired"), "{answer}");
+        }
+        assert!(bad_mode["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("static or dhcp"));
+        assert!(bad_address["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not an IPv4 address"));
     }
 
     #[tokio::test]

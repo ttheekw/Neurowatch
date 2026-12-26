@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (
 )
 
 from neurowatch.dialogs.confirm import confirm_action
+from neurowatch.dialogs.ip_fix_dialog import IpFixDialog
 from neurowatch.ipc.auth import may
 from neurowatch.ipc.sync_client import BackendOfflineError, IpcError, SyncIpcClient
 from neurowatch.models import bulk_add, watermark
@@ -66,8 +67,11 @@ from neurowatch.models.certificate import (
     is_rtsps,
 )
 from neurowatch.models.discovery import (
+    SUPPORTED_BRANDS_TEXT,
     Candidate,
     DetectStatus,
+    IpFixPlan,
+    IpFixStatus,
     RangeSuggestion,
     StreamChoice,
     check_range,
@@ -75,6 +79,7 @@ from neurowatch.models.discovery import (
     discovered_streams,
     parse_range,
     range_suggestions,
+    same_mac,
     widen_to_network,
 )
 from neurowatch.models.motion import (
@@ -94,6 +99,7 @@ from neurowatch.theme import (
     style_button_box,
     themed_menu,
 )
+from neurowatch.utils.dialogs import run_dialog
 from neurowatch.utils.screens import screen_of
 from neurowatch.utils.threads import Worker, retire
 from neurowatch.widgets.privacy_mask_editor import PrivacyMaskEditor
@@ -519,6 +525,55 @@ class _ScanWorker(Worker):
             self.done.emit(e)
 
 
+class _IpFixWorker(Worker):
+    """Changes a wrong-subnet camera's address (``camera.discovery.ip_fix``)
+    and polls the change until it ends or is stopped. The password goes
+    only into the start request."""
+
+    progress = Signal(object)  # camera.discovery.ip_fix_status dict
+    done = Signal(object)  # final status dict, or Exception
+
+    POLL_MS = 500
+    #: Polls before giving up on hearing the end (the recorder ends a change
+    #: within seconds).
+    MAX_POLLS = 240
+
+    def __init__(self, endpoint: str | None, params: dict, password: str) -> None:
+        super().__init__()
+        self._endpoint = endpoint
+        self._params = params
+        self._password = password
+        self._stopping = False
+
+    def stop(self) -> None:
+        self._stopping = True
+
+    def run(self) -> None:
+        try:
+            client = SyncIpcClient(endpoint=self._endpoint)
+            params = {**self._params, "password_b64": _password_b64(self._password)}
+            self._password = ""
+            status = client.call("camera.discovery.ip_fix", params)
+            self.progress.emit(status)
+            fix_id = status["fix_id"]
+            cancelled = False
+            polls = 0
+            while status.get("state") == "running" and polls < self.MAX_POLLS:
+                polls += 1
+                for _ in range(self.POLL_MS // 100):
+                    if self._stopping:
+                        break
+                    self.msleep(100)
+                if self._stopping and not cancelled:
+                    cancelled = True
+                    client.call("camera.discovery.ip_fix_cancel", {"fix_id": fix_id})
+                status = client.call("camera.discovery.ip_fix_status", {"fix_id": fix_id})
+                self.progress.emit(status)
+            self.done.emit(status)
+        except Exception as e:
+            self.done.emit(e)
+
+
 class _TestWorker(Worker):
     """Runs camera.test IPC call off the main thread."""
 
@@ -689,6 +744,13 @@ class AddEditCameraDialog(QDialog):
         # whether ONVIF refused the password).
         self._detected: tuple[str, str | None, bool] | None = None
         self._scan_worker: _ScanWorker | None = None
+        # Fix IP: the plan being fetched, the change being made, and the
+        # camera (by MAC) to find again once it moved.
+        self._fix_plan_worker: _RpcWorker | None = None
+        self._fix_worker: _IpFixWorker | None = None
+        self._fix_plan: IpFixPlan | None = None
+        self._fixed_mac: str | None = None
+        self._fix_status_is_hint = False
         self._interfaces_worker: _RpcWorker | None = None
         # The USB cameras on this computer, asked for by "USB camera…".
         self._usb_worker: _RpcWorker | None = None
@@ -895,15 +957,22 @@ class AddEditCameraDialog(QDialog):
         vl.setSpacing(8)
 
         hint = QLabel(
-            "Find the cameras on the recorder's network (ONVIF, Hikvision, and any device "
-            "with its RTSP port open), tick the ones to add, and add them all with one "
-            "login. Nothing is sent until you click Search."
+            "Find the cameras on the recorder's network (ONVIF, Hikvision, Dahua, Xiongmai, "
+            "and any device with its RTSP port open), tick the ones to add, and add them all "
+            "with one login. Nothing is sent until you click Search."
         )
         hint.setWordWrap(True)
         set_label_role(hint, "hint")
+        self._brands_label = QLabel(SUPPORTED_BRANDS_TEXT)
+        self._brands_label.setWordWrap(True)
+        set_label_role(self._brands_label, "hint")
+        hints = QVBoxLayout()
+        hints.setSpacing(4)
+        hints.addWidget(hint)
+        hints.addWidget(self._brands_label)
         top = QHBoxLayout()
         top.setSpacing(12)
-        top.addWidget(hint, stretch=1)
+        top.addLayout(hints, stretch=1)
         self._add_usb_btn = QPushButton("Add a USB Camera")
         self._add_usb_btn.setToolTip("Use a camera plugged into this computer")
         set_button_variant(self._add_usb_btn, "secondary")
@@ -940,8 +1009,8 @@ class AddEditCameraDialog(QDialog):
         self._search_status.setWordWrap(True)
         vl.addWidget(self._search_status)
 
-        self._results_table = QTableWidget(0, 3)
-        self._results_table.setHorizontalHeaderLabels(["Device", "Address", "Status"])
+        self._results_table = QTableWidget(0, 4)
+        self._results_table.setHorizontalHeaderLabels(["Device", "Address", "Status", "MAC"])
         self._results_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self._results_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self._results_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -955,6 +1024,7 @@ class AddEditCameraDialog(QDialog):
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self._results_table.itemSelectionChanged.connect(self._on_result_selected)
         self._results_table.itemChanged.connect(self._on_result_ticked)
 
@@ -970,6 +1040,13 @@ class AddEditCameraDialog(QDialog):
         self._results_stack.addWidget(self._results_table)
         vl.addWidget(self._results_stack, stretch=1)
         self._results_state = "idle"
+
+        # A camera on another subnet: why it cannot be added, and Fix IP's
+        # progress and result.
+        self._fix_status = QLabel()
+        self._fix_status.setWordWrap(True)
+        self._fix_status.setVisible(False)
+        vl.addWidget(self._fix_status)
 
         # One login for every ticked camera.
         self._login_row = QWidget()
@@ -1008,6 +1085,16 @@ class AddEditCameraDialog(QDialog):
         note.setWordWrap(True)
         set_label_role(note, "hint")
         use_row.addWidget(note, stretch=1)
+        self._fix_btn = QPushButton("Fix IP…")
+        self._fix_btn.setToolTip(
+            "Move the selected camera from another subnet onto this recorder's network"
+        )
+        set_button_variant(self._fix_btn, "secondary")
+        self._fix_btn.setEnabled(False)
+        # Changing a camera's address is for the recorder's admins.
+        self._fix_btn.setVisible(may("admin"))
+        self._fix_btn.clicked.connect(self._on_fix_ip)
+        use_row.addWidget(self._fix_btn)
         self._use_btn = QPushButton("Set Up Manually…")
         self._use_btn.setToolTip("Choose the streams of the selected camera yourself")
         set_button_variant(self._use_btn, "secondary")
@@ -1230,8 +1317,12 @@ class AddEditCameraDialog(QDialog):
                 self._search_status.setVisible(True)
                 return
             scope["cidr"] = text
+        self._start_scan(scope)
+
+    def _start_scan(self, scope: dict) -> None:
         self._results_table.setRowCount(0)
         self._use_btn.setEnabled(False)
+        self._fix_btn.setEnabled(False)
         set_status_tone(self._search_status, "info")
         self._search_status.setText("Searching…")
         self._set_results_state("searching")
@@ -1273,11 +1364,15 @@ class AddEditCameraDialog(QDialog):
             else:
                 title.setFlags(flags & ~Qt.ItemFlag.ItemIsUserCheckable)
             self._results_table.setItem(row, 0, title)
-            self._results_table.setItem(row, 1, QTableWidgetItem(candidate.address))
+            address = QTableWidgetItem(candidate.address)
+            if candidate.wrong_subnet_text:
+                address.setToolTip(candidate.wrong_subnet_text)
+            self._results_table.setItem(row, 1, address)
             status = QTableWidgetItem()
             self._paint_status(status, candidate)
             status.setToolTip(candidate.note or "")
             self._results_table.setItem(row, 2, status)
+            self._results_table.setItem(row, 3, QTableWidgetItem(candidate.mac or ""))
             if selected and selected.candidate_id == cid:
                 self._results_table.selectRow(row)
         self._results_table.blockSignals(False)
@@ -1290,8 +1385,12 @@ class AddEditCameraDialog(QDialog):
         item.setText(self._status_text(candidate))
         progress = self._progress.get(candidate.candidate_id)
         tone = progress.tone if progress and progress.phase != bulk_add.IDLE else ""
+        if not tone and candidate.wrong_subnet:
+            tone = "warning"  # the "Wrong subnet" badge
         colors = active_colors()
-        color = {"success": colors.success, "error": colors.error}.get(tone)
+        color = {"success": colors.success, "error": colors.error, "warning": colors.warning}.get(
+            tone
+        )
         if color:
             item.setForeground(QColor(color))
         else:
@@ -1489,6 +1588,7 @@ class AddEditCameraDialog(QDialog):
 
     def _on_scan_done(self, result: object) -> None:
         self._scan_worker = None
+        self._sync_fix_button()
         self._search_btn.setText("Search")
         self._search_btn.setEnabled(True)
         self._sync_search_button()
@@ -1521,6 +1621,14 @@ class AddEditCameraDialog(QDialog):
                 )
             )
             self._set_results_state("found")
+            if any(c.wrong_subnet for c in found):
+                wrong = sum(1 for c in found if c.wrong_subnet)
+                self._search_status.setText(
+                    self._search_status.text()
+                    + f" {wrong} {'is' if wrong == 1 else 'are'} on the wrong subnet: select "
+                    + ("it" if wrong == 1 else "one")
+                    + " to see how to move it onto this recorder's network."
+                )
         else:
             message = (
                 f"No cameras answered on {scope}. Their discovery may be off, or the network "
@@ -1530,10 +1638,12 @@ class AddEditCameraDialog(QDialog):
             self._search_status.setText(message)
             self._set_results_state(
                 "none",
-                f"Nothing on {scope} answered ONVIF, Hikvision SADP or the RTSP port check. "
-                "Check that the recorder is on the cameras' network, look a camera up by "
-                "its address, or enter its stream URL.",
+                f"Nothing on {scope} answered ONVIF, the Hikvision, Dahua or Xiongmai "
+                "discovery, or the RTSP port check. Check that the camera is powered and on "
+                "the same switch, look a camera up by its address, or enter its stream URL.",
             )
+        if self._fixed_mac:
+            self._offer_fixed_camera(found)
 
     def _search_failed(self, message: str) -> None:
         set_status_tone(self._search_status, "error")
@@ -1551,6 +1661,181 @@ class AddEditCameraDialog(QDialog):
     def _on_result_selected(self) -> None:
         candidate = self._selected_candidate()
         self._use_btn.setEnabled(bool(candidate and candidate.can_set_up))
+        self._sync_fix_button()
+        if self._fix_worker is None and self._fix_plan_worker is None:
+            hint = candidate.ip_fix_hint if candidate else None
+            if hint and candidate:
+                self._show_fix_status(
+                    "info" if candidate.can_fix_ip else "warning",
+                    f"{candidate.wrong_subnet_text}. {hint}",
+                )
+                self._fix_status_is_hint = True
+            elif self._fix_status_is_hint:
+                # Another device: its hint goes (a Fix IP result stays).
+                self._show_fix_status("muted", "")
+
+    # -- Fix IP: a camera on another subnet ------------------------------
+
+    #: How long after a change the search runs again (the camera applies it).
+    RESCAN_DELAY_MS = 3000
+
+    def _sync_fix_button(self) -> None:
+        candidate = self._selected_candidate()
+        if self._fix_worker is not None:
+            self._fix_btn.setText("Stop Fix")
+            self._fix_btn.setEnabled(True)
+            return
+        self._fix_btn.setText("Fix IP…")
+        self._fix_btn.setEnabled(
+            bool(candidate and candidate.can_fix_ip)
+            and self._scan_worker is None
+            and self._fix_plan_worker is None
+        )
+        self._fix_btn.setToolTip(
+            (candidate.ip_fix_hint if candidate else None)
+            or "Move the selected camera from another subnet onto this recorder's network"
+        )
+
+    def _show_fix_status(self, tone: str, text: str) -> None:
+        self._fix_status_is_hint = False
+        set_status_tone(self._fix_status, tone)
+        self._fix_status.setText(text)
+        self._fix_status.setVisible(bool(text))
+
+    def _on_fix_ip(self) -> None:
+        if self._fix_worker is not None:
+            self._fix_worker.stop()
+            self._fix_btn.setEnabled(False)
+            self._show_fix_status("info", "Stopping…")
+            return
+        candidate = self._selected_candidate()
+        if candidate is None or not candidate.can_fix_ip or self._fix_plan_worker is not None:
+            return
+        self._show_fix_status("info", "Preparing the address change…")
+        worker = _RpcWorker(
+            self._endpoint, "camera.discovery.ip_fix_plan", {"candidate_id": candidate.candidate_id}
+        )
+        worker.done.connect(lambda result, c=candidate: self._on_fix_plan(c, result))
+        worker.finished.connect(worker.deleteLater)
+        self._fix_plan_worker = worker
+        self._sync_fix_button()
+        worker.start()
+
+    def _on_fix_plan(self, candidate: Candidate, result: object) -> None:
+        self._fix_plan_worker = None
+        self._sync_fix_button()
+        if isinstance(result, IpcError):
+            self._show_fix_status("error", result.message)
+            return
+        if isinstance(result, Exception) or not isinstance(result, dict):
+            self._show_fix_status("error", f"The address change could not be prepared: {result}")
+            return
+        plan = IpFixPlan.from_dict(result)
+        answer = self._ask_ip_fix(plan, candidate)
+        if answer is None:
+            self._show_fix_status("muted", "Nothing was sent to the camera.")
+            return
+        params, password = answer
+        self._start_ip_fix(plan, params, password)
+
+    def _ask_ip_fix(self, plan: IpFixPlan, candidate: Candidate) -> tuple[dict, str] | None:
+        """The confirmed change and the camera's password, or None."""
+        dialog = IpFixDialog(plan, candidate, self)
+        if run_dialog(dialog) != QDialog.DialogCode.Accepted:
+            return None
+        return dialog.request(), dialog.password()
+
+    def _start_ip_fix(self, plan: IpFixPlan, params: dict, password: str) -> None:
+        self._fix_plan = plan
+        target = params.get("address") or "an address from DHCP"
+        self._show_fix_status("info", f"Changing the camera (MAC {plan.mac}) to {target}…")
+        worker = _IpFixWorker(self._endpoint, params, password)
+        worker.progress.connect(self._on_fix_progress)
+        worker.done.connect(self._on_fix_done)
+        worker.finished.connect(worker.deleteLater)
+        self._fix_worker = worker
+        self._sync_fix_button()
+        worker.start()
+
+    def _on_fix_progress(self, result: object) -> None:
+        if isinstance(result, dict) and self._fix_worker is not None:
+            status = IpFixStatus.from_dict(result)
+            if status.running and status.message:
+                self._show_fix_status("info", status.message)
+
+    def _on_fix_done(self, result: object) -> None:
+        self._fix_worker = None
+        self._sync_fix_button()
+        if isinstance(result, BackendOfflineError):
+            self._show_fix_status("error", "The recorder's backend is offline; nothing was sent.")
+            return
+        if isinstance(result, IpcError):
+            self._show_fix_status("error", result.message)
+            return
+        if isinstance(result, Exception) or not isinstance(result, dict):
+            self._show_fix_status("error", f"The address change failed: {result}")
+            return
+        status = IpFixStatus.from_dict(result)
+        if status.running:
+            self._show_fix_status(
+                "warning", "The recorder did not report the end of the change. Search again."
+            )
+            return
+        if status.state != "succeeded":
+            self._show_fix_status(status.tone, status.message)
+            return
+        self._fixed_mac = status.mac
+        self._show_fix_status("success", f"{status.message} Searching again to find it…")
+        QTimer.singleShot(self.RESCAN_DELAY_MS, self._rescan_after_fix)
+
+    def _rescan_scope(self) -> dict:
+        """Where to look for the camera after its change: the network chosen
+        above, or the recorder's own network when a range was typed (the
+        camera has left it)."""
+        scope = dict(self._net_combo.currentData() or {"scope": "current"})
+        if scope.get("scope") != "cidr":
+            return scope
+        network = self._fix_plan.recorder_network if self._fix_plan else ""
+        if network and check_range(network) is None:
+            return {"scope": "cidr", "cidr": network}
+        return {"scope": "current"}
+
+    def _rescan_after_fix(self) -> None:
+        if self._scan_worker is not None or not self._fixed_mac or not self.isVisible():
+            return
+        self._start_scan(self._rescan_scope())
+
+    def _offer_fixed_camera(self, found: list[Candidate]) -> None:
+        """After Fix IP: select the moved camera at its new address and offer
+        to add it."""
+        mac, self._fixed_mac = self._fixed_mac, None
+        moved = next((c for c in found if same_mac(c.mac, mac) and not c.wrong_subnet), None)
+        if moved is None:
+            self._show_fix_status(
+                "warning",
+                f"The camera (MAC {mac}) took the change but has not answered on this "
+                "network yet. It may be restarting: search again in a minute.",
+            )
+            return
+        for row, candidate in self._rows():
+            if candidate.candidate_id == moved.candidate_id:
+                self._results_table.selectRow(row)
+                title = self._results_table.item(row, 0)
+                if title is not None and moved.can_add:
+                    title.setCheckState(Qt.CheckState.Checked)
+                break
+        if moved.can_add:
+            self._show_fix_status(
+                "success",
+                f"The camera (MAC {mac}) is now at {moved.address} and ticked. Enter its "
+                "login, then click Add.",
+            )
+            self._bulk_user.setFocus()
+        else:
+            self._show_fix_status(
+                "success",
+                f"The camera (MAC {mac}) is now at {moved.address}: {moved.status_text}.",
+            )
 
     def _use_selected(self) -> None:
         candidate = self._selected_candidate()
@@ -3003,6 +3288,29 @@ class AddEditCameraDialog(QDialog):
                 batch.wait(3000)
             retire(batch)
             self._batch_worker = None
+        fix = self._fix_worker
+        if fix is not None:
+            try:
+                fix.progress.disconnect(self._on_fix_progress)
+                fix.done.disconnect(self._on_fix_done)
+            except Exception:
+                pass
+            fix.stop()  # the recorder is told to stop the change
+            if fix.isRunning():
+                fix.wait(3000)
+            retire(fix)
+            self._fix_worker = None
+        plan = self._fix_plan_worker
+        if plan is not None:
+            try:
+                plan.done.disconnect()
+            except Exception:
+                pass
+            if plan.isRunning():
+                plan.wait(2000)
+            retire(plan)
+            self._fix_plan_worker = None
+        self._fixed_mac = None
         scan = self._scan_worker
         if scan is not None:
             try:

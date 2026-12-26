@@ -1017,6 +1017,15 @@ impl RemoteConfig {
                 }
             }
             "camera.discovery.add" => answer = redact(answer),
+            // Devices heard on another subnet stay on the recorder's own
+            // desktop, which alone may change their address.
+            "camera.discovery.start" | "camera.discovery.results" => {
+                if let Some(candidates) = answer.get_mut("candidates").and_then(Value::as_array_mut)
+                {
+                    candidates
+                        .retain(|c| c.get("wrong_subnet").and_then(Value::as_bool) != Some(true));
+                }
+            }
             _ => {}
         }
         Ok(answer)
@@ -3627,7 +3636,31 @@ mod tests {
         let unknown = remote
             .execute_from_portal("camera.discovery.wipe", &json!({}), &owner())
             .await;
+        // Changing a wrong-subnet camera's address is for the recorder's
+        // own desktop only, even for an owner.
+        let mut address_changes = Vec::new();
+        for method in [
+            "camera.discovery.ip_fix_plan",
+            "camera.discovery.ip_fix",
+            "camera.discovery.ip_fix_status",
+            "camera.discovery.ip_fix_cancel",
+        ] {
+            address_changes.push(
+                remote
+                    .execute_from_portal(method, &json!({"candidate_id": "c"}), &owner())
+                    .await,
+            );
+        }
         done(&state, &path).await;
+
+        for answer in address_changes {
+            assert!(
+                answer
+                    .expect_err("refused")
+                    .contains("not allowed from the web portal"),
+                "address changes stay on the recorder's desktop"
+            );
+        }
 
         assert!(
             public.unwrap_err().contains("private"),

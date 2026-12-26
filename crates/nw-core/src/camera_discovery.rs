@@ -95,7 +95,10 @@ pub struct DiscoveryCandidate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint_reference: Option<String>,
     /// How the device was found: `onvif` (it speaks ONVIF), `sadp`
-    /// (Hikvision's discovery), `rtsp` (its RTSP port answered).
+    /// (Hikvision's discovery, UDP 37020), `dahua` (Dahua's `DHDiscover`,
+    /// UDP 37810), `xiongmai` (the Xiongmai / XMeye discovery, UDP 34569),
+    /// `rtsp` (its RTSP port answered). A device several methods found, by
+    /// address or by MAC address, lists each of them once.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub found_by: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -106,6 +109,30 @@ pub struct DiscoveryCandidate {
     /// with its maker's tool or web page) before it can be added.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activated: Option<bool>,
+    /// `false` for a Dahua device that was never initialised (its admin
+    /// password set): the Dahua form of `activated`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initialized: Option<bool>,
+    /// The subnet mask, gateway and DHCP setting the device reported in its
+    /// maker's discovery answer, when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subnet_mask: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dhcp_enabled: Option<bool>,
+    /// Heard on the recorder's local link, but its address is on another
+    /// network: the recorder cannot reach it until its address changes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wrong_subnet: bool,
+    /// The recorder's own address and prefix on the searched network
+    /// (`192.168.50.10/24`), for a wrong-subnet device's explanation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorder_network: Option<String>,
+    /// Whether NeuroWatch can give a wrong-subnet device an address on the
+    /// recorder's network itself (see [`IpFixSupport`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_fix_support: Option<IpFixSupport>,
     /// Answers RTSP, but the node does not know its stream addresses: it can
     /// only be added with a typed stream URL.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -150,4 +177,81 @@ pub struct StreamChoice {
     /// node leaves it out of every answer sent to the web portal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+}
+
+/// Whether a wrong-subnet device's address can be changed from NeuroWatch
+/// (`camera.discovery.ip_fix*`, local desktop only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpFixSupport {
+    /// Its maker's discovery protocol can change it, with its admin password.
+    Supported,
+    /// Its maker's discovery finds it, but NeuroWatch does not change its
+    /// address yet: use the maker's tool or the camera's web page.
+    DiscoveryOnly,
+    /// It must be activated (or initialised) with its admin password first.
+    NeedsActivation,
+}
+
+/// What an address change asks for: a fixed address, or DHCP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpFixMode {
+    Static,
+    Dhcp,
+}
+
+/// What `camera.discovery.ip_fix_plan` proposes for one wrong-subnet device:
+/// shown to the operator, who confirms it (or edits the address) first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpFixPlan {
+    pub candidate_id: String,
+    /// The camera family, e.g. `Hikvision / Annke / EZVIZ`.
+    pub family: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub mac: String,
+    pub current_address: String,
+    /// The recorder's own address and prefix, e.g. `192.168.50.10/24`.
+    pub recorder_network: String,
+    /// The next free address on the recorder's network, its mask and the
+    /// gateway to give the camera.
+    pub proposed_address: String,
+    pub subnet_mask: String,
+    pub gateway: String,
+    /// The modes this family supports from NeuroWatch.
+    pub modes: Vec<IpFixMode>,
+    /// The most times NeuroWatch sends one password to this camera in ten
+    /// minutes (shared with the camera checks of the same address) before
+    /// it stops, so the camera does not lock its account.
+    pub max_attempts: u32,
+    /// What is sent, in plain words: the password goes over the local
+    /// network the way the maker's own tool sends it.
+    pub how: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpFixState {
+    Running,
+    Succeeded,
+    /// The camera refused the password, or the change.
+    Refused,
+    /// No answer in time, or the request could not be sent.
+    Failed,
+    Cancelled,
+}
+
+/// An address change as it runs (`camera.discovery.ip_fix_status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpFixStatus {
+    pub fix_id: String,
+    pub state: IpFixState,
+    pub mac: String,
+    pub mode: IpFixMode,
+    /// The address asked for (static), when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_address: Option<String>,
+    /// What happened, in plain words.
+    pub message: String,
 }

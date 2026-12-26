@@ -175,7 +175,7 @@ pub(super) async fn fake_device_at(requires_auth: bool, ip: &str, udp_port: u16)
     }
 }
 
-async fn finished(
+pub(super) async fn finished(
     service: &DiscoveryService,
     scan_id: &str,
     cameras: &[CameraConfig],
@@ -190,7 +190,7 @@ async fn finished(
     panic!("search did not finish");
 }
 
-fn creds(password: &str) -> Option<Credentials> {
+pub(super) fn creds(password: &str) -> Option<Credentials> {
     Some(Credentials {
         username: "admin".into(),
         password: password.into(),
@@ -375,67 +375,119 @@ async fn a_refusal_with_the_right_password_is_not_reported_as_a_wrong_password()
 }
 
 /// A port nothing listens on (TCP and UDP alike, as far as tests go).
-fn closed_port() -> u16 {
+pub(super) fn closed_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     listener.local_addr().expect("addr").port()
 }
 
-fn sadp_reply(address: &str, serial: &str, http_port: u16, activated: bool) -> String {
+/// A MAC address of its own for each device address: `bc:ba:` and the
+/// address's four bytes.
+pub(super) fn mac_of(address: &str) -> String {
+    let octets = address.parse::<Ipv4Addr>().expect("address").octets();
+    format!(
+        "bc-ba-{:02x}-{:02x}-{:02x}-{:02x}",
+        octets[0], octets[1], octets[2], octets[3]
+    )
+}
+
+pub(super) fn sadp_reply(address: &str, serial: &str, http_port: u16, activated: bool) -> String {
     format!(
         concat!(
             r#"<?xml version="1.0" encoding="UTF-8"?><ProbeMatch><Uuid>X</Uuid><Types>inquiry</Types>"#,
             "<DeviceType>139913</DeviceType><DeviceDescription>DS-2CD2143G2-I</DeviceDescription>",
             "<DeviceSN>{serial}</DeviceSN><CommandPort>8000</CommandPort><HttpPort>{http_port}</HttpPort>",
-            "<MAC>bc-ba-c2-01-02-0{last}</MAC><IPv4Address>{address}</IPv4Address>",
+            "<MAC>{mac}</MAC><IPv4Address>{address}</IPv4Address>",
+            "<IPv4SubnetMask>255.255.255.0</IPv4SubnetMask><IPv4Gateway>0.0.0.0</IPv4Gateway><DHCP>false</DHCP>",
             "<SoftwareVersion>V5.7.3build 220112</SoftwareVersion><Activated>{activated}</Activated></ProbeMatch>"
         ),
         serial = serial,
         http_port = http_port,
-        last = address.len() % 10,
+        mac = mac_of(address),
         address = address,
         activated = activated
     )
 }
 
-/// A SADP responder: every inquiry gets one reply per device, as a real
-/// network of Hikvision devices answers.
-struct FakeSadp {
-    address: SocketAddr,
-    inquiries: Arc<std::sync::atomic::AtomicUsize>,
+/// A loopback stand-in for the cameras on a link answering one maker's
+/// discovery protocol: `answer` gives the replies to each datagram (none for
+/// most), sent back to the sender, and every datagram is kept.
+pub(super) struct FakeLink {
+    pub(super) address: SocketAddr,
+    received: Arc<Mutex<Vec<Vec<u8>>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
-impl Drop for FakeSadp {
+impl Drop for FakeLink {
     fn drop(&mut self) {
         self.task.abort();
     }
 }
 
-async fn fake_sadp(replies: Vec<String>) -> FakeSadp {
+impl FakeLink {
+    /// Datagrams received that `which` picks.
+    pub(super) fn count(&self, which: impl Fn(&[u8]) -> bool) -> usize {
+        lock_received(&self.received)
+            .iter()
+            .filter(|d| which(d))
+            .count()
+    }
+
+    /// The datagrams received that `which` picks.
+    pub(super) fn received(&self, which: impl Fn(&[u8]) -> bool) -> Vec<Vec<u8>> {
+        lock_received(&self.received)
+            .iter()
+            .filter(|d| which(d))
+            .cloned()
+            .collect()
+    }
+}
+
+fn lock_received(received: &Mutex<Vec<Vec<u8>>>) -> MutexGuard<'_, Vec<Vec<u8>>> {
+    received
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(super) async fn fake_link(answer: impl Fn(&[u8]) -> Vec<Vec<u8>> + Send + 'static) -> FakeLink {
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
         .await
         .expect("udp");
     let address = socket.local_addr().expect("addr");
-    let inquiries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let seen = Arc::clone(&inquiries);
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&received);
     let task = tokio::spawn(async move {
-        let mut buf = vec![0u8; 4096];
+        let mut buf = vec![0u8; 16 * 1024];
         while let Ok((len, from)) = socket.recv_from(&mut buf).await {
-            let request = String::from_utf8_lossy(&buf[..len]).into_owned();
-            if !request.contains("<Types>inquiry</Types>") || !request.contains("<Probe>") {
-                continue;
-            }
-            seen.fetch_add(1, Ordering::SeqCst);
-            for reply in &replies {
-                let _ = socket.send_to(reply.as_bytes(), from).await;
+            let datagram = buf[..len].to_vec();
+            lock_received(&kept).push(datagram.clone());
+            for reply in answer(&datagram) {
+                let _ = socket.send_to(&reply, from).await;
             }
         }
     });
-    FakeSadp {
+    FakeLink {
         address,
-        inquiries,
+        received,
         task,
     }
+}
+
+pub(super) fn is_sadp_inquiry(datagram: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(datagram);
+    text.contains("<Probe>") && text.contains("<Types>inquiry</Types>")
+}
+
+/// A SADP responder: every inquiry gets one reply per device, as a real
+/// network of Hikvision devices answers.
+pub(super) async fn fake_sadp(replies: Vec<String>) -> FakeLink {
+    fake_link(move |datagram| {
+        if is_sadp_inquiry(datagram) {
+            replies.iter().map(|r| r.clone().into_bytes()).collect()
+        } else {
+            Vec::new()
+        }
+    })
+    .await
 }
 
 /// An RTSP server on `ip:port` answering OPTIONS with `server` (if any).
@@ -461,17 +513,15 @@ async fn fake_rtsp(
     })
 }
 
-fn ports(ws_discovery: u16) -> Ports {
+pub(super) fn ports(ws_discovery: u16) -> Ports {
     Ports {
         ws_discovery,
-        sadp: None,
-        sadp_listen: None,
-        rtsp: None,
         onvif_http: closed_port(),
+        ..Ports::NONE
     }
 }
 
-fn by_address<'a>(results: &'a ScanResults, address: &str) -> &'a DiscoveryCandidate {
+pub(super) fn by_address<'a>(results: &'a ScanResults, address: &str) -> &'a DiscoveryCandidate {
     results
         .candidates
         .iter()
@@ -495,7 +545,8 @@ async fn sadp_finds_hikvision_cameras_with_onvif_off_and_flags_unactivated_ones(
             http,
             false,
         ),
-        // Outside the range typed (and no interface network to list it under).
+        // Outside the range typed: a loopback address is no device's; the
+        // other is on another network.
         sadp_reply(
             "127.0.0.9",
             "DS-2CD2143G2-I20220101AAWRJ00000009",
@@ -519,8 +570,19 @@ async fn sadp_finds_hikvision_cameras_with_onvif_off_and_flags_unactivated_ones(
         .expect("started");
     assert_eq!((started.scope.as_str(), started.total), ("127.0.0.1-2", 2));
     let results = finished(&service, &started.scan_id, &[]).await;
-    assert!(sadp.inquiries.load(Ordering::SeqCst) >= 1);
-    assert_eq!(results.candidates.len(), 2, "{results:?}");
+    assert!(sadp.count(is_sadp_inquiry) >= 1);
+    // The device outside the range typed, on none of this computer's
+    // networks, is listed as on the wrong subnet; the loopback address
+    // outside the range is no device's.
+    assert_eq!(results.candidates.len(), 3, "{results:?}");
+    let elsewhere = by_address(&results, "10.99.0.5");
+    assert!(elsewhere.wrong_subnet);
+    assert_eq!(elsewhere.state, CandidateState::Unavailable);
+    assert!(
+        elsewhere.note.as_deref().is_some_and(|n| n
+            .starts_with("Wrong subnet: camera is on 10.99.0.5, outside the network searched.")),
+        "{elsewhere:?}"
+    );
 
     let camera = by_address(&results, "127.0.0.1");
     assert_eq!(camera.state, CandidateState::CredentialsNeeded);
@@ -760,4 +822,568 @@ fn a_cached_candidate_never_shows_its_password_in_debug_output() {
         );
         assert!(!text.contains("never-printed"), "{text}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-subnet discovery: devices heard on the link with an address on
+// another network (factory 192.0.0.64, link-local 169.254.x.x, another
+// private network), by each maker's protocol, merged by MAC address.
+// ---------------------------------------------------------------------------
+
+/// The recorder's place in these tests: 192.168.50.10/24, gateway .1.
+const RECORDER: Ipv4Addr = Ipv4Addr::new(192, 168, 50, 10);
+
+pub(super) fn is_dahua_search(datagram: &[u8]) -> bool {
+    datagram.get(4..8) == Some(b"DHIP".as_slice())
+        && String::from_utf8_lossy(datagram).contains("DHDiscover.search")
+}
+
+pub(super) fn is_xiongmai(datagram: &[u8], id: u16) -> bool {
+    datagram.first() == Some(&0xFF) && datagram.get(14..16) == Some(id.to_le_bytes().as_slice())
+}
+
+pub(super) fn dahua_device(
+    address: &str,
+    mac: &str,
+    init: u64,
+    http_port: u16,
+) -> serde_json::Value {
+    serde_json::json!({
+        "DeviceType": "IPC-HDW2431T-AS-S2",
+        "SerialNo": format!("6J0{}", address.replace('.', "")),
+        "Version": "2.800.0000000.25.R",
+        "Vendor": "Amcrest",
+        "HttpPort": http_port,
+        "Init": init,
+        "mac": mac,
+        "IPv4Address": {
+            "IPAddress": address,
+            "SubnetMask": "255.255.255.0",
+            "DefaultGateway": "192.168.1.1",
+            "DhcpEnable": false
+        }
+    })
+}
+
+pub(super) async fn fake_dahua(devices: Vec<serde_json::Value>) -> FakeLink {
+    fake_link(move |datagram| {
+        if is_dahua_search(datagram) {
+            devices.iter().map(dahua::reply_for_test).collect()
+        } else {
+            Vec::new()
+        }
+    })
+    .await
+}
+
+pub(super) fn xiongmai_settings(address: Ipv4Addr, mac: &str) -> serde_json::Value {
+    serde_json::json!({
+        "HostIP": xiongmai::to_hex(address),
+        "Submask": xiongmai::to_hex(Ipv4Addr::new(255, 255, 255, 0)),
+        "GateWay": xiongmai::to_hex(Ipv4Addr::new(192, 168, 1, 1)),
+        "MAC": mac,
+        "SN": format!("sn{}", u32::from(address)),
+        "HostName": "LocalHost",
+        "TCPPort": 34567,
+        "HttpPort": closed_port(),
+        "Version": "V5.00.R02.000529B4.10010.040600.0020000",
+    })
+}
+
+fn wrong_subnet_service(ports: Ports) -> DiscoveryService {
+    DiscoveryService::with_ports(ports).with_recorder(RECORDER, 24)
+}
+
+#[tokio::test]
+async fn sadp_lists_factory_and_link_local_devices_as_on_the_wrong_subnet() {
+    let http = closed_port();
+    let sadp = fake_sadp(vec![
+        sadp_reply("127.0.0.1", "SN-INSIDE", http, true),
+        // Hikvision's legacy factory address (not a private address).
+        sadp_reply("192.0.0.64", "SN-FACTORY", http, true),
+        // Link-local, never activated.
+        sadp_reply("169.254.12.34", "SN-LINKLOCAL", http, false),
+        // Another private network.
+        sadp_reply("192.168.1.64", "SN-OTHER", http, true),
+        // On the recorder's own network, but outside the range typed: it is
+        // reachable, and not what was searched.
+        sadp_reply("192.168.50.77", "SN-SAME-LAN", http, true),
+        // No device has these addresses.
+        sadp_reply("0.0.0.0", "SN-NONE", http, true),
+        sadp_reply("255.255.255.255", "SN-BCAST", http, true),
+        sadp_reply("224.0.0.1", "SN-MCAST", http, true),
+    ])
+    .await;
+    let service = wrong_subnet_service(Ports {
+        sadp: Some(sadp.address),
+        ..ports(closed_port())
+    });
+    let started = service
+        .start(Scope::Cidr("127.0.0.1".into()), false)
+        .expect("started");
+    let results = finished(&service, &started.scan_id, &[]).await;
+    let mut addresses: Vec<&str> = results
+        .candidates
+        .iter()
+        .map(|c| c.address.as_str())
+        .collect();
+    addresses.sort_unstable();
+    assert_eq!(
+        addresses,
+        ["127.0.0.1", "169.254.12.34", "192.0.0.64", "192.168.1.64"],
+        "{results:?}"
+    );
+
+    let inside = by_address(&results, "127.0.0.1");
+    assert!(!inside.wrong_subnet);
+    assert_eq!(inside.recorder_network, None);
+    assert_eq!(inside.ip_fix_support, None);
+
+    let factory = by_address(&results, "192.0.0.64");
+    assert!(factory.wrong_subnet);
+    assert_eq!(factory.state, CandidateState::Unavailable);
+    assert_eq!(factory.found_by, ["sadp"]);
+    assert_eq!(factory.mac.as_deref(), Some("bc:ba:c0:00:00:40"));
+    assert_eq!(factory.serial.as_deref(), Some("SN-FACTORY"));
+    assert_eq!(factory.subnet_mask.as_deref(), Some("255.255.255.0"));
+    assert_eq!(factory.gateway, None, "0.0.0.0 is no gateway");
+    assert_eq!(factory.dhcp_enabled, Some(false));
+    assert_eq!(factory.activated, Some(true));
+    assert_eq!(
+        factory.recorder_network.as_deref(),
+        Some("192.168.50.10/24")
+    );
+    assert_eq!(factory.ip_fix_support, Some(IpFixSupport::Supported));
+    let note = factory.note.as_deref().unwrap_or_default();
+    assert!(
+        note.starts_with(
+            "Wrong subnet: camera is on 192.0.0.64, this recorder is on 192.168.50.10/24."
+        ),
+        "{note}"
+    );
+    assert!(note.contains("Fix IP"), "{note}");
+
+    let link_local = by_address(&results, "169.254.12.34");
+    assert!(link_local.wrong_subnet);
+    assert_eq!(link_local.activated, Some(false));
+    assert_eq!(
+        link_local.ip_fix_support,
+        Some(IpFixSupport::NeedsActivation)
+    );
+    assert!(
+        link_local
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("Not activated yet: activate it first")),
+        "{link_local:?}"
+    );
+    assert!(by_address(&results, "192.168.1.64").wrong_subnet);
+
+    // Never contacted: no device service to ask, and nothing to add.
+    for address in ["192.0.0.64", "169.254.12.34", "192.168.1.64"] {
+        let shown = by_address(&results, address);
+        let cached = service.candidate(&shown.candidate_id).expect("cached");
+        assert!(cached.device_urls.is_empty(), "{address}");
+        let refused = service
+            .profiles(&shown.candidate_id, creds("secret"), true, &[])
+            .await
+            .unwrap_err();
+        assert!(refused.0.starts_with("Wrong subnet"), "{refused}");
+    }
+}
+
+#[tokio::test]
+async fn dahua_dhdiscover_finds_devices_on_and_off_the_network() {
+    let http = closed_port();
+    let dahua = fake_dahua(vec![
+        dahua_device("127.0.0.1", "3c-ef-8c-00-00-01", 2, http),
+        // Dahua's factory address, on another network.
+        dahua_device("192.168.1.108", "3c-ef-8c-00-00-02", 2, http),
+        // Link-local and never initialised.
+        dahua_device("169.254.1.108", "3c-ef-8c-00-00-03", 1, http),
+    ])
+    .await;
+    let service = wrong_subnet_service(Ports {
+        dahua: Some(dahua.address),
+        ..ports(closed_port())
+    });
+    let started = service
+        .start(Scope::Cidr("127.0.0.1".into()), false)
+        .expect("started");
+    let results = finished(&service, &started.scan_id, &[]).await;
+    assert!(dahua.count(is_dahua_search) >= 1);
+    assert_eq!(results.candidates.len(), 3, "{results:?}");
+
+    let inside = by_address(&results, "127.0.0.1");
+    assert_eq!(inside.found_by, ["dahua"]);
+    assert_eq!(inside.manufacturer.as_deref(), Some("Amcrest (Dahua)"));
+    assert_eq!(inside.model.as_deref(), Some("IPC-HDW2431T-AS-S2"));
+    assert_eq!(inside.mac.as_deref(), Some("3c:ef:8c:00:00:01"));
+    assert_eq!(inside.initialized, Some(true));
+    // ONVIF off: Dahua's stream paths.
+    assert_eq!(inside.state, CandidateState::CredentialsNeeded);
+    let (_, streams, _, _) = service
+        .profiles(&inside.candidate_id, creds("secret"), true, &[])
+        .await
+        .expect("streams");
+    assert_eq!(
+        streams[0].url.as_deref(),
+        Some("rtsp://127.0.0.1:554/cam/realmonitor?channel=1&subtype=0")
+    );
+
+    let factory = by_address(&results, "192.168.1.108");
+    assert!(factory.wrong_subnet);
+    assert_eq!(factory.found_by, ["dahua"]);
+    assert_eq!(factory.subnet_mask.as_deref(), Some("255.255.255.0"));
+    assert_eq!(factory.gateway.as_deref(), Some("192.168.1.1"));
+    assert_eq!(factory.dhcp_enabled, Some(false));
+    // Discovery only: honest about the address change.
+    assert_eq!(factory.ip_fix_support, Some(IpFixSupport::DiscoveryOnly));
+    assert!(
+        factory
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("cannot change their address yet")),
+        "{factory:?}"
+    );
+
+    let uninitialised = by_address(&results, "169.254.1.108");
+    assert_eq!(uninitialised.initialized, Some(false));
+    assert_eq!(
+        uninitialised.ip_fix_support,
+        Some(IpFixSupport::DiscoveryOnly)
+    );
+    assert!(
+        uninitialised
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("Not initialised yet")),
+        "{uninitialised:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_uninitialised_dahua_device_on_the_network_cannot_be_added_yet() {
+    let dahua = fake_dahua(vec![dahua_device(
+        "127.0.0.1",
+        "3c-ef-8c-00-00-04",
+        1,
+        closed_port(),
+    )])
+    .await;
+    let service = wrong_subnet_service(Ports {
+        dahua: Some(dahua.address),
+        ..ports(closed_port())
+    });
+    let started = service
+        .start(Scope::Cidr("127.0.0.1".into()), false)
+        .expect("started");
+    let results = finished(&service, &started.scan_id, &[]).await;
+    let device = by_address(&results, "127.0.0.1");
+    assert_eq!(device.state, CandidateState::Unavailable);
+    assert!(!device.wrong_subnet);
+    let refused = service
+        .profiles(&device.candidate_id, creds("secret"), true, &[])
+        .await
+        .unwrap_err();
+    assert!(refused.0.starts_with("Not initialised yet"), "{refused}");
+}
+
+#[tokio::test]
+async fn the_xiongmai_discovery_finds_devices_on_and_off_the_network() {
+    let inside = xiongmai_settings(Ipv4Addr::LOCALHOST, "00:12:31:00:00:01");
+    let outside = xiongmai_settings(Ipv4Addr::new(192, 168, 1, 10), "00:12:31:00:00:02");
+    let devices = [inside, outside];
+    let xm = fake_link(move |datagram| {
+        if is_xiongmai(datagram, xiongmai::SEARCH) {
+            devices.iter().map(xiongmai::reply_for_test).collect()
+        } else {
+            Vec::new()
+        }
+    })
+    .await;
+    let service = wrong_subnet_service(Ports {
+        xiongmai: Some(xm.address),
+        ..ports(closed_port())
+    });
+    let started = service
+        .start(Scope::Cidr("127.0.0.1".into()), false)
+        .expect("started");
+    let results = finished(&service, &started.scan_id, &[]).await;
+    assert!(xm.count(|d| is_xiongmai(d, xiongmai::SEARCH)) >= 1);
+    assert_eq!(results.candidates.len(), 2, "{results:?}");
+
+    let on = by_address(&results, "127.0.0.1");
+    assert_eq!(on.found_by, ["xiongmai"]);
+    assert_eq!(on.manufacturer.as_deref(), Some("Xiongmai"));
+    assert!(!on.wrong_subnet);
+
+    let off = by_address(&results, "192.168.1.10");
+    assert!(off.wrong_subnet);
+    assert_eq!(off.found_by, ["xiongmai"]);
+    assert_eq!(off.mac.as_deref(), Some("00:12:31:00:00:02"));
+    assert_eq!(off.subnet_mask.as_deref(), Some("255.255.255.0"));
+    assert_eq!(off.gateway.as_deref(), Some("192.168.1.1"));
+    assert_eq!(off.ip_fix_support, Some(IpFixSupport::Supported));
+    assert!(service
+        .candidate(&off.candidate_id)
+        .expect("cached")
+        .device_urls
+        .is_empty());
+}
+
+#[tokio::test]
+async fn one_device_answering_several_makers_protocols_is_one_result_by_mac() {
+    let mac = "bc-ba-c2-aa-bb-cc";
+    // SADP hears it on this network; the Xiongmai discovery hears the same
+    // MAC address at a factory address on another network.
+    let sadp = fake_sadp(vec![
+        sadp_reply("127.0.0.1", "SN-1", closed_port(), true).replace(&mac_of("127.0.0.1"), mac)
+    ])
+    .await;
+    let xm_settings = [
+        xiongmai_settings(Ipv4Addr::new(192, 168, 1, 10), "BC:BA:C2:AA:BB:CC"),
+        // Two other devices, off the network, both answering two protocols.
+        xiongmai_settings(Ipv4Addr::new(10, 1, 1, 5), "00:12:31:00:00:09"),
+    ];
+    let xm = fake_link(move |datagram| {
+        if is_xiongmai(datagram, xiongmai::SEARCH) {
+            xm_settings.iter().map(xiongmai::reply_for_test).collect()
+        } else {
+            Vec::new()
+        }
+    })
+    .await;
+    let dahua = fake_dahua(vec![dahua_device(
+        "10.1.1.6",
+        "00-12-31-00-00-09",
+        2,
+        closed_port(),
+    )])
+    .await;
+    let service = wrong_subnet_service(Ports {
+        sadp: Some(sadp.address),
+        dahua: Some(dahua.address),
+        xiongmai: Some(xm.address),
+        ..ports(closed_port())
+    });
+    let started = service
+        .start(Scope::Cidr("127.0.0.1".into()), false)
+        .expect("started");
+    let results = finished(&service, &started.scan_id, &[]).await;
+    assert_eq!(results.candidates.len(), 2, "{results:?}");
+
+    // The address this recorder can reach wins; it is not on the wrong subnet.
+    let merged = by_address(&results, "127.0.0.1");
+    assert_eq!(merged.found_by, ["sadp", "xiongmai"]);
+    assert_eq!(merged.mac.as_deref(), Some("bc:ba:c2:aa:bb:cc"));
+    assert!(!merged.wrong_subnet);
+    assert_eq!(
+        merged.serial.as_deref(),
+        Some("SN-1"),
+        "SADP's details first"
+    );
+    assert_eq!(
+        merged.gateway.as_deref(),
+        Some("192.168.1.1"),
+        "completed by the other"
+    );
+
+    // Both off the network: one result, under the first address heard.
+    let other = results
+        .candidates
+        .iter()
+        .find(|c| c.mac.as_deref() == Some("00:12:31:00:00:09"))
+        .expect("merged device");
+    assert!(other.wrong_subnet);
+    let mut how = other.found_by.clone();
+    how.sort_unstable();
+    assert_eq!(how, ["dahua", "xiongmai"]);
+    assert!(["10.1.1.5", "10.1.1.6"].contains(&other.address.as_str()));
+}
+
+#[test]
+fn claims_merge_a_device_by_address_or_mac_and_stay_bounded() {
+    let mut claims = Claims::default();
+    let a = Ipv4Addr::new(192, 0, 0, 64);
+    let b = Ipv4Addr::new(169, 254, 1, 2);
+    let (first, _) = claims.claim(a, Some("bc:ba:c2:01:02:03")).expect("claim");
+    let (same_mac, _) = claims.claim(b, Some("bc:ba:c2:01:02:03")).expect("claim");
+    let (same_address, _) = claims.claim(a, None).expect("claim");
+    assert_eq!(first, same_mac);
+    assert_eq!(first, same_address);
+    assert!(
+        claims.knows(b),
+        "the second address points at the same device"
+    );
+    let (other, _) = claims
+        .claim(Ipv4Addr::new(10, 0, 0, 1), Some("bc:ba:c2:09:09:09"))
+        .expect("claim");
+    assert_ne!(first, other);
+    for n in 0..(MAX_CANDIDATES as u32 * 2) {
+        let _ = claims.claim(Ipv4Addr::from(0x0A01_0000 + n), None);
+    }
+    assert_eq!(claims.by_id.len(), MAX_CANDIDATES);
+}
+
+fn onvif_probe() -> ProbeMatch {
+    ProbeMatch {
+        endpoint_reference: Some("urn:uuid:off-subnet".into()),
+        device_urls: vec!["http://192.0.0.64/onvif/device_service".into()],
+        name: Some("Porch".into()),
+        hardware: None,
+        manufacturer: None,
+        video: true,
+    }
+}
+
+#[test]
+fn an_onvif_reply_from_another_subnet_is_kept_but_never_contacted() {
+    let plan = Plan {
+        local_nets: vec![Ipv4Net::new(RECORDER, 24)],
+        ..interface_plan(RECORDER, 24)
+    };
+    let mut claims = Claims::default();
+    let (candidate, ask) = admit(
+        Heard::Onvif(Ipv4Addr::new(192, 0, 0, 64), onvif_probe()),
+        &plan,
+        &Ports::NONE,
+        &mut claims,
+    )
+    .expect("kept");
+    assert!(!ask, "not asked who it is");
+    assert!(candidate.outside_network);
+    assert!(candidate.device_urls.is_empty(), "its XAddrs are not used");
+    let shown = present(&candidate, &[]);
+    assert!(shown.wrong_subnet);
+    assert_eq!(shown.found_by, ["onvif"]);
+    assert_eq!(shown.name.as_deref(), Some("Porch"));
+    assert_eq!(shown.recorder_network.as_deref(), Some("192.168.50.10/24"));
+    // No maker's protocol found it: NeuroWatch cannot change its address.
+    assert_eq!(shown.ip_fix_support, None);
+    assert!(
+        shown
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("with its maker's tool or web page")),
+        "{shown:?}"
+    );
+    assert!(refusal(&candidate).is_some());
+
+    // On the recorder's network: asked who it is, as before.
+    let (inside, ask) = admit(
+        Heard::Onvif(Ipv4Addr::new(192, 168, 50, 64), onvif_probe()),
+        &plan,
+        &Ports::NONE,
+        &mut claims,
+    )
+    .expect("kept");
+    assert!(ask && !inside.outside_network);
+    // Special addresses are nobody's.
+    assert!(admit(
+        Heard::Onvif(Ipv4Addr::new(224, 0, 0, 9), onvif_probe()),
+        &plan,
+        &Ports::NONE,
+        &mut claims,
+    )
+    .is_none());
+}
+
+#[test]
+fn a_typed_range_ignores_devices_on_this_computers_other_networks() {
+    // A typed range on no local interface; the computer is on 192.168.50.0/24.
+    let hosts = HostSet::parse("10.20.0.0/24").expect("hosts");
+    let plan = Plan {
+        label: hosts.label(),
+        multicast_from: None,
+        recorder: None,
+        local_nets: vec![Ipv4Net::new(RECORDER, 24)],
+        accept: hosts.clone(),
+        unicast: hosts,
+    };
+    assert_eq!(plan.place(Ipv4Addr::new(10, 20, 0, 5)), Placement::Inside);
+    assert_eq!(
+        plan.place(Ipv4Addr::new(192, 168, 50, 5)),
+        Placement::Ignored
+    );
+    assert_eq!(
+        plan.place(Ipv4Addr::new(192, 0, 0, 64)),
+        Placement::WrongSubnet
+    );
+    assert_eq!(
+        plan.place(Ipv4Addr::new(169, 254, 3, 4)),
+        Placement::WrongSubnet
+    );
+    assert_eq!(plan.place(Ipv4Addr::UNSPECIFIED), Placement::Ignored);
+    assert_eq!(plan.place(Ipv4Addr::LOCALHOST), Placement::Ignored);
+}
+
+#[test]
+fn each_makers_search_goes_to_its_group_and_the_broadcast_address() {
+    assert_eq!(
+        Ports::REAL.sadp,
+        Some(SocketAddr::from((Ipv4Addr::new(239, 255, 255, 250), 37020)))
+    );
+    assert_eq!(
+        Ports::REAL.dahua,
+        Some(SocketAddr::from((Ipv4Addr::new(239, 255, 255, 251), 37810)))
+    );
+    assert_eq!(
+        Ports::REAL.xiongmai,
+        Some(SocketAddr::from((Ipv4Addr::BROADCAST, 34569)))
+    );
+    assert_eq!(
+        (
+            Ports::REAL.sadp_listen,
+            Ports::REAL.dahua_listen,
+            Ports::REAL.xiongmai_listen
+        ),
+        (Some(37020), Some(37810), Some(34569))
+    );
+    let broadcast = Ports::REAL.broadcast;
+    assert!(broadcast, "the real ports also use the broadcast address");
+    for target in [Ports::REAL.sadp, Ports::REAL.dahua, Ports::REAL.xiongmai]
+        .into_iter()
+        .flatten()
+    {
+        assert!(is_link_target(&target), "{target}: only on a local network");
+    }
+    assert!(!is_link_target(&SocketAddr::from((
+        Ipv4Addr::LOCALHOST,
+        37020
+    ))));
+}
+
+#[test]
+fn merging_by_mac_keeps_the_reachable_address_and_never_contacts_the_other() {
+    let outside = sadp_candidate(
+        "c".into(),
+        Ipv4Addr::new(192, 0, 0, 64),
+        SadpDevice {
+            mac: Some("bc:ba:c2:01:02:03".into()),
+            ..SadpDevice::default()
+        },
+        true,
+    );
+    let mut inside = xiongmai_candidate(
+        "c".into(),
+        Ipv4Addr::new(192, 168, 50, 30),
+        XmDevice::default(),
+        false,
+    );
+    inside.device_urls = vec!["http://192.168.50.30/onvif/device_service".into()];
+    let merged = merge(outside.clone(), inside);
+    assert_eq!(merged.address, Ipv4Addr::new(192, 168, 50, 30));
+    assert!(!merged.outside_network);
+    let both_out = merge(
+        outside,
+        xiongmai_candidate(
+            "c".into(),
+            Ipv4Addr::new(169, 254, 1, 1),
+            XmDevice::default(),
+            true,
+        ),
+    );
+    assert!(both_out.outside_network);
+    assert!(both_out.device_urls.is_empty());
 }

@@ -29,7 +29,7 @@ Camera → Stream URLs**).
 
 ### Finding cameras (Search Network)
 
-**Add Camera → Search Network** looks for cameras in three ways:
+**Add Camera → Search Network** looks for cameras in these ways:
 
 - **ONVIF WS-Discovery:** a `Probe` for ONVIF video devices (and one for any
   ONVIF device), sent to the multicast group 239.255.255.250 port 3702 and,
@@ -37,12 +37,61 @@ Camera → Stream URLs**).
   then asked who it is (`GetDeviceInformation`) without a password, and, if it
   allows that, for its streams.
 - **Hikvision SADP** (not ONVIF): the inquiry Hikvision's own tools use, which
-  also finds Hikvision cameras with ONVIF turned off or not yet activated.
+  also finds Hikvision cameras with ONVIF turned off or not yet activated
+  (UDP 37020, group 239.255.255.250).
+- **Dahua DHDiscover** (not ONVIF): the search Dahua-family devices answer
+  (UDP 37810, group 239.255.255.251).
+- **Xiongmai discovery** (not ONVIF): the search Xiongmai-family devices answer
+  (UDP 34569, broadcast).
 - **An RTSP port check** (not ONVIF): a connection to port 554 and one RTSP
   `OPTIONS` request, for devices that answer neither of the above.
 
 Each result shows whether the camera is ready, needs a password, could not be
-reached, or is (or may be) a camera already added.
+reached, or is (or may be) a camera already added. A device that answers more
+than one of these searches is one result, matched by its address or its MAC
+address.
+
+### Cameras on the wrong subnet
+
+A new or reset camera often sits on its factory address (such as 192.0.0.64,
+192.168.1.64 or 192.168.1.108) or on a link-local 169.254.x.x address, which is
+not on the recorder's network. The makers' discovery searches and ONVIF
+discovery are multicast or broadcast on the local network, so such a camera
+still answers them. NeuroWatch lists it with a **Wrong subnet** badge, its MAC
+address, where it is and where the recorder is. It cannot be added there, and
+nothing else is sent to it.
+
+| Camera family | Found on another subnet | Fix IP |
+|---|---|---|
+| Hikvision / Annke / EZVIZ | Yes (SADP) | Fixed address or DHCP |
+| Xiongmai / XMeye / iCSee | Yes (Xiongmai discovery) | Fixed address |
+| Dahua / Amcrest / Lorex IP / Imou | Yes (DHDiscover) | No: found only |
+| Other ONVIF cameras | When they answer WS-Discovery | No |
+
+More brands will be added over time.
+
+**Fix IP** (on the Search tab) moves a supported camera onto the recorder's
+network:
+
+- It shows the camera, its MAC address, its address now and the address it
+  will get (a free one on the recorder's network, which you can change) or
+  DHCP, and sends nothing until you click **Change Address**.
+- The change is addressed to the camera's MAC address and carries its admin
+  password. Hikvision cameras get it over SADP in plain text, as the maker's
+  own tool sends it; Xiongmai-family cameras get the maker's password hash.
+  Other devices on the same network could see the message.
+- A camera that was never activated (Hikvision) or initialised (Dahua) is not
+  changed: activate it first with its maker's tool or web page.
+- A password the camera refuses counts against the same limit as camera
+  checks (two refused passwords per address in ten minutes), and a camera is
+  sent at most three refused changes in ten minutes whatever the password,
+  so it does not lock its account.
+- Only an admin, on the recorder's own desktop, can change an address. The
+  web portal, assistants and other computers are refused, and they never see
+  wrong-subnet results.
+- The change runs in the background and can be stopped. When it is done the
+  search runs again, and the camera, found by its MAC address at its new
+  address, is selected and ticked, ready to add.
 
 ### Loading a camera's streams (Automatic)
 
@@ -378,6 +427,8 @@ as example text: that is not a test of that camera.
 | What is tested | How | Tests |
 |---|---|---|
 | Search Network from the first probe to an added camera: WS-Discovery over UDP, SOAP over HTTP with a WS-Security password digest, the camera's own password, cameras already added, cloned camera identities, typed address ranges | Simulated ONVIF devices, Hikvision SADP responders and RTSP servers | `discovery/tests.rs`: `a_search_finds_the_camera_then_its_streams_with_its_own_password`, `an_open_camera_is_ready_and_recognised_from_its_streams`, `a_typed_address_is_looked_up_and_a_shared_address_is_only_a_possible_match`, `a_refusal_with_the_right_password_is_not_reported_as_a_wrong_password`, `sadp_finds_hikvision_cameras_with_onvif_off_and_flags_unactivated_ones`, `a_camera_found_by_onvif_and_sadp_is_one_result_with_both_details`, `the_rtsp_port_check_finds_devices_that_answer_nothing_else`, `cameras_sharing_a_cloned_identity_are_listed_once_per_address` |
+| Cameras on another subnet: factory (192.0.0.64) and link-local (169.254.x.x) addresses, Dahua DHDiscover, Xiongmai discovery, ONVIF replies from another subnet, one result per MAC address, searches sent to each maker's group and the broadcast address | Simulated SADP, Dahua, Xiongmai and ONVIF responders on loopback | `discovery/tests.rs`: `sadp_lists_factory_and_link_local_devices_as_on_the_wrong_subnet`, `dahua_dhdiscover_finds_devices_on_and_off_the_network`, `an_uninitialised_dahua_device_on_the_network_cannot_be_added_yet`, `the_xiongmai_discovery_finds_devices_on_and_off_the_network`, `one_device_answering_several_makers_protocols_is_one_result_by_mac`, `claims_merge_a_device_by_address_or_mac_and_stay_bounded`, `an_onvif_reply_from_another_subnet_is_kept_but_never_contacted`, `a_typed_range_ignores_devices_on_this_computers_other_networks`, `each_makers_search_goes_to_its_group_and_the_broadcast_address`, `merging_by_mac_keeps_the_reachable_address_and_never_contacts_the_other`; `discovery/dahua.rs`, `discovery/xiongmai.rs`, `discovery/sadp.rs`, `discovery/link.rs` |
+| Fix IP: Hikvision fixed address and DHCP, Xiongmai fixed address, the proposed address and its checks, unactivated cameras, Dahua found only, the shared sign-in limit and the per-camera cap, no answer, stopping, one change at a time, no change during a search, desktop only | Simulated SADP and Xiongmai responders on loopback | `discovery/ip_fix/tests.rs`: `a_hikvision_camera_on_the_factory_address_gets_the_proposed_address`, `a_hikvision_camera_can_be_switched_to_dhcp`, `wrong_passwords_spend_the_cameras_shared_sign_in_budget`, `refused_changes_are_capped_per_camera_whatever_the_password`, `an_unactivated_camera_must_be_activated_first`, `a_dahua_camera_is_found_off_the_network_but_never_changed`, `a_xiongmai_camera_gets_a_fixed_address_by_its_mac`, `a_camera_that_never_answers_is_asked_twice_at_most_then_reported`, `a_change_can_be_cancelled_and_only_one_runs_at_a_time` and others in that file; `discovery/detect/budget.rs`: `an_address_change_spends_the_same_budget_as_a_camera_check`; `ipc/handler.rs`: `camera_address_changes_are_for_this_recorders_desktop_only` |
 | Reading probe matches, device information, capabilities, media profiles (H.264 and H.265), the camera clock and stream addresses; the password digest; address pinning; when a plain-text password may be sent | Sample replies | `discovery/onvif.rs`: `a_probe_match_gives_identity_scopes_and_pinned_device_urls`, `replies_to_other_probes_and_junk_are_ignored`, `device_media_and_profile_replies_parse`, `stream_urls_are_pinned_and_lose_device_supplied_credentials`, `the_digest_matches_the_ws_security_example`, `an_address_alone_tries_the_usual_device_service_locations`, `a_clear_text_password_goes_only_over_https_or_when_opted_in`, `a_camera_that_allows_it_gets_the_clear_text_password_over_plain_http` |
 | Camera events: push with fallback to pull, pull points, renewing, unsubscribing, cameras without an event service, refusals and unreachable cameras | A simulated camera | `onvif_events/subscriber/tests.rs`: `pushed_events_open_hub_events_and_stopping_unsubscribes`, `push_that_the_camera_refuses_falls_back_to_pulling_with_a_note`, `pulled_events_open_hub_events_and_the_found_endpoint_is_reported`, `a_camera_without_an_event_service_is_unsupported`, `pull_point_creation_failures_map_to_states`, `the_camera_is_asked_which_events_it_sends_once_and_its_answer_is_kept` and others in that file |
 | Reading notifications and event properties; turning topics into event kinds | Sample replies | `onvif_events/parse.rs`: `notifications_carry_topic_operation_and_items`, `event_properties_list_the_marked_topics_without_prefixes`, `capabilities_give_pinned_event_and_ptz_urls`; `onvif_events/tracker.rs`: `topics_are_classified`, `a_digital_input_is_its_own_event_per_input` |

@@ -356,6 +356,11 @@ mod tests {
             "storage.add_folder",
             "storage.remove",
             "camera.discovery.start",
+            // Changing a wrong-subnet camera's address.
+            "camera.discovery.ip_fix_plan",
+            "camera.discovery.ip_fix",
+            "camera.discovery.ip_fix_status",
+            "camera.discovery.ip_fix_cancel",
             "camera.local_devices",
             // A camera's certificate trust: what it pins, and the change shown.
             "camera.certificate.status",

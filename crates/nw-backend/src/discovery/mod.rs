@@ -3,21 +3,33 @@
 //! The node that owns the cameras does all of it; the desktop and the web
 //! portal only ask. A search sends WS-Discovery probes (multicast on a local
 //! interface, and one by one to each address of the network or typed
-//! range), a Hikvision SADP inquiry (multicast; finds Hikvision cameras with
-//! ONVIF off), and checks the RTSP port of every address nothing answered
-//! for. It asks every ONVIF device that answers who it is, merges what each
-//! method learned about an address into one result, and keeps the results
-//! for a few minutes under opaque ids. Credentials are asked for one chosen device at a time
-//! and kept only until it is added or the cache expires. Nothing here
-//! persists a camera: `camera.discovery.add` builds the configuration and the
-//! RPC handler adds it through the same validation as `camera.add`.
+//! range), the makers' own link-local searches on a local interface
+//! (Hikvision SADP, Dahua `DHDiscover`, the Xiongmai discovery: multicast and
+//! broadcast; see [`link`]), and checks the RTSP port of every address
+//! nothing answered for. It asks every ONVIF device that answers who it is,
+//! merges what each method learned about a device (by address, and by MAC
+//! address) into one result, and keeps the results for a few minutes under
+//! opaque ids. Credentials are asked for one chosen device at a time and kept
+//! only until it is added or the cache expires. Nothing here persists a
+//! camera: `camera.discovery.add` builds the configuration and the RPC
+//! handler adds it through the same validation as `camera.add`.
+//!
+//! A device heard on the link whose address is on another network (a
+//! factory `192.0.0.64`, link-local `169.254.x.x`, another private network)
+//! is listed as on the wrong subnet and never contacted. For Hikvision and
+//! Xiongmai devices, [`ip_fix`] gives one an address on the recorder's
+//! network on an operator's confirmed request (local desktop only).
 
+pub mod dahua;
 pub mod detect;
+pub mod ip_fix;
+pub mod link;
 pub mod matchers;
 pub mod net;
 pub mod onvif;
 pub mod rtsp;
 pub mod sadp;
+pub mod xiongmai;
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -29,15 +41,17 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use nw_core::camera::{CameraConfig, CameraStream};
 use nw_core::camera_discovery::{
-    CameraRef, CandidateState, DiscoveryCandidate, DiscoveryIdentity, ScanResults, ScanStatus,
-    StreamChoice,
+    CameraRef, CandidateState, DiscoveryCandidate, DiscoveryIdentity, IpFixSupport, ScanResults,
+    ScanStatus, StreamChoice,
 };
 
+use dahua::DahuaDevice;
 use matchers::{match_camera, Match};
 use net::{HostSet, Ipv4Net};
 use onvif::{Credentials, DeviceInfo, MediaProfile, OnvifError, ProbeMatch, SoapClient};
 use rtsp::RtspDevice;
 use sadp::SadpDevice;
+use xiongmai::XmDevice;
 
 /// How long a search, its candidates and any credentials given for one stay.
 const CACHE_TTL: Duration = Duration::from_secs(10 * 60);
@@ -82,27 +96,86 @@ pub enum Scope {
     Cidr(String),
 }
 
+/// The recorder's own place on the searched network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Recorder {
+    pub address: Ipv4Addr,
+    pub prefix: u8,
+    /// The interface's default gateway, when this system says.
+    pub gateway: Option<Ipv4Addr>,
+}
+
+impl Recorder {
+    pub(crate) fn net(&self) -> Ipv4Net {
+        Ipv4Net::new(self.address, self.prefix)
+    }
+
+    /// `192.168.50.10/24`.
+    pub(crate) fn label(&self) -> String {
+        format!("{}/{}", self.address, self.prefix)
+    }
+}
+
 /// A planned search: where to multicast, which addresses to probe one by one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Plan {
     label: String,
     multicast_from: Option<Ipv4Addr>,
-    /// The network of the interface multicast goes out on.
-    local_net: Option<Ipv4Net>,
+    /// The recorder's address on the network multicast goes out on.
+    recorder: Option<Recorder>,
+    /// Every network of this computer: a device on one of them is not on
+    /// the wrong subnet (it is reachable, even when outside a typed range).
+    local_nets: Vec<Ipv4Net>,
     /// Addresses whose answers are kept.
     accept: HostSet,
     /// Addresses probed one by one: WS-Discovery, then the RTSP port.
     unicast: HostSet,
 }
 
+/// Where an answer from a device at an address belongs in a search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    /// In what was searched.
+    Inside,
+    /// Heard on the link, but on none of this computer's networks.
+    WrongSubnet,
+    /// Not kept: outside a typed range on a reachable network, or not a
+    /// device address at all.
+    Ignored,
+}
+
+impl Plan {
+    fn place(&self, address: Ipv4Addr) -> Placement {
+        if self.accept.contains(address) {
+            Placement::Inside
+        } else if !link::is_device_address(address)
+            || self.local_nets.iter().any(|net| net.contains(address))
+        {
+            Placement::Ignored
+        } else {
+            Placement::WrongSubnet
+        }
+    }
+}
+
 /// Where a search sends. Tests point every method at loopback responders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Ports {
     ws_discovery: u16,
-    /// Where SADP inquiries go; none: no SADP.
+    /// Where SADP inquiries (and address changes) go; none: no SADP.
     sadp: Option<SocketAddr>,
     /// The port SADP replies to the group arrive on.
     sadp_listen: Option<u16>,
+    /// Where Dahua searches go, and the port group replies arrive on.
+    dahua: Option<SocketAddr>,
+    dahua_listen: Option<u16>,
+    /// Where Xiongmai searches (and address changes) go, and the port the
+    /// devices broadcast their replies to.
+    xiongmai: Option<SocketAddr>,
+    xiongmai_listen: Option<u16>,
+    /// Each maker's search also goes to the limited broadcast address on its
+    /// port (where multicast is filtered). Tests on loopback leave it off.
+    broadcast: bool,
     /// The RTSP port checked; none: no port check.
     rtsp: Option<u16>,
     /// The HTTP port an RTSP-only device is asked over ONVIF on.
@@ -117,7 +190,33 @@ impl Ports {
             sadp::SADP_PORT,
         ))),
         sadp_listen: Some(sadp::SADP_PORT),
+        dahua: Some(SocketAddr::V4(std::net::SocketAddrV4::new(
+            dahua::DAHUA_GROUP,
+            dahua::DAHUA_PORT,
+        ))),
+        dahua_listen: Some(dahua::DAHUA_PORT),
+        xiongmai: Some(SocketAddr::V4(std::net::SocketAddrV4::new(
+            link::BROADCAST,
+            xiongmai::XIONGMAI_PORT,
+        ))),
+        xiongmai_listen: Some(xiongmai::XIONGMAI_PORT),
+        broadcast: true,
         rtsp: Some(rtsp::RTSP_PORT),
+        onvif_http: 80,
+    };
+
+    /// Only WS-Discovery (tests).
+    #[cfg(test)]
+    const NONE: Ports = Ports {
+        ws_discovery: 0,
+        sadp: None,
+        sadp_listen: None,
+        dahua: None,
+        dahua_listen: None,
+        xiongmai: None,
+        xiongmai_listen: None,
+        broadcast: false,
+        rtsp: None,
         onvif_http: 80,
     };
 }
@@ -127,6 +226,8 @@ impl Ports {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Origin {
     Rtsp,
+    Xiongmai,
+    Dahua,
     Sadp,
     Onvif,
 }
@@ -174,9 +275,18 @@ struct Candidate {
     /// Its ONVIF device service answered (with or without a password).
     onvif_answered: bool,
     sadp: Option<SadpDevice>,
+    dahua: Option<DahuaDevice>,
+    xiongmai: Option<XmDevice>,
     rtsp: Option<RtspDevice>,
-    /// SADP found it with an address outside the searched interface's network.
+    /// Heard on the link with an address on none of this computer's networks
+    /// (the wrong subnet): listed, never contacted.
     outside_network: bool,
+    /// The recorder's place on the searched network, for the explanation of
+    /// a wrong-subnet device and its address change.
+    recorder: Option<Recorder>,
+    /// The interface the search multicast on: an address change goes out
+    /// on it too (none: tests on loopback).
+    link_iface: Option<Ipv4Addr>,
 }
 
 struct Scan {
@@ -197,8 +307,11 @@ struct Inner {
     candidates: HashMap<String, Candidate>,
     /// Stream detections of typed-in cameras (`detect`).
     detects: HashMap<String, detect::DetectJob>,
-    /// Passwords cameras did not accept lately, per address (`detect`).
+    /// Passwords cameras did not accept lately, per address (`detect`, and
+    /// the address changes of `ip_fix`).
     sign_ins: detect::budget::SignIns,
+    /// Address changes of wrong-subnet cameras (`ip_fix`).
+    fixes: ip_fix::Fixes,
 }
 
 /// The discovery service of one node. Cheap to share; every UI uses the same one.
@@ -209,6 +322,10 @@ pub struct DiscoveryService {
     allow_loopback: bool,
     /// Ports, time limits and budgets of stream detection.
     detect: detect::DetectConfig,
+    /// Tests: the recorder's place on a loopback search's network.
+    test_recorder: Option<Recorder>,
+    /// How long an address change waits for the camera's answer.
+    fix_timeout: Duration,
 }
 
 impl Default for DiscoveryService {
@@ -240,6 +357,8 @@ impl DiscoveryService {
             ports: Ports::REAL,
             allow_loopback: false,
             detect: detect::DetectConfig::real(),
+            test_recorder: None,
+            fix_timeout: ip_fix::ANSWER_TIMEOUT,
         }
     }
 
@@ -248,10 +367,7 @@ impl DiscoveryService {
     fn for_test(ws_discovery_port: u16) -> Self {
         Self::with_ports(Ports {
             ws_discovery: ws_discovery_port,
-            sadp: None,
-            sadp_listen: None,
-            rtsp: None,
-            onvif_http: 80,
+            ..Ports::NONE
         })
     }
 
@@ -262,7 +378,22 @@ impl DiscoveryService {
             ports,
             allow_loopback: true,
             detect: detect::DetectConfig::real(),
+            test_recorder: None,
+            fix_timeout: Duration::from_millis(1500),
         }
+    }
+
+    /// A loopback search as if the recorder were at `address/prefix`
+    /// (gateway `.1`): devices elsewhere are on the wrong subnet.
+    #[cfg(test)]
+    fn with_recorder(mut self, address: Ipv4Addr, prefix: u8) -> Self {
+        let net = Ipv4Net::new(address, prefix);
+        self.test_recorder = Some(Recorder {
+            address,
+            prefix,
+            gateway: Some(Ipv4Addr::from(u32::from(net.network) + 1)),
+        });
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -271,12 +402,40 @@ impl DiscoveryService {
 
     fn plan(&self, scope: &Scope, from_portal: bool) -> Result<Plan> {
         let interfaces = net::interfaces();
+        let all_nets: Vec<Ipv4Net> = interfaces
+            .iter()
+            .filter_map(|iface| {
+                let address: Ipv4Addr = iface.address.parse().ok()?;
+                Some(Ipv4Net::new(address, iface.prefix))
+            })
+            .collect();
+        let mut plan = self.plan_scope(scope, from_portal, &interfaces)?;
+        // A device on any network of this computer is reachable, not on the
+        // wrong subnet.
+        for net in all_nets {
+            if !plan.local_nets.contains(&net) {
+                plan.local_nets.push(net);
+            }
+        }
+        Ok(plan)
+    }
+
+    fn plan_scope(
+        &self,
+        scope: &Scope,
+        from_portal: bool,
+        interfaces: &[nw_core::camera_discovery::DiscoveryInterface],
+    ) -> Result<Plan> {
         let on_interface = |iface: &nw_core::camera_discovery::DiscoveryInterface| -> Result<Plan> {
             let address: Ipv4Addr = iface
                 .address
                 .parse()
                 .map_err(|_| DiscoveryError("interface has no IPv4 address".into()))?;
-            Ok(interface_plan(address, iface.prefix))
+            let mut plan = interface_plan(address, iface.prefix);
+            if let Some(recorder) = plan.recorder.as_mut() {
+                recorder.gateway = net::interface_gateway(&iface.id);
+            }
+            Ok(plan)
         };
         match scope {
             Scope::Current => match interfaces.iter().find(|i| i.primary) {
@@ -299,13 +458,20 @@ impl DiscoveryService {
                     interfaces.iter().find_map(|iface| {
                         let address: Ipv4Addr = iface.address.parse().ok()?;
                         let net = Ipv4Net::new(address, iface.prefix);
-                        net.contains(first).then_some((address, net))
+                        net.contains(first).then(|| Recorder {
+                            address,
+                            prefix: iface.prefix,
+                            gateway: net::interface_gateway(&iface.id),
+                        })
                     })
                 });
+                // Tests: a loopback range stands in for a local network.
+                let recorder = local.or(self.test_recorder.filter(|_| loopback));
                 Ok(Plan {
                     label: hosts.label(),
-                    multicast_from: local.map(|(address, _)| address),
-                    local_net: local.map(|(_, net)| net),
+                    multicast_from: local.map(|recorder| recorder.address),
+                    recorder,
+                    local_nets: recorder.map(|r| r.net()).into_iter().collect(),
                     accept: hosts.clone(),
                     unicast: hosts,
                 })
@@ -621,6 +787,7 @@ fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
 
 fn prune(inner: &mut Inner) {
     detect::prune(inner);
+    ip_fix::prune_fixes(&mut inner.fixes);
     let now = Instant::now();
     inner.candidates.retain(|_, c| c.expires > now);
     inner.scans.retain(|_, s| {
@@ -733,6 +900,8 @@ fn present(candidate: &Candidate, cameras: &[CameraConfig]) -> DiscoveryCandidat
             "onvif",
         ),
         (candidate.sadp.is_some(), "sadp"),
+        (candidate.dahua.is_some(), "dahua"),
+        (candidate.xiongmai.is_some(), "xiongmai"),
         (
             candidate.origin == Origin::Rtsp || candidate.rtsp.is_some(),
             "rtsp",
@@ -742,13 +911,23 @@ fn present(candidate: &Candidate, cameras: &[CameraConfig]) -> DiscoveryCandidat
     .filter(|(found, _)| *found)
     .map(|(_, how)| how.to_owned())
     .collect();
-    let sadp = candidate.sadp.as_ref();
+    let link = link_details(candidate);
     DiscoveryCandidate {
         candidate_id: candidate.id.clone(),
         found_by,
-        serial: sadp.and_then(|d| d.serial.clone()),
-        mac: sadp.and_then(|d| d.mac.clone()),
-        activated: sadp.and_then(|d| d.activated),
+        serial: link.serial,
+        mac: link.mac,
+        activated: candidate.sadp.as_ref().and_then(|d| d.activated),
+        initialized: candidate.dahua.as_ref().and_then(|d| d.initialized),
+        subnet_mask: link.subnet_mask.map(|m| m.to_string()),
+        gateway: link.gateway.map(|g| g.to_string()),
+        dhcp_enabled: link.dhcp,
+        wrong_subnet: candidate.outside_network,
+        recorder_network: candidate
+            .outside_network
+            .then(|| candidate.recorder.map(|r| r.label()))
+            .flatten(),
+        ip_fix_support: ip_fix_support(candidate),
         stream_url_needed: stream_url_needed(candidate),
         note: note_of(candidate),
         address,
@@ -791,9 +970,82 @@ fn new_candidate(
         origin: Origin::Onvif,
         onvif_answered: false,
         sadp: None,
+        dahua: None,
+        xiongmai: None,
         rtsp: None,
         outside_network: false,
+        recorder: None,
+        link_iface: None,
     }
+}
+
+/// What the makers' discovery answers told about a device, the first that
+/// knows each detail winning (SADP, then Dahua, then Xiongmai).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct LinkDetails {
+    mac: Option<String>,
+    serial: Option<String>,
+    subnet_mask: Option<Ipv4Addr>,
+    gateway: Option<Ipv4Addr>,
+    dhcp: Option<bool>,
+}
+
+fn link_details(candidate: &Candidate) -> LinkDetails {
+    let sadp = candidate.sadp.as_ref();
+    let dahua = candidate.dahua.as_ref();
+    let xm = candidate.xiongmai.as_ref();
+    LinkDetails {
+        mac: sadp
+            .and_then(|d| d.mac.clone())
+            .or_else(|| dahua.and_then(|d| d.mac.clone()))
+            .or_else(|| xm.and_then(|d| d.mac.clone()))
+            .and_then(|mac| link::normalized_mac(&mac)),
+        serial: sadp
+            .and_then(|d| d.serial.clone())
+            .or_else(|| dahua.and_then(|d| d.serial.clone()))
+            .or_else(|| xm.and_then(|d| d.serial.clone())),
+        subnet_mask: sadp
+            .and_then(|d| d.subnet_mask)
+            .or_else(|| dahua.and_then(|d| d.subnet_mask))
+            .or_else(|| xm.and_then(|d| d.subnet_mask)),
+        gateway: sadp
+            .and_then(|d| d.gateway)
+            .or_else(|| dahua.and_then(|d| d.gateway))
+            .or_else(|| xm.and_then(|d| d.gateway)),
+        dhcp: sadp
+            .and_then(|d| d.dhcp)
+            .or_else(|| dahua.and_then(|d| d.dhcp)),
+    }
+}
+
+/// Whether NeuroWatch can give a wrong-subnet device an address on the
+/// recorder's network (`ip_fix`); none for a device on the right one, or
+/// one no maker's discovery found (ONVIF only).
+fn ip_fix_support(candidate: &Candidate) -> Option<IpFixSupport> {
+    if !candidate.outside_network {
+        return None;
+    }
+    let has_mac = link_details(candidate).mac.is_some();
+    if let Some(sadp) = &candidate.sadp {
+        return Some(if sadp.activated == Some(false) {
+            IpFixSupport::NeedsActivation
+        } else if has_mac {
+            IpFixSupport::Supported
+        } else {
+            IpFixSupport::DiscoveryOnly
+        });
+    }
+    if candidate.xiongmai.is_some() {
+        return Some(if has_mac {
+            IpFixSupport::Supported
+        } else {
+            IpFixSupport::DiscoveryOnly
+        });
+    }
+    candidate
+        .dahua
+        .as_ref()
+        .map(|_| IpFixSupport::DiscoveryOnly)
 }
 
 fn blank_probe() -> ProbeMatch {
@@ -836,6 +1088,59 @@ fn sadp_candidate(id: String, address: Ipv4Addr, device: SadpDevice, outside: bo
     candidate
 }
 
+/// A Dahua device `DHDiscover` found. Like SADP's: its ONVIF service is
+/// asked once on its HTTP port, and without ONVIF it is added with Dahua's
+/// stream paths.
+fn dahua_candidate(id: String, address: Ipv4Addr, device: DahuaDevice, outside: bool) -> Candidate {
+    let mut candidate = new_candidate(id, address, blank_probe(), Vec::new());
+    candidate.origin = Origin::Dahua;
+    candidate.outside_network = outside;
+    candidate.info = DeviceInfo {
+        // An OEM brand names itself; the stream paths are Dahua's either way.
+        manufacturer: Some(match &device.vendor {
+            Some(vendor) if !vendor.to_ascii_lowercase().contains("dahua") => {
+                format!("{vendor} (Dahua)")
+            }
+            _ => "Dahua".into(),
+        }),
+        model: device.model.clone(),
+        firmware: device.firmware.clone(),
+    };
+    if !outside && device.initialized != Some(false) {
+        candidate.device_urls = vec![device_url(address, device.http_port.unwrap_or(80))];
+    }
+    candidate.dahua = Some(device);
+    candidate
+}
+
+/// The port most Xiongmai cameras serve ONVIF on.
+const XIONGMAI_ONVIF_PORT: u16 = 8899;
+
+/// A Xiongmai device its maker's discovery found. Its ONVIF service is
+/// asked on its usual port and its HTTP port.
+fn xiongmai_candidate(id: String, address: Ipv4Addr, device: XmDevice, outside: bool) -> Candidate {
+    let mut candidate = new_candidate(id, address, blank_probe(), Vec::new());
+    candidate.origin = Origin::Xiongmai;
+    candidate.outside_network = outside;
+    candidate.info = DeviceInfo {
+        manufacturer: Some("Xiongmai".into()),
+        model: None,
+        firmware: device.firmware.clone(),
+    };
+    candidate.name = device
+        .name
+        .clone()
+        .filter(|n| !n.eq_ignore_ascii_case("localhost"));
+    if !outside {
+        candidate.device_urls = vec![
+            device_url(address, XIONGMAI_ONVIF_PORT),
+            device_url(address, device.http_port.unwrap_or(80)),
+        ];
+    }
+    candidate.xiongmai = Some(device);
+    candidate
+}
+
 /// A device whose RTSP port answered. Its ONVIF service is asked once on
 /// the usual port, in case only its discovery is off.
 fn rtsp_candidate(id: String, device: RtspDevice, onvif_http: u16) -> Candidate {
@@ -861,6 +1166,15 @@ fn merge(existing: Candidate, new: Candidate) -> Candidate {
         (existing, new)
     };
     base.id = id;
+    // Merged by MAC address from two addresses: the one this recorder can
+    // reach is shown, and the device is on the wrong subnet only if every
+    // answer said so.
+    if base.address != other.address && base.outside_network && !other.outside_network {
+        base.address = other.address;
+        base.device_urls.clear();
+    }
+    base.recorder = base.recorder.or(other.recorder);
+    base.link_iface = base.link_iface.or(other.link_iface);
     base.endpoint_reference = base.endpoint_reference.or(other.endpoint_reference);
     for url in other.device_urls {
         if !base.device_urls.contains(&url) {
@@ -881,9 +1195,14 @@ fn merge(existing: Candidate, new: Candidate) -> Candidate {
     }
     base.credentials = base.credentials.or(other.credentials);
     base.sadp = base.sadp.or(other.sadp);
+    base.dahua = base.dahua.or(other.dahua);
+    base.xiongmai = base.xiongmai.or(other.xiongmai);
     base.rtsp = base.rtsp.or(other.rtsp);
-    // Only SADP sees devices outside the network; any other answer is from inside.
     base.outside_network &= other.outside_network;
+    if base.outside_network {
+        // Never contacted where it cannot be reached.
+        base.device_urls.clear();
+    }
     if other.reach.rank() > base.reach.rank() {
         base.reach = other.reach;
     }
@@ -896,11 +1215,18 @@ fn merge(existing: Candidate, new: Candidate) -> Candidate {
 fn template_streams(candidate: &Candidate) -> Option<Vec<CachedStream>> {
     if candidate.hikvision_hint || is_hikvision(candidate) {
         Some(hikvision_streams(candidate.address))
-    } else if is_maker(candidate, "dahua") {
+    } else if candidate.dahua.is_some() || is_maker(candidate, "dahua") {
         Some(numbered(onvif::dahua_profiles(candidate.address)))
     } else {
         None
     }
+}
+
+/// Must be activated (Hikvision) or initialised (Dahua) with its admin
+/// password before anything else.
+fn needs_activation(candidate: &Candidate) -> bool {
+    candidate.sadp.as_ref().and_then(|d| d.activated) == Some(false)
+        || candidate.dahua.as_ref().and_then(|d| d.initialized) == Some(false)
 }
 
 /// Answers RTSP only, from a maker whose stream paths are unknown.
@@ -913,9 +1239,8 @@ fn stream_url_needed(candidate: &Candidate) -> bool {
 
 /// Why a candidate cannot be added from a search, if it cannot.
 fn refusal(candidate: &Candidate) -> Option<String> {
-    let blocked = candidate.sadp.as_ref().and_then(|d| d.activated) == Some(false)
-        || candidate.outside_network
-        || stream_url_needed(candidate);
+    let blocked =
+        needs_activation(candidate) || candidate.outside_network || stream_url_needed(candidate);
     if blocked {
         note_of(candidate)
     } else {
@@ -936,14 +1261,17 @@ fn settle(candidate: &mut Candidate) {
 /// A short explanation for the operator, when the result needs one.
 fn note_of(candidate: &Candidate) -> Option<String> {
     let address = candidate.address;
+    if candidate.outside_network {
+        return Some(wrong_subnet_note(candidate));
+    }
     if candidate.sadp.as_ref().and_then(|d| d.activated) == Some(false) {
         return Some(format!(
             "Not activated yet: set its admin password on its web page (http://{address}) or with Hikvision SADP, then search again."
         ));
     }
-    if candidate.outside_network {
+    if candidate.dahua.as_ref().and_then(|d| d.initialized) == Some(false) {
         return Some(format!(
-            "Its address {address} is outside this recorder's network. Give it an address on this network (with Hikvision SADP or its web page), then search again."
+            "Not initialised yet: set its admin password on its web page (http://{address}) or with the maker's configuration tool, then search again."
         ));
     }
     if stream_url_needed(candidate) {
@@ -965,6 +1293,39 @@ fn note_of(candidate: &Candidate) -> Option<String> {
         ));
     }
     None
+}
+
+/// "Wrong subnet: camera is on 192.0.0.64, this recorder is on
+/// 192.168.50.10/24." and what can be done about it.
+fn wrong_subnet_note(candidate: &Candidate) -> String {
+    let address = candidate.address;
+    let first = match candidate.recorder {
+        Some(recorder) => format!(
+            "Wrong subnet: camera is on {address}, this recorder is on {}.",
+            recorder.label()
+        ),
+        None => format!("Wrong subnet: camera is on {address}, outside the network searched."),
+    };
+    let then = match ip_fix_support(candidate) {
+        Some(IpFixSupport::Supported) => {
+            "Select it and click Fix IP to give it an address on this network (it asks for the camera's admin password), then add it.".to_owned()
+        }
+        Some(IpFixSupport::NeedsActivation) => {
+            "Not activated yet: activate it first (set its admin password with Hikvision SADP), then NeuroWatch can give it an address on this network.".to_owned()
+        }
+        Some(IpFixSupport::DiscoveryOnly) if candidate.dahua.is_some() => {
+            let init = if candidate.dahua.as_ref().and_then(|d| d.initialized) == Some(false) {
+                "Not initialised yet: set its admin password first. "
+            } else {
+                ""
+            };
+            format!(
+                "{init}NeuroWatch finds Dahua-family cameras on another subnet, but cannot change their address yet: give it an address on this network with the maker's configuration tool or its web page, then search again."
+            )
+        }
+        _ => "Give it an address on this network with its maker's tool or web page, then search again.".to_owned(),
+    };
+    format!("{first} {then}")
 }
 
 /// A device known only by its address, asked who it is: its ONVIF
@@ -1290,7 +1651,12 @@ fn interface_plan(address: Ipv4Addr, prefix: u8) -> Plan {
     Plan {
         label,
         multicast_from: Some(address),
-        local_net: Some(net),
+        recorder: Some(Recorder {
+            address,
+            prefix,
+            gateway: None,
+        }),
+        local_nets: vec![net],
         accept: HostSet::from_net(net),
         unicast,
     }
@@ -1301,14 +1667,75 @@ fn interface_plan(address: Ipv4Addr, prefix: u8) -> Plan {
 enum Heard {
     Onvif(Ipv4Addr, ProbeMatch),
     Sadp(Ipv4Addr, SadpDevice),
+    Dahua(Ipv4Addr, DahuaDevice),
+    Xiongmai(Ipv4Addr, XmDevice),
     Rtsp(RtspDevice),
 }
 
-/// The methods that reported an address so far, under its one candidate id.
+/// The makers' link-local discovery protocols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkFamily {
+    Sadp,
+    Dahua,
+    Xiongmai,
+}
+
+/// The methods that reported a device so far.
+#[derive(Debug, Default)]
 struct Claim {
-    id: String,
     onvif: bool,
     sadp: bool,
+    dahua: bool,
+    xiongmai: bool,
+}
+
+impl Claim {
+    fn heard(&mut self, family: LinkFamily) -> &mut bool {
+        match family {
+            LinkFamily::Sadp => &mut self.sadp,
+            LinkFamily::Dahua => &mut self.dahua,
+            LinkFamily::Xiongmai => &mut self.xiongmai,
+        }
+    }
+}
+
+/// One candidate per device: by address, and by MAC address across the
+/// makers' protocols (a device that answered two of them, or from two
+/// addresses, is one result).
+#[derive(Debug, Default)]
+struct Claims {
+    by_id: HashMap<String, Claim>,
+    by_address: HashMap<Ipv4Addr, String>,
+    by_mac: HashMap<String, String>,
+}
+
+impl Claims {
+    fn knows(&self, address: Ipv4Addr) -> bool {
+        self.by_address.contains_key(&address)
+    }
+
+    /// The candidate id of the device at `address` (or with `mac`), a new
+    /// one when neither was heard yet; none past [`MAX_CANDIDATES`].
+    fn claim(&mut self, address: Ipv4Addr, mac: Option<&str>) -> Option<(String, &mut Claim)> {
+        let known = self
+            .by_address
+            .get(&address)
+            .or_else(|| mac.and_then(|mac| self.by_mac.get(mac)))
+            .cloned();
+        let id = match known {
+            Some(id) => id,
+            None if self.by_id.len() >= MAX_CANDIDATES => return None,
+            None => opaque_id(),
+        };
+        self.by_address.entry(address).or_insert_with(|| id.clone());
+        if let Some(mac) = mac {
+            self.by_mac
+                .entry(mac.to_owned())
+                .or_insert_with(|| id.clone());
+        }
+        let claim = self.by_id.entry(id.clone()).or_default();
+        Some((id, claim))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1327,7 +1754,7 @@ fn set_probed(inner: &Mutex<Inner>, scan_id: &str, probed: u64) {
 }
 
 /// Keep a candidate of a search, merged with what the search already knows
-/// about its address (same candidate id).
+/// about the device (same candidate id).
 fn upsert(inner: &Mutex<Inner>, scan_id: &str, candidate: Candidate) {
     let mut guard = lock(inner);
     let inner = &mut *guard;
@@ -1345,67 +1772,112 @@ fn upsert(inner: &Mutex<Inner>, scan_id: &str, candidate: Candidate) {
     inner.candidates.insert(id, candidate);
 }
 
-fn claim(claims: &mut HashMap<Ipv4Addr, Claim>, ip: Ipv4Addr) -> Option<&mut Claim> {
-    if !claims.contains_key(&ip) && claims.len() >= MAX_CANDIDATES {
+/// A device a maker's discovery found: kept when its advertised address is
+/// in what was searched, or on none of this computer's networks (the wrong
+/// subnet: listed, never contacted).
+fn admit_link(
+    address: Ipv4Addr,
+    mac: Option<&str>,
+    family: LinkFamily,
+    plan: &Plan,
+    claims: &mut Claims,
+    build: impl FnOnce(String, bool) -> Candidate,
+) -> Option<(Candidate, bool)> {
+    let outside = match plan.place(address) {
+        Placement::Inside => false,
+        Placement::WrongSubnet => true,
+        Placement::Ignored => return None,
+    };
+    let mac = mac.and_then(link::normalized_mac);
+    let (id, claim) = claims.claim(address, mac.as_deref())?;
+    let heard = claim.heard(family);
+    if *heard {
         return None;
     }
-    Some(claims.entry(ip).or_insert_with(|| Claim {
-        id: opaque_id(),
-        onvif: false,
-        sadp: false,
-    }))
+    *heard = true;
+    let onvif = claim.onvif;
+    let mut candidate = build(id, outside);
+    candidate.recorder = plan.recorder;
+    candidate.link_iface = plan.multicast_from;
+    let ask = !candidate.device_urls.is_empty() && !onvif;
+    Some((candidate, ask))
 }
 
 /// What to keep of an answer: a candidate, and whether to ask its ONVIF
-/// service who it is first. One candidate per address, whichever methods
+/// service who it is first. One candidate per device, whichever methods
 /// found it.
 fn admit(
     heard: Heard,
     plan: &Plan,
     ports: &Ports,
-    claims: &mut HashMap<Ipv4Addr, Claim>,
+    claims: &mut Claims,
 ) -> Option<(Candidate, bool)> {
     match heard {
         Heard::Onvif(ip, found) => {
-            if !plan.accept.contains(ip) && !ip.is_loopback() {
-                return None;
-            }
-            let claim = claim(claims, ip)?;
+            // Tests answer from loopback addresses outside what they search.
+            let outside = match plan.place(ip) {
+                _ if ip.is_loopback() => false,
+                Placement::Inside => false,
+                Placement::WrongSubnet => true,
+                Placement::Ignored => return None,
+            };
+            let (id, claim) = claims.claim(ip, None)?;
             if claim.onvif {
                 return None;
             }
             claim.onvif = true;
-            let urls = found.device_urls.clone();
-            Some((new_candidate(claim.id.clone(), ip, found, urls), true))
+            // A wrong-subnet device's reply arrived (its maker answers at
+            // Layer 2), but nothing more is asked of it: it is not reachable.
+            let urls = if outside {
+                Vec::new()
+            } else {
+                found.device_urls.clone()
+            };
+            let mut candidate = new_candidate(id, ip, found, urls);
+            candidate.outside_network = outside;
+            candidate.recorder = plan.recorder;
+            candidate.link_iface = plan.multicast_from;
+            Some((candidate, !outside))
         }
         Heard::Sadp(ip, device) => {
-            // SADP is heard across the whole link: a device configured for
-            // another network is listed (it cannot be added until moved).
-            let outside = if plan.accept.contains(ip) {
-                false
-            } else if plan.local_net.is_some_and(|net| !net.contains(ip)) && ip.is_private() {
-                true
-            } else {
-                return None;
-            };
-            let claim = claim(claims, ip)?;
-            if claim.sadp {
-                return None;
-            }
-            claim.sadp = true;
-            let candidate = sadp_candidate(claim.id.clone(), ip, device, outside);
-            let ask = !candidate.device_urls.is_empty() && !claim.onvif;
-            Some((candidate, ask))
+            let mac = device.mac.clone();
+            admit_link(
+                ip,
+                mac.as_deref(),
+                LinkFamily::Sadp,
+                plan,
+                claims,
+                |id, outside| sadp_candidate(id, ip, device, outside),
+            )
+        }
+        Heard::Dahua(ip, device) => {
+            let mac = device.mac.clone();
+            admit_link(
+                ip,
+                mac.as_deref(),
+                LinkFamily::Dahua,
+                plan,
+                claims,
+                |id, outside| dahua_candidate(id, ip, device, outside),
+            )
+        }
+        Heard::Xiongmai(ip, device) => {
+            let mac = device.mac.clone();
+            admit_link(
+                ip,
+                mac.as_deref(),
+                LinkFamily::Xiongmai,
+                plan,
+                claims,
+                |id, outside| xiongmai_candidate(id, ip, device, outside),
+            )
         }
         Heard::Rtsp(device) => {
-            if claims.contains_key(&device.address) || !plan.accept.contains(device.address) {
+            if claims.knows(device.address) || !plan.accept.contains(device.address) {
                 return None;
             }
-            let claim = claim(claims, device.address)?;
-            Some((
-                rtsp_candidate(claim.id.clone(), device, ports.onvif_http),
-                true,
-            ))
+            let (id, _) = claims.claim(device.address, None)?;
+            Some((rtsp_candidate(id, device, ports.onvif_http), true))
         }
     }
 }
@@ -1436,14 +1908,28 @@ async fn listen_ws_discovery(
     }
 }
 
-async fn listen_sadp(socket: Arc<tokio::net::UdpSocket>, heard: tokio::sync::mpsc::Sender<Heard>) {
+/// Answers to one maker's search, on its sending socket or its group port.
+async fn listen_link(
+    socket: Arc<tokio::net::UdpSocket>,
+    family: LinkFamily,
+    heard: tokio::sync::mpsc::Sender<Heard>,
+) {
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         match socket.recv_from(&mut buf).await {
             Ok((len, SocketAddr::V4(from))) => {
-                if let Some(device) = sadp::parse_reply(buf.get(..len).unwrap_or_default()) {
-                    let ip = device.address.unwrap_or(*from.ip());
-                    if heard.send(Heard::Sadp(ip, device)).await.is_err() {
+                let bytes = buf.get(..len).unwrap_or_default();
+                let sender = *from.ip();
+                let found = match family {
+                    LinkFamily::Sadp => sadp::parse_reply(bytes)
+                        .map(|d| Heard::Sadp(d.address.unwrap_or(sender), d)),
+                    LinkFamily::Dahua => dahua::parse_reply(bytes)
+                        .map(|d| Heard::Dahua(d.address.unwrap_or(sender), d)),
+                    LinkFamily::Xiongmai => xiongmai::parse_reply(bytes)
+                        .map(|d| Heard::Xiongmai(d.address.unwrap_or(sender), d)),
+                };
+                if let Some(found) = found {
+                    if heard.send(found).await.is_err() {
                         return;
                     }
                 }
@@ -1451,6 +1937,22 @@ async fn listen_sadp(socket: Arc<tokio::net::UdpSocket>, heard: tokio::sync::mps
             Ok(_) => {}
             Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
         }
+    }
+}
+
+/// One maker's search: its messages, its socket, where it goes.
+struct LinkProbe {
+    socket: Arc<tokio::net::UdpSocket>,
+    targets: Vec<SocketAddr>,
+    messages: Vec<Vec<u8>>,
+}
+
+/// A multicast group or the broadcast address: only for a search of a
+/// local network (tests send to a loopback responder instead).
+fn is_link_target(target: &SocketAddr) -> bool {
+    match target {
+        SocketAddr::V4(v4) => v4.ip().is_multicast() || v4.ip().is_broadcast(),
+        SocketAddr::V6(_) => true,
     }
 }
 
@@ -1464,7 +1966,7 @@ struct Sender {
     ports: Ports,
     socket: Arc<tokio::net::UdpSocket>,
     ids: Vec<String>,
-    sadp: Option<(Arc<tokio::net::UdpSocket>, SocketAddr)>,
+    link: Vec<LinkProbe>,
     claimed: Arc<Mutex<HashSet<Ipv4Addr>>>,
     heard: tokio::sync::mpsc::Sender<Heard>,
     cancelled: Arc<AtomicBool>,
@@ -1488,7 +1990,6 @@ impl Sender {
     }
 
     async fn run(self) {
-        let inquiry = sadp::inquiry(&sadp::new_uuid());
         for _ in 0..2 {
             if self.plan.multicast_from.is_some() {
                 for (id, video) in self.ids.iter().zip([true, false]) {
@@ -1501,8 +2002,12 @@ impl Sender {
                         .await;
                 }
             }
-            if let Some((socket, target)) = &self.sadp {
-                let _ = socket.send_to(inquiry.as_bytes(), target).await;
+            for probe in &self.link {
+                for target in &probe.targets {
+                    for message in &probe.messages {
+                        let _ = probe.socket.send_to(message, target).await;
+                    }
+                }
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -1599,30 +2104,75 @@ async fn run_scan(
         heard_tx.clone(),
     ));
 
-    // SADP: multicast only on a local network (or a test's loopback
-    // responder). Best effort: a port that cannot be opened skips it.
-    let sadp_target = ports
-        .sadp
-        .filter(|target| !target.ip().is_multicast() || plan.multicast_from.is_some());
-    let sadp = sadp_target.and_then(|target| match probe_socket(plan.multicast_from) {
-        Ok(socket) => Some((Arc::new(socket), target)),
-        Err(error) => {
-            tracing::debug!(%error, "SADP inquiry socket could not be opened; skipping SADP");
-            None
-        }
-    });
-    if let Some((socket, _)) = &sadp {
-        listeners.spawn(listen_sadp(Arc::clone(socket), heard_tx.clone()));
-        if let (Some(port), Some(iface)) = (ports.sadp_listen, plan.multicast_from) {
-            match sadp::listener(iface, port) {
+    // The makers' searches: multicast and broadcast only on a local network
+    // (or a test's loopback responder). Best effort: a socket or port that
+    // cannot be opened skips that maker, or hears only direct replies.
+    let families = [
+        (
+            LinkFamily::Sadp,
+            ports.sadp,
+            ports.sadp_listen,
+            Some(sadp::SADP_GROUP),
+        ),
+        (
+            LinkFamily::Dahua,
+            ports.dahua,
+            ports.dahua_listen,
+            Some(dahua::DAHUA_GROUP),
+        ),
+        (
+            LinkFamily::Xiongmai,
+            ports.xiongmai,
+            ports.xiongmai_listen,
+            None,
+        ),
+    ];
+    let mut link_probes = Vec::new();
+    for (family, target, listen, group) in families {
+        let Some(target) =
+            target.filter(|target| !is_link_target(target) || plan.multicast_from.is_some())
+        else {
+            continue;
+        };
+        let socket = match link::sender(plan.multicast_from) {
+            Ok(socket) => Arc::new(socket),
+            Err(error) => {
+                tracing::debug!(%error, ?family, "Search socket could not be opened; skipping this maker's discovery");
+                continue;
+            }
+        };
+        listeners.spawn(listen_link(Arc::clone(&socket), family, heard_tx.clone()));
+        if let (Some(port), Some(iface)) = (listen, plan.multicast_from) {
+            match link::listener(group, iface, port) {
                 Ok(listener) => {
-                    listeners.spawn(listen_sadp(Arc::new(listener), heard_tx.clone()));
+                    listeners.spawn(listen_link(Arc::new(listener), family, heard_tx.clone()));
                 }
                 Err(error) => {
-                    tracing::debug!(%error, port, "SADP group port could not be opened; hearing direct replies only");
+                    tracing::debug!(%error, port, ?family, "Discovery port could not be opened; hearing direct replies only");
                 }
             }
         }
+        let mut targets = vec![target];
+        let broadcast = SocketAddr::from((link::BROADCAST, target.port()));
+        if ports.broadcast && plan.multicast_from.is_some() && !targets.contains(&broadcast) {
+            targets.push(broadcast);
+        }
+        let messages = match family {
+            LinkFamily::Sadp => {
+                let uuid = sadp::new_uuid();
+                vec![
+                    sadp::inquiry(&uuid).into_bytes(),
+                    sadp::inquiry_v32(&uuid).into_bytes(),
+                ]
+            }
+            LinkFamily::Dahua => vec![dahua::search()],
+            LinkFamily::Xiongmai => vec![xiongmai::search()],
+        };
+        link_probes.push(LinkProbe {
+            socket,
+            targets,
+            messages,
+        });
     }
 
     let claimed = Arc::new(Mutex::new(HashSet::new()));
@@ -1635,7 +2185,7 @@ async fn run_scan(
             ports,
             socket: Arc::clone(&socket),
             ids,
-            sadp,
+            link: link_probes,
             claimed: Arc::clone(&claimed),
             heard: heard_tx,
             cancelled: Arc::clone(cancelled),
@@ -1649,7 +2199,7 @@ async fn run_scan(
     // Receive until a little after the last probe, asking each new device who it is.
     let semaphore = Arc::new(tokio::sync::Semaphore::new(ENRICH_CONCURRENCY));
     let mut enrichers = tokio::task::JoinSet::new();
-    let mut claims: HashMap<Ipv4Addr, Claim> = HashMap::new();
+    let mut claims = Claims::default();
     let mut sent_at: Option<tokio::time::Instant> = None;
     let mut sending = true;
     let mut listen_until = hard_deadline;

@@ -942,6 +942,24 @@ fn cameras_are_answered_without_addresses_logins_or_masks() {
 }
 
 #[test]
+fn devices_on_another_subnet_never_reach_an_assistant() {
+    let all = grant(every_method(true));
+    let scan = json!({
+        "scan_id": "scan-1",
+        "status": "done",
+        "candidates": [
+            {"candidate_id": "cand-1", "manufacturer": "Acme"},
+            {"candidate_id": "cand-2", "manufacturer": "Hikvision",
+             "wrong_subnet": true, "recorder_network": "192.168.1.20/24",
+             "ip_fix_support": "supported"}
+        ]
+    });
+    let projected = project("camera.discovery.results", &scan, &all);
+    assert_eq!(projected["candidates"].as_array().map(Vec::len), Some(1));
+    assert_eq!(projected["candidates"][0]["manufacturer"], "Acme");
+}
+
+#[test]
 fn searches_events_pictures_and_alerts_carry_no_secrets() {
     let all = grant(every_method(true));
     let scan = json!({

@@ -31,6 +31,33 @@ def _number(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 
+def _flag(value: object) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+# ---------------------------------------------------------------------------
+# Cameras on another subnet, and changing their address
+# ---------------------------------------------------------------------------
+
+#: Camera families found on another subnet, by their makers' own discovery.
+OFF_SUBNET_FAMILIES = (
+    "Hikvision / Annke / EZVIZ",
+    "Dahua / Amcrest / Lorex IP / Imou",
+    "Xiongmai / XMeye / iCSee",
+)
+#: Camera families whose address the recorder can change with one click.
+IP_FIX_FAMILIES = ("Hikvision / Annke / EZVIZ", "Xiongmai / XMeye / iCSee")
+
+SUPPORTED_BRANDS_TEXT = (
+    "Finds cameras on other subnets too: "
+    + ", ".join(OFF_SUBNET_FAMILIES)
+    + ", and ONVIF cameras that answer. Fix IP works for "
+    + " and ".join(IP_FIX_FAMILIES)
+    + "; Dahua-family cameras are found but their address is not changed. "
+    "More brands will be added over time."
+)
+
+
 @dataclass(frozen=True)
 class Candidate:
     """A device that answered a search."""
@@ -44,12 +71,27 @@ class Candidate:
     firmware: str | None = None
     matched_name: str | None = None
     endpoint_reference: str | None = None
-    #: How the recorder found it: "onvif", "sadp" (Hikvision), "rtsp".
+    #: How the recorder found it: "onvif", "sadp" (Hikvision), "dahua",
+    #: "xiongmai", "rtsp".
     found_by: tuple[str, ...] = field(default=())
     serial: str | None = None
     mac: str | None = None
     #: False: a Hikvision device whose admin password was never set.
     activated: bool | None = None
+    #: False: a Dahua-family device that was never initialised.
+    initialized: bool | None = None
+    subnet_mask: str | None = None
+    gateway: str | None = None
+    dhcp_enabled: bool | None = None
+    #: It answered from a network this recorder is not on: it cannot be
+    #: reached until its address changes.
+    wrong_subnet: bool = False
+    #: The recorder's own network (``192.168.1.20/24``), for a wrong-subnet
+    #: device.
+    recorder_network: str | None = None
+    #: ``supported``, ``discovery_only`` or ``needs_activation``, for a
+    #: wrong-subnet device.
+    ip_fix_support: str | None = None
     #: Answers RTSP only; it can be added with a typed stream URL.
     stream_url_needed: bool = False
     note: str | None = None
@@ -75,6 +117,13 @@ class Candidate:
             serial=_text(raw.get("serial")),
             mac=_text(raw.get("mac")),
             activated=activated if isinstance(activated, bool) else None,
+            initialized=_flag(raw.get("initialized")),
+            subnet_mask=_text(raw.get("subnet_mask")),
+            gateway=_text(raw.get("gateway")),
+            dhcp_enabled=_flag(raw.get("dhcp_enabled")),
+            wrong_subnet=raw.get("wrong_subnet") is True,
+            recorder_network=_text(raw.get("recorder_network")),
+            ip_fix_support=_text(raw.get("ip_fix_support")),
             stream_url_needed=raw.get("stream_url_needed") is True,
             note=_text(raw.get("note")),
         )
@@ -94,21 +143,48 @@ class Candidate:
         how = {
             "onvif": "ONVIF",
             "sadp": "Hikvision SADP",
+            "dahua": "Dahua DHDiscover",
+            "xiongmai": "Xiongmai discovery",
             "rtsp": "RTSP port",
         }
         lines = [
             " ".join(p for p in (self.manufacturer, self.model) if p),
+            self.wrong_subnet_text or "",
             f"Serial number {self.serial}" if self.serial else "",
             f"MAC {self.mac}" if self.mac else "",
+            f"Subnet mask {self.subnet_mask}" if self.subnet_mask else "",
+            f"Gateway {self.gateway}" if self.gateway else "",
+            ""
+            if self.dhcp_enabled is None
+            else "Address from DHCP"
+            if self.dhcp_enabled
+            else "Fixed address",
             "Found by " + ", ".join(how.get(f, f) for f in self.found_by) if self.found_by else "",
             self.note or "",
         ]
         return "\n".join(line for line in lines if line)
 
     @property
+    def wrong_subnet_text(self) -> str | None:
+        """``Wrong subnet: camera is on 192.0.0.64, this recorder is on
+        192.168.1.20/24``, for a device on another subnet."""
+        if not self.wrong_subnet:
+            return None
+        where = f", this recorder is on {self.recorder_network}" if self.recorder_network else ""
+        return f"Wrong subnet: camera is on {self.address}{where}"
+
+    @property
     def status_text(self) -> str:
+        if self.wrong_subnet:
+            if self.activated is False:
+                return "Wrong subnet · Not activated"
+            if self.initialized is False:
+                return "Wrong subnet · Not initialised"
+            return "Wrong subnet"
         if self.activated is False:
             return "Not activated"
+        if self.initialized is False:
+            return "Not initialised"
         if self.stream_url_needed:
             return "Needs stream URL"
         if self.state == "already_added":
@@ -119,13 +195,174 @@ class Candidate:
 
     @property
     def can_add(self) -> bool:
-        return self.state in _ADDABLE
+        return self.state in _ADDABLE and not self.wrong_subnet
+
+    @property
+    def can_fix_ip(self) -> bool:
+        """The recorder can move it onto its own network (Fix IP)."""
+        return self.wrong_subnet and self.ip_fix_support == "supported"
+
+    @property
+    def ip_fix_hint(self) -> str | None:
+        """Why Fix IP is not offered for a wrong-subnet device, or what it does."""
+        if not self.wrong_subnet:
+            return None
+        if self.ip_fix_support == "supported":
+            return "Fix IP moves it onto this recorder's network, with its admin password."
+        if self.ip_fix_support == "needs_activation":
+            return (
+                "Not activated yet: activate it first with its maker's tool or web page, "
+                "then search again."
+            )
+        if "dahua" in self.found_by and "sadp" not in self.found_by:
+            return (
+                "Dahua-family cameras are found only: change its address with its maker's "
+                "tool or web page, then search again."
+            )
+        return (
+            "NeuroWatch cannot change this camera's address: use its maker's tool or web "
+            "page, then search again."
+        )
 
     @property
     def can_set_up(self) -> bool:
         """Can be set up by hand: an addable device, or one answering RTSP
         only (with its stream URL typed)."""
         return self.can_add or self.stream_url_needed
+
+
+def _modes(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        return ()
+    return tuple(m for m in value if m in ("static", "dhcp"))
+
+
+@dataclass(frozen=True)
+class IpFixPlan:
+    """What Fix IP would do to a wrong-subnet camera
+    (``camera.discovery.ip_fix_plan``)."""
+
+    candidate_id: str
+    family: str
+    mac: str
+    current_address: str
+    recorder_network: str
+    proposed_address: str
+    subnet_mask: str
+    gateway: str
+    model: str | None = None
+    #: ``static`` and, when the camera takes it, ``dhcp``.
+    modes: tuple[str, ...] = ("static",)
+    #: The most times one password is sent to this camera in ten minutes.
+    max_attempts: int = 0
+    #: How the change is sent, in plain words.
+    how: str = ""
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, object]) -> IpFixPlan:
+        attempts = raw.get("max_attempts")
+        return cls(
+            candidate_id=str(raw.get("candidate_id") or ""),
+            family=str(raw.get("family") or ""),
+            mac=str(raw.get("mac") or ""),
+            current_address=str(raw.get("current_address") or ""),
+            recorder_network=str(raw.get("recorder_network") or ""),
+            proposed_address=str(raw.get("proposed_address") or ""),
+            subnet_mask=str(raw.get("subnet_mask") or ""),
+            gateway=str(raw.get("gateway") or ""),
+            model=_text(raw.get("model")),
+            modes=_modes(raw.get("modes")) or ("static",),
+            max_attempts=attempts
+            if isinstance(attempts, int) and not isinstance(attempts, bool)
+            else 0,
+            how=str(raw.get("how") or ""),
+        )
+
+    @property
+    def offers_dhcp(self) -> bool:
+        return "dhcp" in self.modes
+
+    @property
+    def asks_username(self) -> bool:
+        """Xiongmai-family cameras may use another admin user name."""
+        return self.family.startswith("Xiongmai")
+
+
+_IP_FIX_STATES = {"running", "succeeded", "refused", "failed", "cancelled"}
+
+
+@dataclass(frozen=True)
+class IpFixStatus:
+    """A Fix IP job (``camera.discovery.ip_fix_status``). Never carries the
+    password."""
+
+    fix_id: str
+    state: str
+    mac: str = ""
+    mode: str = "static"
+    new_address: str | None = None
+    message: str = ""
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, object]) -> IpFixStatus:
+        state = str(raw.get("state") or "")
+        return cls(
+            fix_id=str(raw.get("fix_id") or ""),
+            state=state if state in _IP_FIX_STATES else "failed",
+            mac=str(raw.get("mac") or ""),
+            mode=str(raw.get("mode") or "static"),
+            new_address=_text(raw.get("new_address")),
+            message=str(raw.get("message") or ""),
+        )
+
+    @property
+    def running(self) -> bool:
+        return self.state == "running"
+
+    @property
+    def tone(self) -> str:
+        return {
+            "running": "muted",
+            "succeeded": "success",
+            "cancelled": "muted",
+        }.get(self.state, "error")
+
+
+def same_mac(a: str | None, b: str | None) -> bool:
+    """Two MAC addresses, however written (``AA-BB-…`` or ``aa:bb:…``)."""
+    if not a or not b:
+        return False
+
+    def digits(mac: str) -> str:
+        return re.sub(r"[^0-9a-f]", "", mac.lower())
+
+    return len(digits(a)) == 12 and digits(a) == digits(b)
+
+
+def check_ip_fix(address: str, subnet_mask: str, gateway: str) -> str | None:
+    """Why a typed static address cannot be used, or None. The recorder
+    checks again (and that nothing else uses it)."""
+    try:
+        host = ipaddress.IPv4Address(address.strip())
+    except ValueError:
+        return "Enter the camera's new address, e.g. 192.168.1.64."
+    try:
+        network = ipaddress.IPv4Network(f"{host}/{subnet_mask.strip()}", strict=False)
+    except ValueError:
+        return "Enter a subnet mask, e.g. 255.255.255.0."
+    if not 8 <= network.prefixlen <= 30:
+        return "Enter a subnet mask between 255.0.0.0 and 255.255.255.252."
+    if host in (network.network_address, network.broadcast_address):
+        return f"{host} is not a device address on {network}."
+    try:
+        router = ipaddress.IPv4Address(gateway.strip())
+    except ValueError:
+        return "Enter the gateway, e.g. 192.168.1.1."
+    if router not in network:
+        return f"The gateway {router} is not on {network}."
+    if router == host:
+        return "The gateway cannot be the camera's own address."
+    return None
 
 
 @dataclass(frozen=True)
