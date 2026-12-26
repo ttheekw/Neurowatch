@@ -10,17 +10,20 @@ from __future__ import annotations
 import pytest
 
 from neurowatch.models.restream import (
-    DEFAULT_FPS,
-    DEFAULT_INACTIVITY_SECS,
     DEFAULT_PORT,
     KEPT_SECRET,
+    MAX_STREAMS,
     RESOLUTIONS,
     VIEW_LABELS,
     CameraUrls,
+    CombinedStream,
     RestreamSettings,
     RestreamStatus,
     RestreamUrls,
     clients_text,
+    free_name,
+    free_path,
+    generate_password,
     resolution_label,
 )
 
@@ -30,13 +33,20 @@ _GET_CONFIG = {
     "port": 9554,
     "advertise_host": "nvr.local",
     "access": {"require_login": True, "username": "tv", "password": KEPT_SECRET},
-    "composite": {
-        "width": 1920,
-        "height": 1080,
-        "fps": 15,
-        "inactivity_secs": 60,
-        "excluded_cameras": ["cam-2"],
-    },
+}
+
+_STREAM = {
+    "id": "s1",
+    "name": "Shop floor",
+    "kind": "smart",
+    "path": "shop-floor",
+    "access": {"mode": "own", "username": "tv", "password": KEPT_SECRET},
+    "cameras": ["cam-1", "cam-2"],
+    "width": 1920,
+    "height": 1080,
+    "fps": 15,
+    "codec": "h265",
+    "inactivity_secs": 60,
 }
 
 
@@ -46,9 +56,6 @@ def test_settings_read_what_the_recorder_sends_and_send_it_back_unchanged() -> N
     assert settings.advertise_host == "nvr.local"
     assert settings.require_login and settings.username == "tv"
     assert settings.password == KEPT_SECRET
-    assert (settings.width, settings.height) == (1920, 1080)
-    assert settings.fps == 15 and settings.inactivity_secs == 60
-    assert settings.excluded_cameras == ["cam-2"]
     assert settings.to_json() == _GET_CONFIG
     assert RestreamSettings.from_json(settings.to_json()) == settings
 
@@ -62,23 +69,12 @@ def test_bad_or_missing_values_fall_back_to_the_defaults() -> None:
             "port": "abc",
             "advertise_host": None,
             "access": "open",
-            "composite": {
-                "width": 1000,
-                "height": 720,
-                "fps": 0,
-                "inactivity_secs": True,
-                "excluded_cameras": ["", 3, " ", "cam-1"],
-            },
         }
     )
     assert settings.enabled is False, "only true turns it on"
     assert settings.port == DEFAULT_PORT
     assert settings.advertise_host == ""
     assert not settings.require_login and settings.username == ""
-    assert (settings.width, settings.height) == (1280, 720)
-    assert settings.fps == DEFAULT_FPS
-    assert settings.inactivity_secs == DEFAULT_INACTIVITY_SECS
-    assert settings.excluded_cameras == ["cam-1"]
     for port in (0, 70000, True):
         assert RestreamSettings.from_json({"port": port}).port == DEFAULT_PORT
     # A viewer's reply has no user name: read as empty.
@@ -91,12 +87,10 @@ def test_an_empty_host_goes_out_as_none_and_values_are_trimmed() -> None:
         advertise_host="  ",
         bind_address=" ",
         username=" tv ",
-        excluded_cameras=[" a ", "a", "", "b"],
     ).to_json()
     assert sent["advertise_host"] is None
     assert sent["bind_address"] == "0.0.0.0"
     assert sent["access"]["username"] == "tv"
-    assert sent["composite"]["excluded_cameras"] == ["a", "b"]
     host = RestreamSettings(advertise_host=" nvr.local ").to_json()["advertise_host"]
     assert host == "nvr.local"
 
@@ -118,12 +112,6 @@ def test_the_defaults_can_be_saved() -> None:
         ({"advertise_host": "nvr:8554"}, "advertised host"),
         ({"advertise_host": "nvr/x"}, "advertised host"),
         ({"advertise_host": "[nope]"}, "advertised host"),
-        ({"fps": 0}, "frame rate"),
-        ({"fps": 31}, "frame rate"),
-        ({"inactivity_secs": 4}, "Motion and Smart"),
-        ({"inactivity_secs": 601}, "Motion and Smart"),
-        ({"width": 1000}, "size"),
-        ({"width": 1920, "height": 720}, "size"),
         ({"require_login": True, "password": "pw"}, "user name"),
         ({"require_login": True, "username": "tv"}, "password"),
         ({"username": "a:b", "password": "pw"}, "user name"),
@@ -142,10 +130,6 @@ def test_good_values_at_the_edges_can_be_saved() -> None:
     for change in (
         {"port": 1},
         {"port": 65535},
-        {"fps": 1},
-        {"fps": 30},
-        {"inactivity_secs": 5},
-        {"inactivity_secs": 600},
         {"advertise_host": "192.168.1.20"},
         {"advertise_host": "nvr.local"},
         {"advertise_host": "[fd00::1]"},
@@ -154,8 +138,6 @@ def test_good_values_at_the_edges_can_be_saved() -> None:
         {"require_login": True, "username": "tv", "password": "s3cret"},
     ):
         assert RestreamSettings(**change).problem() is None, change
-    for width, height in RESOLUTIONS:
-        assert RestreamSettings(width=width, height=height).problem() is None
 
 
 def test_a_kept_password_cannot_follow_a_new_user_name() -> None:
@@ -180,18 +162,85 @@ def test_an_open_server_is_flagged() -> None:
     assert guarded.warning() is None
 
 
-def test_addresses_read_every_view_and_camera() -> None:
+def test_a_combined_stream_goes_back_as_it_came() -> None:
+    stream = CombinedStream.from_json(_STREAM)
+    assert (stream.id, stream.kind, stream.login) == ("s1", "smart", "own")
+    assert stream.to_json() == {key: value for key, value in _STREAM.items() if key != "id"}
+    every = CombinedStream.from_json({**_STREAM, "cameras": None})
+    assert every.cameras is None and every.to_json()["cameras"] is None
+    # A user name typed before choosing another login is not sent.
+    stream.login = "none"
+    assert stream.to_json()["access"] == {"mode": "none", "username": "", "password": ""}
+
+
+def test_a_combined_stream_with_bad_values_reads_as_the_defaults() -> None:
+    assert CombinedStream.from_json(None) == CombinedStream()
+    odd = CombinedStream.from_json(
+        {"kind": "x", "width": 1000, "height": 720, "fps": 0, "codec": 3, "access": "open"}
+    )
+    assert odd == CombinedStream()
+
+
+@pytest.mark.parametrize(
+    ("change", "words"),
+    [
+        ({"name": "  "}, "name"),
+        ({"name": "x" * 65}, "at most 64"),
+        ({"path": ""}, "address"),
+        ({"path": "shop floor"}, "address"),
+        ({"path": "shop--floor"}, "address"),
+        ({"path": "taken"}, "already uses"),
+        ({"cameras": []}, "at least one camera"),
+        ({"username": ""}, "user name"),
+        ({"username": "a:b"}, "user name"),
+        ({"password": ""}, "password"),
+        ({"password": "a\nb"}, "password"),
+    ],
+)
+def test_a_combined_streams_problem_is_named(change: dict, words: str) -> None:
+    others = [CombinedStream(id="s2", name="Other", path="taken")]
+    good = CombinedStream.from_json(_STREAM)
+    assert good.problem([good, *others]) is None, "its own address is not taken"
+    for key, value in change.items():
+        setattr(good, key, value)
+    problem = good.problem(others)
+    assert problem is not None and words in problem, problem
+
+
+def test_a_combined_streams_kept_password_cannot_follow_a_new_user_name() -> None:
+    saved = CombinedStream.from_json(_STREAM)
+    renamed = CombinedStream.from_json(_STREAM)
+    assert renamed.password_reentry(saved) is None
+    renamed.username = "kitchen"
+    assert "password again" in (renamed.password_reentry(saved) or "")
+    renamed.login = "page"
+    assert renamed.password_reentry(saved) is None
+
+
+def test_a_new_streams_name_address_and_password() -> None:
+    assert free_name("smart", ["Smart View"]) == "Smart View 2"
+    assert free_name("motion", []) == "Motion View"
+    assert free_path("Shop Floor #1", "smart", []) == "shop-floor-1"
+    assert free_path("Shop", "smart", ["shop", "shop-2"]) == "shop-3"
+    assert free_path("店舗", "smart", []) == "smart", "nothing an address can hold"
+    long = free_path("x" * 60, "smart", ["x" * 48])
+    assert len(long) <= 48 and long.endswith("-2")
+    first, second = generate_password(), generate_password()
+    assert len(first) >= 12 and first != second
+    assert MAX_STREAMS == 32
+
+
+def test_addresses_read_every_stream_and_camera() -> None:
     urls = RestreamUrls.from_json(
         {
             "views": [
                 {
-                    "key": "stitched",
-                    "label": "Stitched View",
-                    "path": "/views/stitched",
-                    "url": "rtsp://192.168.1.20:8554/views/stitched",
+                    "key": "s1",
+                    "label": "Shop floor",
+                    "path": "/views/shop-floor",
+                    "url": "rtsp://192.168.1.20:8554/views/shop-floor",
                 },
-                {"key": "motion", "url": "rtsp://192.168.1.20:8554/views/motion"},
-                {"key": "smart", "label": "Smart View", "url": "rtsp://h:1/views/smart"},
+                {"key": "s2", "url": "rtsp://192.168.1.20:8554/views/yard"},
                 {"key": "", "url": "rtsp://h/x"},
                 {"key": "broken"},
                 "junk",
@@ -209,27 +258,66 @@ def test_addresses_read_every_view_and_camera() -> None:
             ],
         }
     )
-    assert [v.key for v in urls.views] == ["stitched", "motion", "smart"]
-    assert urls.views[1].label == "Motion View", "a missing label takes the usual name"
-    assert urls.views[1].path == "/views/motion", "a missing path comes from the address"
-    assert urls.views[2].hint == "every camera, with activity zoomed in"
+    assert [v.key for v in urls.views] == ["s1", "s2"]
+    assert urls.views[1].path == "/views/yard", "a missing path comes from the address"
+    assert urls.base == "rtsp://192.168.1.20:8554"
     front, yard = urls.cameras
     assert front.main_path == "/cameras/front-door"
     assert front.sub_path == "/cameras/front-door/sub"
     assert yard.name == "cam-2" and yard.sub is None and yard.sub_path is None
     assert yard.main_path == "/cameras/yard"
-    assert RestreamUrls.from_json(None) == RestreamUrls()
+    assert RestreamUrls.from_json(None) == RestreamUrls() and RestreamUrls().base == ""
     assert RestreamUrls.from_json({"views": "x", "cameras": 3}) == RestreamUrls()
     assert CameraUrls("c", "C", "rtsp://h:1/cameras/c/").main_path == "/cameras/c"
 
 
-def test_view_labels_name_the_three_views() -> None:
+def test_view_labels_name_the_three_kinds() -> None:
     assert VIEW_LABELS == {
         "stitched": "Stitched View",
         "motion": "Motion View",
         "smart": "Smart View",
     }
-    assert resolution_label(1280, 720) == "1280×720"
+    assert resolution_label(*RESOLUTIONS[1]) == "1280×720"
+
+
+def _view(state: str, **more: object) -> dict:
+    return {
+        "path": f"/views/{state}",
+        "kind": "view",
+        "id": state,
+        "view": "smart",
+        "name": state.title(),
+        "state": state,
+        "cameras": 2,
+        **more,
+    }
+
+
+def test_each_combined_streams_state_is_put_in_words() -> None:
+    status = RestreamStatus.from_json(
+        {
+            "state": "running",
+            "streams": [
+                *(_view(s) for s in ("off", "loading", "ready", "starting", "running")),
+                _view("error", path="", view=None, detail="Its settings cannot be read"),
+                _view("ready", cameras=40, cameras_left_out=4),
+            ],
+        }
+    )
+    assert [(v.state_text, v.tone) for v in status.views] == [
+        ("Off", "muted"),
+        ("Loading…", "info"),
+        ("Ready", "success"),
+        ("Starting…", "info"),
+        ("Running", "success"),
+        ("Error", "error"),
+        ("Ready", "success"),
+    ]
+    *_, broken, full = status.views
+    assert broken.note == "Its settings cannot be read." and broken.summary == ""
+    assert full.summary == "Smart View · 40 cameras"
+    assert "4 cameras are not shown" in full.note and "room for 36" in full.note
+    assert status.views[2].note == ""
 
 
 def test_status_text_tone_and_client_counts() -> None:
@@ -242,20 +330,8 @@ def test_status_text_tone_and_client_counts() -> None:
             "port": 8554,
             "total_clients": 3,
             "streams": [
-                {
-                    "path": "/views/stitched",
-                    "kind": "view",
-                    "name": "Stitched View",
-                    "clients": 2,
-                    "encoder": "VA-API",
-                },
-                {
-                    "path": "/views/motion",
-                    "kind": "view",
-                    "name": "Motion View",
-                    "clients": 0,
-                    "encoder": None,
-                },
+                _view("running", name="Shop floor", clients=2, encoder="VA-API"),
+                _view("ready", clients=0, encoder=None),
                 {
                     "path": "/cameras/yard",
                     "kind": "camera",
@@ -270,12 +346,13 @@ def test_status_text_tone_and_client_counts() -> None:
     )
     assert status.text == "Running on 0.0.0.0:8554 · 3 clients"
     assert status.tone == "success"
-    assert status.clients_for("/views/stitched") == 2
+    assert status.clients_for("/views/running") == 2
     assert status.clients_for("/cameras/yard") == 1
     assert status.clients_for("/cameras/gone") == 0
-    assert len(status.streams) == 3, "a stream without a path is dropped"
+    assert len(status.streams) == 3, "a stream without a path or id is dropped"
     assert status.streams[2].camera_id == "cam-2"
-    assert status.encoder_text == "Encoding Stitched View: VA-API."
+    assert [v.name for v in status.running_views] == ["Shop floor"]
+    assert status.encoder_text == "Encoding Shop floor: VA-API."
 
     error = RestreamStatus.from_json({"state": "error", "detail": "Port 8554 is in use"})
     assert error.text == "Not running: Port 8554 is in use." and error.tone == "error"

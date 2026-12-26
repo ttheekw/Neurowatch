@@ -57,7 +57,8 @@ pub struct AppConfig {
     /// MQTT and Home Assistant (`crate::mqtt`).
     #[serde(default, skip_serializing_if = "crate::mqtt::MqttConfig::is_default")]
     pub mqtt: crate::mqtt::MqttConfig,
-    /// The RTSP restreaming server and its composite views (`crate::restream`).
+    /// The RTSP restreaming server and its combined streams (`crate::restream`).
+    /// Reading it never fails: recording comes first.
     #[serde(
         default,
         skip_serializing_if = "crate::restream::RestreamConfig::is_default"
@@ -1258,7 +1259,7 @@ mod restream_config_tests {
         assert!(config.restream.is_default());
         assert!(!config.restream.enabled);
         assert_eq!(config.restream.port, 8554);
-        assert_eq!(config.restream.composite.inactivity_secs, 30);
+        assert!(config.restream.streams.is_empty());
         assert_eq!(config.version, 4);
     }
 
@@ -1268,7 +1269,7 @@ mod restream_config_tests {
         config.restream.enabled = true;
         config.restream.port = 9554;
         config.restream.advertise_host = Some("nvr.local".into());
-        config.restream.composite.excluded_cameras = vec!["cam-1".into()];
+        config.restream.streams = vec![serde_json::json!({"id": "a", "future": [1]})];
         let path =
             std::env::temp_dir().join(format!("nw-restream-config-{}.json", uuid::Uuid::new_v4()));
         config.save(&path).unwrap();
@@ -1278,6 +1279,37 @@ mod restream_config_tests {
         assert!(text.contains("\"restream\""), "{text}");
         assert_eq!(loaded.restream, config.restream);
         assert_eq!(loaded.version, 4, "no config version change");
+    }
+
+    /// Recording comes first: whatever is wrong with restreaming, the
+    /// recorder starts with every camera.
+    #[test]
+    fn damaged_restreaming_settings_never_keep_the_cameras_from_loading() {
+        use serde_json::json;
+        let mut config = AppConfig::default();
+        config.cameras = vec![
+            nw_core::camera::CameraConfig::new("Front", "rtsp://192.0.2.1/main"),
+            nw_core::camera::CameraConfig::new("Yard", "rtsp://192.0.2.2/main"),
+        ];
+        let good = serde_json::to_value(&config).unwrap();
+        for damaged in [
+            json!("nonsense"),
+            json!(null),
+            json!({"enabled": true, "port": "abc"}),
+            json!({"enabled": true, "access": 7}),
+            json!({"enabled": true, "streams": {"not": "a list"}}),
+            json!({"enabled": true, "streams": [null, 5, {"kind": "smrt", "width": "abc"}]}),
+        ] {
+            let mut document = good.clone();
+            document["restream"] = damaged.clone();
+            let path = std::env::temp_dir()
+                .join(format!("nw-restream-damaged-{}.json", uuid::Uuid::new_v4()));
+            std::fs::write(&path, document.to_string()).unwrap();
+            let loaded = AppConfig::load_or_default(&path);
+            let _ = std::fs::remove_file(&path);
+            let loaded = loaded.unwrap_or_else(|error| panic!("{damaged}: {error:#}"));
+            assert_eq!(loaded.cameras, config.cameras, "{damaged}");
+        }
     }
 }
 

@@ -1,6 +1,12 @@
 //! Restreaming settings (`config.json` `restream`): the RTSP server's
 //! address and port, the host name put in the addresses it shows, an
-//! optional login, and the composite views (Stitched, Motion, Smart).
+//! optional login, and the combined streams a user added
+//! ([`super::streams`]).
+//!
+//! Nothing in this section can stop the recorder from starting: the combined
+//! streams are kept as they were written and read later, and settings that
+//! cannot be read leave restreaming off with the reason
+//! ([`RestreamConfig::problem`]).
 //!
 //! The login's password is never stored: only its Digest HA1
 //! (`MD5(user:NeuroWatch:password)`), which both Digest and Basic
@@ -13,6 +19,7 @@ use std::net::IpAddr;
 use md5::{Digest as _, Md5};
 use nw_core::camera::CameraId;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub use crate::alerts::KEPT_SECRET;
 
@@ -31,15 +38,15 @@ pub const MAX_FPS: u32 = 30;
 pub const DEFAULT_INACTIVITY_SECS: u32 = 30;
 pub const MIN_INACTIVITY_SECS: u32 = 5;
 pub const MAX_INACTIVITY_SECS: u32 = 600;
-/// Most cameras an exclusion list may name.
-const MAX_EXCLUDED: usize = 1024;
+/// Most cameras a combined stream may name.
+const MAX_NAMED: usize = 1024;
 const MAX_NAME_CHARS: usize = 64;
 const MAX_PASSWORD_CHARS: usize = 200;
 
 const PASSWORD_FOR_NEW_NAME: &str = "Enter the restreaming password again for the new user name";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "Value")]
 pub struct RestreamConfig {
     /// Run the RTSP server. Off on a fresh install.
     pub enabled: bool,
@@ -53,7 +60,69 @@ pub struct RestreamConfig {
     /// Who may watch. Not called "auth": the audit log treats every field
     /// with that in its name as a secret.
     pub access: RestreamAccess,
-    pub composite: CompositeConfig,
+    /// The combined streams, each as it was written ([`super::streams::read`]).
+    pub streams: Vec<Value>,
+    /// Why the section in the settings file could not be read (restreaming is
+    /// off then); never written.
+    #[serde(skip)]
+    pub problem: Option<String>,
+}
+
+/// The section as it is written, without the combined streams.
+#[derive(Deserialize)]
+#[serde(default)]
+struct Stored {
+    enabled: bool,
+    bind_address: String,
+    port: u16,
+    advertise_host: Option<String>,
+    access: RestreamAccess,
+}
+
+impl Default for Stored {
+    fn default() -> Self {
+        let config = RestreamConfig::default();
+        Self {
+            enabled: config.enabled,
+            bind_address: config.bind_address,
+            port: config.port,
+            advertise_host: config.advertise_host,
+            access: config.access,
+        }
+    }
+}
+
+/// Reads the section whatever it holds. Settings that cannot be read are the
+/// defaults, switched off: a login that cannot be read never means none.
+impl From<Value> for RestreamConfig {
+    fn from(mut section: Value) -> Self {
+        let streams = match section.get_mut("streams").map(Value::take) {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(streams)) => streams,
+            // Not a list: kept as one entry that cannot be read.
+            Some(other) => vec![other],
+        };
+        match serde_json::from_value::<Stored>(section) {
+            Ok(stored) => Self {
+                enabled: stored.enabled,
+                bind_address: stored.bind_address,
+                port: stored.port,
+                advertise_host: stored.advertise_host,
+                access: stored.access,
+                streams,
+                problem: None,
+            },
+            Err(_) => Self {
+                streams,
+                problem: Some(
+                    "The restreaming settings in the settings file could not be read, so \
+                     restreaming is off. Check them here and save them again"
+                        .into(),
+                ),
+                ..Self::default()
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -67,7 +136,7 @@ pub struct RestreamAccess {
     pub password_ha1: String,
 }
 
-/// The video format the composite views are sent in. Cameras' own addresses
+/// The video format a combined stream is sent in. Cameras' own addresses
 /// always pass on what the camera sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -97,20 +166,20 @@ impl VideoFormat {
     }
 }
 
+/// A combined stream's cameras and picture.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompositeConfig {
     pub width: u32,
     pub height: u32,
-    /// Frames per second of the composite views.
+    /// Frames per second.
     pub fps: u32,
     pub codec: VideoFormat,
     /// How long a camera stays in the Motion and Smart views after its last
     /// activity.
     pub inactivity_secs: u32,
-    /// Cameras left out of the composite views. An exclusion list, so a
-    /// camera added later is included.
-    pub excluded_cameras: Vec<CameraId>,
+    /// The cameras chosen; `None`: every camera, ones added later too.
+    pub cameras: Option<Vec<CameraId>>,
 }
 
 impl Default for RestreamConfig {
@@ -121,7 +190,8 @@ impl Default for RestreamConfig {
             port: DEFAULT_PORT,
             advertise_host: None,
             access: RestreamAccess::default(),
-            composite: CompositeConfig::default(),
+            streams: Vec::new(),
+            problem: None,
         }
     }
 }
@@ -134,15 +204,59 @@ impl Default for CompositeConfig {
             fps: DEFAULT_FPS,
             codec: VideoFormat::Auto,
             inactivity_secs: DEFAULT_INACTIVITY_SECS,
-            excluded_cameras: Vec::new(),
+            cameras: None,
         }
     }
 }
 
 impl CompositeConfig {
-    /// Whether `camera_id` belongs in the composite views.
+    /// Whether `camera_id` belongs in the stream.
     pub fn includes(&self, camera_id: &str) -> bool {
-        !self.excluded_cameras.iter().any(|id| id == camera_id)
+        self.cameras
+            .as_ref()
+            .is_none_or(|chosen| chosen.iter().any(|id| id == camera_id))
+    }
+
+    /// With each chosen camera named once.
+    pub fn tidied(mut self) -> Self {
+        if let Some(chosen) = self.cameras.take() {
+            let mut cameras: Vec<CameraId> = Vec::with_capacity(chosen.len());
+            for id in chosen {
+                let id = id.trim().to_owned();
+                if !id.is_empty() && !cameras.contains(&id) {
+                    cameras.push(id);
+                }
+            }
+            self.cameras = Some(cameras);
+        }
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !RESOLUTIONS.contains(&(self.width, self.height)) {
+            return Err("The picture size is 640x360, 1280x720 or 1920x1080".into());
+        }
+        if self.fps == 0 || self.fps > MAX_FPS {
+            return Err(format!("The frame rate is 1–{MAX_FPS} frames per second"));
+        }
+        if !(MIN_INACTIVITY_SECS..=MAX_INACTIVITY_SECS).contains(&self.inactivity_secs) {
+            return Err(format!(
+                "A camera is kept {MIN_INACTIVITY_SECS}–{MAX_INACTIVITY_SECS} seconds after its last activity"
+            ));
+        }
+        if let Some(cameras) = &self.cameras {
+            if cameras.is_empty() {
+                return Err("Choose at least one camera".into());
+            }
+            if cameras.len() > MAX_NAMED
+                || cameras
+                    .iter()
+                    .any(|id| id.is_empty() || id.len() > 128 || id.chars().any(char::is_control))
+            {
+                return Err("The list of cameras is not valid".into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -157,7 +271,6 @@ pub struct RestreamChanges {
     pub port: u16,
     pub advertise_host: Option<String>,
     pub access: AccessChanges,
-    pub composite: CompositeConfig,
 }
 
 /// What `restream.get` returns: the same shape a client sends back.
@@ -176,6 +289,33 @@ pub struct AccessChanges {
 impl Default for RestreamChanges {
     fn default() -> Self {
         RestreamConfig::default().masked()
+    }
+}
+
+/// The HA1 to store for `username` and a `password` as a client sends it
+/// ([`AccessChanges::password`]), beside the stored `old_name` and `old_ha1`.
+///
+/// The HA1 includes the user name, so a kept password cannot follow a new
+/// user name: the password has to be typed again.
+pub(super) fn stored_password(
+    old_name: &str,
+    old_ha1: &str,
+    username: &str,
+    password: Option<&str>,
+) -> Result<String, String> {
+    match password {
+        None | Some(KEPT_SECRET) => {
+            if !old_ha1.is_empty() && username != old_name {
+                return Err(PASSWORD_FOR_NEW_NAME.into());
+            }
+            Ok(old_ha1.to_owned())
+        }
+        Some("") => Ok(String::new()),
+        Some(password) => {
+            check_password(password)?;
+            check_username(username)?;
+            Ok(password_ha1(username, password))
+        }
     }
 }
 
@@ -209,44 +349,26 @@ impl RestreamConfig {
                     KEPT_SECRET.to_owned()
                 }),
             },
-            composite: self.composite.clone(),
         }
     }
 
     /// `changes` trimmed and checked, with a password left as
-    /// [`KEPT_SECRET`] (or left out) taken from these stored settings.
-    ///
-    /// The HA1 includes the user name, so a kept password cannot follow a
-    /// new user name: the password has to be typed again.
+    /// [`KEPT_SECRET`] (or left out) taken from these stored settings. The
+    /// combined streams stay as they are.
     pub fn replaced_by(&self, changes: RestreamChanges) -> Result<RestreamConfig, String> {
         let username = changes.access.username.trim().to_owned();
-        let password_ha1 = match changes.access.password.as_deref() {
-            None | Some(KEPT_SECRET) => {
-                if !self.access.password_ha1.is_empty() && username != self.access.username {
-                    return Err(PASSWORD_FOR_NEW_NAME.into());
-                }
-                self.access.password_ha1.clone()
-            }
-            Some("") => String::new(),
-            Some(password) => {
-                check_password(password)?;
-                check_username(&username)?;
-                password_ha1(&username, password)
-            }
-        };
+        let password_ha1 = stored_password(
+            &self.access.username,
+            &self.access.password_ha1,
+            &username,
+            changes.access.password.as_deref(),
+        )?;
         let advertise_host = changes
             .advertise_host
             .as_deref()
             .map(str::trim)
             .filter(|host| !host.is_empty())
             .map(str::to_owned);
-        let mut excluded_cameras: Vec<CameraId> = Vec::new();
-        for id in changes.composite.excluded_cameras {
-            let id = id.trim().to_owned();
-            if !id.is_empty() && !excluded_cameras.contains(&id) {
-                excluded_cameras.push(id);
-            }
-        }
         let next = RestreamConfig {
             enabled: changes.enabled,
             bind_address: changes.bind_address.trim().to_owned(),
@@ -257,10 +379,8 @@ impl RestreamConfig {
                 username,
                 password_ha1,
             },
-            composite: CompositeConfig {
-                excluded_cameras,
-                ..changes.composite
-            },
+            streams: self.streams.clone(),
+            problem: None,
         };
         next.validate()?;
         Ok(next)
@@ -305,35 +425,13 @@ impl RestreamConfig {
                 return Err("Enter a password for restreaming, or turn the login off".into());
             }
         }
-        let composite = &self.composite;
-        if !RESOLUTIONS.contains(&(composite.width, composite.height)) {
-            return Err("The composite view size is 640x360, 1280x720 or 1920x1080".into());
-        }
-        if composite.fps == 0 || composite.fps > MAX_FPS {
-            return Err(format!(
-                "The composite view frame rate is 1–{MAX_FPS} frames per second"
-            ));
-        }
-        if !(MIN_INACTIVITY_SECS..=MAX_INACTIVITY_SECS).contains(&composite.inactivity_secs) {
-            return Err(format!(
-                "A camera stays in the Motion and Smart views {MIN_INACTIVITY_SECS}–{MAX_INACTIVITY_SECS} seconds after its last activity"
-            ));
-        }
-        if composite.excluded_cameras.len() > MAX_EXCLUDED
-            || composite
-                .excluded_cameras
-                .iter()
-                .any(|id| id.is_empty() || id.len() > 128 || id.chars().any(char::is_control))
-        {
-            return Err("The list of cameras left out of the composite views is not valid".into());
-        }
         Ok(())
     }
 }
 
 /// 1–64 printable characters, without `:` (Basic authentication splits on
 /// it) or `"` (Digest quotes the name).
-fn check_username(name: &str) -> Result<(), String> {
+pub(super) fn check_username(name: &str) -> Result<(), String> {
     let count = name.chars().count();
     if count == 0 {
         return Err("Enter a user name for restreaming".into());
@@ -401,13 +499,14 @@ mod tests {
         assert_eq!(config.bind_address, "0.0.0.0");
         assert_eq!(config.advertise_host, None);
         assert!(!config.access.require_login);
-        assert_eq!(
-            (config.composite.width, config.composite.height),
-            (1280, 720)
+        assert!(
+            config.streams.is_empty(),
+            "no combined stream until one is added"
         );
-        assert_eq!(config.composite.fps, 10);
-        assert_eq!(config.composite.inactivity_secs, 30);
-        assert!(config.composite.excluded_cameras.is_empty());
+        let view = CompositeConfig::default();
+        assert_eq!((view.width, view.height, view.fps), (1280, 720, 10));
+        assert_eq!(view.inactivity_secs, 30);
+        assert_eq!(view.cameras, None);
         assert!(config.is_default());
         assert!(config.validate().is_ok());
     }
@@ -418,9 +517,9 @@ mod tests {
             serde_json::from_value(json!({"enabled": true, "composite": {"fps": 5}})).unwrap();
         assert!(config.enabled);
         assert_eq!(config.port, DEFAULT_PORT);
-        assert_eq!(config.composite.fps, 5);
-        assert_eq!(config.composite.width, 1280);
-        assert_eq!(config.composite.inactivity_secs, 30);
+        assert_eq!(config.problem, None);
+        let view: CompositeConfig = serde_json::from_value(json!({"fps": 5})).unwrap();
+        assert_eq!((view.fps, view.width, view.inactivity_secs), (5, 1280, 30));
         // Unknown keys (from a newer version) are ignored.
         let newer: RestreamConfig =
             serde_json::from_value(json!({"port": 9554, "future": 1})).unwrap();
@@ -431,14 +530,8 @@ mod tests {
     fn a_full_section_round_trips() {
         let mut config = with_login();
         config.advertise_host = Some("nvr.local".into());
-        config.composite = CompositeConfig {
-            width: 1920,
-            height: 1080,
-            fps: 15,
-            codec: VideoFormat::H265,
-            inactivity_secs: 60,
-            excluded_cameras: vec!["cam-a".into()],
-        };
+        // Kept exactly as written, readable or not.
+        config.streams = vec![json!({"id": "a", "future": 1}), json!("damaged")];
         let text = serde_json::to_string(&config).unwrap();
         let back: RestreamConfig = serde_json::from_str(&text).unwrap();
         assert_eq!(back, config);
@@ -553,12 +646,10 @@ mod tests {
         let saved = accepted(|c| {
             c.bind_address = " 127.0.0.1 ".into();
             c.advertise_host = Some("  nvr.local ".into());
-            c.composite.excluded_cameras = vec![" a ".into(), "a".into(), " ".into(), "b".into()];
         })
         .unwrap();
         assert_eq!(saved.bind_address, "127.0.0.1");
         assert_eq!(saved.advertise_host.as_deref(), Some("nvr.local"));
-        assert_eq!(saved.composite.excluded_cameras, vec!["a", "b"]);
         assert_eq!(
             accepted(|c| c.advertise_host = Some("   ".into()))
                 .unwrap()
@@ -569,31 +660,76 @@ mod tests {
         assert!(accepted(|c| c.bind_address = "::".into()).is_ok());
         assert!(accepted(|c| c.port = 1).is_ok());
         assert!(accepted(|c| c.port = 65535).is_ok());
-        assert!(accepted(|c| c.composite.fps = 1).is_ok());
-        assert!(accepted(|c| c.composite.fps = 30).is_ok());
-        assert!(accepted(|c| c.composite.inactivity_secs = 5).is_ok());
-        assert!(accepted(|c| c.composite.inactivity_secs = 600).is_ok());
-        assert!(accepted(|c| {
-            c.composite.width = 1920;
-            c.composite.height = 1080;
-        })
-        .is_ok());
 
         assert!(accepted(|c| c.port = 0).is_err());
         assert!(accepted(|c| c.bind_address = "everywhere".into()).is_err());
         assert!(accepted(|c| c.advertise_host = Some("rtsp://nvr".into())).is_err());
         assert!(accepted(|c| c.advertise_host = Some("nvr:8554".into())).is_err());
         assert!(accepted(|c| c.advertise_host = Some("nvr/x".into())).is_err());
-        assert!(accepted(|c| c.composite.fps = 0).is_err());
-        assert!(accepted(|c| c.composite.fps = 31).is_err());
-        assert!(accepted(|c| c.composite.inactivity_secs = 4).is_err());
-        assert!(accepted(|c| c.composite.inactivity_secs = 601).is_err());
-        assert!(accepted(|c| c.composite.width = 1000).is_err());
-        assert!(accepted(|c| {
-            c.composite.width = 1920;
-            c.composite.height = 720;
-        })
-        .is_err());
+    }
+
+    #[test]
+    fn a_combined_streams_picture_and_cameras_are_bounded() {
+        let ok = |value: serde_json::Value| {
+            serde_json::from_value::<CompositeConfig>(value)
+                .unwrap()
+                .tidied()
+                .validate()
+                .is_ok()
+        };
+        for good in [
+            json!({"fps": 1}),
+            json!({"fps": 30}),
+            json!({"inactivity_secs": 5}),
+            json!({"inactivity_secs": 600}),
+            json!({"width": 1920, "height": 1080}),
+            json!({"cameras": [" a ", "a", "b"]}),
+        ] {
+            assert!(ok(good.clone()), "{good}");
+        }
+        for bad in [
+            json!({"fps": 0}),
+            json!({"fps": 31}),
+            json!({"inactivity_secs": 4}),
+            json!({"inactivity_secs": 601}),
+            json!({"width": 1000}),
+            json!({"width": 1920, "height": 720}),
+            json!({"cameras": []}),
+            json!({"cameras": [" "]}),
+        ] {
+            assert!(!ok(bad.clone()), "{bad}");
+        }
+        let tidy = CompositeConfig {
+            cameras: Some(vec![" a ".into(), "a".into(), " ".into(), "b".into()]),
+            ..CompositeConfig::default()
+        }
+        .tidied();
+        assert_eq!(tidy.cameras, Some(vec!["a".into(), "b".into()]));
+    }
+
+    /// Recording comes first: whatever the section holds, it is read, and a
+    /// login that cannot be read never turns into "no login".
+    #[test]
+    fn a_damaged_section_leaves_restreaming_off_and_never_fails() {
+        for damaged in [
+            json!("nonsense"),
+            json!(5),
+            json!([1, 2]),
+            json!({"enabled": true, "port": "abc"}),
+            json!({"enabled": true, "port": 700_000}),
+            json!({"enabled": true, "access": {"require_login": "yes", "username": "tv"}}),
+        ] {
+            let config: RestreamConfig = serde_json::from_value(damaged.clone()).unwrap();
+            assert!(!config.enabled, "{damaged}");
+            assert!(config.problem.is_some(), "{damaged}");
+        }
+        let odd: RestreamConfig =
+            serde_json::from_value(json!({"enabled": true, "streams": "what"})).unwrap();
+        assert!(odd.enabled && odd.problem.is_none());
+        assert_eq!(odd.streams, vec![json!("what")]);
+        // Saved again from the page, the problem is gone, the streams stay.
+        let saved = odd.replaced_by(odd.masked()).unwrap();
+        assert_eq!(saved.streams, odd.streams);
     }
 
     #[test]
@@ -622,12 +758,10 @@ mod tests {
     }
 
     #[test]
-    fn composite_inclusion_follows_the_exclusion_list() {
-        let composite = CompositeConfig {
-            excluded_cameras: vec!["b".into()],
-            ..CompositeConfig::default()
-        };
-        assert!(composite.includes("a"));
-        assert!(!composite.includes("b"));
+    fn every_camera_is_included_unless_some_are_chosen() {
+        let mut view = CompositeConfig::default();
+        assert!(view.includes("a") && view.includes("added later"));
+        view.cameras = Some(vec!["a".into()]);
+        assert!(view.includes("a") && !view.includes("b"));
     }
 }

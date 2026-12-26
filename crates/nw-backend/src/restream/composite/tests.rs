@@ -20,13 +20,63 @@ use crate::streams::{decoded, StreamHubs, SubscriberPolicy, Subscription};
 /// `hubs` when given, else opening fails (a camera that is not there).
 struct TestInputs {
     hubs: Option<StreamHubs>,
-    snapshot: Mutex<Snapshot>,
+    cameras: Mutex<Vec<CameraConfig>>,
+    settings: Settings,
     opened: AtomicUsize,
 }
 
-impl ViewInputs for TestInputs {
+impl TestInputs {
     fn snapshot(&self) -> Option<Snapshot> {
-        Some(self.snapshot.lock().unwrap().clone())
+        look(self, &self.settings)
+    }
+
+    fn compositor(
+        self: &Arc<Self>,
+        kind: ViewKind,
+        activity: &Arc<SharedActivity>,
+        geometry: Geometry,
+    ) -> Compositor {
+        Compositor::new(
+            (kind, kind.label().to_owned()),
+            Arc::clone(self) as Arc<dyn ViewInputs>,
+            Arc::clone(&self.settings),
+            Arc::clone(activity),
+            Arc::new(Counters::default()),
+            geometry,
+        )
+    }
+}
+
+/// A combined stream at `/views/<id>` with the test's settings.
+fn stream(id: &str, kind: ViewKind) -> CombinedStream {
+    CombinedStream {
+        id: id.into(),
+        name: kind.label().into(),
+        kind,
+        path: id.into(),
+        access: Default::default(),
+        view: settings(),
+    }
+}
+
+/// The views of `inputs` serving `streams`, with short holds.
+fn views_of(
+    inputs: &Arc<TestInputs>,
+    activity: Arc<SharedActivity>,
+    streams: &[CombinedStream],
+) -> Arc<CompositeViews> {
+    let hold = Duration::from_millis(300);
+    let inputs = Arc::clone(inputs) as Arc<dyn ViewInputs>;
+    let views = CompositeViews::with_lingers(inputs, activity, hold, hold);
+    for view in views.sync(streams) {
+        view.load();
+    }
+    Arc::new(views)
+}
+
+impl ViewInputs for TestInputs {
+    fn cameras(&self) -> Option<Vec<CameraConfig>> {
+        Some(self.cameras.lock().unwrap().clone())
     }
 
     fn open(&self, camera: &CameraConfig, stream: &'static str) -> Result<Subscription, String> {
@@ -52,17 +102,15 @@ fn settings() -> CompositeConfig {
         fps: 10,
         codec: VideoFormat::Auto,
         inactivity_secs: 1,
-        excluded_cameras: Vec::new(),
+        cameras: None,
     }
 }
 
 fn inputs(cameras: Vec<CameraConfig>, hubs: Option<StreamHubs>) -> Arc<TestInputs> {
     Arc::new(TestInputs {
         hubs,
-        snapshot: Mutex::new(Snapshot {
-            cameras,
-            settings: settings(),
-        }),
+        cameras: Mutex::new(cameras),
+        settings: Arc::new(Mutex::new(settings())),
         opened: AtomicUsize::new(0),
     })
 }
@@ -94,13 +142,7 @@ fn compositor(
     activity: &Arc<SharedActivity>,
 ) -> Compositor {
     let snapshot = inputs.snapshot().unwrap();
-    let mut compositor = Compositor::new(
-        kind,
-        Arc::clone(inputs) as Arc<dyn ViewInputs>,
-        Arc::clone(activity),
-        Arc::new(Counters::default()),
-        Geometry::of(&snapshot.settings),
-    );
+    let mut compositor = inputs.compositor(kind, activity, Geometry::of(&snapshot.settings));
     compositor.accept(snapshot, Instant::now());
     compositor
 }
@@ -165,14 +207,14 @@ fn the_stitched_view_shows_every_included_camera_in_order() {
         ids(wanted(ViewKind::Stitched, &snapshot, &activity, &[])),
         ids(cameras.clone())
     );
-    snapshot.settings.excluded_cameras = vec![cameras[1].id.clone()];
+    snapshot.settings.cameras = Some(vec![cameras[2].id.clone(), cameras[0].id.clone()]);
     assert_eq!(
         ids(wanted(ViewKind::Stitched, &snapshot, &activity, &[])),
         [cameras[0].id.clone(), cameras[2].id.clone()]
     );
     // At most 36, the first ones.
     snapshot.cameras = (0..40).map(|n| camera(&format!("cam{n}"))).collect();
-    snapshot.settings.excluded_cameras.clear();
+    snapshot.settings.cameras = None;
     let shown = wanted(ViewKind::Stitched, &snapshot, &activity, &[]);
     assert_eq!(shown.len(), MAX_TILES);
     assert_eq!(shown[0].name, "cam0");
@@ -275,10 +317,10 @@ fn view_pictures() {
     let cameras: Vec<CameraConfig> = names.iter().map(|name| camera(name)).collect();
     let inputs = inputs(cameras.clone(), None);
     {
-        let mut snapshot = inputs.snapshot.lock().unwrap();
-        snapshot.settings.width = 1280;
-        snapshot.settings.height = 720;
-        snapshot.settings.inactivity_secs = 30;
+        let mut settings = inputs.settings.lock().unwrap();
+        settings.width = 1280;
+        settings.height = 720;
+        settings.inactivity_secs = 30;
     }
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
@@ -336,13 +378,13 @@ fn tiles_are_laid_out_with_placeholders_until_a_picture_comes() {
     // Names and "Connecting..." are drawn.
     assert!(lit(&canvas) > 0);
     // A camera removed from the settings loses its tile at once.
-    inputs.snapshot.lock().unwrap().cameras.pop();
+    inputs.cameras.lock().unwrap().pop();
     view.snapshot_at = None;
     assert_eq!(view.refresh(Instant::now()), Refresh::Go);
     view.compose(Instant::now());
     assert_eq!(view.shown().len(), 1);
     // A new picture size restarts the stream.
-    inputs.snapshot.lock().unwrap().settings.width = 640;
+    inputs.settings.lock().unwrap().width = 640;
     view.snapshot_at = None;
     assert_eq!(view.refresh(Instant::now()), Refresh::Restart);
 }
@@ -417,12 +459,14 @@ async fn a_view_runs_only_while_watched() {
         return;
     }
     let inputs = inputs(vec![camera("front"), camera("yard")], None);
-    let views = Arc::new(CompositeViews::with_lingers(
-        Arc::clone(&inputs) as Arc<dyn ViewInputs>,
+    let views = views_of(
+        &inputs,
         Arc::new(SharedActivity::default()),
-        Duration::from_millis(300),
-        Duration::from_millis(300),
-    ));
+        &[
+            stream("stitched", ViewKind::Stitched),
+            stream("other", ViewKind::Stitched),
+        ],
+    );
     let server = serve(&views);
     // Nothing at all before a player asks.
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -432,8 +476,9 @@ async fn a_view_runs_only_while_watched() {
         views.counters().own_decoder_starts.load(Ordering::SeqCst),
         0
     );
-    let stitched = views.view(ViewKind::Stitched).unwrap();
+    let stitched = views.view("stitched").unwrap();
     assert_eq!(stitched.encoder(), None);
+    assert_eq!(stitched.state(), ViewState::Ready);
 
     let mut client = Client::connect(&server).await;
     let (session, sdp) = play(&mut client, &server, "/views/stitched").await;
@@ -456,6 +501,8 @@ async fn a_view_runs_only_while_watched() {
     })
     .await;
     assert!(stitched.encoder().is_some(), "the status names the encoder");
+    assert_eq!(stitched.state(), ViewState::Running);
+    assert_eq!(views.view("other").unwrap().state(), ViewState::Ready);
 
     let base = uri(&server, "/views/stitched");
     let teardown = client
@@ -498,12 +545,11 @@ async fn the_motion_view_shows_an_idle_slate_then_follows_the_events() {
         Arc::clone(&activity),
         stop.clone(),
     ));
-    let views = Arc::new(CompositeViews::with_lingers(
-        Arc::clone(&inputs) as Arc<dyn ViewInputs>,
+    let views = views_of(
+        &inputs,
         Arc::clone(&activity),
-        Duration::from_millis(300),
-        Duration::from_millis(300),
-    ));
+        &[stream("motion", ViewKind::Motion)],
+    );
     let server = serve(&views);
     let mut client = Client::connect(&server).await;
     let (_, sdp) = play(&mut client, &server, "/views/motion").await;
@@ -583,12 +629,14 @@ async fn the_stitched_view_decodes_cameras_from_their_shared_connections() {
         vec![first.camera.clone(), second.camera.clone()],
         Some(hubs.clone()),
     );
-    let views = Arc::new(CompositeViews::with_lingers(
-        Arc::clone(&inputs) as Arc<dyn ViewInputs>,
+    let views = views_of(
+        &inputs,
         Arc::new(SharedActivity::default()),
-        Duration::from_millis(300),
-        Duration::from_millis(300),
-    ));
+        &[
+            stream("stitched", ViewKind::Stitched),
+            stream("other", ViewKind::Stitched),
+        ],
+    );
     let server = serve(&views);
     assert_eq!(hubs.open_count(), 0, "nothing opened before a player asks");
     let mut client = Client::connect(&server).await;
@@ -691,13 +739,8 @@ fn an_h265_view_is_described_and_sent_as_h265() {
 #[test]
 fn another_video_format_starts_the_view_again() {
     let inputs = inputs(vec![camera("front")], None);
-    let mut compositor = Compositor::new(
-        ViewKind::Stitched,
-        Arc::clone(&inputs) as Arc<dyn ViewInputs>,
-        Arc::new(SharedActivity::default()),
-        Arc::new(Counters::default()),
-        Geometry::default(),
-    );
+    let activity = Arc::new(SharedActivity::default());
+    let mut compositor = inputs.compositor(ViewKind::Stitched, &activity, Geometry::default());
     let now = Instant::now();
     let mut first = inputs.snapshot().unwrap();
     compositor.geometry = Geometry::of(&first.settings);
@@ -709,4 +752,84 @@ fn another_video_format_starts_the_view_again() {
         Refresh::Restart,
         "the settings say automatic now"
     );
+}
+
+/// Two streams of one kind at once: changing or removing one never touches
+/// the other's players.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_stream_changes_or_goes_and_the_other_plays_on() {
+    if !encodes() {
+        eprintln!("skipped: no encoder a composite view can use");
+        return;
+    }
+    let cameras = vec![camera("front"), camera("yard"), camera("gate")];
+    let inputs = inputs(cameras.clone(), None);
+    let one = CombinedStream {
+        view: CompositeConfig {
+            cameras: Some(vec![cameras[0].id.clone()]),
+            ..settings()
+        },
+        ..stream("one", ViewKind::Stitched)
+    };
+    let two = stream("two", ViewKind::Stitched);
+    let activity = Arc::new(SharedActivity::default());
+    let views = views_of(&inputs, activity, &[one.clone(), two.clone()]);
+    let server = serve(&views);
+    let mut first = Client::connect(&server).await;
+    play(&mut first, &server, "/views/one").await;
+    let mut second = Client::connect(&server).await;
+    play(&mut second, &server, "/views/two").await;
+    let counters = Arc::clone(views.counters());
+    let tiles = |n: usize| counters.tiles.load(Ordering::SeqCst) == n;
+    until("one camera and three", || tiles(4)).await;
+
+    // Other cameras reach the running stream; its player stays.
+    let kept = views.view("one").unwrap();
+    let mut wider = one.clone();
+    wider.view.cameras = Some(vec![cameras[0].id.clone(), cameras[1].id.clone()]);
+    assert!(views.sync(&[wider.clone(), two.clone()]).is_empty());
+    until("two cameras and three", || tiles(5)).await;
+    assert!(Arc::ptr_eq(&kept, &views.view("one").unwrap()));
+    assert!(!packets(&mut first, 3).await.is_empty());
+
+    // Another login starts it anew: whoever watched must ask again.
+    let mut private = wider.clone();
+    private.access.mode = crate::restream::streams::LoginMode::None;
+    assert_eq!(views.sync(&[private, two.clone()]).len(), 1);
+    assert!(first.closed_within(Duration::from_secs(5)).await);
+    assert_eq!(kept.fanout().clients(), 0);
+    assert!(
+        kept.describe().await.is_err(),
+        "nothing new from the old one"
+    );
+
+    // Gone: its address leads nowhere, and the other plays on.
+    assert!(views.sync(std::slice::from_ref(&two)).is_empty());
+    let mut late = Client::connect(&server).await;
+    let missing = late
+        .request("DESCRIBE", &uri(&server, "/views/one"), &[])
+        .await;
+    assert_eq!(missing.status, 404);
+    until("only the other's cameras", || tiles(3)).await;
+    assert!(!packets(&mut second, 3).await.is_empty());
+    assert_eq!(views.clients(), 1);
+}
+
+#[test]
+fn a_stream_loads_before_it_is_ready_and_again_for_another_format() {
+    let inputs = inputs(vec![camera("front")], None) as Arc<dyn ViewInputs>;
+    let views = CompositeViews::new(inputs, Arc::new(SharedActivity::default()));
+    let mut one = stream("one", ViewKind::Smart);
+    let to_load = views.sync(std::slice::from_ref(&one));
+    let view = views.view("one").unwrap();
+    assert_eq!(view.state(), ViewState::Loading);
+    to_load.iter().for_each(|view| view.load());
+    assert_ne!(view.state(), ViewState::Loading);
+    one.view.fps = 5;
+    if encodes() {
+        assert!(views.sync(std::slice::from_ref(&one)).is_empty());
+        one.view.codec = VideoFormat::Vp8;
+        assert_eq!(views.sync(std::slice::from_ref(&one)).len(), 1);
+        assert_eq!(view.state(), ViewState::Loading);
+    }
 }

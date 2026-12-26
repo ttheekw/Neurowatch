@@ -1199,7 +1199,18 @@ mod tests {
             )
             .await;
         assert!(restream["error"].is_null(), "{restream}");
+        let restream = recorder
+            .call(
+                "restream.add_stream",
+                json!({"stream": {"name": "Shop", "kind": "smart", "access": {
+                    "mode": "own", "username": "rtsp-login-3", "password": "rtsp-secret-3"}}}),
+                None,
+                None,
+            )
+            .await;
+        assert!(restream["error"].is_null(), "{restream}");
         let restream_ha1s = [
+            crate::restream::config::password_ha1("rtsp-login-3", "rtsp-secret-3"),
             crate::restream::config::password_ha1("rtsp-login", "rtsp-secret"),
             crate::restream::config::password_ha1("rtsp-login-2", "rtsp-secret-2"),
         ];
@@ -1277,6 +1288,7 @@ mod tests {
             "rtsp-secret",
             restream_ha1s[0].as_str(),
             restream_ha1s[1].as_str(),
+            restream_ha1s[2].as_str(),
         ] {
             assert!(!dump.contains(secret), "{secret} in the audit log: {dump}");
             assert!(!csv.contains(secret), "{secret} in the export: {csv}");
@@ -1286,6 +1298,10 @@ mod tests {
             entries
                 .iter()
                 .any(|e| e.action == "setting_changed" && e.target.starts_with("restream.")),
+            "{dump}"
+        );
+        assert!(
+            entries.iter().any(|e| e.target == "restream.streams"),
             "{dump}"
         );
     }

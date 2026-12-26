@@ -67,9 +67,9 @@ const MIN_DECODE: (u32, u32) = (160, 90);
 /// What a composite view reads from the application (crate-only: the
 /// decoded-picture channels are).
 pub(crate) trait ViewInputs: Send + Sync {
-    /// The cameras running now and the composite settings; `None` when
-    /// they cannot be read at once (asked again on the next tick).
-    fn snapshot(&self) -> Option<Snapshot>;
+    /// The cameras running now; `None` when they cannot be read at once
+    /// (asked again on the next tick).
+    fn cameras(&self) -> Option<Vec<CameraConfig>>;
     /// Subscribe to `camera`'s `stream` through its shared connection.
     fn open(&self, camera: &CameraConfig, stream: &'static str) -> Result<Subscription, String>;
     /// Whether `camera`'s `stream` may be opened at all
@@ -87,14 +87,14 @@ pub(crate) trait ViewInputs: Send + Sync {
     fn decoded(&self, camera: &CameraConfig) -> Vec<Arc<decoded::Channel>>;
 }
 
-/// The cameras and composite settings at one moment.
+/// The cameras and a stream's settings at one moment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     pub cameras: Vec<CameraConfig>,
     pub settings: CompositeConfig,
 }
 
-/// The application's cameras, settings and shared connections.
+/// The application's cameras and shared connections.
 pub struct AppInputs {
     state: Arc<RwLock<AppState>>,
 }
@@ -106,12 +106,9 @@ impl AppInputs {
 }
 
 impl ViewInputs for AppInputs {
-    fn snapshot(&self) -> Option<Snapshot> {
+    fn cameras(&self) -> Option<Vec<CameraConfig>> {
         let state = self.state.try_read().ok()?;
-        Some(Snapshot {
-            cameras: state.config.cameras.clone(),
-            settings: state.config.restream.composite.clone(),
-        })
+        Some(state.config.cameras.clone())
     }
 
     fn open(&self, camera: &CameraConfig, stream: &'static str) -> Result<Subscription, String> {
@@ -843,7 +840,7 @@ mod tests {
     }
 
     impl ViewInputs for FakeInputs {
-        fn snapshot(&self) -> Option<Snapshot> {
+        fn cameras(&self) -> Option<Vec<CameraConfig>> {
             None
         }
         fn open(&self, _: &CameraConfig, _: &'static str) -> Result<Subscription, String> {
@@ -1058,7 +1055,7 @@ mod tests {
     }
 
     impl ViewInputs for Refusing {
-        fn snapshot(&self) -> Option<Snapshot> {
+        fn cameras(&self) -> Option<Vec<CameraConfig>> {
             None
         }
         fn open(&self, c: &CameraConfig, s: &'static str) -> Result<Subscription, String> {

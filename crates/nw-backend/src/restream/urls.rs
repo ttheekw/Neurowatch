@@ -1,21 +1,22 @@
-//! The restreaming addresses: one per camera stream and one per composite
-//! view, and the path → [`Target`] lookup the server answers with.
+//! The restreaming addresses: one per camera stream and one per combined
+//! stream, and the path → [`Target`] lookup the server answers with.
 //!
 //! - `/cameras/<slug>` (the main stream), `/cameras/<slug>/main`,
 //!   `/cameras/<slug>/sub` (only where a sub stream is configured);
 //!   `/cameras/<camera id>[/main|/sub]` too, an address that survives a
 //!   rename.
-//! - `/views/stitched`, `/views/motion`, `/views/smart`.
+//! - `/views/<path>`, the combined streams ([`super::streams`]).
 //!
 //! No address ever holds camera or restreaming credentials.
 
 use nw_core::camera::{CameraConfig, CameraId, MAIN_STREAM, SUB_STREAM};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::net::bracketed;
+use super::streams::CombinedStream;
 
-/// The composite views.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+/// What a combined stream shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewKind {
     /// Every included camera, all the time.
@@ -29,7 +30,7 @@ pub enum ViewKind {
 impl ViewKind {
     pub const ALL: [ViewKind; 3] = [ViewKind::Stitched, ViewKind::Motion, ViewKind::Smart];
 
-    /// The path segment and settings key: `stitched`, `motion`, `smart`.
+    /// The settings' word for it: `stitched`, `motion`, `smart`.
     pub fn key(self) -> &'static str {
         match self {
             ViewKind::Stitched => "stitched",
@@ -45,15 +46,6 @@ impl ViewKind {
             ViewKind::Smart => "Smart View",
         }
     }
-
-    pub fn from_key(key: &str) -> Option<ViewKind> {
-        ViewKind::ALL.into_iter().find(|kind| kind.key() == key)
-    }
-
-    /// The view's path, `/views/<key>`.
-    pub fn path(self) -> String {
-        format!("/views/{}", self.key())
-    }
 }
 
 /// What a path names.
@@ -64,7 +56,9 @@ pub enum Target {
         /// [`MAIN_STREAM`] or [`SUB_STREAM`].
         stream: &'static str,
     },
-    View(ViewKind),
+    /// A combined stream, by the last part of its address (which may not
+    /// exist).
+    View(String),
 }
 
 /// Longest slug, in characters.
@@ -160,8 +154,8 @@ pub fn resolve(path: &str, cameras: &[CameraConfig]) -> Option<Target> {
         return None;
     }
     match first {
-        "views" if third.is_none() => {
-            ViewKind::from_key(&second.to_ascii_lowercase()).map(Target::View)
+        "views" if third.is_none() && !second.is_empty() => {
+            Some(Target::View(second.to_ascii_lowercase()))
         }
         "cameras" => {
             let name = second.to_ascii_lowercase();
@@ -200,8 +194,10 @@ pub struct RestreamUrls {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ViewUrl {
-    pub key: &'static str,
-    pub label: &'static str,
+    /// The combined stream's id.
+    pub key: String,
+    /// Its name.
+    pub label: String,
     pub path: String,
     pub url: String,
 }
@@ -222,15 +218,20 @@ pub struct CameraUrls {
 
 /// Every address, for `host` (as [`super::net::advertised_host`] gives it)
 /// and `port`.
-pub fn build_urls(host: &str, port: u16, cameras: &[CameraConfig]) -> RestreamUrls {
+pub fn build_urls(
+    host: &str,
+    port: u16,
+    cameras: &[CameraConfig],
+    streams: &[&CombinedStream],
+) -> RestreamUrls {
     let base = format!("rtsp://{}:{port}", bracketed(host.trim()));
-    let views = ViewKind::ALL
-        .into_iter()
-        .map(|kind| ViewUrl {
-            key: kind.key(),
-            label: kind.label(),
-            path: kind.path(),
-            url: format!("{base}{}", kind.path()),
+    let views = streams
+        .iter()
+        .map(|stream| ViewUrl {
+            key: stream.id.clone(),
+            label: stream.name.clone(),
+            path: stream.address(),
+            url: format!("{base}{}", stream.address()),
         })
         .collect();
     let slugs = camera_slugs(cameras);
@@ -262,6 +263,13 @@ mod tests {
         camera
     }
 
+    fn stream(id: &str, path: &str) -> CombinedStream {
+        serde_json::from_value(
+            serde_json::json!({"id": id, "name": "Shop", "kind": "smart", "path": path}),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn slugs_are_lowercase_ascii_with_single_dashes() {
         assert_eq!(url_slug("Front Door"), "front-door");
@@ -291,16 +299,12 @@ mod tests {
             camera("Front Door", false),
             camera("Garage", true),
         ];
-        let urls = build_urls("192.168.1.20", 8554, &cameras);
-        assert_eq!(
-            urls.views.iter().map(|v| v.key).collect::<Vec<_>>(),
-            ["stitched", "motion", "smart"]
-        );
-        assert_eq!(
-            urls.views.iter().map(|v| v.label).collect::<Vec<_>>(),
-            ["Stitched View", "Motion View", "Smart View"]
-        );
-        assert_eq!(urls.views[0].url, "rtsp://192.168.1.20:8554/views/stitched");
+        let streams = [stream("a", "shop"), stream("b", "shop-2")];
+        let streams: Vec<&CombinedStream> = streams.iter().collect();
+        let urls = build_urls("192.168.1.20", 8554, &cameras, &streams);
+        assert_eq!(urls.views[0].key, "a");
+        assert_eq!(urls.views[0].label, "Shop");
+        assert_eq!(urls.views[0].url, "rtsp://192.168.1.20:8554/views/shop");
         assert_eq!(urls.cameras.len(), 3);
         assert_eq!(
             urls.cameras[0].main,
@@ -316,7 +320,7 @@ mod tests {
             all.push(&camera.main);
             all.extend(camera.sub.as_deref());
         }
-        assert_eq!(all.len(), 3 + 3 + 2);
+        assert_eq!(all.len(), 2 + 3 + 2);
         let mut unique = all.clone();
         unique.sort_unstable();
         unique.dedup();
@@ -332,8 +336,8 @@ mod tests {
 
     #[test]
     fn an_ipv6_host_is_bracketed() {
-        let urls = build_urls("fd00::5", 9554, &[]);
-        assert_eq!(urls.views[1].url, "rtsp://[fd00::5]:9554/views/motion");
+        let urls = build_urls("fd00::5", 9554, &[], &[&stream("a", "shop")]);
+        assert_eq!(urls.views[0].url, "rtsp://[fd00::5]:9554/views/shop");
         assert!(urls.cameras.is_empty());
     }
 
@@ -369,9 +373,10 @@ mod tests {
             ),
             main(&garage)
         );
-        for kind in ViewKind::ALL {
-            assert_eq!(resolve(&kind.path(), &cameras), Some(Target::View(kind)));
-        }
+        assert_eq!(
+            resolve("/views/Shop-Front", &cameras),
+            Some(Target::View("shop-front".into()))
+        );
     }
 
     #[test]
@@ -385,7 +390,7 @@ mod tests {
             "/cameras/garage/sub",
             "/cameras/garage/main/extra",
             "/cameras/garage/third",
-            "/views/all",
+            "/views",
             "/views/stitched/main",
             "/other/garage",
         ] {

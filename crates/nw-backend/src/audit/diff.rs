@@ -601,6 +601,9 @@ mod tests {
         after.restream.port = 9554;
         after.restream.access.username = "tv-user".into();
         after.restream.access.password_ha1 = crate::restream::config::password_ha1("tv-user", "pw");
+        after.restream.streams = vec![json!({"id": "a", "name": "Shop", "access": {
+            "mode": "own", "username": "tv-user", "password_ha1":
+            after.restream.access.password_ha1}})];
         let entries = entries(&caller(), &json_of(&before), &json_of(&after));
         assert_eq!(
             summary(&entries),
@@ -609,6 +612,7 @@ mod tests {
                 ("setting_changed", "restream.access.username".to_owned()),
                 ("setting_changed", "restream.enabled".to_owned()),
                 ("setting_changed", "restream.port".to_owned()),
+                ("setting_changed", "restream.streams".to_owned()),
             ]
         );
         let text = entries

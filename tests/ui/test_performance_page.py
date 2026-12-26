@@ -481,7 +481,7 @@ def test_restreaming_says_who_watches_and_what_it_costs(qtbot):
     qtbot.addWidget(page)
     _wait_render(qtbot, page)
     assert "Not reported by this recorder." in page.snapshot_text()
-    view = {"path": "/views/stitched", "kind": "view", "name": "Stitched View"}
+    view = {"path": "/views/stitched", "kind": "view", "name": "Stitched View", "id": "s1"}
     cameras = [
         {
             "path": f"/cameras/c{i}" + ("/sub" if i == 0 else ""),
@@ -492,11 +492,14 @@ def test_restreaming_says_who_watches_and_what_it_costs(qtbot):
         }
         for i in range(15)
     ]
-    client.restream = _restream([{**view, "clients": 1, "encoder": "VA-API"}, *cameras])
+    broken = {"path": "", "kind": "view", "name": "Old", "id": "s2", "state": "error"}
+    broken |= {"clients": 0, "detail": "Its settings cannot be read"}
+    client.restream = _restream([{**view, "clients": 1, "encoder": "VA-API"}, broken, *cameras])
     _wait_render(qtbot, page)
     text = page.snapshot_text()
     assert "Running on 0.0.0.0:8555" in text
     assert "encodes it with VA-API, once for all players" in text
+    assert "Cannot run: Its settings cannot be read." in text
     assert "C0 (sub stream)" in text and "20 clients" in text
     assert "no decoding, no encoding" in text
     assert "3 more" in text and "C13" not in text, "a long list is counted, not listed"

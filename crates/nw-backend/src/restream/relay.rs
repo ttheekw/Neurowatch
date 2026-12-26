@@ -897,6 +897,7 @@ impl Directory for CameraRelays {
                 key,
                 name,
                 kind: "camera",
+                access: None,
                 source,
             })
         })

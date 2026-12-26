@@ -1,5 +1,5 @@
 //! Restreaming: a built-in RTSP 1.0 server that offers every camera, and
-//! the Stitched, Motion and Smart composite views, to other players on the
+//! the combined streams a user added, to other players on the
 //! LAN (a TV, a streaming box, VLC, a dashboard).
 //!
 //! - Per-camera addresses (`/cameras/<slug>[/main|/sub]`) forward the
@@ -10,16 +10,19 @@
 //!   PAUSE, TEARDOWN and GET_PARAMETER, with an optional Basic or Digest
 //!   login ([`auth`]).
 //! - Every source runs only while a client watches it ([`source`]).
-//! - The Stitched, Motion and Smart views compose cameras into one grid,
-//!   only while a player watches them ([`composite`], [`activity`],
-//!   [`layout`]).
+//! - The combined streams (`/views/<path>`, [`streams`]) compose their
+//!   cameras into one grid, as a Stitched, Motion or Smart View, only while
+//!   a player watches them ([`composite`], [`activity`], [`layout`]).
 //!
 //! Settings: `config.json` `restream` ([`config`]). The server follows them
 //! live ([`service`]): off by default, nothing runs then.
 //!
 //! IPC (`crate::ipc::restream_handler`):
-//! - `restream.get` (viewers): masked settings, addresses, LAN address, status
+//! - `restream.get` (viewers): masked settings, combined streams, addresses,
+//!   LAN address, status
 //! - `restream.update` (administrators): change the settings, applied at once
+//! - `restream.add_stream`, `restream.update_stream`, `restream.remove_stream`
+//!   (administrators): the combined streams
 //! - `restream.status` (viewers): [`RestreamStatus`]
 
 pub mod activity;
@@ -36,6 +39,7 @@ pub mod server;
 pub mod service;
 pub mod session;
 pub mod source;
+pub mod streams;
 pub mod transport;
 pub mod urls;
 

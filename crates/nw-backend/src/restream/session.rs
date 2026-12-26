@@ -7,8 +7,10 @@
 //! next keyframe, one that stops reading for [`super::server::WRITE_TIMEOUT`]
 //! is dropped, and one that stops answering (UDP, or not playing) for
 //! [`super::server::SESSION_TIMEOUT`] is dropped too. Once a request passed
-//! the login, the rest of the connection's requests pass without it (a
-//! keep-alive must not fail when a nonce expires).
+//! a login, the rest of the connection's requests under the same login pass
+//! without it (a keep-alive must not fail when a nonce expires). A combined
+//! stream may have a login of its own: passing one says nothing about
+//! another.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -20,6 +22,7 @@ use tokio::net::TcpStream;
 use tokio::sync::broadcast::error::RecvError;
 
 use super::auth::Verdict;
+use super::config::RestreamAccess;
 use super::protocol::{self, Message, Request, Response};
 use super::sdp;
 use super::server::{ClientCount, Found, Shared, MAX_UDP_PAIRS};
@@ -47,6 +50,8 @@ enum TrackOut {
 struct Session {
     id: String,
     key: String,
+    /// The stream's own login, if it has one.
+    access: Option<RestreamAccess>,
     source: Arc<dyn MediaSource>,
     description: Arc<StreamDescription>,
     attachment: Attachment,
@@ -103,7 +108,8 @@ struct Connection {
     peer: SocketAddr,
     local: SocketAddr,
     session: Option<Session>,
-    authenticated: bool,
+    /// The logins passed so far.
+    signed_in: Vec<RestreamAccess>,
     failed_logins: u32,
     last_activity: Instant,
     /// When media was last written to the connection.
@@ -145,7 +151,7 @@ pub async fn serve(stream: TcpStream, peer: SocketAddr, shared: Arc<Shared>) {
         peer,
         local,
         session: None,
-        authenticated: false,
+        signed_in: Vec::new(),
         failed_logins: 0,
         last_activity: Instant::now(),
         last_media: Instant::now(),
@@ -353,13 +359,34 @@ impl Connection {
                 After::Continue,
             );
         }
-        if !self.authenticated {
-            match self.shared.auth.check(
-                &self.shared.access,
-                &method,
-                request.header("Authorization"),
-            ) {
-                Verdict::Allowed => self.authenticated = true,
+        // What the request names. A path that leads nowhere asks for the
+        // server's login before it says so.
+        let path = match method.as_str() {
+            "DESCRIBE" => uri_path(&request.uri),
+            "SETUP" => uri_path(&request.uri)
+                .and_then(|path| track_of(&path))
+                .map(|(path, _)| path),
+            _ => None,
+        };
+        let found = match &path {
+            Some(path) => self.shared.directory.find(path).await,
+            None => None,
+        };
+        let access = match (&found, &self.session) {
+            (Some(found), _) => found.access.as_ref(),
+            // The rest of a session that was set up under this login.
+            (None, Some(session)) if path.is_none() => session.access.as_ref(),
+            _ => None,
+        }
+        .unwrap_or(&self.shared.access)
+        .clone();
+        if !self.signed_in.contains(&access) {
+            match self
+                .shared
+                .auth
+                .check(&access, &method, request.header("Authorization"))
+            {
+                Verdict::Allowed => self.signed_in.push(access),
                 Verdict::Challenge { stale } => {
                     self.failed_logins += 1;
                     let [digest, basic] = self.shared.auth.challenge(stale);
@@ -381,8 +408,8 @@ impl Connection {
             return self.play(&request);
         }
         let response = match method.as_str() {
-            "DESCRIBE" => self.describe(&request).await,
-            "SETUP" => self.setup(&request).await,
+            "DESCRIBE" => self.describe(&request, path.and(Some(found))).await,
+            "SETUP" => self.setup(&request, found).await,
             "PAUSE" => self.pause(&request),
             "TEARDOWN" => self.teardown(&request),
             _ => self.get_parameter(&request),
@@ -390,15 +417,12 @@ impl Connection {
         (response, After::Continue)
     }
 
-    async fn find(&self, path: &str) -> Option<Found> {
-        self.shared.directory.find(path).await
-    }
-
-    async fn describe(&mut self, request: &Request) -> Response {
-        let Some(path) = uri_path(&request.uri) else {
+    /// `found`: what its address leads to, `None` for one that is no path.
+    async fn describe(&mut self, request: &Request, found: Option<Option<Found>>) -> Response {
+        let Some(found) = found else {
             return Response::new(400);
         };
-        let Some(found) = self.find(&path).await else {
+        let Some(found) = found else {
             return Response::new(404);
         };
         match found.source.describe().await {
@@ -416,11 +440,11 @@ impl Connection {
         }
     }
 
-    async fn setup(&mut self, request: &Request) -> Response {
-        let Some((path, index)) = uri_path(&request.uri).and_then(|path| track_of(&path)) else {
+    async fn setup(&mut self, request: &Request, found: Option<Found>) -> Response {
+        let Some((_, index)) = uri_path(&request.uri).and_then(|path| track_of(&path)) else {
             return Response::new(400);
         };
-        let Some(found) = self.find(&path).await else {
+        let Some(found) = found else {
             return Response::new(404);
         };
         let Some(requested) = request.header("Transport").and_then(transport::choose) else {
@@ -481,6 +505,7 @@ impl Connection {
             None => Session {
                 id: session_id(),
                 key: found.key.clone(),
+                access: found.access.clone(),
                 attachment: found.source.attach(),
                 _count: self.shared.count(&found),
                 source: Arc::clone(&found.source),

@@ -184,7 +184,7 @@ fn keep_event(session: &Session, event: &Value) -> bool {
 
 /// A restreaming status (`restream.status`, the `status` of `restream.get`)
 /// for a camera-limited user: only their cameras' streams, never the
-/// composite views (which show every camera), and a client total of those.
+/// combined streams (which may show any camera), and a client total of those.
 fn limit_restream_status(session: &Session, status: &mut Value) {
     let total = status
         .get_mut("streams")
@@ -227,6 +227,13 @@ pub fn filter_result(session: &Session, method: &str, mut result: Value) -> Resu
             .and_then(Value::as_object_mut)
         {
             access.remove("username");
+        }
+        // Those of the combined streams likewise.
+        let streams = result.get_mut("streams").and_then(Value::as_array_mut);
+        for stream in streams.into_iter().flatten() {
+            if let Some(access) = stream.get_mut("access").and_then(Value::as_object_mut) {
+                access.remove("username");
+            }
         }
     }
     if session.cameras.is_empty() {
@@ -344,8 +351,8 @@ pub fn filter_result(session: &Session, method: &str, mut result: Value) -> Resu
             }
         }
         "restream.status" => limit_restream_status(session, &mut result),
-        // Only the user's cameras' addresses; no composite view (it shows
-        // every camera), nor which other cameras are left out of them.
+        // Only the user's cameras' addresses; no combined stream (it may
+        // show any camera), nor which cameras it shows.
         "restream.get" => {
             if let Some(status) = result.get_mut("status") {
                 limit_restream_status(session, status);
@@ -358,11 +365,8 @@ pub fn filter_result(session: &Session, method: &str, mut result: Value) -> Resu
                     cameras.retain(|camera| keep_camera(session, camera));
                 }
             }
-            if let Some(excluded) = result
-                .pointer_mut("/config/composite/excluded_cameras")
-                .and_then(Value::as_array_mut)
-            {
-                excluded.retain(|id| id.as_str().is_some_and(|id| session.sees(id)));
+            if let Some(streams) = result.get_mut("streams").and_then(Value::as_array_mut) {
+                streams.clear();
             }
         }
         "floor_plans.image" => {
@@ -709,11 +713,12 @@ mod tests {
         json!({
             "config": {
                 "enabled": true, "port": 8554,
-                "access": {"require_login": true, "username": "tv", "password": "__KEEP__"},
-                "composite": {"fps": 10, "excluded_cameras": ["cam-1", "cam-2"]}
+                "access": {"require_login": true, "username": "tv", "password": "__KEEP__"}
             },
+            "streams": [{"id": "s1", "name": "Shop", "cameras": ["cam-1", "cam-2"],
+                "access": {"mode": "own", "username": "shop-tv", "password": "__KEEP__"}}],
             "urls": {
-                "views": [{"key": "stitched", "url": "rtsp://h:8554/views/stitched"}],
+                "views": [{"key": "s1", "url": "rtsp://h:8554/views/shop"}],
                 "cameras": [
                     {"camera_id": "cam-1", "main": "rtsp://h:8554/cameras/front"},
                     {"camera_id": "cam-2", "main": "rtsp://h:8554/cameras/yard"}
@@ -756,10 +761,8 @@ mod tests {
             .collect();
         assert_eq!(paths, ["/cameras/front", "/cameras/front/sub"]);
         assert_eq!(shown["status"]["total_clients"], 2);
-        assert_eq!(
-            shown["config"]["composite"]["excluded_cameras"],
-            json!(["cam-1"])
-        );
+        assert_eq!(shown["streams"], json!([]));
+        assert!(!shown.to_string().contains("Shop") && !shown.to_string().contains("shop-tv"));
         assert!(shown["config"]["access"].get("username").is_none());
         assert_eq!(shown["config"]["access"]["require_login"], true);
         assert_eq!(shown["lan_address"], "192.168.1.20");
@@ -783,6 +786,8 @@ mod tests {
         };
         let shown = filter_result(&viewer, "restream.get", restream_get()).unwrap();
         assert!(shown["config"]["access"].get("username").is_none());
+        assert!(shown["streams"][0]["access"].get("username").is_none());
+        assert_eq!(shown["streams"][0]["name"], "Shop");
         assert_eq!(shown["urls"], restream_get()["urls"]);
         assert_eq!(shown["status"], restream_status());
         assert_eq!(

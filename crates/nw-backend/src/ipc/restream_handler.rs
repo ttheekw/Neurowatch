@@ -1,18 +1,27 @@
 //! IPC handler for `restream.*` ([`crate::restream`]).
 //!
 //! Methods:
-//!   restream.get    — {} → {config, urls, lan_address, status} (viewers)
-//!                     `config` is the `restream` section with the stored
-//!                     password as `KEPT_SECRET` (empty when none is set);
-//!                     `urls` every RTSP address (the three composite views,
-//!                     each camera's main and sub stream) for the advertised
-//!                     host; `lan_address` the detected LAN IPv4 address;
-//!                     `video_formats` the `composite.codec` values this
-//!                     computer can encode.
+//!   restream.get    — {} → {config, streams, urls, lan_address,
+//!                     video_formats, status} (viewers)
+//!                     `config` is the `restream` section without its
+//!                     combined streams, the stored password as
+//!                     `KEPT_SECRET` (empty when none is set); `streams` the
+//!                     combined streams that can be read, passwords likewise
+//!                     (the others are in the status); `urls` every RTSP
+//!                     address (the combined streams, each camera's main and
+//!                     sub stream) for the advertised host; `lan_address` the
+//!                     detected LAN IPv4 address; `video_formats` the `codec`
+//!                     values this computer can encode.
 //!   restream.update — {config: {..}} or the bare section → the same as
 //!                     `restream.get` (administrators). Fields left out keep
 //!                     their saved value; a password sent as `KEPT_SECRET`
 //!                     keeps the stored one. Saved, then applied at once.
+//!   restream.add_stream    — {stream: {name, kind, path?, cameras?, access?,
+//!                     width?, …}} → as `restream.get`, with `id` the new
+//!                     stream's (administrators)
+//!   restream.update_stream — {id, stream: {..}} → as `restream.get`; fields
+//!                     left out keep their saved value (administrators)
+//!   restream.remove_stream — {id} → as `restream.get` (administrators)
 //!   restream.status — {} → RestreamStatus {state off|starting|running|error,
 //!                     detail, bind, host, port, total_clients, streams} (viewers)
 //!
@@ -29,6 +38,7 @@ use crate::app_state::AppState;
 use crate::restream::composite::encoder;
 use crate::restream::config::{RestreamConfig, VideoFormat};
 use crate::restream::relay::{forwards, not_forwarded};
+use crate::restream::streams::{self, CombinedStream, Entry, StreamChanges, MAX_STREAMS};
 use crate::restream::{net, urls, RestreamChanges, RestreamStatus};
 
 pub struct RestreamHandler {
@@ -46,6 +56,9 @@ impl RestreamHandler {
             "restream.status" => serde_json::to_value(self.status().await)
                 .map_err(|e| RpcError::internal(e.to_string())),
             "restream.update" => self.update(params).await,
+            "restream.add_stream" => self.add_stream(params).await,
+            "restream.update_stream" => self.update_stream(params).await,
+            "restream.remove_stream" => self.remove_stream(params).await,
             _ => Err(RpcError::method_not_found()),
         }
     }
@@ -88,13 +101,19 @@ impl RestreamHandler {
             .map(str::trim)
             .filter(|host| !host.is_empty())
             .map_or_else(|| lan.to_string(), net::bracketed);
-        let mut addresses = urls::build_urls(&host, config.port, &cameras);
+        let entries = streams::read(&config.streams);
+        let combined: Vec<&CombinedStream> = entries
+            .iter()
+            .filter_map(|entry| entry.stream.as_ref().ok())
+            .collect();
+        let mut addresses = urls::build_urls(&host, config.port, &cameras, &combined);
         for (address, [main, sub]) in addresses.cameras.iter_mut().zip(unavailable) {
             address.main_unavailable = main.map(str::to_owned);
             address.sub_unavailable = address.sub.as_ref().and(sub).map(str::to_owned);
         }
         Ok(json!({
             "config": config.masked(),
+            "streams": combined.iter().map(|stream| stream.masked()).collect::<Vec<_>>(),
             "urls": addresses,
             "lan_address": lan.to_string(),
             "video_formats": formats,
@@ -103,20 +122,74 @@ impl RestreamHandler {
     }
 
     async fn update(&self, params: &Value) -> Result<Value, RpcError> {
+        self.change(|saved| {
+            let changes = parse(saved, params)?;
+            saved.replaced_by(changes).map_err(RpcError::invalid_params)
+        })
+        .await?;
+        self.current().await
+    }
+
+    async fn add_stream(&self, params: &Value) -> Result<Value, RpcError> {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.change(|saved| {
+            if saved.streams.len() >= MAX_STREAMS {
+                return Err(RpcError::invalid_params(format!(
+                    "There can be at most {MAX_STREAMS} combined streams"
+                )));
+            }
+            let entries = streams::read(&saved.streams);
+            let stream = combined(stream_param(params)?.clone(), &id, None, &entries)?;
+            let mut next = saved.clone();
+            next.streams.push(stream);
+            Ok(next)
+        })
+        .await?;
+        let mut reply = self.current().await?;
+        if let Some(reply) = reply.as_object_mut() {
+            reply.insert("id".into(), id.into());
+        }
+        Ok(reply)
+    }
+
+    async fn update_stream(&self, params: &Value) -> Result<Value, RpcError> {
+        self.change(|saved| {
+            let (at, entries) = find(saved, params)?;
+            let entry = entries.get(at).ok_or_else(no_such_stream)?;
+            let previous = entry.stream.as_ref().ok();
+            // Over what is saved; a damaged one is written anew.
+            let mut merged = previous.map_or_else(|| json!({}), CombinedStream::masked);
+            merge(&mut merged, stream_param(params)?);
+            let stream = combined(merged, &entry.id, previous, &entries)?;
+            let mut next = saved.clone();
+            if let Some(slot) = next.streams.get_mut(at) {
+                *slot = stream;
+            }
+            Ok(next)
+        })
+        .await?;
+        self.current().await
+    }
+
+    async fn remove_stream(&self, params: &Value) -> Result<Value, RpcError> {
+        self.change(|saved| {
+            let (at, _) = find(saved, params)?;
+            let mut next = saved.clone();
+            next.streams.remove(at);
+            Ok(next)
+        })
+        .await?;
+        self.current().await
+    }
+
+    /// Save what `edit` makes of the settings and apply it.
+    async fn change(
+        &self,
+        edit: impl FnOnce(&RestreamConfig) -> Result<RestreamConfig, RpcError>,
+    ) -> Result<(), RpcError> {
         let service = {
             let mut st = self.state.write().await;
-            let changes = parse(&st.config.restream, params)?;
-            let next = st
-                .config
-                .restream
-                .replaced_by(changes)
-                .map_err(RpcError::invalid_params)?;
-            // Only a new choice is refused: other settings can still be saved
-            // when a graphics driver has gone.
-            let format = next.composite.codec;
-            if format != st.config.restream.composite.codec && !encoder::available(format) {
-                return Err(RpcError::invalid_params(encoder::none_left(format)));
-            }
+            let next = edit(&st.config.restream)?;
             let previous = std::mem::replace(&mut st.config.restream, next);
             if let Err(error) = st.save_config() {
                 st.config.restream = previous;
@@ -127,13 +200,58 @@ impl RestreamHandler {
                 enabled = st.config.restream.enabled,
                 port = st.config.restream.port,
                 login = st.config.restream.access.require_login,
+                combined_streams = st.config.restream.streams.len(),
                 "Restreaming settings changed"
             );
             Arc::clone(&st.restream)
         };
         service.reconfigured();
-        self.current().await
+        Ok(())
     }
+}
+
+fn no_such_stream() -> RpcError {
+    RpcError::invalid_params("This combined stream does not exist any more")
+}
+
+fn stream_param(params: &Value) -> Result<&Value, RpcError> {
+    params
+        .get("stream")
+        .filter(|stream| stream.is_object())
+        .ok_or_else(|| RpcError::invalid_params("Invalid combined stream: expected an object"))
+}
+
+/// Where the stream `params` names is, and every entry.
+fn find(saved: &RestreamConfig, params: &Value) -> Result<(usize, Vec<Entry>), RpcError> {
+    let id = params.get("id").and_then(Value::as_str).unwrap_or_default();
+    let entries = streams::read(&saved.streams);
+    let at = entries
+        .iter()
+        .position(|entry| entry.id == id)
+        .ok_or_else(no_such_stream)?;
+    Ok((at, entries))
+}
+
+/// The entry to save for what a client sent as stream `id`.
+fn combined(
+    sent: Value,
+    id: &str,
+    previous: Option<&CombinedStream>,
+    entries: &[Entry],
+) -> Result<Value, RpcError> {
+    let changes: StreamChanges = serde_json::from_value(sent)
+        .map_err(|e| RpcError::invalid_params(format!("Invalid combined stream: {e}")))?;
+    let stream = changes
+        .into_stream(id.to_owned(), previous, entries)
+        .map_err(RpcError::invalid_params)?;
+    // Only a new choice is refused: other settings can still be saved when a
+    // graphics driver has gone.
+    let format = stream.view.codec;
+    if previous.is_none_or(|previous| previous.view.codec != format) && !encoder::available(format)
+    {
+        return Err(RpcError::invalid_params(encoder::none_left(format)));
+    }
+    serde_json::to_value(&stream).map_err(|e| RpcError::internal(e.to_string()))
 }
 
 /// The video formats this computer has an encoder for.
@@ -147,9 +265,8 @@ fn video_formats() -> Vec<VideoFormat> {
 /// The server's status, with what only the configuration knows.
 fn status_of(st: &AppState) -> RestreamStatus {
     st.restream
-        .status()
+        .status(&st.config.restream, &st.config.cameras)
         .with_camera_ids(&st.config.cameras)
-        .with_left_out(&st.config.cameras, &st.config.restream.composite)
 }
 
 /// `params` (`{config: {..}}` or the bare section) laid over the saved
@@ -235,33 +352,130 @@ mod tests {
     async fn the_video_format_is_saved_when_this_computer_has_it() {
         let (handler, state, _cleanup) = handler();
         let reply = handler.dispatch("restream.get", &json!({})).await.unwrap();
-        assert_eq!(reply["config"]["composite"]["codec"], "auto");
         let formats = reply["video_formats"].as_array().unwrap().clone();
         for format in VideoFormat::ALL {
             let name = serde_json::to_value(format).unwrap();
             let saved = handler
-                .dispatch("restream.update", &json!({"composite": {"codec": name}}))
+                .dispatch(
+                    "restream.add_stream",
+                    &json!({"stream": {"name": "a", "kind": "smart", "codec": name}}),
+                )
                 .await;
-            let before = state.read().await.config.restream.composite.codec;
+            let mut saved_streams =
+                std::mem::take(&mut state.write().await.config.restream.streams);
             if formats.contains(&name) {
-                assert_eq!(saved.unwrap()["config"]["composite"]["codec"], name);
-                assert_eq!(before, format);
-            } else if format != VideoFormat::Auto {
+                assert_eq!(saved.unwrap()["streams"][0]["codec"], name);
+                assert_eq!(saved_streams.pop().unwrap()["codec"], name);
+            } else {
                 assert!(saved.is_err(), "{format:?} has no encoder here");
-                assert_ne!(before, format);
+                assert!(saved_streams.is_empty());
             }
         }
+        let unknown = json!({"stream": {"name": "a", "kind": "smart", "codec": "mpeg2"}});
         assert!(handler
-            .dispatch("restream.update", &json!({"composite": {"codec": "mpeg2"}}))
+            .dispatch("restream.add_stream", &unknown)
             .await
             .is_err());
     }
 
-    #[test]
-    fn settings_saved_before_the_video_format_existed_are_automatic() {
-        let saved: crate::restream::config::CompositeConfig =
-            serde_json::from_value(json!({"width": 640, "height": 360, "fps": 5})).unwrap();
-        assert_eq!(saved.codec, VideoFormat::Auto);
+    /// Several of one kind, each with its own cameras, address and login.
+    #[tokio::test]
+    async fn combined_streams_are_added_changed_and_removed() {
+        let (handler, state, cleanup) = handler();
+        let handler = &handler;
+        let call = |method: &'static str, params: Value| async move {
+            handler.dispatch(method, &params).await
+        };
+        let empty = call("restream.get", json!({})).await.unwrap();
+        assert_eq!(empty["streams"], json!([]), "none by default");
+        let first = call(
+            "restream.add_stream",
+            json!({"stream": {"name": "Shop", "kind": "smart", "cameras": ["cam-1"], "codec": "vp8"}}),
+        )
+        .await;
+        let Ok(first) = first else {
+            assert!(!encoder::available(VideoFormat::Vp8));
+            return;
+        };
+        let shop = first["id"].as_str().unwrap().to_owned();
+        assert_eq!(first["streams"][0]["cameras"], json!(["cam-1"]));
+        assert_eq!(first["streams"][0]["access"]["mode"], "page");
+        let url = first["urls"]["views"][0]["url"].as_str().unwrap();
+        assert!(url.ends_with(":8554/views/shop"), "{url}");
+        let second = call(
+            "restream.add_stream",
+            json!({"stream": {"name": "Shop", "kind": "smart", "codec": "vp8", "access":
+                {"mode": "own", "username": "tv", "password": "s3cret"}}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(second["streams"][1]["path"], "shop-2");
+        assert_eq!(second["streams"][1]["access"]["password"], KEPT_SECRET);
+        assert_eq!(second["streams"][1]["cameras"], Value::Null, "every camera");
+        assert_eq!(second["status"]["streams"][1]["cameras"], 2);
+        let other = second["id"].as_str().unwrap().to_owned();
+        assert_ne!(shop, other);
+        // Changing one leaves the other, and what is left out, alone.
+        let changed = call(
+            "restream.update_stream",
+            json!({"id": other, "stream": {"name": "Office TV", "fps": 5}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(changed["streams"][0], second["streams"][0]);
+        assert_eq!(changed["streams"][1]["name"], "Office TV");
+        assert_eq!(changed["streams"][1]["path"], "shop-2", "the address stays");
+        let on_disk = AppConfig::load_or_default(&cleanup.0).unwrap();
+        assert_eq!(on_disk.restream.streams.len(), 2);
+        assert_eq!(
+            on_disk.restream.streams[1]["access"]["password_ha1"],
+            password_ha1("tv", "s3cret")
+        );
+        let taken = json!({"id": other, "stream": {"path": "shop"}});
+        assert!(call("restream.update_stream", taken).await.is_err());
+        // The page's own settings leave the streams alone.
+        call("restream.update", json!({"port": 9554}))
+            .await
+            .unwrap();
+        assert_eq!(state.read().await.config.restream.streams.len(), 2);
+        let left = call("restream.remove_stream", json!({"id": shop}))
+            .await
+            .unwrap();
+        assert_eq!(left["streams"].as_array().unwrap().len(), 1);
+        assert_eq!(left["streams"][0]["id"], other.as_str());
+        let gone = call("restream.remove_stream", json!({"id": shop})).await;
+        assert_eq!(gone.unwrap_err().code, -32602);
+    }
+
+    #[tokio::test]
+    async fn a_damaged_stream_is_shown_and_can_be_removed_or_written_anew() {
+        let mut config = config_with_cameras();
+        config.restream.streams = vec![
+            json!("nonsense"),
+            json!({"id": "x", "name": "Yard",
+            "kind": "smrt", "access": {"username": "secret-name", "password_ha1": "secret-hash"}}),
+        ];
+        let (handler, state, _cleanup) = handler_with(config);
+        let reply = handler.dispatch("restream.get", &json!({})).await.unwrap();
+        assert_eq!(reply["streams"], json!([]));
+        let shown = reply["status"]["streams"].as_array().unwrap();
+        assert_eq!(shown.len(), 2);
+        assert!(shown
+            .iter()
+            .all(|s| s["state"] == "error" && s["detail"].is_string()));
+        assert_eq!(shown[1]["name"], "Yard");
+        assert!(!reply.to_string().contains("secret-"), "{reply}");
+        let id = shown[0]["id"].clone();
+        handler
+            .dispatch("restream.remove_stream", &json!({"id": id}))
+            .await
+            .unwrap();
+        let fixed = json!({"id": "x", "stream": {"name": "Yard", "kind": "smart"}});
+        let fixed = handler.dispatch("restream.update_stream", &fixed).await;
+        if encoder::available(VideoFormat::Auto) {
+            assert_eq!(fixed.unwrap()["streams"][0]["id"], "x");
+        }
+        assert_eq!(state.read().await.config.restream.streams.len(), 1);
     }
 
     #[tokio::test]
@@ -288,20 +502,7 @@ mod tests {
         let lan = reply["lan_address"].as_str().unwrap();
         let lan: std::net::Ipv4Addr = lan.parse().unwrap();
         let base = format!("rtsp://{lan}:8554");
-        let views: Vec<&str> = reply["urls"]["views"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|view| view["url"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            views,
-            [
-                format!("{base}/views/stitched"),
-                format!("{base}/views/motion"),
-                format!("{base}/views/smart"),
-            ]
-        );
+        assert_eq!(reply["urls"]["views"], json!([]));
         let cameras = reply["urls"]["cameras"].as_array().unwrap();
         assert_eq!(cameras.len(), 2);
         assert_eq!(cameras[0]["camera_id"], "cam-1");
@@ -317,11 +518,13 @@ mod tests {
         let mut config = config_with_cameras();
         config.restream.advertise_host = Some("nvr.local".into());
         config.restream.port = 9554;
+        config.restream.streams =
+            vec![json!({"id": "a", "name": "Shop", "kind": "motion", "path": "shop"})];
         let (handler, _state, _cleanup) = handler_with(config);
         let reply = handler.dispatch("restream.get", &json!({})).await.unwrap();
         assert_eq!(
             reply["urls"]["views"][0]["url"],
-            "rtsp://nvr.local:9554/views/stitched"
+            "rtsp://nvr.local:9554/views/shop"
         );
         assert_eq!(
             reply["urls"]["cameras"][1]["main"],
@@ -343,8 +546,7 @@ mod tests {
                 "restream.update",
                 &json!({"config": {
                     "enabled": true, "port": 9554,
-                    "access": {"require_login": true, "username": "tv", "password": "s3cret"},
-                    "composite": {"fps": 15, "excluded_cameras": ["cam-2"]}
+                    "access": {"require_login": true, "username": "tv", "password": "s3cret"}
                 }}),
             )
             .await
@@ -363,8 +565,6 @@ mod tests {
         let loaded = AppConfig::load_or_default(&cleanup.0).unwrap();
         assert!(loaded.restream.enabled);
         assert_eq!(loaded.restream.port, 9554);
-        assert_eq!(loaded.restream.composite.fps, 15);
-        assert_eq!(loaded.restream.composite.excluded_cameras, vec!["cam-2"]);
         assert_eq!(loaded.restream.access.password_ha1, expected_ha1);
         let text = std::fs::read_to_string(&cleanup.0).unwrap();
         assert!(
@@ -380,7 +580,6 @@ mod tests {
         let now = state.read().await.config.restream.clone();
         assert!(!now.enabled);
         assert_eq!(now.port, 9554);
-        assert_eq!(now.composite.fps, 15);
         assert_eq!(now.access.password_ha1, expected_ha1);
 
         // Sent back as read, nothing changes.
@@ -399,9 +598,6 @@ mod tests {
             json!({"port": 0}),
             json!({"port": "abc"}),
             json!({"port": 70000}),
-            json!({"composite": {"fps": 0}}),
-            json!({"composite": {"width": 1000}}),
-            json!({"composite": {"inactivity_secs": 1}}),
             json!({"bind_address": "everywhere"}),
             json!({"advertise_host": "rtsp://nvr"}),
             json!({"access": {"require_login": true, "username": "tv"}}),
@@ -409,6 +605,22 @@ mod tests {
             json!({"config": 5}),
         ] {
             let refused = handler.dispatch("restream.update", &bad).await.unwrap_err();
+            assert_eq!(refused.code, -32602, "{bad}: {refused:?}");
+        }
+        for bad in [
+            json!({}),
+            json!({"stream": 5}),
+            json!({"stream": {"name": "a"}}),
+            json!({"stream": {"name": "", "kind": "smart"}}),
+            json!({"stream": {"name": "a", "kind": "smart", "fps": 0}}),
+            json!({"stream": {"name": "a", "kind": "smart", "width": 1000}}),
+            json!({"stream": {"name": "a", "kind": "smart", "cameras": []}}),
+            json!({"stream": {"name": "a", "kind": "smart", "access": {"mode": "own"}}}),
+        ] {
+            let refused = handler
+                .dispatch("restream.add_stream", &bad)
+                .await
+                .unwrap_err();
             assert_eq!(refused.code, -32602, "{bad}: {refused:?}");
         }
         assert!(state.read().await.config.restream.is_default());
@@ -453,19 +665,7 @@ mod tests {
         assert_eq!(status["port"], 8554);
         assert_eq!(status["total_clients"], 0);
         assert!(status["host"].is_string());
-        let streams = status["streams"].as_array().unwrap();
-        let paths: Vec<&str> = streams
-            .iter()
-            .map(|s| s["path"].as_str().unwrap())
-            .collect();
-        assert_eq!(paths, ["/views/stitched", "/views/motion", "/views/smart"]);
-        for stream in streams {
-            assert_eq!(stream["kind"], "view");
-            assert_eq!(stream["clients"], 0);
-            assert!(stream["camera_id"].is_null());
-            assert!(stream["encoder"].is_null());
-            assert!(stream["name"].as_str().unwrap().ends_with(" View"));
-        }
+        assert_eq!(status["streams"], json!([]));
         // `restream.get` carries the same status.
         let read = handler.dispatch("restream.get", &json!({})).await.unwrap();
         assert_eq!(read["status"]["streams"], status["streams"]);
@@ -478,9 +678,12 @@ mod tests {
             .map(|i| nw_core::camera::CameraConfig::new(format!("c{i}"), "rtsp://192.0.2.7/main"))
             .collect();
         config.cameras[0].url = "/dev/video99".into();
+        config.restream.streams =
+            vec![json!({"id": "a", "name": "All", "kind": "stitched", "path": "all"})];
         let (handler, _state, _cleanup) = handler_with(config);
         let reply = handler.dispatch("restream.get", &json!({})).await.unwrap();
-        assert_eq!(reply["status"]["cameras_left_out"], 2);
+        assert_eq!(reply["status"]["streams"][0]["cameras"], 38);
+        assert_eq!(reply["status"]["streams"][0]["cameras_left_out"], 2);
         let cameras = &reply["urls"]["cameras"];
         assert!(cameras[0]["main_unavailable"]
             .as_str()
@@ -495,11 +698,16 @@ mod tests {
         let stream = |path: &str| crate::restream::StreamStatus {
             path: path.into(),
             kind: "camera",
+            id: None,
+            view: None,
             name: String::new(),
+            state: "running",
+            detail: None,
             camera_id: None,
             clients: 1,
             encoder: None,
-            problem: None,
+            cameras: 1,
+            cameras_left_out: 0,
         };
         let status = RestreamStatus {
             state: "running",
@@ -508,7 +716,6 @@ mod tests {
             host: String::new(),
             port: 8554,
             total_clients: 3,
-            cameras_left_out: 0,
             streams: vec![
                 stream("/cameras/front-door/sub"),
                 stream("/cameras/yard"),

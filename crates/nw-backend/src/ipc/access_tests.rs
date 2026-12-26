@@ -490,11 +490,19 @@ async fn security_restreaming_is_changed_by_admins_and_shown_per_camera() {
         "enabled": false, "port": 9554,
         "access": {"require_login": true, "username": "tv-login", "password": "rtsp-secret"}
     }});
+    let stream = json!({"stream": {"name": "Shop", "kind": "smart", "cameras": ["cam-1", "cam-2"],
+        "access": {"mode": "own", "username": "shop-login", "password": "shop-secret"}}});
     for token in [&viewer, &operator, &all] {
         let refused = security_call(&handler, token, "restream.update", update.clone()).await;
         assert_eq!(refused["error"]["code"], NOT_ALLOWED, "{refused}");
+        for method in ["restream.add_stream", "restream.update_stream", "restream.remove_stream"] {
+            let refused = security_call(&handler, token, method, stream.clone()).await;
+            assert_eq!(refused["error"]["code"], NOT_ALLOWED, "{method}: {refused}");
+        }
     }
     assert!(state.read().await.config.restream.is_default(), "nothing changed");
+    let added = security_call(&handler, &admin, "restream.add_stream", stream).await;
+    assert_eq!(added["result"]["streams"][0]["access"]["username"], "shop-login", "{added}");
     let saved = security_call(&handler, &admin, "restream.update", update).await;
     assert_eq!(saved["result"]["config"]["port"], 9554, "{saved}");
     assert_eq!(saved["result"]["config"]["access"]["username"], "tv-login");
@@ -512,7 +520,7 @@ async fn security_restreaming_is_changed_by_admins_and_shown_per_camera() {
     assert_eq!(cameras, ["cam-1"]);
     assert_eq!(result["status"]["streams"], json!([]));
     let text = limited.to_string();
-    for hidden in ["tv-login", "rtsp-secret", "cam-2", "/views/"] {
+    for hidden in ["tv-login", "rtsp-secret", "cam-2", "/views/", "Shop", "shop-login"] {
         assert!(!text.contains(hidden), "{hidden} in {text}");
     }
     let status = security_call(&handler, &viewer, "restream.status", json!({})).await;
@@ -521,8 +529,11 @@ async fn security_restreaming_is_changed_by_admins_and_shown_per_camera() {
     // A viewer of every camera: every address, but not the login's name.
     let everything = security_call(&handler, &all, "restream.get", json!({})).await;
     let result = &everything["result"];
-    assert_eq!(result["urls"]["views"].as_array().unwrap().len(), 3);
+    assert_eq!(result["urls"]["views"].as_array().unwrap().len(), 1);
     assert_eq!(result["urls"]["cameras"].as_array().unwrap().len(), 2);
-    assert!(!everything.to_string().contains("tv-login"));
+    assert_eq!(result["streams"][0]["name"], "Shop");
+    for hidden in ["tv-login", "shop-login"] {
+        assert!(!everything.to_string().contains(hidden), "{hidden}");
+    }
     teardown(&state, &path).await;
 }

@@ -40,12 +40,14 @@ pub const MAX_UDP_PAIRS: usize = 4;
 /// What a path leads to.
 pub struct Found {
     /// The stream's own path, the same whatever alias reached it
-    /// (`/cameras/<slug>[/sub]`, `/views/<kind>`).
+    /// (`/cameras/<slug>[/sub]`, `/views/<path>`).
     pub key: String,
     /// Its name, for the SDP and the status.
     pub name: String,
     /// `camera` or `view`.
     pub kind: &'static str,
+    /// Its own login; `None`: the server's.
+    pub access: Option<RestreamAccess>,
     pub source: Arc<dyn MediaSource>,
 }
 

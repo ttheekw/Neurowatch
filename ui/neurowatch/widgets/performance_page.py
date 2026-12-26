@@ -205,7 +205,8 @@ def _bottleneck_sentence(kind: str, severity: str, explanation: str) -> str:
 
 def restream_lines(status: RestreamStatus, names: dict[str, str]) -> list[tuple[str, str, str]]:
     """(name, players, what NeuroWatch does for it) of every address watched
-    now: the combined views, then the cameras with most players first."""
+    now: the combined streams (and those that cannot run), then the cameras
+    with most players first."""
     lines: list[tuple[str, str, str]] = []
     for view in status.running_views:
         work = f"encodes it with {view.encoder}" if view.encoder else "is starting it"
@@ -216,6 +217,9 @@ def restream_lines(status: RestreamStatus, names: dict[str, str]) -> list[tuple[
                 f"NeuroWatch draws the cameras into one picture and {work}, once for all players",
             )
         )
+    for view in status.views:
+        if view.state == "error":
+            lines.append((view.name or view.path, "", f"Cannot run: {view.note}"))
     cameras = sorted(
         (s for s in status.streams if s.kind == "camera" and s.clients > 0),
         key=lambda s: (-s.clients, s.path),

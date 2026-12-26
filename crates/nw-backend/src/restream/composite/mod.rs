@@ -1,11 +1,10 @@
-//! The composite views: one RTSP stream showing several cameras in a grid.
+//! The combined streams: one RTSP stream showing several cameras in a grid,
+//! as many as the user added ([`super::streams`]), each of one kind:
 //!
-//! - Stitched View (`/views/stitched`): every included camera, all the
-//!   time.
-//! - Motion View (`/views/motion`): cameras with motion now or within the
-//!   inactivity window; a quiet branded screen when there are none
-//!   ([`art::Slate`]).
-//! - Smart View (`/views/smart`): every included camera, those with motion,
+//! - Stitched View: every included camera, all the time.
+//! - Motion View: cameras with motion now or within the inactivity window; a
+//!   quiet branded screen when there are none ([`art::Slate`]).
+//! - Smart View: every included camera, those with motion,
 //!   object detection or the cameras' own analytics (intrusion, line
 //!   crossing) brought forward large for a while ([`director`]).
 //!
@@ -39,6 +38,7 @@ pub mod tiles;
 #[cfg(test)]
 mod tests;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -56,6 +56,7 @@ use super::source::{
     random_u32, Batch, Codec, Fanout, MediaSource, StreamDescription, Track, DESCRIBE_LINGER,
     DESCRIBE_TIMEOUT, LINGER,
 };
+use super::streams::CombinedStream;
 use super::urls::{resolve, Target, ViewKind};
 use art::{Lettering, Slate};
 use canvas::{Canvas, Yuv};
@@ -80,6 +81,18 @@ const MAX_SIZE: (u32, u32) = (3840, 2160);
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// A stream's cameras and picture as saved now; a change reaches the running
+/// view with its next look.
+type Settings = Arc<Mutex<CompositeConfig>>;
+
+/// The cameras and settings now, if they can be read at once.
+fn look(inputs: &dyn ViewInputs, settings: &Settings) -> Option<Snapshot> {
+    Some(Snapshot {
+        cameras: inputs.cameras()?,
+        settings: lock(settings).clone(),
+    })
 }
 
 /// A view's picture size and rate.
@@ -133,7 +146,11 @@ fn included(snapshot: &Snapshot) -> impl Iterator<Item = &CameraConfig> {
 
 /// The included cameras with recent activity for `kind`.
 fn active(kind: ViewKind, snapshot: &Snapshot, activity: &SharedActivity) -> Vec<String> {
-    activity.active(kind, included(snapshot).map(|camera| camera.id.as_str()))
+    activity.active(
+        kind,
+        Duration::from_secs(u64::from(snapshot.settings.inactivity_secs)),
+        included(snapshot).map(|camera| camera.id.as_str()),
+    )
 }
 
 /// The cameras `kind` shows now, in configuration order and at most
@@ -196,7 +213,10 @@ enum Refresh {
 /// A running view's picture.
 struct Compositor {
     kind: ViewKind,
+    /// The stream's name, for its quiet screen.
+    name: String,
     inputs: Arc<dyn ViewInputs>,
+    settings: Settings,
     activity: Arc<SharedActivity>,
     counters: Arc<Counters>,
     geometry: Geometry,
@@ -214,15 +234,18 @@ struct Compositor {
 
 impl Compositor {
     fn new(
-        kind: ViewKind,
+        (kind, name): (ViewKind, String),
         inputs: Arc<dyn ViewInputs>,
+        settings: Settings,
         activity: Arc<SharedActivity>,
         counters: Arc<Counters>,
         geometry: Geometry,
     ) -> Self {
         Self {
             kind,
+            name,
             inputs,
+            settings,
             activity,
             counters,
             geometry,
@@ -239,9 +262,6 @@ impl Compositor {
     }
 
     fn accept(&mut self, snapshot: Snapshot, now: Instant) {
-        self.activity.set_window(Duration::from_secs(u64::from(
-            snapshot.settings.inactivity_secs,
-        )));
         self.snapshot = Some(snapshot);
         self.snapshot_at = Some(now);
     }
@@ -255,7 +275,7 @@ impl Compositor {
         {
             return Refresh::Go;
         }
-        let Some(snapshot) = self.inputs.snapshot() else {
+        let Some(snapshot) = look(self.inputs.as_ref(), &self.settings) else {
             return Refresh::Go;
         };
         if Geometry::of(&snapshot.settings) != self.geometry
@@ -356,7 +376,7 @@ impl Compositor {
             self.slate.draw(
                 &mut self.canvas,
                 &mut self.letters,
-                self.kind.label(),
+                &self.name,
                 idle_text(self.kind, any),
                 now.saturating_duration_since(self.started),
             );
@@ -529,7 +549,10 @@ impl Output {
 /// What a view's thread works with.
 struct ViewThread {
     kind: ViewKind,
+    name: String,
     inputs: Arc<dyn ViewInputs>,
+    settings: Settings,
+    retired: Arc<AtomicBool>,
     activity: Arc<SharedActivity>,
     counters: Arc<Counters>,
     fanout: Arc<Fanout>,
@@ -544,6 +567,8 @@ enum Ended {
     /// The stream must start again (new settings, another encoder):
     /// players reconnect and describe it again.
     Restart,
+    /// The stream was removed or replaced: its players' sessions end.
+    Retired,
     /// It cannot go on.
     Failed(String),
 }
@@ -551,7 +576,7 @@ enum Ended {
 impl ViewThread {
     fn run(self) {
         let _running = Counted::new(&self.counters, |c| &c.views);
-        let view = self.kind.key();
+        let view = self.name.as_str();
         tracing::info!(view, "Restreaming composite view started");
         let ended = self.compose_until_done();
         *lock(&self.encoder) = None;
@@ -561,6 +586,10 @@ impl ViewThread {
             }
             Ended::Restart => {
                 tracing::info!(view, "Restreaming composite view restarts");
+                self.fanout.finish(None);
+            }
+            Ended::Retired => {
+                tracing::info!(view, "Restreaming composite view removed or changed");
                 self.fanout.finish(None);
             }
             Ended::Failed(error) => {
@@ -575,7 +604,7 @@ impl ViewThread {
     fn first_snapshot(&self) -> Option<Snapshot> {
         let deadline = Instant::now() + FIRST_SNAPSHOT_WAIT;
         loop {
-            if let Some(snapshot) = self.inputs.snapshot() {
+            if let Some(snapshot) = look(self.inputs.as_ref(), &self.settings) {
                 return Some(snapshot);
             }
             if Instant::now() >= deadline {
@@ -591,8 +620,9 @@ impl ViewThread {
             Geometry::of(&snapshot.settings)
         });
         let mut compositor = Compositor::new(
-            self.kind,
+            (self.kind, self.name.clone()),
             Arc::clone(&self.inputs),
+            Arc::clone(&self.settings),
             Arc::clone(&self.activity),
             Arc::clone(&self.counters),
             geometry,
@@ -606,6 +636,9 @@ impl ViewThread {
         let mut proven = false;
         let mut next = Instant::now();
         loop {
+            if self.retired.load(Ordering::Acquire) {
+                return Ended::Retired;
+            }
             if self.fanout.finish_if_unwanted() {
                 return Ended::Unwanted;
             }
@@ -622,7 +655,7 @@ impl ViewThread {
                 {
                     Ok(pipeline) => {
                         tracing::info!(
-                            view = self.kind.key(),
+                            view = %self.name,
                             encoder = choice.label(),
                             "Restreaming composite view encodes"
                         );
@@ -666,7 +699,7 @@ impl ViewThread {
             }
             if let Some((choice, problem)) = problem {
                 tracing::warn!(
-                    view = self.kind.key(),
+                    view = %self.name,
                     encoder = choice.factory(),
                     %problem,
                     "Restreaming composite encoder failed; trying the next"
@@ -692,9 +725,24 @@ impl ViewThread {
     }
 }
 
-/// One composite view: a [`MediaSource`] the server can stream.
+/// What a combined stream is doing, for the status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewState {
+    /// Not checked yet ([`CompositeView::load`]).
+    Loading,
+    /// Nobody watches it: it starts when a player asks.
+    Ready,
+    /// A player asked; no picture is out yet.
+    Starting,
+    Running,
+    /// It could not be made; tried again when a player asks.
+    Failed,
+}
+
+/// One combined stream: a [`MediaSource`] the server can stream.
 pub struct CompositeView {
-    kind: ViewKind,
+    stream: CombinedStream,
+    settings: Settings,
     inputs: Arc<dyn ViewInputs>,
     activity: Arc<SharedActivity>,
     counters: Arc<Counters>,
@@ -702,12 +750,15 @@ pub struct CompositeView {
     encoder: Arc<Mutex<Option<&'static str>>>,
     /// Why it could not be made last time, until it can.
     problem: Arc<Mutex<Option<String>>>,
+    loaded: AtomicBool,
+    retired: Arc<AtomicBool>,
     describe_linger: Duration,
 }
 
 impl CompositeView {
-    pub fn kind(&self) -> ViewKind {
-        self.kind
+    /// The stream's id.
+    pub fn id(&self) -> &str {
+        &self.stream.id
     }
 
     /// Whether its thread runs now.
@@ -715,10 +766,50 @@ impl CompositeView {
         self.fanout.running()
     }
 
+    /// Check that this computer can make it, before a player asks. May look
+    /// for the graphics hardware's encoders: call it off the async threads.
+    pub fn load(&self) {
+        let format = lock(&self.settings).codec;
+        *lock(&self.problem) = (gstreamer::init().is_err() || encoder::preferred(format).is_none())
+            .then(|| encoder::none_left(format));
+        self.loaded.store(true, Ordering::Release);
+    }
+
+    pub fn state(&self) -> ViewState {
+        if self.running() && self.fanout.description().is_some() {
+            ViewState::Running
+        } else if lock(&self.problem).is_some() {
+            ViewState::Failed
+        } else if self.running() {
+            ViewState::Starting
+        } else if !self.loaded.load(Ordering::Acquire) {
+            ViewState::Loading
+        } else {
+            ViewState::Ready
+        }
+    }
+
+    /// Whether `stream` is this one with at most other cameras or picture
+    /// settings, which a running view takes up by itself.
+    fn serves(&self, stream: &CombinedStream) -> bool {
+        CombinedStream {
+            view: self.stream.view.clone(),
+            ..stream.clone()
+        } == self.stream
+    }
+
+    /// Its players' sessions end; whoever still holds it gets nothing new.
+    fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
     fn spawn(&self) {
         let thread = ViewThread {
-            kind: self.kind,
+            kind: self.stream.kind,
+            name: self.stream.name.clone(),
             inputs: Arc::clone(&self.inputs),
+            settings: Arc::clone(&self.settings),
+            retired: Arc::clone(&self.retired),
             activity: Arc::clone(&self.activity),
             counters: Arc::clone(&self.counters),
             fanout: Arc::clone(&self.fanout),
@@ -726,7 +817,7 @@ impl CompositeView {
             problem: Arc::clone(&self.problem),
         };
         let spawned = std::thread::Builder::new()
-            .name(format!("restream-{}", self.kind.key()))
+            .name(format!("restream-{}", self.stream.kind.key()))
             .spawn(move || thread.run());
         if let Err(error) = spawned {
             self.fanout
@@ -738,6 +829,9 @@ impl CompositeView {
 impl MediaSource for CompositeView {
     fn describe(&self) -> BoxFuture<'_, Result<Arc<StreamDescription>, String>> {
         Box::pin(async move {
+            if self.retired.load(Ordering::Acquire) {
+                return Err("the stream was removed or changed".into());
+            }
             self.fanout.hold(self.describe_linger);
             if self.fanout.start() {
                 self.spawn();
@@ -760,16 +854,20 @@ impl MediaSource for CompositeView {
     }
 }
 
-/// The three composite views, made once; a view that is not watched holds
-/// nothing but its settings' reader.
+/// The combined streams served now ([`CompositeViews::sync`]); one that is
+/// not watched holds nothing but its settings.
 pub struct CompositeViews {
-    views: Vec<Arc<CompositeView>>,
+    views: Mutex<Vec<Arc<CompositeView>>>,
+    inputs: Arc<dyn ViewInputs>,
+    activity: Arc<SharedActivity>,
     counters: Arc<Counters>,
+    describe_linger: Duration,
+    linger: Duration,
 }
 
 impl CompositeViews {
-    /// The views of the application's cameras, settings and shared
-    /// connections, shown by `activity`.
+    /// The streams of the application's cameras and shared connections,
+    /// shown by `activity`.
     pub fn for_app(
         state: Arc<tokio::sync::RwLock<crate::app_state::AppState>>,
         activity: Arc<SharedActivity>,
@@ -789,27 +887,75 @@ impl CompositeViews {
         describe_linger: Duration,
         linger: Duration,
     ) -> Self {
-        let counters = Arc::new(Counters::default());
-        let views = ViewKind::ALL
-            .into_iter()
-            .map(|kind| {
-                Arc::new(CompositeView {
-                    kind,
-                    inputs: Arc::clone(&inputs),
-                    activity: Arc::clone(&activity),
-                    counters: Arc::clone(&counters),
-                    fanout: Fanout::with_linger(linger),
-                    encoder: Arc::new(Mutex::new(None)),
-                    problem: Arc::new(Mutex::new(None)),
-                    describe_linger,
-                })
-            })
-            .collect();
-        Self { views, counters }
+        Self {
+            views: Mutex::default(),
+            inputs,
+            activity,
+            counters: Arc::new(Counters::default()),
+            describe_linger,
+            linger,
+        }
     }
 
-    pub fn view(&self, kind: ViewKind) -> Option<Arc<CompositeView>> {
-        self.views.iter().find(|view| view.kind == kind).cloned()
+    /// Serve `streams` from now on, and give back those to
+    /// [`CompositeView::load`]. One that is as before carries on with its
+    /// players; other cameras or picture settings reach it as it runs; one
+    /// with a new name, kind, address or login starts anew, and the players
+    /// of what is gone are let go.
+    pub fn sync(&self, streams: &[CombinedStream]) -> Vec<Arc<CompositeView>> {
+        let mut views = lock(&self.views);
+        let mut old = std::mem::take(&mut *views);
+        let mut to_load = Vec::new();
+        for stream in streams {
+            let kept = old
+                .iter()
+                .position(|view| view.serves(stream))
+                .map(|at| old.swap_remove(at));
+            let view = match kept {
+                Some(view) => {
+                    let mut settings = lock(&view.settings);
+                    let other_format = settings.codec != stream.view.codec;
+                    *settings = stream.view.clone();
+                    drop(settings);
+                    if other_format || view.problem().is_some() {
+                        *lock(&view.problem) = None;
+                        view.loaded.store(false, Ordering::Release);
+                        to_load.push(Arc::clone(&view));
+                    }
+                    view
+                }
+                None => {
+                    let view = Arc::new(CompositeView {
+                        settings: Arc::new(Mutex::new(stream.view.clone())),
+                        stream: stream.clone(),
+                        inputs: Arc::clone(&self.inputs),
+                        activity: Arc::clone(&self.activity),
+                        counters: Arc::clone(&self.counters),
+                        fanout: Fanout::with_linger(self.linger),
+                        encoder: Arc::new(Mutex::new(None)),
+                        problem: Arc::new(Mutex::new(None)),
+                        loaded: AtomicBool::new(false),
+                        retired: Arc::new(AtomicBool::new(false)),
+                        describe_linger: self.describe_linger,
+                    });
+                    to_load.push(Arc::clone(&view));
+                    view
+                }
+            };
+            views.push(view);
+        }
+        for gone in old {
+            gone.retire();
+        }
+        to_load
+    }
+
+    /// The stream with `id`.
+    pub fn view(&self, id: &str) -> Option<Arc<CompositeView>> {
+        lock(&self.views)
+            .iter()
+            .find(|view| view.id() == id)
+            .cloned()
     }
 
     /// What every view is doing.
@@ -817,37 +963,37 @@ impl CompositeViews {
         &self.counters
     }
 
-    /// Forget why views could not be made: the settings changed.
-    pub fn clear_problems(&self) {
-        for view in &self.views {
-            *lock(&view.problem) = None;
-        }
-    }
-
     /// Views running now.
     pub fn running(&self) -> usize {
-        self.views.iter().filter(|view| view.running()).count()
+        lock(&self.views)
+            .iter()
+            .filter(|view| view.running())
+            .count()
     }
 
     /// Players of every view now.
     pub fn clients(&self) -> usize {
-        self.views.iter().map(|view| view.clients()).sum()
+        lock(&self.views).iter().map(|view| view.clients()).sum()
     }
 }
 
 impl Directory for CompositeViews {
     fn find<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Option<Found>> {
         Box::pin(async move {
-            let Some(Target::View(kind)) = resolve(path, &[]) else {
+            let Some(Target::View(name)) = resolve(path, &[]) else {
                 // Cameras are served elsewhere.
                 return None;
             };
-            let source: Arc<dyn MediaSource> = self.view(kind)?;
+            let view = lock(&self.views)
+                .iter()
+                .find(|view| view.stream.path == name)
+                .cloned()?;
             Some(Found {
-                key: kind.path(),
-                name: kind.label().to_owned(),
+                key: view.stream.address(),
+                name: view.stream.name.clone(),
                 kind: "view",
-                source,
+                access: view.stream.login(),
+                source: view,
             })
         })
     }

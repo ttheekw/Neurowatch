@@ -12,8 +12,12 @@
 //!   the next settings change and every [`RETRY_AFTER`]. Nothing here
 //!   returns an error to the rest of the backend or waits on a camera.
 //! - Settings changes apply at once ([`RestreamService::reconfigured`]): a
-//!   new address, port or login restarts the listener (players reconnect);
-//!   composite settings are picked up by the running views themselves.
+//!   new address, port or login restarts the listener (players reconnect).
+//! - The combined streams come last: the recorder starts without looking at
+//!   them, the cameras' addresses are served first, then each stream is read
+//!   and checked in the background on its own ([`RestreamService::load`]).
+//!   One that is damaged or cannot be made says so in its status; it stops
+//!   nothing else.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -29,14 +33,14 @@ use crate::app_state::AppState;
 use crate::events::EventHub;
 
 use super::activity::{self, SharedActivity};
-use super::composite::CompositeViews;
-use super::config::{CompositeConfig, RestreamAccess, RestreamConfig, DEFAULT_PORT};
-use super::layout::MAX_TILES;
+use super::composite::{CompositeViews, ViewState};
+use super::config::{RestreamAccess, RestreamConfig, DEFAULT_PORT};
 use super::net;
 use super::relay::{AppCameras, CameraRelays};
 use super::server::{self, Directory, Found, Options, Server};
 use super::source::MediaSource;
-use super::urls::{resolve, Target, ViewKind};
+use super::streams::{self, CombinedStream};
+use super::urls::{resolve, Target};
 
 /// A listener that could not start is tried again this often.
 pub const RETRY_AFTER: Duration = Duration::from_secs(30);
@@ -44,11 +48,22 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// One stream in the status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StreamStatus {
-    /// Its address's path (`/cameras/<slug>[/sub]`, `/views/<kind>`).
+    /// Its address's path (`/cameras/<slug>[/sub]`, `/views/<path>`); empty
+    /// for a combined stream whose settings cannot be read.
     pub path: String,
     /// `camera` or `view`.
     pub kind: &'static str,
+    /// A combined stream's id, and what it shows (`stitched`, `motion`,
+    /// `smart`).
+    pub id: Option<String>,
+    pub view: Option<&'static str>,
     pub name: String,
+    /// `off` (restreaming is), `loading` (being checked after a start or a
+    /// change), `ready` (starts when a player asks), `starting`, `running`
+    /// or `error`.
+    pub state: &'static str,
+    /// Why it is at `error`.
+    pub detail: Option<String>,
     /// The camera of a camera stream ([`RestreamStatus::with_camera_ids`]),
     /// so a camera-limited user's status can be trimmed to their cameras.
     pub camera_id: Option<String>,
@@ -56,10 +71,10 @@ pub struct StreamStatus {
     /// What encodes a running composite view (`VA-API`, `CPU (VP8)`, …);
     /// `None` for cameras (never re-encoded) and views not running.
     pub encoder: Option<String>,
-    /// Why a composite view could not be made when a player last asked for
-    /// it (no encoder for the chosen video format).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub problem: Option<String>,
+    /// Cameras a combined stream includes, and how many of those it has no
+    /// room for ([`super::layout::MAX_TILES`]).
+    pub cameras: usize,
+    pub cameras_left_out: usize,
 }
 
 /// `restream.status`.
@@ -75,25 +90,12 @@ pub struct RestreamStatus {
     pub host: String,
     pub port: u16,
     pub total_clients: usize,
-    /// Included cameras a composite view has no room for
-    /// ([`super::layout::MAX_TILES`]; [`RestreamStatus::with_left_out`]).
-    pub cameras_left_out: usize,
-    /// The three composite views, then every camera stream with players.
+    /// Every combined stream in the settings, then every camera stream with
+    /// players.
     pub streams: Vec<StreamStatus>,
 }
 
 impl RestreamStatus {
-    /// With how many of `cameras` the composite views leave out: the last
-    /// included ones beyond a view's room.
-    pub fn with_left_out(mut self, cameras: &[CameraConfig], composite: &CompositeConfig) -> Self {
-        let included = cameras
-            .iter()
-            .filter(|camera| composite.includes(&camera.id))
-            .count();
-        self.cameras_left_out = included.saturating_sub(MAX_TILES);
-        self
-    }
-
     /// With each camera stream's camera id, found from its path among
     /// `cameras` (`None` for a camera no longer configured).
     pub fn with_camera_ids(mut self, cameras: &[CameraConfig]) -> Self {
@@ -240,42 +242,78 @@ impl RestreamService {
 
     /// The settings changed: apply them now.
     pub fn reconfigured(&self) {
-        if let Some(live) = lock(&self.live).as_ref() {
-            live.views.clear_problems();
-        }
         self.changed.notify_one();
     }
 
-    /// The server's state and its players now. Never waits on anything but
-    /// two short locks.
-    pub fn status(&self) -> RestreamStatus {
+    /// The server's state, what each combined stream of `config` is doing
+    /// (with `cameras` configured) and the players now. Never waits on
+    /// anything but short locks.
+    pub fn status(&self, config: &RestreamConfig, cameras: &[CameraConfig]) -> RestreamStatus {
         let base = lock(&self.base).clone();
         let live = lock(&self.live);
         let (clients, total_clients) = live.as_ref().map_or_else(
             || (Vec::new(), 0),
             |live| (live.server.streams(), live.server.total_clients()),
         );
-        let mut streams: Vec<StreamStatus> = ViewKind::ALL
+        let (state, detail) = match (&config.problem, config.enabled) {
+            // Nothing in the settings file could be read.
+            (Some(problem), false) => ("error", Some(problem.clone())),
+            _ => (base.state, base.detail),
+        };
+        let mut streams: Vec<StreamStatus> = streams::read(&config.streams)
             .into_iter()
-            .map(|kind| {
-                let path = kind.path();
-                let watching = clients
-                    .iter()
-                    .find(|stream| stream.key == path)
-                    .map_or(0, |stream| stream.clients);
-                let view = live.as_ref().and_then(|live| live.views.view(kind));
-                let problem = view.as_ref().and_then(|view| view.problem());
-                let encoder = view
-                    .filter(|view| view.running())
-                    .and_then(|view| view.encoder());
+            .map(|entry| {
+                let view = live.as_ref().and_then(|live| live.views.view(&entry.id));
+                let (stream, damaged) = match entry.stream {
+                    Ok(stream) => (Some(stream), None),
+                    Err(reason) => (None, Some(reason)),
+                };
+                let path = stream
+                    .as_ref()
+                    .map(CombinedStream::address)
+                    .unwrap_or_default();
+                let (included, left_out) = stream
+                    .as_ref()
+                    .map_or((0, 0), |stream| stream.shown_of(cameras));
+                let doing = view.as_ref().map(|view| view.state());
+                let (state, detail) = if damaged.is_some() {
+                    ("error", damaged)
+                } else if !config.enabled {
+                    ("off", None)
+                } else if base.state == "error" {
+                    ("error", Some("Restreaming could not start".to_owned()))
+                } else if included == 0 && !cameras.is_empty() {
+                    let gone = "None of its cameras exist any more; edit it to choose others";
+                    ("error", Some(gone.to_owned()))
+                } else {
+                    match doing {
+                        None | Some(ViewState::Loading) => ("loading", None),
+                        Some(ViewState::Ready) => ("ready", None),
+                        Some(ViewState::Starting) => ("starting", None),
+                        Some(ViewState::Running) => ("running", None),
+                        Some(ViewState::Failed) => {
+                            ("error", view.as_ref().and_then(|view| view.problem()))
+                        }
+                    }
+                };
                 StreamStatus {
+                    clients: clients
+                        .iter()
+                        .find(|client| !path.is_empty() && client.key == path)
+                        .map_or(0, |client| client.clients),
                     path,
                     kind: "view",
-                    name: kind.label().to_owned(),
+                    id: Some(entry.id),
+                    view: stream.as_ref().map(|stream| stream.kind.key()),
+                    name: entry.name,
+                    state,
+                    detail,
                     camera_id: None,
-                    clients: watching,
-                    encoder,
-                    problem,
+                    encoder: view
+                        .filter(|view| view.running())
+                        .and_then(|view| view.encoder()),
+                    cameras: included,
+                    cameras_left_out: left_out,
                 }
             })
             .collect();
@@ -286,22 +324,26 @@ impl RestreamService {
                 .map(|stream| StreamStatus {
                     path: stream.key,
                     kind: stream.kind,
+                    id: None,
+                    view: None,
                     name: stream.name,
+                    state: "running",
+                    detail: None,
                     camera_id: None,
                     clients: stream.clients,
                     encoder: None,
-                    problem: None,
+                    cameras: 1,
+                    cameras_left_out: 0,
                 }),
         );
         drop(live);
         RestreamStatus {
-            state: base.state,
-            detail: base.detail,
+            state,
+            detail,
             bind: base.bind,
             host: base.host,
             port: base.port,
             total_clients,
-            cameras_left_out: 0,
             streams,
         }
     }
@@ -376,9 +418,6 @@ impl RestreamService {
             });
             return false;
         }
-        self.activity.set_window(Duration::from_secs(u64::from(
-            config.composite.inactivity_secs,
-        )));
         let Ok(ip) = config.bind_address.trim().parse::<IpAddr>() else {
             self.stop_live().await;
             self.set_base(Base {
@@ -410,6 +449,7 @@ impl RestreamService {
                 host,
                 port: bound.port(),
             });
+            self.load(config);
             return false;
         }
         self.stop_live().await;
@@ -430,6 +470,7 @@ impl RestreamService {
                     host,
                     port: bound.port(),
                 });
+                self.load(config);
                 false
             }
             Err(detail) => {
@@ -443,6 +484,27 @@ impl RestreamService {
                 });
                 true
             }
+        }
+    }
+
+    /// Serve the combined streams of `config` that can be read, and check
+    /// each new or changed one in the background, apart from the others.
+    fn load(&self, config: &RestreamConfig) {
+        let mut usable: Vec<CombinedStream> = Vec::new();
+        for entry in streams::read(&config.streams) {
+            match entry.stream {
+                Ok(stream) => usable.push(stream),
+                Err(reason) => {
+                    tracing::warn!(stream = %entry.name, %reason, "A combined stream is not available");
+                }
+            }
+        }
+        let to_load = lock(&self.live)
+            .as_ref()
+            .map(|live| live.views.sync(&usable))
+            .unwrap_or_default();
+        for view in to_load {
+            tokio::task::spawn_blocking(move || view.load());
         }
     }
 
@@ -500,6 +562,34 @@ mod tests {
         state: Arc<RwLock<AppState>>,
         shutdown: broadcast::Sender<()>,
         task: JoinHandle<()>,
+    }
+
+    impl Running {
+        fn status(&self) -> RestreamStatus {
+            loop {
+                if let Ok(state) = self.state.try_read() {
+                    return self
+                        .service
+                        .status(&state.config.restream, &state.config.cameras);
+                }
+                std::thread::yield_now();
+            }
+        }
+
+        /// A combined stream's state and the reason.
+        fn stream(&self, id: &str) -> (&'static str, Option<String>) {
+            self.status()
+                .streams
+                .into_iter()
+                .find(|stream| stream.id.as_deref() == Some(id))
+                .map(|stream| (stream.state, stream.detail))
+                .unwrap_or(("missing", None))
+        }
+    }
+
+    fn combined(id: &str, name: &str) -> serde_json::Value {
+        serde_json::json!({"id": id, "name": name, "kind": "stitched", "path": id,
+            "width": 640, "height": 360, "codec": "vp8"})
     }
 
     fn app(config: AppConfig) -> Arc<RwLock<AppState>> {
@@ -591,24 +681,18 @@ mod tests {
     async fn switched_off_it_is_off_and_listens_nowhere() {
         let running = start(AppConfig::default());
         // Let the loop look at the settings.
-        wait_for("the first look", || {
-            !running.service.status().host.is_empty()
-        })
-        .await;
-        let status = running.service.status();
+        wait_for("the first look", || !running.status().host.is_empty()).await;
+        let status = running.status();
         assert_eq!(status.state, "off");
         assert_eq!(status.bind, None);
         assert_eq!(status.detail, None);
         assert_eq!(status.port, 8554);
         assert_eq!(status.total_clients, 0);
         assert_eq!(running.service.bound_port(), None);
-        // The three views are always listed, idle.
-        let views: Vec<&str> = status.streams.iter().map(|s| s.path.as_str()).collect();
-        assert_eq!(views, ["/views/stitched", "/views/motion", "/views/smart"]);
-        assert!(status
-            .streams
-            .iter()
-            .all(|s| s.clients == 0 && s.encoder.is_none() && s.kind == "view"));
+        assert!(
+            status.streams.is_empty(),
+            "no combined stream until one is added"
+        );
         // A settings change that keeps it off binds nothing either.
         running.service.reconfigured();
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -619,15 +703,12 @@ mod tests {
     #[tokio::test]
     async fn switching_it_on_listens_at_once_and_off_again_closes() {
         let running = start(AppConfig::default());
-        wait_for("the first look", || {
-            !running.service.status().host.is_empty()
-        })
-        .await;
+        wait_for("the first look", || !running.status().host.is_empty()).await;
         let port = free_port();
         running.state.write().await.config.restream = on_loopback(port).restream;
         running.service.reconfigured();
         wait_for("listening", || running.service.bound_port() == Some(port)).await;
-        let status = running.service.status();
+        let status = running.status();
         assert_eq!(status.state, "running");
         assert_eq!(
             status.bind.as_deref(),
@@ -639,7 +720,7 @@ mod tests {
 
         running.state.write().await.config.restream.enabled = false;
         running.service.reconfigured();
-        wait_for("stopped", || running.service.status().state == "off").await;
+        wait_for("stopped", || running.status().state == "off").await;
         assert_eq!(running.service.bound_port(), None);
         assert!(refused(port).await, "the port is closed");
         end(running).await;
@@ -656,7 +737,7 @@ mod tests {
         running.state.write().await.config.restream.port = second;
         running.service.reconfigured();
         wait_for("moved", || running.service.bound_port() == Some(second)).await;
-        assert_eq!(running.service.status().state, "running");
+        assert_eq!(running.status().state, "running");
         assert!(options(second).await.unwrap().starts_with("RTSP/1.0 200"));
         assert!(refused(first).await, "the old port is closed");
         end(running).await;
@@ -700,7 +781,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(asked, "the restarted listener asks for the login");
-        assert_eq!(running.service.status().state, "running");
+        assert_eq!(running.status().state, "running");
         end(running).await;
     }
 
@@ -709,8 +790,8 @@ mod tests {
         let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = holder.local_addr().unwrap().port();
         let running = start(on_loopback(port));
-        wait_for("the error", || running.service.status().state == "error").await;
-        let status = running.service.status();
+        wait_for("the error", || running.status().state == "error").await;
+        let status = running.status();
         let detail = status.detail.clone().unwrap_or_default();
         assert!(detail.contains(&port.to_string()), "{detail}");
         assert!(detail.contains("in use"), "{detail}");
@@ -724,8 +805,8 @@ mod tests {
         drop(holder);
         running.service.reconfigured();
         wait_for("listening", || running.service.bound_port() == Some(port)).await;
-        assert_eq!(running.service.status().state, "running");
-        assert_eq!(running.service.status().detail, None);
+        assert_eq!(running.status().state, "running");
+        assert_eq!(running.status().detail, None);
         end(running).await;
     }
 
@@ -734,8 +815,8 @@ mod tests {
         let mut config = on_loopback(0);
         config.restream.bind_address = "everywhere".into();
         let running = start(config);
-        wait_for("the error", || running.service.status().state == "error").await;
-        let detail = running.service.status().detail.unwrap_or_default();
+        wait_for("the error", || running.status().state == "error").await;
+        let detail = running.status().detail.unwrap_or_default();
         assert!(detail.contains("not an IP address"), "{detail}");
         end(running).await;
     }
@@ -751,16 +832,18 @@ mod tests {
             .await
             .expect("run() ends within 2 s")
             .unwrap();
-        assert_eq!(service.status().state, "off");
+        assert_eq!(service.status(&RestreamConfig::default(), &[]).state, "off");
         assert_eq!(service.bound_port(), None);
         assert!(refused(port).await);
     }
 
     #[tokio::test]
-    async fn the_status_counts_a_views_players_and_names_its_streams() {
-        let running = start(on_loopback(0));
+    async fn the_status_has_its_shape() {
+        let mut config = on_loopback(0);
+        config.restream.streams = vec![combined("shop", "Shop")];
+        let running = start(config);
         wait_for("listening", || running.service.bound_port().is_some()).await;
-        let status = running.service.status();
+        let status = running.status();
         assert_eq!(status.total_clients, 0);
         let value = serde_json::to_value(&status).unwrap();
         for key in [
@@ -775,11 +858,90 @@ mod tests {
             assert!(value.get(key).is_some(), "{key} in {value}");
         }
         let first = &value["streams"][0];
-        assert_eq!(first["path"], "/views/stitched");
+        assert_eq!(first["path"], "/views/shop");
         assert_eq!(first["kind"], "view");
-        assert_eq!(first["name"], "Stitched View");
+        assert_eq!(first["view"], "stitched");
+        assert_eq!(first["id"], "shop");
+        assert_eq!(first["name"], "Shop");
         assert_eq!(first["clients"], 0);
         assert!(first["encoder"].is_null());
+        end(running).await;
+    }
+
+    /// Recording comes first: a damaged combined stream stops neither the
+    /// recorder's settings, nor the server, nor the other streams.
+    #[tokio::test]
+    async fn combined_streams_load_apart_and_a_damaged_one_says_so() {
+        let mut document = serde_json::to_value(on_loopback(0)).unwrap();
+        document["restream"]["streams"] = serde_json::json!([
+            combined("shop", "Shop"),
+            {"id": "bad", "name": "Bad", "kind": "smrt", "path": "bad"},
+            "nonsense",
+            combined("yard", "Yard"),
+        ]);
+        let config: AppConfig = serde_json::from_value(document).unwrap();
+        let running = start(config);
+        // Before the service looked at them: neither fine nor broken.
+        assert_eq!(running.stream("shop").0, "loading");
+        wait_for("listening", || running.service.bound_port().is_some()).await;
+        assert_eq!(running.status().state, "running");
+        let settled = |id: &str| running.stream(id).0 != "loading";
+        wait_for("both are checked", || settled("shop") && settled("yard")).await;
+        for id in ["shop", "yard"] {
+            let (state, detail) = running.stream(id);
+            // Without a VP8 encoder on this computer it says that instead.
+            assert!(
+                state == "ready" || detail.is_some_and(|d| d.contains("encoder")),
+                "{id}: {state}"
+            );
+        }
+        let (state, detail) = running.stream("bad");
+        assert_eq!(state, "error");
+        assert!(detail.unwrap().contains("could not be read"));
+        assert_eq!(running.status().streams.len(), 4);
+        // Off, they say so; the damaged one stays an error.
+        running.state.write().await.config.restream.enabled = false;
+        running.service.reconfigured();
+        wait_for("off", || running.stream("shop").0 == "off").await;
+        assert_eq!(running.stream("bad").0, "error");
+        end(running).await;
+    }
+
+    #[tokio::test]
+    async fn a_stream_added_or_removed_leaves_the_listener_alone() {
+        let running = start(on_loopback(0));
+        wait_for("listening", || running.service.bound_port().is_some()).await;
+        let port = running.service.bound_port();
+        let views = || {
+            lock(&running.service.live)
+                .as_ref()
+                .map(|l| Arc::clone(&l.views))
+        };
+        running.state.write().await.config.restream.streams = vec![combined("shop", "Shop")];
+        running.service.reconfigured();
+        wait_for("added", || {
+            views().is_some_and(|v| v.view("shop").is_some())
+        })
+        .await;
+        running.state.write().await.config.restream.streams.clear();
+        running.service.reconfigured();
+        wait_for("removed", || {
+            views().is_some_and(|v| v.view("shop").is_none())
+        })
+        .await;
+        assert_eq!(running.service.bound_port(), port);
+        end(running).await;
+    }
+
+    #[tokio::test]
+    async fn settings_that_could_not_be_read_are_an_error_not_just_off() {
+        let mut config = AppConfig::default();
+        config.restream = serde_json::from_value(serde_json::json!({"port": "x"})).unwrap();
+        let running = start(config);
+        let status = running.status();
+        assert_eq!(status.state, "error");
+        assert!(status.detail.unwrap().contains("could not be read"));
+        assert_eq!(running.service.bound_port(), None);
         end(running).await;
     }
 }

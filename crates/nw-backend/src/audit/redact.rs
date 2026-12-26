@@ -30,6 +30,7 @@ const SECRET_PATHS: &[&str] = &[
     "cameras.username",
     "mqtt.username",
     "restream.access.username",
+    "restream.streams.access.username",
     "alerts.channels.url",
     "plugins.bindings.config",
 ];

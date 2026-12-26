@@ -23,22 +23,27 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   is refused with a message naming it.
 - **Restreaming: watch your cameras in VLC, on a TV or on a dashboard.** ≡ menu →
   **Restreaming** turns on a built-in RTSP server and lists an address to copy
-  for every camera (main and sub stream) and for three combined views:
-  **Stitched View** (the cameras you include, in one grid), **Motion View**
-  (only cameras with recent motion) and **Smart View** (every camera, zooming in
-  on those with motion or object detection, calmly and with smooth movement; up
-  to four at a time). A combined view holds at most 36 cameras; the page says how many
-  are left out. Camera streams are passed on as they are, without re-encoding.
-  A stream NeuroWatch already has open is shared; one it does not have open (a
-  sub stream, for instance) is opened while a player watches it. A USB camera
-  can be restreamed only while it is being recorded. The combined views run
-  only while a player watches them. Choose the port, the host name put in the
-  addresses, an optional user name and password, and the views' size, frame
-  rate, how long a camera stays after its last activity, and which cameras they
-  include. The page shows how many players watch each stream. Off until you
+  for every camera (main and sub stream). Camera streams are passed on as they
+  are, without re-encoding. A stream NeuroWatch already has open is shared; one
+  it does not have open (a sub stream, for instance) is opened while a player
+  watches it. A USB camera can be restreamed only while it is being recorded.
+  Choose the port, the host name put in the addresses, and an optional user name
+  and password. The page shows how many players watch each stream. Off until you
   turn it on; only administrators can change it, and everyone can copy the
   addresses. On Windows, the firewall may ask once to allow NeuroWatch on your
   network when you turn it on.
+- **Combined streams: several cameras in one picture, as many as you need.**
+  **Add Combined Stream** on the Restreaming page makes one: choose its type
+  (**Stitched View**: the cameras in one grid; **Motion View**: only cameras with
+  recent motion; **Smart View**: every camera, zooming in on those with motion or
+  object detection, up to four at a time), its cameras, and add it. The name,
+  address and login are filled in and can be changed, as can the size, video
+  format and frame rate. Up to 32 streams of up to 36 cameras each, every one
+  with its own address and, if you like, its own login, which opens only that
+  stream. A stream runs only while a player watches it; several watched at once
+  use more CPU. Recording and viewing start first: combined streams are loaded
+  afterwards, each on its own, and each shows whether it is loading, ready,
+  running or has an error.
 - **Fixed: "Camera offline" for a camera that was only still connecting** when
   NeuroWatch started. A camera now has a minute to answer after a start before it
   is reported; one that has answered is reported as quickly as before.
@@ -47,21 +52,21 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   stuck. One that really is stuck still restarts after two minutes.
 - **Fixed: an event's clip showed the time now** in the picture's corner instead
   of the time it was recorded.
-- **Choose the video format of the combined views** (Stitched, Motion and Smart
-  View): Automatic, H.264, H.265 or VP8. H.264 and H.265 need a hardware encoder;
-  formats this computer cannot encode are greyed out. Automatic works as before,
-  and a camera's own address still passes on what the camera sends.
-- **Combined views look better and work less.** Motion View without motion and
+- **Choose the video format of a combined stream**: Automatic, H.264, H.265 or
+  VP8. H.264 and H.265 need a hardware encoder; formats this computer cannot
+  encode are greyed out. Automatic works as before, and a camera's own address
+  still passes on what the camera sends.
+- **Combined streams look better and work less.** Motion View without motion and
   cameras without a picture show a quiet NeuroWatch screen, names are drawn
   smoothly, and shrunk pictures no longer have jagged edges. Pictures a view does
   not need are dropped before they are scaled.
 - **Restreaming with many cameras.** The page lists 15 cameras' addresses at a
   time, with a search field; with 256 cameras it opened after about nine seconds,
-  now in well under one. Cameras for the combined views can be found by name and
+  now in well under one. Cameras for a combined stream can be found by name and
   ticked together. The page says **Not saved yet** until you press Save, and that
   the addresses do not work while restreaming is off.
 - **Diagnostics shows restreaming**: who is watching, which streams are passed on
-  as the camera sends them, and which are decoded and encoded for a combined view.
+  as the camera sends them, and which are decoded and encoded for a combined stream.
 - **Fixed: checking a plugin for an update** could name the previous release for a
   moment ("Update to 0.2.3") when a newer one had just been found.
 - **Turn on a Reolink or EZVIZ camera's RTSP from Add Camera.** When **Load

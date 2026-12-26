@@ -282,24 +282,22 @@ impl SharedActivity {
         let now = self.now_ms();
         let mut tracker = self.lock();
         // No view may be watched for months: what is over is forgotten here
-        // too. A view's own window may be longer than the one known so far.
+        // too. Every stream has its own window: the longest one counts.
         tracker.prune_after(now, MAX_WINDOW);
         tracker.observe(notice, now);
     }
 
-    pub fn set_window(&self, window: Duration) {
-        self.lock().set_window(window);
-    }
-
-    /// The cameras of `cameras` that belong in `view` now; forgets what
-    /// is over on the way.
-    pub fn active<'a, I>(&self, view: ViewKind, cameras: I) -> Vec<String>
+    /// The cameras of `cameras` that belong now in a `view` that keeps them
+    /// `window` after their last activity (each stream has its own); forgets
+    /// what is over for every stream on the way.
+    pub fn active<'a, I>(&self, view: ViewKind, window: Duration, cameras: I) -> Vec<String>
     where
         I: IntoIterator<Item = &'a str>,
     {
         let now = self.now_ms();
         let mut tracker = self.lock();
-        tracker.prune(now);
+        tracker.prune_after(now, MAX_WINDOW);
+        tracker.set_window(window);
         tracker.active(view, cameras, now)
     }
 }
@@ -547,16 +545,19 @@ mod tests {
             EventKind::Object,
             EventSource::Plugin,
         ));
+        let window = Duration::from_secs(30);
         let mut seen = false;
         for _ in 0..100 {
-            if activity.active(ViewKind::Smart, CAMERAS) == ["yard"] {
+            if activity.active(ViewKind::Smart, window, CAMERAS) == ["yard"] {
                 seen = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(seen, "the object event reached the tracker");
-        assert!(activity.active(ViewKind::Motion, CAMERAS).is_empty());
+        assert!(activity
+            .active(ViewKind::Motion, window, CAMERAS)
+            .is_empty());
         hub.end(started.id);
         stop.cancel();
         tokio::time::timeout(Duration::from_secs(2), feed)

@@ -1,15 +1,18 @@
-"""Restreaming: offer every camera, and the Stitched, Motion and Smart views,
+"""Restreaming: offer every camera, and the combined streams the user adds,
 as RTSP streams to other players on the network (a TV, VLC, a dashboard).
 
 The page shows NeuroWatch's address on the network, the server and login
-settings, the composite view settings, and every stream address with a Copy
-button and its players now.
+settings, the combined streams (each a Stitched, Motion or Smart View of its
+own cameras; Add, Edit, Remove, and how each is doing), and every camera's
+address with a Copy button and its players now.
 
 Nothing is read until the page is opened (``activate``). Every call to the
-recorder (``restream.get``, ``restream.update``, ``restream.status``) runs on
-a background worker, never on the Qt main thread. While the page is open it
-reads ``restream.status`` every few seconds, one read at a time; ``stop``
-ends that when the page is left and ``shutdown`` when the window closes.
+recorder (``restream.get``, ``restream.update``, ``restream.status``,
+``restream.remove_stream``) runs on a background worker, never on the Qt main
+thread; ``dialogs/combined_stream_dialog.py`` adds and changes a stream the
+same way. While the page is open it reads ``restream.status`` every few
+seconds, one read at a time; ``stop`` ends that when the page is left and
+``shutdown`` when the window closes.
 
 Administrators change the settings; every other account sees them read-only
 and can still copy the addresses.
@@ -22,18 +25,15 @@ from collections.abc import Callable
 from typing import Any
 
 from PySide6.QtCore import QEvent, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QGuiApplication, QResizeEvent, QStandardItemModel
+from PySide6.QtGui import QGuiApplication, QResizeEvent
 from PySide6.QtWidgets import (
     QBoxLayout,
     QCheckBox,
-    QComboBox,
     QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -41,23 +41,21 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from neurowatch.dialogs.combined_stream_dialog import CombinedStreamDialog
+from neurowatch.dialogs.confirm import confirm_action
 from neurowatch.ipc.auth import may
 from neurowatch.ipc.sync_client import SyncIpcClient
 from neurowatch.models.restream import (
     DEFAULT_PORT,
     KEPT_SECRET,
-    MAX_FPS,
-    MAX_INACTIVITY_SECS,
-    MIN_INACTIVITY_SECS,
-    RESOLUTIONS,
-    VIDEO_FORMAT_HINTS,
-    VIDEO_FORMATS,
+    MAX_STREAMS,
     CameraUrls,
+    CombinedStream,
     RestreamSettings,
     RestreamStatus,
     RestreamUrls,
+    StreamStatus,
     clients_text,
-    resolution_label,
 )
 from neurowatch.theme import (
     active_colors,
@@ -67,6 +65,7 @@ from neurowatch.theme import (
     set_status_tone,
     settings_page_stylesheet,
 )
+from neurowatch.utils.dialogs import run_dialog
 from neurowatch.utils.threads import Worker, retire
 from neurowatch.widgets.form_parts import settings_card
 
@@ -88,12 +87,10 @@ _NAME_WIDTH = 230
 #: Cameras whose addresses are shown at once: a recorder may have 256, and a
 #: row for every stream made the page slow to open.
 _CAMERAS_PER_PAGE = 15
-NO_ENCODER = "This computer has no encoder"
-#: More cameras than this in the composite views' list get a search field.
-_SEARCH_FROM = 8
 _GET = "restream.get"
 _UPDATE = "restream.update"
 _STATUS = "restream.status"
+_REMOVE = "restream.remove_stream"
 _NOT_READ = "The restreaming settings are read when this page opens."
 
 # Workers outlive a page that is left; keep them referenced until done.
@@ -211,6 +208,84 @@ class UrlRow(QWidget):
         QTimer.singleShot(_COPIED_MS, self, lambda: self.copy_button.setText("Copy"))
 
 
+class CombinedRow(QFrame):
+    """One combined stream: what it is, how it is doing, its address with
+    Copy, its players, and Edit and Remove."""
+
+    def __init__(self, status: StreamStatus, url: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.stream_id = status.id
+        self.name = status.name
+        self.url = url
+        self.setObjectName("foldPart")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 10, 14, 12)
+        layout.setSpacing(6)
+        top = QHBoxLayout()
+        top.setSpacing(10)
+        name = QLabel(status.name or "Combined stream")
+        name.setTextFormat(Qt.TextFormat.PlainText)
+        name.setWordWrap(True)
+        set_label_role(name, "emphasis")
+        top.addWidget(name, 1)
+        self.state_label = QLabel()
+        top.addWidget(self.state_label)
+        self.edit_button = QPushButton("Edit")
+        self.remove_button = QPushButton("Remove")
+        for button in (self.edit_button, self.remove_button):
+            set_button_variant(button, "secondary")
+            button.setAccessibleName(f"{button.text()} {status.name}")
+            top.addWidget(button)
+        layout.addLayout(top)
+        self.summary_label = QLabel()
+        set_label_role(self.summary_label, "hint")
+        layout.addWidget(self.summary_label)
+        self._address = QWidget()
+        address = QHBoxLayout(self._address)
+        address.setContentsMargins(0, 0, 0, 0)
+        address.setSpacing(10)
+        self.url_edit = QLineEdit(url)
+        self.url_edit.setReadOnly(True)
+        self.url_edit.setCursorPosition(0)
+        self.url_edit.setAccessibleName(f"{status.name} address")
+        address.addWidget(self.url_edit, 1)
+        self.copy_button = QPushButton("Copy")
+        set_button_variant(self.copy_button, "secondary")
+        self.copy_button.setAccessibleName(f"Copy the {status.name} address")
+        self.copy_button.setToolTip("Copy this address, to paste into a player")
+        address.addWidget(self.copy_button)
+        # One that cannot be read has no address.
+        self._address.setVisible(bool(url))
+        layout.addWidget(self._address)
+        self.note_label = QLabel()
+        self.note_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.note_label.setWordWrap(True)
+        layout.addWidget(self.note_label)
+        self.show_status(status)
+
+    def show_status(self, status: StreamStatus) -> None:
+        self.state_label.setText(status.state_text)
+        set_status_tone(self.state_label, status.tone)
+        summary = [status.summary] if status.summary else []
+        if self.url:
+            summary.append(clients_text(status.clients))
+        self.summary_label.setText(" · ".join(summary))
+        self.summary_label.setVisible(bool(summary))
+        self.url_edit.setEnabled(status.state not in ("off", "error"))
+        self.note_label.setText(status.note)
+        set_status_tone(self.note_label, "error" if status.state == "error" else "warning")
+        self.note_label.setVisible(bool(status.note))
+
+    def set_editable(self, shown: bool, enabled: bool) -> None:
+        for button in (self.edit_button, self.remove_button):
+            button.setVisible(shown)
+            button.setEnabled(enabled)
+
+    def show_copied(self) -> None:
+        self.copy_button.setText("Copied")
+        QTimer.singleShot(_COPIED_MS, self, lambda: self.copy_button.setText("Copy"))
+
+
 class RestreamPage(QWidget):
     """The Restreaming page (≡ menu → Restreaming)."""
 
@@ -239,11 +314,15 @@ class RestreamPage(QWidget):
         self._saved: RestreamSettings | None = None
         # What the form held when those were shown: different now = not saved.
         self._shown: RestreamSettings | None = None
-        self._missing_formats: list[str] = []
+        # The combined streams that can be read, by id, and what this computer
+        # can encode (None: not known).
+        self._streams: dict[str, CombinedStream] = {}
+        self._formats: list[str] | None = None
         self._url_page = 0
         self._urls = RestreamUrls()
         self._status = RestreamStatus()
         self.url_rows: list[UrlRow] = []
+        self.stream_rows: list[CombinedRow] = []
 
         self._colors = active_colors()
         self.setStyleSheet(settings_page_stylesheet("restreamPage"))
@@ -335,7 +414,7 @@ class RestreamPage(QWidget):
         set_status_tone(self.access_warning, "warning")
         self.access_warning.hide()
         server_layout.addWidget(self.access_warning)
-        self.enable_switch = as_switch(QCheckBox("Offer cameras and views over RTSP"))
+        self.enable_switch = as_switch(QCheckBox("Offer cameras and combined streams over RTSP"))
         server_layout.addWidget(self.enable_switch)
         server_form = _form(server_layout)
         self.lan_label = QLabel("—")
@@ -379,104 +458,35 @@ class RestreamPage(QWidget):
         access_form.addRow("Password:", self.password_edit)
         layout.addWidget(access_card)
 
-        # -- Composite views --------------------------------------------------
-        views_card, views_layout, _ = settings_card(
-            "Composite views",
-            "Stitched View shows every included camera in one grid. Motion View shows only "
-            "cameras with recent motion. Smart View shows every camera and zooms in on those with "
-            "motion or object detection. They are encoded only while a player watches them.",
+        # -- Combined streams -------------------------------------------------
+        combined_card, combined_layout, combined_heading = settings_card(
+            "Combined streams",
+            "Several cameras in one picture, at its own address. This computer makes and encodes "
+            "each one only while a player watches it; several watched at once use more CPU.",
         )
-        views_form = _form(views_layout)
-        self.resolution_combo = QComboBox()
-        self.resolution_combo.setFixedWidth(_NUMBER_WIDTH)
-        for width, height in RESOLUTIONS:
-            self.resolution_combo.addItem(resolution_label(width, height))
-        self.resolution_combo.setAccessibleName("Composite view size")
-        views_form.addRow("Size:", self.resolution_combo)
-        self.format_combo = QComboBox()
-        self.format_combo.setFixedWidth(_NUMBER_WIDTH)
-        for key, label in VIDEO_FORMATS:
-            self.format_combo.addItem(label, key)
-        self.format_combo.setAccessibleName("Composite view video format")
-        self.format_combo.setToolTip(
-            "Only for the composite views. A camera's own address always passes on what the "
-            "camera sends."
-        )
-        views_form.addRow("Video format:", self.format_combo)
-        self._views_form = views_form
-        self.fps_spin = QSpinBox()
-        self.fps_spin.setFixedWidth(_NUMBER_WIDTH)
-        self.fps_spin.setRange(1, MAX_FPS)
-        self.fps_spin.setSuffix(" fps")
-        self.fps_spin.setAccessibleName("Composite view frame rate")
-        views_form.addRow("Frame rate:", self.fps_spin)
-        self.inactivity_spin = QSpinBox()
-        self.inactivity_spin.setFixedWidth(_NUMBER_WIDTH)
-        self.inactivity_spin.setRange(MIN_INACTIVITY_SECS, MAX_INACTIVITY_SECS)
-        self.inactivity_spin.setSuffix(" s")
-        self.inactivity_spin.setToolTip(
-            "How long a camera stays in Motion View, or zoomed in on Smart View, after its last "
-            "activity"
-        )
-        self.inactivity_spin.setAccessibleName("Inactivity window")
-        views_form.addRow("Keep after activity:", self.inactivity_spin)
-        self.format_hint = QLabel()
-        self.format_hint.setWordWrap(True)
-        set_label_role(self.format_hint, "hint")
-        views_layout.addWidget(self.format_hint)
-        self.view_problem_label = QLabel()
-        self.view_problem_label.setWordWrap(True)
-        set_status_tone(self.view_problem_label, "error")
-        self.view_problem_label.hide()
-        views_layout.addWidget(self.view_problem_label)
-        self.left_out_label = QLabel()
-        self.left_out_label.setWordWrap(True)
-        set_status_tone(self.left_out_label, "warning")
-        self.left_out_label.hide()
-        views_layout.addWidget(self.left_out_label)
-        cameras_label = QLabel("Cameras in the composite views")
-        set_label_role(cameras_label, "sectionLabel")
-        views_layout.addWidget(cameras_label)
-        self._pick_tools = QWidget()
-        picks = QHBoxLayout(self._pick_tools)
-        picks.setContentsMargins(0, 0, 0, 0)
-        picks.setSpacing(8)
-        self.pick_search = QLineEdit()
-        self.pick_search.setPlaceholderText("Find a camera")
-        self.pick_search.setClearButtonEnabled(True)
-        self.pick_search.setAccessibleName("Find a camera in the composite views")
-        self.pick_search.textChanged.connect(self._filter_picks)
-        picks.addWidget(self.pick_search, 1)
-        self.tick_button = QPushButton("Tick All")
-        self.untick_button = QPushButton("Untick All")
-        for button, state in (
-            (self.tick_button, Qt.CheckState.Checked),
-            (self.untick_button, Qt.CheckState.Unchecked),
-        ):
-            set_button_variant(button, "secondary")
-            button.setToolTip("The cameras listed below, as found")
-            button.clicked.connect(lambda _c=False, s=state: self._tick_listed(s))
-            picks.addWidget(button)
-        self.picked_label = QLabel()
-        set_label_role(self.picked_label, "hint")
-        picks.addWidget(self.picked_label)
-        self._pick_tools.hide()
-        views_layout.addWidget(self._pick_tools)
-        self.camera_list = QListWidget()
-        self.camera_list.setAccessibleName("Cameras in the composite views")
-        views_layout.addWidget(self.camera_list)
-        layout.addWidget(views_card)
+        self.add_button = QPushButton("Add Combined Stream")
+        set_button_variant(self.add_button, "secondary")
+        self.add_button.clicked.connect(self._add_stream)
+        combined_heading.addWidget(self.add_button, 0, Qt.AlignmentFlag.AlignTop)
+        self.no_streams_label = QLabel("No combined streams yet.")
+        set_label_role(self.no_streams_label, "hint")
+        self.no_streams_label.hide()
+        combined_layout.addWidget(self.no_streams_label)
+        self._stream_rows_layout = QVBoxLayout()
+        self._stream_rows_layout.setSpacing(10)
+        combined_layout.addLayout(self._stream_rows_layout)
+        streams.addWidget(combined_card)
 
         # -- Stream addresses -------------------------------------------------
-        urls_card, urls_layout, _ = settings_card("Stream addresses")
+        urls_card, urls_layout, _ = settings_card("Camera addresses")
         self.urls_hint = QLabel()
         self.urls_hint.setWordWrap(True)
         set_label_role(self.urls_hint, "hint")
         self.urls_hint.hide()
         urls_layout.addWidget(self.urls_hint)
         self.urls_off_label = QLabel(
-            "These addresses do not work yet: turn on “Offer cameras and views over RTSP” and "
-            "press Save."
+            "These addresses do not work yet: turn on “Offer cameras and combined streams over "
+            "RTSP” and press Save."
         )
         self.urls_off_label.setWordWrap(True)
         set_status_tone(self.urls_off_label, "warning")
@@ -530,7 +540,6 @@ class RestreamPage(QWidget):
         self.enable_switch.toggled.connect(self._update_warning)
         self.login_check.toggled.connect(self._update_warning)
         self.login_check.toggled.connect(self._update_controls)
-        self.format_combo.currentIndexChanged.connect(self._show_format_hint)
         for changed in (
             self.enable_switch.toggled,
             self.host_edit.textChanged,
@@ -538,11 +547,6 @@ class RestreamPage(QWidget):
             self.login_check.toggled,
             self.username_edit.textChanged,
             self.password_edit.textChanged,
-            self.resolution_combo.currentIndexChanged,
-            self.format_combo.currentIndexChanged,
-            self.fps_spin.valueChanged,
-            self.inactivity_spin.valueChanged,
-            self.camera_list.itemChanged,
         ):
             changed.connect(self._update_unsaved)
 
@@ -583,12 +587,6 @@ class RestreamPage(QWidget):
     def _show_error(self, text: str) -> None:
         self.error_label.setText(text)
         self.error_label.setVisible(bool(text))
-
-    def _fit_camera_list(self) -> None:
-        """As tall as its cameras, up to eight; more of them scroll."""
-        rows = max(1, min(8, self.camera_list.count()))
-        row = max(self.camera_list.sizeHintForRow(0), 26)
-        self.camera_list.setFixedHeight(rows * row + 2 * self.camera_list.frameWidth() + 12)
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -642,13 +640,12 @@ class RestreamPage(QWidget):
             self._rows_layout.removeWidget(row)
             row.deleteLater()
         self.url_rows = []
+        self._streams = {}
+        self._show_streams()
         self.urls_hint.hide()
-        for search in (self.url_search, self.pick_search):
-            search.clear()
-            search.hide()
+        self.url_search.clear()
+        self.url_search.hide()
         self._pager.hide()
-        self._pick_tools.hide()
-        self.camera_list.clear()
         self.access_warning.hide()
         self.username_edit.clear()
         self.password_edit.clear()
@@ -673,17 +670,6 @@ class RestreamPage(QWidget):
 
     def settings(self) -> RestreamSettings:
         saved = self._saved or RestreamSettings()
-        width, height = RESOLUTIONS[max(0, self.resolution_combo.currentIndex())]
-        shown: set[str] = set()
-        excluded: list[str] = []
-        for index in range(self.camera_list.count()):
-            item = self.camera_list.item(index)
-            camera_id = str(item.data(Qt.ItemDataRole.UserRole))
-            shown.add(camera_id)
-            if item.checkState() != Qt.CheckState.Checked:
-                excluded.append(camera_id)
-        # Cameras not listed here (another account's, or gone) keep their choice.
-        excluded.extend(c for c in saved.excluded_cameras if c not in shown)
         return RestreamSettings(
             enabled=self.enable_switch.isChecked(),
             bind_address=saved.bind_address,
@@ -692,34 +678,7 @@ class RestreamPage(QWidget):
             require_login=self.login_check.isChecked(),
             username=self.username_edit.text(),
             password=self.password_edit.text(),
-            width=width,
-            height=height,
-            fps=self.fps_spin.value(),
-            codec=self.format_combo.currentData() if saved.codec is not None else None,
-            inactivity_secs=self.inactivity_spin.value(),
-            excluded_cameras=excluded,
         )
-
-    def _offer_formats(self, available: object) -> None:
-        """Grey out the formats this computer has no encoder for."""
-        model = self.format_combo.model()
-        assert isinstance(model, QStandardItemModel)
-        for index, (key, label) in enumerate(VIDEO_FORMATS):
-            usable = key == "auto" or not isinstance(available, list) or key in available
-            model.item(index).setEnabled(usable)
-            reason = "" if usable else f"{NO_ENCODER} for {label}."
-            self.format_combo.setItemData(index, reason, Qt.ItemDataRole.ToolTipRole)
-        self._missing_formats = [
-            label
-            for index, (_, label) in enumerate(VIDEO_FORMATS)
-            if not model.item(index).isEnabled()
-        ]
-
-    def _show_format_hint(self) -> None:
-        text = VIDEO_FORMAT_HINTS.get(str(self.format_combo.currentData()), "")
-        if self._missing_formats:
-            text += f" {NO_ENCODER} for {' or '.join(self._missing_formats)}."
-        self.format_hint.setText(text)
 
     def _show_settings(self, settings: RestreamSettings, lan_address: str) -> None:
         self._shown = None  # filling the form in is no edit
@@ -734,29 +693,6 @@ class RestreamPage(QWidget):
         self.password_edit.setPlaceholderText(
             "Saved (type to change)" if settings.password == KEPT_SECRET else ""
         )
-        size = (settings.width, settings.height)
-        self.resolution_combo.setCurrentIndex(RESOLUTIONS.index(size) if size in RESOLUTIONS else 1)
-        keys = [key for key, _ in VIDEO_FORMATS]
-        self.format_combo.setCurrentIndex(keys.index(settings.codec or "auto"))
-        self._views_form.setRowVisible(self.format_combo, settings.codec is not None)
-        self.format_hint.setVisible(settings.codec is not None)
-        self._show_format_hint()
-        self.fps_spin.setValue(settings.fps)
-        self.inactivity_spin.setValue(settings.inactivity_secs)
-        self.camera_list.clear()
-        excluded = set(settings.excluded_cameras)
-        for camera in self._urls.cameras:
-            item = QListWidgetItem(camera.name)
-            item.setData(Qt.ItemDataRole.UserRole, camera.camera_id)
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(
-                Qt.CheckState.Unchecked if camera.camera_id in excluded else Qt.CheckState.Checked
-            )
-            self.camera_list.addItem(item)
-        self._fit_camera_list()
-        self._pick_tools.setVisible(self.camera_list.count() > _SEARCH_FROM)
-        self.pick_search.setVisible(True)
-        self._filter_picks()
         self._update_warning()
         self._shown = self.settings()
         self._update_unsaved()
@@ -767,38 +703,34 @@ class RestreamPage(QWidget):
 
     def _update_unsaved(self) -> None:
         self.unsaved_label.setVisible(self.unsaved())
-        if self._shown is not None:
-            self._count_picks()
 
-    def _count_picks(self) -> None:
-        items = [self.camera_list.item(i) for i in range(self.camera_list.count())]
-        ticked = sum(item.checkState() == Qt.CheckState.Checked for item in items)
-        self.picked_label.setText(f"{ticked} of {len(items)} ticked")
-
-    def _filter_picks(self) -> None:
-        words = self.pick_search.text().strip().casefold()
-        for index in range(self.camera_list.count()):
-            item = self.camera_list.item(index)
-            item.setHidden(words not in item.text().casefold())
-        self._count_picks()
-
-    def _tick_listed(self, state: Qt.CheckState) -> None:
-        """Tick or untick the cameras the search shows (all without one)."""
-        self.camera_list.blockSignals(True)
-        for index in range(self.camera_list.count()):
-            item = self.camera_list.item(index)
-            if not item.isHidden():
-                item.setCheckState(state)
-        self.camera_list.blockSignals(False)
-        self.camera_list.viewport().update()
-        self._update_unsaved()
+    def _show_streams(self) -> None:
+        """A row for every combined stream, made again only when one was
+        added, removed, renamed or moved to another address."""
+        views = self._status.views
+        urls = {view.key: view.url for view in self._urls.views}
+        wanted = [(view.id, view.name, urls.get(view.id, "")) for view in views]
+        if wanted != [(row.stream_id, row.name, row.url) for row in self.stream_rows]:
+            for row in self.stream_rows:
+                self._stream_rows_layout.removeWidget(row)
+                row.deleteLater()
+            self.stream_rows = []
+            for view in views:
+                row = CombinedRow(view, urls.get(view.id, ""))
+                row.copy_button.clicked.connect(lambda _c=False, r=row: self._copy(r))
+                row.edit_button.clicked.connect(lambda _c=False, r=row: self._edit_stream(r))
+                row.remove_button.clicked.connect(lambda _c=False, r=row: self._remove_stream(r))
+                self._stream_rows_layout.addWidget(row)
+                self.stream_rows.append(row)
+            self._update_controls()
+        for row, view in zip(self.stream_rows, views, strict=True):
+            row.show_status(view)
+        self.no_streams_label.setVisible(self._loaded and not views)
 
     def _show_urls(self, urls: RestreamUrls) -> None:
         self._urls = urls
-        # name, address, path, hint, why it cannot be played ("" when it can)
-        wanted: list[tuple[str, str, str, str, str]] = [
-            (view.label, view.url, view.path, view.hint, "") for view in urls.views
-        ]
+        # name, address, path, why it cannot be played ("" when it can)
+        wanted: list[tuple[str, str, str, str]] = []
         cameras = self._found_cameras()
         pages = max(1, -(-len(cameras) // _CAMERAS_PER_PAGE))
         self._url_page = min(self._url_page, pages - 1)
@@ -815,32 +747,30 @@ class RestreamPage(QWidget):
         self.next_button.setEnabled(self._url_page < pages - 1)
         for camera in shown:
             why = camera.main_unavailable or ""
-            wanted.append((camera.name, camera.main, camera.main_path, "", why))
+            wanted.append((camera.name, camera.main, camera.main_path, why))
             if camera.sub is not None and camera.sub_path is not None:
                 name = f"{camera.name} (sub stream)"
                 why = camera.sub_unavailable or ""
-                wanted.append((name, camera.sub, camera.sub_path, "", why))
+                wanted.append((name, camera.sub, camera.sub_path, why))
         current = [(row.name, row.url, row.path, row.unavailable) for row in self.url_rows]
-        if current != [(name, url, path, why) for name, url, path, _, why in wanted]:
+        if current != wanted:
             for row in self.url_rows:
                 self._rows_layout.removeWidget(row)
                 row.deleteLater()
             self.url_rows = []
-            for name, url, path, hint, why in wanted:
-                row = UrlRow(name, url, path, hint)
+            for name, url, path, why in wanted:
+                row = UrlRow(name, url, path)
                 if why:
                     row.set_unavailable(why)
                 row.copy_button.clicked.connect(lambda _c=False, r=row: self._copy(r))
                 self._rows_layout.addWidget(row)
                 self.url_rows.append(row)
-        if not urls.views and not urls.cameras:
-            self.urls_hint.setText("No stream addresses: the recorder listed none.")
-        elif not urls.cameras:
+        if not urls.cameras:
             self.urls_hint.setText("Add a camera to get its own stream address.")
         else:
             self.urls_hint.setText(
-                "Players ask for the login above when it is on. The addresses never hold a "
-                "password."
+                "Players ask for the login under Access when it is on. The addresses never hold "
+                "a password."
             )
         self.urls_hint.show()
         self._show_status(self._status)
@@ -867,10 +797,7 @@ class RestreamPage(QWidget):
             row.set_working(status.state == "running")
         self.clients_label.setText(f"Players now: {clients_text(status.total_clients)}")
         self.encoder_label.setText(status.encoder_text)
-        self.view_problem_label.setText(status.view_problem)
-        self.view_problem_label.setVisible(bool(status.view_problem))
-        self.left_out_label.setText(status.left_out_text)
-        self.left_out_label.setVisible(bool(status.left_out_text))
+        self._show_streams()
 
     def _update_warning(self) -> None:
         warning = self.settings().warning()
@@ -885,11 +812,6 @@ class RestreamPage(QWidget):
             self.host_edit,
             self.port_spin,
             self.login_check,
-            self.resolution_combo,
-            self.format_combo,
-            self.fps_spin,
-            self.inactivity_spin,
-            self.camera_list,
         ):
             widget.setEnabled(ready)
         login = ready and self.login_check.isChecked()
@@ -897,11 +819,19 @@ class RestreamPage(QWidget):
         self.password_edit.setEnabled(login)
         self.save_button.setEnabled(ready)
         self.save_button.setVisible(editable)
+        full = len(self.stream_rows) >= MAX_STREAMS
+        self.add_button.setVisible(editable)
+        self.add_button.setEnabled(ready and not full)
+        self.add_button.setToolTip(
+            f"There can be at most {MAX_STREAMS} combined streams." if full else ""
+        )
+        for row in self.stream_rows:
+            row.set_editable(editable, ready)
         self.read_only_label.setVisible(self._loaded and not editable)
 
     # -- actions -------------------------------------------------------------
 
-    def _copy(self, row: UrlRow) -> None:
+    def _copy(self, row: UrlRow | CombinedRow) -> None:
         if _copy_to_clipboard(row.url):
             row.show_copied()
 
@@ -919,6 +849,41 @@ class RestreamPage(QWidget):
             self._show_error(problem)
             return
         self._run(_UPDATE, {"config": settings.to_json()})
+
+    def _add_stream(self) -> None:
+        self._open_stream(None)
+
+    def _edit_stream(self, row: CombinedRow) -> None:
+        # One that cannot be read is set up again, in its place.
+        damaged = CombinedStream(id=row.stream_id, name=row.name)
+        self._open_stream(self._streams.get(row.stream_id, damaged))
+
+    def _open_stream(self, stream: CombinedStream | None) -> None:
+        if not self._can_edit() or self._saved is None:
+            return
+        dialog = CombinedStreamDialog(
+            self._rpc,
+            others=list(self._streams.values()),
+            cameras=[(camera.camera_id, camera.name) for camera in self._urls.cameras],
+            page=self._saved,
+            base=self._urls.base or f"rtsp://{self.lan_label.text()}:{self._saved.port}",
+            formats=self._formats,
+            stream=stream,
+            parent=self,
+        )
+        dialog.saved.connect(self._take)
+        run_dialog(dialog)
+
+    def _remove_stream(self, row: CombinedRow) -> None:
+        if self._can_edit() and confirm_action(
+            self,
+            "Remove combined stream",
+            f"Remove “{row.name}”?",
+            confirm_text="Remove",
+            destructive=True,
+            informative_text="Its address stops working. Cameras and recordings are not affected.",
+        ):
+            self._run(_REMOVE, {"id": row.stream_id})
 
     def _poll_status(self) -> None:
         if self._closed or not self._active or not self.isVisible():
@@ -970,20 +935,35 @@ class RestreamPage(QWidget):
                     self.status_label.setText("Could not reach the recorder.")
                     set_status_tone(self.status_label, "error")
             else:
-                self._show_error(f"Not saved: {result}")
+                what = "removed" if method == _REMOVE else "saved"
+                self._show_error(f"Not {what}: {result}")
             self._status_error = False
         elif isinstance(result, dict):
-            self._loaded = True
-            self._saved = RestreamSettings.from_json(result.get("config"))
-            lan = result.get("lan_address")
-            self._status = RestreamStatus.from_json(result.get("status"))
-            self._show_urls(RestreamUrls.from_json(result.get("urls")))
-            self._offer_formats(result.get("video_formats"))
-            self._show_settings(self._saved, lan if isinstance(lan, str) else "")
-            self._show_error("")
-            self._status_error = False
+            self._take(result, form=method == _UPDATE)
         else:
             self._show_error("The recorder sent an answer NeuroWatch cannot read.")
+        self._update_controls()
+
+    def _take(self, result: dict[str, Any], form: bool = False) -> None:
+        """Show what the recorder answered. Edits of the server and login not
+        saved yet stay, unless they are what it saved (``form``)."""
+        if self._closed:
+            return
+        keep_form = self._loaded and not form and self.unsaved()
+        self._loaded = True
+        self._status = RestreamStatus.from_json(result.get("status"))
+        raw = result.get("streams")
+        streams = [CombinedStream.from_json(item) for item in raw] if isinstance(raw, list) else []
+        self._streams = {stream.id: stream for stream in streams if stream.id}
+        formats = result.get("video_formats")
+        self._formats = [str(f) for f in formats] if isinstance(formats, list) else None
+        self._show_urls(RestreamUrls.from_json(result.get("urls")))
+        if not keep_form:
+            self._saved = RestreamSettings.from_json(result.get("config"))
+            lan = result.get("lan_address")
+            self._show_settings(self._saved, lan if isinstance(lan, str) else "")
+        self._show_error("")
+        self._status_error = False
         self._update_controls()
 
     def _on_status(self, result: object) -> None:
@@ -998,4 +978,9 @@ class RestreamPage(QWidget):
         if self._status_error:
             self._show_error("")
             self._status_error = False
-        self._show_status(RestreamStatus.from_json(result))
+        status = RestreamStatus.from_json(result)
+        known = [(view.id, view.path) for view in self._status.views]
+        self._show_status(status)
+        if known != [(view.id, view.path) for view in status.views]:
+            # Changed elsewhere (another window, a tool): read them again.
+            self._run(_GET, {}, quiet=True)

@@ -95,10 +95,22 @@ struct FakeDirectory {
 impl Directory for FakeDirectory {
     fn find<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Option<Found>> {
         Box::pin(async move {
-            (path == "/cameras/fake").then(|| Found {
-                key: "/cameras/fake".into(),
+            // Combined streams: one with a login of its own, one with none.
+            let access = match path {
+                "/cameras/fake" => None,
+                "/views/own" => Some(RestreamAccess {
+                    require_login: true,
+                    username: "shop".into(),
+                    password_ha1: password_ha1("shop", "pw"),
+                }),
+                "/views/open" => Some(RestreamAccess::default()),
+                _ => return None,
+            };
+            Some(Found {
+                key: path.to_owned(),
                 name: "Fake camera".into(),
-                kind: "camera",
+                kind: if access.is_some() { "view" } else { "camera" },
+                access,
                 source: Arc::clone(&self.source) as Arc<dyn MediaSource>,
             })
         })
@@ -289,7 +301,7 @@ impl Client {
     }
 
     /// Whether the server closed the connection within `limit`.
-    async fn closed_within(&mut self, limit: Duration) -> bool {
+    pub(crate) async fn closed_within(&mut self, limit: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + limit;
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -494,6 +506,57 @@ async fn basic_logins_are_checked_too() {
     // OPTIONS needs no login.
     let mut other = Client::connect(&server).await;
     assert_eq!(other.request("OPTIONS", "*", &[]).await.status, 200);
+}
+
+/// A combined stream's own login opens that stream and nothing else, on one
+/// connection or several; the server's does not open it either.
+#[tokio::test]
+async fn a_streams_own_login_opens_only_that_stream() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let (server, _source) = start(login(), Options::default()).await;
+    let basic = |text: &str| format!("Basic {}", STANDARD.encode(text));
+    let (page, own) = (basic("tv:s3cret"), basic("shop:pw"));
+    let mut client = Client::connect(&server).await;
+    for (path, header, status) in [
+        ("/views/own", None, 401),
+        ("/views/own", Some(&page), 401),
+        ("/views/own", Some(&own), 200),
+        // Signed in there, on the same connection:
+        ("/views/own", None, 200),
+        ("/cameras/fake", None, 401),
+        ("/cameras/fake", Some(&own), 401),
+        ("/views/open", None, 200),
+        ("/cameras/fake", None, 401),
+        // An address that leads nowhere is not told apart without a login.
+        ("/views/none", None, 401),
+        ("/cameras/fake", Some(&page), 200),
+        ("/views/none", None, 404),
+    ] {
+        let headers: Vec<(&str, &str)> = header
+            .iter()
+            .map(|value| ("Authorization", value.as_str()))
+            .collect();
+        let reply = client
+            .request("DESCRIBE", &uri(&server, path), &headers)
+            .await;
+        assert_eq!(reply.status, status, "{path} {headers:?}");
+    }
+    // A session goes on under the login it was set up with.
+    let mut watcher = Client::connect(&server).await;
+    let base = uri(&server, "/views/own");
+    let transport = ("Transport", "RTP/AVP/TCP;unicast;interleaved=0-1");
+    let track = format!("{base}/trackID=0");
+    let refused = watcher.request("SETUP", &track, &[transport]).await;
+    assert_eq!(refused.status, 401);
+    let setup = watcher
+        .request("SETUP", &track, &[transport, ("Authorization", &own)])
+        .await;
+    assert_eq!(setup.status, 200);
+    let session = setup.session();
+    let play = watcher
+        .request("PLAY", &base, &[("Session", session.as_str())])
+        .await;
+    assert_eq!(play.status, 200);
 }
 
 #[tokio::test]

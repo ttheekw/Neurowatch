@@ -1,14 +1,18 @@
-"""Restreaming settings, addresses and status (``restream.get|update|status``).
+"""Restreaming settings, addresses and status (``restream.get|update|status``
+and ``restream.add_stream|update_stream|remove_stream``).
 
-The recorder offers every camera, and the Stitched, Motion and Smart views,
-as RTSP streams on the local network. This module reads and writes what the
-Restreaming page shows; it has no Qt, so tests read it directly.
+The recorder offers every camera, and the combined streams the user added
+(each a Stitched, Motion or Smart View of its own cameras), as RTSP streams on
+the local network. This module reads and writes what the Restreaming page
+shows; it has no Qt, so tests read it directly.
 """
 
 from __future__ import annotations
 
 import ipaddress
-from dataclasses import dataclass, field
+import secrets
+from collections.abc import Collection
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -20,9 +24,13 @@ __all__ = [
     "DEFAULT_INACTIVITY_SECS",
     "DEFAULT_PORT",
     "DEFAULT_RESOLUTION",
+    "DEFAULT_USERNAME",
     "KEPT_SECRET",
+    "LOGINS",
     "MAX_FPS",
     "MAX_INACTIVITY_SECS",
+    "MAX_STREAMS",
+    "MAX_TILES",
     "MIN_INACTIVITY_SECS",
     "RESOLUTIONS",
     "VIDEO_FORMATS",
@@ -31,21 +39,25 @@ __all__ = [
     "VIEW_KEYS",
     "VIEW_LABELS",
     "CameraUrls",
+    "CombinedStream",
     "RestreamSettings",
     "RestreamStatus",
     "RestreamUrls",
     "StreamStatus",
     "ViewUrl",
     "clients_text",
+    "free_name",
+    "free_path",
+    "generate_password",
     "resolution_label",
 ]
 
 DEFAULT_PORT = 8554
 DEFAULT_BIND_ADDRESS = "0.0.0.0"
-#: Composite view sizes the recorder accepts, smallest first.
+#: Combined stream sizes the recorder accepts, smallest first.
 RESOLUTIONS: tuple[tuple[int, int], ...] = ((640, 360), (1280, 720), (1920, 1080))
 DEFAULT_RESOLUTION = (1280, 720)
-#: How the composite views are encoded: the recorder's value, its label.
+#: How a combined stream is encoded: the recorder's value, its label.
 VIDEO_FORMATS: tuple[tuple[str, str], ...] = (
     ("auto", "Automatic"),
     ("h264", "H.264"),
@@ -65,7 +77,21 @@ MAX_FPS = 30
 DEFAULT_INACTIVITY_SECS = 30
 MIN_INACTIVITY_SECS = 5
 MAX_INACTIVITY_SECS = 600
+#: Most combined streams, and most cameras one has room for.
+MAX_STREAMS = 32
+MAX_TILES = 36
+#: The user name offered with a generated password.
+DEFAULT_USERNAME = "neurowatch"
+#: Whose login a combined stream asks for: the recorder's value, its label.
+LOGINS: tuple[tuple[str, str], ...] = (
+    ("page", "Same as the cameras"),
+    ("own", "Its own"),
+    ("none", "None"),
+)
 _MAX_NAME_CHARS = 64
+_MAX_SLUG = 48
+#: Without letters and digits that look alike (l, 1, O, 0).
+_PASSWORD_CHARS = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 _MAX_PASSWORD_CHARS = 200
 _NAME_FORBIDDEN = ':"\\'
 _TONES = {"running": "success", "starting": "info", "error": "error"}
@@ -76,11 +102,20 @@ VIEW_LABELS: dict[str, str] = {
     "motion": "Motion View",
     "smart": "Smart View",
 }
-#: What each composite view shows, in a few words.
+#: What each kind of combined stream shows.
 VIEW_HINTS: dict[str, str] = {
-    "stitched": "every included camera, all the time",
-    "motion": "cameras with recent motion",
-    "smart": "every camera, with activity zoomed in",
+    "stitched": "Every chosen camera in one grid, all the time.",
+    "motion": "Only the cameras with recent motion.",
+    "smart": "Every chosen camera, zooming in on those with motion or a detection.",
+}
+#: A combined stream's state: its words and tone.
+_VIEW_STATES: dict[str, tuple[str, str]] = {
+    "off": ("Off", "muted"),
+    "loading": ("Loading…", "info"),
+    "ready": ("Ready", "success"),
+    "starting": ("Starting…", "info"),
+    "running": ("Running", "success"),
+    "error": ("Error", "error"),
 }
 
 
@@ -94,6 +129,52 @@ def clients_text(count: int) -> str:
     if count <= 0:
         return "no clients"
     return "1 client" if count == 1 else f"{count} clients"
+
+
+def _slug(name: str) -> str:
+    """``name`` as the last part of an address, as the recorder makes it;
+    empty when it has no letter or digit."""
+    words = "".join(c.lower() if c.isascii() and c.isalnum() else " " for c in name).split()
+    return "-".join(words)[:_MAX_SLUG].rstrip("-")
+
+
+def free_path(name: str, kind: str, taken: Collection[str]) -> str:
+    """An address made from ``name`` that no other combined stream has."""
+    base = _slug(name) or kind
+    path, number = base, 2
+    while path in taken:
+        path = f"{base[:42].rstrip('-')}-{number}"
+        number += 1
+    return path
+
+
+def free_name(kind: str, taken: Collection[str]) -> str:
+    """``Smart View``, or ``Smart View 2`` when there is one."""
+    base = VIEW_LABELS[kind]
+    name, number = base, 2
+    while name in taken:
+        name = f"{base} {number}"
+        number += 1
+    return name
+
+
+def generate_password() -> str:
+    """A password nobody can guess, short enough to type into a TV."""
+    return "".join(secrets.choice(_PASSWORD_CHARS) for _ in range(14))
+
+
+def _login_problem(name: str, password: str) -> str | None:
+    """What the recorder would refuse in a user name or password."""
+    if name and (
+        len(name) > _MAX_NAME_CHARS
+        or any(c in _NAME_FORBIDDEN or not c.isprintable() for c in name)
+    ):
+        return f'The user name is 1–{_MAX_NAME_CHARS} printable characters, without : " or \\.'
+    if password != KEPT_SECRET and (
+        len(password) > _MAX_PASSWORD_CHARS or any(not c.isprintable() for c in password)
+    ):
+        return f"The password is at most {_MAX_PASSWORD_CHARS} printable characters."
+    return None
 
 
 def _int(value: object, low: int, high: int, default: int) -> int:
@@ -144,25 +225,11 @@ class RestreamSettings:
     require_login: bool = False
     username: str = ""
     password: str = ""
-    width: int = DEFAULT_RESOLUTION[0]
-    height: int = DEFAULT_RESOLUTION[1]
-    fps: int = DEFAULT_FPS
-    #: One of :data:`VIDEO_FORMATS`; None: the recorder has no such setting.
-    codec: str | None = None
-    inactivity_secs: int = DEFAULT_INACTIVITY_SECS
-    #: Cameras left out of the composite views; new cameras are included.
-    excluded_cameras: list[str] = field(default_factory=list)
 
     @classmethod
     def from_json(cls, raw: object) -> RestreamSettings:
         data = _dict(raw)
         access = _dict(data.get("access"))
-        composite = _dict(data.get("composite"))
-        width = composite.get("width")
-        height = composite.get("height")
-        size = next((r for r in RESOLUTIONS if r == (width, height)), DEFAULT_RESOLUTION)
-        raw_excluded = composite.get("excluded_cameras")
-        excluded = raw_excluded if isinstance(raw_excluded, list) else []
         return cls(
             enabled=data.get("enabled") is True,
             bind_address=_str(data.get("bind_address")).strip() or DEFAULT_BIND_ADDRESS,
@@ -171,27 +238,11 @@ class RestreamSettings:
             require_login=access.get("require_login") is True,
             username=_str(access.get("username")),
             password=_str(access.get("password")),
-            width=size[0],
-            height=size[1],
-            fps=_int(composite.get("fps"), 1, MAX_FPS, DEFAULT_FPS),
-            codec=next((key for key, _ in VIDEO_FORMATS if key == composite.get("codec")), None),
-            inactivity_secs=_int(
-                composite.get("inactivity_secs"),
-                MIN_INACTIVITY_SECS,
-                MAX_INACTIVITY_SECS,
-                DEFAULT_INACTIVITY_SECS,
-            ),
-            excluded_cameras=[c for c in excluded if isinstance(c, str) and c.strip()],
         )
 
     def to_json(self) -> dict[str, Any]:
         """The section as ``restream.update`` takes it."""
         host = self.advertise_host.strip()
-        excluded: list[str] = []
-        for raw_id in self.excluded_cameras:
-            camera_id = raw_id.strip()
-            if camera_id and camera_id not in excluded:
-                excluded.append(camera_id)
         return {
             "enabled": self.enabled,
             "bind_address": self.bind_address.strip() or DEFAULT_BIND_ADDRESS,
@@ -201,14 +252,6 @@ class RestreamSettings:
                 "require_login": self.require_login,
                 "username": self.username.strip(),
                 "password": self.password,
-            },
-            "composite": {
-                "width": self.width,
-                "height": self.height,
-                "fps": self.fps,
-                **({"codec": self.codec} if self.codec is not None else {}),
-                "inactivity_secs": self.inactivity_secs,
-                "excluded_cameras": excluded,
             },
         }
 
@@ -224,30 +267,12 @@ class RestreamSettings:
         if host and not _valid_host(host):
             return "Enter the advertised host without rtsp://, a port or a path."
         name = self.username.strip()
-        if name and (
-            len(name) > _MAX_NAME_CHARS
-            or any(c in _NAME_FORBIDDEN or not c.isprintable() for c in name)
-        ):
-            return f'The user name is 1–{_MAX_NAME_CHARS} printable characters, without : " or \\.'
-        if self.password != KEPT_SECRET and (
-            len(self.password) > _MAX_PASSWORD_CHARS
-            or any(not c.isprintable() for c in self.password)
-        ):
-            return f"The password is at most {_MAX_PASSWORD_CHARS} printable characters."
+        if problem := _login_problem(name, self.password):
+            return problem
         if self.require_login and not name:
             return "Enter a user name, or turn the login off."
         if self.require_login and not self.password:
             return "Enter a password, or turn the login off."
-        if (self.width, self.height) not in RESOLUTIONS:
-            sizes = ", ".join(resolution_label(w, h) for w, h in RESOLUTIONS)
-            return f"The composite view size is one of {sizes}."
-        if not 1 <= self.fps <= MAX_FPS:
-            return f"The composite view frame rate is 1–{MAX_FPS} frames per second."
-        if not MIN_INACTIVITY_SECS <= self.inactivity_secs <= MAX_INACTIVITY_SECS:
-            return (
-                f"A camera stays in the Motion and Smart views {MIN_INACTIVITY_SECS}–"
-                f"{MAX_INACTIVITY_SECS} seconds after its last activity."
-            )
         return None
 
     def password_reentry(self, saved: RestreamSettings) -> str | None:
@@ -272,18 +297,127 @@ class RestreamSettings:
         )
 
 
+@dataclass
+class CombinedStream:
+    """One combined stream as its window edits it; an empty ``id`` is a new
+    one."""
+
+    id: str = ""
+    name: str = ""
+    #: One of :data:`VIEW_KEYS`.
+    kind: str = VIEW_KEYS[0]
+    #: The last part of its address (``/views/<path>``).
+    path: str = ""
+    #: One of :data:`LOGINS`.
+    login: str = "page"
+    username: str = ""
+    #: As :attr:`RestreamSettings.password`.
+    password: str = ""
+    #: The cameras it shows; None: every camera, new ones too.
+    cameras: list[str] | None = None
+    width: int = DEFAULT_RESOLUTION[0]
+    height: int = DEFAULT_RESOLUTION[1]
+    fps: int = DEFAULT_FPS
+    #: One of :data:`VIDEO_FORMATS`.
+    codec: str = "auto"
+    inactivity_secs: int = DEFAULT_INACTIVITY_SECS
+
+    @classmethod
+    def from_json(cls, raw: object) -> CombinedStream:
+        data = _dict(raw)
+        access = _dict(data.get("access"))
+        kind, login, codec = data.get("kind"), access.get("mode"), data.get("codec")
+        wanted = (data.get("width"), data.get("height"))
+        size = next((r for r in RESOLUTIONS if r == wanted), DEFAULT_RESOLUTION)
+        cameras = data.get("cameras")
+        return cls(
+            id=_str(data.get("id")),
+            name=_str(data.get("name")),
+            kind=next((key for key in VIEW_KEYS if key == kind), VIEW_KEYS[0]),
+            path=_str(data.get("path")),
+            login=next((key for key, _ in LOGINS if key == login), "page"),
+            username=_str(access.get("username")),
+            password=_str(access.get("password")),
+            cameras=[c for c in cameras if isinstance(c, str) and c.strip()]
+            if isinstance(cameras, list)
+            else None,
+            width=size[0],
+            height=size[1],
+            fps=_int(data.get("fps"), 1, MAX_FPS, DEFAULT_FPS),
+            codec=next((key for key, _ in VIDEO_FORMATS if key == codec), "auto"),
+            inactivity_secs=_int(
+                data.get("inactivity_secs"),
+                MIN_INACTIVITY_SECS,
+                MAX_INACTIVITY_SECS,
+                DEFAULT_INACTIVITY_SECS,
+            ),
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        """The stream as ``restream.add_stream|update_stream`` take it."""
+        own = self.login == "own"
+        return {
+            "name": self.name.strip(),
+            "kind": self.kind,
+            "path": self.path.strip().lower(),
+            "access": {
+                "mode": self.login,
+                "username": self.username.strip() if own else "",
+                "password": self.password if own else "",
+            },
+            "cameras": self.cameras,
+            "width": self.width,
+            "height": self.height,
+            "fps": self.fps,
+            "codec": self.codec,
+            "inactivity_secs": self.inactivity_secs,
+        }
+
+    def problem(self, others: Collection[CombinedStream] = ()) -> str | None:
+        """What is wrong before sending, in words; ``None`` when it can be
+        saved. ``others``: the streams whose addresses it may not take."""
+        name = self.name.strip()
+        if not name:
+            return "Enter a name."
+        if len(name) > _MAX_NAME_CHARS or not name.isprintable():
+            return f"The name is at most {_MAX_NAME_CHARS} printable characters."
+        path = self.path.strip().lower()
+        if not path or _slug(path) != path:
+            return (
+                f"The address ends in up to {_MAX_SLUG} letters and digits, with single "
+                "dashes between them."
+            )
+        if any(other.path == path and other.id != self.id for other in others):
+            return f"Another combined stream already uses the address /views/{path}."
+        if self.cameras is not None and not self.cameras:
+            return "Tick at least one camera."
+        if self.login == "own":
+            username = self.username.strip()
+            if not username:
+                return "Enter a user name, or choose another login."
+            if problem := _login_problem(username, self.password):
+                return problem
+            if not self.password:
+                return "Enter a password, or choose another login."
+        return None
+
+    def password_reentry(self, saved: CombinedStream) -> str | None:
+        """As :meth:`RestreamSettings.password_reentry`."""
+        if self.login != "own" or self.password != KEPT_SECRET or not saved.password:
+            return None
+        if self.username.strip() != saved.username.strip():
+            return "Enter the password again for the new user name."
+        return None
+
+
 @dataclass(frozen=True)
 class ViewUrl:
-    """A composite view's address."""
+    """A combined stream's address (``key``: the stream's id)."""
 
     key: str
     label: str
     path: str
     url: str
-
-    @property
-    def hint(self) -> str:
-        return VIEW_HINTS.get(self.key, "")
 
 
 @dataclass(frozen=True)
@@ -319,10 +453,19 @@ def _path_of(url: str) -> str:
 
 @dataclass(frozen=True)
 class RestreamUrls:
-    """Every address ``restream.get`` lists: the views, then each camera."""
+    """Every address ``restream.get`` lists: the combined streams, then each
+    camera."""
 
     views: tuple[ViewUrl, ...] = ()
     cameras: tuple[CameraUrls, ...] = ()
+
+    @property
+    def base(self) -> str:
+        """How every address begins: ``rtsp://192.168.1.20:8554``; empty when
+        none is listed."""
+        for url in (*(c.main for c in self.cameras), *(v.url for v in self.views)):
+            return url.removesuffix(_path_of(url))
+        return ""
 
     @classmethod
     def from_json(cls, raw: object) -> RestreamUrls:
@@ -337,7 +480,7 @@ class RestreamUrls:
             views.append(
                 ViewUrl(
                     key=key,
-                    label=_str(view.get("label")) or VIEW_LABELS.get(key, key),
+                    label=_str(view.get("label")) or _path_of(url),
                     path=_str(view.get("path")) or _path_of(url),
                     url=url,
                 )
@@ -373,10 +516,48 @@ class StreamStatus:
     name: str = ""
     camera_id: str | None = None
     clients: int = 0
-    #: What encodes a running composite view; ``None`` for cameras.
+    #: What encodes a running combined stream; ``None`` for cameras.
     encoder: str | None = None
-    #: Why a composite view could not be made when a player asked for it.
-    problem: str | None = None
+    #: A combined stream's id, kind (:data:`VIEW_KEYS`) and state (``off``,
+    #: ``loading``, ``ready``, ``starting``, ``running``, ``error``).
+    id: str = ""
+    view: str = ""
+    state: str = ""
+    #: Why it is at ``error``.
+    detail: str | None = None
+    #: Cameras a combined stream includes, and those it has no room for.
+    cameras: int = 0
+    cameras_left_out: int = 0
+
+    @property
+    def state_text(self) -> str:
+        return _VIEW_STATES.get(self.state, (self.state, "muted"))[0]
+
+    @property
+    def tone(self) -> str:
+        return _VIEW_STATES.get(self.state, ("", "muted"))[1]
+
+    @property
+    def summary(self) -> str:
+        """``Smart View · 12 cameras``; empty when it cannot be read."""
+        if self.view not in VIEW_LABELS:
+            return ""
+        cameras = "1 camera" if self.cameras == 1 else f"{self.cameras} cameras"
+        return f"{VIEW_LABELS[self.view]} · {cameras}"
+
+    @property
+    def note(self) -> str:
+        """What the user should know about its state; empty when nothing."""
+        if self.state == "error":
+            return f"{(self.detail or 'It cannot run').rstrip('.')}."
+        if self.cameras_left_out > 0:
+            left = self.cameras_left_out
+            cameras = "camera is" if left == 1 else "cameras are"
+            return (
+                f"{left} {cameras} not shown: a combined stream has room for {MAX_TILES}. "
+                "Press Edit to choose which."
+            )
+        return ""
 
 
 @dataclass(frozen=True)
@@ -389,8 +570,6 @@ class RestreamStatus:
     host: str = ""
     port: int = DEFAULT_PORT
     total_clients: int = 0
-    #: Included cameras the composite views have no room for.
-    cameras_left_out: int = 0
     streams: tuple[StreamStatus, ...] = ()
 
     @classmethod
@@ -401,8 +580,8 @@ class RestreamStatus:
         raw_streams = data.get("streams")
         for item in raw_streams if isinstance(raw_streams, list) else []:
             stream = _dict(item)
-            path = _str(stream.get("path"))
-            if not path:
+            path, stream_id = _str(stream.get("path")), _str(stream.get("id"))
+            if not path and not stream_id:
                 continue
             camera_id, encoder = stream.get("camera_id"), stream.get("encoder")
             streams.append(
@@ -413,7 +592,12 @@ class RestreamStatus:
                     camera_id=camera_id if isinstance(camera_id, str) else None,
                     clients=_int(stream.get("clients"), 0, 1 << 31, 0),
                     encoder=encoder if isinstance(encoder, str) and encoder else None,
-                    problem=_str(stream.get("problem")) or None,
+                    id=stream_id,
+                    view=_str(stream.get("view")),
+                    state=_str(stream.get("state")),
+                    detail=_str(stream.get("detail")) or None,
+                    cameras=_int(stream.get("cameras"), 0, 1 << 31, 0),
+                    cameras_left_out=_int(stream.get("cameras_left_out"), 0, 1 << 31, 0),
                 )
             )
         return cls(
@@ -423,20 +607,19 @@ class RestreamStatus:
             host=_str(data.get("host")),
             port=_int(data.get("port"), 1, 65535, DEFAULT_PORT),
             total_clients=_int(data.get("total_clients"), 0, 1 << 31, 0),
-            cameras_left_out=_int(data.get("cameras_left_out"), 0, 1 << 31, 0),
             streams=tuple(streams),
         )
 
     @property
-    def view_problem(self) -> str:
-        """Why a composite view cannot be made; empty when nothing is wrong."""
-        problem = next((s.problem for s in self.streams if s.problem), None)
-        return f"{problem}." if problem else ""
+    def views(self) -> tuple[StreamStatus, ...]:
+        """Every combined stream in the settings, also one that cannot be
+        read, in their order."""
+        return tuple(s for s in self.streams if s.kind == "view")
 
     @property
     def running_views(self) -> tuple[StreamStatus, ...]:
-        """The composite views being made now."""
-        return tuple(s for s in self.streams if s.kind == "view" and (s.encoder or s.clients > 0))
+        """The combined streams being made now."""
+        return tuple(s for s in self.views if s.encoder or s.clients > 0)
 
     def camera_players(self, camera_id: str, stream: str) -> int:
         """Players of a camera's own address; ``stream``: ``main``, ``sub`` or
@@ -469,25 +652,13 @@ class RestreamStatus:
         return _TONES.get(self.state, "muted")
 
     @property
-    def left_out_text(self) -> str:
-        """Which cameras do not fit on the composite views; empty when all do."""
-        count = self.cameras_left_out
-        if count <= 0:
-            return ""
-        cameras = "camera is" if count == 1 else "cameras are"
-        return (
-            f"{count} {cameras} not shown: a combined view holds 36, and the last ones "
-            "in your camera list are left out. Untick cameras below to choose which."
-        )
-
-    @property
     def encoder_text(self) -> str:
-        """What encodes each running composite view, in words."""
+        """What encodes each running combined stream, in words."""
         running = [
             f"{stream.name or stream.path}: {stream.encoder}"
-            for stream in self.streams
-            if stream.kind == "view" and stream.encoder
+            for stream in self.views
+            if stream.encoder
         ]
         if not running:
-            return "Composite views are encoded only while a player watches them."
+            return "Combined streams are encoded only while a player watches them."
         return "Encoding " + ", ".join(running) + "."
