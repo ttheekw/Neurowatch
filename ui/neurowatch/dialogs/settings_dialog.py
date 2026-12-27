@@ -99,6 +99,7 @@ from neurowatch.theme import (
 )
 from neurowatch.utils import recorder_time
 from neurowatch.utils.dialogs import run_dialog
+from neurowatch.utils.forms import WholeLabel
 from neurowatch.utils.screens import screen_of
 from neurowatch.utils.threads import Worker, retire
 from neurowatch.widgets import picture_health_panel
@@ -1631,11 +1632,10 @@ class SettingsDialog(QDialog):
                     break
                 added += 1
                 row = len(self._camera_row_labels) + 1
-                labels = [QLabel() for _ in range(5)]
+                # Long texts take more lines: six columns on one line are wider
+                # than the page, which then scrolled sideways.
+                labels = [WholeLabel() for _ in range(5)]
                 for column, label in enumerate(labels):
-                    # Long texts take a second line: six columns on one line
-                    # are wider than the page, which then scrolled sideways.
-                    label.setWordWrap(True)
                     grid.addWidget(label, row, column)
                 edit = QLineEdit()
                 saved = self._retention_target.cameras.get(camera.id)

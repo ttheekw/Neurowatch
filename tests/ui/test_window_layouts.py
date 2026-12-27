@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QPoint, QRectF, QSize
-from PySide6.QtGui import QColor, QImage, QPainter
+from PySide6.QtGui import QColor, QFont, QImage, QPainter
 from PySide6.QtWidgets import QApplication, QFormLayout, QLabel, QLineEdit, QMainWindow, QScrollArea
 
 from neurowatch import theme
@@ -246,7 +246,18 @@ def test_words_under_an_events_glyph_never_meet_it(qapp, size: tuple[int, int]) 
     assert painted and max(painted) < height - band
 
 
-def test_the_retention_table_fits_the_settings_window(qtbot, monkeypatch) -> None:
+@pytest.fixture(params=[100, 125])
+def letter_width(request, qapp):
+    before = QFont(QApplication.font())
+    font = QFont(before)
+    font.setStretch(request.param)
+    QApplication.setFont(font)
+    yield request.param
+    QApplication.setFont(before)
+
+
+def test_the_retention_table_fits_the_settings_window(qtbot, monkeypatch, letter_width) -> None:
+    """Also with a font of wider letters, which needs a third line."""
     from neurowatch.dialogs import settings_dialog
     from neurowatch.models.retention_forecast import RetentionForecast
 
