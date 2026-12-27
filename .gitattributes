@@ -8,6 +8,7 @@ tests/core/fixtures/**/*.mkv -filter -diff -merge -text
 # The signed export fixture must be real bytes too (CI checks out without LFS):
 # its manifest signs the clip's SHA-256, which a pointer does not match.
 tests/fixtures/signed-export/** -filter -diff -merge -text
+tests/fixtures/evidence-pack/** -filter -diff -merge -text
 
 # Line endings
 *.rs     text eol=lf
