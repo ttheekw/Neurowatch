@@ -56,6 +56,7 @@ from neurowatch.theme import (
 )
 from neurowatch.utils import recorder_time
 from neurowatch.utils.dialogs import run_dialog
+from neurowatch.utils.forms import WholeLabel
 from neurowatch.utils.threads import Worker, retire
 from neurowatch.widgets.cell_widget import AUDIO_AVAILABLE, AUDIO_NONE, AUDIO_ON, CellWidget
 from neurowatch.widgets.figures_legend import FiguresLegend
@@ -212,6 +213,8 @@ class _CoverageWorker(Worker):
 # ---------------------------------------------------------------------------
 
 
+#: Three cameras, in the lowest window.
+_CAMERA_LIST_MIN = 91
 #: Minutes of recording loaded either side of a moment shown from an event.
 MOMENT_MARGIN_S = 10 * 60
 
@@ -357,6 +360,7 @@ class PlaybackView(QWidget):
         self._cam_list.setAccessibleName("Cameras to play back")
         self._cam_list.itemChanged.connect(self._update_selection_count)
         self._cam_list.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._cam_list.setMinimumHeight(_CAMERA_LIST_MIN)
         left_layout.addWidget(self._cam_list, stretch=1)
 
         # Date-time range
@@ -379,8 +383,6 @@ class PlaybackView(QWidget):
         from_label = QLabel("From")
         set_label_role(from_label, "muted")
         from_label.setBuddy(self._from_dt)
-        dt_layout.addWidget(from_label)
-        dt_layout.addWidget(self._from_dt)
 
         self._to_dt = recorder_time.datetime_edit()
         self._to_dt.setDateTime(now)
@@ -392,12 +394,19 @@ class PlaybackView(QWidget):
         to_label = QLabel("To")
         set_label_role(to_label, "muted")
         to_label.setBuddy(self._to_dt)
-        dt_layout.addWidget(to_label)
-        dt_layout.addWidget(self._to_dt)
-        self._zone_note = QLabel(recorder_time.shown_in_text())
+        # Beside their fields: the height goes to the camera list.
+        fields = QGridLayout()
+        fields.setHorizontalSpacing(10)
+        fields.setVerticalSpacing(7)
+        fields.setColumnStretch(1, 1)
+        fields.addWidget(from_label, 0, 0)
+        fields.addWidget(self._from_dt, 0, 1)
+        fields.addWidget(to_label, 1, 0)
+        fields.addWidget(self._to_dt, 1, 1)
+        dt_layout.addLayout(fields)
+        self._zone_note = WholeLabel(recorder_time.shown_in_text())
         self._zone_note.setObjectName("playbackZoneNote")
         set_label_role(self._zone_note, "muted")
-        self._zone_note.setWordWrap(True)
         dt_layout.addWidget(self._zone_note)
         # The scroll wheel over these fields changed them while scrolling the
         # panel (the end could move before the start unnoticed): only a field

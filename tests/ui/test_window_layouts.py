@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from PySide6.QtCore import QPoint, QRectF, QSize
 from PySide6.QtGui import QColor, QImage, QPainter
-from PySide6.QtWidgets import QApplication, QFormLayout, QLabel, QLineEdit, QScrollArea
+from PySide6.QtWidgets import QApplication, QFormLayout, QLabel, QLineEdit, QMainWindow, QScrollArea
 
 from neurowatch import theme
 from neurowatch.utils.forms import ShortLabel, align_labels, name_box, wrap_rows
@@ -345,3 +345,48 @@ def test_a_line_with_nothing_to_say_takes_no_room(qtbot) -> None:
     assert line.isVisible()
     line.setText("")
     assert line.isHidden()
+
+
+@pytest.mark.parametrize("height", [560, 640, 900])
+def test_the_playback_panel_shows_cameras_and_its_whole_note(qtbot, height: int) -> None:
+    from neurowatch.models.camera import CameraConfig
+    from neurowatch.widgets.playback_view import PlaybackView
+
+    class Client:
+        endpoint = "unix:/tmp/nw-layout-unused.sock"
+
+    cameras = [CameraConfig(id=f"c{i}", name=f"Camera {i}", url="") for i in range(256)]
+    view = PlaybackView(Client(), cameras)
+    qtbot.addWidget(view)
+    view.resize(1240, height)
+    view.show()
+    qtbot.wait(50)
+    # The lowest main window (720) leaves the page about 640.
+    assert view.minimumSizeHint().height() <= 600
+    view.resize(1240, height)
+    qtbot.wait(30)
+    rows = view._cam_list.viewport().height() / view._cam_list.sizeHintForRow(0)
+    assert rows >= (3 if height == 560 else 4)
+    note = view._zone_note
+    assert note.height() >= note.heightForWidth(note.width())
+    note.setText(note.text() + " and a longer name of a time zone that takes another line")
+    qtbot.wait(30)
+    assert note.height() >= note.heightForWidth(note.width())
+
+
+def test_the_gaps_of_the_video_wall_are_dark_in_the_light_theme(qtbot, light) -> None:
+    from neurowatch.widgets.video_wall import VideoWallWidget
+
+    # Inside a window, as in the app: only a window paints its own colour.
+    window = QMainWindow()
+    qtbot.addWidget(window)
+    wall = VideoWallWidget()
+    window.setCentralWidget(wall)
+    wall.set_grid(2, 2)
+    window.resize(800, 520)
+    window.show()
+    qtbot.wait(50)
+    picture = window.grab().toImage()
+    gap = wall._grid.cellRect(0, 0).right() + 1
+    for x, y in ((0, 0), (799, 519), (gap, 260)):
+        assert QColor(picture.pixel(x, y)).lightness() < 40, (x, y)

@@ -25,6 +25,11 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 - **Edit Camera: the Detection tab is now called Plugins & Events,** with the boxes
   **Plugins** and **Camera's own events**. The fields of the Camera tab line up, and
   the empty gaps between them are gone.
+- **Search recordings for motion shows its picture in colour,** and sharper, so it is
+  easier to see where to draw the area. The search is unchanged.
+- **Playback lists more cameras:** the start and end times sit beside their labels, and
+  the time zone note is no longer cut off in a low window.
+- **Light theme:** no more white lines between the tiles of the video wall.
 - **Windows show all of their text.** Alert rules, the audit log and the days of
   footage kept (Settings → Recording) no longer cut text off or scroll sideways,
   fields line up in the account, plugin and Fix IP windows, long camera names end in

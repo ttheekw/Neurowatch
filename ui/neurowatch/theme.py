@@ -1582,7 +1582,7 @@ QWidget#playbackPage QListWidget#playbackCameras {{
     border: 1px solid {c.border}; border-radius: 7px; outline: none;
 }}
 QWidget#playbackPage QListWidget#playbackCameras::item {{
-    padding: 9px 8px; border-radius: 4px; font-size: 13px;
+    padding: 5px 8px; border-radius: 4px; font-size: 13px;
 }}
 QWidget#playbackPage QListWidget#playbackCameras::item:hover {{ background: {c.hover}; }}
 QWidget#playbackPage QListWidget#playbackCameras::item:selected {{
