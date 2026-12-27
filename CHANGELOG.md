@@ -106,6 +106,8 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   recording, and looks at the recording drives, alert delivery and the cameras'
   clocks. Settings → Recording Proof can send the result every day through
   your alert channels (off by default).
+  The answer is in plain words, judged by how much was missed, with a bar of
+  recorded and missed times for each camera; exact times are behind **Details**.
 - **The recorder's checks in the web portal.** A recorder's Health page shows
   how each camera is doing, picture health and recording gaps to everyone who may see its
   cameras, and to its managers also Test My System, the days of footage kept and,

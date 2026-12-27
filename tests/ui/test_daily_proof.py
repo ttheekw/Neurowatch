@@ -3,14 +3,15 @@ dialog, and where both are reached (Settings, the ≡ menu, Diagnostics)."""
 
 from __future__ import annotations
 
+import json
 import threading
+from pathlib import Path
 from typing import Any
 
 import pytest
-from PySide6.QtWidgets import QPushButton
+from PySide6.QtWidgets import QLabel
 
 # Imported under another name: pytest collects classes named Test*.
-from neurowatch.dialogs.test_system_dialog import TONE_ROLE
 from neurowatch.dialogs.test_system_dialog import TestSystemDialog as SystemCheckDialog
 from neurowatch.models.daily_proof import (
     DailyProofConfigReply,
@@ -18,11 +19,11 @@ from neurowatch.models.daily_proof import (
     DigestOutcome,
     ProofJob,
     ProofReport,
-    gap_list,
     offset_text,
     time_problem,
     zone_text,
 )
+from neurowatch.models.proof_words import camera_lines, missed, overview, tiles
 from neurowatch.widgets.daily_proof_panel import DailyProofPanel
 
 # -- a recorder's answers ------------------------------------------------------
@@ -288,47 +289,24 @@ def test_settings_read_and_written_like_the_recorder() -> None:
 def test_a_report_reads_into_words() -> None:
     report = ProofReport.from_json(_problem_report())
     assert report is not None
-    assert report.tone == "error" and report.headline == "Something needs attention now"
     full, gappy, dark, events = report.cameras
-    assert full.status_text == "Recorded fully (100%)" and full.tone == "success"
-    assert gappy.status_text == (
-        "4 gaps: 03:11–03:40, 14:02–14:09, 15:00–15:07, +1 more (97.5% recorded)"
-    )
-    assert gappy.tone == "warning"
-    assert dark.status_text == "No footage" and dark.tone == "error"
-    assert events.status_text == "Records events only" and events.tone == "muted"
+    assert [c.verdict for c in (full, gappy, dark, events)] == [
+        "full",
+        "gaps",
+        "no_footage",
+        "event_only",
+    ]
     assert gappy.clock is not None and gappy.clock.text == "+3m 12s" and gappy.clock.drifting
     assert dark.clock is not None and dark.clock.text == "no ONVIF service"
     assert gappy.playback is not None and gappy.playback.text == "Does not open"
     assert full.preview_moment() == 1_798_160_000_000, "the latest recording checked"
     assert gappy.preview_moment() == 1_798_092_660_000 - 30_000, "just before the first gap"
     assert dark.preview_moment() is None
-    assert report.storage.text == "Almost full: 1.0 GB free; 2 storage errors in the last 24 hours"
-    assert report.storage.tone == "warning"
-    assert report.alerts.text == "3 recent failures: Telegram said 401"
-    assert report.oldest_footage_text == "13 days"
-    healthy = ProofReport.from_json(_report())
-    assert healthy is not None and healthy.tone == "success"
-    assert healthy.storage.text == "OK, 400 GB free of 1.0 TB"
-    assert healthy.alerts.text == "2 channels; 5 alerts delivered"
-    missing = ProofReport.from_json(
-        _report(
-            "error",
-            storage={
-                "state": "missing",
-                "drives": [
-                    {"path": "/rec", "state": "missing", "reason": "the drive is unplugged"}
-                ],
-            },
-        )
-    )
-    assert missing is not None and missing.storage.text == "Missing: the drive is unplugged"
     assert ProofReport.from_json(None) is None
 
 
 def test_words_for_offsets_gaps_and_jobs() -> None:
     assert [offset_text(s) for s in (0, -45, 192, 3720)] == ["+0s", "-45s", "+3m 12s", "+1h 2m"]
-    assert gap_list([]) == "No gaps"
     job = ProofJob.from_json({"id": 3, "state": "running", "progress": 7, "window": "yesterday"})
     assert job is not None and job.running and job.progress == 1.0
     assert ProofJob.from_json({"state": "done"}) is None
@@ -424,14 +402,16 @@ def test_a_healthy_check_shows_green(app, qtbot) -> None:
         "recording.proof.start",
         {"window": "last_24h", "verify_playback": True, "check_clocks": True},
     )
-    assert dialog.headline_label.text() == "Everything checks out"
+    assert dialog.headline_label.text() == "Your camera recorded fully in the last 24 hours"
     assert dialog.headline_label.property("tone") == "success"
-    assert dialog.summary_label.text().startswith("Front Door recorded fully")
-    assert dialog.oldest_label.text() == "13 days"
-    assert dialog.drive_label.text().startswith("OK")
-    assert dialog.table.rowCount() == 1
-    assert dialog.table.item(0, 0).text() == "Front Door"
-    assert dialog.table.item(0, 1).text() == "Always"
+    assert dialog.oldest_tile.value.text() == "13 days"
+    assert dialog.drive_tile.value.text() == "Working"
+    assert dialog.drive_tile.detail.text() == "400 GB free of 1.0 TB"
+    assert list(dialog.rows) == ["cam-1"]
+    row = dialog.rows["cam-1"]
+    assert row.badge.text() == "Recorded fully" and row.sentence.isHidden()
+    assert row.bar is not None and row.bar.missing == ()
+    assert dialog.tools.isHidden() and dialog.pager.isHidden(), "one camera is simply shown"
     assert dialog.run_button.isEnabled() and not dialog.cancel_button.isEnabled()
     assert dialog.send_button.isEnabled()
     assert threading.get_ident() not in recorder.threads, "no call on the Qt main thread"
@@ -442,32 +422,117 @@ def test_a_check_with_problems_shows_each_camera(app, qtbot) -> None:
     dialog = _dialog(qtbot, recorder)
     qtbot.waitUntil(lambda: dialog.report() is not None, timeout=3000)
     assert dialog.headline_label.property("tone") == "error"
-    assert dialog.table.rowCount() == 4
-    status = dialog.table.item(1, 2)
-    assert status.text().startswith("4 gaps: 03:11–03:40")
-    assert status.data(TONE_ROLE) == "warning"
-    assert "16:00–16:07" in status.toolTip(), "every gap in the tooltip"
-    assert dialog.table.item(2, 2).data(TONE_ROLE) == "error"
-    assert dialog.table.item(1, 3).text() == "+3m 12s"
-    assert dialog.table.item(1, 3).data(TONE_ROLE) == "warning"
-    assert dialog.table.item(1, 4).text() == "Does not open"
-    assert dialog.table.item(0, 4).text() == "Opens"
-    assert dialog.drive_label.property("tone") == "warning"
-    assert dialog.alerts_label.text().startswith("3 recent failures")
+    assert dialog.headline_label.text() == "1 of 3 cameras recorded nothing in the last 24 hours"
+    assert list(dialog.rows) == ["cam-3", "cam-2", "cam-1", "cam-4"], "what to look at first"
+    garage = dialog.rows["cam-2"]
+    assert garage.badge.text() == "Parts missing"
+    assert garage.badge.property("tone") == "warning"
+    assert garage.sentence.text() == (
+        "Recorded 23 h 24 min of 24 h, with 4 interruptions. "
+        "The latest recording does not open. Its clock is 3 min ahead."
+    )
+    assert garage.details is None, "made when opened"
+    garage.details_button.click()
+    assert garage.details is not None and not garage.details.isHidden()
+    said = [label.text() for label in garage.details.findChildren(QLabel)]
+    assert "03:11–03:40, 14:02–14:09, 15:00–15:07, 16:00–16:07" in said
+    garage.details_button.click()
+    assert garage.details.isHidden()
+    assert dialog.drive_tile.value.text() == "Almost full"
+    assert dialog.drive_tile.value.property("tone") == "warning"
+    assert dialog.alerts_tile.value.text() == "3 not delivered"
+    assert dialog.alerts_tile.detail.text() == "Telegram said 401"
+
+
+def test_the_words_are_the_portals_too() -> None:
+    """The same reports read the same in the app and in the web portal."""
+    root = Path(__file__).resolve().parents[2]
+    shared = json.loads((root / "tests/fixtures/recording-proof-words.json").read_text("utf-8"))
+    for case in shared:
+        report = ProofReport.from_json(case["report"])
+        assert report is not None
+        said = overview(report)
+        assert {**vars(said), "lines": list(said.lines)} == case["overview"], case["case"]
+        assert [list(vars(tile).values()) for tile in tiles(report)] == case["tiles"]
+        assert [
+            [line.id, line.tone, line.label, line.text, list(line.notes)]
+            for line in camera_lines(report)
+        ] == case["cameras"], case["case"]
+
+
+def test_most_of_a_day_missed_never_reads_as_mostly_fine() -> None:
+    """The recorder calls any gaps a "warning", 5% recorded included."""
+    gaps = [_gap("12:00", "11:00", 1_798_081_200_000)]
+    raw = _camera(verdict="gaps", coverage_pct=5.3, recorded_secs=4_579, gaps=gaps)
+    report = ProofReport.from_json(_report("warning", [raw]))
+    assert report is not None and overview(report).tone == "error"
+    [line] = camera_lines(report)
+    assert line.text == "Recorded 1 h 16 min of 24 h, with 1 interruption."
+
+
+def test_the_bar_shows_only_a_whole_period() -> None:
+    gaps = [_gap("a", "b", 1_798_081_200_000 + 43_200_000)]
+    whole = _camera(verdict="gaps", gaps=gaps)
+    since_noon = _camera(verdict="gaps", gaps=gaps, scheduled_secs=43_200)
+    report = ProofReport.from_json(_report(cameras=[whole, since_noon]))
+    assert report is not None
+    [(start, end)] = missed(report.cameras[0], report) or ()
+    assert start == 0.5 and end == pytest.approx(0.5 + 420 / 86_400)
+    assert missed(report.cameras[1], report) is None, "nobody checked the morning"
+
+
+def test_256_cameras_are_a_page_at_a_time_with_a_search(app, qtbot) -> None:
+    cameras = [_camera(id=f"c{n}", name=f"Camera {n}") for n in range(256)]
+    cameras[200].update(verdict="no_footage", coverage_pct=0.0, recorded_secs=0)
+    recorder = _FakeRecorder()
+    recorder.last_report = _report("error", cameras)
+    dialog = _dialog(qtbot, recorder, start=False)
+    qtbot.waitUntil(lambda: dialog.report() is not None, timeout=3000)
+    assert len(dialog.rows) == 20 and next(iter(dialog.rows)) == "c200"
+    assert dialog.pager.label.text() == "1–20 of 256 cameras"
+    dialog.pager.next.click()
+    assert dialog.pager.label.text() == "21–40 of 256 cameras"
+    dialog.filters["attention"].click()
+    assert list(dialog.rows) == ["c200"] and dialog.pager.isHidden()
+    dialog.filters["all"].click()
+    dialog.search.setText("camera 25")
+    qtbot.waitUntil(lambda: len(dialog.rows) == 9, timeout=1000)
+    dialog.search.setText("nothing like it")
+    qtbot.waitUntil(lambda: not dialog.rows, timeout=1000)
+    assert not dialog.none_label.isHidden()
+
+
+def test_a_failed_check_does_not_keep_the_old_answer(app, qtbot) -> None:
+    recorder = _FakeRecorder()
+    dialog = _dialog(qtbot, recorder)
+    qtbot.waitUntil(lambda: dialog.report() is not None, timeout=3000)
+    recorder.fail.add("recording.proof.start")
+    dialog.run_button.click()
+    qtbot.waitUntil(lambda: dialog.report() is None, timeout=3000)
+    assert dialog.headline_label.text() == "Could not ask the recorder"
+    assert not dialog.rows["cam-1"].isVisible()
+
+
+def test_nowhere_to_send_without_alerts(app, qtbot) -> None:
+    recorder = _FakeRecorder()
+    recorder.last_report = _report(alerts={"state": "no_channels"})
+    dialog = _dialog(qtbot, recorder, start=False)
+    qtbot.waitUntil(lambda: dialog.report() is not None, timeout=3000)
+    assert not dialog.send_button.isEnabled()
+    assert "No alerts are set up" in dialog.send_button.toolTip()
 
 
 def test_preview_asks_for_that_camera_in_playback(app, qtbot) -> None:
     recorder = _FakeRecorder(_problem_report())
     dialog = _dialog(qtbot, recorder)
     qtbot.waitUntil(lambda: dialog.report() is not None, timeout=3000)
-    buttons = [dialog.table.cellWidget(row, 5) for row in range(dialog.table.rowCount())]
-    assert all(isinstance(b, QPushButton) for b in buttons)
-    assert [b.isEnabled() for b in buttons] == [True, True, False, False]
+    shown = {key: not row.play_button.isHidden() for key, row in dialog.rows.items()}
+    assert shown == {"cam-1": True, "cam-2": True, "cam-3": False, "cam-4": False}
     with qtbot.waitSignal(dialog.preview_requested, timeout=500) as blocker:
-        buttons[0].click()
+        dialog.rows["cam-1"].play_button.click()
     assert blocker.args == ["cam-1", 1_798_160_000_000]
     with qtbot.waitSignal(dialog.preview_requested, timeout=500) as blocker:
-        buttons[1].click()
+        dialog.rows["cam-2"].play_button.click()
     assert blocker.args == ["cam-2", 1_798_092_660_000 - 30_000]
 
 

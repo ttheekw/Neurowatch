@@ -1,0 +1,1212 @@
+[
+ {
+  "case": "the recorder was off most of the day",
+  "report": {
+   "generated_at_ms": 1798086400000,
+   "window": "last_24h",
+   "window_start_ms": 1798000000000,
+   "window_end_ms": 1798086400000,
+   "cameras": [
+    {
+     "id": "a",
+     "name": "Mock 10",
+     "schedule": "continuous",
+     "verdict": "gaps",
+     "scheduled_secs": 86400,
+     "recorded_secs": 5400,
+     "coverage_pct": 6.2,
+     "gaps": [
+      {
+       "start_ts": 1798000000000,
+       "end_ts": 1798009000000,
+       "duration_secs": 9000,
+       "label": "0-2.5"
+      },
+      {
+       "start_ts": 1798010800000,
+       "end_ts": 1798043200000,
+       "duration_secs": 32400,
+       "label": "3-12"
+      },
+      {
+       "start_ts": 1798045000000,
+       "end_ts": 1798084600000,
+       "duration_secs": 39600,
+       "label": "12.5-23.5"
+      }
+     ]
+    },
+    {
+     "id": "b",
+     "name": "Mock 2",
+     "schedule": "continuous",
+     "verdict": "gaps",
+     "scheduled_secs": 86400,
+     "recorded_secs": 5400,
+     "coverage_pct": 6.2,
+     "gaps": [
+      {
+       "start_ts": 1798000000000,
+       "end_ts": 1798009000000,
+       "duration_secs": 9000,
+       "label": "0-2.5"
+      },
+      {
+       "start_ts": 1798010800000,
+       "end_ts": 1798043200000,
+       "duration_secs": 32400,
+       "label": "3-12"
+      },
+      {
+       "start_ts": 1798045000000,
+       "end_ts": 1798084600000,
+       "duration_secs": 39600,
+       "label": "12.5-23.5"
+      }
+     ]
+    },
+    {
+     "id": "c",
+     "name": "Highlevel",
+     "schedule": "continuous",
+     "verdict": "gaps",
+     "scheduled_secs": 86400,
+     "recorded_secs": 5040,
+     "coverage_pct": 5.8,
+     "gaps": [
+      {
+       "start_ts": 1798000000000,
+       "end_ts": 1798009000000,
+       "duration_secs": 9000,
+       "label": "0-2.5"
+      },
+      {
+       "start_ts": 1798010800000,
+       "end_ts": 1798043200000,
+       "duration_secs": 32400,
+       "label": "3-12"
+      },
+      {
+       "start_ts": 1798045000000,
+       "end_ts": 1798084600000,
+       "duration_secs": 39600,
+       "label": "12.5-23.5"
+      },
+      {
+       "start_ts": 1798009360000,
+       "end_ts": 1798009720000,
+       "duration_secs": 360,
+       "label": "2.6-2.7"
+      }
+     ]
+    }
+   ],
+   "oldest_footage_days": 0,
+   "storage": {
+    "state": "ok",
+    "error_events_24h": 1
+   },
+   "alerts": {
+    "state": "no_channels"
+   },
+   "level": "warning"
+  },
+  "overview": {
+   "tone": "error",
+   "headline": "All 3 cameras recorded very little in the last 24 hours",
+   "lines": [
+    "The cameras were interrupted at the same times, so the recorder itself was probably off or restarting, not the cameras."
+   ]
+  },
+  "tiles": [
+   [
+    "Recording drive",
+    "Had a problem",
+    "1 storage problem in the last 24 hours",
+    "warning"
+   ],
+   [
+    "Recordings go back",
+    "Less than a day",
+    "",
+    "muted"
+   ],
+   [
+    "Alerts",
+    "Not set up",
+    "Nobody is told when something goes wrong.",
+    "muted"
+   ]
+  ],
+  "cameras": [
+   [
+    "c",
+    "error",
+    "Very little recorded",
+    "Recorded 1 h 24 min of 24 h, with 4 interruptions.",
+    []
+   ],
+   [
+    "b",
+    "error",
+    "Very little recorded",
+    "Recorded 1 h 30 min of 24 h, with 3 interruptions.",
+    []
+   ],
+   [
+    "a",
+    "error",
+    "Very little recorded",
+    "Recorded 1 h 30 min of 24 h, with 3 interruptions.",
+    []
+   ]
+  ]
+ },
+ {
+  "case": "all well",
+  "report": {
+   "generated_at_ms": 1798086400000,
+   "window": "last_24h",
+   "window_start_ms": 1798000000000,
+   "window_end_ms": 1798086400000,
+   "cameras": [
+    {
+     "id": "a",
+     "name": "Gate",
+     "schedule": "continuous",
+     "verdict": "full",
+     "scheduled_secs": 86400,
+     "recorded_secs": 86400,
+     "coverage_pct": 100.0,
+     "gaps": []
+    },
+    {
+     "id": "b",
+     "name": "Yard",
+     "schedule": "continuous",
+     "verdict": "full",
+     "scheduled_secs": 86400,
+     "recorded_secs": 86400,
+     "coverage_pct": 100.0,
+     "gaps": []
+    }
+   ],
+   "oldest_footage_days": 21,
+   "storage": {
+    "state": "ok"
+   },
+   "alerts": {
+    "state": "healthy",
+    "channels": 1,
+    "recent_ok": 3
+   },
+   "level": "ok"
+  },
+  "overview": {
+   "tone": "success",
+   "headline": "All 2 cameras recorded fully in the last 24 hours",
+   "lines": []
+  },
+  "tiles": [
+   [
+    "Recording drive",
+    "Working",
+    "",
+    "success"
+   ],
+   [
+    "Recordings go back",
+    "21 days",
+    "",
+    "muted"
+   ],
+   [
+    "Alerts",
+    "Working",
+    "3 alerts delivered",
+    "success"
+   ]
+  ],
+  "cameras": [
+   [
+    "a",
+    "success",
+    "Recorded fully",
+    "",
+    []
+   ],
+   [
+    "b",
+    "success",
+    "Recorded fully",
+    "",
+    []
+   ]
+  ]
+ },
+ {
+  "case": "one camera, well",
+  "report": {
+   "generated_at_ms": 1798086400000,
+   "window": "yesterday",
+   "window_start_ms": 1798000000000,
+   "window_end_ms": 1798086400000,
+   "cameras": [
+    {
+     "id": "a",
+     "name": "Gate",
+     "schedule": "continuous",
+     "verdict": "full",
+     "scheduled_secs": 86400,
+     "recorded_secs": 86400,
+     "coverage_pct": 100.0,
+     "gaps": []
+    }
+   ],
+   "oldest_footage_days": 1,
+   "storage": {
+    "state": "ok"
+   },
+   "alerts": {
+    "state": "healthy",
+    "channels": 1,
+    "recent_ok": 3
+   },
+   "level": "ok"
+  },
+  "overview": {
+   "tone": "success",
+   "headline": "Your camera recorded fully yesterday",
+   "lines": []
+  },
+  "tiles": [
+   [
+    "Recording drive",
+    "Working",
+    "",
+    "success"
+   ],
+   [
+    "Recordings go back",
+    "1 day",
+    "",
+    "muted"
+   ],
+   [
+    "Alerts",
+    "Working",
+    "3 alerts delivered",
+    "success"
+   ]
+  ],
+  "cameras": [
+   [
+    "a",
+    "success",
+    "Recorded fully",
+    "",
+    []
+   ]
+  ]
+ },
+ {
+  "case": "one camera, nothing",
+  "report": {
+   "generated_at_ms": 1798086400000,
+   "window": "last_24h",
+   "window_start_ms": 1798000000000,
+   "window_end_ms": 1798086400000,
+   "cameras": [
+    {
+     "id": "a",
+     "name": "Gate",
+     "schedule": "continuous",
+     "verdict": "no_footage",
+     "scheduled_secs": 86400,
+     "recorded_secs": 0,
+     "coverage_pct": 0.0,
+     "gaps": []
+    }
+   ],
+   "oldest_footage_days": null,
+   "storage": {
+    "state": "ok"
+   },
+   "alerts": {
+    "state": "healthy",
+    "channels": 1,
+    "recent_ok": 3
+   },
+   "level": "error"
+  },
+  "overview": {
+   "tone": "error",
+   "headline": "Your camera recorded nothing in the last 24 hours",
+   "lines": []
+  },
+  "tiles": [
+   [
+    "Recording drive",
+    "Working",
+    "",
+    "success"
+   ],
+   [
+    "Recordings go back",
+    "Nothing yet",
+    "",
+    "muted"
+   ],
+   [
+    "Alerts",
+    "Working",
+    "3 alerts delivered",
+    "success"
+   ]
+  ],
+  "cameras": [
+   [
+    "a",
+    "error",
+    "Nothing recorded",
+    "Nothing was recorded in this time.",
+    []
+   ]
+  ]
+ },
+ {
+  "case": "short gaps in one camera",
+  "report": {
+   "generated_at_ms": 1798086400000,
+   "window": "last_24h",
+   "window_start_ms": 1798000000000,
+   "window_end_ms": 1798086400000,
+   "cameras": [
+    {
+     "id": "a",
+     "name": "Gate",
+     "schedule": "continuous",
+     "verdict": "full",
+     "scheduled_secs": 86400,
+     "recorded_secs": 86400,
+     "coverage_pct": 100.0,
+     "gaps": []
+    },
+    {
+     "id": "b",
+     "name": "Yard",
+     "schedule": "continuous",
+     "verdict": "gaps",
+     "scheduled_secs": 86400,
+     "recorded_secs": 85680,
+     "coverage_pct": 99.2,
+     "gaps": [
+      {
+       "start_ts": 1798010800000,
+       "end_ts": 1798011520000,
+       "duration_secs": 720,
+       "label": "3-3.2"
+      }
+     ],
+     "playback": {
+      "status": "unreadable"
+     },
+     "clock": {
+      "drifting": true,
+      "offset_secs": -192
+     }
+    }
+   ],
+   "oldest_footage_days": 21,
+   "storage": {
+    "state": "ok"
+   },
+   "alerts": {
+    "state": "failing",
+    "recent_failed": 2
+   },
+   "level": "warning"
+  },
+  "overview": {
+   "tone": "warning",
+   "headline": "1 of 2 cameras missed some recording in the last 24 hours",
+   "lines": [
+    "1 recorded fully · 1 missed parts"
+   ]
+  },
+  "tiles": [
+   [
+    "Recording drive",
+    "Working",
+    "",
+    "success"
+   ],
+   [
+    "Recordings go back",
+    "21 days",
+    "",
+    "muted"
+   ],
+   [
+    "Alerts",
+    "2 not delivered",
+    "",
+    "warning"
+   ]
+  ],
+  "cameras": [
+   [
+    "b",
+    "warning",
+    "Parts missing",
+    "Recorded 23 h 48 min of 24 h, with 1 interruption.",
+    [
+     "The latest recording does not open.",
+     "Its clock is 3 min behind."
+    ]
+   ],
+   [
+    "a",
+    "success",
+    "Recorded fully",
+    "",
+    []
+   ]
+  ]
+ },
+ {
+  "case": "a clock is wrong",
+  "report": {
+   "generated_at_ms": 1798086400000,
+   "window": "last_24h",
+   "window_start_ms": 1798000000000,
+   "window_end_ms": 1798086400000,
+   "cameras": [
+    {
+     "id": "a",
+     "name": "Gate",
+     "schedule": "continuous",
+     "verdict": "full",
+     "scheduled_secs": 86400,
+     "recorded_secs": 86400,
+     "coverage_pct": 100.0,
+     "gaps": [],
+     "clock": {
+      "drifting": true,
+      "offset_secs": 4000
+     }
+    },
+    {
+     "id": "b",
+     "name": "Yard",
+     "schedule": "continuous",
+     "verdict": "full",
+     "scheduled_secs": 86400,
+     "recorded_secs": 86400,
+     "coverage_pct": 100.0,
+     "gaps": [],
+     "clock": {
+      "drifting": false,
+      "offset_secs": 2
+     }
+    }
+   ],
+   "oldest_footage_days": 21,
+   "storage": {
+    "state": "ok"
+   },
+   "alerts": {
+    "state": "quiet",
+    "channels": 1
+   },
+   "level": "warning"
+  },
+  "overview": {
+   "tone": "warning",
+   "headline": "Every camera recorded fully, but something else needs a look",
+   "lines": []
+  },
+  "tiles": [
+   [
+    "Recording drive",
+    "Working",
+    "",
+    "success"
+   ],
+   [
+    "Recordings go back",
+    "21 days",
+    "",
+    "muted"
+   ],
+   [
+    "Alerts",
+    "Ready",
+    "None sent in the last 24 hours",
+    "muted"
+   ]
+  ],
+  "cameras": [
+   [
+    "a",
+    "warning",
+    "Needs a look",
+    "",
+    [
+     "Its clock is 1 h 7 min ahead."
+    ]
+   ],
+   [
+    "b",
+    "success",
+    "Recorded fully",
+    "",
+    []
+   ]
+  ]
+ },
+ {
+  "case": "a drive is missing",
+  "report": {
+   "generated_at_ms": 1798086400000,
+   "window": "last_24h",
+   "window_start_ms": 1798000000000,
+   "window_end_ms": 1798086400000,
+   "cameras": [
+    {
+     "id": "a",
+     "name": "Gate",
+     "schedule": "continuous",
+     "verdict": "gaps",
+     "scheduled_secs": 86400,
+     "recorded_secs": 14400,
+     "coverage_pct": 16.7,
+     "gaps": [
+      {
+       "start_ts": 1798000000000,
+       "end_ts": 1798072000000,
+       "duration_secs": 72000,
+       "label": "0-20"
+      }
+     ]
+    },
+    {
+     "id": "b",
+     "name": "Yard",
+     "schedule": "continuous",
+     "verdict": "gaps",
+     "scheduled_secs": 86400,
+     "recorded_secs": 14400,
+     "coverage_pct": 16.7,
+     "gaps": [
+      {
+       "start_ts": 1798000000000,
+       "end_ts": 1798072000000,
+       "duration_secs": 72000,
+       "label": "0-20"
+      }
+     ]
+    }
+   ],
+   "oldest_footage_days": 21,
+   "storage": {
+    "state": "missing",
+    "drives": [
+     {
+      "path": "/x",
+      "state": "missing"
+     }
+    ]
+   },
+   "alerts": {
+    "state": "healthy",
+    "channels": 1,
+    "recent_ok": 3
+   },
+   "level": "error"
+  },
+  "overview": {
+   "tone": "error",
+   "headline": "A recording drive cannot be reached",
+   "lines": [
+    "All 2 cameras missed recording in the last 24 hours."
+   ]
+  },
+  "tiles": [
+   [
+    "Recording drive",
+    "Cannot be reached",
+    "",
+    "error"
+   ],
+   [
+    "Recordings go back",
+    "21 days",
+    "",
+    "muted"
+   ],
+   [
+    "Alerts",
+    "Working",
+    "3 alerts delivered",
+    "success"
+   ]
+  ],
+  "cameras": [
+   [
+    "a",
+    "error",
+    "Very little recorded",
+    "Recorded 4 h of 24 h, with 1 interruption.",
+    []
+   ],
+   [
+    "b",
+    "error",
+    "Very little recorded",
+    "Recorded 4 h of 24 h, with 1 interruption.",
+    []
+   ]
+  ]
+ },
+ {
+  "case": "events only, and off",
+  "report": {
+   "generated_at_ms": 1798086400000,
+   "window": "last_24h",
+   "window_start_ms": 1798000000000,
+   "window_end_ms": 1798086400000,
+   "cameras": [
+    {
+     "id": "a",
+     "name": "Gate",
+     "schedule": "event_only",
+     "verdict": "event_only",
+     "scheduled_secs": 86400,
+     "recorded_secs": 86400,
+     "coverage_pct": 100.0,
+     "gaps": []
+    },
+    {
+     "id": "b",
+     "name": "Yard",
+     "schedule": "off",
+     "verdict": "not_scheduled",
+     "scheduled_secs": 86400,
+     "recorded_secs": 86400,
+     "coverage_pct": 100.0,
+     "gaps": [],
+     "note": "Recording is off for this camera"
+    }
+   ],
+   "oldest_footage_days": 21,
+   "storage": {
+    "state": "low"
+   },
+   "alerts": {
+    "state": "healthy",
+    "channels": 1,
+    "recent_ok": 3
+   },
+   "level": "ok"
+  },
+  "overview": {
+   "tone": "muted",
+   "headline": "No camera was set to record all the time in the last 24 hours",
+   "lines": []
+  },
+  "tiles": [
+   [
+    "Recording drive",
+    "Almost full",
+    "",
+    "warning"
+   ],
+   [
+    "Recordings go back",
+    "21 days",
+    "",
+    "muted"
+   ],
+   [
+    "Alerts",
+    "Working",
+    "3 alerts delivered",
+    "success"
+   ]
+  ],
+  "cameras": [
+   [
+    "a",
+    "muted",
+    "Events only",
+    "Set to record only when something happens, so gaps are normal.",
+    []
+   ],
+   [
+    "b",
+    "muted",
+    "Not set to record",
+    "Recording is off for this camera.",
+    []
+   ]
+  ]
+ },
+ {
+  "case": "over the camera limit",
+  "report": {
+   "generated_at_ms": 1798086400000,
+   "window": "last_24h",
+   "window_start_ms": 1798000000000,
+   "window_end_ms": 1798086400000,
+   "cameras": [
+    {
+     "id": "a",
+     "name": "Gate",
+     "schedule": "continuous",
+     "verdict": "full",
+     "scheduled_secs": 86400,
+     "recorded_secs": 86400,
+     "coverage_pct": 100.0,
+     "gaps": []
+    },
+    {
+     "id": "b",
+     "name": "Dock",
+     "schedule": "continuous",
+     "verdict": "full",
+     "scheduled_secs": 86400,
+     "recorded_secs": 86400,
+     "coverage_pct": 100.0,
+     "gaps": []
+    }
+   ],
+   "oldest_footage_days": 21,
+   "storage": {
+    "state": "unknown"
+   },
+   "alerts": {
+    "state": "healthy",
+    "channels": 1,
+    "recent_ok": 3
+   },
+   "level": "warning",
+   "stopped_cameras": [
+    "C1",
+    "C2",
+    "C3",
+    "C4"
+   ]
+  },
+  "overview": {
+   "tone": "warning",
+   "headline": "Every camera recorded fully, but something else needs a look",
+   "lines": [
+    "Not recording, over the camera limit: C1, C2, C3 and 1 more."
+   ]
+  },
+  "tiles": [
+   [
+    "Recording drive",
+    "Not known",
+    "",
+    "muted"
+   ],
+   [
+    "Recordings go back",
+    "21 days",
+    "",
+    "muted"
+   ],
+   [
+    "Alerts",
+    "Working",
+    "3 alerts delivered",
+    "success"
+   ]
+  ],
+  "cameras": [
+   [
+    "b",
+    "success",
+    "Recorded fully",
+    "",
+    []
+   ],
+   [
+    "a",
+    "success",
+    "Recorded fully",
+    "",
+    []
+   ]
+  ]
+ },
+ {
+  "case": "just started",
+  "report": {
+   "generated_at_ms": 1798086400000,
+   "window": "last_24h",
+   "window_start_ms": 1798000000000,
+   "window_end_ms": 1798086400000,
+   "cameras": [
+    {
+     "id": "a",
+     "name": "Gate",
+     "schedule": "continuous",
+     "verdict": "not_scheduled",
+     "scheduled_secs": 0,
+     "recorded_secs": 86400,
+     "coverage_pct": 100.0,
+     "gaps": [],
+     "note": "Its first recording kept is after this period",
+     "playback": {
+      "status": "no_recent_file"
+     }
+    }
+   ],
+   "oldest_footage_days": 0,
+   "storage": {
+    "state": "ok"
+   },
+   "alerts": {
+    "state": "healthy",
+    "channels": 1,
+    "recent_ok": 3
+   },
+   "level": "ok"
+  },
+  "overview": {
+   "tone": "muted",
+   "headline": "Too early to say: recording has only just started",
+   "lines": []
+  },
+  "tiles": [
+   [
+    "Recording drive",
+    "Working",
+    "",
+    "success"
+   ],
+   [
+    "Recordings go back",
+    "Less than a day",
+    "",
+    "muted"
+   ],
+   [
+    "Alerts",
+    "Working",
+    "3 alerts delivered",
+    "success"
+   ]
+  ],
+  "cameras": [
+   [
+    "a",
+    "muted",
+    "Too new to check",
+    "Its first recording kept is after this period.",
+    []
+   ]
+  ]
+ },
+ {
+  "case": "well, but the drive fills up",
+  "report": {
+   "generated_at_ms": 1798086400000,
+   "window": "last_24h",
+   "window_start_ms": 1798000000000,
+   "window_end_ms": 1798086400000,
+   "cameras": [
+    {
+     "id": "a",
+     "name": "Gate",
+     "schedule": "continuous",
+     "verdict": "full",
+     "scheduled_secs": 86400,
+     "recorded_secs": 86400,
+     "coverage_pct": 100.0,
+     "gaps": []
+    },
+    {
+     "id": "b",
+     "name": "Yard",
+     "schedule": "continuous",
+     "verdict": "full",
+     "scheduled_secs": 86400,
+     "recorded_secs": 86400,
+     "coverage_pct": 100.0,
+     "gaps": []
+    }
+   ],
+   "oldest_footage_days": 21,
+   "storage": {
+    "state": "low"
+   },
+   "alerts": {
+    "state": "healthy",
+    "channels": 1,
+    "recent_ok": 3
+   },
+   "level": "warning"
+  },
+  "overview": {
+   "tone": "warning",
+   "headline": "Every camera recorded fully, but the recording drive is almost full",
+   "lines": []
+  },
+  "tiles": [
+   [
+    "Recording drive",
+    "Almost full",
+    "",
+    "warning"
+   ],
+   [
+    "Recordings go back",
+    "21 days",
+    "",
+    "muted"
+   ],
+   [
+    "Alerts",
+    "Working",
+    "3 alerts delivered",
+    "success"
+   ]
+  ],
+  "cameras": [
+   [
+    "a",
+    "success",
+    "Recorded fully",
+    "",
+    []
+   ],
+   [
+    "b",
+    "success",
+    "Recorded fully",
+    "",
+    []
+   ]
+  ]
+ },
+ {
+  "case": "well, but alerts fail",
+  "report": {
+   "generated_at_ms": 1798086400000,
+   "window": "last_24h",
+   "window_start_ms": 1798000000000,
+   "window_end_ms": 1798086400000,
+   "cameras": [
+    {
+     "id": "a",
+     "name": "Gate",
+     "schedule": "continuous",
+     "verdict": "full",
+     "scheduled_secs": 86400,
+     "recorded_secs": 86400,
+     "coverage_pct": 100.0,
+     "gaps": []
+    },
+    {
+     "id": "b",
+     "name": "Yard",
+     "schedule": "continuous",
+     "verdict": "full",
+     "scheduled_secs": 86400,
+     "recorded_secs": 86400,
+     "coverage_pct": 100.0,
+     "gaps": []
+    }
+   ],
+   "oldest_footage_days": 21,
+   "storage": {
+    "state": "ok"
+   },
+   "alerts": {
+    "state": "failing",
+    "recent_failed": 1
+   },
+   "level": "warning"
+  },
+  "overview": {
+   "tone": "warning",
+   "headline": "Every camera recorded fully, but alerts are not getting through",
+   "lines": []
+  },
+  "tiles": [
+   [
+    "Recording drive",
+    "Working",
+    "",
+    "success"
+   ],
+   [
+    "Recordings go back",
+    "21 days",
+    "",
+    "muted"
+   ],
+   [
+    "Alerts",
+    "1 not delivered",
+    "",
+    "warning"
+   ]
+  ],
+  "cameras": [
+   [
+    "a",
+    "success",
+    "Recorded fully",
+    "",
+    []
+   ],
+   [
+    "b",
+    "success",
+    "Recorded fully",
+    "",
+    []
+   ]
+  ]
+ },
+ {
+  "case": "some nothing, some well",
+  "report": {
+   "generated_at_ms": 1798086400000,
+   "window": "last_24h",
+   "window_start_ms": 1798000000000,
+   "window_end_ms": 1798086400000,
+   "cameras": [
+    {
+     "id": "a",
+     "name": "Gate",
+     "schedule": "continuous",
+     "verdict": "full",
+     "scheduled_secs": 86400,
+     "recorded_secs": 86400,
+     "coverage_pct": 100.0,
+     "gaps": []
+    },
+    {
+     "id": "b",
+     "name": "Yard",
+     "schedule": "continuous",
+     "verdict": "no_footage",
+     "scheduled_secs": 86400,
+     "recorded_secs": 0,
+     "coverage_pct": 0.0,
+     "gaps": [],
+     "playback": {
+      "status": "no_recent_file"
+     }
+    }
+   ],
+   "oldest_footage_days": 21,
+   "storage": {
+    "state": "ok"
+   },
+   "alerts": {
+    "state": "healthy",
+    "channels": 1,
+    "recent_ok": 3
+   },
+   "level": "error"
+  },
+  "overview": {
+   "tone": "error",
+   "headline": "1 of 2 cameras recorded nothing in the last 24 hours",
+   "lines": [
+    "1 recorded fully · 1 recorded nothing"
+   ]
+  },
+  "tiles": [
+   [
+    "Recording drive",
+    "Working",
+    "",
+    "success"
+   ],
+   [
+    "Recordings go back",
+    "21 days",
+    "",
+    "muted"
+   ],
+   [
+    "Alerts",
+    "Working",
+    "3 alerts delivered",
+    "success"
+   ]
+  ],
+  "cameras": [
+   [
+    "b",
+    "error",
+    "Nothing recorded",
+    "Nothing was recorded in this time.",
+    [
+     "There is no recent recording."
+    ]
+   ],
+   [
+    "a",
+    "success",
+    "Recorded fully",
+    "",
+    []
+   ]
+  ]
+ },
+ {
+  "case": "no cameras",
+  "report": {
+   "generated_at_ms": 1798086400000,
+   "window": "last_24h",
+   "window_start_ms": 1798000000000,
+   "window_end_ms": 1798086400000,
+   "cameras": [],
+   "oldest_footage_days": 21,
+   "storage": {
+    "state": "ok"
+   },
+   "alerts": {
+    "state": "healthy",
+    "channels": 1,
+    "recent_ok": 3
+   },
+   "level": "ok"
+  },
+  "overview": {
+   "tone": "muted",
+   "headline": "No cameras are set up",
+   "lines": []
+  },
+  "tiles": [
+   [
+    "Recording drive",
+    "Working",
+    "",
+    "success"
+   ],
+   [
+    "Recordings go back",
+    "21 days",
+    "",
+    "muted"
+   ],
+   [
+    "Alerts",
+    "Working",
+    "3 alerts delivered",
+    "success"
+   ]
+  ],
+  "cameras": []
+ }
+]

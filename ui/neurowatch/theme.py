@@ -1181,8 +1181,35 @@ def _dialog_stylesheet(c: ColorTokens) -> str:
             _menu_rules(c),
             _tooltip_rules(c),
             _picture_health_rules(c),
+            _proof_rules(c),
         )
     )
+
+
+def _proof_rules(c: ColorTokens) -> str:
+    """The Test My System window: its headline, tiles and cameras' badges."""
+    badges = "".join(
+        f"""
+QLabel#proofBadge[tone="{tone}"] {{
+    color: {color}; background: {_tint(color, c.surface, 0.10)};
+    border: 1px solid {_tint(color, c.surface, 0.45)};
+    border-radius: 6px; padding: 1px 8px; font-weight: 600;
+}}
+"""
+        for tone, color in (
+            ("success", c.success),
+            ("warning", c.warning),
+            ("error", c.error),
+            ("muted", c.text_muted),
+        )
+    )
+    return f"""
+QLabel#proofHeadline {{ font-size: 19px; font-weight: 600; }}
+QLabel#proofValue {{ font-size: 15px; font-weight: 600; }}
+QWidget#proofBody, QScrollArea#proofScroll, QScrollArea#proofScroll > QWidget {{
+    background: transparent; border: none;
+}}
+{badges}"""
 
 
 def _picture_health_rules(c: ColorTokens) -> str:

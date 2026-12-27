@@ -257,13 +257,6 @@ _PLAYBACK_TEXT = {
     "timed_out": "Drive too slow",
 }
 
-_SCHEDULE_TEXT = {
-    "continuous": "Always",
-    "scheduled": "On a schedule",
-    "event_only": "Events only",
-    "off": "Off",
-}
-
 
 @dataclass(frozen=True)
 class CameraProof:
@@ -299,35 +292,6 @@ class CameraProof:
             clock=ClockCheck.from_json(data.get("clock")),
             playback=PlaybackCheck.from_json(data.get("playback")),
         )
-
-    @property
-    def schedule_text(self) -> str:
-        return _SCHEDULE_TEXT.get(self.schedule, self.schedule)
-
-    @property
-    def tone(self) -> str:
-        """``success``, ``warning``, ``error`` or ``muted`` (theme tones)."""
-        if self.verdict == "no_footage":
-            return "error"
-        if self.verdict == "gaps":
-            return "warning"
-        if self.verdict == "full":
-            return "success"
-        return "muted"
-
-    @property
-    def status_text(self) -> str:
-        if self.verdict == "full":
-            return f"Recorded fully ({self.coverage_pct:.0f}%)"
-        if self.verdict == "gaps":
-            return f"{gap_list(self.gaps)} ({self.coverage_pct:.1f}% recorded)"
-        if self.verdict == "no_footage":
-            return "No footage"
-        if self.verdict == "event_only":
-            return "Records events only"
-        if self.verdict == "not_scheduled":
-            return self.note or "Not scheduled to record"
-        return self.verdict
 
     def preview_moment(self) -> int | None:
         """Where a Preview opens in Playback: the latest recording checked,
@@ -378,33 +342,6 @@ class StorageProof:
             error_events_24h=_int(data.get("error_events_24h")),
         )
 
-    @property
-    def tone(self) -> str:
-        if self.state == "missing":
-            return "error"
-        if self.state == "low" or (self.error_events_24h or 0) > 0:
-            return "warning"
-        if self.state == "ok":
-            return "success"
-        return "muted"
-
-    @property
-    def text(self) -> str:
-        errors = self.error_events_24h or 0
-        error_text = f"; {plural(errors, 'storage error')} in the last 24 hours" if errors else ""
-        if self.state == "missing":
-            reasons = [d.reason for d in self.drives if d.state == "missing" and d.reason]
-            reason = reasons[0] if reasons else "a recording drive cannot be reached"
-            return f"Missing: {reason}{error_text}"
-        free = f"{bytes_text(self.free_bytes)} free" if self.free_bytes is not None else ""
-        if self.total_bytes:
-            free += f" of {bytes_text(self.total_bytes)}"
-        if self.state == "low":
-            return f"Almost full: {free}{error_text}"
-        if self.state == "ok":
-            return f"OK, {free}{error_text}" if free else f"OK{error_text}"
-        return f"Not known{error_text}"
-
 
 @dataclass(frozen=True)
 class AlertDeliveryProof:
@@ -425,21 +362,6 @@ class AlertDeliveryProof:
             last_error=_text(data.get("last_error")),
         )
 
-    @property
-    def tone(self) -> str:
-        return {"healthy": "success", "failing": "warning"}.get(self.state, "muted")
-
-    @property
-    def text(self) -> str:
-        if self.state == "no_channels":
-            return "No alert channels are set up"
-        if self.state == "failing":
-            text = f"{plural(self.recent_failed, 'recent failure')}"
-            return f"{text}: {self.last_error}" if self.last_error else text
-        if self.state == "quiet":
-            return f"{plural(self.channels, 'channel')}; nothing sent in the last 24 hours"
-        return f"{plural(self.channels, 'channel')}; {plural(self.recent_ok, 'alert')} delivered"
-
 
 @dataclass(frozen=True)
 class ProofReport:
@@ -457,6 +379,8 @@ class ProofReport:
     playback_checked: bool
     summary: str
     level: str
+    #: Cameras the camera limit stopped (names).
+    stopped_cameras: tuple[str, ...] = ()
 
     @classmethod
     def from_json(cls, raw: object) -> ProofReport | None:
@@ -481,29 +405,10 @@ class ProofReport:
             playback_checked=bool(raw.get("playback_checked", False)),
             summary=_text(raw.get("summary")),
             level=level if level in ("ok", "warning", "error") else "warning",
+            stopped_cameras=tuple(
+                name for name in raw.get("stopped_cameras") or [] if isinstance(name, str)
+            ),
         )
-
-    @property
-    def tone(self) -> str:
-        """The banner's tone: green, amber or red."""
-        return {"ok": "success", "warning": "warning", "error": "error"}[self.level]
-
-    @property
-    def headline(self) -> str:
-        if self.level == "ok":
-            return "Everything checks out"
-        if self.level == "error":
-            return "Something needs attention now"
-        return "Mostly fine, with a few things to look at"
-
-    @property
-    def oldest_footage_text(self) -> str:
-        days = self.oldest_footage_days
-        if days is None:
-            return "No recordings yet"
-        if days < 1:
-            return "Less than a day"
-        return plural(days, "day")
 
 
 # -- the job ----------------------------------------------------------------
@@ -627,13 +532,3 @@ def offset_text(secs: int) -> str:
     if minutes:
         return f"{sign}{minutes}m {seconds}s"
     return f"{sign}{seconds}s"
-
-
-def gap_list(gaps: tuple[Gap, ...] | list[Gap], limit: int = 3) -> str:
-    """ "2 gaps: 03:11–03:40, 14:02–14:09"; past ``limit``, "+N more"."""
-    if not gaps:
-        return "No gaps"
-    shown = ", ".join(g.label for g in list(gaps)[:limit])
-    more = len(gaps) - limit
-    tail = f", +{more} more" if more > 0 else ""
-    return f"{plural(len(gaps), 'gap')}: {shown}{tail}"
