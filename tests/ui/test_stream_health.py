@@ -7,7 +7,6 @@ import math
 import pytest
 
 from neurowatch.models.stream_health import (
-    INLINE_FINDINGS,
     STATUS_LABELS,
     TEXT_LIMIT,
     CameraStreamHealth,
@@ -84,12 +83,12 @@ def test_each_status_parses_with_its_label():
         "d": "unknown",
     }
     assert [parsed[key].label for key in "abcd"] == [
-        "Healthy",
-        "Tuning advised",
-        "Issues found",
-        "Waiting for data",
+        "Working well",
+        "Could be better",
+        "Needs a look",
+        "Checking…",
     ]
-    assert STATUS_LABELS["unknown"] == "Waiting for data"
+    assert STATUS_LABELS["unknown"] == "Checking…"
     stream = parsed["a"].streams[0]
     assert stream.codec == "h264"
     assert stream.keyframe_interval_s is not None
@@ -213,23 +212,17 @@ def test_the_metrics_line_with_partial_metrics():
     assert "Audio: other format" in metrics_line(health)
 
 
-def test_finding_lines_truncate_and_details_add_advice_and_notes():
+def test_finding_lines_are_every_finding_with_its_advice():
     findings = [_finding("a", "warning", f"Issue {n}.", f"Fix {n}.") for n in range(5)]
     findings.append(
         _finding("h265_compatibility_note", "info", "Main stream is H.265.", "Use H.264.")
     )
     health = parse_stream_health([_camera(status="warning", findings=findings)])["cam-1"]
-    inline = finding_lines(health, details=False)
-    assert inline == ["Issue 0.", "Issue 1.", "Issue 2.", "+2 more"]
-    assert len(inline) == INLINE_FINDINGS + 1
-    detailed = finding_lines(health, details=True)
-    assert len(detailed) == 6
-    assert detailed[0] == "Issue 0. → Fix 0."
-    assert detailed[-1] == "Main stream is H.265. → Use H.264."
-    # A note alone is shown with Details only.
-    note = parse_stream_health([_camera(findings=findings[-1:])])["cam-1"]
-    assert finding_lines(note, details=False) == []
-    assert finding_lines(None, details=True) == []
+    lines = finding_lines(health)
+    assert len(lines) == 6
+    assert lines[0] == "Issue 0. → Fix 0."
+    assert lines[-1] == "Main stream is H.265. → Use H.264."
+    assert finding_lines(None) == []
 
 
 # Optimization suggestions.
@@ -251,14 +244,13 @@ def test_suggestions_are_their_own_tier_and_never_the_verdict():
     parsed = parse_stream_health(
         [{**_camera(), "suggestions": [_suggestion(), _suggestion("h264_to_h265")]}]
     )["cam-1"]
-    assert parsed.status == "healthy" and parsed.label == "Healthy"
+    assert parsed.status == "healthy" and parsed.label == "Working well"
     assert parsed.findings == ()
     assert [s.key for s in parsed.suggestions] == ["high_frame_rate:main", "h264_to_h265:main"]
     first = parsed.suggestions[0]
     assert first.estimate == SavingsEstimate("storage", 30, 53)
     # Suggestions are never findings: the lines of findings stay empty.
-    assert finding_lines(parsed, details=False) == []
-    assert finding_lines(parsed, details=True) == []
+    assert finding_lines(parsed) == []
 
 
 @pytest.mark.parametrize("suggestions", [None, "x", 5, {"code": "a"}, [None, 1, "x"]])
@@ -365,11 +357,10 @@ def test_suggestion_text_and_what_is_still_shown():
         [{**_camera(), "suggestions": [_suggestion(), _suggestion("h264_to_h265", estimate=None)]}]
     )["cam-1"]
     first, second = parsed.suggestions
-    assert suggestion_text(first, details=False) == (
-        f"{first.summary}\n~30–53% est. storage savings"
+    assert suggestion_text(first) == (
+        f"{first.summary}\n~30–53% est. storage savings\n→ {first.advice}"
     )
-    assert suggestion_text(first, details=True).endswith(f"\n→ {first.advice}")
-    assert suggestion_text(second, details=False) == second.summary
+    assert suggestion_text(second) == f"{second.summary}\n→ {second.advice}"
     assert visible_suggestions(parsed, frozenset()) == ([first, second], 0)
     assert visible_suggestions(parsed, {"high_frame_rate:main", "gone:main"}) == ([second], 1)
     assert visible_suggestions(None, set()) == ([], 0)

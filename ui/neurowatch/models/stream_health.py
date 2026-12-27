@@ -22,10 +22,10 @@ from dataclasses import dataclass
 from neurowatch.utils.network import format_bitrate
 
 STATUS_LABELS = {
-    "healthy": "Healthy",
-    "advisory": "Tuning advised",
-    "warning": "Issues found",
-    "unknown": "Waiting for data",
+    "healthy": "Working well",
+    "advisory": "Could be better",
+    "warning": "Needs a look",
+    "unknown": "Checking…",
 }
 SEVERITIES = ("info", "advisory", "warning")
 #: Longest text kept from the payload (characters).
@@ -36,8 +36,6 @@ _MAX_STREAMS = 16
 _MAX_SUGGESTIONS = 16
 #: What a suggestion's estimate is a share of.
 SAVES = ("storage", "bandwidth")
-#: Findings shown without Details, before "+N more".
-INLINE_FINDINGS = 3
 #: Per-GOP frame rate this steady (coefficient of variation) reads "steady".
 _STEADY_FPS_CV = 0.2
 _CONNECTED = ("streaming", "idle")
@@ -349,24 +347,15 @@ def metrics_line(health: CameraStreamHealth | None) -> str:
     return line
 
 
-def finding_lines(health: CameraStreamHealth | None, details: bool) -> list[str]:
-    """What to show of the findings, in the backend's order.
-
-    Without ``details``: the advisory and warning summaries, at most
-    ``INLINE_FINDINGS`` and then "+N more". With ``details``: every finding,
-    information notes too, each with its advice."""
+def finding_lines(health: CameraStreamHealth | None) -> list[str]:
+    """Every finding as the recorder says it, information notes too, each
+    with its advice, in the backend's order (a camera's Details)."""
     if health is None:
         return []
-    if details:
-        return [
-            f"{finding.summary} → {finding.advice}" if finding.advice else finding.summary
-            for finding in health.findings
-        ]
-    issues = [f.summary for f in health.findings if f.severity in ("advisory", "warning")]
-    shown = issues[:INLINE_FINDINGS]
-    if len(issues) > INLINE_FINDINGS:
-        shown.append(f"+{len(issues) - INLINE_FINDINGS} more")
-    return shown
+    return [
+        f"{finding.summary} → {finding.advice}" if finding.advice else finding.summary
+        for finding in health.findings
+    ]
 
 
 def _range(low: float, high: float, digits: int) -> str:
@@ -393,14 +382,13 @@ def estimate_text(estimate: SavingsEstimate | None) -> str:
     return text
 
 
-def suggestion_text(suggestion: HealthSuggestion, details: bool) -> str:
-    """The summary, its estimate on the next line, and with ``details`` what
-    to change."""
+def suggestion_text(suggestion: HealthSuggestion) -> str:
+    """The summary, its estimate on the next line, then what to change."""
     lines = [suggestion.summary]
     estimate = estimate_text(suggestion.estimate)
     if estimate:
         lines.append(estimate)
-    if details and suggestion.advice:
+    if suggestion.advice:
         lines.append(f"→ {suggestion.advice}")
     return "\n".join(lines)
 

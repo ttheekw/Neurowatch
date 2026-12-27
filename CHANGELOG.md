@@ -107,7 +107,7 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   clocks. Settings → Recording Proof can send the result every day through
   your alert channels (off by default).
 - **The recorder's checks in the web portal.** A recorder's Health page shows
-  stream health, picture health and recording gaps to everyone who may see its
+  how each camera is doing, picture health and recording gaps to everyone who may see its
   cameras, and to its managers also Test My System, the days of footage kept and,
   on the Events page, why an event alerted or did not. Managers can snooze a
   camera's alerts there. The settings and the camera security check stay in the
@@ -118,14 +118,20 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   firmware version that changed, and a public internet address, and says what to
   do about each. Passwords are compared with a list on this computer; nothing is
   tried on the cameras. It cannot see port forwarding on your router.
-- **Stream health check for each camera.** Diagnostics → **Camera health &
-  connections** shows a verdict on each camera (Healthy, Tuning advised,
-  Issues found or Waiting for data), its keyframe interval, frame rate,
-  bitrate, audio and reconnects, and plain-English advice: a keyframe interval
+- **Diagnostics in plain words.** The page opens with one sentence on your
+  cameras and one on this computer. Each camera says how it is doing (Working
+  well, Could be better, Needs a look, Not connected), what is wrong, what that
+  means for you and what to do. **Details** on a camera shows its streams and
+  measurements, and **Technical Details** at the top the recorder's processor,
+  memory, network, decoder and restreaming figures. Cameras that need attention
+  come first; with more than 8 there is a search box and filters, and the list
+  is shown 24 cameras at a time.
+- **Stream health check for each camera.** Diagnostics → **Cameras** judges
+  each camera from its keyframe interval, frame rate, bitrate, audio and
+  reconnects, and gives advice: a keyframe interval
   that is too long, an unsteady frame rate, bitrate swings, timestamp jumps,
   frequent reconnects, skipped frames, sound that recordings cannot keep, and
-  a grid decoding a 4K main stream when a substream is available. **Details**
-  adds what to change. It is worked out from the video already arriving: no
+  a grid decoding a 4K main stream when a substream is available. It is worked out from the video already arriving: no
   extra decoding and no extra camera connections.
   **Optimization suggestions** are listed apart from the problems and never
   change the verdict: 10–15 fps instead of 25–30 fps on the main stream or

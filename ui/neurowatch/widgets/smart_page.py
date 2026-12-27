@@ -48,13 +48,13 @@ from neurowatch.theme import (
 from neurowatch.utils.dialogs import run_dialog
 from neurowatch.utils.threads import retire
 from neurowatch.widgets.form_parts import settings_card
+from neurowatch.widgets.pager import Pager
 from neurowatch.widgets.restream_page import (
     _LIVE_WORKERS,
     CombinedRow,
     RestreamRpc,
     _client_rpc,
     _copy_to_clipboard,
-    _Pager,
     _RpcWorker,
 )
 
@@ -170,7 +170,7 @@ class SmartPage(QWidget):
         self._rows_layout = QVBoxLayout()
         self._rows_layout.setSpacing(10)
         layout.addLayout(self._rows_layout)
-        self.pager = _Pager()
+        self.pager = Pager()
         self.pager.turned.connect(self._turn)
         layout.addWidget(self.pager)
         column.addWidget(card)

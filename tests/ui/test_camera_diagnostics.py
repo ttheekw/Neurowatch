@@ -3,12 +3,18 @@
 import pytest
 from PySide6.QtWidgets import QLabel
 
-from neurowatch.widgets.camera_diagnostics import CameraDiagnostics
+from neurowatch.widgets.camera_diagnostics import PAGE_SIZE, CameraDiagnostics
 
 
 def _texts(widget) -> str:
     return "\n".join(getattr(label, "full", "") or label.text()
                      for label in widget.findChildren(QLabel))
+
+
+def _opened(view: CameraDiagnostics, *ids: str) -> None:
+    """Open the Details of these cameras (all of the page without any)."""
+    for camera_id in ids or tuple(view.cards):
+        view.cards[camera_id].details_button.setChecked(True)
 
 
 def test_groups_health_and_streams_with_semantic_connection_colors(qtbot):
@@ -29,6 +35,8 @@ def test_groups_health_and_streams_with_semantic_connection_colors(qtbot):
     view.update_snapshot(health, streams, {"a": "<Gate>", "b": "Yard"}, decoder="VA-API")
     assert set(view.cards) == {"a", "b"}
     card = view.cards["a"]
+    assert not card.stream_rows, "the streams are made when Details open"
+    _opened(view)
     # An unused stream is grey "Not in use": a lost camera shows Retrying.
     assert [row.property("tone") for row in card.stream_rows] == ["green", "yellow", "unknown"]
     text = _texts(card)
@@ -40,7 +48,7 @@ def test_groups_health_and_streams_with_semantic_connection_colors(qtbot):
     # Refreshes keep the camera widget; missing telemetry never means disconnected.
     view.update_snapshot(health, None, {"a": "Gate"})
     assert view.cards["a"] is card
-    assert card.property("tone") == "unknown"
+    assert card.property("tone") == "green", "connected, whatever else is not told"
     assert not card.stream_rows
     assert "not reported" in _texts(card).lower()
     assert "b" not in view.cards
@@ -53,6 +61,7 @@ def test_health_only_and_connection_only_cameras_keep_missing_values_unknown(qtb
         {"camera_id": "stream", "stream": "main+sub", "state": "unavailable"},
     ], {})
     assert set(view.cards) == {"health", "stream"}
+    _opened(view)
     assert view.cards["stream"].property("tone") == "unknown"
     text = _texts(view.cards["stream"])
     assert "Health not reported" in text
@@ -83,9 +92,12 @@ def test_compact_cards_keep_wires_visible_under_the_main_window_theme(qtbot):
     shell.show()
     qtbot.waitUntil(lambda: view.cards["a"].width() > 400)
     card = view.cards["a"]
-    # Two streams, each stream → buffer → (decoder → plugin | plugin): 9 boxes.
-    assert card.height() <= 260, card.height()
+    assert card.height() <= 50, "one line until something is wrong"
     assert not card.details_button.isChecked()
+    card.details_button.click()
+    qtbot.waitUntil(lambda: card.height() > 150)
+    # Two streams, each stream → buffer → (decoder → plugin | plugin): 9 boxes.
+    assert card.height() <= 380, card.height()
     assert ("plugin", "Motion fixture", "") in card.stream_rows[0].boxes()
     assert len(card.rails) == 2
     for rail in card.rails:
@@ -96,7 +108,6 @@ def test_compact_cards_keep_wires_visible_under_the_main_window_theme(qtbot):
     assert any(image.pixelColor(x, 11).green() > 150 for x in range(image.width())), (
         "tree connectors are painted in their own widgets"
     )
-    card.details_button.click()
     assert all(row.cache_label.isVisible() for row in card.stream_rows)
     view.update_snapshot(health, streams, {"a": "Renamed"})
     assert card.details_button.isChecked(), "expanded details survive telemetry refreshes"
@@ -115,6 +126,7 @@ def test_wide_desktop_keeps_unattributed_plugins_and_reflows(qtbot):
     view.resize(1200, 700)
     view.show()
     qtbot.waitUntil(lambda: view.cards["b"].x() > view.cards["a"].x())
+    _opened(view, "a")
     boxes = view.cards["a"].stream_rows[0].boxes()
     assert [title for kind, title, _ in boxes if kind == "plugin"] == [
         "Motion fixture", "Motion fixture", "Plugin"], "one box per binding, then the rest"
@@ -175,6 +187,7 @@ def test_decoding_shows_as_boxes_direct_or_shared_with_the_video_wall(qtbot):
     view.update_snapshot([{"camera_id": "a", "state": "streaming", "decoder_fps": 24.5}],
                          [dict(row, stream="main")], {"a": "Gate"}, decoder="VA-API",
                          plugin_consumers=consumers)
+    _opened(view)
     stream = view.cards["a"].stream_rows[0]
     assert [(r.row.depth, r.row.node.kind, r.row.node.title) for r in stream.rows] == [
         (0, "stream", "Main · Connected"),
@@ -219,7 +232,7 @@ def _health(camera_id: str, status: str, findings=(), **stream) -> dict:
 
 
 _KEYFRAME = {"code": "long_keyframe_interval", "severity": "warning", "stream": "main",
-             "summary": "Keyframe every 8.0 s: live view and clips start slowly.",
+             "summary": "Keyframe every 8.0 s: the picture comes back slowly.",
              "advice": "Set the I-frame / keyframe interval to 1 to 2 seconds."}
 _H265 = {"code": "h265_compatibility_note", "severity": "info", "stream": "main",
          "summary": "Main stream is H.265.", "advice": "Use H.264 for the widest compatibility."}
@@ -233,11 +246,12 @@ def test_the_stream_health_badge_says_each_verdict(qtbot):
         _health(key, status) for key, status in statuses.items()])
     badges = {key: view.cards[key].health_badge for key in statuses}
     assert {key: badge.text() for key, badge in badges.items()} == {
-        "a": "Healthy", "b": "Tuning advised", "c": "Issues found", "d": "Waiting for data"}
+        "a": "Working well", "b": "Could be better", "c": "Needs a look", "d": "Checking…"}
     assert all(not badge.isHidden() for badge in badges.values())
     assert "#6ee7b7" in badges["a"].styleSheet(), "green"
-    assert "#fda4af" in badges["c"].styleSheet(), "red"
-    assert badges["a"].accessibleName() == "Stream health: Healthy"
+    assert "#fcd34d" in badges["c"].styleSheet(), "yellow: red is for a lost camera"
+    assert badges["a"].accessibleName() == "Camera health: Working well"
+    _opened(view, "a")
     metrics = view.cards["a"].stream_health
     assert metrics.text() == "Keyframe 2.0 s · Audio AAC · 0 reconnects"
     assert not metrics.isHidden()
@@ -248,14 +262,15 @@ def test_an_older_backend_shows_no_health_check(qtbot):
     qtbot.addWidget(view)
     view.update_snapshot([], [], {"a": "Gate"}, stream_health=[_health("a", "warning")])
     card = view.cards["a"]
-    assert not card.health_badge.isHidden()
-    view.update_snapshot([], [], {"a": "Gate"})
-    assert card.health_badge.isHidden()
+    _opened(view)
+    assert card.health_badge.text() == "Needs a look"
+    view.update_snapshot([{"camera_id": "a", "state": "streaming"}], [], {"a": "Gate"})
+    assert card.health_badge.text() == "Connected"
     assert card.stream_health.text() == "" and card.advice.text() == ""
     assert card.stream_health.isHidden() and card.advice.isHidden()
     # Another camera's check never lands on this one.
     view.update_snapshot([], [], {"a": "Gate"}, stream_health=[_health("b", "warning")])
-    assert card.health_badge.isHidden()
+    assert card.health_badge.text() == "No information yet"
 
 
 def test_details_show_the_advice_and_notes(qtbot):
@@ -264,8 +279,8 @@ def test_details_show_the_advice_and_notes(qtbot):
     view.update_snapshot([], [], {"a": "Gate"}, stream_health=[
         _health("a", "warning", [_KEYFRAME, _H265])])
     card = view.cards["a"]
-    assert card.advice.text() == "• Keyframe every 8.0 s: live view and clips start slowly."
-    assert "Set the I-frame" not in card.advice.text()
+    said = _texts(card)
+    assert "Full pictures come too rarely" in said and "Keyframe" not in said, "plain words"
     card.details_button.click()
     text = card.advice.text()
     assert "→ Set the I-frame / keyframe interval to 1 to 2 seconds." in text
@@ -274,7 +289,7 @@ def test_details_show_the_advice_and_notes(qtbot):
         _health("a", "warning", [_KEYFRAME, _H265])])
     assert "Set the I-frame" in card.advice.text(), "Details stay open on refresh"
     card.details_button.click()
-    assert "Set the I-frame" not in card.advice.text()
+    assert card.details_box.isHidden()
 
 
 @pytest.mark.parametrize("payload", [
@@ -288,9 +303,9 @@ def test_a_malformed_health_check_raises_nothing(qtbot, payload):
     qtbot.addWidget(view)
     view.update_snapshot([], [], {"a": "Gate"}, stream_health=payload)
     card = view.cards["a"]
+    _opened(view)
     assert card.advice.text() == ""
-    if not card.health_badge.isHidden():
-        assert card.health_badge.text() in ("Waiting for data", "Issues found")
+    assert card.health_badge.text() in ("Checking…", "Needs a look", "No information yet")
 
 
 def test_a_plugin_sharing_another_streams_wall_and_older_recorders(qtbot):
@@ -303,6 +318,7 @@ def test_a_plugin_sharing_another_streams_wall_and_older_recorders(qtbot):
     ], {"a": "Gate"}, plugin_consumers=[
         {"camera_id": "a", "stream": "sub", "name": "Motion", "pictures": "shared"},
     ])
+    _opened(view)
     motion = next(r for r in view.cards["a"].stream_rows[1].rows if r.row.node.title == "Motion")
     assert motion.row.node.dashed
     assert motion.box.detail.full == "Uses the video wall's decoded pictures (Main)"
@@ -313,3 +329,74 @@ def test_a_plugin_sharing_another_streams_wall_and_older_recorders(qtbot):
     stream = view.cards["a"].stream_rows[0]
     assert stream.rows[0].box.chip is None
     assert [r.row.node.kind for r in stream.rows] == ["stream", "buffer", "plugin"]
+
+
+def _many(count: int, **states: str) -> tuple[list, list, dict, list]:
+    ids = [f"c{i}" for i in range(1, count + 1)]
+    return (
+        [{"camera_id": c, "state": states.get(c, "streaming")} for c in ids],
+        [],
+        {c: f"Camera {c[1:]}" for c in ids},
+        [_health(c, "warning" if c == "c100" else "healthy",
+                 [_KEYFRAME] if c == "c100" else []) for c in ids],
+    )
+
+
+def _show(view: CameraDiagnostics, reading) -> None:
+    health, streams, names, checks = reading
+    view.update_snapshot(health, streams, names, stream_health=checks)
+
+
+def test_256_cameras_are_a_page_at_a_time_the_troubled_ones_first(qtbot):
+    view = CameraDiagnostics()
+    qtbot.addWidget(view)
+    view.show()
+    _show(view, _many(256, c200="offline"))
+    qtbot.waitUntil(lambda: not view._waiting)
+    assert view._order[:4] == ["c200", "c100", "c1", "c2"], "Camera 2 comes before Camera 10"
+    assert len(view.cards) == PAGE_SIZE, "only the cameras shown have widgets"
+    assert view.pager.label.text() == "1–24 of 256 cameras"
+    assert "Not connected" in _texts(view.cards["c200"])
+    # Many cameras: a card says what is wrong, its Details what to do.
+    assert view.cards["c100"].hint.text() == "What to do: see Details"
+    assert view.cards["c100"].problems[0].fix.isHidden()
+    view.cards["c100"].details_button.click()
+    assert not view.cards["c100"].problems[0].fix.isHidden()
+    view.pager.next.click()
+    qtbot.waitUntil(lambda: not view._waiting)
+    assert len(view.cards) == PAGE_SIZE and "c100" not in view.cards
+    assert view.pager.label.text() == "25–48 of 256 cameras"
+
+
+def test_cameras_are_found_by_name_and_by_how_they_are_doing(qtbot):
+    view = CameraDiagnostics()
+    qtbot.addWidget(view)
+    _show(view, _many(3))
+    assert view.tools.isHidden(), "nothing to search in a few cameras"
+    _show(view, _many(256, c200="offline"))
+    assert not view.tools.isHidden()
+    assert view.filters["attention"].text() == "Needs attention (2)"
+    view.filters["attention"].click()
+    assert set(view.cards) == {"c100", "c200"}
+    view.choose("all")
+    view.search.setText("CAMERA 20")
+    qtbot.waitUntil(lambda: view.pager.label.text() == "1–13 of 13 cameras")
+    view.search.setText("nowhere")
+    qtbot.waitUntil(lambda: not view.cards)
+    assert view.empty.text() == "No camera matches." and not view.empty.isHidden()
+    # Down to a few cameras: no filter is left on that cannot be seen.
+    _show(view, _many(3))
+    assert set(view.cards) == {"c1", "c2", "c3"}
+
+
+def test_cards_stay_where_they_are_while_details_are_read(qtbot):
+    view = CameraDiagnostics()
+    qtbot.addWidget(view)
+    _show(view, _many(6))
+    _opened(view, "c3")
+    _show(view, _many(6, c5="offline"))
+    assert view._order[0] == "c1"
+    assert view.cards["c5"].health_badge.text() == "Not connected"
+    view.cards["c3"].details_button.click()
+    _show(view, _many(6, c5="offline"))
+    assert view._order[0] == "c5"

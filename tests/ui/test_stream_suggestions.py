@@ -67,21 +67,22 @@ def test_suggestions_have_their_own_section_and_the_camera_stays_healthy(qtbot, 
     qtbot.addWidget(view)
     view.update_snapshot([], [], {"a": "Gate"}, stream_health=[_suggesting()])
     card = view.cards["a"]
-    assert card.health_badge.text() == "Healthy"
+    assert card.health_badge.text() == "Working well"
     assert "#6ee7b7" in card.health_badge.styleSheet(), "still green"
+    assert card.hint.text() == "2 optional ways to save space: see Details"
+    card.details_button.click()
     assert card.advice.text() == "" and card.advice.isHidden(), "no problems listed"
     assert not card.suggestions_box.isHidden()
     assert card.suggestions_title.text() == "Optimization suggestions"
     assert _rows(card) == [
-        f"{_FPS['summary']}\n~30–53% est. storage savings · ~+2.1–5.6 est. retention days",
-        f"{_HEVC['summary']}\n~30–50% est. storage savings",
+        f"{_FPS['summary']}\n~30–53% est. storage savings · ~+2.1–5.6 est. retention days"
+        f"\n→ {_FPS['advice']}",
+        f"{_HEVC['summary']}\n~30–50% est. storage savings\n→ {_HEVC['advice']}",
     ]
     assert card.restore_button.isHidden()
     first = card.suggestion_rows[0]
     assert first.dismiss_button.accessibleName() == f"Dismiss suggestion: {_FPS['summary']}"
-    # Details add what to change; the rows are kept on refresh.
-    card.details_button.click()
-    assert _rows(card)[0].endswith(f"\n→ {_FPS['advice']}")
+    # The rows are kept on refresh.
     view.update_snapshot([], [], {"a": "Gate"}, stream_health=[_suggesting()])
     assert card.suggestion_rows[0] is first
     assert _rows(card)[0].endswith(f"\n→ {_FPS['advice']}")
@@ -94,8 +95,10 @@ def test_a_suggestion_dismissed_on_one_camera_stays_dismissed_and_can_be_restore
     health = [_suggesting("a"), _suggesting("b")]
     view.update_snapshot([], [], {"a": "Gate", "b": "Yard"}, stream_health=health)
     gate, yard = view.cards["a"], view.cards["b"]
+    gate.details_button.click()
+    yard.details_button.click()
     gate.suggestion_rows[0].dismiss_button.click()
-    assert _rows(gate) == [f"{_HEVC['summary']}\n~30–50% est. storage savings"]
+    assert len(_rows(gate)) == 1 and _rows(gate)[0].startswith(_HEVC["summary"])
     assert gate.restore_button.text() == "Restore dismissed (1)"
     assert not gate.restore_button.isHidden()
     assert len(_rows(yard)) == 2, "only on that camera"
@@ -107,6 +110,7 @@ def test_a_suggestion_dismissed_on_one_camera_stays_dismissed_and_can_be_restore
     later = CameraDiagnostics(dismissals=_loaded_store(tmp_path))
     qtbot.addWidget(later)
     later.update_snapshot([], [], {"a": "Gate"}, stream_health=[_suggesting("a")])
+    later.cards["a"].details_button.click()
     assert len(_rows(later.cards["a"])) == 1
     # All dismissed: the section stays for Restore; the verdict never moves.
     gate.suggestion_rows[0].dismiss_button.click()
@@ -114,7 +118,7 @@ def test_a_suggestion_dismissed_on_one_camera_stays_dismissed_and_can_be_restore
     assert gate.suggestion_list.isHidden()
     assert not gate.suggestions_box.isHidden()
     assert gate.restore_button.text() == "Restore dismissed (2)"
-    assert gate.health_badge.text() == "Healthy"
+    assert gate.health_badge.text() == "Working well"
     gate.restore_button.click()
     assert len(_rows(gate)) == 2
     assert gate.restore_button.isHidden()
@@ -128,6 +132,7 @@ def test_a_dismissed_suggestion_no_longer_made_is_not_counted(qtbot, tmp_path):
     qtbot.addWidget(view)
     view.update_snapshot([], [], {"a": "Gate"}, stream_health=[_suggesting()])
     card = view.cards["a"]
+    card.details_button.click()
     assert len(_rows(card)) == 2
     assert card.restore_button.isHidden()
     view.update_snapshot([], [], {"a": "Gate"}, stream_health=[_suggesting(suggestions=())])
@@ -149,14 +154,15 @@ def test_suggestions_wait_for_the_dismissals_without_holding_up_the_card(qtbot, 
     qtbot.addWidget(view)
     view.update_snapshot([], [], {"a": "Gate"}, stream_health=[_suggesting()])
     card = view.cards["a"]
+    card.details_button.click()
     # The rest of the card shows at once; the suggestions once their
     # dismissals are known, so a dismissed one never flashes up.
-    assert card.health_badge.text() == "Healthy"
+    assert card.health_badge.text() == "Working well"
     assert card.stream_health.text()
     assert card.suggestions_box.isHidden()
     release.set()
     qtbot.waitUntil(lambda: not card.suggestions_box.isHidden(), timeout=3000)
-    assert _rows(card) == [f"{_HEVC['summary']}\n~30–50% est. storage savings"]
+    assert len(_rows(card)) == 1 and _rows(card)[0].startswith(_HEVC["summary"])
     assert card.restore_button.text() == "Restore dismissed (1)"
 
 
@@ -178,7 +184,7 @@ def test_a_failing_store_hides_the_suggestions_and_breaks_nothing(qtbot):
     view.update_snapshot([], [], {"a": "Gate"}, stream_health=[_suggesting()])
     card = view.cards["a"]
     assert card.suggestions_box.isHidden()
-    assert card.health_badge.text() == "Healthy"
+    assert card.health_badge.text() == "Working well"
     card._dismiss("high_frame_rate:main")  # raises nothing
     assert card.suggestions_box.isHidden()
 
@@ -193,7 +199,7 @@ def test_older_or_malformed_suggestions_show_no_section(qtbot, tmp_path, suggest
     view.update_snapshot([], [], {"a": "Gate"}, stream_health=[health])
     card = view.cards["a"]
     assert card.suggestions_box.isHidden()
-    assert card.health_badge.text() == "Healthy"
+    assert card.health_badge.text() == "Working well"
     view.update_snapshot([], [], {"a": "Gate"})
     assert card.suggestions_box.isHidden(), "no health check at all"
 
@@ -261,11 +267,12 @@ def test_optimization_suggestions_render_apart_and_keep_the_camera_healthy(qtbot
     qtbot.addWidget(page)
     page.set_camera_names({"cam-1": "Gate"})
     _wait_render(qtbot, page)
+    page._camera_diagnostics.cards["cam-1"].details_button.click()
     # The dismissals are read in the background first.
     qtbot.waitUntil(lambda: "est. storage savings" in page.snapshot_text(), timeout=3000)
     text = page.snapshot_text()
-    assert "Healthy" in text
-    assert "Tuning advised" not in text and "Issues found" not in text
+    assert "Working well" in text
+    assert "Could be better" not in text and "Needs a look" not in text
     assert "Main stream runs at 30 fps" in text
     assert "~30–53% est. storage savings" in text
     assert "retention days" not in text, "no size limit known: no days made up"

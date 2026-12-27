@@ -71,6 +71,7 @@ from neurowatch.theme import (
 from neurowatch.utils.dialogs import run_dialog
 from neurowatch.utils.threads import Worker, retire
 from neurowatch.widgets.form_parts import settings_card
+from neurowatch.widgets.pager import Pager
 
 logger = logging.getLogger(__name__)
 
@@ -292,33 +293,6 @@ class CombinedRow(QFrame):
         QTimer.singleShot(_COPIED_MS, self, lambda: self.copy_button.setText("Copy"))
 
 
-class _Pager(QWidget):
-    """What of a long list is shown, with Previous and Next. Hidden until
-    there is more than one page."""
-
-    turned = Signal(int)  # -1 or 1
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
-        self.label = QLabel()
-        set_label_role(self.label, "hint")
-        layout.addWidget(self.label, 1)
-        self.previous = QPushButton("Previous")
-        self.next = QPushButton("Next")
-        for button, step in ((self.previous, -1), (self.next, 1)):
-            set_button_variant(button, "secondary")
-            button.clicked.connect(lambda _c=False, by=step: self.turned.emit(by))
-            layout.addWidget(button)
-        self.hide()
-
-    def show_page(self, page: int, pages: int) -> None:
-        self.previous.setEnabled(page > 0)
-        self.next.setEnabled(page < pages - 1)
-
-
 class RestreamPage(QWidget):
     """The Restreaming page (≡ menu → Restreaming)."""
 
@@ -526,7 +500,7 @@ class RestreamPage(QWidget):
         self._stream_rows_layout = QVBoxLayout()
         self._stream_rows_layout.setSpacing(10)
         combined_layout.addLayout(self._stream_rows_layout)
-        self.streams_pager = _Pager()
+        self.streams_pager = Pager()
         self.streams_pager.turned.connect(self._turn_streams)
         combined_layout.addWidget(self.streams_pager)
         streams.addWidget(combined_card)
@@ -561,7 +535,7 @@ class RestreamPage(QWidget):
         self._rows_layout = QVBoxLayout()
         self._rows_layout.setSpacing(10)
         urls_layout.addLayout(self._rows_layout)
-        self._pager = _Pager()
+        self._pager = Pager()
         self._pager.turned.connect(self._turn_page)
         self.page_label = self._pager.label
         self.previous_button, self.next_button = self._pager.previous, self._pager.next

@@ -668,7 +668,7 @@ const CODE_ORDER: [&str; 9] = [
     H265_COMPATIBILITY_NOTE,
 ];
 
-const KEYFRAME_ADVICE: &str = "Set the I-frame / keyframe interval to 1 to 2 seconds in the camera's video settings (or the GOP to 1-2x the frame rate).";
+const KEYFRAME_ADVICE: &str = "Set the I-frame interval (GOP) to 2 seconds in the camera's video settings: 50 at 25 fps. If it cannot be changed, turn off H.265+ / Smart Codec. Recordings take some more space.";
 const GRID_ADVICE: &str = "Pick Sub in the tile's stream menu (or clear a Main pick) to cut decoder load. Single view uses Main on purpose.";
 const FPS_ADVICE: &str = "Turn off smart or dynamic frame-rate features and set a fixed frame rate; check the camera's network link.";
 const BITRATE_ADVICE: &str = "Set a maximum bitrate (VBR with a cap) in the camera's video settings so recordings and bandwidth stay predictable.";
@@ -1143,7 +1143,7 @@ fn stream_findings(
             LONG_KEYFRAME_INTERVAL,
             severity,
             format!(
-                "Keyframe every {:.1} s{where_}: live view and clips start slowly.",
+                "Keyframe every {:.1} s{where_}: the picture comes back slowly after a lost connection, and clips can start early.",
                 keyframes.average
             ),
             KEYFRAME_ADVICE,
@@ -1628,7 +1628,7 @@ mod tests {
         assert_eq!(advisory.status, Status::Advisory);
         assert_eq!(
             advisory.findings[0].summary,
-            "Keyframe every 4.1 s: live view and clips start slowly."
+            "Keyframe every 4.1 s: the picture comes back slowly after a lost connection, and clips can start early."
         );
         assert_eq!(advisory.findings[0].advice, KEYFRAME_ADVICE);
         let warning = interval(6.1);
@@ -1950,7 +1950,7 @@ mod tests {
         assert_eq!(health.status, Status::Warning);
         assert_eq!(
             health.findings[2].summary,
-            "Keyframe every 5.0 s on the substream: live view and clips start slowly."
+            "Keyframe every 5.0 s on the substream: the picture comes back slowly after a lost connection, and clips can start early."
         );
         assert_eq!(
             health.findings[0].summary,

@@ -1421,6 +1421,7 @@ def settings_page_stylesheet(name: str, theme_name: str | None = None) -> str:
 {page} QScrollArea > QWidget > QWidget {{ background: transparent; }}
 {page} QCheckBox, {page} QRadioButton, {page} QLabel {{ background: transparent; }}
 {page} QLabel#pageTitle {{ color: {c.text}; font-size: 23px; font-weight: 700; }}
+{page} QLabel#healthHeadline {{ font-size: 18px; font-weight: 600; }}
 """
     )
 

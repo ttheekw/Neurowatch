@@ -147,13 +147,15 @@ def test_diagnostics_fills_a_few_cards_at_a_time_and_restyles_none(qtbot, monkey
     view = CameraDiagnostics()
     area.setWidget(view)
     area.show()
-    view.update_snapshot(*_reading(30, 1e6))
+    view.update_snapshot(*_reading(24, 1e6))
     assert sorted(view.cards) == [f"c{i:02}" for i in range(6)], "the top ones first"
     # A reading that comes meanwhile does not start over at the top.
-    view.update_snapshot(*_reading(30, 2e6))
+    view.update_snapshot(*_reading(24, 2e6))
     assert len(view.cards) == 12
     qtbot.waitUntil(lambda: not view._waiting, timeout=5000)
-    assert view._order == [f"c{i:02}" for i in range(30)]
+    assert view._order == [f"c{i:02}" for i in range(24)]
+    for card in view.cards.values():
+        card.details_button.setChecked(True)
     texts = {card.stream_rows[0].boxes()[0][2] for card in view.cards.values()}
     assert len(texts) == 1, "every card has the newest reading"
 
@@ -164,11 +166,11 @@ def test_diagnostics_fills_a_few_cards_at_a_time_and_restyles_none(qtbot, monkey
         "_restyle",
         lambda w, sheet: (restyled.append(w) if w.styleSheet() != sheet else None, real(w, sheet)),
     )
-    view.update_snapshot(*_reading(30, 3e6))
+    view.update_snapshot(*_reading(24, 3e6))
     qtbot.waitUntil(lambda: not view._waiting, timeout=5000)
     assert not restyled
     # Hidden, it stops; shown again, it goes on.
-    view.update_snapshot(*_reading(30, 4e6))
+    view.update_snapshot(*_reading(24, 4e6))
     area.hide()
     QApplication.processEvents()
     assert view._waiting and not view._fill_timer.isActive()

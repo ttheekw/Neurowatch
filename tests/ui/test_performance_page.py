@@ -282,8 +282,39 @@ def test_performance_page_renders_per_camera_health(qtbot):
 
     text = page.snapshot_text()
     assert "cam-1" in text
-    assert "24.5" in text or "25" in text
+    assert "Connected" in text
+    page._camera_diagnostics.cards["cam-1"].details_button.click()
+    text = page.snapshot_text()
+    assert "25.0 fps" in text
     assert "streaming" in text.lower()
+
+
+def test_the_page_says_in_plain_words_how_things_are_first(qtbot):
+    page = PerformancePage(ipc_client=_StubClient(_snapshot()), refresh_interval_ms=0)
+    qtbot.addWidget(page)
+    page.show()
+    _wait_render(qtbot, page)
+    assert page.summary_text() == (
+        "Your camera is working\n"
+        "This computer keeps up with the work (processor 40% used, memory 55% used)."
+    )
+    assert not page._process_grid_container.isVisible(), "the figures wait for a click"
+    assert not page._details_note.isVisible()
+    page.technical_button.click()
+    assert page._process_grid_container.isVisible() and page._gpu_container.isVisible()
+    page._camera_diagnostics.cards["cam-1"].details_button.click()
+    assert page._details_note.isVisible()
+
+    page._on_snapshot(_snapshot(
+        cameras=[{"camera_id": "cam-1", "state": "offline"},
+                 {"camera_id": "cam-2", "state": "streaming"}],
+        bottleneck={"kind": "ram", "severity": "critical", "explanation": "memory at 97%"},
+    ))
+    said = page.summary_text()
+    assert "1 of 2 cameras needs a look\n1 not connected · 1 working well" in said
+    assert "running low on memory" in said
+    page._on_snapshot(RuntimeError("backend not reachable"))
+    assert "The recorder is not answering" in page.summary_text()
 
 
 def test_performance_page_shows_bottleneck_severity_and_explanation(qtbot):
@@ -435,6 +466,7 @@ def test_stream_connections_show_roles_rates_and_disconnected_streams(qtbot):
     qtbot.addWidget(page)
     page.set_camera_names({"cam-1": "Gate"})
     _wait_render(qtbot, page)
+    page._camera_diagnostics.cards["cam-1"].details_button.click()
     text = page.snapshot_text()
     for value in (
         "Gate",
@@ -459,7 +491,7 @@ def test_the_stream_health_check_renders_with_and_without_the_field(qtbot):
         "camera_id": "cam-1", "status": "advisory",
         "findings": [{"code": "long_keyframe_interval", "severity": "advisory",
                       "stream": "main",
-                      "summary": "Keyframe every 5.0 s: live view and clips start slowly.",
+                      "summary": "Keyframe every 5.0 s: the picture comes back slowly.",
                       "advice": "Set the keyframe interval to 1 to 2 seconds."}],
         "streams": [{"stream": "main", "state": "streaming", "gop_samples": 12,
                      "keyframe_interval_s": {"latest": 5, "average": 5, "min": 5, "max": 5}}],
@@ -471,7 +503,10 @@ def test_the_stream_health_check_renders_with_and_without_the_field(qtbot):
     page.set_camera_names({"cam-1": "Gate"})
     _wait_render(qtbot, page)
     text = page.snapshot_text()
-    assert "Tuning advised" in text
+    assert "Could be better" in text and "Full pictures come too rarely" in text
+    assert "Keyframe" not in text, "the measurements are behind Details"
+    page._camera_diagnostics.cards["cam-1"].details_button.click()
+    text = page.snapshot_text()
     assert "Keyframe every 5.0 s" in text
     assert "Keyframe 5.0 s" in text
 
@@ -482,7 +517,7 @@ def test_the_stream_health_check_renders_with_and_without_the_field(qtbot):
     _wait_render(qtbot, older)
     text = older.snapshot_text()
     assert "Gate" in text
-    assert "Tuning advised" not in text and "Waiting for data" not in text
+    assert "Could be better" not in text and "Checking…" not in text
 
 
 def test_h265_on_the_cpu_of_an_arm_board_is_said_with_the_cameras(qtbot):

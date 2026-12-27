@@ -33,10 +33,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from neurowatch.models.camera_health import computer_line, overview
 from neurowatch.models.restream import RestreamStatus, clients_text
 from neurowatch.models.video_decoder import acceleration_notice, h265_notice
 from neurowatch.theme import (
     active_colors,
+    set_button_variant,
     set_label_role,
     set_status_tone,
     settings_page_stylesheet,
@@ -252,7 +254,9 @@ def restream_lines(status: RestreamStatus, names: dict[str, str]) -> list[tuple[
 
 
 class PerformancePage(QWidget):
-    """Diagnostics page — CPU/RAM/GPU/IPC/per-camera + current bottleneck."""
+    """Diagnostics page: how the cameras and this computer are doing in plain
+    words, then every camera. The measurements (process, RPC, decoder,
+    restreaming) are behind Technical Details."""
 
     # Emitted on the main thread after each refresh reply (snapshot or error)
     # has been rendered into the page.
@@ -338,6 +342,7 @@ class PerformancePage(QWidget):
         Used by tests to assert content without coupling to layout."""
         parts: list[str] = []
         for widget in (
+            self._summary_container,
             self._process_grid_container,
             self._gpu_container,
             self._ipc_grid_container,
@@ -364,6 +369,17 @@ class PerformancePage(QWidget):
     def bottleneck_text(self) -> str:
         return self._bottleneck_label.text()
 
+    def summary_text(self) -> str:
+        """What the page says before anything is opened."""
+        labels = (
+            self._headline_label,
+            self._counts_label,
+            self._computer_label,
+            self._decoding_label,
+            self._h265_label,
+        )
+        return "\n".join(label.text() for label in labels if label.text())
+
     def bottleneck_style(self) -> str:
         return self._bottleneck_label.styleSheet()
 
@@ -377,10 +393,18 @@ class PerformancePage(QWidget):
         root.setSpacing(16)
 
         header = QHBoxLayout()
-        title = QLabel("System Performance")
+        title = QLabel("System Health")
         title.setObjectName("pageTitle")
         header.addWidget(title)
         header.addStretch(1)
+        self.technical_button = QPushButton("Technical Details")
+        self.technical_button.setCheckable(True)
+        self.technical_button.setToolTip(
+            "The recorder's processor, memory, network, video decoder and restreaming figures."
+        )
+        set_button_variant(self.technical_button, "secondary")
+        self.technical_button.toggled.connect(self._show_technical)
+        header.addWidget(self.technical_button)
         self.test_system_button = QPushButton("Test My System…")
         self.test_system_button.setToolTip(
             "Check that every camera recorded, the drive is healthy and alerts get through."
@@ -388,15 +412,6 @@ class PerformancePage(QWidget):
         self.test_system_button.clicked.connect(self.test_system_requested.emit)
         header.addWidget(self.test_system_button)
         root.addLayout(header)
-
-        self._bottleneck_container = QWidget()
-        b_layout = QVBoxLayout(self._bottleneck_container)
-        b_layout.setContentsMargins(0, 0, 0, 0)
-        self._bottleneck_label = QLabel("Awaiting first snapshot…")
-        self._bottleneck_label.setWordWrap(True)
-        self._color_bottleneck(_DEFAULT_BOTTLENECK_COLOR)
-        b_layout.addWidget(self._bottleneck_label)
-        root.addWidget(self._bottleneck_container)
 
         # Scrollable body for very-many-camera deployments.
         scroll = QScrollArea()
@@ -407,6 +422,51 @@ class PerformancePage(QWidget):
         body_layout = QVBoxLayout(body)
         body_layout.setContentsMargins(0, 0, 12, 0)
         body_layout.setSpacing(12)
+
+        self._summary_container = self._labeled_section("Right now")
+        summary_layout = self._summary_container.layout()
+        assert summary_layout is not None
+        self._headline_label = QLabel("Asking the recorder…")
+        self._headline_label.setObjectName("healthHeadline")
+        self._counts_label = QLabel("")
+        set_label_role(self._counts_label, "hint")
+        self._computer_label = QLabel("")
+        self._decoding_label = QLabel("")
+        set_status_tone(self._decoding_label, "warning")
+        for label in (
+            self._headline_label,
+            self._counts_label,
+            self._computer_label,
+            self._decoding_label,
+        ):
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setWordWrap(True)
+            label.setVisible(label is self._headline_label)
+            summary_layout.addWidget(label)
+        # H.265 on the CPU of an ARM board whose hardware decoder it cannot use.
+        self._h265_label = QLabel("")
+        self._h265_label.setObjectName("h265Notice")
+        self._h265_label.setWordWrap(True)
+        set_status_tone(self._h265_label, "warning")
+        self._h265_label.setVisible(False)
+        summary_layout.addWidget(self._h265_label)
+        body_layout.addWidget(self._summary_container)
+
+        self._technical_container = QWidget()
+        technical = QVBoxLayout(self._technical_container)
+        technical.setContentsMargins(0, 0, 0, 0)
+        technical.setSpacing(12)
+        self._technical_container.setVisible(False)
+        body_layout.addWidget(self._technical_container)
+
+        self._bottleneck_container = QWidget()
+        b_layout = QVBoxLayout(self._bottleneck_container)
+        b_layout.setContentsMargins(0, 0, 0, 0)
+        self._bottleneck_label = QLabel("Awaiting first snapshot…")
+        self._bottleneck_label.setWordWrap(True)
+        self._color_bottleneck(_DEFAULT_BOTTLENECK_COLOR)
+        b_layout.addWidget(self._bottleneck_label)
+        technical.addWidget(self._bottleneck_container)
 
         # Process + IPC row.
         row = QHBoxLayout()
@@ -457,7 +517,7 @@ class PerformancePage(QWidget):
             0,
             Qt.AlignmentFlag.AlignTop,
         )
-        body_layout.addLayout(row)
+        technical.addLayout(row)
 
         # Compact decoder strip. Keeping this separate from the variable-height
         # camera list prevents a small status summary from becoming a tall,
@@ -505,28 +565,17 @@ class PerformancePage(QWidget):
         telemetry_layout.addWidget(self._gpu_memory_label, 2, 0, 1, 2)
         telemetry_layout.addWidget(self._gpu_reason_label, 3, 0, 1, 2)
         gpu_layout.addLayout(telemetry_layout)
-        body_layout.addWidget(self._gpu_container)
-        # H.265 on the CPU of an ARM board whose hardware decoder it cannot use.
-        self._h265_label = QLabel("")
-        self._h265_label.setObjectName("h265Notice")
-        self._h265_label.setWordWrap(True)
-        set_status_tone(self._h265_label, "warning")
-        self._h265_label.setVisible(False)
-        body_layout.addWidget(self._h265_label)
+        technical.addWidget(self._gpu_container)
 
-        self._cameras_container = self._labeled_section("Camera health & connections")
+        self._cameras_container = self._labeled_section("Cameras")
         cameras_layout = self._cameras_container.layout()
         assert cameras_layout is not None
-        legend = QLabel(
-            "Connected (green)  ·  Waiting / reconnecting (yellow)  ·  "
-            "Not in use: opens when something needs it (grey)"
-        )
-        legend.setWordWrap(True)
-        set_label_role(legend, "hint")
-        cameras_layout.addWidget(legend)
         self._camera_diagnostics = CameraDiagnostics()
         cameras_layout.addWidget(self._camera_diagnostics)
+        # How to read a camera's Details; shown while any are open.
         note = QLabel(
+            "Streams: green is connected, yellow is waiting or reconnecting, grey is not in "
+            "use (it opens when something needs it). "
             "Rates measure incoming compressed payload, excluding network overhead. "
             "Consumers are backend subscriptions, not people; Web can serve multiple viewers. "
             "Idle connections close after a short wait. The frame buffer is compressed video "
@@ -536,6 +585,9 @@ class PerformancePage(QWidget):
         )
         note.setWordWrap(True)
         set_label_role(note, "hint")
+        note.setVisible(False)
+        self._details_note = note
+        self._camera_diagnostics.details_open.connect(note.setVisible)
         cameras_layout.addWidget(note)
         body_layout.addWidget(self._cameras_container)
 
@@ -553,7 +605,7 @@ class PerformancePage(QWidget):
         self._restream_grid.setColumnStretch(2, 1)
         self._restream_rows: list[tuple[QLabel, QLabel, QLabel]] = []
         restream_layout.addWidget(restream_rows)
-        body_layout.addWidget(self._restream_container)
+        technical.addWidget(self._restream_container)
 
         if self._security_client_factory is not None:
             self._security = CameraSecuritySection(self._security_client_factory, parent=body)
@@ -568,16 +620,22 @@ class PerformancePage(QWidget):
         analytics_layout = self._analytics_container.layout()
         assert analytics_layout is not None
         analytics_layout.addWidget(self._analytics_label)
-        body_layout.addWidget(self._analytics_container)
+        technical.addWidget(self._analytics_container)
 
         # Footer with capture timestamp.
         self._captured_label = QLabel("Last capture: —")
         set_label_role(self._captured_label, "hint")
-        body_layout.addWidget(self._captured_label)
+        technical.addWidget(self._captured_label)
         body_layout.addStretch(1)
 
         scroll.setWidget(body)
+        self._scroll = scroll
         root.addWidget(scroll, stretch=1)
+
+    def _show_technical(self, shown: bool) -> None:
+        self._technical_container.setVisible(shown)
+        if shown:
+            self._scroll.verticalScrollBar().setValue(0)
 
     def _section_frame(self) -> QFrame:
         f = QFrame()
@@ -637,7 +695,38 @@ class PerformancePage(QWidget):
             self._render_snapshot(payload)
         self.snapshot_rendered.emit()
 
+    def _say(self, label: QLabel, text: str, tone: str | None = None) -> None:
+        if label.text() != text:
+            label.setText(text)
+        if tone is not None and label.property("tone") != tone:
+            set_status_tone(label, tone)
+        label.setVisible(bool(text))
+
+    def _render_summary(self, snap: dict[str, Any]) -> None:
+        """How the cameras and this computer are doing, in plain words."""
+        verdicts = self._camera_diagnostics.verdicts.values()
+        tone, headline, counts = overview(verdict.level for verdict in verdicts)
+        self._say(self._headline_label, headline, tone)
+        self._say(self._counts_label, counts)
+        tone, text = computer_line(snap.get("bottleneck"), snap.get("process"))
+        self._say(self._computer_label, text, "muted" if tone == "success" else tone)
+        acceleration = snap.get("video_acceleration")
+        info = acceleration if isinstance(acceleration, dict) else {}
+        text = ""
+        if info.get("kind") == "blocked":
+            text = "Live view is off on this computer. Technical Details says what to update."
+        elif acceleration_notice(info) is not None:
+            text = (
+                "The graphics card's driver is missing, so the processor does all the video "
+                "work. Technical Details says what to install."
+            )
+        self._say(self._decoding_label, text)
+
     def _render_error(self, reason: str) -> None:
+        self._say(self._headline_label, "The recorder is not answering", "error")
+        self._say(self._counts_label, "")
+        self._say(self._computer_label, "It may be starting. This page tries again by itself.")
+        self._say(self._decoding_label, "")
         self._bottleneck_label.setText(f"Backend unavailable: {reason}")
         self._color_bottleneck(_SEVERITY_COLORS["critical"])
         for row in self._process_grid.values():
@@ -753,6 +842,8 @@ class PerformancePage(QWidget):
             stream_health=snap.get("stream_health"),
         )
 
+        self._render_summary(snap)
+
         # Bottleneck
         b = snap.get("bottleneck", {}) or {}
         kind = str(b.get("kind", "none"))
@@ -855,6 +946,9 @@ class PerformancePage(QWidget):
         layout = self._cameras_container.layout()
         assert layout is not None  # installed by _labeled_section
         layout.replaceWidget(old, self._camera_diagnostics)
+        self._camera_diagnostics.restore_view(old)
+        self._camera_diagnostics.details_open.connect(self._details_note.setVisible)
+        self._details_note.setVisible(False)
         old.setParent(None)
         old.deleteLater()
         if self._last_snapshot is not None:
