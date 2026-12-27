@@ -277,7 +277,7 @@ newer Media2 service.
 
 ### Camera events
 
-With **Edit Camera → Detection → Use the camera's events** ticked,
+With **Edit Camera → Plugins & Events → Use the camera's events** ticked,
 NeuroWatch subscribes to the camera's events:
 
 - It asks which events the camera can send (`GetEventProperties`).
@@ -558,7 +558,7 @@ The items:
    held, and stops on release.
 8. **PTZ presets and Home:** saving, going to and deleting a preset, and
    **Home**.
-9. **Camera motion events:** with **Edit Camera → Detection → Use the
+9. **Camera motion events:** with **Edit Camera → Plugins & Events → Use the
    camera's events** ticked, motion in front of the camera makes a motion
    event.
 10. **Other camera events:** tampering, line crossing, intrusion or an alarm

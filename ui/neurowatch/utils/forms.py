@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from PySide6.QtCore import QEvent, QModelIndex, QPersistentModelIndex, QSize, Qt
 from PySide6.QtGui import QHelpEvent, QPainter, QPaintEvent
 from PySide6.QtWidgets import (
@@ -11,6 +13,8 @@ from PySide6.QtWidgets import (
     QListView,
     QListWidget,
     QSizePolicy,
+    QSpacerItem,
+    QStackedWidget,
     QStyle,
     QStyledItemDelegate,
     QStyleOption,
@@ -126,3 +130,55 @@ class ShortLabel(QLabel):
             self.shown_text(),
             self.foregroundRole(),
         )
+
+
+class StatusLine(QLabel):
+    """A wrapped line of text that takes no room while it has nothing to say."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWordWrap(True)
+        self.hide()
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        super().setText(text)
+        # Before it is in a window, showing it would open one of its own.
+        if self.parentWidget() is not None or not text:
+            self.setVisible(bool(text))
+
+
+class PageGap(QSpacerItem):
+    """What the shown page of ``stack`` is shorter than its tallest one. Put
+    it last in the layout: changing the page then neither moves the window nor
+    leaves an empty space between the page and what follows it."""
+
+    def __init__(self, stack: QStackedWidget) -> None:
+        super().__init__(0, 0, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding)
+        self._stack = stack
+        stack.currentChanged.connect(lambda _index: self._sync())
+        self._sync()
+
+    def _pages(self) -> list[QWidget]:
+        pages = (self._stack.widget(index) for index in range(self._stack.count()))
+        return [page for page in pages if page is not None]
+
+    def _sync(self) -> None:
+        """Only the shown page asks its stack for height."""
+        shown = self._stack.currentWidget()
+        for page in self._pages():
+            policy = page.sizePolicy()
+            policy.setVerticalPolicy(
+                QSizePolicy.Policy.Preferred if page is shown else QSizePolicy.Policy.Ignored
+            )
+            page.setSizePolicy(policy)
+
+    def _missing(self, height: Callable[[QWidget], int]) -> QSize:
+        shown = self._stack.currentWidget()
+        tallest = max((height(page) for page in self._pages()), default=0)
+        return QSize(0, tallest - (height(shown) if shown is not None else 0))
+
+    def sizeHint(self) -> QSize:
+        return self._missing(lambda page: page.sizeHint().height())
+
+    def minimumSize(self) -> QSize:  # noqa: N802
+        return self._missing(lambda page: page.minimumSizeHint().height())

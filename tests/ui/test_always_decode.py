@@ -38,10 +38,10 @@ def test_decoding_has_a_tab_of_its_own_beside_the_cameras_detection(qtbot):
     qtbot.addWidget(dialog)
     tabs = [dialog._tabs.tabText(i) for i in range(dialog._tabs.count())]
     assert "Motion" not in tabs
-    assert tabs[-2:] == ["Detection", "Decoding"]
+    assert tabs[-2:] == ["Plugins && Events", "Decoding"]
     decoding = dialog._tabs.widget(tabs.index("Decoding"))
     assert decoding.isAncestorOf(dialog._always_main) and decoding.isAncestorOf(dialog._always_sub)
-    detection = dialog._tabs.widget(tabs.index("Detection"))
+    detection = dialog._tabs.widget(tabs.index("Plugins && Events"))
     assert not detection.isAncestorOf(dialog._always_main), "decoding is not detection"
     dialog._tabs.setCurrentIndex(tabs.index("Decoding"))
     assert dialog._test_panel.isHidden(), "no connection test beside a settings page"

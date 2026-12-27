@@ -272,3 +272,76 @@ def test_the_retention_table_fits_the_settings_window(qtbot, monkeypatch) -> Non
     for label in dialog._camera_forecasts.findChildren(QLabel):
         assert label.height() >= label.heightForWidth(label.width()), label.text()
     QApplication.processEvents()
+
+
+@pytest.mark.parametrize("mode", ["onvif", "urls"])
+def test_the_camera_page_lines_up_without_gaps(qtbot, mode: str) -> None:
+    from neurowatch.dialogs.camera_dialog import AddEditCameraDialog
+    from neurowatch.models.camera import CameraConfig
+
+    camera = CameraConfig(id="c1", name="Gate", url="rtsp://camera.invalid/1")
+    dialog = AddEditCameraDialog(camera, ipc_endpoint="unix:/tmp/nw-layout-unused.sock")
+    qtbot.addWidget(dialog)
+    dialog.show()
+    qtbot.wait(100)  # the window settles just after it opens
+    size = dialog.size()
+    (dialog._mode_onvif if mode == "onvif" else dialog._mode_urls).setChecked(True)
+    qtbot.wait(50)
+    assert dialog.size() == size  # changing the mode does not move the window
+
+    def top(widget) -> int:
+        return widget.mapTo(dialog, QPoint(0, 0)).y()
+
+    def left(widget) -> int:
+        return widget.mapTo(dialog, QPoint(0, 0)).x()
+
+    shown = (
+        [dialog._s_host, dialog._brand_combo, dialog._s_main_combo, dialog._s_sub_combo]
+        if mode == "onvif"
+        else [dialog._a_url, dialog._a_sub_url, dialog._a_more_streams, dialog._a_protocol]
+    )
+    fields = [dialog._name, dialog._user, dialog._pass, *shown, dialog._notes]
+    assert len({left(field) for field in fields}) == 1
+    ends = [top(field) + field.height() for field in shown]
+    for end, following in zip(ends, shown[1:], strict=False):
+        assert top(following) - end < 24
+    last = dialog._s_sub_combo if mode == "onvif" else dialog._a_tcp
+    assert top(dialog._notes) - (top(last) + last.height()) < 24
+
+
+def test_every_camera_tab_is_readable_and_the_events_box_has_no_empty_room(qtbot) -> None:
+    from neurowatch.dialogs.camera_dialog import PLUGINS_TAB, AddEditCameraDialog
+
+    dialog = AddEditCameraDialog(ipc_endpoint="unix:/tmp/nw-layout-unused.sock")
+    qtbot.addWidget(dialog)
+    dialog.show()
+    bar = dialog._tabs.tabBar()
+    names = [bar.tabText(index) for index in range(bar.count())]
+    dialog._tabs.setCurrentIndex(names.index(PLUGINS_TAB))
+    qtbot.wait(50)
+    assert bar.width() <= dialog._tabs.width()
+    for index, name in enumerate(names):
+        assert bar.tabRect(index).width() > bar.fontMetrics().horizontalAdvance(name)
+    description = dialog._camera_events.parentWidget().description
+    box = dialog._camera_events.parentWidget()
+    assert box.height() - (description.y() + description.height()) < 24
+
+
+def test_a_line_with_nothing_to_say_takes_no_room(qtbot) -> None:
+    from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+    from neurowatch.utils.forms import StatusLine
+
+    window = QWidget()
+    qtbot.addWidget(window)
+    line = StatusLine()
+    line.setText("not in a window yet")
+    assert not line.isVisible()
+    line.setText("")
+    QVBoxLayout(window).addWidget(line)
+    window.show()
+    assert line.isHidden()
+    line.setText("Checking…")
+    assert line.isVisible()
+    line.setText("")
+    assert line.isHidden()

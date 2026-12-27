@@ -1,4 +1,4 @@
-"""The plugins of one camera, on the camera dialog's Detection tab: what each
+"""The plugins of one camera, on the camera dialog's Plugins & Events tab: what each
 one is doing, its settings, and the connected plugins the camera could use.
 
 Everything runs beside the camera's own settings: a change is saved at once

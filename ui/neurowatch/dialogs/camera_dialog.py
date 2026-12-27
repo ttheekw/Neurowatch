@@ -108,6 +108,7 @@ from neurowatch.theme import (
     themed_menu,
 )
 from neurowatch.utils.dialogs import run_dialog
+from neurowatch.utils.forms import PageGap, StatusLine, align_labels
 from neurowatch.utils.screens import screen_of
 from neurowatch.utils.threads import Worker, retire
 from neurowatch.widgets.privacy_mask_editor import PrivacyMaskEditor
@@ -252,7 +253,8 @@ def _password_b64(password: str) -> str:
 
 #: The camera dialog's tabs that are named in code.
 USB_TAB = "USB Camera"
-DETECTION_TAB = "Detection"
+#: "&&" is one "&" on screen: Qt reads a single one as a keyboard shortcut.
+PLUGINS_TAB = "Plugins && Events"
 DECODING_TAB = "Decoding"
 PRIVACY_TAB = "Privacy"
 
@@ -920,7 +922,7 @@ class AddEditCameraDialog(QDialog):
         self._tabs.addTab(self._build_privacy_tab(camera), PRIVACY_TAB)
         # What the camera detects itself (ONVIF events) and the analytics
         # plugins that analyse it; decoding for plugins is a tab of its own.
-        self._tabs.addTab(self._build_motion_tab(), DETECTION_TAB)
+        self._tabs.addTab(self._build_motion_tab(), PLUGINS_TAB)
         self._tabs.addTab(self._build_decoding_tab(), DECODING_TAB)
         # Every tab stays in sight beside the connection test: the dialog is as
         # wide as they need rather than hiding some behind scroll arrows.
@@ -1516,7 +1518,7 @@ class AddEditCameraDialog(QDialog):
         self._test_panel.setVisible(
             not on_search
             and self._tabs.tabText(self._tabs.currentIndex())
-            not in (DETECTION_TAB, DECODING_TAB, PRIVACY_TAB, "Recording")
+            not in (PLUGINS_TAB, DECODING_TAB, PRIVACY_TAB, "Recording")
         )
         tall = min(640, max(200, self._available_height() - 220))
         for page in (
@@ -1538,7 +1540,7 @@ class AddEditCameraDialog(QDialog):
             self._usb_name.setText(self._name.text() if self._chosen_usb() else "")
             self._load_usb_list()
         self._sync_add_button()
-        on_motion = self._tabs.tabText(self._tabs.currentIndex()) == DETECTION_TAB
+        on_motion = self._tabs.tabText(self._tabs.currentIndex()) == PLUGINS_TAB
         if on_motion and self.isVisible():
             self._load_motion_status()
         if self.isVisible():
@@ -2202,7 +2204,12 @@ class AddEditCameraDialog(QDialog):
         notes_row.addWidget(self._auto_follow)
         notes_form.addRow("Notes:", notes_row)
         vl.addLayout(notes_form)
-        vl.addStretch(1)
+        # Kept: a layout does not hold on to a Python item.
+        self._source_gap = PageGap(self._source_stack)
+        vl.addItem(self._source_gap)
+        cert_form = self._cert_box.layout()
+        assert isinstance(cert_form, QFormLayout)
+        align_labels(form, self._simple_form, self._advanced_form, cert_form, notes_form)
 
         self._mode_onvif.setChecked(True)
         self._mode_onvif.toggled.connect(self._on_mode_toggled)
@@ -2422,6 +2429,7 @@ class AddEditCameraDialog(QDialog):
         vl.setSpacing(8)
 
         form = QFormLayout()
+        self._simple_form = form
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
 
         address_row = QWidget()
@@ -2465,8 +2473,7 @@ class AddEditCameraDialog(QDialog):
         self._brand_hint.setVisible(False)
         form.addRow("", self._brand_hint)
 
-        self._discover_status = QLabel()
-        self._discover_status.setWordWrap(True)
+        self._discover_status = StatusLine()
         form.addRow("", self._discover_status)
         self._setup_progress = SetupProgress()
         form.addRow("", self._setup_progress)
@@ -2576,6 +2583,7 @@ class AddEditCameraDialog(QDialog):
         vl.setSpacing(8)
 
         form = QFormLayout()
+        self._advanced_form = form
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
 
         self._a_url = QLineEdit()
@@ -2731,8 +2739,7 @@ class AddEditCameraDialog(QDialog):
         if self._records_all:
             self._local_enabled.setChecked(True)
             self._local_enabled.setEnabled(False)
-        self._policy_status_lbl = QLabel()
-        self._policy_status_lbl.setWordWrap(True)
+        self._policy_status_lbl = StatusLine()
         set_label_role(self._policy_status_lbl, "hint")
         body.addWidget(self._policy_status_lbl)
         self._rec_status_lbl = QLabel()
@@ -2842,7 +2849,7 @@ class AddEditCameraDialog(QDialog):
 
         # ── Analytics plugins ───────────────────────────────────────────
         card, body, _ = settings_card(
-            "Detection plugins",
+            "Plugins",
             "Find people, vehicles, animals or motion in this camera's picture. Changes "
             "made here are saved at once, not with the rest of this window.",
         )
@@ -2850,9 +2857,9 @@ class AddEditCameraDialog(QDialog):
         body.addWidget(self._plugins)
         vl.addWidget(card)
 
-        # ── The camera's own detection ──────────────────────────────────
+        # ── The camera's own events ─────────────────────────────────────
         card, body, _ = settings_card(
-            "Camera's own detection",
+            "Camera's own events",
             "Cameras that detect motion and other events themselves report them to "
             "NeuroWatch over ONVIF.",
         )
@@ -2869,7 +2876,8 @@ class AddEditCameraDialog(QDialog):
 
         vl.addWidget(card)
 
-        vl.addStretch()
+        # A stretch factor: the box with the option would share the free height.
+        vl.addStretch(1)
         self._motion_scroll = _page_scroll(w)
         return self._motion_scroll
 
@@ -2976,7 +2984,7 @@ class AddEditCameraDialog(QDialog):
         self._plugins.refresh()
 
     def _poll_motion_if_visible(self) -> None:
-        if self.isVisible() and self._tabs.tabText(self._tabs.currentIndex()) == DETECTION_TAB:
+        if self.isVisible() and self._tabs.tabText(self._tabs.currentIndex()) == PLUGINS_TAB:
             self._load_motion_status()
         elif self.isVisible() and self._tabs.tabText(self._tabs.currentIndex()) == "Recording":
             self._load_policy_status()
@@ -3374,14 +3382,13 @@ class AddEditCameraDialog(QDialog):
         # Highest resolution first, so Stream 1 is the main stream as on most NVRs.
         self._discovered = sorted(choices, key=lambda c: -c.pixels)
         candidate = self._candidate
+        found = "Found 1 stream." if len(choices) == 1 else f"Found {len(choices)} streams."
         if candidate and candidate.state == "already_added":
             set_status_tone(self._discover_status, "warning")
-            self._discover_status.setText(
-                f"Found {len(choices)} stream(s). {candidate.status_text}."
-            )
+            self._discover_status.setText(f"{found} {candidate.status_text}.")
         else:
             set_status_tone(self._discover_status, "success")
-            self._discover_status.setText(f"Found {len(choices)} stream(s).")
+            self._discover_status.setText(found)
 
         if not self._name.text():
             title = candidate.title if candidate else ""

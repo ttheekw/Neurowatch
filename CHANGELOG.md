@@ -22,6 +22,9 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   camera there. Moving a page takes its SMARTV along. Each window can have one
   open large. It is back in its window after a restart, and closing the window
   returns it to the main window.
+- **Edit Camera: the Detection tab is now called Plugins & Events,** with the boxes
+  **Plugins** and **Camera's own events**. The fields of the Camera tab line up, and
+  the empty gaps between them are gone.
 - **Windows show all of their text.** Alert rules, the audit log and the days of
   footage kept (Settings → Recording) no longer cut text off or scroll sideways,
   fields line up in the account, plugin and Fix IP windows, long camera names end in

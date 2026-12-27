@@ -148,7 +148,7 @@ def test_the_camera_dialog_saves_masks_only_when_changed(qtbot, monkeypatch):
     dialog = module.AddEditCameraDialog(camera=_camera(privacy_masks=[RECT]))
     qtbot.addWidget(dialog)
     tabs = [dialog._tabs.tabText(i) for i in range(dialog._tabs.count())]
-    assert tabs[-3:] == ["Privacy", "Detection", "Decoding"]
+    assert tabs[-3:] == ["Privacy", "Plugins && Events", "Decoding"]
     dialog._tabs.setCurrentIndex(tabs.index("Privacy"))
     assert dialog._test_panel.isHidden(), "no connection test beside a settings page"
     untouched = dialog.get_config()

@@ -167,7 +167,7 @@ def test_motion_tab_reads_camera_events_and_plugins_once_at_a_time(qtbot, monkey
     dialog._load_motion_status()
     assert len(calls) == 1 and len(jobs) == 1, "one request of each kind at a time"
     for i in range(dialog._tabs.count()):
-        if dialog._tabs.tabText(i) == "Detection":
+        if dialog._tabs.tabText(i) == "Plugins && Events":
             dialog._tabs.setCurrentIndex(i)
     assert dialog._test_panel.isHidden(), "connection testing must not crowd motion settings"
 
