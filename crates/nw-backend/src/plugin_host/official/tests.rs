@@ -275,7 +275,8 @@ fn host(dir: &Dir, witness: Arc<dyn Witness>, services: Arc<dyn Services>) -> Ho
         services,
         timing: Timing {
             probe: Duration::from_secs(2),
-            inspect: Duration::from_secs(5),
+            // Hashes the whole test binary: hundreds of MB with debug info.
+            inspect: Duration::from_secs(60),
             start: Duration::from_secs(3),
             live_key: Duration::from_millis(400),
             poll: Duration::from_millis(20),

@@ -45,8 +45,12 @@ def parent(qtbot) -> QMainWindow:
     return window
 
 
+class _TestDialog(QDialog):
+    """Told apart from dialogs that earlier test files left to the collector."""
+
+
 def _dialog(parent: QWidget) -> QDialog:
-    dialog = QDialog(parent)
+    dialog = _TestDialog(parent)
     content = install_dialog_chrome(dialog, "Test", resizable=True)
     form = QVBoxLayout()
     form.addWidget(QLabel("Name"))
@@ -59,7 +63,7 @@ def _dialogs_in_garbage() -> list[str]:
     gc.set_debug(gc.DEBUG_SAVEALL)
     try:
         gc.collect()
-        return [type(o).__name__ for o in gc.garbage if isinstance(o, QDialog)]
+        return [type(o).__name__ for o in gc.garbage if isinstance(o, _TestDialog)]
     finally:
         gc.garbage.clear()
         gc.set_debug(0)

@@ -1796,10 +1796,16 @@ mod tests {
             wait_until(Duration::from_secs(3), || health.recording.written() > 0),
             "what the writer held reaches the file when the run ends"
         );
-        assert_eq!(
-            recorder.states.borrow().as_str(),
-            "streaming",
-            "the camera delivers video: it is not offline"
+        // The failure is counted just before the status is published.
+        let streaming = || {
+            wait_until(Duration::from_secs(2), || {
+                recorder.states.borrow().as_str() == "streaming"
+            })
+        };
+        assert!(
+            streaming(),
+            "the camera delivers video: it is not offline, and not recording: {:?}",
+            recorder.states.borrow().as_str()
         );
         // It keeps failing the same way: the recording is failed, the camera not.
         assert!(
@@ -1810,8 +1816,11 @@ mod tests {
             "{:?}",
             health.recording.problem()
         );
-        assert_ne!(recorder.states.borrow().as_str(), "offline");
-        assert_ne!(recorder.states.borrow().as_str(), "recording_ready");
+        assert!(
+            streaming(),
+            "neither offline nor recording: {:?}",
+            recorder.states.borrow().as_str()
+        );
         recorder.stop.send(true).unwrap();
         recorder.task.join().unwrap();
         hubs.shutdown();

@@ -404,7 +404,8 @@ impl World {
             services: Arc::clone(services) as Arc<dyn Services>,
             timing: Timing {
                 probe: Duration::from_secs(2),
-                inspect: Duration::from_secs(5),
+                // Hashes the whole test binary: hundreds of MB with debug info.
+                inspect: Duration::from_secs(60),
                 start: Duration::from_secs(3),
                 live_key: Duration::from_millis(400),
                 poll: Duration::from_millis(20),
@@ -533,7 +534,7 @@ impl World {
     }
 
     async fn wait(&self, job: &str) -> JobView {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let view = self.jobs.get(job).unwrap();
             if matches!(view.step, Step::Done | Step::Failed | Step::Cancelled) {
@@ -1508,7 +1509,7 @@ async fn the_ipc_methods_install_check_and_uninstall() {
     };
     let call = &call;
     let finish = move |job: String| async move {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let view = call("plugins.official.job", json!({ "job": &job }))
                 .await

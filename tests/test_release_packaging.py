@@ -831,33 +831,39 @@ def test_linux_restart_finds_each_running_backend_once_and_restarts_it_as_it_ran
 ) -> None:
     root = tmp_path / "opt"
     (root / "bin").mkdir(parents=True)
-    sleep = shutil.which("sleep")
-    assert sleep is not None
-    shutil.copy(sleep, root / "bin/nw-backend")
+    # A shell waiting for input stands in for the backend. Not `sleep`: where the
+    # coreutils are one program (uutils), a copy under another name refuses to run.
+    shell = "/bin/sh"
+    shutil.copy(shell, root / "bin/nw-backend")
     called = tmp_path / "called"
     launcher = root / "neurowatch"
     launcher.write_text(
         f'#!/bin/sh\n{{ echo "args: $*"; env; }} >> "{called}"\necho ---- >> "{called}"\n'
     )
     launcher.chmod(0o755)
-    backend = str(root / "bin/nw-backend")
+    backend = [str(root / "bin/nw-backend"), "-c", "read _"]
     env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
     running = [
         # A supervisor and the backend it supervises: one service.
         subprocess.Popen(
-            [backend, "60"],
+            backend,
+            stdin=subprocess.PIPE,
             env={**env, "NW_IPC_ENDPOINT": "unix:/a.sock", "NW_CONFIG": "/c.json", "SECRET": "x"},
         ),
         subprocess.Popen(
-            [backend, "60"], env={**env, "NW_IPC_ENDPOINT": "unix:/a.sock", "NW_SUPERVISED": "1"}
+            backend,
+            stdin=subprocess.PIPE,
+            env={**env, "NW_IPC_ENDPOINT": "unix:/a.sock", "NW_SUPERVISED": "1"},
         ),
         # Another service of the same user (its own endpoint).
-        subprocess.Popen([backend, "60"], env={**env, "NW_IPC_ENDPOINT": "unix:/b.sock"}),
+        subprocess.Popen(
+            backend, stdin=subprocess.PIPE, env={**env, "NW_IPC_ENDPOINT": "unix:/b.sock"}
+        ),
     ]
     try:
         # The update replaced the binary: the running ones are "(deleted)".
         replacement = root / "bin/nw-backend.new"
-        shutil.copy(sleep, replacement)
+        shutil.copy(shell, replacement)
         replacement.replace(root / "bin/nw-backend")
         script = ROOT / "scripts/installer/linux/restart-service.sh"
         result = subprocess.run(
@@ -869,7 +875,7 @@ def test_linux_restart_finds_each_running_backend_once_and_restarts_it_as_it_ran
     finally:
         for process in running:
             process.kill()
-            process.wait()
+            process.communicate()
     assert result.stdout.count("runs the new version") == 2, result.stdout
     runs = [run for run in called.read_text().split("----\n") if run.strip()]
     assert len(runs) == 2
@@ -2039,8 +2045,13 @@ def test_windows_uninstall_stops_and_says_what_to_do_when_the_task_stays() -> No
     assert "Result := True" not in uninstall
     stop, remove = uninstall.split("Result := RunServiceCommand('uninstall');")
     assert "Result := RunServiceCommand('stop');" in stop
-    assert re.search(r"if not Result then\s+begin\s+SuppressibleMsgBox\('[^']*stop[^']*'.*\);\s+Exit;", stop)
-    failed = re.search(r"if not Result then\s+SuppressibleMsgBox\('((?:[^']|'')*)', mbError, MB_OK, IDOK\);", remove)
+    assert re.search(
+        r"if not Result then\s+begin\s+SuppressibleMsgBox\('[^']*stop[^']*'.*\);\s+Exit;", stop
+    )
+    failed = re.search(
+        r"if not Result then\s+SuppressibleMsgBox\('((?:[^']|'')*)', mbError, MB_OK, IDOK\);",
+        remove,
+    )
     assert failed is not None
     assert failed.group(1).replace("''", "'") == (
         "NeuroWatch could not remove its startup entries. Removing record from boot needs an"

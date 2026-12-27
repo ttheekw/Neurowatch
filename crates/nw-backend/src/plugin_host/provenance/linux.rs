@@ -357,19 +357,20 @@ mod tests {
         std::fs::canonicalize(&dir).unwrap()
     }
 
-    /// Copies `sleep` to `copy` and starts it.
+    /// Copies the shell to `copy` and starts it, waiting for input until it is
+    /// killed (or its `Child` dropped). Not `sleep`: where the coreutils are
+    /// one program (uutils), a copy under another name refuses to run.
     fn start_sleeping_copy(copy: &std::path::Path) -> std::process::Child {
-        let sleep = ["/usr/bin/sleep", "/bin/sleep"]
-            .into_iter()
-            .map(PathBuf::from)
-            .find(|path| path.exists())
-            .expect("a sleep program");
-        std::fs::copy(&sleep, copy).unwrap();
+        std::fs::copy("/bin/sh", copy).unwrap();
         // Another test thread may fork while the copy is still open for
         // writing ("text file busy"): try again for a moment.
         let mut tries = 0;
         loop {
-            match std::process::Command::new(copy).arg("30").spawn() {
+            let started = std::process::Command::new(copy)
+                .args(["-c", "read _"])
+                .stdin(std::process::Stdio::piped())
+                .spawn();
+            match started {
                 Ok(child) => break child,
                 Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) && tries < 50 => {
                     tries += 1;
@@ -380,7 +381,7 @@ mod tests {
         }
     }
 
-    /// Starts a copy of `sleep` from a private folder.
+    /// Starts a waiting program from a private folder.
     fn sleeping_copy() -> (std::process::Child, PathBuf, PathBuf) {
         let dir = private_dir();
         let copy = dir.join("nw-motion");
