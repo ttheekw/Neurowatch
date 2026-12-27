@@ -506,3 +506,19 @@ def test_the_switch_is_saved_for_smart_streams_only() -> None:
     stream.kind = "stitched"
     assert stream.to_json()["wall"] == {"shown": False}
     assert not CombinedStream.from_json({"kind": "smart"}).on_wall
+
+
+def test_every_camera_of_one_opened_large_is_as_smooth_as_in_a_small_wall(qtbot) -> None:
+    """More than 16 cameras are a crowded wall; SMARTV is watched, so not there."""
+    wall = _smart_wall(qtbot, 20, rows=5, cols=5)
+    limits = wall._preview_fps
+    assert limits.wall > limits.dense
+    assert {wall._reader_fps(c.id) for c in wall._cameras} == {float(limits.dense)}
+    _open(wall)
+    _scene(wall, "cam-1", cameras=[c.id for c in wall._cameras])
+    assert len(wall._scene_ids()) == 20
+    assert {wall._reader_fps(c.id) for c in wall._cameras} == {float(limits.wall)}
+    assert wall._render_timer.interval() == round(500 / limits.wall), "painted as often"
+    _close(wall)
+    wall.set_grid(5, 5)
+    assert {wall._reader_fps(c.id) for c in wall._cameras} == {float(limits.dense)}

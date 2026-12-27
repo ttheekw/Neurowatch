@@ -1467,8 +1467,9 @@ class VideoWallWidget(QWidget):
         if cam_id not in self._shown_ids:
             return float(self._preview_fps.hidden)
         target = self._target_ui_fps(self._shown_count, single_view=self._single_view)
-        if self._scene_shown and self._scene is not None and cam_id in self._scene.forward:
-            # Large among many small ones: as smooth as in a small wall.
+        if self._scene_shown and self._scene is not None and cam_id in self._scene.cameras:
+            # SMARTV is what is being watched: however many cameras it has,
+            # they are as smooth as in a small wall.
             return max(target, self._target_ui_fps(1))
         return target
 

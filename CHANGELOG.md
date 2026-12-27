@@ -22,6 +22,8 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   camera there. Moving a page takes its SMARTV along. Each window can have one
   open large. It is back in its window after a restart, and closing the window
   returns it to the main window.
+- **SMARTV open large is smooth with more than 16 cameras.** All its cameras now
+  use the frame rate for up to 16 tiles, not only the enlarged ones.
 - **Fixed: a camera shown in two windows no longer slows down in one of them.** The
   window that asked last used to set the frame rate for both.
 - **Fixed: the grid you pick is kept when one tile is open large.** Picking a
