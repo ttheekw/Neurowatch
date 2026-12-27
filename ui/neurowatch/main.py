@@ -1530,6 +1530,9 @@ class MainWindow(QMainWindow):
 
     def _on_grid_changed(self, rows: int, cols: int) -> None:
         rows, cols = square_grid(rows, cols)
+        # A tile shown large closes first (as in the extra windows): closing it
+        # later would put the old grid back over the one picked.
+        self._exit_solo()
         self._toolbar.set_grid(rows, cols)
         self._wall.set_grid(rows, cols)
         self._config.setdefault("wall", {})

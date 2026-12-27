@@ -1117,7 +1117,9 @@ class VideoWallWidget(QWidget):
     # ------------------------------------------------------------------
 
     def _new_cell(self, index: int) -> CellWidget:
-        cell = CellWidget()
+        # Ours from the start: one without a parent becomes a window of its own
+        # when it is shown before (or without) being put in the grid.
+        cell = CellWidget(self)
         cell.set_info_shown(self._tile_info_shown)
         cell.gpu_failed.connect(self._disable_gpu)
         cell.expand_requested.connect(self.cell_expand_requested)
@@ -1168,9 +1170,7 @@ class VideoWallWidget(QWidget):
     def _match_cells(self, count: int) -> None:
         """A SMARTV laid out has a cell per camera, more than its 1x1 grid."""
         while len(self._cells) < count:
-            cell = self._new_cell(len(self._cells))
-            cell.setParent(self)
-            self._cells.append(cell)
+            self._cells.append(self._new_cell(len(self._cells)))
         while len(self._cells) > count:
             self._drop_cell(self._cells.pop())
 

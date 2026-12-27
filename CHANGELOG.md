@@ -16,6 +16,9 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   through your alerts; then the cameras you added over your limit stop until you
   add a license. Their settings and recordings are kept, and the recordings stay
   viewable in Playback. Cameras you had before your first trial never stop.
+- **Fixed: the grid you pick is kept when one tile is open large.** Picking a
+  grid now closes the large view first. Before, closing it brought the old grid
+  back.
 - **Talk works with more cameras and doorbells.** Speakers that take AAC sound
   can now be talked to from the desktop and the portal. When a camera offers
   several sound formats, the best one is used automatically, and the Talk window
