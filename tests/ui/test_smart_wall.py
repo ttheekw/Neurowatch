@@ -271,7 +271,10 @@ def test_every_way_out_gives_the_grid_back(qtbot) -> None:
         _scene(wall, "cam-1")
         leave(wall)
         assert not wall.solo and wall.smart_open is None and not wall._glide_timer.isActive()
-        assert len(wall._cells) == 9 and wall._cells[0].minimumSize().width() == 120
+        assert len(wall._cells) == 9
+        wall._grid.activate()
+        sizes = [cell.size() for cell in wall._cells]
+        assert max(s.width() for s in sizes) - min(s.width() for s in sizes) <= 1, sizes
         assert set(wall._quality_by_id.values()) == {"sub"}, wall._quality_by_id
         assert set(wall.desktop_demand()) == set(CAMS)
         assert all(wall._grid.indexOf(cell) >= 0 for cell in wall._cells)

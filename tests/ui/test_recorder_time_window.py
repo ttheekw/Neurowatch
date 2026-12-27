@@ -63,15 +63,15 @@ def window(monkeypatch, qtbot) -> Iterator[MainWindow]:
     QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
-def test_startup_reload_and_status_poll_follow_the_recorder_zone(window) -> None:
+def test_startup_reload_and_status_poll_follow_the_recorder_zone(window, qtbot) -> None:
     assert recorder_time.zone_name() == "Asia/Tokyo"
     note = window._playback_view._zone_note
     assert "Asia/Tokyo" in note.text()
 
     # Set from the portal or the command line: the config file changes.
     _FakeClient.effective = zone("America/New_York")
-    window._reload_config_after_change()
-    assert recorder_time.zone_name() == "America/New_York"
+    window._reload_config_after_change()  # in the background
+    qtbot.waitUntil(lambda: recorder_time.zone_name() == "America/New_York")
     assert "America/New_York" in note.text(), "repainted at once"
 
     # Or seen first in the status poll.

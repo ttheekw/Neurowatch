@@ -127,6 +127,37 @@ class _PageControls(QWidget):
             paging.addWidget(widget)
         layout.addWidget(self._paging)
         layout.addWidget(self._separator())
+        #: Labels, in full and for a narrow window.
+        self._labels: dict[QToolButton | QLabel, tuple[str, str]] = {
+            self.add_page: ("＋ Page", "＋"),
+            self.return_page: ("⤺ Return page", "⤺"),
+        }
+        self._short = False
+        self._full_width = 0
+
+    @property
+    def short(self) -> bool:
+        """Short labels are shown."""
+        return self._short
+
+    def fit(self, room: int) -> None:
+        """Short labels when the full ones need more than ``room``: squeezed
+        buttons lose their text, and a click meant for one hits its menu arrow."""
+        self._short = room < self._full_width
+        self._show_labels(self._short)
+
+    def _show_labels(self, short: bool) -> None:
+        for widget, labels in self._labels.items():
+            widget.setText(labels[short])
+
+    def _measure(self) -> None:
+        self._show_labels(False)
+        for part in (self._paging, self):
+            layout = part.layout()
+            if layout is not None:
+                layout.invalidate()
+        self._full_width = self.sizeHint().width()
+        self._show_labels(self._short)
 
     def _button(self, text: str, tip: str) -> QToolButton:
         button = QToolButton(self)
@@ -167,12 +198,13 @@ class _PageControls(QWidget):
             else "The main window has no page to spare: it keeps one"
         )
         self._paging.setVisible(count > 1)
-        self.indicator.setText(f"Page {page + 1} / {count}")
+        self._labels[self.indicator] = (f"Page {page + 1} / {count}", f"{page + 1} / {count}")
         self.indicator.setAccessibleName(f"Page {page + 1} of {count}")
         for button in (self.previous, self.next, self.cycle):
             button.setEnabled(not solo)
         self.cycle.setChecked(cycling)
-        self.cycle.setText(f"{'⏸' if cycling else '⏵'} {interval} s")
+        sign = "⏸" if cycling else "⏵"
+        self._labels[self.cycle] = (f"{sign} {interval} s", sign)
         if solo:
             tip = "Leave single view to change pages"
         elif cycling:
@@ -186,6 +218,7 @@ class _PageControls(QWidget):
         self.cycle.setAccessibleName("Pause page cycling" if cycling else "Cycle pages")
         for action in self.interval_menu.actions():
             action.setChecked(action.data() == interval)
+        self._measure()
 
 
 class DetachedWallWindow(QWidget):
@@ -702,7 +735,6 @@ class DetachedWallWindow(QWidget):
         pages = self.page_count
         title = f"NeuroWatch — Window {self.number} · {count} camera{'s' if count != 1 else ''}"
         self.setWindowTitle(title)
-        self._chrome.set_title(title)
         self._controls.set_state(
             page=self.page if pages else 0,
             count=max(1, pages),
@@ -712,6 +744,12 @@ class DetachedWallWindow(QWidget):
             solo=self._pre_solo is not None,
             grid=(self._rows, self._cols),
         )
+        self._fit_title_strip()
+
+    def _fit_title_strip(self) -> None:
+        title = self.windowTitle()
+        self._controls.fit(self._chrome.room_beside(title))
+        self._chrome.set_title(f"Window {self.number}" if self._controls.short else title)
 
     def _sync_frame(self) -> None:
         """Edge grips and the title strip follow the window state: no grips
@@ -806,6 +844,13 @@ class DetachedWallWindow(QWidget):
         self._cycling_changed()  # cycling pauses while one camera is shown
         return True
 
+    def open_full_screen(self, cam_id: str) -> None:
+        """The camera list's Open Full-Screen, for a camera shown here."""
+        if not self.show_single(cam_id):
+            return
+        self.present()
+        self.showFullScreen()
+
     def exit_single_view(self) -> None:
         """Back to this window's grid if one camera is shown alone."""
         self._exit_solo()
@@ -865,6 +910,8 @@ class DetachedWallWindow(QWidget):
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
+        self._layout.activate()  # the strip has its new width
+        self._fit_title_strip()
         self.layout_changed.emit()
 
     def showEvent(self, event: QShowEvent) -> None:

@@ -339,43 +339,105 @@ def test_a_seed_does_the_same_thing_every_time(play) -> None:
     assert len(set(first[2])) > 8, "a walk that hardly changes anything proves nothing"
 
 
-# -- found by walks, open until the wall is changed (2026-12-27) ----------------
+# -- found by walks (2026-12-27), said on their own -----------------------------
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="tiles are never smaller than 120x68")
 def test_a_large_grid_in_a_small_window(qtbot) -> None:
-    """Tiles lie over each other. Fixed: set ``TILES_NEED_ROOM`` to False."""
+    """Tiles used to lie over each other: none was smaller than 120x68."""
     wall = VideoWallWidget(viewer_client=None)
     qtbot.addWidget(wall)
     wall.set_grid(8, 8)
-    wall.resize(700, 420)
+    wall.resize(556, 284)  # the smallest extra window
     wall.show()
     wall._grid.activate()
-    first, second = wall._cells[0].geometry(), wall._cells[1].geometry()
-    assert not first.intersects(second)
+    tiles = [cell.geometry() for cell in wall._cells]
+    assert all(wall.rect().contains(tile) for tile in tiles)
+    assert not [1 for i, a in enumerate(tiles) for b in tiles[i + 1 :] if a.intersects(b)]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="its 2nd click hits what is under it")
-def test_a_double_click_closes_a_large_tile_and_opens_no_other(play, monkeypatch) -> None:
-    large: list[str | None] = []
-
-    def twice(walk: Walk, _steps: Sequence[str]) -> tuple[int, list[str], list[str]]:
-        wall = walk.win._wall
-        for _ in range(2):
-            cell = walk.cells(wall)[0]
-            walk.mouse("mouseDClick", cell, cell.rect().center())
-            large.append(wall.solo_camera_id)
+def _only(monkeypatch, does: Callable[[Walk], None]) -> None:
+    def instead(walk: Walk, _steps: Sequence[str]) -> tuple[int, list[str], list[str]]:
+        does(walk)
         return 0, [], []
 
-    monkeypatch.setattr(sys.modules[__name__], "run", twice)
+    monkeypatch.setattr(sys.modules[__name__], "run", instead)
+
+
+def test_a_double_click_closes_a_large_tile_and_opens_no_other(play, monkeypatch) -> None:
+    def does(walk: Walk) -> None:
+        wall = walk.win._wall
+        for name in ("cam-0", "cam-3"):  # and again: the next one opens as ever
+            cell = next(c for c in walk.cells(wall) if c.tile_id == name)
+            walk.mouse("mouseDClick", cell, cell.rect().center())
+            assert wall.solo_camera_id == name
+            large = walk.cells(wall)[0]
+            walk.mouse("mouseDClick", large, large.rect().center())
+            assert wall.solo_camera_id is None, "the tile underneath opened"
+
+    _only(monkeypatch, does)
     play([])
-    assert large[0] is not None
-    assert large[1] is None, f"{large[0]} was closed and {large[1]} opened"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="the main window opens without it")
+def test_its_second_click_adds_no_camera_either(play, monkeypatch) -> None:
+    """An empty place underneath: a click on one opens the Add Camera window."""
+    asked: list[object] = []
+
+    def does(walk: Walk) -> None:
+        wall = walk.win._wall
+        wall.cell_add_camera_requested.connect(lambda: asked.append("add"))
+        walk.win._on_grid_changed(4, 4)
+        walk.settle()
+        empty = next(c for c in wall._cells if c.isVisible() and c.tile_id is None)
+        at = empty.mapTo(wall, empty.rect().center())
+        walk.win._on_expand_cell("cam-0")
+        walk.settle()
+        walk.mouse("mouseDClick", walk.cells(wall)[0], walk.cells(wall)[0].mapFrom(wall, at))
+        assert wall.solo_camera_id is None and not asked
+        empty = next(c for c in wall._cells if c.isVisible() and c.tile_id is None)
+        walk.mouse("mouseClick", empty, empty.rect().center())
+        assert asked, "a click on an empty place still adds one"
+
+    _only(monkeypatch, does)
+    play([])
+
+
 def test_open_full_screen_of_a_camera_in_an_extra_window(play, monkeypatch) -> None:
-    """Fixed: set ``FULL_SCREEN_ONLY_FROM_ITS_WINDOW`` to False."""
-    monkeypatch.setattr(wall_walk, "FULL_SCREEN_ONLY_FROM_ITS_WINDOW", False)
-    _done, wrong, _states = play(["new_window:4606", "camera_list:4816"])
-    assert not wrong
+    def does(walk: Walk) -> None:
+        win = walk.win
+        win._on_grid_changed(2, 2)
+        window = win._open_detached_window(1)
+        assert window is not None
+        there, here = window.camera_ids[0], win._wall.placements()[0].cam_id
+        win._camera_panel.fullscreen_requested.emit(there)
+        walk.settle()
+        assert window.single_camera == there and window.isFullScreen()
+        assert not win._wall.solo and win._pre_solo_grid is None and not win.isFullScreen()
+        # And here, while another one is large.
+        other = win._wall.placements()[1].cam_id
+        win._on_expand_cell(other)
+        win._camera_panel.fullscreen_requested.emit(here)
+        assert win._wall.solo_camera_id == here and win.isFullScreen()
+        assert not walk.problems()
+
+    _only(monkeypatch, does)
+    play([])
+
+
+def test_a_narrow_extra_window_squeezes_no_button(play, monkeypatch) -> None:
+    def does(walk: Walk) -> None:
+        walk.win._on_grid_changed(2, 2)
+        window = walk.win._open_detached_window(1)
+        assert window is not None
+        window.set_grid(1, 1)  # more pages: every button shows
+        c = window._controls
+        for width in (560, 700, 860, 1100, 560):
+            window.resize(width, 400)
+            walk.settle()
+            for button in (c.grid, c.add_page, c.previous, c.next, c.cycle, c.return_page):
+                assert button.isVisible()
+                assert button.width() >= button.sizeHint().width(), (width, button.toolTip())
+        walk.press_button(c.cycle)
+        assert not window._cycling and not walk.menus_opened, "it opened its menu"
+
+    _only(monkeypatch, does)
+    play([])

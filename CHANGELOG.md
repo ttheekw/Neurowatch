@@ -19,6 +19,13 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 - **Fixed: the grid you pick is kept when one tile is open large.** Picking a
   grid now closes the large view first. Before, closing it brought the old grid
   back.
+- **Fixed: Open Full-Screen in the camera list, for a camera in an extra window.**
+  It opens there, large and full screen. Before, the main window went full screen
+  without it.
+- **Fixed: double-clicking a large tile only closes it.** Before, the second click
+  could open the camera underneath, or the Add Camera window.
+- **Fixed: tiles no longer overlap when a large grid is in a small window**, and the
+  buttons at the top of a narrow extra window stay readable and clickable.
 - **Talk works with more cameras and doorbells.** Speakers that take AAC sound
   can now be talked to from the desktop and the portal. When a camera offers
   several sound formats, the best one is used automatically, and the Talk window

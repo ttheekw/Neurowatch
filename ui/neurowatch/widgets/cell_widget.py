@@ -262,6 +262,9 @@ class CellWidget(QWidget):
         # Other windows this tile can go to: (key, label).
         self._move_targets: list[tuple[str, str]] = []
         self.setMinimumSize(120, 68)
+        #: Asked at a double-click: True when its first click already did all
+        #: (the wall closed the large tile this one lay under).
+        self.second_click: Callable[[], bool] = lambda: False
         self.setStyleSheet("background-color: #12121c;")
         self.setAcceptDrops(True)
         self.setMouseTracking(True)  # corner-grip hover
@@ -1141,6 +1144,9 @@ class CellWidget(QWidget):
         return super().event(event)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.second_click():
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton and self._press_plugin_button(
             event.position().toPoint()
         ):

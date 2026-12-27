@@ -497,6 +497,7 @@ def test_a_remaining_page_can_join_an_open_window(win) -> None:
 
 def test_a_window_with_two_pages_cycles_on_the_shared_page_clock(win, qtbot) -> None:
     window = _two_page_window(win)
+    window.resize(1000, 600)  # room for the labels in full
     controls = window._controls
     assert window.cycling and controls._paging.isVisible()
     assert controls.indicator.text() == "Page 2 / 2"
@@ -520,6 +521,8 @@ def test_every_window_changes_pages_together_at_one_interval(win, qtbot) -> None
     assert first is not None and second is not None
     assert win._move_page_to_window(2, first) and win._move_page_to_window(1, second)
     assert first.page == 1 and second.page == 1
+    for window in (first, second):
+        window.resize(1000, 600)  # room for the labels in full
 
     win._on_page_clock()
     qtbot.waitUntil(lambda: first.page == 0 and second.page == 0, timeout=2000)
@@ -542,6 +545,7 @@ def test_every_window_changes_pages_together_at_one_interval(win, qtbot) -> None
 
 def test_windows_follow_the_main_auto_scroll_interval_and_back(win) -> None:
     window = _two_page_window(win)
+    window.resize(1000, 600)  # room for the labels in full
     win._toolbar.set_auto_scroll(15)
     win._on_auto_scroll_changed(15)
     assert window._controls.cycle.text() == "⏸ 15 s"
@@ -572,6 +576,7 @@ def test_a_page_picked_by_hand_restarts_the_clock_for_everyone(win, qtbot) -> No
 
 def test_the_clock_stops_when_nothing_changes_pages(win) -> None:
     window = _two_page_window(win)
+    window.resize(1000, 600)  # room for the labels in full
     assert win._autoscroll_timer.isActive()
     window._controls.cycle.click()  # paused
     assert window._controls.cycle.text() == "⏵ 10 s"

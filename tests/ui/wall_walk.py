@@ -50,14 +50,6 @@ _NOT_PICKED = (
     "Talk",
     "Copy URL",
 )
-#: Known and open (2026-12-27): a tile is never smaller than 120x68, so in a
-#: window too small for its grid tiles lie over each other. Until that is fixed
-#: such a wall is not judged on it (``test_a_large_grid_in_a_small_window``).
-TILES_NEED_ROOM = True
-#: Known and open (2026-12-27): the camera list's Open Full-Screen, for a camera
-#: in an extra window, takes the main window full screen without it. Until that
-#: is fixed nobody here picks it (``test_open_full_screen_of_a_camera_in_...``).
-FULL_SCREEN_ONLY_FROM_ITS_WINDOW = True
 #: Extra windows at once, and cameras left when one is removed.
 _MOST_WINDOWS = 3
 _FEWEST_CAMERAS = 3
@@ -273,7 +265,7 @@ class Walk:
         if self.wall_on_screen(wall):
             area = wall.rect()
             outside = [c.tile_id for c in shown if not area.contains(c.geometry())]
-            if outside and (not TILES_NEED_ROOM or self._has_room(wall)):
+            if outside:
                 found.append(f"tiles reach outside the wall: {outside} in {area.size().toTuple()}")
             over = [
                 (one.tile_id, two.tile_id)
@@ -281,8 +273,6 @@ class Walk:
                 for two in shown[i + 1 :]
                 if one.geometry().intersects(two.geometry())
             ]
-            if TILES_NEED_ROOM and not self._has_room(wall):
-                over = []
             if over and wall.smart_open is None:
                 found.append(f"tiles lie over each other: {over[:3]} of {len(over)}")
         known = {cam.id for cam in wall._cameras}
@@ -293,10 +283,6 @@ class Walk:
         if extra:
             found.append(f"video is still read for {sorted(extra)}, not on this wall")
         return found
-
-    @staticmethod
-    def _has_room(wall: VideoWallWidget) -> bool:
-        return wall.width() >= wall._cols * 121 + 1 and wall.height() >= wall._rows * 69 + 1
 
     def _camera_problems(self) -> list[str]:
         win, found = self.win, []
@@ -586,10 +572,6 @@ def camera_list(walk: Walk, rng: random.Random) -> None:
             walk.drop(camera.id, rng.choice(cells))
         return
     menu = panel._build_context_menu(camera)
-    here = any(cam.id == camera.id for cam in walk.win._wall._cameras)
-    if FULL_SCREEN_ONLY_FROM_ITS_WINDOW and not here:
-        for entry in menu.actions():
-            entry.setEnabled(entry.text() != "Open Full-Screen")
     walk.pick_from(menu)
     menu.deleteLater()
 

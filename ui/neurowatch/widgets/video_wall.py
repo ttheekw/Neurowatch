@@ -84,7 +84,9 @@ _GLIDE_TICK_MS = 16
 # A tile's first GPU surface takes several ms: an opened SMARTV with more
 # cameras than the wall has tiles adds this many at a time, never all at once.
 _FILL_AT_ONCE = 2
-_CELL_MIN = (120, 68)
+#: A tile takes what its grid cell has: with a minimum of its own, a grid too
+#: large for the window lays tiles over each other.
+_CELL_MIN = (1, 1)
 #: How long a tile plays live without drawings waiting for its first analysed picture.
 _ANALYSED_WAIT_S = 6.0
 #: How long a tile waits for a plugin that is still starting (loading its model,
@@ -502,6 +504,7 @@ class VideoWallWidget(QWidget):
         self._glide_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._glide_timer.setInterval(_GLIDE_TICK_MS)
         self._glide_timer.timeout.connect(self._glide_on)
+        self._click_closed = False  # the last click on a tile closed the large one
         self._fill_timer = QTimer(self)
         self._fill_timer.setInterval(_GLIDE_TICK_MS)
         self._fill_timer.timeout.connect(self._fill_on)
@@ -1090,7 +1093,6 @@ class VideoWallWidget(QWidget):
         if shown:
             for i, cell in enumerate(self._cells):
                 self._grid.removeWidget(cell)
-                cell.setMinimumSize(1, 1)  # the smallest of many cameras
                 cell.setVisible(i < shown)
             self._slot_geometry = []
             self._arrange_scene(glide=False)
@@ -1101,7 +1103,6 @@ class VideoWallWidget(QWidget):
         for cell in self._cells:
             self._grid.removeWidget(cell)
         for i, cell in enumerate(self._cells):
-            cell.setMinimumSize(*_CELL_MIN)
             if i < len(slots):
                 row, col, row_span, col_span = slots[i]
                 self._grid.addWidget(cell, row, col, row_span, col_span)
@@ -1120,12 +1121,14 @@ class VideoWallWidget(QWidget):
         # Ours from the start: one without a parent becomes a window of its own
         # when it is shown before (or without) being put in the grid.
         cell = CellWidget(self)
+        cell.setMinimumSize(*_CELL_MIN)
+        cell.second_click = self._take_second_click
         cell.set_info_shown(self._tile_info_shown)
         cell.gpu_failed.connect(self._disable_gpu)
         cell.expand_requested.connect(self.cell_expand_requested)
-        cell.single_click_requested.connect(self.cell_single_click)
+        cell.single_click_requested.connect(self._on_cell_clicked)
         cell.smart_expand_requested.connect(self.smart_expand_requested)
-        cell.smart_clicked.connect(self.smart_clicked)
+        cell.smart_clicked.connect(self._on_smart_clicked)
         cell.smart_open_requested.connect(self.smart_open_requested)
         cell.add_camera_requested.connect(self.cell_add_camera_requested)
         cell.camera_drop_requested.connect(lambda cam_id, idx=index: self.drop_camera(cam_id, idx))
@@ -1905,6 +1908,22 @@ class VideoWallWidget(QWidget):
             event.accept()
             return
         super().keyPressEvent(event)
+
+    def _on_cell_clicked(self, cam_id: str) -> None:
+        large = self.solo
+        self.cell_single_click.emit(cam_id)
+        self._click_closed = large and not self.solo
+
+    def _on_smart_clicked(self, tile_id: str) -> None:
+        large = self.solo
+        self.smart_clicked.emit(tile_id)
+        self._click_closed = large and not self.solo
+
+    def _take_second_click(self) -> bool:
+        """Whether a double-click's second click is to do nothing: its first
+        closed the large tile, and this one hits whatever was underneath."""
+        closed, self._click_closed = self._click_closed, False
+        return closed
 
     def _fit_cells(self) -> None:
         """Size the grid so each cell is _CELL_ASPECT, centred in the wall.

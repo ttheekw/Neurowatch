@@ -691,7 +691,7 @@ class MainWindow(QMainWindow):
         self._camera_panel.edit_requested.connect(self._on_edit_camera)
         self._camera_panel.remove_requested.connect(self._on_remove_camera)
         self._camera_panel.find_requested.connect(self._on_find_camera)
-        self._camera_panel.fullscreen_requested.connect(self._on_expand_cell)
+        self._camera_panel.fullscreen_requested.connect(self._open_full_screen)
         self._camera_panel.picture_health_requested.connect(self._on_picture_health)
         self._wall.camera_status_changed.connect(self._camera_panel.set_camera_status)
         live_layout.addWidget(self._camera_panel)
@@ -2608,9 +2608,8 @@ class MainWindow(QMainWindow):
         if self._pre_solo_grid is not None:
             self._exit_solo()
             return
-        cam = next((c for c in self._cameras if c.id == cam_id), None)
-        if cam is None:
-            return
+        if not any(cam.id == cam_id for cam in self._main_wall_cameras()):
+            return  # gone, or in another window: this wall cannot show it alone
         self._pre_solo_grid = (self._wall._rows, self._wall._cols, self._wall.page)
         logger.debug("Entering solo mode for cam_id=%s", cam_id)
         # The wall's own tiles show it: no set_grid (it rebuilds them all).
@@ -2659,9 +2658,17 @@ class MainWindow(QMainWindow):
         (as the camera list's full screen does)."""
         if not any(cam.id == cam_id for cam in self._cameras):
             return
-        self._title_bar.show_tab("live")
-        if self._pre_solo_grid is not None:
-            self._exit_solo()
+        if self._holder_of(cam_id) is None:
+            self._title_bar.show_tab("live")
+        self._open_full_screen(cam_id)
+
+    def _open_full_screen(self, cam_id: str) -> None:
+        """This camera alone and full screen, in the window that shows it."""
+        window = self._holder_of(cam_id)
+        if window is not None:
+            window.open_full_screen(cam_id)
+            return
+        self._exit_solo()  # another one may be large
         self._on_expand_cell(cam_id)
 
     def _on_cell_single_click(self, cam_id: str) -> None:

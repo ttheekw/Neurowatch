@@ -239,6 +239,18 @@ class ChromeTitleBar(QWidget):
     def set_title(self, title: str) -> None:
         self._title.setText(title)
 
+    def room_beside(self, title: str) -> int:
+        """The width left for added controls with ``title`` shown in full."""
+        layout = self.layout()
+        if not isinstance(layout, QHBoxLayout):
+            return 0
+        margins = layout.contentsMargins()
+        buttons = self.findChildren(GlyphButton, options=Qt.FindChildOption.FindDirectChildrenOnly)
+        taken = sum(button.sizeHint().width() for button in buttons)
+        taken += self._title.fontMetrics().horizontalAdvance(title)
+        taken += margins.left() + margins.right() + layout.spacing() * (layout.count() - 1)
+        return self.width() - taken
+
     def add_controls(self, widget: QWidget) -> None:
         """Put ``widget`` between the title and the window buttons."""
         layout = self.layout()
