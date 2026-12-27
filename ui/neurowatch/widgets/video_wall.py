@@ -319,6 +319,7 @@ class VideoWallWidget(QWidget):
     smart_expand_requested = Signal(str)
     smart_clicked = Signal(str)
     smart_open_requested = Signal(str)
+    smart_play_requested = Signal(str, bool)
     cell_add_camera_requested = Signal()
     camera_status_changed = Signal(str, str)  # cam_id, status
     # A drag, drop or resize changed the wall layout: (placements:
@@ -672,14 +673,21 @@ class VideoWallWidget(QWidget):
 
     def set_smart_tiles(self, tiles: Iterable[SmartTile]) -> bool:
         """The smart streams this wall shows beside its cameras; whether that
-        changed anything (not while a tile is dragged: ask again)."""
+        changed anything. While a tile is dragged only whether one plays is
+        taken: ask again for the rest."""
         smart = {tile.tile_id: tile for tile in tiles}
-        if smart == self._smart or self._layout_drag is not None:
+        if smart == self._smart:
             return False
-        before, still = self._smart, {i: replace(t, playing=False) for i, t in smart.items()}
-        if still == {i: replace(t, playing=False) for i, t in before.items()}:
+        before = self._smart
+
+        def laid_out(tiles: dict[str, SmartTile]) -> dict[str, SmartTile]:
+            return {i: replace(t, playing=False, play=False, cameras=0) for i, t in tiles.items()}
+
+        if laid_out(smart) == laid_out(before):
             self._smart = smart
             self._smart_played([i for i, tile in smart.items() if tile != before[i]])
+            return False
+        if self._layout_drag is not None:
             return False
         self._take_smart(smart)
         self._update_placements()
@@ -755,8 +763,12 @@ class VideoWallWidget(QWidget):
                 reader = self._smart_readers.pop(tile_id, None)
                 if reader is not None:
                     reader.stop()
-                for kept in (self._smart_frames, self._smart_pending, self._smart_frame_at):
-                    kept.pop(tile_id, None)
+                self._smart_pending.pop(tile_id, None)
+                if not tile.play:
+                    # One played here is only off its page: that picture is
+                    # shown again until the next one comes.
+                    self._smart_frames.pop(tile_id, None)
+                    self._smart_frame_at.pop(tile_id, None)
             if tile_id == self._solo_smart_id and self._smart_live and not tile.playing:
                 # Its last picture stays until the cameras' tiles have theirs.
                 self._smart_live = False
@@ -905,16 +917,23 @@ class VideoWallWidget(QWidget):
             cell.set_refreshing(age > _FRESH_FRAME_S)
 
     def _run_smart_readers(self, fps: float) -> None:
-        """One reader each; those of other pages wait at the hidden rate."""
+        """One reader each, as smooth as in a small wall however many tiles
+        there are: the picture is made at its own rate anyway. None for other
+        pages: the recorder hands over only what is on screen."""
+        fps = max(fps, self._target_ui_fps(1))
+        for tile_id in [i for i in self._smart_readers if i not in self._cell_by_smart]:
+            self._smart_readers.pop(tile_id).stop()
+            self._smart_pending.pop(tile_id, None)
         for tile_id, tile in self._smart.items():
-            if not tile.playing:
+            if not tile.playing or tile_id not in self._cell_by_smart:
                 continue  # there is no picture to read
-            rate = fps if tile_id in self._cell_by_smart else float(self._preview_fps.hidden)
             reader = self._smart_readers.get(tile_id)
             if reader is not None:
-                reader.set_max_emit_fps(rate)
+                reader.set_max_emit_fps(fps)
                 continue
-            reader = FrameReaderThread(tile.key, max_emit_fps=rate)
+            if tile_id in self._smart_frames:
+                self._smart_frame_at[tile_id] = time.monotonic()  # none is late yet
+            reader = FrameReaderThread(tile.key, max_emit_fps=fps)
             if hasattr(reader, "set_accept_nv12"):
                 reader.set_accept_nv12(self._gpu_enabled)
             reader.frame_ready.connect(self._on_smart_frame)
@@ -1151,6 +1170,7 @@ class VideoWallWidget(QWidget):
         cell.smart_expand_requested.connect(self.smart_expand_requested)
         cell.smart_clicked.connect(self._on_smart_clicked)
         cell.smart_open_requested.connect(self.smart_open_requested)
+        cell.smart_play_requested.connect(self.smart_play_requested)
         cell.add_camera_requested.connect(self.cell_add_camera_requested)
         cell.camera_drop_requested.connect(lambda cam_id, idx=index: self.drop_camera(cam_id, idx))
         cell.edit_requested.connect(self.cell_edit_requested)
@@ -1480,6 +1500,8 @@ class VideoWallWidget(QWidget):
         """Every running reader, and the paint tick, at the rate it needs now."""
         target = self._target_ui_fps(self._shown_count, single_view=self._single_view)
         fastest = max([target, *(self._reader_fps(i) for i in self._scene_ids())])
+        if any(tile.playing and i in self._cell_by_smart for i, tile in self._smart.items()):
+            fastest = max(fastest, self._target_ui_fps(1))
         self._render_timer.setInterval(max(8, round(500.0 / fastest)))
         for cam_id, reader in self._readers.items():
             reader.set_max_emit_fps(self._reader_fps(cam_id))

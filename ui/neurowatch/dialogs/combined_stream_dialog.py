@@ -348,8 +348,8 @@ class CombinedStreamDialog(QDialog):
         part.addWidget(self.on_wall)
         wall_hint = _hint()
         wall_hint.setText(
-            "A tile marked SMARTV on the main window's video wall, to move and size like the "
-            "others. Uses more CPU while it is on screen."
+            "A tile marked SMARTV on the video wall, to move and size like the others. "
+            "Right-click it and choose Play to watch it there; until then it uses no CPU."
         )
         part.addWidget(wall_hint)
         column.addWidget(self.enlarged_part)

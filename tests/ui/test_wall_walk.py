@@ -104,6 +104,8 @@ class Recorder:
         self.wrong: list[str] = []
         #: Every SMARTV; those switched on are on the wall.
         self.smarts = {i: SmartTile(i, f"Shop {i}", f"smart-{i}") for i in ("s1", "s2")}
+        #: Those somebody plays over restreaming or on the web.
+        self.elsewhere: set[str] = set()
         self.on = {"s1"}
         self.away = False  # it does not answer about them
         self.forward: tuple[str, ...] = ()
@@ -170,6 +172,15 @@ class Recorder:
         for stream_id, place in win._smart_watch._places.items():
             self.smarts[stream_id] = replace(self.smarts[stream_id], position=tuple(place))
         win._smart_watch._places = {}
+        for stream_id, on in win._smart_watch._plays.items():
+            self.smarts[stream_id] = replace(self.smarts[stream_id], play=on)
+        win._smart_watch._plays = {}
+        # One has a picture while somebody else plays it, and one played in its
+        # tile while a window shows it.
+        shown = {i for ids, _open in win._smart_watch._views.values() for i in ids}
+        for stream_id, tile in self.smarts.items():
+            playing = stream_id in self.elsewhere or (tile.play and stream_id in shown)
+            self.smarts[stream_id] = replace(tile, playing=playing)
         if not self.away:
             self._tell_smart(win)
         for _ in range(2):  # the second one is not the first of its tile
@@ -258,7 +269,7 @@ class Recorder:
         if kind in (0, 1):
             self.on ^= {which}
         elif kind == 2:
-            self.smarts[which] = replace(self.smarts[which], playing=not self.smarts[which].playing)
+            self.elsewhere ^= {which}
         elif kind == 3:
             self.away = not self.away
         else:

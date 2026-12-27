@@ -19,15 +19,19 @@ SMART_PREFIX = "smart:"
 
 @dataclass(frozen=True)
 class SmartTile:
-    """``key``: the frame ring with its picture while it is ``playing``, made
-    by the recorder for a player. ``position``: its (page, row, col, row span,
-    col span); None: the first free place."""
+    """``key``: the frame ring with its picture while it is ``playing``: made
+    by the recorder for a player, for the web, or for this tile when the user
+    plays it here (``play``, kept by the recorder). ``position``: its (page,
+    row, col, row span, col span); None: the first free place. ``cameras``: how
+    many it shows."""
 
     stream_id: str
     name: str
     key: str
     position: tuple[int, int, int, int, int] | None = None
     playing: bool = False
+    play: bool = False
+    cameras: int = 0
 
     @property
     def tile_id(self) -> str:
@@ -86,7 +90,9 @@ def smart_tiles(reply: object) -> list[SmartTile]:
     for entry in raw if isinstance(raw, list) else []:
         if not isinstance(entry, dict):
             continue
-        stream_id, name, key = (entry.get(part) for part in ("id", "name", "key"))
+        stream_id, name, key, cameras = (
+            entry.get(part) for part in ("id", "name", "key", "cameras")
+        )
         if not (isinstance(stream_id, str) and stream_id and isinstance(key, str) and key):
             continue
         tiles.append(
@@ -96,6 +102,8 @@ def smart_tiles(reply: object) -> list[SmartTile]:
                 key,
                 _position(entry.get("position")),
                 entry.get("playing") is True,
+                entry.get("play") is True,
+                cameras if isinstance(cameras, int) else 0,
             )
         )
     return tiles

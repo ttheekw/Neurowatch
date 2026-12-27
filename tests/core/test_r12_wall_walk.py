@@ -4,7 +4,8 @@ Four cameras with a main and a small stream, each in a colour of its own, and a
 SMARTV. For over two minutes the window gets seeded random use (grids, pages,
 extra windows, full screen, layouts, the app closed and opened: the actions of
 ``tests/ui/wall_walk.py``). Pass when after every step the wall is whole and
-each camera on screen shows new pictures of its own, and meanwhile no recording
+each camera on screen shows new pictures of its own, as does the SMARTV while it
+is played in its tile, and meanwhile no recording
 has a gap over 2 s and every file plays.
 
     NW_WALK_SEEDS=7 uv run pytest tests/core/test_r12_wall_walk.py
@@ -56,7 +57,7 @@ def test_r12_random_use_of_the_wall_costs_no_picture_and_no_recording(
         entry = camera_entry(name, f"Camera {number}", main.url)
         entry["sub_url"] = sub.url
         entries.append(entry)
-    smart = {"id": "shop", "name": "Shop", "kind": "smart", "path": "shop"}
+    smart = {"id": f"shop-{os.getpid()}", "name": "Shop", "kind": "smart", "path": "shop"}
     smart["wall"] = {"shown": True}
     box.write_config(entries, extra={"restream": {"streams": [smart]}})
     backend = box.start()
@@ -83,12 +84,14 @@ def test_r12_random_use_of_the_wall_costs_no_picture_and_no_recording(
     record_property("steps", len(walk["steps"]))
     record_property("pictures_checked", walk["pictures"])
     record_property("slowest_new_picture_s", walk["slowest_s"])
+    record_property("slowest_after", walk["slowest_what"])
     record_property("smart_in_a_window", walk["smart_in_a_window"])
+    record_property("smart_played", walk["smart_played"])
     record_property("menus_opened", sorted(set(walk["menus_opened"])))
     assert not walk["problems"], (
         "\n".join(walk["problems"]) + "\n\nafter these steps:\n" + ",".join(walk["steps"])
     )
-    assert walk["smart_in_a_window"] >= 1
+    assert walk["smart_in_a_window"] >= 1 and walk["smart_played"] >= 1
     assert len(walk["steps"]) >= FEWEST_STEPS and walk["pictures"] > FEWEST_STEPS
 
     # Recording never noticed.

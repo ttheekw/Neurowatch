@@ -251,6 +251,8 @@ struct Compositor {
     slate: Slate,
     director: Director,
     started: Instant,
+    /// The next picture is the first of another size: tiles do not glide.
+    resized: bool,
     /// What it takes its pictures from, for Diagnostics, and when last told.
     uses: UsesSlot,
     told: Option<Instant>,
@@ -284,7 +286,30 @@ impl Compositor {
             slate: Slate::default(),
             director: Director::default(),
             started: Instant::now(),
+            resized: false,
         }
+    }
+
+    /// The same drawing going on for others, by `settings` of theirs and in
+    /// `geometry`: its cameras' decoders and pictures stay, so nobody sees
+    /// the change.
+    fn carry(mut self, settings: Settings, geometry: Geometry) -> Self {
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.settings = lock(&settings).clone();
+        }
+        self.settings = settings;
+        self.snapshot_at = None;
+        if geometry != self.geometry {
+            if (geometry.width, geometry.height) != (self.geometry.width, self.geometry.height) {
+                self.canvas = Canvas::new(geometry.width, geometry.height);
+            }
+            self.geometry = geometry;
+            self.resized = true;
+            for tile in &mut self.tiles {
+                tile.resize(geometry.fps);
+            }
+        }
+        self
     }
 
     fn accept(&mut self, snapshot: Snapshot, now: Instant) {
@@ -411,7 +436,7 @@ impl Compositor {
             .snapshot
             .as_ref()
             .map_or_else(Default::default, |snapshot| snapshot.settings.enlarged);
-        let grow = !self.tiles.is_empty();
+        let grow = !self.tiles.is_empty() && !std::mem::take(&mut self.resized);
         self.reconcile(&cameras, now);
         self.tell_uses(now);
         if self.tiles.is_empty() {
@@ -630,8 +655,9 @@ impl ViewThread {
         let _running = Counted::new(&self.counters, |c| &c.views);
         let view = self.name.as_str();
         tracing::info!(view, "Restreaming composite view started");
+        let feed = self.wall.feed(&self.id);
         let ended = self.compose_until_done();
-        self.wall.ended(&self.id);
+        drop(feed);
         *lock(&self.encoder) = None;
         match ended {
             Ended::Unwanted => {
@@ -672,17 +698,28 @@ impl ViewThread {
         let geometry = first.as_ref().map_or_else(Geometry::default, |snapshot| {
             Geometry::of(&snapshot.settings)
         });
-        let mut compositor = Compositor::new(
-            (self.kind, self.name.clone()),
-            Arc::clone(&self.inputs),
-            Arc::clone(&self.settings),
-            Arc::clone(&self.activity),
-            Arc::clone(&self.counters),
-            geometry,
-        );
+        // Drawn already for a browser or the video wall: that one goes on.
+        let of = (self.kind, self.name.as_str());
+        let mut compositor = match self.web.take_over(&self.id, of) {
+            Some(drawing) => drawing.carry(Arc::clone(&self.settings), geometry),
+            None => Compositor::new(
+                (self.kind, self.name.clone()),
+                Arc::clone(&self.inputs),
+                Arc::clone(&self.settings),
+                Arc::clone(&self.activity),
+                Arc::clone(&self.counters),
+                geometry,
+            ),
+        };
         if let Some(first) = first {
             compositor.accept(first, Instant::now());
         }
+        let ended = self.compose(&mut compositor, geometry);
+        self.web.hand_back(&self.id, compositor);
+        ended
+    }
+
+    fn compose(&self, compositor: &mut Compositor, geometry: Geometry) -> Ended {
         let interval = geometry.frame();
         let mut running: Option<(EncoderPipeline, Counted)> = None;
         let mut output: Option<Output> = None;

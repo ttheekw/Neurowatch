@@ -276,6 +276,8 @@ class CombinedRow(QFrame):
         summary = [status.summary] if status.summary else []
         if self.url:
             summary.append(clients_text(status.clients))
+        if status.on_wall:
+            summary.append("playing on the video wall")
         self.summary_label.setText(" · ".join(summary))
         self.summary_label.setVisible(bool(summary))
         self.url_edit.setEnabled(status.state not in ("off", "error"))

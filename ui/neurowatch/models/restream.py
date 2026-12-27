@@ -555,6 +555,8 @@ class StreamStatus:
     encoder: str | None = None
     #: What encodes it for the web while somebody watches it there.
     web_encoder: str | None = None
+    #: It is played in its tile on a video wall (SMARTV only).
+    on_wall: bool = False
     #: A combined stream's id, kind (:data:`VIEW_KEYS`) and state (``off``,
     #: ``loading``, ``ready``, ``starting``, ``running``, ``error``).
     id: str = ""
@@ -631,6 +633,7 @@ class RestreamStatus:
                     clients=_int(stream.get("clients"), 0, 1 << 31, 0),
                     encoder=encoder if isinstance(encoder, str) and encoder else None,
                     web_encoder=web_encoder,
+                    on_wall=stream.get("on_wall") is True,
                     id=stream_id,
                     view=_str(stream.get("view")),
                     state=_str(stream.get("state")),
@@ -658,7 +661,9 @@ class RestreamStatus:
     @property
     def running_views(self) -> tuple[StreamStatus, ...]:
         """The combined streams being made now."""
-        return tuple(s for s in self.views if s.encoder or s.web_encoder or s.clients > 0)
+        return tuple(
+            s for s in self.views if s.encoder or s.web_encoder or s.on_wall or s.clients > 0
+        )
 
     def camera_players(self, camera_id: str, stream: str) -> int:
         """Players of a camera's own address; ``stream``: ``main``, ``sub`` or

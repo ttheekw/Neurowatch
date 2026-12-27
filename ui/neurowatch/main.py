@@ -667,6 +667,7 @@ class MainWindow(QMainWindow):
         self._wall.smart_expand_requested.connect(self._on_expand_smart)
         self._wall.smart_clicked.connect(self._on_cell_single_click)
         self._wall.smart_open_requested.connect(self._open_smart_page)
+        self._wall.smart_play_requested.connect(self._play_smart)
         self._wall.cell_add_camera_requested.connect(self._on_add_camera)
         self._wall.layout_edit_requested.connect(self._on_wall_layout_edit)
         self._wall.camera_arrival_requested.connect(
@@ -2118,6 +2119,7 @@ class MainWindow(QMainWindow):
         )
         window.wall.cell_move_requested.connect(self._on_cell_move_requested)
         window.wall.smart_open_requested.connect(self._open_smart_page)
+        window.wall.smart_play_requested.connect(self._play_smart)
         self._layouts_menu.install_shortcuts(window)
         self._detached.append(window)
         self._sync_move_targets()
@@ -2696,6 +2698,15 @@ class MainWindow(QMainWindow):
         self._title_bar.select_tab("smart")
         if not self.isActiveWindow():
             self.bring_to_front()  # asked for from an extra window
+
+    def _play_smart(self, tile_id: str, on: bool) -> None:
+        """Play or Stop in a SMARTV's tile menu, in any window."""
+        tile = self._smart_tiles.get(tile_id)
+        if tile is None or not may("operator"):
+            return
+        self._smart_watch.play(tile.stream_id, on)
+        tiles = {**self._smart_tiles, tile_id: replace(tile, play=on)}
+        self._on_smart_tiles(list(tiles.values()), self._smart_watch.generation)
 
     def _keep_smart_places(self, places: dict[str, tuple]) -> None:
         """Their places in this window's wall, by stream id."""

@@ -110,7 +110,7 @@ def test_a_smart_tile_says_what_it_is(qtbot) -> None:
     assert "SMARTV" in cell.toolTip()
     menu = cell._build_smart_menu(TILE)
     texts = [action.text() for action in menu.actions() if not action.isSeparator()]
-    assert texts[0] == "SMARTV…"
+    assert texts[:2] == ["Play", "SMARTV…"]
     for camera_only in ("Edit", "Remove", "PTZ", "Stream", "Bookmark", "Snapshot", "Record"):
         assert not any(text.startswith(camera_only) for text in texts), texts
     menu.deleteLater()
@@ -213,6 +213,57 @@ def test_a_stream_nobody_plays_shows_its_card_and_reads_no_picture(qtbot) -> Non
     assert not cell.shows_card and _cell(wall) is cell
     wall.set_smart_tiles([SHOP])
     assert cell.shows_card and not wall._smart_readers and not wall._smart_frames
+
+
+def _menu(cell) -> dict[str, Any]:
+    menu = cell._build_smart_menu(TILE)
+    return {action.text(): action for action in menu.actions() if action.text()}
+
+
+def test_play_and_stop_are_in_the_tiles_menu(qtbot, monkeypatch) -> None:
+    wall = _smart_wall(qtbot)
+    asked: list[tuple[str, bool]] = []
+    wall.smart_play_requested.connect(lambda *what: asked.append(what))
+    cell = _cell(wall)
+    assert "Play" in cell.toolTip()
+    _menu(cell)["Play"].trigger()
+    wall.set_smart_tiles([replace(SHOP, play=True, playing=True)])
+    assert "Play" not in _menu(cell) and _cell(wall) is cell, "the wall is not built again"
+    _menu(cell)["Stop"].trigger()
+    assert asked == [(TILE, True), (TILE, False)]
+    wall.set_smart_tiles([replace(SHOP, cameras=36)])
+    assert any("36 cameras" in text and "CPU" in text for text in _menu(cell))
+    monkeypatch.setattr("neurowatch.ipc.auth.may", lambda role: role == "viewer")
+    assert not any(text.startswith(("Play", "Stop")) for text in _menu(cell))
+    assert "choose Play" not in _refreshed(cell)
+
+
+def _refreshed(cell) -> str:
+    cell._refresh_tooltip()
+    return cell.toolTip()
+
+
+def test_a_played_tile_comes_back_with_its_page_on_its_last_picture(qtbot) -> None:
+    tile = SmartTile("s1", "Shop", "smart_s1", (1, 0, 0, 1, 1), playing=True, play=True)
+    wall = _smart_wall(qtbot, 4, tile, rows=2, cols=2)
+    wall.set_page(1)
+    _picture(wall)
+    assert not _cell(wall).shows_card
+    wall.set_page(0)
+    assert wall.smart_demand() == [], "nothing is made for a page nobody sees"
+    wall.set_smart_tiles([replace(tile, playing=False)])
+    assert not wall._smart_readers
+    wall._smart_frame_at[TILE] -= 60
+    wall.set_page(1)
+    cell = _cell(wall)
+    assert not cell.shows_card, "no logo in between"
+    wall.set_smart_tiles([tile])
+    wall.check_smart()
+    assert not cell.shows_card and cell._status == CellStatus.STREAMING
+    assert set(wall._smart_readers) == {TILE}
+    # Stop: the logo again, at once.
+    wall.set_smart_tiles([replace(tile, playing=False, play=False)])
+    assert cell.shows_card and not wall._smart_frames and not wall._smart_readers
 
 
 def test_opened_it_is_made_of_the_cameras_own_tiles(qtbot) -> None:
@@ -410,6 +461,20 @@ def test_no_camera_request_ever_carries_a_smart_stream(win, qtbot, monkeypatch) 
     assert not any(is_smart(camera.id) for camera in win._cameras)
 
 
+def test_play_reaches_the_recorder_and_the_tile_at_once(win, monkeypatch) -> None:  # noqa: F811
+    asked: list[tuple[str, bool]] = []
+    monkeypatch.setattr(win._smart_watch, "play", lambda *what: asked.append(what))
+    _load(win, 4)
+    _show(win)
+    win._wall.smart_play_requested.emit(TILE, True)
+    assert asked == [("s1", True)] and win._smart_tiles[TILE].play
+    assert _cell(win._wall).smart.play
+    win._wall.smart_play_requested.emit("smart:gone", True)
+    monkeypatch.setattr("neurowatch.main.may", lambda role: role == "viewer")
+    win._wall.smart_play_requested.emit(TILE, False)
+    assert asked == [("s1", True)]
+
+
 def test_a_saved_layout_comes_back_and_the_smart_tile_gives_way(win) -> None:  # noqa: F811
     _load(win, 4)
     wall = win._wall
@@ -469,6 +534,18 @@ def test_the_worker_asks_renews_places_and_lets_go(qtbot, watch, monkeypatch) ->
     assert recorder.calls[-1] == ("restream.watch", {"client_id": "ui-1", "ids": [], "ttl_ms": 0})
 
 
+def test_the_worker_says_play_before_it_asks_again(qtbot, watch) -> None:
+    worker, recorder = watch
+    worker.set_shown(["s1"])
+    before = worker.generation
+    worker.play("s1", True)
+    assert worker.generation > before, "an answer from before Play does not undo it"
+    worker.start()
+    qtbot.waitUntil(lambda: len(recorder.calls) >= 2)
+    assert recorder.calls[0] == ("restream.play_tile", {"id": "s1", "play": True})
+    assert recorder.calls[1][0] == "restream.watch"
+
+
 def test_a_recorder_that_is_away_costs_nothing(qtbot, watch) -> None:
     worker, recorder = watch
 
@@ -522,3 +599,31 @@ def test_every_camera_of_one_opened_large_is_as_smooth_as_in_a_small_wall(qtbot)
     _close(wall)
     wall.set_grid(5, 5)
     assert {wall._reader_fps(c.id) for c in wall._cameras} == {float(limits.dense)}
+
+
+def test_a_playing_tile_keeps_its_rate_on_a_crowded_wall(qtbot) -> None:
+    wall = _smart_wall(qtbot, 24, rows=5, cols=5)
+    small, dense = wall._target_ui_fps(1), wall._reader_fps("cam-0")
+    assert dense < small
+    before = wall._render_timer.interval()
+    wall.set_smart_tiles([PLAYED])
+    asked: dict[str, float | None] = {}
+    for key, reader in ((TILE, wall._smart_readers[TILE]), ("cam-0", wall._readers["cam-0"])):
+        reader.set_max_emit_fps = lambda fps, key=key: asked.update({key: fps})
+    wall._retune()
+    assert asked == {TILE: small, "cam-0": dense}, "the cameras stay as they were"
+    assert wall._render_timer.interval() < before, "it is painted as often"
+    wall.set_smart_tiles([SHOP])
+    assert wall._render_timer.interval() == before, "and that ends with it"
+
+
+def test_one_that_begins_to_play_while_a_tile_is_dragged_shows_it(qtbot) -> None:
+    wall = _smart_wall(qtbot)
+    wall._begin_layout_drag("move", TILE, _cell(wall), wall.mapToGlobal(QPoint(5, 5)))
+    assert wall.layout_drag_active
+    wall.set_smart_tiles([PLAYED])
+    assert wall.layout_drag_active and set(wall._smart_readers) == {TILE}
+    assert not wall.set_smart_tiles([]), "the tiles themselves stay until it is dropped"
+    assert _cell(wall).smart is not None
+    wall._end_layout_drag()
+    assert wall.set_smart_tiles([])

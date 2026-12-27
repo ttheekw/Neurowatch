@@ -1,6 +1,7 @@
 """The smart streams on the video wall: which there are, and which to draw.
 
-A stream being made for a player is shown as it is. One opened large that is
+A stream being made anyway, or that the user plays in its tile, is shown as it
+is. One opened large that is
 not is laid out by the app from its own camera tiles; the recorder says which
 cameras are forward. It is asked while a desktop shows them (``restream.watch``),
 as the view lease does for cameras (``view_lease.py``), but apart from it: a
@@ -70,6 +71,7 @@ class SmartWatchWorker(Worker):
         #: recorder keeps one large one per client, so each window is its own.
         self._views: dict[str, _View] = {_MAIN: ((), None)}
         self._places: dict[str, tuple[int, ...]] = {}
+        self._plays: dict[str, bool] = {}
         self._generation = 0
         self._wake = threading.Event()
         #: The worker's own: when each window was last asked for.
@@ -77,8 +79,8 @@ class SmartWatchWorker(Worker):
 
     @property
     def generation(self) -> int:
-        """Changes with every :meth:`place`: tiles of an earlier one say where
-        they were before."""
+        """Changes with every :meth:`place` and :meth:`play`: tiles of an
+        earlier one say how they were before."""
         with self._lock:
             return self._generation
 
@@ -117,6 +119,13 @@ class SmartWatchWorker(Worker):
             self._generation += 1
         self._wake.set()
 
+    def play(self, stream_id: str, on: bool) -> None:
+        """Play this one in its tile from now on, or stop."""
+        with self._lock:
+            self._plays[stream_id] = on
+            self._generation += 1
+        self._wake.set()
+
     def refresh(self) -> None:
         """Smart streams were changed: read them now."""
         self._wake.set()
@@ -146,6 +155,7 @@ class SmartWatchWorker(Worker):
         until the next is."""
         with self._lock:
             places, self._places = self._places, {}
+            plays, self._plays = self._plays, {}
             generation, views = self._generation, dict(self._views)
         if places:
             tiles = [
@@ -153,6 +163,8 @@ class SmartWatchWorker(Worker):
                 for stream_id, place in places.items()
             ]
             self._call("restream.place_tiles", {"tiles": tiles})
+        for stream_id, on in plays.items():
+            self._call("restream.play_tile", {"id": stream_id, "play": on})
         for key in self._asked.keys() - views.keys():
             self._let_go(key)  # closed, or none on screen there any more
         wait = IDLE_INTERVAL_S

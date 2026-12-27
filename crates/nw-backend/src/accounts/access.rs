@@ -99,6 +99,7 @@ pub fn required_role(method: &str) -> Role {
         "recording.stop",
         "camera.set_positions",
         "restream.place_tiles",
+        "restream.play_tile",
         "picture_health.check_now",
     ];
     if VIEWER.contains(&method) || method.starts_with("playback.") || method.starts_with("viewer.")
@@ -163,7 +164,7 @@ pub fn check_cameras(session: &Session, method: &str, params: &mut Value) -> Res
         return Err(format!("you may not use camera '{denied}'"));
     }
     // A smart stream may show any camera: none for a camera-limited user.
-    if method == "restream.place_tiles" {
+    if matches!(method, "restream.place_tiles" | "restream.play_tile") {
         return Err("you may not use smart streams".into());
     }
     if method == "restream.watch" {
@@ -956,6 +957,8 @@ mod tests {
     fn smart_streams_on_the_wall_are_not_for_camera_limited_users() {
         assert_eq!(required_role("restream.watch"), Role::Viewer);
         assert_eq!(required_role("restream.place_tiles"), Role::Operator);
+        assert_eq!(required_role("restream.play_tile"), Role::Operator);
+        assert!(check_cameras(&limited(), "restream.play_tile", &mut json!({"id": "s1"})).is_err());
         let mut asked = json!({"client_id": "ui", "ids": ["s1"], "open": "s1", "ttl_ms": 1000});
         check_cameras(&limited(), "restream.watch", &mut asked).unwrap();
         assert_eq!(asked["ids"], json!([]), "it may show any camera");

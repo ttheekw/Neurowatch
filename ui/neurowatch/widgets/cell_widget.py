@@ -92,6 +92,9 @@ _ZOOM_STEP = 0.25
 _FALLBACK_HINT = "Scroll to zoom · middle-drag to pan · double-click for single view"
 _NATIVE_HINT = "Double-click for single view"
 _SMART_HINT = "SMARTV: double-click to open it; a camera with motion or a detection is enlarged"
+_SMART_PLAY_HINT = "Right-click and choose Play to watch it in this tile"
+#: With more cameras than this, playing one is said to be work.
+_SMART_MANY = 16
 _LAYOUT_HINT = "Drag to move · drag the corner to resize"
 
 CAMERA_MIME_PREFIX = "neurowatch/cam_id:"
@@ -183,6 +186,7 @@ class CellWidget(QWidget):
     smart_expand_requested = Signal(str)
     smart_clicked = Signal(str)
     smart_open_requested = Signal(str)
+    smart_play_requested = Signal(str, bool)
     add_camera_requested = Signal()
     camera_drop_requested = Signal(str)
     ptz_requested = Signal(str)
@@ -362,11 +366,12 @@ class CellWidget(QWidget):
     def set_smart(self, tile: SmartTile) -> None:
         """Show a smart stream. The tile then has no camera, so what belongs
         to one (sound, PTZ, streams, recording, plugins) is not there. It has
-        a picture only while it is played over restreaming; else its card."""
+        a picture while it is played, here or by somebody else; else its card.
+        One played here keeps its last picture while the next is on its way."""
         if self._smart is None or self._smart.tile_id != tile.tile_id:
             self.set_camera(None)
             self._status = CellStatus.CONNECTING
-        if not tile.playing:
+        if not (tile.playing or tile.play):
             self._hide_gpu_surface()
             self._pixmap = None
             self._status = CellStatus.CONNECTING
@@ -787,7 +792,11 @@ class CellWidget(QWidget):
 
     def _refresh_tooltip(self) -> None:
         if self._smart is not None:
+            from neurowatch.ipc.auth import may
+
             hint = f"{_SMART_HINT}\n{_FALLBACK_HINT}"
+            if not self._smart.play and may("operator"):
+                hint = f"{_SMART_PLAY_HINT}\n{hint}"
             self.setToolTip(f"{hint}\n{_LAYOUT_HINT}" if self.layout_editable else hint)
             return
         if self._camera is None:
@@ -1183,7 +1192,16 @@ class CellWidget(QWidget):
 
     def _build_smart_menu(self, tile_id: str) -> QMenu:
         """A smart stream's own menu: nothing in it is for a camera."""
+        from neurowatch.ipc.auth import may
+
         menu = themed_menu(self)
+        if self._smart is not None and may("operator"):
+            on, cameras = not self._smart.play, self._smart.cameras
+            text = "Play" if on else "Stop"
+            if on and cameras > _SMART_MANY:
+                text = f"Play ({cameras} cameras: needs more CPU)"
+            menu.addAction(text, lambda: self.smart_play_requested.emit(tile_id, on))
+            menu.addSeparator()
         menu.addAction("SMARTV…", lambda: self.smart_open_requested.emit(tile_id))
         self._add_tile_size_menu(menu, tile_id)
         self._add_move_menu(menu, tile_id)

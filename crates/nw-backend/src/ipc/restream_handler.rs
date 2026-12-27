@@ -23,16 +23,21 @@
 //!                     left out keep their saved value (administrators)
 //!   restream.remove_stream — {id} → as `restream.get` (administrators)
 //!   restream.watch  — {client_id, ids, open, ttl_ms} → {tiles: [{id, name,
-//!                     key, position, playing}], opened}: a desktop shows the
+//!                     key, position, playing, play, cameras}], opened}: a
+//!                     desktop shows the
 //!                     smart streams `ids` on its video wall for `ttl_ms`
 //!                     (none: it shows no more); `tiles` are all those
 //!                     switched on for the wall, `key` the frame ring with
-//!                     its picture while it is `playing`, made for a player.
+//!                     its picture while it is `playing`: made for a player,
+//!                     a browser, or its tile, when the user plays it there
+//!                     (`play`); `cameras` how many it shows.
 //!                     `opened`: for `open`, laid out by the desktop, {id,
 //!                     cameras, forward, enlarged} (viewers;
 //!                     [`crate::restream::wall`])
 //!   restream.place_tiles   — {tiles: [{id, position}]} → {placed}: where
 //!                     they are on the wall (operators). Nothing restarts.
+//!   restream.play_tile     — {id, play} → {play}: play it in its tile on the
+//!                     wall, or stop (operators). Kept in the settings.
 //!   restream.status — {} → RestreamStatus {state off|starting|running|error,
 //!                     detail, bind, host, port, total_clients, streams} (viewers)
 //!
@@ -77,6 +82,7 @@ impl RestreamHandler {
             "restream.remove_stream" => self.remove_stream(params).await,
             "restream.watch" => self.watch(params).await,
             "restream.place_tiles" => self.place_tiles(params).await,
+            "restream.play_tile" => self.play_tile(params).await,
             _ => Err(RpcError::method_not_found()),
         }
     }
@@ -206,12 +212,16 @@ impl RestreamHandler {
         if request.client_id.is_empty() || request.client_id.len() > 128 {
             return Err(RpcError::invalid_params("Invalid client_id"));
         }
-        let (service, on_wall, cameras) = {
+        let (service, on_wall, cameras, shows) = {
             let st = self.state.read().await;
             let on_wall: Vec<CombinedStream> = streams::read(&st.config.restream.streams)
                 .into_iter()
                 .filter_map(|entry| entry.stream.ok())
                 .filter(wall::on_wall)
+                .collect();
+            let shows: Vec<usize> = on_wall
+                .iter()
+                .map(|stream| stream.shown_of(&st.config.cameras).0)
                 .collect();
             // Only an opened stream is laid out.
             let cameras = request.open.as_ref().map(|_| st.config.cameras.clone());
@@ -219,16 +229,9 @@ impl RestreamHandler {
                 Arc::clone(&st.restream),
                 on_wall,
                 cameras.unwrap_or_default(),
+                shows,
             )
         };
-        let tiles: Vec<Value> = on_wall
-            .iter()
-            .map(|stream| {
-                json!({"id": stream.id, "name": stream.name,
-                    "key": wall::ring_key(&stream.id), "position": stream.wall.position,
-                    "playing": service.plays(&stream.id)})
-            })
-            .collect();
         let shown: Vec<CombinedStream> = on_wall
             .iter()
             .filter(|stream| request.ids.contains(&stream.id))
@@ -247,6 +250,19 @@ impl RestreamHandler {
             open.as_ref().map(|(stream, snapshot)| (*stream, snapshot)),
             Duration::from_millis(request.ttl_ms),
         );
+        for stream in shown.iter().filter(|_| request.ttl_ms > 0) {
+            service.play_on_wall(&stream.id, stream.wall.play, &self.state);
+        }
+        let tiles: Vec<Value> = on_wall
+            .iter()
+            .zip(shows)
+            .map(|(stream, cameras)| {
+                json!({"id": stream.id, "name": stream.name,
+                    "key": wall::ring_key(&stream.id), "position": stream.wall.position,
+                    "playing": service.plays(&stream.id), "play": stream.wall.play,
+                    "cameras": cameras})
+            })
+            .collect();
         Ok(json!({"tiles": tiles, "opened": opened}))
     }
 
@@ -282,6 +298,34 @@ impl RestreamHandler {
             }
         }
         Ok(json!({"placed": placed}))
+    }
+
+    async fn play_tile(&self, params: &Value) -> Result<Value, RpcError> {
+        let request: PlayTile = serde_json::from_value(params.clone())
+            .map_err(|e| RpcError::invalid_params(format!("Invalid request: {e}")))?;
+        let mut st = self.state.write().await;
+        let (at, entries) = find(&st.config.restream, params)?;
+        let stream = entries.into_iter().nth(at).and_then(|e| e.stream.ok());
+        let mut stream = stream.filter(wall::on_wall).ok_or_else(no_such_stream)?;
+        if stream.wall.play != request.play {
+            stream.wall.play = request.play;
+            let saved =
+                serde_json::to_value(&stream).map_err(|e| RpcError::internal(e.to_string()))?;
+            let previous = st.config.restream.streams.clone();
+            if let Some(slot) = st.config.restream.streams.get_mut(at) {
+                *slot = saved;
+            }
+            if let Err(error) = st.save_config() {
+                st.config.restream.streams = previous;
+                return Err(RpcError::internal(error.to_string()));
+            }
+        }
+        if !request.play {
+            // At once; it starts when a desktop next says that it shows it.
+            st.restream
+                .play_on_wall(&stream.id, request.play, &self.state);
+        }
+        Ok(json!({"play": request.play}))
     }
 
     /// Save what `edit` makes of the settings and apply it.
@@ -322,6 +366,12 @@ struct Watch {
     open: Option<String>,
     #[serde(default)]
     ttl_ms: u64,
+}
+
+/// `restream.play_tile`; its `id` as for the other changes.
+#[derive(Debug, Deserialize)]
+struct PlayTile {
+    play: bool,
 }
 
 /// `restream.place_tiles`.
@@ -653,12 +703,41 @@ mod tests {
         );
         let on_disk = AppConfig::load_or_default(&cleanup.0).unwrap();
         assert_eq!(on_disk.restream.streams[0]["wall"]["position"], position);
+        // Played in its tile: made while a desktop shows it, and only then.
+        let play = |id: &'static str, play: bool| {
+            let handler = &handler;
+            async move {
+                let asked = json!({"id": id, "play": play});
+                handler.dispatch("restream.play_tile", &asked).await
+            }
+        };
+        for not_on_the_wall in ["b", "c", "../d", "gone"] {
+            assert!(
+                play(not_on_the_wall, true).await.is_err(),
+                "{not_on_the_wall}"
+            );
+        }
+        play("a", true).await.unwrap();
+        let elsewhere = watch(json!([]), Value::Null).await;
+        assert_eq!(elsewhere["tiles"][0]["play"], true);
+        assert_eq!(elsewhere["tiles"][0]["playing"], false, "nobody shows it");
+        let shown = watch(json!(["a"]), Value::Null).await;
+        assert_eq!(shown["tiles"][0]["playing"], true, "at once: {shown}");
+        assert_eq!(shown["tiles"][0]["cameras"], 2);
+        assert!(status_of(&*state.read().await).streams[0].on_wall);
+        let on_disk = AppConfig::load_or_default(&cleanup.0).unwrap();
+        assert_eq!(on_disk.restream.streams[0]["wall"]["play"], true);
+        assert_eq!(on_disk.restream.streams[0]["wall"]["position"], position);
+        play("a", false).await.unwrap();
+        let stopped = watch(json!(["a"]), Value::Null).await;
+        assert_eq!(stopped["tiles"][0]["play"], false);
+        assert_eq!(stopped["tiles"][0]["playing"], false);
         // An edit that does not name it leaves it where it is.
         let edit = json!({"id": id, "stream": {"name": "Shop 2", "wall": {"shown": false}}});
         if let Ok(edited) = handler.dispatch("restream.update_stream", &edit).await {
             assert_eq!(
                 edited["streams"][0]["wall"],
-                json!({"shown": false, "position": position})
+                json!({"shown": false, "position": position, "play": false})
             );
         }
         let wrong = json!({"tiles": [{"id": id, "position": {"page": 0, "row": 0, "col": 0, "row_span": 0, "col_span": 1}}]});
@@ -926,6 +1005,7 @@ mod tests {
             clients: 1,
             encoder: None,
             web_encoder: None,
+            on_wall: false,
             cameras: 1,
             cameras_left_out: 0,
         };

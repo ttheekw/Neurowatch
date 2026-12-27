@@ -76,6 +76,9 @@ pub struct WallTile {
     pub shown: bool,
     /// `None`: the first free place.
     pub position: Option<TilePosition>,
+    /// The user plays it in its tile: its picture is made while a desktop
+    /// shows that tile, also when nobody else watches it.
+    pub play: bool,
 }
 
 /// One combined stream.

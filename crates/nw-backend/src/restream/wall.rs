@@ -1,12 +1,14 @@
 //! Smart streams on the desktop's video wall.
 //!
-//! No picture is made for the wall. While a stream is being made for a
-//! player anyway, its picture is also written into a frame ring of its own
-//! (`smart_<id>`), which the desktop reads as it reads a camera's. Otherwise
-//! the wall shows the stream's name, and one opened large is laid out by the
-//! desktop from the cameras' own tiles: this says only which cameras, and
-//! which of them are forward ([`WallScreens::watch`]), by the same rules as
-//! the picture.
+//! A picture is made for the wall only for a tile the user plays
+//! ([`super::streams::WallTile::play`]), while a desktop shows that tile
+//! ([`super::composite::web::WebScreens::play`]). It is written into a frame
+//! ring of its own (`smart_<id>`), which the desktop reads as it reads a
+//! camera's; so is the picture of a stream made for a player or a browser
+//! anyway. Otherwise the wall shows the stream's name, and one opened large
+//! is laid out by the desktop from the cameras' own tiles: this says only
+//! which cameras, and which of them are forward ([`WallScreens::watch`]), by
+//! the same rules as the picture.
 //!
 //! A smart stream is not a camera: nothing here is in the camera list, the
 //! view lease (`view.update`) or a camera's pipeline.
@@ -33,6 +35,9 @@ use super::urls::ViewKind;
 
 /// The longest a desktop may ask for at once.
 pub const MAX_LEASE: Duration = Duration::from_secs(30);
+/// A tile a desktop shows no more is still asked for this long: one that
+/// moves to another page or window goes on there.
+const LINGER: Duration = Duration::from_secs(1);
 /// Desktops asking at once.
 const MAX_CLIENTS: usize = 32;
 /// Pictures handed over at once, whatever is asked for.
@@ -76,6 +81,8 @@ struct Lease {
 #[derive(Default)]
 struct Inner {
     leases: HashMap<String, Lease>,
+    /// Streams a desktop just stopped showing, until when they are asked for.
+    left: HashMap<String, Instant>,
     /// Who is forward in each opened stream.
     directors: HashMap<String, Director>,
 }
@@ -84,6 +91,7 @@ impl Inner {
     /// Forget leases that lapsed, and what was kept for them.
     fn tidy(&mut self, now: Instant) {
         self.leases.retain(|_, lease| lease.until > now);
+        self.left.retain(|_, until| *until > now);
         let leases = &self.leases;
         self.directors
             .retain(|id, _| leases.values().any(|lease| lease.open.as_ref() == Some(id)));
@@ -98,7 +106,29 @@ pub struct WallScreens {
     /// make them: a recorder that stops is gone before those have ended, and
     /// would leave the ring in memory.
     rings: Mutex<HashMap<String, (ShmRingBufferWriter, Vec<u8>)>>,
+    /// Threads making each stream's picture now ([`Feed`]).
+    feeds: Mutex<HashMap<String, usize>>,
     activity: Arc<SharedActivity>,
+}
+
+/// Held by a thread that makes a stream's picture: the ring goes with the
+/// last of them, so that one may take over from another unseen.
+pub(crate) struct Feed {
+    screens: Arc<WallScreens>,
+    id: String,
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        let mut feeds = lock(&self.screens.feeds);
+        let left = feeds.get(&self.id).map_or(0, |n| n.saturating_sub(1));
+        if left > 0 {
+            feeds.insert(self.id.clone(), left);
+        } else {
+            feeds.remove(&self.id);
+            lock(&self.screens.rings).remove(&self.id);
+        }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -132,7 +162,12 @@ impl WallScreens {
             .map(|stream| stream.id.clone())
             .collect();
         let open = open.filter(|(stream, _)| on_wall(stream));
-        inner.leases.remove(client);
+        if let Some(before) = inner.leases.remove(client) {
+            let until = now + LINGER;
+            let left = before.ids.into_iter().filter(|id| !ids.contains(id));
+            inner.left.extend(left.map(|id| (id, until)));
+        }
+        inner.left.retain(|id, _| !ids.contains(id));
         if !(ids.is_empty() && open.is_none()) && inner.leases.len() < MAX_CLIENTS {
             inner.leases.insert(
                 client.to_owned(),
@@ -156,14 +191,27 @@ impl WallScreens {
         })
     }
 
+    /// Whether a desktop shows the tile of `id` now.
+    pub(crate) fn asked(&self, id: &str) -> bool {
+        let now = Instant::now();
+        let inner = lock(&self.inner);
+        let leased = |lease: &Lease| lease.until > now && lease.ids.iter().any(|one| one == id);
+        inner.leases.values().any(leased) || inner.left.get(id).is_some_and(|until| *until > now)
+    }
+
+    /// The caller makes the picture of `id` until it drops this.
+    pub(crate) fn feed(self: &Arc<Self>, id: &str) -> Feed {
+        *lock(&self.feeds).entry(id.to_owned()).or_default() += 1;
+        Feed {
+            screens: Arc::clone(self),
+            id: id.to_owned(),
+        }
+    }
+
     /// `canvas` is the picture of `id` now: hand it to the desktops showing
     /// it. For the thread that makes it; costs nothing when there are none.
     pub(crate) fn show(&self, id: &str, canvas: &Canvas) {
-        let now = Instant::now();
-        let shown = lock(&self.inner)
-            .leases
-            .values()
-            .any(|lease| lease.until > now && lease.ids.iter().any(|leased| leased == id));
+        let shown = self.asked(id);
         let mut rings = lock(&self.rings);
         if !shown {
             rings.remove(id);
@@ -190,14 +238,13 @@ impl WallScreens {
         }
     }
 
-    /// The pictures of `id` are over.
-    pub(crate) fn ended(&self, id: &str) {
-        lock(&self.rings).remove(id);
-    }
-
     /// Nothing is shown any more (the recorder stops).
     pub fn stop(&self) {
-        lock(&self.inner).leases.clear();
+        {
+            let mut inner = lock(&self.inner);
+            inner.leases.clear();
+            inner.left.clear();
+        }
         lock(&self.rings).clear();
     }
 
@@ -287,6 +334,11 @@ mod tests {
         ask(Duration::from_secs(10));
         screens.show(&id, &canvas);
         assert_eq!(screens.rings(), 1);
+        // It moves from one window to another: nothing is made anew.
+        screens.watch("ui", &[], None, Duration::from_secs(10));
+        screens.show(&id, &canvas);
+        assert_eq!(screens.rings(), 1);
+        ask(Duration::from_secs(10));
         // The desktop crashed: with its lease the picture goes.
         ask(Duration::from_millis(20));
         std::thread::sleep(Duration::from_millis(40));

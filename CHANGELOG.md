@@ -22,6 +22,10 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   camera there. Moving a page takes its SMARTV along. Each window can have one
   open large. It is back in its window after a restart, and closing the window
   returns it to the main window.
+- **Play a SMARTV in its tile:** right-click it on the video wall and choose **Play**.
+  **Stop** brings the logo back, and until you choose Play it uses no CPU. It pauses
+  while its page or window is hidden and still plays after a restart. If somebody
+  also watches it over restreaming or on the web, all share one picture.
 - **Edit Camera: the Detection tab is now called Plugins & Events,** with the boxes
   **Plugins** and **Camera's own events**. The fields of the Camera tab line up, and
   the empty gaps between them are gone.

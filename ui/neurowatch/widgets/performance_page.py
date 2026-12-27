@@ -223,12 +223,18 @@ def restream_lines(status: RestreamStatus, names: dict[str, str]) -> list[tuple[
         encoders = [f"encodes it with {view.encoder}"] if view.encoder else []
         if view.web_encoder:
             encoders.append(f"encodes it for the web with {view.web_encoder}")
-        work = " and ".join(encoders) or "is starting it"
+        where = [clients_text(view.clients)] if view.clients or not view.on_wall else []
+        where += ["on the web"] if view.web_encoder else []
+        where += ["on the video wall"] if view.on_wall else []
+        if view.on_wall and not encoders:
+            work = "shows it on the video wall, without encoding it"
+        else:
+            work = f"{' and '.join(encoders) or 'is starting it'}, once for all players"
         lines.append(
             (
                 view.name or view.path,
-                clients_text(view.clients) + (" · on the web" if view.web_encoder else ""),
-                f"NeuroWatch draws the cameras into one picture and {work}, once for all players",
+                " · ".join(where),
+                f"NeuroWatch draws the cameras into one picture and {work}",
             )
         )
     for view in status.views:

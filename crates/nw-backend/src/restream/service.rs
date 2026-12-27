@@ -76,6 +76,8 @@ pub struct StreamStatus {
     pub encoder: Option<String>,
     /// What encodes a combined stream for the web portal's viewers now.
     pub web_encoder: Option<String>,
+    /// A desktop plays it in its tile on the video wall now.
+    pub on_wall: bool,
     /// Cameras a combined stream includes, and how many of those it has no
     /// room for ([`super::layout::MAX_TILES`]).
     pub cameras: usize,
@@ -193,7 +195,8 @@ pub struct RestreamService {
     /// was open, and one that missed an end kept its camera large.
     activity: Arc<SharedActivity>,
     options: Options,
-    /// Smart streams shown on desktop video walls; they need no server.
+    /// Smart streams shown on desktop video walls; they need no server. One
+    /// played there is drawn by `web`.
     pub wall: Arc<WallScreens>,
     /// Combined streams watched in browsers; they need no server either.
     pub web: Arc<WebScreens>,
@@ -241,12 +244,13 @@ impl RestreamService {
     /// With other server limits (tests).
     pub fn with_options(options: Options) -> Self {
         let activity: Arc<SharedActivity> = Arc::default();
+        let wall = Arc::new(WallScreens::new(Arc::clone(&activity)));
         Self {
             base: Mutex::new(Base::default()),
             live: Mutex::new(None),
             changed: Notify::new(),
-            web: Arc::new(WebScreens::new(Arc::clone(&activity))),
-            wall: Arc::new(WallScreens::new(Arc::clone(&activity))),
+            web: Arc::new(WebScreens::new(Arc::clone(&activity), Arc::clone(&wall))),
+            wall,
             activity,
             options,
         }
@@ -263,6 +267,18 @@ impl RestreamService {
     ) -> Result<WebViewer, String> {
         let streams = Arc::new(AppStreams::new(Arc::clone(state)));
         self.web.watch(id, streams, out)
+    }
+
+    /// Whether the tile of the smart stream `id` is to be `played` on the
+    /// video wall. For a desktop that shows it now ([`WallScreens::watch`]):
+    /// it ends with that desktop's lease.
+    pub(crate) fn play_on_wall(&self, id: &str, played: bool, state: &Arc<RwLock<AppState>>) {
+        if played {
+            let streams = Arc::new(AppStreams::new(Arc::clone(state)));
+            self.web.play(id, streams);
+        } else {
+            self.web.stop_tile(id);
+        }
     }
 
     /// The settings changed: apply them now.
@@ -323,6 +339,7 @@ impl RestreamService {
                 };
                 StreamStatus {
                     web_encoder: self.web.encoder(&entry.id).map(str::to_owned),
+                    on_wall: self.web.shows(&entry.id).1,
                     clients: clients
                         .iter()
                         .find(|client| !path.is_empty() && client.key == path)
@@ -359,6 +376,7 @@ impl RestreamService {
                     clients: stream.clients,
                     encoder: None,
                     web_encoder: None,
+                    on_wall: false,
                     cameras: 1,
                     cameras_left_out: 0,
                 }),
@@ -375,8 +393,12 @@ impl RestreamService {
         }
     }
 
-    /// Whether the stream `id` is being made for a player now.
+    /// Whether the picture of the stream `id` is being made now: for a player,
+    /// a browser or its tile on the video wall.
     pub fn plays(&self, id: &str) -> bool {
+        if self.web.shows(id).0 {
+            return true;
+        }
         lock(&self.live)
             .as_ref()
             .and_then(|live| live.views.view(id))

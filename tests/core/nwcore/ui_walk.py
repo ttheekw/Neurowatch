@@ -41,9 +41,11 @@ class Host:
 
     def __init__(self, colours: dict[str, tuple[int, ...]]) -> None:
         self.colours = colours
-        self.extra = {"smart_in_a_window": self.smart_in_a_window}
+        self.extra = {"smart_in_a_window": self.smart_in_a_window, "play_smart": self.play_smart}
         self.smart_seen = 0
+        self.smart_played = 0
         self.slowest = 0.0
+        self.slowest_what: list[str] = []
         self.waiting: list[str] = []
         self.pictures = 0
 
@@ -81,13 +83,26 @@ class Host:
         window.exit_single_view()
         window.showNormal()
         window.go_to_page(window.wall._placements[tile_id].page)
+        opened = time.monotonic()
         window.wall.smart_expand_requested.emit(tile_id)
-        until = time.monotonic() + PICTURE_LIMIT_S
-        while not self._cameras_shown(window.wall) and time.monotonic() < until:
+        while not self._cameras_shown(window.wall) and time.monotonic() < opened + PICTURE_LIMIT_S:
+            if window.wall._smart_live and self._smart_new(window.wall, tile_id, opened):
+                self.smart_played += 1  # it plays: the recorder's own picture, large
+                return
             QTest.qWait(20)
         shown = self._cameras_shown(window.wall)
         assert shown == set(self.colours), f"SMARTV large in a window shows {sorted(shown)}"
         self.smart_seen += 1
+
+    def play_smart(self, walk, _rng) -> None:  # type: ignore[no-untyped-def]
+        """Play or Stop in the SMARTV's tile; :meth:`settle` waits for its
+        pictures, in this step and every later one while it is on screen."""
+        for tile_id, tile in walk.win._smart_tiles.items():
+            walk.win._play_smart(tile_id, not tile.play)
+
+    @staticmethod
+    def _smart_new(wall, tile_id: str, since: float) -> bool:  # type: ignore[no-untyped-def]
+        return bool(wall._smart_frame_at.get(tile_id, 0) > since)
 
     @staticmethod
     def _cameras_shown(wall) -> set[str]:  # type: ignore[no-untyped-def]
@@ -99,8 +114,10 @@ class Host:
         started = time.monotonic()
         while True:
             QTest.qWait(20)
-            self.waiting = self._late(walk, started)
+            before, self.waiting = self.waiting, self._late(walk, started)
             took = time.monotonic() - started
+            if not self.waiting and took > self.slowest:
+                self.slowest_what = [*walk.done[-1:], *before]
             if not self.waiting or took > PICTURE_LIMIT_S:
                 break
         self.slowest = max(self.slowest, took)
@@ -109,6 +126,10 @@ class Host:
         late = []
         for wall in walk.shown_walls():
             for cell in walk.cells(wall):
+                if cell.smart is not None and cell.smart.play and not wall._scene_shown:
+                    if not self._smart_new(wall, cell.smart.tile_id, since) or cell.shows_card:
+                        late.append("the SMARTV played in its tile shows no new picture")
+                    self.smart_played += 1
                 if cell.camera is None:
                     continue
                 name = cell.camera.id
@@ -158,7 +179,7 @@ def main() -> int:
         name, _, colour = entry.partition("=")
         colours[name] = tuple(int(part) for part in colour.split(","))
     host = Host(colours)
-    steps = options.steps.split(",") if options.steps else ["smart_in_a_window:0"]
+    steps = options.steps.split(",") if options.steps else ["smart_in_a_window:0", "play_smart:0"]
     if not options.steps:
         steps += wall_walk.make_steps(options.seed, 5000, tuple(host.extra))
     until = time.monotonic() + options.seconds
@@ -182,8 +203,10 @@ def main() -> int:
                 "problems": found,
                 "steps": walk.done,
                 "slowest_s": round(host.slowest, 2),
+                "slowest_what": host.slowest_what,
                 "pictures": host.pictures,
                 "smart_in_a_window": host.smart_seen,
+                "smart_played": host.smart_played,
                 "menus_opened": walk.menus_opened,
             }
         )

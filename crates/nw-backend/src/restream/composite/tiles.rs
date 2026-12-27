@@ -879,6 +879,19 @@ impl Tile {
         self.camera.clone_from(camera);
     }
 
+    /// The view now draws another size at `fps`: it appears at its new
+    /// place at once, with the picture it has until the next one.
+    pub(crate) fn resize(&mut self, fps: u32) {
+        self.place = Place::default();
+        if fps != self.fps {
+            self.fps = fps;
+            self.own = None;
+            self.small_again();
+            self.receivers.clear();
+            self.checked = None;
+        }
+    }
+
     /// Show `picture` (tests).
     #[cfg(test)]
     pub fn show(&mut self, picture: Canvas) {
