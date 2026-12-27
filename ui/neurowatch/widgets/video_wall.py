@@ -84,6 +84,9 @@ _GLIDE_TICK_MS = 16
 # A tile's first GPU surface takes several ms: an opened SMARTV with more
 # cameras than the wall has tiles adds this many at a time, never all at once.
 _FILL_AT_ONCE = 2
+# While tiles move: how many a step get a new picture or a buffer of another
+# size. All of them would leave no time to move (36 tiles: 12 steps a second).
+_DRAWN_A_STEP = 4
 #: A tile takes what its grid cell has: with a minimum of its own, a grid too
 #: large for the window lays tiles over each other.
 _CELL_MIN = (1, 1)
@@ -397,6 +400,11 @@ class VideoWallWidget(QWidget):
         self._demand_before: list[str] = []
         self._glide: list[tuple[CellWidget, QRect, QRect]] = []
         self._glide_from = 0.0
+        # Tiles whose picture keeps its buffer meanwhile, those that need a
+        # larger one, and when each camera's picture was last drawn in it.
+        self._held: list[CellWidget] = []
+        self._to_size: list[tuple[CellWidget, QSize]] = []
+        self._drawn_moving: dict[str, float] = {}
         self._to_fill: list[str] = []
         self._cells: list[CellWidget] = []
         self._demand: tuple[str, ...] = ()
@@ -889,12 +897,54 @@ class VideoWallWidget(QWidget):
         ]
         if glide and self.isVisible():
             self._glide, self._glide_from = moves, time.monotonic()
+            self._hold_surfaces(moves)
             self._glide_timer.start()
             return
         for cell, _start, end in moves:
             cell.setGeometry(end)
 
+    def _hold_surfaces(self, moves: list[tuple[CellWidget, QRect, QRect]]) -> None:
+        """Their pictures change size once: those that grow on the way, the
+        largest first, the others when they have arrived."""
+        self._drawn_moving = {}
+        for cell, start, end in moves:
+            if not cell.hold_surface():
+                continue
+            if cell not in self._held:
+                self._held.append(cell)
+            if end.width() > start.width():
+                self._to_size.append((cell, end.size()))
+        self._to_size.sort(key=lambda one: -one[1].width())
+
+    def _draw_moving(self) -> None:
+        """A few pictures on the way: the large tiles' first, then those that
+        waited longest."""
+        now, self._to_size = self._to_size[:_DRAWN_A_STEP], self._to_size[_DRAWN_A_STEP:]
+        for cell, size in now:
+            cell.hold_surface(size)
+        forward = self._scene.forward if self._scene is not None else ()
+        due = sorted(
+            (i for i in self._pending_frames if i in self._cell_by_cam_id),
+            key=lambda i: (i not in forward, self._drawn_moving.get(i, 0.0)),
+        )
+        for cam_id in due[: _DRAWN_A_STEP - len(now)]:
+            self._drawn_moving[cam_id] = time.monotonic()
+            frame = self._pending_frames.pop(cam_id)
+            if cam_id not in self._to_fill:
+                self._render_frame(cam_id, frame)
+
+    def _settle(self) -> None:
+        """They have arrived: a buffer of its own size for each."""
+        left = _DRAWN_A_STEP
+        while self._held and left > 0:
+            left -= self._held.pop().settle_surface()
+        if not self._held:
+            self._glide_timer.stop()
+
     def _glide_on(self) -> None:
+        if not self._glide:
+            self._settle()
+            return
         part = min(1.0, (time.monotonic() - self._glide_from) / _GLIDE_S)
         eased = part * part * (3 - 2 * part)
         for cell, start, end in self._glide:
@@ -908,6 +958,8 @@ class VideoWallWidget(QWidget):
             cell.setGeometry(x, y, width, height)
         if part >= 1.0:
             self._stop_glide()
+        elif self._held:
+            self._draw_moving()
 
     def _fill_on(self) -> None:
         """The first picture of the next tiles that have no surface yet."""
@@ -920,8 +972,10 @@ class VideoWallWidget(QWidget):
             self._fill_timer.stop()
 
     def _stop_glide(self) -> None:
-        self._glide_timer.stop()
-        self._glide = []
+        """No tile moves by itself any more; ``_settle`` does the rest."""
+        self._glide, self._to_size = [], []
+        if not self._held:
+            self._glide_timer.stop()
 
     def check_smart(self) -> None:
         """Say so on a shown tile whose pictures have stopped."""
@@ -1234,6 +1288,9 @@ class VideoWallWidget(QWidget):
         """Gone now: a hidden-but-parented cell would linger (with its last
         frame) until the event loop runs deleteLater."""
         self._grid.removeWidget(cell)
+        self._glide = [move for move in self._glide if move[0] is not cell]
+        self._to_size = [one for one in self._to_size if one[0] is not cell]
+        self._held = [held for held in self._held if held is not cell]
         cell.release_gpu_surface()
         cell.hide()
         cell.setParent(None)
@@ -2213,8 +2270,8 @@ class VideoWallWidget(QWidget):
         smart, self._smart_pending = self._smart_pending, {}
         for tile_id, picture in smart.items():
             self._render_smart(tile_id, picture)
-        if not self._pending_frames:
-            return
+        if not self._pending_frames or (self._glide and self._held):
+            return  # none, or ``_draw_moving`` takes them
         pending = self._pending_frames
         self._pending_frames = {}
         for cam_id in tuple(self._cell_by_cam_id):
@@ -2672,6 +2729,7 @@ class VideoWallWidget(QWidget):
         self._end_layout_drag()
         self._render_timer.stop()
         self._fill_timer.stop()
+        self._held.clear()
         self._stop_glide()
         for cell in self._cells:
             cell.release_gpu_surface()

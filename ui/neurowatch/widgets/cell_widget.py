@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QContextMenuEvent,
@@ -655,6 +655,15 @@ class CellWidget(QWidget):
     def needs_surface(self, pixel_format: str) -> bool:
         """Its next picture has to make a GPU surface first (slow)."""
         return pixel_format.startswith("nv12:") and self._gpu_surface is None
+
+    def hold_surface(self, size: QSize | None = None) -> bool:
+        """While the tile moves, its picture keeps one buffer, made for
+        ``size`` (``GpuVideoSurface.hold``). False: it has none to keep."""
+        return self._gpu_surface is not None and self._gpu_surface.hold(size)
+
+    def settle_surface(self) -> bool:
+        """The tile has its size: so has its picture. Whether that was work."""
+        return self._gpu_surface is not None and self._gpu_surface.settle()
 
     def _hide_gpu_surface(self) -> None:
         if self._gpu_surface is not None:

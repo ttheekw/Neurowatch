@@ -8,8 +8,15 @@ import struct
 from collections.abc import Callable
 from functools import lru_cache
 
-from PySide6.QtCore import QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QOffscreenSurface, QOpenGLContext, QPainter, QSurfaceFormat
+from PySide6.QtCore import QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QOffscreenSurface,
+    QOpenGLContext,
+    QPainter,
+    QPaintEvent,
+    QResizeEvent,
+    QSurfaceFormat,
+)
 from PySide6.QtOpenGL import QOpenGLBuffer, QOpenGLShader, QOpenGLShaderProgram, QOpenGLTexture
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QApplication, QWidget
@@ -146,6 +153,11 @@ class GpuVideoSurface(QOpenGLWidget):
         self._texture_size = (0, 0)
         self._dirty = False
         self._failed = False
+        #: What its buffer was made for; while held, not its own size.
+        self._buffer_size = QSize()
+        self._held = False
+        self._fitting = False
+        self._stale = False
         self.upload_count = 0
 
     def set_frame(self, data: bytes, width: int, height: int, descriptor: int) -> None:
@@ -156,6 +168,63 @@ class GpuVideoSurface(QOpenGLWidget):
         self._frame = (data, width, height, descriptor)
         self._dirty = True
         self.update()
+
+    # -- a tile that moves ---------------------------------------------------
+    #
+    # Every new size makes a new buffer and paints it at once: over a
+    # millisecond a tile, on the window's own thread. A tile on its way to
+    # another size keeps one buffer, which the graphics card scales to it.
+
+    def hold(self, size: QSize | None = None) -> bool:
+        """Keep one buffer, made for ``size`` (default: the one it has), until
+        :meth:`settle`. False: nothing is shown yet, so nothing is held."""
+        if self.isHidden() or self._buffer_size.isEmpty():
+            return False
+        self._held = True
+        if size is not None and size != self._buffer_size:
+            tile = self.geometry()
+            self.resize(size)
+            self._fit()
+            self.setGeometry(tile)
+        return True
+
+    def settle(self) -> bool:
+        """A buffer of its own size again; whether a new one was needed."""
+        self._held = False
+        if self._buffer_size != self.size():
+            self._fit()
+            return True
+        # Its labels were drawn for a size on the way.
+        self.update()
+        return False
+
+    def _fit(self) -> None:
+        """A buffer of the size it has now, painted with the window's next
+        picture: painted here, it would not be shown until then either."""
+        before, self._buffer_size = self._buffer_size, self.size()
+        self._fitting = True
+        try:
+            super().resizeEvent(QResizeEvent(self.size(), before))
+        finally:
+            self._fitting = False
+        self._stale = True
+        self.update()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        if not self._held:
+            self._buffer_size = self.size()
+            super().resizeEvent(event)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        if self._fitting or (self._held and not self._dirty and not self._stale):
+            return  # it only moved: the same picture, scaled
+        self._stale = False
+        super().paintEvent(event)
+
+    def _tile_size(self) -> QSize:
+        """What the picture and the labels are placed in."""
+        tile = self.parentWidget()
+        return tile.size() if self._held and tile is not None else self.size()
 
     def _fail(self, error: object) -> None:
         if self._failed:
@@ -206,6 +275,12 @@ class GpuVideoSurface(QOpenGLWidget):
                 # reset pixel-store state: leaking alignment=1 stripes the text.
                 self.context().functions().glPixelStorei(0x0CF5, 4)
                 painter.endNativePainting()
+            tile = self._tile_size()
+            if tile != self._buffer_size and not tile.isEmpty() and self._held:
+                painter.scale(
+                    self._buffer_size.width() / tile.width(),
+                    self._buffer_size.height() / tile.height(),
+                )
             self._draw_overlays(painter)
         except Exception as error:
             self._fail(error)
@@ -222,7 +297,8 @@ class GpuVideoSurface(QOpenGLWidget):
         gl.glClearColor(18 / 255, 18 / 255, 28 / 255, 1.0)
         gl.glClear(0x00004000)
         dpr = self.devicePixelRatioF()
-        gl.glViewport(0, 0, round(self.width() * dpr), round(self.height() * dpr))
+        buffer, tile = self._buffer_size if self._held else self.size(), self._tile_size()
+        gl.glViewport(0, 0, round(buffer.width() * dpr), round(buffer.height() * dpr))
         data, width, height, descriptor = self._frame
         cw, ch = (width + 1) // 2, (height + 1) // 2
         planes = memoryview(data)  # slicing a view does not copy pixels
@@ -282,10 +358,10 @@ class GpuVideoSurface(QOpenGLWidget):
         rect = self._target_rect(width, height)
         program.setUniformValue(
             program.uniformLocation("targetRect"),
-            (2 * rect.x() + rect.width()) / self.width() - 1,
-            1 - (2 * rect.y() + rect.height()) / self.height(),
-            rect.width() / self.width(),
-            rect.height() / self.height(),
+            (2 * rect.x() + rect.width()) / max(1, tile.width()) - 1,
+            1 - (2 * rect.y() + rect.height()) / max(1, tile.height()),
+            rect.width() / max(1, tile.width()),
+            rect.height() / max(1, tile.height()),
         )
         self._buffer.bind()
         program.enableAttributeArray(0)
