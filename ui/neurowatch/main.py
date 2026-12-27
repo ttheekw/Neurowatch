@@ -1805,11 +1805,11 @@ class MainWindow(QMainWindow):
 
     def _can_open_window(self, page: int | None = None) -> bool:
         """Whether a page (``page``, or any) can move out: this wall keeps one
-        with a camera."""
+        with a tile, a camera's or a SMARTV's."""
         if self._pre_solo_grid is not None or self._wall.page_count < 2:
             return False
-        with_cameras = {p.page for p in self._wall.placements()}
-        return bool(with_cameras - {page})
+        with_tiles = {p.page for p in self._wall.tile_placements()}
+        return bool(with_tiles - {page})
 
     def _on_new_window(self, target: object = None) -> None:
         """Ask which page to move, and where: a new window or an open one
@@ -1918,7 +1918,7 @@ class MainWindow(QMainWindow):
     ) -> tuple[str, str] | None:
         """``cam_id``'s name (a camera's or a SMARTV's) and the window showing
         it, when it can move to ``target`` (None: this window's wall). This
-        wall keeps one camera."""
+        wall keeps one tile."""
         smart = self._smart_tiles.get(cam_id)
         cam = next((c for c in self._cameras if c.id == cam_id), None)
         shown = smart or cam
@@ -1927,7 +1927,7 @@ class MainWindow(QMainWindow):
         source = self._holder_of(cam_id)
         if source is target:
             return None
-        if source is None and smart is None and len(self._main_wall_cameras()) <= 1:
+        if source is None and len(self._main_wall_cameras()) + len(self._main_wall_smart()) <= 1:
             return None
         where = "the main window" if source is None else f"Window {source.number}"
         return shown.name or "Camera", where
@@ -1949,7 +1949,8 @@ class MainWindow(QMainWindow):
             return False
         if self._arrival_origin(cam_id, target) is None:
             if self._holder_of(cam_id) is None:
-                show_message(self, "Move to", "The main window keeps at least one camera.")
+                kept = "tile" if self._smart_tiles else "camera"
+                show_message(self, "Move to", f"The main window keeps at least one {kept}.")
             return False
         # One camera shown alone there: back to the grid to place it.
         if target is None:

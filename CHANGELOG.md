@@ -19,7 +19,8 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 - **A SMARTV can be a tile on the video wall, in any window** (**Show as a
   tile** when adding or editing it). Double-click it to open it large. Drag one to another window, or
   right-click it and choose **Move to**; it takes a free place or swaps with the
-  camera there. Moving a page takes its SMARTV along. Each window can have one
+  camera there. Moving a page takes its SMARTV along, and the cameras can leave
+  the main window to a SMARTV alone. Each window can have one
   open large. It is back in its window after a restart, and closing the window
   returns it to the main window.
 - **Play a SMARTV in its tile:** right-click it on the video wall and choose **Play**.

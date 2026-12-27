@@ -291,10 +291,11 @@ class Walk:
         held = [cam_id for ids in holders for cam_id in ids]
         if sorted(held) != sorted(cameras):
             found.append(f"cameras {sorted(cameras)} but the windows hold {sorted(held)}")
-        # Moving cameras out leaves it one; removing its last camera may not.
-        if not holders[0] and self._main_held & set(cameras):
-            found.append("the main window has no camera left")
-        self._main_held = set(holders[0])
+        # Moving tiles out leaves it one; removing its last camera may not.
+        here = {p.cam_id for p in win._wall._placement_list}
+        if not here and self._main_held & {*cameras, *win._smart_tiles}:
+            found.append("the main window has no tile left")
+        self._main_held = here
         for wall in self.walls:
             placed = [p.cam_id for p in wall._placement_list if not is_smart(p.cam_id)]
             if sorted(placed) != sorted(cam.id for cam in wall._cameras):
@@ -715,6 +716,33 @@ def alarm(walk: Walk, rng: random.Random) -> None:
         win.alarm_restore(holder, camera, previous)
 
 
+def _smart_ids(arrangement: dict[str, Any]) -> set[str]:
+    return {t[0] for _grid, tiles in arrangement.values() for t in tiles if is_smart(t[0])}
+
+
+def _with_smart(arrangement: dict[str, Any], smart: set[str]) -> dict[str, Any]:
+    """Without the other SMARTVs, nor an extra window that held nothing else."""
+    kept = {
+        where: (grid, [t for t in tiles if not is_smart(t[0]) or t[0] in smart])
+        for where, (grid, tiles) in arrangement.items()
+    }
+    return {w: shown for w, shown in kept.items() if shown[1] or w == "main window"}
+
+
+@action
+def every_camera_leaves(walk: Walk, rng: random.Random) -> None:
+    """The cameras go to another window one by one, as far as they may: only
+    a SMARTV may be left here, or else one camera."""
+    win = walk.win
+    if not win._detached:
+        return
+    _live(walk)
+    window = rng.choice(win._detached)
+    for camera in [cam.id for cam in win._main_wall_cameras()]:
+        if len(win._wall.tile_placements()) > 1:
+            win._move_camera(camera, window)
+
+
 @action
 def close_and_open_the_app(walk: Walk, _rng: random.Random) -> None:
     before = walk.arrangement()
@@ -729,7 +757,12 @@ def close_and_open_the_app(walk: Walk, _rng: random.Random) -> None:
             assert before[where] == now.get(where), f"{where} was {before[where]}, now {now}"
         walk.host.away = False
         walk.settle()
-    after = walk.arrangement()
+        # One switched on or off meanwhile comes or goes with the answer.
+        after = walk.arrangement()
+        both = _smart_ids(before) & _smart_ids(after)
+        before, after = _with_smart(before, both), _with_smart(after, both)
+    else:
+        after = walk.arrangement()
     for where in {**before, **after}:
         was, now = before.get(where), after.get(where)
         assert was == now, f"the app opened with another wall: {where} was {was}, now {now}"

@@ -19,6 +19,7 @@ from test_wall_layouts_window import (  # noqa: F401
     win,
 )
 
+from neurowatch.dialogs.new_window_dialog import NewWindowDialog
 from neurowatch.ipc.smart_watch import SmartWatchWorker
 from neurowatch.main import MainWindow
 from neurowatch.models.smart_tile import SMART_PREFIX, SmartScene, SmartTile, is_smart
@@ -120,8 +121,7 @@ def test_a_page_takes_its_smartv_along_and_may_be_nothing_else(win) -> None:  # 
     _load(win, 9)
     _answer(win, replace(SHOP, position=None))
     assert win._wall.page_count == 2 and _page_of(win, 1) == [TILE]
-    assert not win._can_open_window(0), "the main window would keep no camera"
-    assert win._can_open_window(1) and win._can_open_window()
+    assert win._can_open_window(0) and win._can_open_window(1) and win._can_open_window()
     window = win._open_detached_window(1)
     assert window is not None and window.tile_ids == [TILE] and window.camera_ids == []
     assert win._wall.page_count == 1
@@ -129,6 +129,98 @@ def test_a_page_takes_its_smartv_along_and_may_be_nothing_else(win) -> None:  # 
     window.update_cameras(win._cameras)
     _answer(win, SHOP)
     assert not window._closing, "it holds a SMARTV"
+
+
+def _beside_a_smartv(win: MainWindow, monkeypatch) -> DetachedWallWindow:  # noqa: F811
+    """2x2 with a 2x2 SMARTV on page 1 and four cameras on page 2, which "New
+    Window" moves out. As reported: it listed only page 1 (2026-12-27)."""
+    _load(win, 4)
+    win._on_grid_changed(2, 2)
+    _answer(win, replace(SHOP, position=(0, 0, 0, 2, 2)))
+    win.show()
+    cameras = next(p for p in (0, 1) if TILE not in _page_of(win, p))
+    listed: list[int] = []
+
+    def choose(dialog: NewWindowDialog) -> int:
+        listed.extend(dialog._pages)
+        dialog._group.button(cameras).setChecked(True)
+        return NewWindowDialog.DialogCode.Accepted
+
+    monkeypatch.setattr("neurowatch.main.run_dialog", choose)
+    win._on_new_window()
+    assert listed == [0, 1]
+    (window,) = win._detached
+    assert window.camera_ids == ["cam-0", "cam-1", "cam-2", "cam-3"]
+    assert _tiles(win._wall) == [TILE]
+    _everywhere_once(win, TILE)
+    return window
+
+
+def test_the_page_of_cameras_leaves_the_smartv_alone(win, monkeypatch) -> None:  # noqa: F811
+    said: list[str] = []
+    monkeypatch.setattr(
+        "neurowatch.main.show_message", lambda _parent, _title, text, **_kw: said.append(text)
+    )
+    window = _beside_a_smartv(win, monkeypatch)
+    # It is the last tile here now, whatever is asked.
+    assert not win._can_open_window()
+    assert not win._move_camera(TILE, window)
+    assert said == ["The main window keeps at least one tile."]
+    window.wall.drop_camera(TILE, 0)
+    _everywhere_once(win, TILE)
+    # A camera comes back; then the SMARTV may go, and that camera may not.
+    assert win._move_camera("cam-1", None) and win._move_camera(TILE, window)
+    assert not win._move_camera("cam-1", window) and _tiles(win._wall) == ["cam-1"]
+    _everywhere_once(win, TILE)
+
+
+def test_a_smartv_alone_that_is_switched_off_leaves_free_places(win, monkeypatch) -> None:  # noqa: F811
+    window = _beside_a_smartv(win, monkeypatch)
+    _answer(win)
+    assert _tiles(win._wall) == [] and win._wall.page_count == 1
+    assert win._detached == [window] and len(window.camera_ids) == 4, "they play on there"
+    win._on_grid_changed(3, 3)
+    assert not win._can_open_window()
+    # Any way back works: one camera, then the window closed.
+    assert win._move_camera("cam-2", None) and _tiles(win._wall) == ["cam-2"]
+    window.animate_close = False
+    window.close()
+    assert sorted(_tiles(win._wall)) == ["cam-0", "cam-1", "cam-2", "cam-3"]
+
+
+def test_a_smartv_alone_after_a_restart_and_with_saved_layouts(make_win, monkeypatch) -> None:  # noqa: F811
+    first = make_win()
+    window = _beside_a_smartv(first, monkeypatch)
+    first._save_wall_layout("Apart", False)
+    window.animate_close = False
+    window.close()
+    assert not first._detached
+    _press(first, first, 0)
+    assert [w.camera_ids for w in first._detached] == [["cam-0", "cam-1", "cam-2", "cam-3"]]
+    assert _tiles(first._wall) == [TILE]
+    desktop = first._windows_session()
+    first.close()
+
+    again = make_win()
+    _load(again, 4)
+    again._config["desktop"] = desktop
+    again.show()
+    again.restore_windows()
+    assert _tiles(again._wall) == [], "the recorder has not said yet that there is one"
+    _answer(again, SHOP)
+    assert _tiles(again._wall) == [TILE] and len(again._detached[0].camera_ids) == 4
+    _everywhere_once(again, TILE)
+
+
+def test_cameras_removed_beside_a_smartv_alone(win, monkeypatch) -> None:  # noqa: F811
+    window = _beside_a_smartv(win, monkeypatch)
+    window.animate_close = False
+    for left in (2, 0):
+        win._cameras = win._cameras[:left]
+        win._refresh_walls()
+        window.update_cameras(win._cameras)
+        assert _tiles(win._wall) == [TILE]
+    assert not window.tile_ids
 
 
 def _page_of(win: MainWindow, page: int) -> list[str]:  # noqa: F811

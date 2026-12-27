@@ -50,6 +50,20 @@ FOUND: dict[str, list[str]] = {
         "smart_changes:3103",
         "close_and_open_the_app:5487",
     ],
+    "a SMARTV switched off while the recorder says nothing (2026-12-27)": [
+        "smart_changes:8917",
+        "new_window:7713",
+        "smart_changes:90",
+        "close_and_open_the_app:1840",
+    ],
+    "only a SMARTV stays, is switched off, and the app opens again (2026-12-27)": [
+        "new_window:1",
+        "every_camera_leaves:1",
+        "close_and_open_the_app:1",
+        "smart_changes:90",
+        "new_window:2",
+        "close_and_open_the_app:2",
+    ],
 }
 
 

@@ -77,6 +77,8 @@ class Host:
                 win._on_grid_changed(2, 2)  # four cameras and it: two pages
                 win._open_detached_window(win._wall._placements[tile_id].page)
             else:
+                if not win._main_wall_cameras():  # it is the last tile here, which stays
+                    win._move_camera(next(iter(self.colours)), None)
                 win._move_camera(tile_id, win._detached[0])
         window = win._holder_of(tile_id)
         assert window is not None, "the SMARTV did not move"
@@ -155,8 +157,23 @@ class Host:
                 want = self.colours[cell.camera.id]
                 self.pictures += 1
                 if max(abs(a - b) for a, b in zip(got, want, strict=True)) > 45:
-                    found.append(f"the tile of {cell.camera.id} shows {got}, its camera {want}")
+                    found.append(
+                        f"the tile of {cell.camera.id} shows {got}, its camera {want}"
+                        f" ({self._about(wall, cell)})"
+                    )
         return found
+
+    @staticmethod
+    def _about(wall, cell) -> str:  # type: ignore[no-untyped-def]
+        """What explains a wrong picture that comes once in many walks."""
+        age = time.monotonic() - wall._last_frame_at.get(cell.camera.id, 0)
+        return (
+            f"{wall._rows}x{wall._cols}, {len(wall._cells)} tiles, alone {wall.solo}, "
+            f"SMARTV open {wall.smart_open}, live {wall._smart_live}, cameras {wall._scene_shown}, "
+            f"tile {cell.width()}x{cell.height()} {cell._status}, "
+            f"painted {cell._pixmap is not None}, newest {age:.2f} s old, "
+            f"waiting {cell.camera.id in wall._pending_frames}"
+        )
 
 
 def main() -> int:
