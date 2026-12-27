@@ -89,7 +89,8 @@ values to copy into the secrets. It needs only bash and curl.
 Before offering downloads, deploy the webapp's downloads page and configure
 its read-only bucket credentials (see the web portal's downloads
 documentation). Publish a release and verify that every download works signed
-out. Licenses (32 to 256 cameras; more than 256: contact sales) are sold at
+out. Licenses (32 cameras $99, 64 cameras $299, 96 cameras $499, 128 cameras
+$699, 256 cameras $999; more than 256: contact sales) are sold at
 [neurowatch.app/pricing](https://neurowatch.app/pricing) and activated in the
 app (**Settings → License**); they need no other download. Optional Cloud
 plans are separate.
