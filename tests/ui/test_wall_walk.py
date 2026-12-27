@@ -166,10 +166,11 @@ class Recorder:
 
     def settle(self, walk: Walk) -> None:
         win = walk.win
+        # Places are saved as cameras' are, also while it says nothing.
+        for stream_id, place in win._smart_watch._places.items():
+            self.smarts[stream_id] = replace(self.smarts[stream_id], position=tuple(place))
+        win._smart_watch._places = {}
         if not self.away:
-            for stream_id, place in win._smart_watch._places.items():
-                self.smarts[stream_id] = replace(self.smarts[stream_id], position=tuple(place))
-            win._smart_watch._places = {}
             self._tell_smart(win)
         for _ in range(2):  # the second one is not the first of its tile
             for reader in list(Reader.running):
