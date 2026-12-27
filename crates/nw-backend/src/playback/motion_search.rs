@@ -19,6 +19,22 @@ use super::session::{run_of, PlaybackSegment};
 
 const WIDTH: usize = 320;
 const HEIGHT: usize = 240;
+/// The one picture the area is drawn on; the search compares `SEARCH` ones.
+const PICTURE: Format = Format {
+    name: "RGB",
+    bytes: 3,
+    width: 960,
+    height: 540,
+    scaling: "bilinear",
+};
+const SEARCH: Format = Format {
+    name: "GRAY8",
+    bytes: 1,
+    width: WIDTH,
+    height: HEIGHT,
+    scaling: "nearest-neighbour",
+};
+const PICTURE_QUALITY: u8 = 85;
 const SAMPLE_MS: i64 = 200;
 const REFERENCE_MS: i64 = 500;
 const TILE: usize = 8;
@@ -29,6 +45,16 @@ const MAX_RANGE_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_HITS: usize = 5000;
 const MAX_FILES: usize = 20_000;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How recorded pictures are handed over: packed, one plane.
+#[derive(Clone, Copy)]
+struct Format {
+    name: &'static str,
+    bytes: usize,
+    width: usize,
+    height: usize,
+    scaling: &'static str,
+}
 
 #[derive(Clone, Copy, Deserialize)]
 struct Area {
@@ -374,7 +400,10 @@ impl MotionSearch {
                 if segments.len() > MAX_FILES {
                     return Err("Too many recording files. Narrow the time range.".into());
                 }
-                scan(&job, &request, &segments, area.as_deref(), &raster)
+                match area.as_deref() {
+                    Some(area) => search(&job, &request, &segments, area),
+                    None => load_picture(&job, &request, &segments),
+                }
             })();
             let mut status = job.status();
             if job.stopped() {
@@ -427,12 +456,12 @@ impl MotionSearch {
     }
 }
 
-fn scan(
+/// Find the moments something changed inside `area` (pixels of the small picture).
+fn search(
     job: &Job,
     request: &Request,
     segments: &[PlaybackSegment],
-    area: Option<&[usize]>,
-    masks: &MaskRaster,
+    area: &[usize],
 ) -> Result<(), String> {
     let mut comparison = Comparison::default();
     let mut previous: Option<&PlaybackSegment> = None;
@@ -455,51 +484,24 @@ fn scan(
         if from >= to {
             continue;
         }
-        let result = read_frames(
-            segment,
-            from,
-            to,
-            job,
-            SAMPLE_MS,
-            |at, mut pixels, aspect| {
-                last_at = at;
-                job.status().sampled_frames += 1;
-                if let Some(area) = area {
-                    comparison.sample(at, pixels, area);
-                    if comparison.hits.len() >= MAX_HITS {
-                        job.status().message =
-                            format!("Stopped at {MAX_HITS} changes. Narrow the time range.");
-                        return false;
-                    }
-                } else {
-                    // Historical masks are already baked into the video. Apply the
-                    // current masks as well before returning any picture to the UI.
-                    for (y, row) in pixels.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
-                        for &(start, end) in masks.row(y as u32) {
-                            if let Some(span) = row.get_mut(start as usize..end as usize) {
-                                span.fill(0);
-                            }
-                        }
-                    }
-                    let mut pgm = format!("P5\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
-                    pgm.extend_from_slice(&pixels);
-                    let mut status = job.status();
-                    status.picture_b64 =
-                        Some(base64::engine::general_purpose::STANDARD.encode(pgm));
-                    status.aspect = aspect;
-                    status.picture_at_ms = Some(at);
-                    return false;
-                }
-                job.progress(request, at);
-                true
-            },
-        );
+        let result = read_frames(segment, from, to, job, SAMPLE_MS, |at, pixels, _| {
+            last_at = at;
+            job.status().sampled_frames += 1;
+            comparison.sample(at, pixels, area);
+            if comparison.hits.len() >= MAX_HITS {
+                job.status().message =
+                    format!("Stopped at {MAX_HITS} changes. Narrow the time range.");
+                return false;
+            }
+            job.progress(request, at);
+            true
+        });
         if let Err(error) = result {
             tracing::warn!(%error, "Recording area search could not read a segment");
             job.status().skipped_files += 1;
             comparison.reset();
         }
-        if job.status().picture_b64.is_some() || comparison.hits.len() >= MAX_HITS {
+        if comparison.hits.len() >= MAX_HITS {
             break;
         }
     }
@@ -511,6 +513,82 @@ fn scan(
     Ok(())
 }
 
+/// The first recorded picture of the range, in colour, for drawing the area on.
+fn load_picture(job: &Job, request: &Request, segments: &[PlaybackSegment]) -> Result<(), String> {
+    let masks = MaskRaster::new(&job.masks, PICTURE.width as u32, PICTURE.height as u32);
+    for segment in segments {
+        if job.stopped() {
+            return Ok(());
+        }
+        let from = request.start_ms.max(segment.start_ts);
+        let to = request.end_ms.min(segment.end_ts);
+        if from >= to {
+            continue;
+        }
+        let mut taken = None;
+        let read = read_pictures(
+            segment,
+            from,
+            to,
+            job,
+            SAMPLE_MS,
+            PICTURE,
+            |at, pixels, aspect| {
+                taken = Some((at, pixels, aspect));
+                false
+            },
+        );
+        let picture = read.and_then(|()| {
+            taken
+                .map(|(at, pixels, aspect)| Ok((at, masked_jpeg(pixels, &masks)?, aspect)))
+                .transpose()
+        });
+        match picture {
+            Ok(Some((at, jpeg, aspect))) => {
+                let mut status = job.status();
+                status.sampled_frames = 1;
+                status.picture_b64 = Some(base64::engine::general_purpose::STANDARD.encode(jpeg));
+                status.aspect = aspect;
+                status.picture_at_ms = Some(at);
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "Recording area search could not load a picture");
+                job.status().skipped_files += 1;
+            }
+        }
+    }
+    if job.stopped() {
+        return Ok(());
+    }
+    Err("No readable recording pictures in this time range".into())
+}
+
+/// Historical masks are already baked into the video. The current masks are
+/// drawn as well, before the picture is encoded and leaves the recorder.
+fn masked_jpeg(mut pixels: Vec<u8>, masks: &MaskRaster) -> Result<Vec<u8>, String> {
+    const ROW: usize = PICTURE.width * PICTURE.bytes;
+    for (y, row) in pixels.as_chunks_mut::<ROW>().0.iter_mut().enumerate() {
+        for &(start, end) in masks.row(y as u32) {
+            // A mask that could not be drawn must not let the picture out.
+            row.get_mut(start as usize * PICTURE.bytes..end as usize * PICTURE.bytes)
+                .ok_or("Privacy mask outside the picture")?
+                .fill(0);
+        }
+    }
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, PICTURE_QUALITY)
+        .encode(
+            &pixels,
+            PICTURE.width as u32,
+            PICTURE.height as u32,
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(jpeg)
+}
+
 struct Pipeline(gst::Pipeline);
 
 impl Drop for Pipeline {
@@ -519,21 +597,41 @@ impl Drop for Pipeline {
     }
 }
 
-/// Decode one file at a time. Use stream time (rather than raw PTS) for
-/// later Matroska fragments whose timestamps continue the recording run.
+/// The small grey pictures the search compares; see `read_pictures`.
 fn read_frames(
     segment: &PlaybackSegment,
     from: i64,
     to: i64,
     job: &Job,
     sample_ms: i64,
+    consume: impl FnMut(i64, Vec<u8>, f64) -> bool,
+) -> Result<(), String> {
+    read_pictures(segment, from, to, job, sample_ms, SEARCH, consume)
+}
+
+/// Decode one file at a time. Use stream time (rather than raw PTS) for
+/// later Matroska fragments whose timestamps continue the recording run.
+fn read_pictures(
+    segment: &PlaybackSegment,
+    from: i64,
+    to: i64,
+    job: &Job,
+    sample_ms: i64,
+    format: Format,
     mut consume: impl FnMut(i64, Vec<u8>, f64) -> bool,
 ) -> Result<(), String> {
     let path = crate::pipeline::builder::gst_quote(&segment.path);
+    let Format {
+        name,
+        bytes,
+        width,
+        height,
+        scaling,
+    } = format;
     let description = format!(
         "filesrc location=\"{path}\" ! matroskademux name=demux demux.video_0 ! decodebin name=decode ! \
-         videoscale name=scale method=nearest-neighbour add-borders=false ! videoconvert ! \
-         video/x-raw,format=GRAY8,width={WIDTH},height={HEIGHT} ! \
+         videoscale name=scale method={scaling} add-borders=false ! videoconvert ! \
+         video/x-raw,format={name},width={width},height={height} ! \
          appsink name=frames sync=false max-buffers=2 drop=false"
     );
     let pipeline = Pipeline(
@@ -675,16 +773,17 @@ fn read_frames(
         )
         .map_err(|_| "Invalid search stride")?;
         let plane = frame.plane_data(0).map_err(|e| e.to_string())?;
-        if stride < WIDTH || plane.len() < stride * (HEIGHT - 1) + WIDTH {
+        let row_bytes = width * bytes;
+        if stride < row_bytes || plane.len() < stride * (height - 1) + row_bytes {
             return Err("Incomplete search picture".into());
         }
         let pixels = plane
             .chunks(stride)
-            .take(HEIGHT)
-            .flat_map(|row| row.iter().take(WIDTH).copied())
+            .take(height)
+            .flat_map(|row| row.iter().take(row_bytes).copied())
             .collect();
         let par = info.par();
-        let aspect = WIDTH as f64 / HEIGHT as f64 * f64::from(par.numer()) / f64::from(par.denom());
+        let aspect = width as f64 / height as f64 * f64::from(par.numer()) / f64::from(par.denom());
         if !consume(at, pixels, aspect) {
             break;
         }
@@ -966,6 +1065,28 @@ mod tests {
             end_ms,
             area: Some(area()),
         }
+    }
+
+    /// What a job runs, with an area or without one.
+    fn scan(
+        job: &Job,
+        request: &Request,
+        segments: &[PlaybackSegment],
+        area: Option<&[usize]>,
+        _masks: &MaskRaster,
+    ) -> Result<(), String> {
+        match area {
+            Some(area) => search(job, request, segments, area),
+            None => load_picture(job, request, segments),
+        }
+    }
+
+    fn picture(job: &Job) -> image::RgbImage {
+        let encoded = job.status().picture_b64.clone().unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        image::load_from_memory(&bytes).unwrap().to_rgb8()
     }
 
     fn job() -> Job {
@@ -1286,20 +1407,90 @@ mod tests {
                 end_ms: 11_400
             }]
         );
-        let preview = job();
+        let preview = Job {
+            masks: vec![PrivacyMask::rect(0.0, 0.0, 0.5, 1.0)],
+            ..job()
+        };
         scan(&preview, &request(12_000, 13_000), &segments, None, &masked).unwrap();
-        let status = preview.status();
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(status.picture_b64.as_ref().unwrap())
-            .unwrap();
-        let pixels = &decoded[decoded.len() - WIDTH * HEIGHT..];
-        assert!(pixels
-            .chunks(WIDTH)
-            .all(|row| row[..WIDTH / 2].iter().all(|&p| p == 0)));
-        assert!(pixels
-            .chunks(WIDTH)
-            .all(|row| row[WIDTH / 2..].iter().any(|&p| p > 100)));
-        drop(status);
+        let shown = picture(&preview);
+        assert_eq!(shown.dimensions(), (960, 540));
+        // A few columns at the edge are left out: JPEG blurs across it.
+        assert!(shown
+            .enumerate_pixels()
+            .filter(|(x, _, _)| *x < 470)
+            .all(|(_, _, pixel)| pixel.0.iter().all(|&value| value < 8)));
+        assert!(shown
+            .rows()
+            .all(|row| row.skip(490).any(|pixel| pixel.0.iter().all(|&v| v > 100))));
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// A still H.264 recording: left red, right blue, `width`×`height`.
+    fn colour_fixture(path: &str, width: u32, height: u32) {
+        let path = crate::pipeline::builder::gst_quote(path);
+        let half = width / 2;
+        let pipeline = Pipeline(
+            gst::parse::launch(&format!(
+                "videotestsrc num-buffers=10 pattern=solid-color foreground-color=0xffff0000 ! \
+                 video/x-raw,format=I420,width={half},height={height},framerate=10/1 ! mix.sink_0 \
+                 videotestsrc num-buffers=10 pattern=solid-color foreground-color=0xff0000ff ! \
+                 video/x-raw,format=I420,width={half},height={height},framerate=10/1 ! mix.sink_1 \
+                 compositor name=mix sink_1::xpos={half} ! \
+                 video/x-raw,format=I420,width={width},height={height} ! \
+                 x264enc speed-preset=ultrafast tune=zerolatency key-int-max=10 ! \
+                 h264parse ! matroskamux ! filesink location=\"{path}\""
+            ))
+            .unwrap()
+            .downcast::<gst::Pipeline>()
+            .unwrap(),
+        );
+        pipeline.0.set_state(gst::State::Playing).unwrap();
+        let message = pipeline
+            .0
+            .bus()
+            .unwrap()
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(10),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .unwrap();
+        assert_eq!(message.type_(), gst::MessageType::Eos, "{message:?}");
+    }
+
+    #[test]
+    fn the_loaded_picture_has_the_recordings_colours_shape_and_masks() {
+        gst::init().unwrap();
+        for (width, height) in [(640, 360), (640, 480)] {
+            let path =
+                std::env::temp_dir().join(format!("motion-search-colour-{}.mkv", Uuid::new_v4()));
+            colour_fixture(path.to_str().unwrap(), width, height);
+            let segments = [PlaybackSegment {
+                path: path.to_str().unwrap().into(),
+                start_ts: 0,
+                end_ts: 1_000,
+            }];
+            let preview = Job {
+                masks: vec![PrivacyMask::rect(0.0, 0.0, 1.0, 0.25)],
+                ..job()
+            };
+            let started = Instant::now();
+            load_picture(&preview, &request(0, 1_000), &segments).unwrap();
+            println!(
+                "{width}x{height}: {:?}, {} characters",
+                started.elapsed(),
+                preview.status().picture_b64.as_ref().unwrap().len()
+            );
+            let shape = preview.status().aspect;
+            assert!((shape - f64::from(width) / f64::from(height)).abs() < 0.01);
+            let shown = picture(&preview);
+            let [red, green, blue] = shown.get_pixel(200, 400).0;
+            assert!(red > 180 && green < 60 && blue < 60, "{red} {green} {blue}");
+            let [red, green, blue] = shown.get_pixel(760, 400).0;
+            assert!(blue > 180 && green < 60 && red < 60, "{red} {green} {blue}");
+            for x in [20, 200, 760, 940] {
+                assert!(shown.get_pixel(x, 60).0.iter().all(|&value| value < 8));
+            }
+            std::fs::remove_file(path).unwrap();
+        }
     }
 }
