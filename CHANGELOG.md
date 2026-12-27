@@ -22,6 +22,8 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   camera there. Moving a page takes its SMARTV along. Each window can have one
   open large. It is back in its window after a restart, and closing the window
   returns it to the main window.
+- **Fixed: a camera shown in two windows no longer slows down in one of them.** The
+  window that asked last used to set the frame rate for both.
 - **Fixed: the grid you pick is kept when one tile is open large.** Picking a
   grid now closes the large view first. Before, closing it brought the old grid
   back.

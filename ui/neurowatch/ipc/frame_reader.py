@@ -74,6 +74,43 @@ _IS_WINDOWS = sys.platform == "win32"
 logger = logging.getLogger(__name__)
 
 
+class _RingWishes:
+    """What the readers of one ring want of it. A ring has room for one wish,
+    and a camera can be on two walls of the app: they ask for the fastest rate
+    any of them wants (each keeps to its own), and for NV12 only if all of
+    them read it. One that stops takes only its own wish along."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._by_ring: dict[str, dict[object, tuple[int, bool]]] = {}
+
+    def ask(self, ring: str, reader: object, rate: int, nv12: bool) -> tuple[int, int]:
+        """``reader``'s wish now; what the ring is to say for all of them."""
+        with self._lock:
+            wishes = self._by_ring.setdefault(ring, {})
+            wishes[reader] = (rate, nv12)
+            return self._together(wishes)
+
+    def withdraw(self, ring: str, reader: object) -> tuple[int, int]:
+        with self._lock:
+            wishes = self._by_ring.get(ring, {})
+            wishes.pop(reader, None)
+            if not wishes:
+                self._by_ring.pop(ring, None)
+            return self._together(wishes)
+
+    @staticmethod
+    def _together(wishes: dict[object, tuple[int, bool]]) -> tuple[int, int]:
+        if not wishes:
+            return 0, 0
+        rates = [rate for rate, _nv12 in wishes.values()]
+        fastest = 0 if 0 in rates else max(rates)  # 0: no limit
+        return fastest, NV12_CAPABILITY if all(nv12 for _rate, nv12 in wishes.values()) else 0
+
+
+_wishes = _RingWishes()
+
+
 def frame_identity(ring: mmap.mmap | bytes | bytearray, slot: int) -> tuple[int, int]:
     """Read an optional per-slot identity; older rings have no trailer."""
     at = FRAME_IDENTITIES_OFFSET + slot * FRAME_IDENTITY_BYTES
@@ -365,10 +402,12 @@ class FrameReaderThread(Worker):
                                 if fps is None or fps <= 0
                                 else min(120_000, max(1, round(fps * 1000)))
                             )
+                            preview_rate, capability = _wishes.ask(
+                                shm_path, self, preview_rate, self._accept_nv12
+                            )
                             if preview_rate != requested_preview_rate:
                                 struct.pack_into("<I", mm, PREVIEW_RATE_OFFSET, preview_rate)
                                 requested_preview_rate = preview_rate
-                            capability = NV12_CAPABILITY if self._accept_nv12 else 0
                             if capability != requested_format:
                                 struct.pack_into("<I", mm, PREVIEW_FORMAT_OFFSET, capability)
                                 requested_format = capability
@@ -453,8 +492,9 @@ class FrameReaderThread(Worker):
                             self._stop_event.wait(self._poll_interval_ms / 1000)
                     finally:
                         # Release the request if the reader stops or changes rings.
-                        struct.pack_into("<I", mm, PREVIEW_RATE_OFFSET, 0)
-                        struct.pack_into("<I", mm, PREVIEW_FORMAT_OFFSET, 0)
+                        preview_rate, capability = _wishes.withdraw(shm_path, self)
+                        struct.pack_into("<I", mm, PREVIEW_RATE_OFFSET, preview_rate)
+                        struct.pack_into("<I", mm, PREVIEW_FORMAT_OFFSET, capability)
                         mm.close()
                         self._had_error = False
             except FileNotFoundError:
