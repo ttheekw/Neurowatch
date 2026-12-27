@@ -497,6 +497,9 @@ class VideoWallWidget(QWidget):
         # not become its minimum (see minimumSizeHint).
         self._grid.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         self.setStyleSheet("background-color: #080810;")
+        # Without this a widget of our own ignores that colour, and the light
+        # theme's window shows as white lines between the tiles.
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
 
         self._render_timer = QTimer(self)
         self._render_timer.setTimerType(Qt.TimerType.PreciseTimer)
