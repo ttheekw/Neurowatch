@@ -744,6 +744,15 @@ def every_camera_leaves(walk: Walk, rng: random.Random) -> None:
 
 
 @action
+def tiles_or_one_video(walk: Walk, _rng: random.Random) -> None:
+    """The other choice for a SMARTV opened large from now on."""
+    ui = walk.win._config.setdefault("ui", {})
+    ui["smartv_large"] = "tiles" if ui.get("smartv_large") == "video" else "video"
+    for wall in walk.walls:
+        wall.set_large_video(ui["smartv_large"] == "video")
+
+
+@action
 def close_and_open_the_app(walk: Walk, _rng: random.Random) -> None:
     before = walk.arrangement()
     close(walk.win)

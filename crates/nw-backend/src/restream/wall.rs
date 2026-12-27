@@ -74,6 +74,8 @@ pub struct Opened {
 
 struct Lease {
     ids: Vec<String>,
+    /// Those of `ids` to make a picture of though nobody plays them.
+    make: Vec<String>,
     open: Option<String>,
     until: Instant,
 }
@@ -173,6 +175,7 @@ impl WallScreens {
                 client.to_owned(),
                 Lease {
                     ids,
+                    make: Vec::new(),
                     open: open.map(|(stream, _)| stream.id.clone()),
                     until: now + lease.min(MAX_LEASE),
                 },
@@ -189,6 +192,22 @@ impl WallScreens {
             forward,
             enlarged: snapshot.settings.enlarged,
         })
+    }
+
+    /// `client`, whose lease was just taken, wants the picture of `ids` for
+    /// as long, though they are not set to play (opened large as one video).
+    pub(crate) fn make(&self, client: &str, ids: Vec<String>) {
+        if let Some(lease) = lock(&self.inner).leases.get_mut(client) {
+            lease.make = ids;
+            lease.make.retain(|id| lease.ids.contains(id));
+        }
+    }
+
+    /// Whether any desktop wants the picture of `id` so.
+    pub(crate) fn makes(&self, id: &str) -> bool {
+        let now = Instant::now();
+        let wanted = |lease: &Lease| lease.until > now && lease.make.iter().any(|one| one == id);
+        lock(&self.inner).leases.values().any(wanted)
     }
 
     /// Whether a desktop shows the tile of `id` now.

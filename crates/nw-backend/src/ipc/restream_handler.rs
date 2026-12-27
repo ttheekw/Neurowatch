@@ -22,7 +22,7 @@
 //!   restream.update_stream — {id, stream: {..}} → as `restream.get`; fields
 //!                     left out keep their saved value (administrators)
 //!   restream.remove_stream — {id} → as `restream.get` (administrators)
-//!   restream.watch  — {client_id, ids, open, ttl_ms} → {tiles: [{id, name,
+//!   restream.watch  — {client_id, ids, open, make, ttl_ms} → {tiles: [{id, name,
 //!                     key, position, playing, play, cameras}], opened}: a
 //!                     desktop shows the
 //!                     smart streams `ids` on its video wall for `ttl_ms`
@@ -31,6 +31,8 @@
 //!                     its picture while it is `playing`: made for a player,
 //!                     a browser, or its tile, when the user plays it there
 //!                     (`play`); `cameras` how many it shows.
+//!                     `make`: those of `ids` to make the picture of
+//!                     meanwhile though they are not set to play.
 //!                     `opened`: for `open`, laid out by the desktop, {id,
 //!                     cameras, forward, enlarged} (viewers;
 //!                     [`crate::restream::wall`])
@@ -250,8 +252,10 @@ impl RestreamHandler {
             open.as_ref().map(|(stream, snapshot)| (*stream, snapshot)),
             Duration::from_millis(request.ttl_ms),
         );
+        service.wall.make(&request.client_id, request.make);
         for stream in shown.iter().filter(|_| request.ttl_ms > 0) {
-            service.play_on_wall(&stream.id, stream.wall.play, &self.state);
+            let played = stream.wall.play || service.wall.makes(&stream.id);
+            service.play_on_wall(&stream.id, played, &self.state);
         }
         let tiles: Vec<Value> = on_wall
             .iter()
@@ -364,6 +368,8 @@ struct Watch {
     ids: Vec<String>,
     #[serde(default)]
     open: Option<String>,
+    #[serde(default)]
+    make: Vec<String>,
     #[serde(default)]
     ttl_ms: u64,
 }
@@ -732,6 +738,28 @@ mod tests {
         let stopped = watch(json!(["a"]), Value::Null).await;
         assert_eq!(stopped["tiles"][0]["play"], false);
         assert_eq!(stopped["tiles"][0]["playing"], false);
+        // Opened large as one video: made for that desktop meanwhile, also
+        // while another shows the same tile not played, and saved nowhere.
+        let ask = |client: &'static str, make: Value, ttl_ms: u64| {
+            let handler = &handler;
+            async move {
+                let asked =
+                    json!({"client_id": client, "ids": ["a"], "make": make, "ttl_ms": ttl_ms});
+                let reply = handler.dispatch("restream.watch", &asked).await.unwrap();
+                reply["tiles"][0].clone()
+            }
+        };
+        let large = ask("ui-1", json!(["a", "gone"]), 10_000).await;
+        assert_eq!(
+            (&large["playing"], &large["play"]),
+            (&json!(true), &json!(false))
+        );
+        assert_eq!(ask("ui-2", json!([]), 10_000).await["playing"], true);
+        assert_eq!(ask("ui-1", json!([]), 10_000).await["playing"], false);
+        assert_eq!(ask("ui-1", json!(["a"]), 0).await["playing"], false);
+        assert!(!service.wall.makes("a"), "its lease is over");
+        let on_disk = AppConfig::load_or_default(&cleanup.0).unwrap();
+        assert_eq!(on_disk.restream.streams[0]["wall"]["play"], false);
         // An edit that does not name it leaves it where it is.
         let edit = json!({"id": id, "stream": {"name": "Shop 2", "wall": {"shown": false}}});
         if let Ok(edited) = handler.dispatch("restream.update_stream", &edit).await {

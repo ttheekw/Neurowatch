@@ -390,6 +390,8 @@ class VideoWallWidget(QWidget):
         # One opened large: the picture made for a player when there is one
         # (_smart_live), else its cameras' own tiles, laid out here.
         self._smart_live = False
+        self._large_video = False  # ``ui.smartv_large``
+        self._live_by = 0.0  # when the video of an opened one must have come
         self._scene: SmartScene | None = None
         self._scene_shown = False
         self._scene_due: float | None = None
@@ -743,7 +745,8 @@ class VideoWallWidget(QWidget):
         self._end_layout_drag()
         self._end_scene()
         self._demand_before = self.desktop_demand()
-        self._smart_live = self._smart[tile_id].playing
+        self._smart_live = self._large_video
+        self._live_by = time.monotonic() + _SMART_CHANGE_S
         self._solo_camera_id = None
         self._solo_smart_id = tile_id
         self._page = 0
@@ -777,15 +780,34 @@ class VideoWallWidget(QWidget):
                     # shown again until the next one comes.
                     self._smart_frames.pop(tile_id, None)
                     self._smart_frame_at.pop(tile_id, None)
-            if tile_id == self._solo_smart_id and self._smart_live and not tile.playing:
-                # Its last picture stays until the cameras' tiles have theirs.
-                self._smart_live = False
-                self._scene_due = time.monotonic() + _SMART_CHANGE_S
-                self._demand_before = []
+            ended = tile_id == self._solo_smart_id and self._smart_live and not tile.playing
+            if ended and self._on_screen():
+                self._lay_out_instead()  # hidden, it only waits to be shown again
             elif index is not None and index < len(self._cells):
                 self._cells[index].set_smart(tile)
         self._retune()
         self._publish_demand()
+
+    def _on_screen(self) -> bool:
+        return self.isVisible() and not self.window().isMinimized()
+
+    def _lay_out_instead(self) -> None:
+        """There is no video of the one opened large: the cameras' tiles. Its
+        last picture stays until they have theirs."""
+        self._smart_live = False
+        self._scene_due = time.monotonic() + _SMART_CHANGE_S
+        self._demand_before = []
+
+    def set_large_video(self, on: bool) -> None:
+        """``ui.smartv_large``: one opened large from now on shows the one
+        video the recorder makes, not the cameras' own tiles."""
+        self._large_video = on
+
+    @property
+    def smart_made(self) -> str | None:
+        """The stream opened large that this wall shows as one video."""
+        tile = self._smart.get(self._solo_smart_id or "")
+        return tile.stream_id if tile is not None and self._smart_live else None
 
     @property
     def smart_open(self) -> str | None:
@@ -980,6 +1002,12 @@ class VideoWallWidget(QWidget):
     def check_smart(self) -> None:
         """Say so on a shown tile whose pictures have stopped."""
         now = time.monotonic()
+        large = self._smart.get(self._solo_smart_id or "")
+        if self._smart_live and large is not None and large.playing:
+            self._live_by = now + _SMART_CHANGE_S
+        elif self._smart_live and now > self._live_by and self._on_screen():
+            self._lay_out_instead()  # the recorder does not make it
+            self._publish_demand()
         for tile_id, index in self._cell_by_smart.items():
             last = self._smart_frame_at.get(tile_id)
             if last is not None and now - last > _SMART_STALE_S and index < len(self._cells):
@@ -1149,7 +1177,8 @@ class VideoWallWidget(QWidget):
         return sorted(p.cam_id for p in self.placements() if p.page == page)
 
     def _publish_demand(self) -> None:
-        demand, smart = tuple(self.desktop_demand()), (*self.smart_demand(), self.smart_open)
+        demand = tuple(self.desktop_demand())
+        smart = (*self.smart_demand(), self.smart_open, self.smart_made)
         if (demand, smart) != (self._demand, self._smart_demand):
             self._demand, self._smart_demand = demand, smart
             self.view_demand_changed.emit(list(demand))

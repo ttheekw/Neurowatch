@@ -1612,6 +1612,7 @@ impl RpcHandler {
                 "wall_drawings": cfg.ui.wall_drawings,
                 "show_counts": cfg.ui.show_counts,
                 "show_tile_info": cfg.ui.show_tile_info,
+                "smartv_large": cfg.ui.smartv_large,
                 "tile_plugins": cfg.ui.tile_plugins,
                 "drawings_on_analysed": cfg.ui.drawings_on_analysed,
             },

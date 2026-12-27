@@ -610,6 +610,18 @@ class SettingsDialog(QDialog):
             self._config.get("ui", {}).get("show_tile_info", True) is not False
         )
         wall_form.addRow(self._show_tile_info)
+        self._smartv_large = Segmented([("Camera tiles", "tiles"), ("One video", "video")])
+        self._smartv_large.setAccessibleName("SMARTV opened large")
+        large = self._config.get("ui", {}).get("smartv_large")
+        self._smartv_large.set_value("video" if large == "video" else "tiles")
+        wall_form.addRow("SMARTV opened large:", self._smartv_large)
+        large_hint = QLabel(
+            "Camera tiles: the app shows each camera itself and moves the tiles."
+            "\nOne video: the recorder makes one video of them, which takes more of its processor."
+        )
+        large_hint.setWordWrap(True)
+        set_label_role(large_hint, "hint")
+        wall_form.addRow("", large_hint)
         return wall
 
     def _build_preview_rates(self) -> QFrame:
@@ -2397,6 +2409,7 @@ class SettingsDialog(QDialog):
         cfg["ui"]["drawings_on_analysed"] = self._drawings_on_analysed.isChecked()
         cfg["ui"]["show_counts"] = self._show_counts.isChecked()
         cfg["ui"]["show_tile_info"] = self._show_tile_info.isChecked()
+        cfg["ui"]["smartv_large"] = str(self._smartv_large.value() or "tiles")
         cfg["ui"]["preview_fps"] = PreviewFps(
             single=int(self._fps_single.value()),
             wall=int(self._fps_wall.value()),

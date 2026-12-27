@@ -27,6 +27,10 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   **Stop** brings the logo back, and until you choose Play it uses no CPU. It pauses
   while its page or window is hidden and still plays after a restart. If somebody
   also watches it over restreaming or on the web, all share one picture.
+- **A SMARTV open large moves its cameras smoothly,** and you choose what it shows:
+  **Settings → Video Wall → SMARTV opened large**. **Camera tiles** (the default)
+  shows each camera in the app, also while the SMARTV plays in its tile. **One
+  video** shows the single picture the recorder makes, only while it is open.
 - **Edit Camera: the Detection tab is now called Plugins & Events,** with the boxes
   **Plugins** and **Camera's own events**. The fields of the Camera tab line up, and
   the empty gaps between them are gone.

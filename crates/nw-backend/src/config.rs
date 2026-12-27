@@ -405,6 +405,9 @@ pub struct UiConfig {
     /// The time, codec and frame rate strip on each live wall tile.
     #[serde(default = "default_true")]
     pub show_tile_info: bool,
+    /// What the desktop's video wall shows of a SMARTV opened large.
+    #[serde(default, deserialize_with = "known_or_default")]
+    pub smartv_large: SmartvLarge,
     /// What each camera's tile shows of its plugins (the tile's own buttons).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub tile_plugins: std::collections::BTreeMap<String, TilePluginView>,
@@ -443,6 +446,28 @@ impl WallDrawings {
             _ => None,
         }
     }
+}
+
+/// What the desktop's video wall shows of a SMARTV opened large.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SmartvLarge {
+    /// The cameras' own tiles, which the app moves.
+    #[default]
+    Tiles,
+    /// The one picture the recorder makes of them.
+    Video,
+}
+
+/// A value this version does not know is the default, never a config that
+/// cannot be read.
+fn known_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 /// Frames per second the desktop wall paints, by what is on screen. Only the
@@ -1228,6 +1253,7 @@ impl Default for AppConfig {
                 drawings_on_analysed: true,
                 show_counts: false,
                 show_tile_info: true,
+                smartv_large: SmartvLarge::default(),
                 tile_plugins: std::collections::BTreeMap::new(),
             },
             debug: DebugConfig::default(),

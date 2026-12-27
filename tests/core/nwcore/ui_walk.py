@@ -44,6 +44,7 @@ class Host:
         self.extra = {"smart_in_a_window": self.smart_in_a_window, "play_smart": self.play_smart}
         self.smart_seen = 0
         self.smart_played = 0
+        self.smart_as_video = 0
         self.slowest = 0.0
         self.slowest_what: list[str] = []
         self.waiting: list[str] = []
@@ -90,7 +91,7 @@ class Host:
         window.wall.smart_expand_requested.emit(tile_id)
         while not self._cameras_shown(window.wall) and time.monotonic() < opened + PICTURE_LIMIT_S:
             if window.wall._smart_live and self._smart_new(window.wall, tile_id, opened):
-                self.smart_played += 1  # it plays: the recorder's own picture, large
+                self.smart_as_video += 1  # the recorder's own picture, large
                 return
             QTest.qWait(20)
         shown = self._cameras_shown(window.wall)
@@ -151,7 +152,8 @@ class Host:
             if wall.smart_open is not None and not wall._scene_shown:
                 late.append("the SMARTV opened large shows no cameras")
             for cell in walk.cells(wall):
-                if cell.smart is not None and cell.smart.play and not wall._scene_shown:
+                video = wall.smart_made is not None
+                if cell.smart is not None and (cell.smart.play or video) and not wall._scene_shown:
                     if not self._smart_new(wall, cell.smart.tile_id, since) or cell.shows_card:
                         late.append("the SMARTV played in its tile shows no new picture")
                     self.smart_played += 1
@@ -220,7 +222,9 @@ def main() -> int:
         name, _, colour = entry.partition("=")
         colours[name] = tuple(int(part) for part in colour.split(","))
     host = Host(colours)
-    steps = options.steps.split(",") if options.steps else ["smart_in_a_window:0", "play_smart:0"]
+    first = ["smart_in_a_window:0", "tiles_or_one_video:0", "smart_in_a_window:0"]
+    first += ["tiles_or_one_video:0", "play_smart:0", "smart_in_a_window:0"]
+    steps = options.steps.split(",") if options.steps else first
     if not options.steps:
         steps += wall_walk.make_steps(options.seed, 5000, tuple(host.extra))
     until = time.monotonic() + options.seconds
@@ -248,6 +252,7 @@ def main() -> int:
                 "pictures": host.pictures,
                 "smart_in_a_window": host.smart_seen,
                 "smart_played": host.smart_played,
+                "smart_as_video": host.smart_as_video,
                 "menus_opened": walk.menus_opened,
             }
         )

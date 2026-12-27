@@ -1,12 +1,12 @@
 """The smart streams on the video wall: which there are, and which to draw.
 
 A stream being made anyway, or that the user plays in its tile, is shown as it
-is. One opened large that is
-not is laid out by the app from its own camera tiles; the recorder says which
-cameras are forward. It is asked while a desktop shows them (``restream.watch``),
-as the view lease does for cameras (``view_lease.py``), but apart from it: a
-smart stream is no camera, and a problem with one must not cost a camera its
-picture.
+is. One opened large is laid out by the app from its own camera tiles, the
+recorder saying which cameras are forward, or shown as one video, which the
+recorder then makes for as long (the setting ``ui.smartv_large``). It is asked
+while a desktop shows them (``restream.watch``), as the view lease does for
+cameras (``view_lease.py``), but apart from it: a smart stream is no camera, and
+a problem with one must not cost a camera its picture.
 """
 
 from __future__ import annotations
@@ -70,6 +70,8 @@ class SmartWatchWorker(Worker):
         #: Window key -> (what is on screen there, the one laid out large). The
         #: recorder keeps one large one per client, so each window is its own.
         self._views: dict[str, _View] = {_MAIN: ((), None)}
+        #: Those on screen to make a picture of though they are not played.
+        self._make: frozenset[str] = frozenset()
         self._places: dict[str, tuple[int, ...]] = {}
         self._plays: dict[str, bool] = {}
         self._generation = 0
@@ -95,19 +97,21 @@ class SmartWatchWorker(Worker):
         stream_ids: Iterable[str],
         opened: str | None = None,
         windows: Mapping[str, tuple[Iterable[str], str | None]] | None = None,
+        make: Iterable[str] = (),
     ) -> None:
         """Exactly these are on screen in the main window, and ``opened`` is
         laid out large; ``windows``: the same for each extra window with any.
-        Sent at once. Safe from any thread."""
+        ``make``: those of them all shown large as one video. Sent at once. Safe from any thread."""
         views: dict[str, _View] = {_MAIN: (tuple(sorted(set(stream_ids))), opened)}
         for key, (ids, large) in (windows or {}).items():
             shown = tuple(sorted(set(ids)))
             if shown or large is not None:
                 views[key] = (shown, large)
+        made = frozenset(make)
         with self._lock:
-            if views == self._views:
+            if (views, made) == (self._views, self._make):
                 return
-            self._views = views
+            self._views, self._make = views, made
         self._wake.set()
 
     def place(self, places: Mapping[str, tuple[int, ...]]) -> None:
@@ -156,7 +160,7 @@ class SmartWatchWorker(Worker):
         with self._lock:
             places, self._places = self._places, {}
             plays, self._plays = self._plays, {}
-            generation, views = self._generation, dict(self._views)
+            generation, views, make = self._generation, dict(self._views), self._make
         if places:
             tiles = [
                 {"id": stream_id, "position": dict(zip(_PLACE_KEYS, place, strict=True))}
@@ -173,18 +177,26 @@ class SmartWatchWorker(Worker):
             left = self._asked.get(key, -math.inf) + interval - time.monotonic()
             if everything or left <= 0:
                 self._asked[key] = time.monotonic()
-                self._ask(key, shown, opened, generation)
+                self._ask(key, shown, opened, sorted(make.intersection(shown)), generation)
                 left = interval
             wait = min(wait, left)
         return wait
 
-    def _ask(self, key: str, shown: tuple[str, ...], opened: str | None, generation: int) -> None:
+    def _ask(
+        self,
+        key: str,
+        shown: tuple[str, ...],
+        opened: str | None,
+        make: list[str],
+        generation: int,
+    ) -> None:
         reply = self._call(
             "restream.watch",
             {
                 "client_id": self._client(key),
                 "ids": list(shown),
                 "open": opened,
+                "make": make,
                 "ttl_ms": LEASE_TTL_MS,
             },
         )

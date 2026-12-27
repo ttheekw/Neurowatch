@@ -343,6 +343,7 @@ def test_an_answer_for_a_closed_one_changes_nothing(qtbot) -> None:
 
 def test_one_that_is_played_shows_the_ready_picture_until_nobody_does(qtbot) -> None:
     wall = _smart_wall(qtbot, tile=PLAYED)
+    wall.set_large_video(True)
     _open(wall)
     assert wall.smart_demand() == ["s1"] and wall.smart_open is None
     _scene(wall, "cam-1")
@@ -357,6 +358,49 @@ def test_one_that_is_played_shows_the_ready_picture_until_nobody_does(qtbot) -> 
     wall._last_frame_at.update(dict.fromkeys(CAMS, now))
     _scene(wall)
     assert _shown(wall) == list(CAMS)
+
+
+def test_a_played_one_opened_large_is_made_of_tiles_unless_video_was_chosen(qtbot) -> None:
+    wall = _smart_wall(qtbot, tile=PLAYED)
+    _open(wall)
+    assert wall.smart_open == "s1" and wall.smart_made is None
+    _scene(wall, "cam-1")
+    assert _shown(wall) == list(CAMS)
+    assert wall.smart_demand() == [], "its video is asked for no more"
+    _close(wall)
+    assert wall.smart_demand() == ["s1"]
+
+
+def test_one_video_is_asked_for_though_nobody_plays_it(qtbot, monkeypatch) -> None:
+    wall = _smart_wall(qtbot)
+    wall.set_large_video(True)
+    _open(wall)
+    assert wall.smart_made == "s1" and wall.smart_open is None
+    assert wall.smart_demand() == ["s1"] and wall.desktop_demand() == []
+    assert wall._cells[0].shows_card, "until its first picture"
+    wall.set_smart_tiles([PLAYED])
+    _picture(wall)
+    wall.set_large_video(False)
+    assert wall.smart_made == "s1", "changed for the next one opened"
+    # Hidden, the recorder stops making it: it waits to be shown again.
+    monkeypatch.setattr(wall, "_on_screen", lambda: False)
+    wall.set_smart_tiles([SHOP])
+    wall._live_by = -math.inf
+    wall.check_smart()
+    assert wall.smart_made == "s1"
+    _close(wall)
+    assert wall.smart_made is None
+
+
+def test_a_video_the_recorder_does_not_make_becomes_tiles(qtbot) -> None:
+    wall = _smart_wall(qtbot)
+    wall.set_large_video(True)
+    _open(wall)
+    wall.check_smart()
+    assert wall.smart_made == "s1", "given a moment"
+    wall._live_by = -math.inf
+    wall.check_smart()
+    assert wall.smart_made is None and wall.smart_open == "s1"
 
 
 def test_more_cameras_than_tiles_get_their_surfaces_a_few_at_a_time(qtbot, monkeypatch) -> None:
@@ -523,6 +567,36 @@ def test_play_reaches_the_recorder_and_the_tile_at_once(win, monkeypatch) -> Non
     assert asked == [("s1", True)]
 
 
+def test_the_setting_reaches_every_window_and_the_recorder(win, monkeypatch) -> None:  # noqa: F811
+    asked: list[object] = []
+    monkeypatch.setattr(win._smart_watch, "set_shown", lambda *what: asked.append(what))
+    _show(win)
+    win._apply_settings()
+    win._wall.set_solo_smart(TILE)
+    win._sync_view_demand()
+    assert asked[-1][1] == "s1" and asked[-1][3] == [], "tiles, by default"
+    win._wall.set_solo_camera(None)
+    win._config.setdefault("ui", {})["smartv_large"] = "video"
+    win._apply_settings()
+    assert all(wall._large_video for wall in win._walls())
+    win._wall.set_solo_smart(TILE)
+    win._sync_view_demand()
+    assert asked[-1][1] is None and asked[-1][3] == ["s1"]
+
+
+def test_settings_choose_tiles_or_one_video(qtbot, monkeypatch) -> None:
+    from neurowatch.dialogs.settings_dialog import SettingsDialog
+
+    monkeypatch.setattr(SettingsDialog, "_scan_drives", lambda self: None)
+    monkeypatch.setattr(SettingsDialog, "_read_archive_status", lambda self: None)
+    for saved, shown in ((None, "tiles"), ("video", "video"), ("newer", "tiles")):
+        dialog = SettingsDialog({"ui": {} if saved is None else {"smartv_large": saved}})
+        qtbot.addWidget(dialog)
+        assert dialog.get_config()["ui"]["smartv_large"] == shown
+    dialog._smartv_large.set_value("video")
+    assert dialog.get_config()["ui"]["smartv_large"] == "video"
+
+
 def test_a_saved_layout_comes_back_and_the_smart_tile_gives_way(win) -> None:  # noqa: F811
     _load(win, 4)
     wall = win._wall
@@ -592,6 +666,17 @@ def test_the_worker_says_play_before_it_asks_again(qtbot, watch) -> None:
     qtbot.waitUntil(lambda: len(recorder.calls) >= 2)
     assert recorder.calls[0] == ("restream.play_tile", {"id": "s1", "play": True})
     assert recorder.calls[1][0] == "restream.watch"
+
+
+def test_the_worker_says_which_to_make_while_on_screen(qtbot, watch) -> None:
+    worker, recorder = watch
+    worker.set_shown(["s1"], None, {"2": (["s2"], None)}, ["s2"])
+    worker.start()
+    qtbot.waitUntil(lambda: len(recorder.calls) >= 2)
+    asked = {call["client_id"]: call["make"] for _, call in recorder.calls}
+    assert asked == {"ui-1": [], "ui-1-2": ["s2"]}
+    worker.set_shown(["s1"], None, {"2": (["s2"], None)})
+    qtbot.waitUntil(lambda: recorder.calls[-1][1]["make"] == [] and len(recorder.calls) >= 4)
 
 
 def test_a_recorder_that_is_away_costs_nothing(qtbot, watch) -> None:

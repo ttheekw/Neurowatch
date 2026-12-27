@@ -190,10 +190,11 @@ class Recorder:
             self.smarts[stream_id] = replace(self.smarts[stream_id], play=on)
         win._smart_watch._plays = {}
         # One has a picture while somebody else plays it, and one played in its
-        # tile while a window shows it.
+        # tile, or opened large as one video, while a window shows it.
         shown = {i for ids, _open in win._smart_watch._views.values() for i in ids}
         for stream_id, tile in self.smarts.items():
-            playing = stream_id in self.elsewhere or (tile.play and stream_id in shown)
+            wanted = tile.play or stream_id in win._smart_watch._make
+            playing = stream_id in self.elsewhere or (wanted and stream_id in shown)
             self.smarts[stream_id] = replace(tile, playing=playing)
         if not self.away:
             self._tell_smart(win)

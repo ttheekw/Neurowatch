@@ -1479,6 +1479,12 @@ impl AppState {
             if let Some(v) = ui.at("show_tile_info").as_bool() {
                 self.config.ui.show_tile_info = v;
             }
+            if let Some(Ok(large)) = ui
+                .get("smartv_large")
+                .map(|v| serde_json::from_value(v.clone()))
+            {
+                self.config.ui.smartv_large = large;
+            }
             if let Some(Ok(tiles)) = ui.get("tile_plugins").map(|v| {
                 serde_json::from_value::<
                     std::collections::BTreeMap<String, crate::config::TilePluginView>,
@@ -3252,6 +3258,32 @@ mod tests {
         assert!(!st.config.ui.show_tile_info, "kept when a save omits it");
         let saved: AppConfig = serde_json::from_str(&saved).expect("the config reads back");
         assert!(!saved.ui.show_tile_info, "survives a restart");
+    }
+
+    #[tokio::test]
+    async fn a_smartv_opened_large_is_made_of_tiles_until_chosen_otherwise() {
+        use crate::config::{SmartvLarge, UiConfig};
+        for ui in [
+            serde_json::json!({"theme": "dark", "fullscreen": true}),
+            serde_json::json!({"theme": "dark", "fullscreen": true, "smartv_large": "newer"}),
+        ] {
+            let read: UiConfig = serde_json::from_value(ui).expect("the config still loads");
+            assert_eq!(read.smartv_large, SmartvLarge::Tiles);
+        }
+        let mut st = app_state(AppConfig::default());
+        for ui in [
+            serde_json::json!({"smartv_large": "video"}),
+            serde_json::json!({"theme": "dark"}),
+            serde_json::json!({"smartv_large": "nonsense"}),
+        ] {
+            st.update_config_settings(&serde_json::json!({ "ui": ui }))
+                .expect("settings should save");
+        }
+        let saved = std::fs::read_to_string(&st.config_path).expect("the config was written");
+        let _ = std::fs::remove_file(&st.config_path);
+        assert_eq!(st.config.ui.smartv_large, SmartvLarge::Video);
+        let saved: AppConfig = serde_json::from_str(&saved).expect("the config reads back");
+        assert_eq!(saved.ui.smartv_large, SmartvLarge::Video);
     }
 
     #[tokio::test]

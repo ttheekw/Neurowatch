@@ -87,11 +87,14 @@ def test_r12_random_use_of_the_wall_costs_no_picture_and_no_recording(
     record_property("slowest_after", walk["slowest_what"])
     record_property("smart_in_a_window", walk["smart_in_a_window"])
     record_property("smart_played", walk["smart_played"])
+    record_property("smart_as_video", walk["smart_as_video"])
     record_property("menus_opened", sorted(set(walk["menus_opened"])))
     assert not walk["problems"], (
         "\n".join(walk["problems"]) + "\n\nafter these steps:\n" + ",".join(walk["steps"])
     )
-    assert walk["smart_in_a_window"] >= 1 and walk["smart_played"] >= 1
+    # Opened large both ways: its cameras' tiles (played or not), and one video.
+    assert walk["smart_in_a_window"] >= 2 and walk["smart_played"] >= 1
+    assert walk["smart_as_video"] >= 1
     assert len(walk["steps"]) >= FEWEST_STEPS and walk["pictures"] > FEWEST_STEPS
 
     # Recording never noticed.
