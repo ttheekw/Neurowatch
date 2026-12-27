@@ -442,7 +442,8 @@ def _generic_words(guide: BrandGuide) -> tuple[str, ...]:
 
 def choices() -> list[tuple[str, str]]:
     """(id, label) for the brand picker, grouped by tier."""
-    tier_names = {1: "", 2: " (app switch)", 3: " (cloud-only)"}
+    # Never "cloud-only" here: it read as NeuroWatch Cloud.
+    tier_names = {1: "", 2: " (turn on in its app first)", 3: " (might not be supported)"}
     return [(g.brand_id, f"{g.label}{tier_names[g.tier]}") for g in _GUIDES]
 
 

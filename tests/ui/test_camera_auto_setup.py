@@ -583,3 +583,14 @@ def test_the_main_streams_audio_and_ptz_are_shown(qtbot: object, backend: FakeBa
     # Streams saved with a camera say nothing they do not know.
     dlg._show_stream_choices([], None, None)
     assert not dlg._media_info.isVisibleTo(dlg)
+
+
+def test_the_make_picker_says_what_might_not_work() -> None:
+    from neurowatch.models.camera_brands import choices
+
+    labels = dict(choices())
+    assert labels["wyze"] == "Wyze (might not be supported)"
+    assert labels["eufy"] == "Eufy (turn on in its app first)"
+    assert not any("cloud" in label.lower() for label in labels.values()), (
+        "not to be taken for NeuroWatch Cloud"
+    )

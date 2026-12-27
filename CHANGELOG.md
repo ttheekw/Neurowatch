@@ -80,7 +80,8 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   that fails says what to do next.
 - **Brand help in Add Camera.** Pick or detect the camera's maker to see which
   password it uses (for example the EZVIZ verification code, or the Tapo
-  Camera Account), how to turn its RTSP on, and whether it is cloud-only.
+  Camera Account), how to turn its RTSP on, and whether it might not be
+  supported.
 - **Audio and PTZ are shown for the main stream** after Load Streams.
 - **Fixed: a camera picked in Search Network without ONVIF** now has its
   streams looked for at the usual RTSP addresses. ONVIF is also tried on port
