@@ -300,3 +300,19 @@ def _send(widget: object, event: object) -> None:
     from PySide6.QtWidgets import QApplication
 
     QApplication.sendEvent(widget, event)
+
+
+def test_resizable_dialogs_are_sized_with_resize_window() -> None:
+    """On Wayland ``self.resize()`` sizes the window over the screen: the card in
+    it opened as small as its content allows."""
+    from pathlib import Path
+
+    ui = Path(__file__).resolve().parents[2] / "ui/neurowatch"
+    sources = {path: path.read_text(encoding="utf-8") for path in ui.rglob("*.py")}
+    chrome = [
+        path
+        for path, text in sources.items()
+        if "install_dialog_chrome(" in text and "resizable=True)" in text
+    ]
+    assert len(chrome) > 8
+    assert [path.name for path in chrome if "self.resize(" in sources[path]] == []

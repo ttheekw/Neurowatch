@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QSize, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -49,7 +49,7 @@ from neurowatch.utils.dialogs import run_dialog
 from neurowatch.utils.screens import screen_of
 from neurowatch.utils.threads import Worker
 from neurowatch.widgets.form_parts import SectionMenu
-from neurowatch.widgets.window_chrome import install_dialog_chrome
+from neurowatch.widgets.window_chrome import install_dialog_chrome, resize_window
 
 ROLES: tuple[tuple[str, str, str], ...] = (
     ("viewer", "Viewer", "Watches live video and recordings and reviews events."),
@@ -307,13 +307,6 @@ class UsersDialog(QDialog):
         self.requires_sign_in_now = False
         self.setWindowTitle("Users & Permissions")
         self.setMinimumSize(820, 560)
-        screen = screen_of(parent)
-        if screen is not None:  # room for the sign-in forms on a larger screen
-            available = screen.availableGeometry()
-            self.resize(
-                max(820, min(980, int(available.width() * 0.75))),
-                max(560, min(760, int(available.height() * 0.75))),
-            )
         apply_dialog_theme(self)
         outer = install_dialog_chrome(self, "Users & permissions", resizable=True)
         outer.setSpacing(10)
@@ -394,6 +387,14 @@ class UsersDialog(QDialog):
         # Each page has its own main action.
         set_button_variant(close.button(QDialogButtonBox.StandardButton.Close), "secondary")
         outer.addWidget(close)
+        screen = screen_of(parent)
+        if screen is not None:  # room for the sign-in forms on a larger screen
+            available = screen.availableGeometry()
+            size = QSize(
+                max(820, min(980, int(available.width() * 0.75))),
+                max(560, min(760, int(available.height() * 0.75))),
+            )
+            resize_window(self, size.expandedTo(self.minimumSizeHint()))
         self._calls.run("accounts.get", {}, self._loaded)
         self._sync()
 

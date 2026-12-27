@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QPixmap
 
@@ -159,3 +161,56 @@ def test_dialog_loads_a_recorded_still_and_searches_the_drawn_range(qtbot, monke
     assert dialog.progress.value() == 100
     assert dialog.results.currentItem().data(Qt.ItemDataRole.UserRole) == start_ms + 500
     dialog.close()
+
+
+def _dialog(qtbot) -> motion_area_search.MotionAreaSearch:
+    dialog = motion_area_search.MotionAreaSearch(
+        "unix:/tmp/test.sock",
+        [CameraConfig(id="cam", name="Gate", url="rtsp://camera/stream")],
+        "cam",
+        1_750_000_020_000,
+        1_750_003_620_000,
+    )
+    qtbot.addWidget(dialog)
+    return dialog
+
+
+def test_it_opens_at_its_own_size_where_windows_cannot_be_placed(qtbot, monkeypatch):
+    """On Wayland a plain resize() changed the window over the screen, not the card."""
+    from neurowatch.widgets import window_chrome
+
+    monkeypatch.setattr(window_chrome, "positions_windows", lambda: False)
+    dialog = _dialog(qtbot)
+    dialog.show()
+    overlay = window_chrome.card_overlay(dialog)
+    assert overlay is not None
+    assert overlay._shell.size() == motion_area_search._OPENING_SIZE
+
+
+def test_progress_and_cancel_show_only_while_it_works(qtbot):
+    dialog = _dialog(qtbot)
+    dialog.show()
+    assert not dialog.progress.isVisible() and not dialog.cancel.isVisible()
+    assert not dialog.progress.isTextVisible(), "a thin bar cuts the text off"
+    before = dialog.canvas.geometry()
+    dialog._worker = SimpleNamespace(isInterruptionRequested=lambda: False)
+    dialog._update_controls()
+    assert dialog.progress.isVisible() and dialog.cancel.isVisible()
+    assert dialog.canvas.geometry() == before, "nothing moves"
+    dialog._worker = None
+    dialog._done({"state": "complete", "hits": [], "sampled_frames": 9})
+    assert not dialog.progress.isVisible()
+    assert dialog.status.text() == "No changes found in this area."
+
+
+def test_results_name_the_day_only_over_several_days(qtbot):
+    dialog = _dialog(qtbot)
+    hit = {"start_ms": 1_750_000_081_250, "end_ms": 1_750_000_083_000}
+    found = {"state": "complete", "hits": [hit], "sampled_frames": 9}
+    dialog._done(found)
+    item = dialog.results.item(0)
+    assert item.text().count(":") == 4 and "." not in item.text() and "-" not in item.text()
+    assert ".250" in item.toolTip()
+    dialog.end.setDateTime(dialog.end.dateTime().addDays(1))
+    dialog._done(found)
+    assert "-" in dialog.results.item(0).text()

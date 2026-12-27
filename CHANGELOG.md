@@ -22,6 +22,10 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   camera there. Moving a page takes its SMARTV along. Each window can have one
   open large. It is back in its window after a restart, and closing the window
   returns it to the main window.
+- **Search recordings for motion has a clearer window.** The camera and times are in
+  one row, the picture is large with the changes found beside it, and progress shows
+  only while it works.
+- **Fixed: that window and Users & Permissions opened too small on Wayland desktops.**
 - **A SMARTV you play keeps its own frame rate.** In a player or on the web it no
   longer slows down when the video wall shows its cameras at a lower rate, as a
   wall of more than 16 tiles does. The same goes for Stitched and Motion Views.

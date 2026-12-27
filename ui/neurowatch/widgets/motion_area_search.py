@@ -6,27 +6,36 @@ import base64
 from copy import deepcopy
 from typing import Any
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPaintEvent, QPen, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
-    QFormLayout,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
     QProgressBar,
     QPushButton,
+    QVBoxLayout,
     QWidget,
 )
 
 from neurowatch.ipc.sync_client import SyncIpcClient
 from neurowatch.models.camera import CameraConfig
-from neurowatch.theme import set_button_variant, style_calendar
+from neurowatch.theme import (
+    active_colors,
+    apply_dialog_theme,
+    set_button_variant,
+    set_label_role,
+    style_calendar,
+)
 from neurowatch.utils import recorder_time
 from neurowatch.utils.threads import Worker, retire
-from neurowatch.widgets.window_chrome import install_dialog_chrome
+from neurowatch.widgets.window_chrome import install_dialog_chrome, resize_window
+
+_OPENING_SIZE = QSize(900, 600)
 
 
 class AreaPicture(QWidget):
@@ -36,7 +45,7 @@ class AreaPicture(QWidget):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setMinimumSize(320, 220)
+        self.setMinimumSize(400, 225)
         self.setAccessibleName("Drag a rectangle on the recorded camera picture")
         self.picture = QPixmap()
         self.aspect = 4 / 3
@@ -97,10 +106,14 @@ class AreaPicture(QWidget):
 
     def paintEvent(self, _event: QPaintEvent) -> None:
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#171717"))
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        colors = active_colors()
+        painter.fillRect(self.rect(), QColor(colors.surface_sunken))
         if self.picture.isNull():
-            painter.setPen(QColor("#d0d0d0"))
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Load a recorded picture")
+            painter.setPen(QColor(colors.border))
+            painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
+            painter.setPen(QColor(colors.text_muted))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No picture loaded")
             return
         rect = self.picture_rect()
         painter.drawPixmap(rect, self.picture, QRectF(self.picture.rect()))
@@ -173,72 +186,112 @@ class MotionAreaSearch(QDialog):
         self._preview = False
         self._range_ms = (start_ms, end_ms)
 
+        apply_dialog_theme(self)
         layout = install_dialog_chrome(self, "Search recordings for motion", resizable=True)
-        form = QFormLayout()
+        choices = QGridLayout()
+        choices.setHorizontalSpacing(12)
+        choices.setVerticalSpacing(4)
         self.camera = QComboBox()
+        self.camera.setMinimumWidth(160)
         for camera in cameras:
             self.camera.addItem(camera.name, camera.id)
         if camera_id is not None:
             self.camera.setCurrentIndex(max(0, self.camera.findData(camera_id)))
-        form.addRow("Camera", self.camera)
         self.start = recorder_time.datetime_edit(start_ms)
         self.end = recorder_time.datetime_edit(end_ms)
         for field in (self.start, self.end):
             field.setCalendarPopup(True)
             field.setDisplayFormat("yyyy-MM-dd HH:mm")
+            field.setToolTip(recorder_time.shown_in_text())
             style_calendar(field.calendarWidget())
-        form.addRow("From", self.start)
-        form.addRow("To", self.end)
-        layout.addLayout(form)
-        layout.addWidget(QLabel(recorder_time.shown_in_text()))
-
-        self.load_picture = QPushButton("Load Recorded Picture")
+        named: tuple[tuple[str, QWidget], ...] = (
+            ("Camera", self.camera),
+            ("From", self.start),
+            ("To", self.end),
+        )
+        for column, (name, widget) in enumerate(named):
+            label = QLabel(name)
+            set_label_role(label, "sectionLabel")
+            label.setBuddy(widget)
+            widget.setAccessibleName(name)
+            choices.addWidget(label, 0, column)
+            choices.addWidget(widget, 1, column)
+        self.load_picture = QPushButton("Load Picture")
+        self.load_picture.setToolTip("Show a recorded picture from this time range to draw on")
+        set_button_variant(self.load_picture, "secondary")
         self.load_picture.clicked.connect(lambda: self._launch(preview=True))
-        layout.addWidget(self.load_picture)
+        choices.addWidget(self.load_picture, 1, len(named))
+        choices.setColumnStretch(0, 1)
+        layout.addLayout(choices)
+        zone = QLabel(recorder_time.shown_in_text())
+        set_label_role(zone, "hint")
+        layout.addWidget(zone)
+
+        body = QHBoxLayout()
+        body.setSpacing(16)
         self.canvas = AreaPicture()
         self.canvas.changed.connect(self._update_controls)
-        layout.addWidget(self.canvas, 3)
-        info = QLabel(
-            "Drag over the area to search. Compares recorded pictures up to five times "
-            "per second, including small changed patches, and reduces hits from even "
-            "lighting changes. Very brief or subtle motion may be missed. Shadows and "
-            "heavy compression can still count. Up to 24 hours per search."
-        )
-        info.setWordWrap(True)
-        layout.addWidget(info)
-        actions = QHBoxLayout()
-        self.search = QPushButton("Search Area")
-        set_button_variant(self.search, "primary")
-        self.search.clicked.connect(lambda: self._launch(preview=False))
-        actions.addWidget(self.search)
-        self.cancel = QPushButton("Cancel Search")
-        self.cancel.clicked.connect(self._cancel)
-        actions.addWidget(self.cancel)
-        layout.addLayout(actions)
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 100)
-        layout.addWidget(self.progress)
+        body.addWidget(self.canvas, 5)
+        found = QVBoxLayout()
+        found.setSpacing(4)
+        self.found = QLabel("Changes found")
+        set_label_role(self.found, "sectionLabel")
+        found.addWidget(self.found)
+        self.results = QListWidget()
+        self.results.setMinimumWidth(210)
+        self.results.setAccessibleName("Changed moments; double-click or press Enter to review")
+        self.results.itemActivated.connect(self._review)
+        found.addWidget(self.results, 1)
+        body.addLayout(found, 2)
+        layout.addLayout(body, 1)
+
         self.status = QLabel("Choose a camera and time range, then load a picture.")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
-        self.results = QListWidget()
-        self.results.setAccessibleName("Changed moments; double-click or press Enter to review")
-        self.results.itemActivated.connect(self._review)
-        layout.addWidget(self.results, 2)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setTextVisible(False)
+        self.progress.setAccessibleName("Search progress")
+        # Its place stays, so nothing moves when a search starts or ends.
+        policy = self.progress.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.progress.setSizePolicy(policy)
+        layout.addWidget(self.progress)
+        info = QLabel(
+            "Up to 24 hours per search. Very brief or faint movement can be missed, and "
+            "shadows can count as movement."
+        )
+        info.setWordWrap(True)
+        set_label_role(info, "hint")
+        layout.addWidget(info)
+
         bottom = QHBoxLayout()
+        self.cancel = QPushButton("Cancel Search")
+        set_button_variant(self.cancel, "secondary")
+        self.cancel.clicked.connect(self._cancel)
+        bottom.addWidget(self.cancel)
+        bottom.addStretch(1)
+        close = QPushButton("Close")
+        set_button_variant(close, "secondary")
+        close.clicked.connect(self.close)
+        bottom.addWidget(close)
         self.review = QPushButton("Review Selected Moment")
+        set_button_variant(self.review, "secondary")
         self.review.clicked.connect(self._review_selected)
         self.results.currentItemChanged.connect(lambda *_: self._update_controls())
         bottom.addWidget(self.review)
-        close = QPushButton("Close")
-        close.clicked.connect(self.close)
-        bottom.addWidget(close)
+        self.search = QPushButton("Search Area")
+        set_button_variant(self.search, "primary")
+        self.search.clicked.connect(lambda: self._launch(preview=False))
+        bottom.addWidget(self.search)
         layout.addLayout(bottom)
         self.camera.currentIndexChanged.connect(self._invalidate)
         self.start.dateTimeChanged.connect(self._invalidate)
         self.end.dateTimeChanged.connect(self._invalidate)
         self._update_controls()
-        self.resize(660, 720)
+        # Not resize(): on Wayland the window is the screen's, and the card in it
+        # would open as narrow as its content allows.
+        resize_window(self, _OPENING_SIZE.expandedTo(self.minimumSizeHint()))
 
     def cameras_changed(self, cameras: list[CameraConfig]) -> bool:
         """Discard a drawing picture if its camera or saved masks changed."""
@@ -261,6 +314,12 @@ class MotionAreaSearch(QDialog):
         self.cancel.setEnabled(
             self._worker is not None and not self._worker.isInterruptionRequested()
         )
+        # The next step stands out: first a picture, then the search.
+        set_button_variant(
+            self.load_picture, "primary" if self.canvas.picture.isNull() else "secondary"
+        )
+        self.cancel.setVisible(busy)
+        self.progress.setVisible(busy)
         self.review.setEnabled(not busy and self.results.currentItem() is not None)
 
     def _picked_range(self) -> tuple[int, int]:
@@ -334,11 +393,18 @@ class MotionAreaSearch(QDialog):
                 )
                 self.status.setText(f"Picture from {at}. Drag a rectangle, then Search Area.")
         else:
+            several_days = self.start.date() != self.end.date()
             for hit in result.get("hits", []):
                 start, end = int(hit["start_ms"]), int(hit["end_ms"])
-                first = recorder_time.qdatetime_for(start).toString("yyyy-MM-dd HH:mm:ss.zzz")
-                last = recorder_time.qdatetime_for(end).toString("yyyy-MM-dd HH:mm:ss.zzz")
-                item = QListWidgetItem(f"{first} – {last}")
+                first, last = (recorder_time.qdatetime_for(at) for at in (start, end))
+                day = first.toString("MM-dd ") if several_days else ""
+                item = QListWidgetItem(
+                    f"{day}{first.toString('HH:mm:ss')} – {last.toString('HH:mm:ss')}"
+                )
+                item.setToolTip(
+                    f"{first.toString('yyyy-MM-dd HH:mm:ss.zzz')} – "
+                    f"{last.toString('yyyy-MM-dd HH:mm:ss.zzz')}"
+                )
                 item.setData(Qt.ItemDataRole.UserRole, start)
                 self.results.addItem(item)
             if self.results.count():
@@ -346,6 +412,10 @@ class MotionAreaSearch(QDialog):
             summary = (
                 "Cancelled. Partial results."
                 if result["state"] == "cancelled"
+                else "No changes found in this area."
+                if not self.results.count()
+                else "1 changed moment found."
+                if self.results.count() == 1
                 else f"{self.results.count()} changed moments found."
             )
             if result.get("sampled_frames", 0) < 2 and result["state"] == "complete":
