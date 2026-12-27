@@ -18,6 +18,7 @@ import random
 import sys
 from collections.abc import Callable, Iterator, Sequence
 from copy import deepcopy
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import pytest
@@ -42,6 +43,12 @@ FOUND: dict[str, list[str]] = {
         "smart_large:1",
         "pick_grid:0",
         "pick_grid:3",
+    ],
+    "opened again while the recorder says nothing of SMARTVs (2026-12-27)": [
+        "tile_menu:7892",
+        "changed_elsewhere:7973",
+        "smart_changes:3103",
+        "close_and_open_the_app:5487",
     ],
 }
 
@@ -95,7 +102,10 @@ class Recorder:
         }
         self.down: set[str] = set()
         self.wrong: list[str] = []
-        self.smart: SmartTile | None = SmartTile("s1", "Shop", "smart-1")
+        #: Every SMARTV; those switched on are on the wall.
+        self.smarts = {i: SmartTile(i, f"Shop {i}", f"smart-{i}") for i in ("s1", "s2")}
+        self.on = {"s1"}
+        self.away = False  # it does not answer about them
         self.forward: tuple[str, ...] = ()
         self.next_camera = 0
         for _ in range(CAMERAS):
@@ -117,7 +127,9 @@ class Recorder:
     # -- its answers ----------------------------------------------------------
 
     def call(self, method: str, params: Any = None) -> Any:
-        if "smart:" in repr(params):
+        # Which window a SMARTV is in is saved with the windows, and only there.
+        asked = {**params, "desktop": None} if isinstance(params, dict) else params
+        if "smart:" in repr(asked):
             self.wrong.append(f"{method} names a SMARTV: {params}")
         if method == "config.get":
             return deepcopy(self.config)
@@ -154,13 +166,11 @@ class Recorder:
 
     def settle(self, walk: Walk) -> None:
         win = walk.win
-        if self.smart is not None:
-            place = win._smart_watch._places.get(self.smart.stream_id)
-            if place is not None:
-                self.smart = SmartTile(
-                    "s1", "Shop", self.smart.key, tuple(place), self.smart.playing
-                )
-        self._tell_smart(win)
+        if not self.away:
+            for stream_id, place in win._smart_watch._places.items():
+                self.smarts[stream_id] = replace(self.smarts[stream_id], position=tuple(place))
+            win._smart_watch._places = {}
+            self._tell_smart(win)
         for _ in range(2):  # the second one is not the first of its tile
             for reader in list(Reader.running):
                 if reader.cam_id not in self.down:
@@ -169,11 +179,17 @@ class Recorder:
                 wall._flush_pending_frames()
 
     def _tell_smart(self, win: MainWindow) -> None:
-        win._on_smart_tiles([self.smart] if self.smart else [], win._smart_watch.generation)
-        if win._wall.smart_open is not None:
-            cameras = tuple(c["id"] for c in self.cameras)
-            forward = tuple(i for i in self.forward if i in cameras)
-            win._on_smart_scene(SmartScene("s1", cameras, forward, True))
+        tiles = [self.smarts[i] for i in sorted(self.on)]
+        win._on_smart_tiles(tiles, win._smart_watch.generation)
+        cameras = tuple(c["id"] for c in self.cameras)
+        forward = tuple(i for i in self.forward if i in cameras)
+        for key, (_shown, opened) in list(win._smart_watch._views.items()):
+            if opened is not None:
+                scene = SmartScene(opened, cameras, forward, True)
+                if key == "main":
+                    win._on_smart_scene(scene)
+                else:
+                    win._on_window_smart_scene(scene, key)
 
     def problems(self, walk: Walk) -> list[str]:
         found, self.wrong = self.wrong, []
@@ -195,8 +211,10 @@ class Recorder:
         return found
 
     def _picture_problems(self, cell) -> list[str]:
-        if cell.camera is None or cell.camera.id in self.down or cell.width() < 160:
+        if cell.camera is None or cell.camera.id in self.down:
             return []
+        if cell.width() < 160 or cell.height() < 90:
+            return []  # its labels cover the middle
         want = _colour(cell.camera.id)
         middle = cell.rect().center()
         got = cell.grab(QRect(middle, QSize(3, 3))).toImage().pixelColor(1, 1)
@@ -213,25 +231,35 @@ class Recorder:
     # -- what happens at the recorder ------------------------------------------
 
     def smart_large(self, walk: Walk, rng: random.Random) -> None:
-        """Open the SMARTV large, wherever its tile is."""
+        """Open a SMARTV large, in whichever window its tile is."""
         wall_walk._live(walk)
         win = walk.win
-        if self.smart is None or win._wall.solo:
+        places = [
+            (wall, p)
+            for wall in walk.shown_walls()
+            for p in wall._placement_list
+            if p.cam_id.startswith("smart:") and not wall.solo
+        ]
+        if not places:
             return
-        place = next(p for p in win._wall._placement_list if p.cam_id == self.smart.tile_id)
-        win._navigate_to_page(place.page)
-        cell = next(c for c in win._wall._cells if c.tile_id == self.smart.tile_id)
+        wall, place = rng.choice(places)
+        if wall is win._wall:
+            win._navigate_to_page(place.page)
+        else:
+            next(w for w in win._detached if w.wall is wall).go_to_page(place.page)
+        cell = next(c for c in wall._cells if c.tile_id == place.cam_id)
         walk.mouse("mouseDClick", cell, cell.rect().center())
 
     def smart_changes(self, walk: Walk, rng: random.Random) -> None:
-        """Switched on or off, played by somebody, or a camera comes forward."""
-        kind = rng.randrange(4)
-        if kind == 0:
-            self.smart = None if self.smart else SmartTile("s1", "Shop", "smart-1")
-        elif kind == 1 and self.smart is not None:
-            self.smart = SmartTile(
-                "s1", "Shop", "smart-1", self.smart.position, not self.smart.playing
-            )
+        """Switched on or off, played by somebody, or a camera comes forward;
+        or the recorder stops answering for a while."""
+        kind, which = rng.randrange(6), rng.choice(["s1", "s2"])
+        if kind in (0, 1):
+            self.on ^= {which}
+        elif kind == 2:
+            self.smarts[which] = replace(self.smarts[which], playing=not self.smarts[which].playing)
+        elif kind == 3:
+            self.away = not self.away
         else:
             ids = [c["id"] for c in self.cameras]
             self.forward = tuple(rng.sample(ids, min(len(ids), rng.randrange(4))))

@@ -1186,6 +1186,7 @@ class CellWidget(QWidget):
         menu = themed_menu(self)
         menu.addAction("SMARTV…", lambda: self.smart_open_requested.emit(tile_id))
         self._add_tile_size_menu(menu, tile_id)
+        self._add_move_menu(menu, tile_id)
         self._add_picture_menu(menu)
         return menu
 

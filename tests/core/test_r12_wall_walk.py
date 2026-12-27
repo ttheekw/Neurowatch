@@ -83,10 +83,12 @@ def test_r12_random_use_of_the_wall_costs_no_picture_and_no_recording(
     record_property("steps", len(walk["steps"]))
     record_property("pictures_checked", walk["pictures"])
     record_property("slowest_new_picture_s", walk["slowest_s"])
+    record_property("smart_in_a_window", walk["smart_in_a_window"])
     record_property("menus_opened", sorted(set(walk["menus_opened"])))
     assert not walk["problems"], (
         "\n".join(walk["problems"]) + "\n\nafter these steps:\n" + ",".join(walk["steps"])
     )
+    assert walk["smart_in_a_window"] >= 1
     assert len(walk["steps"]) >= FEWEST_STEPS and walk["pictures"] > FEWEST_STEPS
 
     # Recording never noticed.

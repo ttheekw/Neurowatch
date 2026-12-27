@@ -26,6 +26,7 @@ their running readers and last pictures (``VideoWallWidget.hand_over``/
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from dataclasses import replace
 
 from PySide6.QtCore import (
@@ -57,6 +58,7 @@ from PySide6.QtWidgets import (
 
 from neurowatch.ipc.viewer_client import NativeViewerClient
 from neurowatch.models.camera import CameraConfig, WallPosition
+from neurowatch.models.smart_tile import SMART_PREFIX, SmartTile, is_smart, tiles_text
 from neurowatch.models.wall_layout import (
     GRID_PRESETS,
     Placement,
@@ -253,6 +255,7 @@ class DetachedWallWindow(QWidget):
         viewer_client: NativeViewerClient | None = None,
         handover: CameraHandover | None = None,
         cycle_interval: int = DEFAULT_CYCLE_INTERVAL,
+        smart: Iterable[SmartTile] = (),
     ) -> None:
         super().__init__(None, Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
         self.number = number
@@ -269,6 +272,9 @@ class DetachedWallWindow(QWidget):
         self._spans: dict[str, Span] = {p.cam_id: p.span for p in first}
         self._placements: list[Placement] = []
         self._by_id: dict[str, CameraConfig] = {}
+        #: Every SMARTV there is, whichever window shows it. One of this
+        #: window's that is not among them has not been listed yet.
+        self._smart_known: dict[str, SmartTile] = {tile.tile_id: tile for tile in smart}
         self._pre_solo: tuple[int, int, int] | None = None  # rows, cols, page
         self._closing = False
         self._close_done = False
@@ -310,6 +316,8 @@ class DetachedWallWindow(QWidget):
         self.wall.set_grid(rows, cols)
         self.wall.cell_expand_requested.connect(self._toggle_solo)
         self.wall.cell_single_click.connect(self._on_single_click)
+        self.wall.smart_expand_requested.connect(self._toggle_solo_smart)
+        self.wall.smart_clicked.connect(self._on_single_click)
         self.wall.view_demand_changed.connect(self.view_demand_changed)
         self.wall.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self._layout.addWidget(self.wall, stretch=1)
@@ -347,6 +355,11 @@ class DetachedWallWindow(QWidget):
     @property
     def camera_ids(self) -> list[str]:
         """Cameras this window shows, page by page in tile order."""
+        return [tile_id for tile_id in self.tile_ids if not is_smart(tile_id)]
+
+    @property
+    def tile_ids(self) -> list[str]:
+        """Its cameras and its SMARTVs."""
         return [p.cam_id for p in self._placements]
 
     @property
@@ -373,6 +386,9 @@ class DetachedWallWindow(QWidget):
         return pages
 
     def page_camera_ids(self, page: int) -> list[str]:
+        return [tile_id for tile_id in self.page_tile_ids(page) if not is_smart(tile_id)]
+
+    def page_tile_ids(self, page: int) -> list[str]:
         return [p.cam_id for p in self._placements if p.page == page]
 
     def add_page(
@@ -401,19 +417,22 @@ class DetachedWallWindow(QWidget):
 
     def remove_page(self, page: int) -> None:
         """Drop ``page``'s cameras; hand them over (``wall.hand_over``) first."""
-        gone = set(self.page_camera_ids(page))
+        gone = set(self.page_tile_ids(page))
         if not gone:
             return
         self._exit_solo()
         current = self.wall.page
-        self._order = [cam_id for cam_id in self._order if cam_id not in gone]
-        for cam_id in gone:
-            self._positions.pop(cam_id, None)
-            self._spans.pop(cam_id, None)
+        self._forget(gone)
         shown = current - 1 if current > page else current
         self._apply(show_page=max(0, shown))
         self._cycling_changed()
         self.layout_changed.emit()
+
+    def _forget(self, gone: set[str]) -> None:
+        self._order = [tile_id for tile_id in self._order if tile_id not in gone]
+        for tile_id in gone:
+            self._positions.pop(tile_id, None)
+            self._spans.pop(tile_id, None)
 
     def arrive(
         self,
@@ -444,8 +463,8 @@ class DetachedWallWindow(QWidget):
         self, gone: str, arriving: str | None, handover: CameraHandover | None = None
     ) -> None:
         """``gone`` moved to another window (hand it over first); ``arriving``,
-        when given, takes its tile here, place and size. A window left with no
-        camera closes."""
+        when given, takes its tile here, place and size. A window left with
+        nothing closes."""
         if gone not in self._spans:
             return
         self.exit_single_view()
@@ -476,7 +495,7 @@ class DetachedWallWindow(QWidget):
         if (rows, cols) == (self._rows, self._cols):
             return
         self._exit_solo()
-        on_screen = self.page_camera_ids(self.wall.page)
+        on_screen = self.page_tile_ids(self.wall.page)
         self._rows, self._cols = rows, cols
         self._positions.clear()  # re-pack in the new grid
         self.wall.set_grid(rows, cols)
@@ -503,16 +522,47 @@ class DetachedWallWindow(QWidget):
 
     def update_cameras(self, all_cameras: list[CameraConfig]) -> None:
         """Pick up edits to this window's cameras and drop removed ones. A
-        window left with no camera closes."""
+        window left with nothing closes."""
         self._by_id = {cam.id: cam for cam in all_cameras}
         self._apply(show_page=self.page)
         if not self._placements and not self._closing:
             QTimer.singleShot(0, self.close)
 
+    def update_smart(self, all_smart: Iterable[SmartTile]) -> None:
+        """What the recorder answered: every SMARTV there is. This window's
+        change with it, and one that was switched off goes."""
+        self._smart_known = {tile.tile_id: tile for tile in all_smart}
+        gone = {i for i in self.tile_ids if is_smart(i) and i not in self._smart_known}
+        if not gone:
+            self.wall.set_smart_tiles(self._own_smart())
+            return
+        if self.wall.layout_drag_active:
+            return  # the next answer does it, as in the main window
+        self._forget(gone)
+        self.update_cameras(list(self._by_id.values()))
+        self._cycling_changed()
+        self.layout_changed.emit()
+
+    def _own_smart(self) -> list[SmartTile]:
+        """This window's, where they are here. One the recorder has not listed
+        yet (the app just started) keeps its place with a card."""
+        own = []
+        for p in self._placements:
+            if is_smart(p.cam_id):
+                tile = self._smart_known.get(p.cam_id) or SmartTile(
+                    p.cam_id.removeprefix(SMART_PREFIX), "SMARTV", ""
+                )
+                place = (p.page, p.row, p.col, *self._spans.get(p.cam_id, p.span))
+                own.append(replace(tile, position=place))
+        return own
+
+    def _has(self, tile_id: str) -> bool:
+        return tile_id in self._by_id or is_smart(tile_id)
+
     def _relayout(self) -> None:
         """Pack this window's cameras in its grid: known positions stay while
         they still fit without gaps; others take the first free cells."""
-        self._order = [cam_id for cam_id in self._order if cam_id in self._by_id]
+        self._order = [tile_id for tile_id in self._order if self._has(tile_id)]
         known = set(self._order)
         self._positions = {k: v for k, v in self._positions.items() if k in known}
         self._spans = {k: v for k, v in self._spans.items() if k in known}
@@ -533,10 +583,12 @@ class DetachedWallWindow(QWidget):
                 wall_position=WallPosition(p.page, p.row, p.col, *self._spans[p.cam_id]),
             )
             for p in self._placements
+            if p.cam_id in self._by_id
         ]
         last_page = max(0, self.page_count - 1)
-        self.wall.set_cameras(copies, page=min(max(0, show_page), last_page))
-        if self._pre_solo is not None and self.wall._solo_camera_id is None:
+        page = min(max(0, show_page), last_page)
+        self.wall.set_cameras(copies, page=page, smart=self._own_smart())
+        if self._pre_solo is not None and not self.wall.solo:
             rows, cols, _page = self._pre_solo
             self._pre_solo = None
             self.wall.set_grid(rows, cols)
@@ -578,7 +630,7 @@ class DetachedWallWindow(QWidget):
         (cameras that no longer exist are left out), the page it showed and
         whether it cycled."""
         tiles = sorted(
-            (t for t in saved.tiles if t.camera_id in self._by_id),
+            (t for t in saved.tiles if self._has(t.camera_id)),
             key=lambda t: (t.page, t.row, t.col),
         )
         self._order = [t.camera_id for t in tiles]
@@ -614,7 +666,7 @@ class DetachedWallWindow(QWidget):
             # list yet.
             self.wall.adopt(handover)
         tiles = sorted(
-            (t for t in saved.tiles if t.camera_id in self._by_id),
+            (t for t in saved.tiles if self._has(t.camera_id)),
             key=lambda t: (t.page, t.row, t.col),
         )
         self._rows, self._cols = square_grid(saved.rows, saved.cols)
@@ -731,9 +783,9 @@ class DetachedWallWindow(QWidget):
         self._refresh_chrome()
 
     def _refresh_chrome(self) -> None:
-        count = len(self.camera_ids)
+        count, smart = len(self.camera_ids), len(self.tile_ids) - len(self.camera_ids)
         pages = self.page_count
-        title = f"NeuroWatch — Window {self.number} · {count} camera{'s' if count != 1 else ''}"
+        title = f"NeuroWatch — Window {self.number} · {tiles_text(count, smart)}"
         self.setWindowTitle(title)
         self._controls.set_state(
             page=self.page if pages else 0,
@@ -823,6 +875,15 @@ class DetachedWallWindow(QWidget):
         # The wall's own tiles show it: no set_grid (it rebuilds them all).
         self.wall.set_solo_camera(cam_id)
         self._cycling_changed()  # cycling pauses while one camera is shown
+
+    def _toggle_solo_smart(self, tile_id: str) -> None:
+        """As ``_toggle_solo``, for a SMARTV."""
+        if self._pre_solo is not None:
+            self._exit_solo()
+            return
+        self._pre_solo = (self._rows, self._cols, self.wall.page)
+        self.wall.set_solo_smart(tile_id)
+        self._cycling_changed()
 
     @property
     def single_camera(self) -> str | None:

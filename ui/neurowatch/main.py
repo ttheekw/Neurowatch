@@ -88,7 +88,7 @@ from neurowatch.models.events import ACTIVITY_KINDS, SYSTEM_KINDS, ActivityTrack
 from neurowatch.models.license import LICENSE_MENU_UNKNOWN
 from neurowatch.models.plugins import offline_plugin_names
 from neurowatch.models.preview_fps import PreviewFps
-from neurowatch.models.smart_tile import SmartScene
+from neurowatch.models.smart_tile import SmartScene, SmartTile, is_smart
 from neurowatch.models.video_decoder import DRIVER_MISSING_TITLE, restart_reply
 from neurowatch.models.wall_layout import Placement, square_grid
 from neurowatch.models.wall_layouts import (
@@ -495,6 +495,10 @@ class MainWindow(QMainWindow):
         self._windows_save_pending = False
         self._ignore_config_changes_until = 0.0
         self._pre_solo_grid: tuple[int, int, int] | None = None
+        #: Every SMARTV on the desktop by tile id, with its place in this
+        #: window's wall: kept, as a camera's is, while another window shows it.
+        self._smart_tiles: dict[str, SmartTile] = {}
+        self._smart_answered = False  # the recorder has said which there are
         # A saved layout is being applied: the view lease and closed windows
         # wait for it to finish (see _apply_wall_layout).
         self._applying_layout = False
@@ -659,9 +663,10 @@ class MainWindow(QMainWindow):
         self._wall = VideoWallWidget(viewer_client=self._viewer_client)
         self._wall.cell_expand_requested.connect(self._on_expand_cell)
         self._wall.cell_single_click.connect(self._on_cell_single_click)
+        self._wall.keeps_a_camera = True
         self._wall.smart_expand_requested.connect(self._on_expand_smart)
         self._wall.smart_clicked.connect(self._on_cell_single_click)
-        self._wall.smart_open_requested.connect(lambda _id: self._title_bar.select_tab("smart"))
+        self._wall.smart_open_requested.connect(self._open_smart_page)
         self._wall.cell_add_camera_requested.connect(self._on_add_camera)
         self._wall.layout_edit_requested.connect(self._on_wall_layout_edit)
         self._wall.camera_arrival_requested.connect(
@@ -774,6 +779,7 @@ class MainWindow(QMainWindow):
         self._smart_watch = SmartWatchWorker(endpoint, self)
         self._smart_watch.tiles.connect(self._on_smart_tiles)
         self._smart_watch.scene.connect(self._on_smart_scene)
+        self._smart_watch.window_scene.connect(self._on_window_smart_scene)
         self._smart_page.changed.connect(self._smart_watch.refresh)
         self._smart_watch.start()
         # The camera heard live (one for the whole app), or None.
@@ -1069,7 +1075,7 @@ class MainWindow(QMainWindow):
         camera, a reload): it used to jump back to the first."""
         if page is None:
             page = self._wall.page
-        self._wall.set_cameras(self._main_wall_cameras(), page=page)
+        self._wall.set_cameras(self._main_wall_cameras(), page=page, smart=self._main_wall_smart())
         if self._pre_solo_grid is not None and self._wall.solo is False:
             self._exit_solo()  # the camera shown alone is gone from this wall
         self._update_page_display()
@@ -1792,11 +1798,17 @@ class MainWindow(QMainWindow):
         detached = self._detached_camera_ids()
         return [cam for cam in self._cameras if cam.id not in detached]
 
-    def _can_open_window(self) -> bool:
-        """A page can move out only while this wall keeps another one (with
-        cameras: a page of smart streams alone does not count)."""
-        pages = {p.page for p in self._wall.placements()}
-        return self._pre_solo_grid is None and self._wall.page_count > 1 and len(pages) > 1
+    def _main_wall_smart(self) -> list[SmartTile]:
+        """The same of the SMARTVs."""
+        return [t for t in self._smart_tiles.values() if self._holder_of(t.tile_id) is None]
+
+    def _can_open_window(self, page: int | None = None) -> bool:
+        """Whether a page (``page``, or any) can move out: this wall keeps one
+        with a camera."""
+        if self._pre_solo_grid is not None or self._wall.page_count < 2:
+            return False
+        with_cameras = {p.page for p in self._wall.placements()}
+        return bool(with_cameras - {page})
 
     def _on_new_window(self, target: object = None) -> None:
         """Ask which page to move, and where: a new window or an open one
@@ -1805,17 +1817,25 @@ class MainWindow(QMainWindow):
             return
         rows, cols = self._wall._rows, self._wall._cols
         names = {cam.id: cam.name or "Camera" for cam in self._cameras}
-        placements = self._wall.placements()
+        names |= {tile_id: tile.name for tile_id, tile in self._smart_tiles.items()}
+        placements = self._wall.tile_placements()
         pages = [
             PageSummary(
                 index=page,
                 tiles=[
                     (p.slot, names.get(p.cam_id, "Camera")) for p in placements if p.page == page
                 ],
+                smart=sum(is_smart(p.cam_id) for p in placements if p.page == page),
             )
             for page in range(self._wall.page_count)
+            if self._can_open_window(page)
         ]
-        windows = [WindowSummary(w.number, w.page_count, len(w.camera_ids)) for w in self._detached]
+        windows = [
+            WindowSummary(
+                w.number, w.page_count, len(w.camera_ids), len(w.tile_ids) - len(w.camera_ids)
+            )
+            for w in self._detached
+        ]
         chosen = target.number if isinstance(target, DetachedWallWindow) else None
         dlg = NewWindowDialog(pages, rows, cols, self, windows=windows, destination=chosen)
         if run_dialog(dlg) != QDialog.DialogCode.Accepted or dlg.selected_page is None:
@@ -1834,9 +1854,9 @@ class MainWindow(QMainWindow):
 
     def _move_page_to_window(self, page: int, window: DetachedWallWindow) -> bool:
         """Move wall page ``page`` (0-based) into the open ``window``."""
-        if not self._can_open_window() or window not in self._detached:
+        if not self._can_open_window(page) or window not in self._detached:
             return False
-        placements = [p for p in self._wall.placements() if p.page == page]
+        placements = [p for p in self._wall.tile_placements() if p.page == page]
         if not placements:
             return False
         shown = self._page_shown_after_removing(page)
@@ -1866,9 +1886,9 @@ class MainWindow(QMainWindow):
     # One camera moving to another window (drag and drop, or "Move to")
     # ------------------------------------------------------------------
 
-    def _holder_of(self, cam_id: str) -> DetachedWallWindow | None:
-        """The window showing ``cam_id``; None for this window's wall."""
-        return next((w for w in self._detached if cam_id in w.camera_ids), None)
+    def _holder_of(self, tile_id: str) -> DetachedWallWindow | None:
+        """The window showing ``tile_id``; None for this window's wall."""
+        return next((w for w in self._detached if tile_id in w.tile_ids), None)
 
     @staticmethod
     def _holder_key(holder: DetachedWallWindow | None) -> str:
@@ -1895,18 +1915,21 @@ class MainWindow(QMainWindow):
     def _arrival_origin(
         self, cam_id: str, target: DetachedWallWindow | None
     ) -> tuple[str, str] | None:
-        """``cam_id``'s name and the window showing it, when it can move to
-        ``target`` (None: this window's wall). This wall keeps one camera."""
+        """``cam_id``'s name (a camera's or a SMARTV's) and the window showing
+        it, when it can move to ``target`` (None: this window's wall). This
+        wall keeps one camera."""
+        smart = self._smart_tiles.get(cam_id)
         cam = next((c for c in self._cameras if c.id == cam_id), None)
-        if cam is None:
+        shown = smart or cam
+        if shown is None:
             return None
         source = self._holder_of(cam_id)
         if source is target:
             return None
-        if source is None and len(self._main_wall_cameras()) <= 1:
+        if source is None and smart is None and len(self._main_wall_cameras()) <= 1:
             return None
         where = "the main window" if source is None else f"Window {source.number}"
-        return cam.name or "Camera", where
+        return shown.name or "Camera", where
 
     def _on_cell_move_requested(self, cam_id: str, key: str) -> None:
         """A tile's "Move to ▸ <window>"."""
@@ -1975,7 +1998,7 @@ class MainWindow(QMainWindow):
         if source is None and swapped is not None:
             main_layout = [
                 replace(p, cam_id=swapped) if p.cam_id == cam_id else p
-                for p in self._wall.placements()
+                for p in self._wall.tile_placements()
             ]
         if target is not None:
             target.arrive(placements, spans, page, moved)
@@ -2007,9 +2030,9 @@ class MainWindow(QMainWindow):
     ) -> DetachedWallWindow | None:
         """Move wall page ``page`` (0-based) to a new window laid out in
         ``grid`` (rows, cols; default: this wall's grid)."""
-        if not self._can_open_window():
+        if not self._can_open_window(page):
             return None
-        placements = [p for p in self._wall.placements() if p.page == page]
+        placements = [p for p in self._wall.tile_placements() if p.page == page]
         if not placements:
             return None
         used = {window.number for window in self._detached}
@@ -2028,6 +2051,7 @@ class MainWindow(QMainWindow):
             viewer_client=self._viewer_client,
             handover=handover,
             cycle_interval=self._page_interval,  # the same for every window
+            smart=self._smart_tiles.values(),
         )
         self._connect_window(window)
         logger.info("Page %d moved to window %d (%d cameras)", page + 1, number, len(placements))
@@ -2093,6 +2117,7 @@ class MainWindow(QMainWindow):
             )
         )
         window.wall.cell_move_requested.connect(self._on_cell_move_requested)
+        window.wall.smart_open_requested.connect(self._open_smart_page)
         self._layouts_menu.install_shortcuts(window)
         self._detached.append(window)
         self._sync_move_targets()
@@ -2107,8 +2132,8 @@ class MainWindow(QMainWindow):
     def restore_windows(self) -> None:
         """Reopen the extra windows saved in the config, each with its
         cameras, layout and place. Call once, after this window is shown.
-        Cameras removed since are left out; a window left with none stays
-        closed."""
+        Cameras removed since are left out; a window left with nothing stays
+        closed. A SMARTV the recorder has not listed yet opens as its card."""
         saved = saved_windows(self._config)
         if not saved or self._detached:
             return
@@ -2117,7 +2142,16 @@ class MainWindow(QMainWindow):
         self._restoring_windows = True
         try:
             for entry in saved:
-                tiles = [t for t in entry.tiles if t.camera_id in known - taken]
+                tiles = [
+                    t
+                    for t in entry.tiles
+                    if t.camera_id not in taken
+                    and (
+                        t.camera_id in known
+                        or t.camera_id in self._smart_tiles
+                        or (is_smart(t.camera_id) and not self._smart_answered)
+                    )
+                ]
                 if not tiles:
                     continue
                 ids = [t.camera_id for t in tiles]
@@ -2158,6 +2192,7 @@ class MainWindow(QMainWindow):
                 viewer_client=self._viewer_client,
                 handover=handover,
                 cycle_interval=self._page_interval,
+                smart=self._smart_tiles.values(),
             )
             self._connect_window(window)
             window.restore_session(entry)
@@ -2305,9 +2340,8 @@ class MainWindow(QMainWindow):
                 for p in placements
             ),
         )
-        windows = tuple(
-            self._layout_session(w) for w in sorted(self._detached, key=lambda w: w.number)
-        )
+        sessions = (self._layout_session(w) for w in sorted(self._detached, key=lambda w: w.number))
+        windows = tuple(session for session in sessions if session.tiles)
         saved_at_ms = int(time.time() * 1000)
         return WallLayout(name=name, saved_at_ms=saved_at_ms, main=main, windows=windows)
 
@@ -2315,8 +2349,11 @@ class MainWindow(QMainWindow):
         """``window`` as a layout keeps it. A window that is fullscreen only
         because it follows this one is kept in the state it returns to
         (maximized or normal): applied later, it follows this window's
-        fullscreen again rather than staying fullscreen on its own."""
+        fullscreen again rather than staying fullscreen on its own. Layouts
+        name cameras only."""
         session = window.session()
+        cameras = [tile for tile in session.tiles if not is_smart(tile.camera_id)]
+        session = replace(session, tiles=cameras)
         if window not in self._fullscreen_followers or session.geometry is None:
             return session
         state = "maximized" if self._fullscreen_followers[window] else "normal"
@@ -2443,7 +2480,9 @@ class MainWindow(QMainWindow):
             # The main wall: its cameras listed first, then its grid.
             self._wall.adopt(pool.take(p.cam_id for p in plan.main))
             # A layout names cameras only: smart streams go to its free places.
-            self._wall.place_smart(None)
+            self._smart_tiles = {
+                tile_id: replace(tile, position=None) for tile_id, tile in self._smart_tiles.items()
+            }
             self._place_main_cameras(list(plan.main))
             wall_config = self._config.setdefault("wall", {})
             wall_config["rows"], wall_config["cols"] = plan.rows, plan.cols
@@ -2627,20 +2666,47 @@ class MainWindow(QMainWindow):
         """What the recorder says is switched on for the wall."""
         if self._shutting_down or generation != self._smart_watch.generation:
             return  # from before a tile was moved here
-        if isinstance(tiles, list) and self._wall.set_smart_tiles(tiles):
+        if not isinstance(tiles, list):
+            return
+        self._smart_answered = True
+        self._smart_tiles = {tile.tile_id: tile for tile in tiles}
+        for window in list(self._detached):
+            window.update_smart(tiles)
+        if self._wall.set_smart_tiles(self._main_wall_smart()):
             if self._pre_solo_grid is not None and not self._wall.solo:
                 self._exit_solo()  # the one shown alone was switched off
             self._update_page_display()
         if self._smart_watch.shown:
             self._wall.check_smart()
+        for window in self._detached:
+            if window.isVisible() and not window.isMinimized():
+                window.wall.check_smart()
 
     def _on_smart_scene(self, scene: object) -> None:
         if isinstance(scene, SmartScene) and not self._shutting_down and not self._applying_layout:
             self._wall.set_smart_scene(scene, self._cameras)
 
+    def _on_window_smart_scene(self, scene: object, key: str) -> None:
+        """The same for one opened large in an extra window."""
+        window = self._window_for(key)
+        if window is not None and isinstance(scene, SmartScene) and not self._applying_layout:
+            window.wall.set_smart_scene(scene, self._cameras)
+
+    def _open_smart_page(self, _tile_id: str) -> None:
+        self._title_bar.select_tab("smart")
+        if not self.isActiveWindow():
+            self.bring_to_front()  # asked for from an extra window
+
     def _keep_smart_places(self, places: dict[str, tuple]) -> None:
-        self._wall.place_smart(places)
-        self._smart_watch.place(places)
+        """Their places in this window's wall, by stream id."""
+        moved: dict[str, tuple[int, int, int, int, int]] = {}
+        for tile_id, tile in self._smart_tiles.items():
+            place = places.get(tile.stream_id)
+            if place is not None and place != tile.position:
+                moved[tile.stream_id] = place
+                self._smart_tiles[tile_id] = replace(tile, position=place)
+        self._wall.place_smart(moved)
+        self._smart_watch.place(moved)
 
     def _on_expand_smart(self, tile_id: str) -> None:
         """As ``_on_expand_cell``, for a smart stream."""
@@ -2719,9 +2785,18 @@ class MainWindow(QMainWindow):
         reordered += self._park_detached_cameras(by_id, next_page)
         reordered += by_id.values()  # cameras added meanwhile take free spots
         self._cameras = reordered
-        self._keep_smart_places(
-            self._wall.smart_places(p for p in placements if isinstance(p, Placement))
-        )
+        places = {
+            self._smart_tiles[p.cam_id].stream_id: (p.page, *p.slot)
+            for p in placements
+            if isinstance(p, Placement) and p.cam_id in self._smart_tiles
+        }
+        # Those of other windows after everything, as their cameras: here
+        # they would come back on top of a tile and shift them all.
+        away = [t for t in self._smart_tiles.values() if self._holder_of(t.tile_id) is not None]
+        last = max((c.wall_position.page for c in self._cameras if c.wall_position), default=0)
+        for n, tile in enumerate(t for t in away if t.stream_id not in places):
+            places[tile.stream_id] = (max(last, next_page) + 1 + n, 0, 0, *tile.tile_span)
+        self._keep_smart_places(places)
         self._refresh_all(page=page)
         self._save_wall_positions()
 
@@ -3000,7 +3075,13 @@ class MainWindow(QMainWindow):
             demand.update(self._plugins_view.desktop_demand())
         self._view_lease.set_cameras(demand)
         self._smart_watch.set_shown(
-            self._wall.smart_demand() if shown else [], self._wall.smart_open if shown else None
+            self._wall.smart_demand() if shown else [],
+            self._wall.smart_open if shown else None,
+            {
+                self._holder_key(window): (window.wall.smart_demand(), window.wall.smart_open)
+                for window in self._detached
+                if window.isVisible() and not window.isMinimized()
+            },
         )
         # Live audio follows the camera on screen: a page change, another
         # tab, a minimized window or a closed one ends it.

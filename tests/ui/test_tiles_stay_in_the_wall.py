@@ -100,11 +100,17 @@ def test_no_order_of_actions_lets_a_tile_out(win, seed) -> None:  # noqa: F811
         if win._detached:
             rng.choice(win._detached).close()
 
+    def smart_moves() -> None:
+        holder = rng.choice([None, *win._detached])
+        if TILE in win._smart_tiles and win._holder_of(TILE) is not holder:
+            win._move_camera(TILE, holder)
+
     def fit() -> None:
         win._on_auto_fit_toggled(rng.random() < 0.5)
 
     actions = [
         grid, wall_grid, page, camera_large, smart_large, smart_on_or_off, out, back, fit,
+        smart_moves,
         win._exit_solo,
     ]  # fmt: skip
     done: list[str] = []

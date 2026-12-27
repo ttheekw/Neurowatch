@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from neurowatch.models.smart_tile import tiles_text
 from neurowatch.models.wall_layout import (
     GRID_PRESETS,
     Slot,
@@ -50,6 +51,11 @@ class PageSummary:
 
     index: int  # 0-based page number
     tiles: list[tuple[Slot, str]]
+    smart: int = 0  # how many of them are SMARTVs
+
+    @property
+    def text(self) -> str:
+        return tiles_text(len(self.tiles) - self.smart, self.smart)
 
 
 class _PageCard(QAbstractButton):
@@ -64,8 +70,7 @@ class _PageCard(QAbstractButton):
         self.setCheckable(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        count = len(page.tiles)
-        self._caption = f"{count} camera{'s' if count != 1 else ''}"
+        self._caption = page.text
         self.setAccessibleName(f"Page {page.index + 1}, {self._caption}")
         self.setToolTip(", ".join(name for _slot, name in page.tiles))
 
@@ -149,6 +154,7 @@ class WindowSummary:
     number: int
     pages: int
     cameras: int
+    smart: int = 0
 
 
 _NEW_WINDOW = 0  # destination id of "New window" (open windows use their number)
@@ -302,7 +308,7 @@ class NewWindowDialog(QDialog):
                     w.number,
                     "⧉",
                     f"Window {w.number}",
-                    f"{_plural(w.pages, 'page')} · {_plural(w.cameras, 'camera')}",
+                    f"{_plural(w.pages, 'page')} · {tiles_text(w.cameras, w.smart)}",
                 )
                 for w in windows
             ]
@@ -383,10 +389,9 @@ class NewWindowDialog(QDialog):
         ids = [str(i) for i in range(len(page.tiles))]
         spans = {str(i): (slot[2], slot[3]) for i, (slot, _name) in enumerate(page.tiles)}
         count = page_count(pack(ids, spans, rows, cols))
-        cameras = _plural(len(page.tiles), "camera")
         where = f"{_plural(count, 'page')} at {grid_label(rows, cols)}"
         cycle = " — the window cycles through them" if count > 1 else ""
-        self._grid_hint.setText(f"Page {page.index + 1}: {cameras} on {where}{cycle}.")
+        self._grid_hint.setText(f"Page {page.index + 1}: {page.text} on {where}{cycle}.")
 
     @property
     def selected_grid(self) -> tuple[int, int]:

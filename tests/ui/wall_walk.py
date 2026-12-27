@@ -31,7 +31,7 @@ import neurowatch.main as main_module
 from neurowatch.dialogs.new_window_dialog import NewWindowDialog
 from neurowatch.main import MainWindow
 from neurowatch.models.smart_tile import is_smart
-from neurowatch.models.wall_layout import GRID_PRESETS
+from neurowatch.models.wall_layout import GRID_PRESETS, Placement
 from neurowatch.widgets import layouts_menu as layouts_menu_module
 from neurowatch.widgets.cell_widget import CAMERA_MIME_PREFIX, CellWidget
 from neurowatch.widgets.detached_wall import DetachedWallWindow
@@ -299,6 +299,22 @@ class Walk:
             placed = [p.cam_id for p in wall._placement_list if not is_smart(p.cam_id)]
             if sorted(placed) != sorted(cam.id for cam in wall._cameras):
                 found.append(f"placed {sorted(placed)}, not every camera of the wall")
+        # A SMARTV is in one window, and the recorder is asked for those on screen.
+        smart = [
+            p.cam_id for wall in self.walls for p in wall._placement_list if is_smart(p.cam_id)
+        ]
+        if len(smart) != len(set(smart)):
+            found.append(f"a SMARTV is in two windows: {sorted(smart)}")
+        if win._smart_answered and set(smart) != set(win._smart_tiles):
+            found.append(f"SMARTVs {sorted(win._smart_tiles)}, the windows hold {sorted(smart)}")
+        views = {"main": ((), None)}
+        for number, wall in enumerate(self.walls):
+            shown = tuple(wall.smart_demand()), wall.smart_open
+            if self.wall_on_screen(wall) and (number == 0 or shown != ((), None)):
+                key = "main" if number == 0 else f"window-{win._detached[number - 1].number}"
+                views[key] = shown
+        if win._smart_watch._views != views:
+            found.append(f"SMARTVs asked for: {win._smart_watch._views}, on screen: {views}")
         # The controls say what is shown.
         solo = win._wall.solo
         if solo != (win._pre_solo_grid is not None):
@@ -336,7 +352,7 @@ class Walk:
             found.append(f"a SMARTV is asked for as a camera: {sorted(asked)}")
         if shown - asked:
             found.append(f"on screen but not decoded: {sorted(shown - asked)}")
-        if asked - shown - warm and win._wall.smart_open is None:
+        if asked - shown - warm and not any(wall.smart_open for wall in self.walls):
             found.append(f"decoded but not on screen: {sorted(asked - shown - warm)}")
         return found
 
@@ -351,13 +367,13 @@ class Walk:
     def arrangement(self) -> dict[str, object]:
         """What must be the same after the app was closed and opened again."""
 
-        def tiles(wall: VideoWallWidget) -> list[object]:
-            return sorted((p.cam_id, p.page, *p.slot) for p in wall.placements())
+        def tiles(placements: Sequence[Placement]) -> list[object]:
+            return sorted((p.cam_id, p.page, *p.slot) for p in placements)
 
         wall = self.win._wall
-        kept: dict[str, object] = {"main window": (self._grid(wall), tiles(wall))}
+        kept: dict[str, object] = {"main window": (self._grid(wall), tiles(wall.placements()))}
         for window in self.win._detached:
-            kept[f"window {window.number}"] = (window.grid, tiles(window.wall))
+            kept[f"window {window.number}"] = (window.grid, tiles(window.wall.tile_placements()))
         return kept
 
     # -- standing in for the parts that wait for a person -----------------------
@@ -705,6 +721,14 @@ def close_and_open_the_app(walk: Walk, _rng: random.Random) -> None:
     close(walk.win)
     walk.use(walk.host.open_app())
     walk.settle()
+    if getattr(walk.host, "away", False):
+        # Without an answer about SMARTVs the extra windows are whole already
+        # (a card in its place); the main window is once there is one.
+        now = walk.arrangement()
+        for where in before.keys() - {"main window"}:
+            assert before[where] == now.get(where), f"{where} was {before[where]}, now {now}"
+        walk.host.away = False
+        walk.settle()
     after = walk.arrangement()
     for where in {**before, **after}:
         was, now = before.get(where), after.get(where)

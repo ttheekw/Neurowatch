@@ -16,6 +16,11 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   through your alerts; then the cameras you added over your limit stop until you
   add a license. Their settings and recordings are kept, and the recordings stay
   viewable in Playback. Cameras you had before your first trial never stop.
+- **SMARTV tiles can move between windows.** Drag one to another window, or
+  right-click it and choose **Move to**; it takes a free place or swaps with the
+  camera there. Moving a page takes its SMARTV along. Each window can have one
+  open large. It is back in its window after a restart, and closing the window
+  returns it to the main window.
 - **Fixed: the grid you pick is kept when one tile is open large.** Picking a
   grid now closes the large view first. Before, closing it brought the old grid
   back.

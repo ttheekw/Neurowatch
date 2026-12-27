@@ -476,6 +476,8 @@ class VideoWallWidget(QWidget):
         # with some, a tile dragged out of this window can be dropped on them.
         self._move_targets: list[tuple[str, str]] = []
         self._arrivals: ArrivalLookup | None = None
+        #: The main window's wall: its last camera is not swapped away.
+        self.keeps_a_camera = False
 
         # Native viewer client (lazy — never instantiated at import time so
         # unit tests can inject a stub without hitting the backend socket).
@@ -538,13 +540,21 @@ class VideoWallWidget(QWidget):
         self._rebuild_cells()
         self._assign_cameras()
 
-    def set_cameras(self, cameras: list[CameraConfig], page: int | None = None) -> None:
+    def set_cameras(
+        self,
+        cameras: list[CameraConfig],
+        page: int | None = None,
+        smart: Iterable[SmartTile] | None = None,
+    ) -> None:
         """Replace the full camera list and show ``page`` (default: the first).
 
         Cameras are ordered by their saved wall position; each one's tile
-        covers ``CameraConfig.tile_span`` grid cells.
+        covers ``CameraConfig.tile_span`` grid cells. ``smart``: the smart
+        streams beside them from now on, in the same step (None: as they are).
         """
         self._end_layout_drag()
+        if smart is not None:
+            self._take_smart({tile.tile_id: tile for tile in smart})
         self._cameras = self._sorted_cameras(list(cameras))
         own = {cam.id for cam in self._cameras}
         self._guests = [cam for cam in self._guests if cam.id not in own]
@@ -668,6 +678,14 @@ class VideoWallWidget(QWidget):
             self._smart = smart
             self._smart_played([i for i, tile in smart.items() if tile != before[i]])
             return False
+        self._take_smart(smart)
+        self._update_placements()
+        self._page = max(0, min(self._page, self.page_count - 1))
+        self._assign_cameras()
+        return True
+
+    def _take_smart(self, smart: dict[str, SmartTile]) -> None:
+        """These from the next layout on; what the others had stops."""
         for tile_id in list(self._smart_readers):
             old, new = self._smart.get(tile_id), smart.get(tile_id)
             if old is None or new is None or old.key != new.key:
@@ -678,10 +696,6 @@ class VideoWallWidget(QWidget):
         if self._solo_smart_id not in smart:
             self._solo_smart_id = None
             self._end_scene()
-        self._update_placements()
-        self._page = max(0, min(self._page, self.page_count - 1))
-        self._assign_cameras()
-        return True
 
     @property
     def smart_tiles(self) -> list[SmartTile]:
@@ -1001,6 +1015,10 @@ class VideoWallWidget(QWidget):
         """Every camera's tile, in wall order, for the current grid (smart
         streams' are ``smart_places``)."""
         return [p for p in self._placement_list if not is_smart(p.cam_id)]
+
+    def tile_placements(self) -> list[Placement]:
+        """``placements`` with the smart streams' tiles among them."""
+        return list(self._placement_list)
 
     def desktop_demand(self) -> list[str]:
         """Cameras the backend must decode for this wall: those visible in a
@@ -1548,8 +1566,12 @@ class VideoWallWidget(QWidget):
             return None
         if slot_index is not None and slot_index < len(page_tiles):
             target = page_tiles[slot_index]
-            if is_smart(target):
-                return None  # it stays in this window: there is no swap
+            if (
+                self.keeps_a_camera
+                and is_smart(cam_id)
+                and [c.id for c in self._cameras] == [target]
+            ):
+                return None  # a swap would take the last one
             placements = [
                 replace(p, cam_id=cam_id) if p.cam_id == target else p for p in self._placement_list
             ]
@@ -1568,9 +1590,8 @@ class VideoWallWidget(QWidget):
 
     def _drag_leaves_window(self, global_pos: QPoint) -> bool:
         """The pointer left this wall's window while other windows could take
-        the tile (a smart stream's stays in this one)."""
-        drag = self._layout_drag
-        if not self._move_targets or (drag is not None and is_smart(drag.cam_id)):
+        the tile."""
+        if not self._move_targets:
             return False
         window = self.window()
         return not window.rect().contains(window.mapFromGlobal(global_pos))

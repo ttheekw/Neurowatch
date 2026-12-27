@@ -146,12 +146,13 @@ def test_a_smart_tile_moves_and_a_camera_can_swap_with_it(qtbot) -> None:
     assert at["cam-0"] == (0, 1) and at[TILE] == (0, 0)
 
 
-def test_a_smart_tile_does_not_leave_the_main_window(qtbot) -> None:
+def test_a_smart_tile_leaves_only_when_there_is_another_window(qtbot) -> None:
     wall = _smart_wall(qtbot)
-    wall.set_move_targets([("Window 2", "w2")])
     outside = wall.mapToGlobal(QPoint(-500, -500))
     wall._begin_layout_drag("move", TILE, _cell(wall), wall.mapToGlobal(QPoint(5, 5)))
     assert not wall._drag_leaves_window(outside)
+    wall.set_move_targets([("w2", "Window 2")])
+    assert wall._drag_leaves_window(outside)
     wall._end_layout_drag()
 
 

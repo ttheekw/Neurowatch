@@ -38,10 +38,11 @@ FROZEN_S = 45
 
 class Host:
     may_remove = False  # its recording is what is judged
-    extra: dict = {}  # noqa: RUF012
 
     def __init__(self, colours: dict[str, tuple[int, ...]]) -> None:
         self.colours = colours
+        self.extra = {"smart_in_a_window": self.smart_in_a_window}
+        self.smart_seen = 0
         self.slowest = 0.0
         self.waiting: list[str] = []
         self.pictures = 0
@@ -55,6 +56,42 @@ class Host:
         win.show()
         win.restore_windows()
         return win
+
+    def smart_in_a_window(self, walk, _rng) -> None:  # type: ignore[no-untyped-def]
+        """The SMARTV goes to an extra window and is opened large there: the
+        recorder says which cameras, and they show there."""
+        from PySide6.QtTest import QTest
+
+        win = walk.win
+        win._exit_solo()
+        until = time.monotonic() + PICTURE_LIMIT_S
+        while not win._smart_tiles and time.monotonic() < until:
+            QTest.qWait(20)
+        assert win._smart_tiles, "the recorder lists no SMARTV"
+        tile_id = next(iter(win._smart_tiles))
+        if win._holder_of(tile_id) is None:
+            win._navigate_to_page(win._wall._placements[tile_id].page)
+            if not win._detached:
+                win._on_grid_changed(2, 2)  # four cameras and it: two pages
+                win._open_detached_window(win._wall._placements[tile_id].page)
+            else:
+                win._move_camera(tile_id, win._detached[0])
+        window = win._holder_of(tile_id)
+        assert window is not None, "the SMARTV did not move"
+        window.exit_single_view()
+        window.showNormal()
+        window.go_to_page(window.wall._placements[tile_id].page)
+        window.wall.smart_expand_requested.emit(tile_id)
+        until = time.monotonic() + PICTURE_LIMIT_S
+        while not self._cameras_shown(window.wall) and time.monotonic() < until:
+            QTest.qWait(20)
+        shown = self._cameras_shown(window.wall)
+        assert shown == set(self.colours), f"SMARTV large in a window shows {sorted(shown)}"
+        self.smart_seen += 1
+
+    @staticmethod
+    def _cameras_shown(wall) -> set[str]:  # type: ignore[no-untyped-def]
+        return {c.camera.id for c in wall._cells if not c.isHidden() and c.camera is not None}
 
     def settle(self, walk) -> None:  # type: ignore[no-untyped-def]
         from PySide6.QtTest import QTest
@@ -88,8 +125,10 @@ class Host:
         for wall in walk.shown_walls():
             wall._flush_pending_frames()
             for cell in walk.cells(wall):
-                if cell.camera is None or cell.width() < 160 or self.waiting:
+                if cell.camera is None or self.waiting:
                     continue
+                if cell.width() < 160 or cell.height() < 90:
+                    continue  # its labels cover the middle
                 at = QRect(cell.rect().center(), QSize(3, 3))
                 got = cell.grab(at).toImage().pixelColor(1, 1).getRgb()[:3]
                 want = self.colours[cell.camera.id]
@@ -119,7 +158,9 @@ def main() -> int:
         name, _, colour = entry.partition("=")
         colours[name] = tuple(int(part) for part in colour.split(","))
     host = Host(colours)
-    steps = options.steps.split(",") if options.steps else wall_walk.make_steps(options.seed, 5000)
+    steps = options.steps.split(",") if options.steps else ["smart_in_a_window:0"]
+    if not options.steps:
+        steps += wall_walk.make_steps(options.seed, 5000, tuple(host.extra))
     until = time.monotonic() + options.seconds
     found: list[str] = []
     walk = wall_walk.Walk(host.open_app(), host)
@@ -142,6 +183,7 @@ def main() -> int:
                 "steps": walk.done,
                 "slowest_s": round(host.slowest, 2),
                 "pictures": host.pictures,
+                "smart_in_a_window": host.smart_seen,
                 "menus_opened": walk.menus_opened,
             }
         )

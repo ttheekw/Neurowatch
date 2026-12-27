@@ -71,6 +71,14 @@ def is_smart(tile_id: str) -> bool:
     return tile_id.startswith(SMART_PREFIX)
 
 
+def tiles_text(cameras: int, smart: int) -> str:
+    """What a page or window holds: "2 cameras · SMARTV"."""
+    parts = [f"{cameras} camera{'s' if cameras != 1 else ''}"] if cameras or not smart else []
+    if smart:
+        parts.append("SMARTV" if smart == 1 else f"{smart} SMARTVs")
+    return " · ".join(parts)
+
+
 def smart_tiles(reply: object) -> list[SmartTile]:
     """The tiles of a ``restream.watch`` answer; what cannot be read is left out."""
     raw = reply.get("tiles") if isinstance(reply, dict) else None
