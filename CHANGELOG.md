@@ -16,7 +16,8 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   through your alerts; then the cameras you added over your limit stop until you
   add a license. Their settings and recordings are kept, and the recordings stay
   viewable in Playback. Cameras you had before your first trial never stop.
-- **SMARTV tiles can move between windows.** Drag one to another window, or
+- **A SMARTV can be a tile on the video wall, in any window** (**Show as a
+  tile** when adding or editing it). Double-click it to open it large. Drag one to another window, or
   right-click it and choose **Move to**; it takes a free place or swaps with the
   camera there. Moving a page takes its SMARTV along. Each window can have one
   open large. It is back in its window after a restart, and closing the window
@@ -50,7 +51,7 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 - **Combined streams: several cameras in one picture, as many as you need.**
   **Add Combined Stream** on the Restreaming page makes one: choose its type
   (**Stitched View**: the cameras in one grid; **Motion View**: only cameras with
-  recent motion; **Smart View**: every camera, zooming in on those with motion or
+  recent motion; **SMARTV**: every camera, zooming in on those with motion or
   object detection, up to four at a time), its cameras, and add it. The name,
   address and login are filled in and can be changed, as can the size, video
   format and frame rate. Up to 32 streams of up to 36 cameras each, every one
