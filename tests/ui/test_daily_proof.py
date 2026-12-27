@@ -23,7 +23,7 @@ from neurowatch.models.daily_proof import (
     time_problem,
     zone_text,
 )
-from neurowatch.models.proof_words import camera_lines, missed, overview, tiles
+from neurowatch.models.proof_words import _overlap, camera_lines, missed, overview, tiles
 from neurowatch.widgets.daily_proof_panel import DailyProofPanel
 
 # -- a recorder's answers ------------------------------------------------------
@@ -468,6 +468,26 @@ def test_most_of_a_day_missed_never_reads_as_mostly_fine() -> None:
     assert report is not None and overview(report).tone == "error"
     [line] = camera_lines(report)
     assert line.text == "Recorded 1 h 16 min of 24 h, with 1 interruption."
+
+
+def test_shared_times_are_found_in_one_pass() -> None:
+    """Every gap of every camera against every other froze the window."""
+
+    class Counted(int):
+        compared = 0
+
+        def __lt__(self, other: int) -> bool:
+            Counted.compared += 1
+            return int(self) < int(other)
+
+        def __gt__(self, other: int) -> bool:
+            Counted.compared += 1
+            return int(self) > int(other)
+
+    ours = [(Counted(n * 10), Counted(n * 10 + 5)) for n in range(500)]
+    theirs = [(Counted(n * 10 + 2), Counted(n * 10 + 7)) for n in range(500)]
+    assert _overlap(ours, theirs) == [(n * 10 + 2, n * 10 + 5) for n in range(500)]
+    assert Counted.compared < 10_000
 
 
 def test_the_bar_shows_only_a_whole_period() -> None:

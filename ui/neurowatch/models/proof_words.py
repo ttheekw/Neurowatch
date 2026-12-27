@@ -175,20 +175,35 @@ def missed(camera: CameraProof, report: ProofReport) -> tuple[tuple[float, float
     return tuple((a, b) for a, b in parts if b > a)
 
 
+def _in_order(camera: CameraProof) -> list[tuple[int, int]]:
+    return sorted((gap.start_ms, gap.end_ms) for gap in camera.gaps)
+
+
+def _overlap(ours: list[tuple[int, int]], theirs: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """What two lists of times, each in order, share. One pass: 256 cameras
+    that drop out every minute are compared while the window waits."""
+    shared = []
+    i = j = 0
+    while i < len(ours) and j < len(theirs):
+        start, end = max(ours[i][0], theirs[j][0]), min(ours[i][1], theirs[j][1])
+        if end > start:
+            shared.append((start, end))
+        if ours[i][1] < theirs[j][1]:
+            i += 1
+        else:
+            j += 1
+    return shared
+
+
 def same_times(cameras: Iterable[CameraProof]) -> bool:
     """Two or more cameras, and all that record, missed the same times."""
     cameras = list(cameras)
     gappy = [camera for camera in cameras if camera.verdict == "gaps" and camera.gaps]
     if len(gappy) < 2 or any(camera.verdict == "full" for camera in cameras):
         return False
-    common = [(gap.start_ms, gap.end_ms) for gap in gappy[0].gaps]
+    common = _in_order(gappy[0])
     for camera in gappy[1:]:
-        common = [
-            (max(start, gap.start_ms), min(end, gap.end_ms))
-            for start, end in common
-            for gap in camera.gaps
-            if min(end, gap.end_ms) > max(start, gap.start_ms)
-        ]
+        common = _overlap(common, _in_order(camera))
     most = max(sum(g.end_ms - g.start_ms for g in camera.gaps) for camera in gappy)
     return sum(end - start for start, end in common) >= _SAME_SHARE * most > 0
 
