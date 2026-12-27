@@ -22,6 +22,9 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   camera there. Moving a page takes its SMARTV along. Each window can have one
   open large. It is back in its window after a restart, and closing the window
   returns it to the main window.
+- **A SMARTV you play keeps its own frame rate.** In a player or on the web it no
+  longer slows down when the video wall shows its cameras at a lower rate, as a
+  wall of more than 16 tiles does. The same goes for Stitched and Motion Views.
 - **SMARTV open large is smooth with more than 16 cameras.** All its cameras now
   use the frame rate for up to 16 tiles, not only the enlarged ones.
 - **Fixed: a camera shown in two windows no longer slows down in one of them.** The

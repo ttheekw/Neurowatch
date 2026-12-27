@@ -1,6 +1,6 @@
 //! Pace the RGB preview branch without restarting or slowing camera decoding.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -130,17 +130,53 @@ pub(super) fn install_demand_gate(
     .is_some()
 }
 
-pub(super) fn install(
+/// Whether the picture now at the appsink is one the wall is due, or came
+/// through only for a combined stream somebody watches. The gate sets it
+/// before the converter and the appsink's callback reads it: both run on one
+/// thread for one picture after the other (no queue in between).
+#[derive(Clone)]
+pub(super) struct ForWall(Arc<AtomicBool>);
+
+impl ForWall {
+    pub(super) fn is_due(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+fn install(
     appsink: &gstreamer_app::AppSink,
     writer: Arc<Mutex<ShmRingBufferWriter>>,
     frame_counter: Arc<AtomicU64>,
     health: Option<Arc<HealthCounters>>,
     convert_shared: bool,
 ) -> bool {
-    let Some(pad) = input_pad(appsink, convert_shared) else {
-        return false;
-    };
-    let pacer = Mutex::new(PreviewPacer::default());
+    let nobody = || 0;
+    install_with(
+        appsink,
+        writer,
+        frame_counter,
+        health,
+        convert_shared,
+        nobody,
+    )
+    .is_some()
+}
+
+/// Let through what the wall's readers asked for and, beside it, `wanted`
+/// thousandths of a picture a second for whoever shares them (0: nobody).
+pub(super) fn install_with(
+    appsink: &gstreamer_app::AppSink,
+    writer: Arc<Mutex<ShmRingBufferWriter>>,
+    frame_counter: Arc<AtomicU64>,
+    health: Option<Arc<HealthCounters>>,
+    convert_shared: bool,
+    wanted: impl Fn() -> u32 + Send + Sync + 'static,
+) -> Option<ForWall> {
+    let pad = input_pad(appsink, convert_shared)?;
+    let for_wall = ForWall(Arc::new(AtomicBool::new(true)));
+    let due = for_wall.clone();
+    let pacers = Mutex::new((PreviewPacer::default(), PreviewPacer::default()));
     let origin = Instant::now();
     pad.add_probe(gstreamer::PadProbeType::BUFFER, move |_, info| {
         let Some(buffer) = info.buffer() else {
@@ -154,25 +190,30 @@ pub(super) fn install(
             .pts()
             .map(|pts| pts.nseconds())
             .unwrap_or_else(|| origin.elapsed().as_nanos().min(u64::MAX as u128) as u64);
-        let allowed = pacer
+        let wanted = wanted();
+        let (wall, shared) = pacers
             .lock()
-            .map(|mut pacer| pacer.allow(rate, pts))
-            .unwrap_or(true);
+            .map(|mut pacers| {
+                let wall = pacers.0.allow(rate, pts);
+                (wall, wanted > 0 && pacers.1.allow(wanted, pts))
+            })
+            .unwrap_or((true, false));
+        due.0.store(wall, Ordering::Relaxed);
         // Count decoded input, including intentionally skipped previews, so
         // health and no-frame recovery remain independent of the wall's FPS.
         frame_counter.fetch_add(1, Ordering::Relaxed);
         if let Some(health) = &health {
             health.record_decoded();
         }
-        if allowed {
+        if wall || shared {
             gstreamer::PadProbeReturn::Ok
         } else {
             // The Rust probe owns this buffer. Handled consumes it without
             // asking older GStreamer versions to unref the cleared pointer.
             gstreamer::PadProbeReturn::Handled
         }
-    })
-    .is_some()
+    })?;
+    Some(for_wall)
 }
 
 #[cfg(test)]
@@ -423,6 +464,100 @@ mod tests {
                 published.load(Ordering::Relaxed),
                 if shared { 90 } else { 0 }
             );
+        }
+    }
+
+    /// 15 pictures a second for 2 s, the wall asking for 4 and then 2: how
+    /// many it got, and how many whoever shares them, at `wanted`.
+    fn wall_and_shared(wanted: u32) -> (u64, u64) {
+        use gstreamer_app::AppSinkCallbacks;
+        gstreamer::init().unwrap();
+        let key = format!("test-watched-rate-{}", uuid::Uuid::new_v4());
+        let writer = Arc::new(Mutex::new(ShmRingBufferWriter::create(&key).unwrap()));
+        let pipeline = gstreamer::parse::launch(
+            "appsrc name=source format=time ! videoconvert ! video/x-raw,format=NV12 ! \
+             appsink name=frame_sink sync=false",
+        )
+        .unwrap()
+        .downcast::<gstreamer::Pipeline>()
+        .unwrap();
+        let sink = pipeline
+            .by_name("frame_sink")
+            .and_then(|e| e.downcast::<gstreamer_app::AppSink>().ok())
+            .unwrap();
+        let decoded = Arc::new(AtomicU64::new(0));
+        let for_wall = install_with(
+            &sink,
+            Arc::clone(&writer),
+            Arc::clone(&decoded),
+            None,
+            false,
+            move || wanted,
+        )
+        .unwrap();
+        let counts = Arc::new((AtomicU64::new(0), AtomicU64::new(0)));
+        let seen = Arc::clone(&counts);
+        sink.set_callbacks(
+            AppSinkCallbacks::builder()
+                .new_sample(move |sink| {
+                    sink.pull_sample()
+                        .map_err(|_| gstreamer::FlowError::Error)?;
+                    seen.1.fetch_add(1, Ordering::Relaxed);
+                    if for_wall.is_due() {
+                        seen.0.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(gstreamer::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        let source = pipeline
+            .by_name("source")
+            .and_then(|e| e.downcast::<gstreamer_app::AppSrc>().ok())
+            .unwrap();
+        let info = gstreamer_video::VideoInfo::builder(gstreamer_video::VideoFormat::I420, 8, 4)
+            .fps(gstreamer::Fraction::new(15, 1))
+            .build()
+            .unwrap();
+        source.set_caps(Some(&info.to_caps().unwrap()));
+        pipeline.set_state(gstreamer::State::Playing).unwrap();
+        for (phase, rate) in [4_000, 2_000].into_iter().enumerate() {
+            writer.lock().unwrap().request_preview_rate(rate);
+            for i in phase * 30..(phase + 1) * 30 {
+                let mut buffer = gstreamer::Buffer::with_size(info.size()).unwrap();
+                let pts = gstreamer::ClockTime::from_nseconds(i as u64 * 1_000_000_000 / 15);
+                buffer.get_mut().unwrap().set_pts(pts);
+                source.push_buffer(buffer).unwrap();
+            }
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            while decoded.load(Ordering::Relaxed) < ((phase + 1) * 30) as u64
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        source.end_of_stream().unwrap();
+        let ended = pipeline.bus().unwrap().timed_pop_filtered(
+            gstreamer::ClockTime::from_seconds(5),
+            &[gstreamer::MessageType::Eos, gstreamer::MessageType::Error],
+        );
+        pipeline.set_state(gstreamer::State::Null).unwrap();
+        assert!(ended.is_some_and(|m| m.type_() == gstreamer::MessageType::Eos));
+        assert_eq!(decoded.load(Ordering::Relaxed), 60, "all are counted");
+        (
+            counts.0.load(Ordering::Relaxed),
+            counts.1.load(Ordering::Relaxed),
+        )
+    }
+
+    #[test]
+    fn a_watched_stream_gets_its_rate_and_the_wall_keeps_its_own() {
+        let (wall, all) = wall_and_shared(0);
+        assert_eq!(wall, all, "nobody watches: only the wall's");
+        assert!((11..=13).contains(&wall), "4 and 2 a second: {wall}");
+        for (wanted, least) in [(10_000, 38), (15_000, 60), (30_000, 60)] {
+            let (still, shared) = wall_and_shared(wanted);
+            assert_eq!(still, wall, "the wall gets no more for it");
+            assert!(shared >= least, "{wanted}: {shared}");
         }
     }
 

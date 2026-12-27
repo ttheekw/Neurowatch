@@ -1,8 +1,8 @@
 //! Latest system-memory picture from a desktop decoder. Plugins borrow it
 //! instead of decoding again; a slow reader never holds up the desktop.
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc, Mutex,
+    atomic::{AtomicU32, AtomicUsize, Ordering},
+    Arc, Mutex, PoisonError,
 };
 use std::time::{Duration, Instant};
 
@@ -86,6 +86,11 @@ impl Frame {
 #[derive(Default)]
 pub(crate) struct Channel {
     readers: AtomicUsize,
+    /// The fastest rate a reader asked for ([`Channel::subscribe_at`]), in
+    /// thousandths of a frame a second; 0 when none did. Read for every
+    /// decoded picture, so apart from `wishes`, which it sums up.
+    wanted_millifps: AtomicU32,
+    wishes: Mutex<Vec<u32>>,
     latest: Mutex<Option<Frame>>,
 }
 
@@ -108,7 +113,31 @@ impl Channel {
         Receiver {
             channel: Arc::clone(self),
             sequence: 0,
+            wish: 0,
         }
+    }
+
+    /// A reader somebody watches the pictures of: they come at `fps` (at
+    /// most [`MAX_SHARED_FPS`]) although the desktop shows the camera slower
+    /// (a crowded wall, a page kept ready). A plain [`Channel::subscribe`]
+    /// takes what the desktop has converted for itself.
+    pub fn subscribe_at(self: &Arc<Self>, fps: u32) -> Receiver {
+        let mut receiver = self.subscribe();
+        receiver.wish = fps.min(MAX_SHARED_FPS) * 1000;
+        self.change_wishes(|wishes| wishes.push(receiver.wish));
+        receiver
+    }
+
+    /// The rate asked for, whatever the desktop shows; 0: none.
+    pub fn wanted_millifps(&self) -> u32 {
+        self.wanted_millifps.load(Ordering::Relaxed)
+    }
+
+    fn change_wishes(&self, change: impl FnOnce(&mut Vec<u32>)) {
+        let mut wishes = self.wishes.lock().unwrap_or_else(PoisonError::into_inner);
+        change(&mut wishes);
+        let fastest = wishes.iter().copied().max().unwrap_or(0);
+        self.wanted_millifps.store(fastest, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -163,6 +192,8 @@ impl Channel {
 pub(crate) struct Receiver {
     channel: Arc<Channel>,
     sequence: u64,
+    /// What it asked for with [`Channel::subscribe_at`]; 0: nothing.
+    wish: u32,
 }
 
 impl Receiver {
@@ -184,6 +215,13 @@ impl Receiver {
 
 impl Drop for Receiver {
     fn drop(&mut self) {
+        if self.wish > 0 {
+            self.channel.change_wishes(|wishes| {
+                if let Some(at) = wishes.iter().position(|wish| *wish == self.wish) {
+                    wishes.swap_remove(at);
+                }
+            });
+        }
         if self.channel.readers.fetch_sub(1, Ordering::Relaxed) == 1 {
             if let Ok(mut latest) = self.channel.latest.lock() {
                 *latest = None;
@@ -218,6 +256,11 @@ impl Publisher {
     pub fn with_decoder(mut self, decoder: Arc<DecoderLabel>) -> Self {
         self.decoder = Some(decoder);
         self
+    }
+
+    /// The rate its readers asked for, see [`Channel::wanted_millifps`].
+    pub fn wanted_millifps(&self) -> u32 {
+        self.channel.wanted_millifps()
     }
 
     pub fn with_frames(
@@ -367,6 +410,26 @@ mod tests {
             publisher.publish(&sample);
             assert!(receiver.take().is_none());
         }
+    }
+
+    #[test]
+    fn the_fastest_wish_counts_and_goes_with_its_reader() {
+        let channel = Arc::new(Channel::default());
+        let plugin = channel.subscribe();
+        assert_eq!(channel.wanted_millifps(), 0, "it takes what there is");
+        let (ten, again) = (channel.subscribe_at(10), channel.subscribe_at(10));
+        let fast = channel.subscribe_at(25);
+        assert_eq!(channel.wanted_millifps(), 25_000);
+        drop(fast);
+        assert_eq!(channel.wanted_millifps(), 10_000);
+        drop(ten);
+        assert_eq!(channel.wanted_millifps(), 10_000, "the other one's stays");
+        drop(plugin);
+        drop(again);
+        assert_eq!(channel.wanted_millifps(), 0);
+        let greedy = channel.subscribe_at(u32::MAX);
+        assert_eq!(channel.wanted_millifps(), MAX_SHARED_FPS * 1000);
+        drop(greedy);
     }
 
     #[test]

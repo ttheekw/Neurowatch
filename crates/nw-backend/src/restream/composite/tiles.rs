@@ -1112,7 +1112,9 @@ impl Tile {
                 .iter()
                 .any(|(channel, _)| Arc::ptr_eq(channel, &candidate))
             {
-                let receiver = candidate.subscribe();
+                // At the view's own rate: somebody watches it, and the wall
+                // may show the camera much slower.
+                let receiver = candidate.subscribe_at(self.fps);
                 self.receivers.push((candidate, receiver));
             }
         }
@@ -1343,6 +1345,32 @@ mod tests {
         assert_eq!(counters.own_decoder_starts.load(Ordering::SeqCst), 0);
         drop(tile);
         assert!(counters.idle());
+    }
+
+    #[test]
+    fn a_running_tile_asks_for_its_views_rate_and_a_closed_one_for_nothing() {
+        let channel = Arc::new(Channel::default());
+        let inputs = FakeInputs::new(vec![Arc::clone(&channel)]);
+        let now = Instant::now();
+        let tile = |fps| {
+            Tile::new(
+                CameraConfig::new("Gate", "rtsp://camera.invalid/main"),
+                Arc::clone(&inputs) as Arc<dyn ViewInputs>,
+                Arc::new(Counters::default()),
+                fps,
+                now,
+            )
+        };
+        let (mut slow, mut fast) = (tile(10), tile(25));
+        assert_eq!(channel.wanted_millifps(), 0);
+        slow.poll(Rect::new(0, 0, 640, 360), None, now, true);
+        assert_eq!(channel.wanted_millifps(), 10_000);
+        fast.poll(Rect::new(0, 0, 640, 360), None, now, true);
+        assert_eq!(channel.wanted_millifps(), 25_000);
+        drop(fast);
+        assert_eq!(channel.wanted_millifps(), 10_000);
+        drop(slow);
+        assert_eq!(channel.wanted_millifps(), 0, "the wall alone again");
     }
 
     #[test]

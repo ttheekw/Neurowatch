@@ -627,7 +627,7 @@ impl PipelineSupervisor {
     fn wire_headless_appsink(
         &self,
         appsink: &gstreamer_app::AppSink,
-        decoded: Option<crate::streams::decoded::Publisher>,
+        decoded: Option<Arc<crate::streams::decoded::Publisher>>,
     ) -> bool {
         self.frame_counter.store(0, AtomicOrdering::Relaxed);
         let counted = super::preview_rate::install_demand_gate(
@@ -692,7 +692,8 @@ impl PipelineSupervisor {
                     Arc::clone(&self.frame_ids),
                 )
                 .with_decoder(Arc::clone(&self.decoder_label))
-            });
+            })
+            .map(Arc::new);
         if self.headless {
             return (None, self.wire_headless_appsink(&appsink, decoded));
         }
@@ -709,13 +710,20 @@ impl PipelineSupervisor {
         let frame_ids = Arc::clone(&self.frame_ids);
         self.frame_counter.store(0, AtomicOrdering::Relaxed);
         super::preview_format::install(&appsink, Arc::clone(&writer));
-        let preview_gate = super::preview_rate::install(
+        let watched = decoded.clone();
+        let for_wall = super::preview_rate::install_with(
             &appsink,
             Arc::clone(&writer),
             Arc::clone(&self.frame_counter),
             self.health.clone(),
             false,
+            move || {
+                watched
+                    .as_ref()
+                    .map_or(0, |shared| shared.wanted_millifps())
+            },
         );
+        let preview_gate = for_wall.is_some();
         let frame_counter_cb = Arc::clone(&self.frame_counter);
         let cam_id_cb = self.cam_id.clone();
         let health_cb = self.health.clone();
@@ -737,6 +745,11 @@ impl PipelineSupervisor {
                     }
                     if let Some(decoded) = &decoded {
                         decoded.publish(&sample);
+                    }
+                    if for_wall.as_ref().is_some_and(|wall| !wall.is_due()) {
+                        // Converted for a combined stream somebody watches:
+                        // the wall keeps to its own rate.
+                        return Ok(gstreamer::FlowSuccess::Ok);
                     }
                     if let Some(tap) = &frame_tap {
                         tap.submit_sample(&cam_id_cb, &sample);
