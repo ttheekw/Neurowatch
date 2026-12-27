@@ -14,12 +14,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QSize, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
     QDialog,
-    QDialogButtonBox,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
@@ -37,11 +36,10 @@ from neurowatch.theme import (
     apply_dialog_theme,
     set_button_variant,
     set_status_tone,
-    style_button_box,
 )
 from neurowatch.utils import recorder_time
 from neurowatch.utils.threads import Worker, retire
-from neurowatch.widgets.window_chrome import install_dialog_chrome
+from neurowatch.widgets.window_chrome import install_dialog_chrome, resize_window
 
 #: Entries read per page.
 PAGE = 200
@@ -49,6 +47,8 @@ PAGE = 200
 EXPORT_TIMEOUT = 60.0
 #: How far back the log is shown when it opens.
 DEFAULT_DAYS = 7
+OPENING_SIZE = QSize(1080, 640)
+WIDEST_COLUMN = 240
 COLUMNS = ("Time", "User", "Source", "Action", "Target", "Details", "Result")
 
 ACTION_LABELS = {
@@ -112,6 +112,10 @@ def actor_label(entry: dict[str, Any]) -> str:
 def local_time(ts_ms: int) -> str:
     """A UTC time in milliseconds, in the recorder's time zone."""
     return recorder_time.format_ms(int(ts_ms), "%Y-%m-%d %H:%M:%S", "")
+
+
+def entries_text(count: int) -> str:
+    return f"{count:,} {'entry' if count == 1 else 'entries'}"
 
 
 class _Call(Worker):
@@ -194,7 +198,7 @@ class AuditLogDialog(QDialog):
         self.user.setPlaceholderText("User")
         self.user.setAccessibleName("User")
         self.user.setMaxLength(64)
-        filters.addWidget(self.user)
+        filters.addWidget(self.user, 1)
         self.action = QComboBox()
         self.action.setAccessibleName("Action")
         self.action.addItem("All actions", "")
@@ -203,7 +207,8 @@ class AuditLogDialog(QDialog):
         self.text.setPlaceholderText("Text in target or details")
         self.text.setAccessibleName("Text")
         self.text.setMaxLength(200)
-        filters.addWidget(self.text, 1)
+        self.text.setMinimumWidth(190)
+        filters.addWidget(self.text, 2)
         self.search = QPushButton("Search")
         set_button_variant(self.search, "primary")
         self.search.clicked.connect(self.refresh)
@@ -222,6 +227,7 @@ class AuditLogDialog(QDialog):
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setStretchLastSection(False)
         header.setSectionResizeMode(COLUMNS.index("Details"), QHeaderView.ResizeMode.Stretch)
+        self._fit_columns()
         layout.addWidget(self.table, 1)
 
         self.status = QLabel()
@@ -237,13 +243,23 @@ class AuditLogDialog(QDialog):
         self.export = QPushButton("Export CSV…")
         self.export.clicked.connect(self.export_csv)
         row.addWidget(self.export)
+        close = QPushButton("Close")
+        set_button_variant(close, "secondary")
+        close.clicked.connect(self.reject)
+        row.addWidget(close)
         layout.addLayout(row)
-        close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        close.rejected.connect(self.reject)
-        style_button_box(close)
-        set_button_variant(close.button(QDialogButtonBox.StandardButton.Close), "secondary")
-        layout.addWidget(close)
+        resize_window(self, OPENING_SIZE)
         self.refresh()
+
+    def _fit_columns(self) -> None:
+        """Every column but Details as wide as what it holds (a long target
+        stays within reason: its tooltip has all of it)."""
+        for column, name in enumerate(COLUMNS):
+            if name == "Details":
+                continue
+            self.table.resizeColumnToContents(column)
+            width = self.table.columnWidth(column) + 8
+            self.table.setColumnWidth(column, min(width, WIDEST_COLUMN))
 
     def filters(self) -> dict[str, Any]:
         """The ``audit.list`` / ``audit.export`` filters chosen."""
@@ -307,6 +323,7 @@ class AuditLogDialog(QDialog):
             self._last_id = int(entries[-1].get("id", 0))
         elif not append:
             self._last_id = None
+        self._fit_columns()
         self.older.setEnabled(len(entries) >= PAGE)
         shown = self.table.rowCount()
         if shown == 0:
@@ -314,7 +331,7 @@ class AuditLogDialog(QDialog):
         else:
             days = result.get("retention_days")
             kept = f" Entries are kept {days} days." if days else ""
-            self._note(f"{shown} entries shown, newest first.{kept}")
+            self._note(f"{entries_text(shown)} shown, newest first.{kept}")
 
     def _add_row(self, entry: dict[str, Any]) -> None:
         row = self.table.rowCount()
@@ -355,8 +372,8 @@ class AuditLogDialog(QDialog):
     def _exported(self, result: object, path: str) -> None:
         self.export.setEnabled(True)
         if isinstance(result, int):
-            self._note(f"{result} entries exported.", "success")
-            show_message(self, "Audit log exported", f"{result} entries saved to {path}.")
+            self._note(f"{entries_text(result)} exported.", "success")
+            show_message(self, "Audit log exported", f"{entries_text(result)} saved to {path}.")
         else:
             self._note(f"Not exported: {result}", "error")
             show_message(

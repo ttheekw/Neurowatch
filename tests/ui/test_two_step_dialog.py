@@ -205,6 +205,7 @@ def test_the_codes_page_stays_until_the_codes_are_stored(qtbot):
     assert dialog.close_button.isEnabled()
     _turn_on(qtbot, dialog)
     assert not dialog.close_button.isEnabled()
+    assert dialog.close_button.isHidden() and not dialog.codes_done.isHidden()
     qtbot.keyClick(dialog, Qt.Key.Key_Escape)
     dialog.close()  # the window's own close button
     dialog.reject()

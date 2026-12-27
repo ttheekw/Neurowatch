@@ -46,6 +46,7 @@ from neurowatch.theme import (
     style_button_box,
 )
 from neurowatch.utils.dialogs import run_dialog
+from neurowatch.utils.forms import align_labels, name_box
 from neurowatch.utils.screens import screen_of
 from neurowatch.utils.threads import Worker
 from neurowatch.widgets.form_parts import SectionMenu
@@ -198,7 +199,7 @@ class UserDialog(QDialog):
         allowed = (user or {}).get("cameras") or []
         self.camera_boxes: dict[str, QCheckBox] = {}
         for index, (camera_id, name) in enumerate(cameras):
-            box = QCheckBox(name)
+            box = name_box(name, 120)
             box.setChecked(camera_id in allowed)
             self.camera_boxes[camera_id] = box
             grid.addWidget(box, index // 3, index % 3)
@@ -222,6 +223,7 @@ class UserDialog(QDialog):
         passwords.addRow("Password", self.password)
         passwords.addRow("Repeat it", self.confirm)
         layout.addLayout(passwords)
+        align_labels(form, passwords)
 
         self.error = QLabel()
         self.error.setWordWrap(True)

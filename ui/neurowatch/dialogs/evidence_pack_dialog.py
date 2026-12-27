@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QWidget,
 )
 
@@ -52,6 +53,7 @@ from neurowatch.theme import (
     style_calendar,
 )
 from neurowatch.utils import recorder_time
+from neurowatch.utils.forms import ShortLabel
 from neurowatch.widgets.event_clip_player import Runner, thread_runner
 from neurowatch.widgets.wheel_guard import guard_wheel
 from neurowatch.widgets.window_chrome import install_dialog_chrome, resize_window
@@ -138,6 +140,9 @@ class EvidencePackDialog(QDialog):
         self.camera_hint = QLabel("")
         self.camera_hint.setWordWrap(True)
         set_label_role(self.camera_hint, "hint")
+        # As wide as the list above: at its own width it wrapped halfway and
+        # lost its second line.
+        self.camera_hint.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         form.addRow("", self.camera_hint)
 
         now = recorder_time.now_ms()
@@ -187,9 +192,7 @@ class EvidencePackDialog(QDialog):
         form.addRow("", self.burn_check)
 
         place = QHBoxLayout()
-        self.folder_label = QLabel("")
-        self.folder_label.setWordWrap(True)
-        self.folder_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.folder_label = ShortLabel(Qt.TextElideMode.ElideMiddle)
         self.folder_button = QPushButton("Choose…")
         self.folder_button.setAccessibleName("Choose the folder to save the pack in")
         set_button_variant(self.folder_button, "secondary")

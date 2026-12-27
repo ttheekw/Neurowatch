@@ -1534,6 +1534,7 @@ class SettingsDialog(QDialog):
             ("Camera", "Footage kept", "Per day", "Share", "At this rate", "Target (days)")
         ):
             header = QLabel(title)
+            header.setWordWrap(True)
             set_label_role(header, "sectionLabel")
             grid.addWidget(header, 0, column)
         self._camera_grid = grid
@@ -1620,6 +1621,9 @@ class SettingsDialog(QDialog):
                 row = len(self._camera_row_labels) + 1
                 labels = [QLabel() for _ in range(5)]
                 for column, label in enumerate(labels):
+                    # Long texts take a second line: six columns on one line
+                    # are wider than the page, which then scrolled sideways.
+                    label.setWordWrap(True)
                     grid.addWidget(label, row, column)
                 edit = QLineEdit()
                 saved = self._retention_target.cameras.get(camera.id)

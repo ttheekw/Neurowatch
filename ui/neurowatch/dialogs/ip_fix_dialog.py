@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 
 from neurowatch.models.discovery import Candidate, IpFixPlan, check_ip_fix
 from neurowatch.theme import apply_dialog_theme, set_label_role, set_status_tone, style_button_box
+from neurowatch.utils.forms import align_labels
 from neurowatch.widgets.window_chrome import install_dialog_chrome
 
 
@@ -104,6 +105,7 @@ class IpFixDialog(QDialog):
         self.password_edit.setPlaceholderText("The camera's admin password")
         login.addRow("Admin password:", self.password_edit)
         layout.addLayout(login)
+        align_labels(form, login)
 
         attempts = (
             f" NeuroWatch stops after {plan.max_attempts} refused password"

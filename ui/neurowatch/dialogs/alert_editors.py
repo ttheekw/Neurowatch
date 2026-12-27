@@ -55,6 +55,7 @@ from neurowatch.theme import (
     set_status_tone,
     style_button_box,
 )
+from neurowatch.utils.forms import name_box
 from neurowatch.utils.threads import Worker
 from neurowatch.widgets.window_chrome import install_dialog_chrome
 
@@ -245,22 +246,28 @@ class ChannelDialog(QDialog):
 
 
 class _WindowRow(QWidget):
-    """One time window: days and from–to."""
+    """One time window: its days, and from–to under them."""
 
     removed = Signal(object)
 
     def __init__(self, window: Window, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        row = QHBoxLayout(self)
-        row.setContentsMargins(0, 0, 0, 0)
+        rows = QVBoxLayout(self)
+        rows.setContentsMargins(0, 0, 0, 0)
+        rows.setSpacing(4)
+        days = QHBoxLayout()
+        days.setSpacing(4)
+        rows.addLayout(days)
+        row = QHBoxLayout()
         row.setSpacing(4)
+        rows.addLayout(row)
         self.days: list[QCheckBox] = []
         for index, name in enumerate(DAY_NAMES):
             box = QCheckBox(name)
             box.setChecked(index in window.days)
             self.days.append(box)
-            row.addWidget(box)
-        row.addSpacing(8)
+            days.addWidget(box)
+        days.addStretch(1)
         self.start = QTimeEdit(QTime.fromString(window.start, "HH:mm"))
         self.start.setDisplayFormat("HH:mm")
         self.start.setAccessibleName("From")
@@ -304,7 +311,7 @@ class RuleDialog(QDialog):
                 self.rule.plugins.append(ANY_PLUGIN)
         self._sources = sources or EventSources.fallback()
         self.setWindowTitle("Alert Rule")
-        self.setMinimumSize(560, 520)
+        self.setMinimumSize(640, 560)
         apply_dialog_theme(self)
         outer = install_dialog_chrome(self, "Alert rule", resizable=True)
         scroll = QScrollArea()
@@ -346,7 +353,7 @@ class RuleDialog(QDialog):
         camera_grid = QGridLayout()
         camera_grid.setContentsMargins(24, 0, 0, 0)
         for index, (camera_id, name) in enumerate(cameras):
-            box = QCheckBox(name)
+            box = name_box(name, 120)
             box.setChecked(camera_id in rule.cameras)
             self._cameras[camera_id] = box
             camera_grid.addWidget(box, index // 3, index % 3)

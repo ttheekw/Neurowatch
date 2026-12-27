@@ -422,6 +422,8 @@ class TwoStepDialog(QDialog):
 
     def _update_close(self) -> None:
         self.close_button.setEnabled(self.can_close())
+        # The recovery codes have Done: a second button under it says nothing.
+        self.close_button.setVisible(self.pages.currentWidget() is not self.codes_page)
 
     def _unsupported(self) -> None:
         self.begin_password.setEnabled(False)

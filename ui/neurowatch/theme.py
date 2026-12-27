@@ -162,6 +162,13 @@ def _icon(name: str) -> str:
     return (_ICONS / name).as_posix()
 
 
+def _chevron(direction: str, c: ColorTokens) -> str:
+    """The arrow of a drop-down, spin box, submenu or calendar: light on the
+    dark theme, dark on the light one (the light arrow is hardly seen there)."""
+    dark = c.window == LIGHT_COLORS.window
+    return _icon(f"chevron-{direction}{'-dark' if dark else ''}.svg")
+
+
 def ui_font(point_size: float, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
     """The system's interface font (Segoe UI on Windows, the desktop's font on
     Linux) at ``point_size``. Never name a family such as "Sans": Windows has
@@ -263,7 +270,7 @@ QMenu::indicator:checked {{
     image: url("{_icon("check.svg")}");
 }}
 QMenu::right-arrow {{
-    image: url("{_icon("chevron-right.svg")}");
+    image: url("{_chevron("right", c)}");
     width: 12px;
     height: 12px;
 }}
@@ -372,10 +379,10 @@ QCalendarWidget QToolButton::menu-indicator {{
     width: 0;
 }}
 QCalendarWidget QToolButton#qt_calendar_prevmonth {{
-    qproperty-icon: url("{_icon("chevron-left.svg")}");
+    qproperty-icon: url("{_chevron("left", c)}");
 }}
 QCalendarWidget QToolButton#qt_calendar_nextmonth {{
-    qproperty-icon: url("{_icon("chevron-right.svg")}");
+    qproperty-icon: url("{_chevron("right", c)}");
 }}
 QCalendarWidget QSpinBox {{
     background-color: {c.surface_sunken};
@@ -483,7 +490,7 @@ QComboBox::drop-down, QDateTimeEdit::drop-down {{
     border: none;
 }}
 QComboBox::down-arrow, QDateTimeEdit::down-arrow {{
-    image: url("{_icon("chevron-down.svg")}");
+    image: url("{_chevron("down", c)}");
     width: 12px;
     height: 12px;
 }}
@@ -515,12 +522,12 @@ QDateTimeEdit::up-button:hover, QDateTimeEdit::down-button:hover {{
     background-color: {c.hover};
 }}
 QSpinBox::up-arrow, QDoubleSpinBox::up-arrow, QDateTimeEdit::up-arrow {{
-    image: url("{_icon("chevron-up.svg")}");
+    image: url("{_chevron("up", c)}");
     width: 10px;
     height: 10px;
 }}
 QSpinBox::down-arrow, QDoubleSpinBox::down-arrow, QDateTimeEdit::down-arrow {{
-    image: url("{_icon("chevron-down.svg")}");
+    image: url("{_chevron("down", c)}");
     width: 10px;
     height: 10px;
 }}

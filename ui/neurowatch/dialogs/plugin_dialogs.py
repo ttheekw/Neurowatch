@@ -68,6 +68,7 @@ from neurowatch.theme import (
     set_status_tone,
     style_button_box,
 )
+from neurowatch.utils.forms import align_labels
 from neurowatch.utils.reveal import in_one_step, keep_scroll_bar_space, reveal
 from neurowatch.utils.screens import screen_of
 from neurowatch.utils.threads import Worker
@@ -257,6 +258,7 @@ class AddPluginDialog(QDialog):
         self.name_edit.setAccessibleName("Plugin name")
         form.addRow("Name", self.name_edit)
         layout.addLayout(form)
+        align_labels(url_form, form)
         self.problem = QLabel("")
         self.problem.setWordWrap(True)
         set_status_tone(self.problem, "error")

@@ -55,6 +55,7 @@ from neurowatch.theme import (
 )
 from neurowatch.utils import recorder_time
 from neurowatch.utils.dialogs import run_dialog
+from neurowatch.utils.forms import wrap_rows
 from neurowatch.utils.threads import Worker
 from neurowatch.widgets.window_chrome import install_dialog_chrome, resize_window
 
@@ -116,7 +117,7 @@ class AlertsDialog(QDialog):
         rules_layout = QVBoxLayout(rules_page)
         self._rules = QListWidget()
         self._rules.setAccessibleName("Alert rules")
-        self._rules.setWordWrap(True)
+        wrap_rows(self._rules)
         self._rules.itemDoubleClicked.connect(lambda _item: self._edit_rule())
         self._rules.itemChanged.connect(self._rule_toggled)
         self._rules.currentRowChanged.connect(lambda _row: self._sync_buttons())
@@ -151,6 +152,7 @@ class AlertsDialog(QDialog):
         channels_layout = QVBoxLayout(channels_page)
         self._channels = QListWidget()
         self._channels.setAccessibleName("Alert channels")
+        wrap_rows(self._channels)
         self._channels.itemDoubleClicked.connect(lambda _item: self._edit_channel())
         self._channels.currentRowChanged.connect(lambda _row: self._sync_buttons())
         channels_layout.addWidget(self._channels, 1)
@@ -178,6 +180,7 @@ class AlertsDialog(QDialog):
         history_layout = QVBoxLayout(history_page)
         self._history = QListWidget()
         self._history.setAccessibleName("Recent alerts")
+        wrap_rows(self._history)
         self._history.setSelectionMode(QListWidget.SelectionMode.NoSelection)
         history_layout.addWidget(self._history, 1)
         refresh = QPushButton("Refresh")
@@ -338,7 +341,7 @@ class AlertsDialog(QDialog):
         layout.addWidget(QLabel("Ignored spots"))
         self._spots = QListWidget()
         self._spots.setAccessibleName("Ignored spots")
-        self._spots.setWordWrap(True)
+        wrap_rows(self._spots)
         self._spots.currentRowChanged.connect(lambda _row: self._sync_quiet_buttons())
         layout.addWidget(self._spots, 1)
         row = QHBoxLayout()

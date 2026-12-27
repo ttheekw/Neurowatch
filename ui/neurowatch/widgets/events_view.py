@@ -1170,7 +1170,7 @@ class EventsView(QWidget):
                 "Try a different search or widen the filters."
                 if filtered
                 else "Motion, camera alerts and recording problems will appear here.\n"
-                "Turn on motion events in Edit Camera → Motion."
+                "Turn on motion events in Edit Camera → Detection."
             )
             self._status.setText("")
         else:

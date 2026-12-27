@@ -23,12 +23,14 @@ from PySide6.QtWidgets import (
     QLabel,
     QLayout,
     QLayoutItem,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from neurowatch.models.analytics import Figure, Marking
 from neurowatch.theme import active_colors, ui_font
+from neurowatch.utils.forms import ShortLabel
 from neurowatch.widgets.analytics_paint import BOTTOM_RESERVED, TOP_RESERVED, style_hex
 from neurowatch.widgets.count_icons import COUNT_ICON_NAMES, count_icon
 
@@ -337,11 +339,11 @@ class _KeyEntry(QWidget):
         self.swatch = QLabel()
         self.swatch.setFixedSize(_KEY_SWATCH, _KEY_SWATCH)
         row.addWidget(self.swatch)
-        self.name = QLabel()
-        self.name.setObjectName("figureName")
-        self.name.setTextFormat(Qt.TextFormat.PlainText)  # a plugin's text
-        # Never the window's minimum width: a long name is cut off, its
+        # Never the window's minimum width: a long name ends in "…", its
         # tooltip keeps it whole.
+        self.name = ShortLabel()
+        self.name.setObjectName("figureName")
+        self.name.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         self.name.setMinimumWidth(1)
         row.addWidget(self.name, 1)
 

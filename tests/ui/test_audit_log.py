@@ -163,7 +163,7 @@ def test_audit_export_writes_the_csv_to_the_chosen_file(qtbot, recorder, monkeyp
     assert method == "audit.export" and params["actor"] == "ann" and timeout == 60
     assert "limit" not in params
     assert target.read_bytes() == b"id,time_utc\r\n1,=x\r\n", "written as sent, line ends kept"
-    assert shown == [("Audit log exported", f"1 entries saved to {target}.")]
+    assert shown == [("Audit log exported", f"1 entry saved to {target}.")]
     assert dialog.export.isEnabled()
 
 

@@ -602,16 +602,23 @@ def paint_badge(
 
 
 def paint_kind_tile(
-    painter: QPainter, rect: QRectF, kind: str, colors: ColorTokens, radius: float = 6
+    painter: QPainter,
+    rect: QRectF,
+    kind: str,
+    colors: ColorTokens,
+    radius: float = 6,
+    below: float = 0,
 ) -> None:
-    """The stand-in for a saved picture: the kind's glyph on a tinted tile."""
+    """The stand-in for a saved picture: the kind's glyph on a tinted tile,
+    centred over the ``below`` pixels kept for words under it."""
     color = kind_color(kind)
     painter.save()
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(_mix(color, QColor(colors.surface_sunken), 0.16))
     painter.drawRoundedRect(rect, radius, radius)
-    side = min(rect.width(), rect.height()) * 0.5
-    icon = QRectF(rect.center().x() - side / 2, rect.center().y() - side / 2, side, side)
+    room = rect.adjusted(0, 0, 0, -below)
+    side = min(room.width(), room.height()) * 0.5
+    icon = QRectF(room.center().x() - side / 2, room.center().y() - side / 2, side, side)
     paint_event_icon(painter, icon, kind, color)
     painter.restore()
 

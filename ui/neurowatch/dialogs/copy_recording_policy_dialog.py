@@ -147,7 +147,8 @@ class CopyRecordingPolicyDialog(QDialog):
         elif applying:
             self._applied = True
             self.copied.emit(result["copied"], self.policy)
-            self.status.setText(f"Policy saved to {len(result['copied'])} cameras.")
+            count = len(result["copied"])
+            self.status.setText(f"Policy saved to {count} camera{'' if count == 1 else 's'}.")
             self.cancel.setText("Close")
         else:
             for camera in result:

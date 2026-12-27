@@ -22,6 +22,11 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   camera there. Moving a page takes its SMARTV along. Each window can have one
   open large. It is back in its window after a restart, and closing the window
   returns it to the main window.
+- **Windows show all of their text.** Alert rules, the audit log and the days of
+  footage kept (Settings → Recording) no longer cut text off or scroll sideways,
+  fields line up in the account, plugin and Fix IP windows, long camera names end in
+  "…" with the full name in a tooltip, and the arrows of lists, menus and calendars
+  can be seen in the light theme.
 - **Search recordings for motion has a clearer window.** The camera and times are in
   one row, the picture is large with the changes found beside it, and progress shows
   only while it works.

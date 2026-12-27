@@ -172,13 +172,15 @@ class _Picture(QWidget):
                 painter.drawRoundedRect(box, 3, 3)
             return
         kind = self._event.kind if self._event else ""
-        paint_kind_tile(painter, frame, kind, colors, radius=8)
+        # With words under it the glyph is smaller and higher: they never meet.
+        band = min(44.0, frame.height() * 0.4) if self._message else 0.0
+        paint_kind_tile(painter, frame, kind, colors, radius=8, below=band)
         if self._message:
             font = QFont(self.font())
             font.setPixelSize(12)
             painter.setFont(font)
             painter.setPen(QColor(colors.text_muted))
-            text_rect = frame.adjusted(12, frame.height() * 0.68, -12, -8)
+            text_rect = frame.adjusted(12, frame.height() - band, -12, -4)
             painter.drawText(
                 text_rect,
                 int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
