@@ -29,6 +29,7 @@ EXPECTED_MINUTES = {
     "R9": 3.7,
     "R1": 3.5,
     "R8": 3.1,
+    "R12": 2.6,
     "R6": 2.2,
     "R2": 1.8,
     "R3": 1.1,
@@ -45,6 +46,7 @@ SCENARIOS = {
     "R9": "test_r9_keyframes_stop.py",
     "R10": "test_r10_drive_not_writable.py",
     "R11": "test_r11_recording_drives.py",
+    "R12": "test_r12_wall_walk.py",
     "fake cloud": "test_fakecloud.py",
 }
 

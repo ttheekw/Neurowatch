@@ -53,6 +53,12 @@ Segments are one minute long, the shortest the recorder allows (`recording.segme
 | R9 | `test_r9_keyframes_stop.py` | a camera goes on sending video but no keyframe (the mock drops them on `SIGUSR1`, `MockCamera.stop_keyframes()`): within 90 s it no longer reads `recording` and the log says why; over three minutes the recorder's memory grows by less than 30 MB; recording is again under way within 60 s of the keyframes returning; no empty or unplayable file; the other camera gapless |
 | R10 | `test_r10_drive_not_writable.py` | the camera's recording folder becomes read-only while the camera is fine: within 3 min its recording reads `failed` while the camera does not read offline, a **Recording failed** event says the drive cannot be written, no camera-offline event is raised; recording is again under way within 60 s of the folder being writable; the other camera gapless |
 | R11 | `test_r11_recording_drives.py` | four cameras, two recording drives (small filesystems mounted as R4's is): equal cameras are split evenly over two empty drives; with one unmounted under the recorder, all cameras record to the other one within 60 s, one **Recording storage missing** event says recording continues, nothing is written into its empty folder; mounted again it is used after two minutes; no camera has a gap over 2 s and every file plays |
+| R12 | `test_r12_wall_walk.py` | the real desktop window (offscreen) is used at random for 130 s, about 450 actions from a fixed seed, while four cameras record: grids, pages, extra windows, one camera or a SMARTV alone, full screen, layouts, the app closed and opened. After every action the wall is whole, each camera on screen shows new pictures of its own within 15 s and one shown alone its main stream; no recording has a gap over 2 s and every file plays |
+
+R12 uses the actions of `tests/ui/wall_walk.py`, which `tests/ui/test_wall_walk.py` runs without a
+recorder in every UI test run. `NW_WALK_SEEDS=7` walks another way; a failure prints its steps. The
+fast one shortens them (`NW_WALK_SEEDS=0-99 NW_WALK_STEPS=250 uv run pytest tests/ui/test_wall_walk.py`
+hunts wider); steps that found a bug go into its `FOUND`, and a new wall action into `ACTIONS`.
 
 `test_fakecloud.py` (seconds, no recorder) holds the fake cloud to the shared fixtures.
 

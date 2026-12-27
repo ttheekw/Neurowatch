@@ -58,6 +58,7 @@ def test_every_scenario_is_a_test_file_the_runner_and_the_readme_know() -> None:
         "R6": "test_r6_plugin.py",
         "R7": "test_r7_upgrade.py",
         "R8": "test_r8_clock.py",
+        "R12": "test_r12_wall_walk.py",
     }
     for name, filename in scenarios.items():
         assert (CORE / filename).is_file(), filename
