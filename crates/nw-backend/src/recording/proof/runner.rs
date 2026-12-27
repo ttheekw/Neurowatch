@@ -879,8 +879,8 @@ mod tests {
         assert!(report.oldest_footage_days.unwrap() >= 1);
         assert!(report
             .summary
-            .starts_with("1 of 2 cameras recorded fully yesterday."));
-        assert!(report.summary.contains("Camera gappy: 1 gap"));
+            .starts_with("1 of 2 cameras missed some recording yesterday."));
+        assert!(report.summary.contains("Camera gappy: recorded "));
         assert_eq!(report.level, "warning");
         assert_eq!(report.storage.error_events_24h, Some(0));
         let _ = std::fs::remove_dir_all(&dir);

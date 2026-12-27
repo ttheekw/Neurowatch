@@ -708,11 +708,11 @@
     "channels": 1,
     "recent_ok": 3
    },
-   "level": "ok"
+   "level": "warning"
   },
   "overview": {
-   "tone": "muted",
-   "headline": "No camera was set to record all the time in the last 24 hours",
+   "tone": "warning",
+   "headline": "The recording drive is almost full",
    "lines": []
   },
   "tiles": [
@@ -748,6 +748,71 @@
     "muted",
     "Not set to record",
     "Recording is off for this camera.",
+    []
+   ]
+  ]
+ },
+ {
+  "case": "nothing set to record",
+  "report": {
+   "generated_at_ms": 1798086400000,
+   "window": "last_24h",
+   "window_start_ms": 1798000000000,
+   "window_end_ms": 1798086400000,
+   "cameras": [
+    {
+     "id": "a",
+     "name": "Gate",
+     "schedule": "event_only",
+     "verdict": "event_only",
+     "scheduled_secs": 86400,
+     "recorded_secs": 86400,
+     "coverage_pct": 100.0,
+     "gaps": []
+    }
+   ],
+   "oldest_footage_days": 21,
+   "storage": {
+    "state": "ok"
+   },
+   "alerts": {
+    "state": "healthy",
+    "channels": 1,
+    "recent_ok": 3
+   },
+   "level": "ok"
+  },
+  "overview": {
+   "tone": "muted",
+   "headline": "No camera was set to record all the time in the last 24 hours",
+   "lines": []
+  },
+  "tiles": [
+   [
+    "Recording drive",
+    "Working",
+    "",
+    "success"
+   ],
+   [
+    "Recordings go back",
+    "21 days",
+    "",
+    "muted"
+   ],
+   [
+    "Alerts",
+    "Working",
+    "3 alerts delivered",
+    "success"
+   ]
+  ],
+  "cameras": [
+   [
+    "a",
+    "muted",
+    "Events only",
+    "Set to record only when something happens, so gaps are normal.",
     []
    ]
   ]
