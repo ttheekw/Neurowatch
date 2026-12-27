@@ -785,8 +785,15 @@ class VideoWallWidget(QWidget):
         tile = self._smart.get(self._solo_smart_id or "")
         return tile.stream_id if tile is not None and not self._smart_live else None
 
-    def set_smart_scene(self, scene: SmartScene, cameras: Iterable[CameraConfig]) -> None:
-        """Which cameras the opened one shows now; ``cameras``: all there are."""
+    def set_smart_scene(
+        self,
+        scene: SmartScene,
+        cameras: Iterable[CameraConfig],
+        walls: Iterable[VideoWallWidget] = (),
+    ) -> None:
+        """Which cameras the opened one shows now; ``cameras``: all there are.
+        ``walls``: every window's, for the last pictures of cameras this one
+        does not hold: their tiles would be empty until the next."""
         if scene.stream_id != self.smart_open:
             return  # closed, or another one, since it was asked for
         known, own = {cam.id: cam for cam in cameras}, {cam.id for cam in self._cameras}
@@ -796,6 +803,7 @@ class VideoWallWidget(QWidget):
         same = before is not None and before.cameras == scene.cameras and guests == self._guests
         if not same:
             self._set_guests(guests)
+            self._borrow_pictures(walls)
         if not self._scene_shown and scene.cameras:
             now = time.monotonic()
             fresh = all(
@@ -824,6 +832,26 @@ class VideoWallWidget(QWidget):
         for cam_id in gone - set(self._cam_by_id):
             for kept in (self._encoding_by_id, self._last_frame_by_id, self._last_frame_at):
                 kept.pop(cam_id, None)
+
+    def _borrow_pictures(self, walls: Iterable[VideoWallWidget]) -> None:
+        """The newest picture any other window has of each guest without one."""
+        others = [wall for wall in walls if wall is not self]
+        for cam in self._guests:
+            if cam.id in self._last_frame_by_id:
+                continue
+            held = [
+                wall
+                for wall in others
+                if cam.id in wall._last_frame_by_id
+                and (self._gpu_enabled or not wall._last_frame_by_id[cam.id][3].startswith("nv12:"))
+            ]
+            if not held:
+                continue
+            newest = max(held, key=lambda wall: wall._last_frame_at.get(cam.id, -math.inf))
+            self._last_frame_by_id[cam.id] = newest._last_frame_by_id[cam.id]
+            self._last_frame_at[cam.id] = newest._last_frame_at.get(cam.id, -math.inf)
+            if cam.id in newest._frame_identities:
+                self._frame_identities[cam.id] = newest._frame_identities[cam.id]
 
     def _end_scene(self) -> None:
         """Back to tiles in the grid (with the next assignment)."""

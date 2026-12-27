@@ -2687,13 +2687,13 @@ class MainWindow(QMainWindow):
 
     def _on_smart_scene(self, scene: object) -> None:
         if isinstance(scene, SmartScene) and not self._shutting_down and not self._applying_layout:
-            self._wall.set_smart_scene(scene, self._cameras)
+            self._wall.set_smart_scene(scene, self._cameras, self._walls())
 
     def _on_window_smart_scene(self, scene: object, key: str) -> None:
         """The same for one opened large in an extra window."""
         window = self._window_for(key)
         if window is not None and isinstance(scene, SmartScene) and not self._applying_layout:
-            window.wall.set_smart_scene(scene, self._cameras)
+            window.wall.set_smart_scene(scene, self._cameras, self._walls())
 
     def _open_smart_page(self, _tile_id: str) -> None:
         self._title_bar.select_tab("smart")

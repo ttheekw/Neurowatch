@@ -394,6 +394,54 @@ def test_a_camera_of_another_window_is_shown_but_keeps_its_stream(qtbot) -> None
     assert "cam-9" not in {p.cam_id for p in wall.placements()}
 
 
+def _elsewhere(qtbot, *frames: tuple[str, int, float]) -> VideoWallWidget:
+    """Another window with these cameras' (format, first byte, age) pictures."""
+    other = _smart_wall(qtbot, 0)
+    now = time.monotonic()
+    for n, (pixel_format, first, age) in enumerate(frames):
+        cam = f"cam-{8 + n}"
+        other._last_frame_by_id[cam] = (bytes([first]) * 48, 4, 4, pixel_format)
+        other._last_frame_at[cam] = now - age
+        other._frame_identities[cam] = (first, 0, 0)
+    return other
+
+
+def test_cameras_of_another_window_open_on_its_last_picture(qtbot) -> None:
+    """Their tiles were empty until the next one came (core R12, 2026-12-27)."""
+    wall = _smart_wall(qtbot)
+    known = [*wall._cameras, *(replace(_cams(1)[0], id=i) for i in ("cam-8", "cam-9"))]
+    old = _elsewhere(qtbot, ("rgb", 1, 9.0), ("nv12:1", 2, 0.0))
+    new = _elsewhere(qtbot, ("rgb", 3, 5.0))
+    wall._gpu_enabled = False
+    _open(wall)
+    scene = SmartScene("s1", ("cam-0", "cam-8", "cam-9"), (), True)
+    wall.set_smart_scene(scene, known, [old, wall, new])
+    cell = next(c for c in wall._cells if c.tile_id == "cam-8")
+    assert cell._pixmap is not None and cell._frame_identity == (3, 0, 0), "the newest"
+    assert cell._refreshing, "it is five seconds old"
+    assert "cam-9" not in wall._last_frame_by_id, "a picture for the graphics card, without one"
+    # Its own next picture goes on from there, and closing keeps none.
+    wall._on_frame_ready("cam-8", bytes(48), 4, 4, "rgb")
+    wall._flush_pending_frames()
+    assert not cell._refreshing
+    _close(wall)
+    assert "cam-8" not in wall._last_frame_by_id and "cam-8" in new._last_frame_by_id
+
+
+def test_a_borrowed_picture_for_the_graphics_card_is_painted(qtbot, monkeypatch) -> None:
+    wall = _smart_wall(qtbot)
+    wall._gpu_enabled = True
+    painted: list[str] = []
+    monkeypatch.setattr(wall, "_render_frame", lambda cam_id, _frame: painted.append(cam_id))
+    _open(wall)
+    guest = replace(_cams(1)[0], id="cam-8")
+    other = _elsewhere(qtbot, ("nv12:1", 2, 0.0))
+    wall.set_smart_scene(SmartScene("s1", ("cam-8",), (), True), [guest], [other])
+    assert wall._fill_timer.isActive()
+    wall._fill_on()
+    assert painted == ["cam-8"]
+
+
 def test_the_opened_stream_of_an_answer_is_read() -> None:
     raw = {"id": "s1", "cameras": ["a", 7, "b"], "forward": ["b"], "enlarged": "main"}
     assert smart_scene({"opened": raw}) == SmartScene("s1", ("a", "b"), ("b",), True)

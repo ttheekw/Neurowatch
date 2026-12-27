@@ -413,3 +413,25 @@ def test_each_window_is_asked_for_under_its_own_name(qtbot, monkeypatch) -> None
     finally:
         worker.stop()
     assert calls[-1] == {"client_id": "ui-1", "ids": [], "ttl_ms": 0}
+
+
+@pytest.mark.parametrize("extra", [False, True], ids=["main window", "extra window"])
+def test_opened_large_away_from_its_cameras_no_tile_is_empty(win, monkeypatch, extra) -> None:  # noqa: F811
+    window = _beside_a_smartv(win, monkeypatch)
+    here, there = win._wall, window.wall
+    if extra:  # the other way round: the SMARTV and one camera there
+        for camera in ("cam-0", "cam-1", "cam-2"):
+            assert win._move_camera(camera, None)
+        assert win._move_camera(TILE, window)
+        here, there = there, here
+    cameras = [cam.id for cam in there._cameras]
+    for camera in cameras:
+        there._on_frame_ready(camera, bytes(48), 4, 4, "rgb")
+    here.smart_expand_requested.emit(TILE)
+    scene = SmartScene("s1", tuple(cameras), (), True)
+    if extra:
+        win._on_window_smart_scene(scene, f"window-{window.number}")
+    else:
+        win._on_smart_scene(scene)
+    shown = {c.camera.id: c._pixmap is not None for c in here._cells if c.camera is not None}
+    assert shown == dict.fromkeys(cameras, True)

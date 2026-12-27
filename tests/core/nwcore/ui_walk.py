@@ -48,6 +48,7 @@ class Host:
         self.slowest_what: list[str] = []
         self.waiting: list[str] = []
         self.pictures = 0
+        self.held: tuple[int, set[str]] = (0, set())
 
     def open_app(self):  # type: ignore[no-untyped-def]
         from neurowatch.main import MainWindow
@@ -114,8 +115,12 @@ class Host:
         from PySide6.QtTest import QTest
 
         started = time.monotonic()
+        self.empty: set[str] = set()
+        # None after the app opened: every tile waits for a first picture.
+        held = self.held[1] if self.held[0] == id(walk.win) else set()
         while True:
             QTest.qWait(20)
+            self.empty |= self._empty_tiles(walk) & held
             before, self.waiting = self.waiting, self._late(walk, started)
             took = time.monotonic() - started
             if not self.waiting and took > self.slowest:
@@ -123,10 +128,28 @@ class Host:
             if not self.waiting or took > PICTURE_LIMIT_S:
                 break
         self.slowest = max(self.slowest, took)
+        self.held = (id(walk.win), self._pictures(walk))
+
+    @staticmethod
+    def _empty_tiles(walk) -> set[str]:  # type: ignore[no-untyped-def]
+        """Cameras whose tile shows nothing: wrong if a window had a picture."""
+        return {
+            cell.camera.id
+            for wall in walk.shown_walls()
+            for cell in walk.cells(wall)
+            if cell.camera is not None and cell._pixmap is None
+        }
+
+    @staticmethod
+    def _pictures(walk) -> set[str]:  # type: ignore[no-untyped-def]
+        """Cameras the window that holds them has a picture of."""
+        return {c.id for w in walk.walls for c in w._cameras if c.id in w._last_frame_by_id}
 
     def _late(self, walk, since: float) -> list[str]:  # type: ignore[no-untyped-def]
         late = []
         for wall in walk.shown_walls():
+            if wall.smart_open is not None and not wall._scene_shown:
+                late.append("the SMARTV opened large shows no cameras")
             for cell in walk.cells(wall):
                 if cell.smart is not None and cell.smart.play and not wall._scene_shown:
                     if not self._smart_new(wall, cell.smart.tile_id, since) or cell.shows_card:
@@ -145,6 +168,7 @@ class Host:
 
     def problems(self, walk) -> list[str]:  # type: ignore[no-untyped-def]
         found = [f"after {PICTURE_LIMIT_S} s: {text}" for text in self.waiting]
+        found += [f"{name} opened on an empty tile" for name in sorted(self.empty)]
         for wall in walk.shown_walls():
             wall._flush_pending_frames()
             for cell in walk.cells(wall):
