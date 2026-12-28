@@ -355,6 +355,67 @@ fn with_image<R>(sample: &gstreamer::Sample, draw: impl FnOnce(&Image<'_>) -> R)
     Some(draw(&image))
 }
 
+/// `info` as one of whole pictures, its lines where they are.
+///
+/// Many cameras mark their stream as possibly interlaced and send whole
+/// pictures. GStreamer then shrinks the odd and the even lines apart, which
+/// doubles the lines of small text (the camera's clock) and steps edges.
+fn whole(info: &VideoInfo) -> VideoInfo {
+    if !marked_interlaced(info) {
+        return info.clone();
+    }
+    VideoInfo::builder(info.format(), info.width(), info.height())
+        .interlace_mode(gstreamer_video::VideoInterlaceMode::Progressive)
+        .flags(info.flags())
+        .size(info.size())
+        .offset(info.offset())
+        .stride(info.stride())
+        .par(info.par())
+        .fps(info.fps())
+        .chroma_site(info.chroma_site())
+        .colorimetry(&info.colorimetry())
+        .build()
+        .unwrap_or_else(|_| info.clone())
+}
+
+/// The pictures entering `pad` are scaled as [`whole`] ones.
+fn take_whole(pad: &gstreamer::Pad) {
+    pad.add_probe(gstreamer::PadProbeType::EVENT_DOWNSTREAM, |_, info| {
+        if let Some(gstreamer::PadProbeData::Event(event)) = &mut info.data {
+            let plain = match event.view() {
+                gstreamer::EventView::Caps(caps) => whole_caps(caps.caps()),
+                _ => None,
+            };
+            if let Some(plain) = plain {
+                *event = gstreamer::event::Caps::builder(&plain)
+                    .seqnum(event.seqnum())
+                    .build();
+            }
+        }
+        gstreamer::PadProbeReturn::Ok
+    });
+}
+
+/// `caps` without the mark, if they have it and lay a picture out the same
+/// way without (the colours of a few heights are elsewhere then).
+fn whole_caps(caps: &gstreamer::CapsRef) -> Option<gstreamer::Caps> {
+    let marked = VideoInfo::from_caps(caps).ok()?;
+    if !marked_interlaced(&marked) {
+        return None;
+    }
+    let mut plain = caps.to_owned();
+    plain.make_mut().set("interlace-mode", "progressive");
+    let info = VideoInfo::from_caps(&plain).ok()?;
+    (info.offset() == marked.offset()).then_some(plain)
+}
+
+/// Both kinds hold a picture's lines in their places, unlike the kinds that
+/// send one field at a time.
+fn marked_interlaced(info: &VideoInfo) -> bool {
+    use gstreamer_video::VideoInterlaceMode::{Interleaved, Mixed};
+    matches!(info.interlace_mode(), Interleaved | Mixed)
+}
+
 /// Shrinks a tile's pictures smoothly: every source pixel counts, where
 /// taking the nearest one turned edges and small text jagged. Kept from
 /// picture to picture (making one costs more than using it) and made again
@@ -418,7 +479,7 @@ impl Scaler {
     }
 
     fn smooth(&mut self, sample: &gstreamer::Sample, cell: Rect) -> Option<Canvas> {
-        let input = VideoInfo::from_caps(sample.caps()?).ok()?;
+        let input = whole(&VideoInfo::from_caps(sample.caps()?).ok()?);
         if !matches!(
             input.format(),
             gstreamer_video::VideoFormat::Nv12 | gstreamer_video::VideoFormat::I420
@@ -555,8 +616,8 @@ impl OwnDecoder {
         // converting and scaling them, not after.
         let description = format!(
             "appsrc name=src format=time is-live=true block=false ! decodebin ! \
-             videorate drop-only=true max-rate={} ! videoconvert ! videoscale ! \
-             capsfilter name=size ! appsink name=sink sync=false max-buffers=2 drop=true",
+             videorate drop-only=true max-rate={} ! videoconvert ! \
+             videoscale name=scale ! capsfilter name=size ! appsink name=sink sync=false max-buffers=2 drop=true",
             fps.max(1)
         );
         let pipeline = crate::pipeline::builder::build(&description).map_err(|e| e.to_string())?;
@@ -571,6 +632,9 @@ impl OwnDecoder {
         let sink = element("sink")?
             .downcast::<gstreamer_app::AppSink>()
             .map_err(|_| "the tile decoder output is not an appsink".to_owned())?;
+        if let Some(pad) = element("scale")?.static_pad("sink") {
+            take_whole(&pad);
+        }
         let largest = largest_for(cell, most);
         let size = element("size")?;
         size.set_property("caps", size_caps(largest));
@@ -1299,6 +1363,96 @@ mod tests {
         }
     }
 
+    /// A picture of thin horizontal lines whose caps say `mode`.
+    fn lined(format: &str, height: u32, mode: &str) -> gstreamer::Sample {
+        let mut caps = striped(format, 640, height).caps().unwrap().to_owned();
+        caps.make_mut().set("interlace-mode", mode);
+        // The marks may make room for one more line of colour.
+        let mut data = vec![128u8; VideoInfo::from_caps(&caps).unwrap().size()];
+        for (row, line) in data[..640 * height as usize].chunks_mut(640).enumerate() {
+            line.fill(if row % 5 < 2 { 235 } else { 16 });
+        }
+        gstreamer::Sample::builder()
+            .buffer(&gstreamer::Buffer::from_slice(data))
+            .caps(&caps)
+            .build()
+    }
+
+    fn column(picture: &Canvas) -> Vec<u8> {
+        (0..picture.height())
+            .map(|y| picture.pixel(100, y).unwrap().y)
+            .collect()
+    }
+
+    /// Doubled lines in the camera's clock (2026-12-28): a stream marked as
+    /// possibly interlaced was shrunk by its odd and even lines apart.
+    #[test]
+    fn a_stream_marked_interlaced_is_shrunk_as_whole_pictures() {
+        // 270: half of it is odd, where the marks lay the colours out apart.
+        for (height, cell) in [
+            (480, Rect::new(0, 0, 426, 320)),
+            (270, Rect::new(0, 0, 400, 168)),
+        ] {
+            for format in ["NV12", "I420"] {
+                let shrunk = |mode| {
+                    let sample = lined(format, height, mode);
+                    Scaler::default().smooth(&sample, cell)
+                };
+                let clean = column(&shrunk("progressive").unwrap());
+                for mode in ["mixed", "interleaved"] {
+                    let marked = shrunk(mode).unwrap();
+                    assert_eq!(column(&marked), clean, "{format} {height} {mode}");
+                    assert_eq!(marked.pixel(100, 90).unwrap().v, 128);
+                }
+            }
+        }
+    }
+
+    /// The same in the tile's own decoder, which shrinks most pictures.
+    #[test]
+    fn a_tiles_decoder_shrinks_marked_pictures_whole() {
+        let shrunk = |mode: &str, height: u32| {
+            let sample = lined("I420", height, "progressive");
+            let pipeline = crate::pipeline::builder::build(
+                "appsrc name=src format=time ! videoconvert ! videoscale name=scale ! \
+                 capsfilter name=size ! appsink name=sink sync=false",
+            )
+            .unwrap();
+            let by_name = |name: &str| pipeline.by_name(name).unwrap();
+            take_whole(&by_name("scale").static_pad("sink").unwrap());
+            by_name("size").set_property("caps", size_caps((320, 180)));
+            let src = by_name("src").downcast::<gstreamer_app::AppSrc>().unwrap();
+            let mut caps = sample.caps().unwrap().to_owned();
+            caps.make_mut().set("interlace-mode", mode);
+            src.set_caps(Some(&caps));
+            let sink = by_name("sink")
+                .downcast::<gstreamer_app::AppSink>()
+                .unwrap();
+            pipeline.set_state(gstreamer::State::Playing).unwrap();
+            let pull = || {
+                let mut buffer = sample.buffer_owned().unwrap();
+                buffer.make_mut().set_pts(gstreamer::ClockTime::ZERO);
+                src.push_buffer(buffer).unwrap();
+                let made = sink.try_pull_sample(gstreamer::ClockTime::from_seconds(5));
+                let made = made.expect("no picture");
+                let info = VideoInfo::from_caps(made.caps().unwrap()).unwrap();
+                let whole = Rect::new(0, 0, info.width(), info.height());
+                column(&scaled_picture(&made, whole).unwrap())
+            };
+            let first = pull();
+            // Another tile size: still whole.
+            by_name("size").set_property("caps", size_caps((420, 260)));
+            let second = pull();
+            pipeline.set_state(gstreamer::State::Null).unwrap();
+            (first, second)
+        };
+        let clean = shrunk("progressive", 480);
+        assert_ne!(clean.0.len(), clean.1.len());
+        for mode in ["mixed", "interleaved"] {
+            assert_eq!(shrunk(mode, 480), clean, "{mode}");
+        }
+    }
+
     /// How long scaling one picture takes: `cargo test -- --ignored
     /// --nocapture scaling_cost`.
     #[test]
@@ -1322,6 +1476,7 @@ mod tests {
 
     #[test]
     fn a_shared_decoder_is_reused_and_nothing_is_decoded_twice() {
+        gstreamer::init().unwrap();
         let channel = Arc::new(Channel::default());
         let inputs = FakeInputs::new(vec![Arc::clone(&channel)]);
         let counters = Arc::new(Counters::default());
