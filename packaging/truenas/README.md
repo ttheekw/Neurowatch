@@ -9,6 +9,14 @@ linking it from the app's shell:
 neurowatch cloud link CODE --name "My TrueNAS"
 ```
 
+Then pair the browser that will add cameras and change settings
+(NeuroWatch 0.3.0 or newer): run this, and scan the QR code or open the link
+it prints.
+
+```
+neurowatch cloud pair
+```
+
 | File | What it is |
 |---|---|
 | `neurowatch/` | The app: description, defaults, compose template, test values |

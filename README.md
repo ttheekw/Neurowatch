@@ -507,7 +507,15 @@ sudo dnf install ./neurowatch*.rpm       # Fedora 43+
 neurowatch --headless --link CODE --name "Head Office"
 ```
 
-**3. Add cameras from your browser:** open the recorder in NeuroWatch Cloud, then **Settings**, to search for cameras, turn on recording and choose the drive.
+**3. Pair your browser.** A recorder takes changes only from browsers and phones paired with it. In another terminal on the recorder:
+
+```bash
+neurowatch cloud pair
+```
+
+Signed in to NeuroWatch Cloud, scan the QR code or open the link it prints, then press **Pair this browser**; check that the page shows the same fingerprint as the terminal. A code works for one browser or phone and lasts 10 minutes. Pairing needs NeuroWatch 0.3.0 or newer.
+
+**4. Add cameras from your browser:** open the recorder in NeuroWatch Cloud, then **Settings**, to search for cameras, turn on recording and choose the drive.
 
 Without NeuroWatch Cloud, start it with just:
 
@@ -558,6 +566,14 @@ Link it to NeuroWatch Cloud with an enrollment code from the web portal:
 ```bash
 docker exec --user "$(id -u):$(id -g)" neurowatch neurowatch-docker cloud link CODE --name "Head Office"
 ```
+
+Then pair your browser, so it can add cameras and change settings (NeuroWatch 0.3.0 or newer):
+
+```bash
+docker exec --user "$(id -u):$(id -g)" neurowatch neurowatch-docker cloud pair
+```
+
+Signed in to NeuroWatch Cloud, scan the QR code or open the link it prints, then press **Pair this browser**; check that the page shows the same fingerprint as the terminal.
 
 **With the window** (run from your desktop session; on Wayland desktops this uses XWayland):
 
