@@ -1,6 +1,8 @@
 //! System-health events: a camera offline, a recording that failed, a
 //! recording drive running out of space or missing, an analytics plugin that
-//! stopped answering, the backend starting.
+//! stopped answering, disk maintenance (Windows defragmentation, Linux RAID
+//! checks, scrubs, trims and file indexing) slowing a recording drive, the
+//! backend starting.
 //!
 //! The tray used to be the only place that noticed these, and only while a
 //! desktop session ran it; as events they reach the event list, alerts and
@@ -65,6 +67,9 @@ pub struct HealthSnapshot {
     /// Why the recording index cannot be written
     /// (`recording::segment_tracker::index_failure`).
     pub index_failing: Option<String>,
+    /// Disk maintenance runs while it can reach a recording drive: what to
+    /// tell (`crate::disk_optimization::running_warning`).
+    pub disk_optimization: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +111,7 @@ enum Key {
     RecordingWarning(CameraId),
     Archive,
     Index,
+    DiskOptimization,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -260,6 +266,18 @@ impl HealthTracker {
                 };
                 wanted.insert(key.clone(), spec(key, None, kind, Some(detail)));
             }
+        }
+        // Disk maintenance reaching a recording drive: one event of the
+        // recorder's while it runs (the existing kind, which every client,
+        // rule, MQTT and the cloud know). Only scheduled is no event: the
+        // System Health page notes it.
+        let key = Key::DiskOptimization;
+        known.insert(key.clone());
+        if let Some(text) = &snapshot.disk_optimization {
+            wanted.insert(
+                key.clone(),
+                spec(key, None, EventKind::RecordingWarning, Some(text.clone())),
+            );
         }
         self.failing
             .retain(|id, _| snapshot.cameras.iter().any(|c| &c.id == id));
@@ -552,6 +570,9 @@ async fn snapshot(state: &Arc<RwLock<AppState>>) -> HealthSnapshot {
         )
     };
     let (backup_failing, backup_stream_changed) = backup;
+    // The disk maintenance check (its own thread, Windows and Linux) reads
+    // which drives are recorded to from here; a note, nothing waits.
+    crate::disk_optimization::note_recording_roots(&roots);
     let drives = tokio::task::spawn_blocking(move || {
         roots
             .into_iter()
@@ -574,6 +595,7 @@ async fn snapshot(state: &Arc<RwLock<AppState>>) -> HealthSnapshot {
         plugin_lagging,
         archive_failing,
         index_failing: crate::recording::segment_tracker::index_failure(),
+        disk_optimization: crate::disk_optimization::running_warning(),
     }
 }
 
@@ -628,6 +650,9 @@ pub async fn run(
         NewEvent::new(None, EventKind::BackendStarted, EventSource::System).detail(detail),
         super::now_ms(),
     );
+    // Disk maintenance (Windows and Linux), on its own slow background
+    // check; this loop only reads its latest finding.
+    crate::disk_optimization::start(shutdown.resubscribe());
     let mut tracker = HealthTracker::starting();
     let mut tick = tokio::time::interval(POLL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -753,6 +778,7 @@ mod tests {
             plugin_lagging: vec![],
             archive_failing: None,
             index_failing: None,
+            disk_optimization: None,
         }
     }
 
@@ -890,6 +916,167 @@ mod tests {
                 if spec.kind == EventKind::RecordingWarning)));
     }
 
+    /// Windows defragmenting a recording drive's hard disk is one recorder
+    /// event (a recording problem saying what to change) while it runs, not
+    /// repeated on later polls, ended when it stops; only scheduled, it is
+    /// no event.
+    #[test]
+    fn windows_defragmenting_a_recording_drive_is_one_event_while_it_runs() {
+        use crate::disk_optimization::{
+            Assessor, Drive, Frequency, Media, Observation, Processes, Schedule, Service,
+        };
+        let round = |defrag: bool| Observation {
+            processes: Some(Processes {
+                defrag,
+                optimize_window: false,
+            }),
+            service: Some(Service::NotRunning),
+            schedule: Some(Schedule::Enabled(Some(Frequency::Weekly))),
+            drives: vec![Drive {
+                root: PathBuf::from(r"D:\NeuroWatch"),
+                volume: r"D:\".to_owned(),
+                media: Media::HardDisk,
+            }],
+        };
+        // What the health watch reads (`running_warning`): the running text.
+        let warning = |status: Option<crate::disk_optimization::Status>| {
+            status
+                .filter(|s| s.level == crate::disk_optimization::Level::Running)
+                .map(|s| s.text)
+        };
+        let poll = |text: Option<String>| HealthSnapshot {
+            disk_optimization: text,
+            ..HealthSnapshot::default()
+        };
+        let mut assessor = Assessor::default();
+        let mut tracker = HealthTracker::default();
+
+        // Scheduled only: the System Health page's note, no event.
+        assert_eq!(warning(assessor.observe(&round(false))), None);
+        assert!(tracker.observe(&poll(None)).is_empty());
+
+        let text = warning(assessor.observe(&round(true)));
+        let changes = tracker.observe(&poll(text.clone()));
+        let [HealthChange::Start(spec)] = changes.as_slice() else {
+            panic!("one event: {changes:?}");
+        };
+        assert_eq!(spec.kind, EventKind::RecordingWarning);
+        assert_eq!(spec.camera_id, None, "the recorder's, not a camera's");
+        let detail = spec.detail.clone().unwrap_or_default();
+        assert!(detail.starts_with(
+            "Windows disk defragmentation (Optimize Drives) is running on this computer."
+        ));
+        assert!(detail.contains(r"Recording drive: D:\ (a hard disk)."));
+        assert!(detail.contains("open Optimize Drives"));
+        tracker.started(spec, 21);
+        // Still running, polled every 5 s: no second event.
+        for _ in 0..5 {
+            let text = warning(assessor.observe(&round(true)));
+            assert!(tracker.observe(&poll(text)).is_empty());
+        }
+        // Stopped: it ends once the check has seen it gone (two rounds).
+        let text = warning(assessor.observe(&round(false)));
+        assert!(tracker.observe(&poll(text)).is_empty());
+        let text = warning(assessor.observe(&round(false)));
+        assert_eq!(text, None);
+        assert_eq!(tracker.observe(&poll(text)), vec![HealthChange::End(21)]);
+        assert!(tracker.observe(&poll(None)).is_empty());
+    }
+
+    /// Linux disk maintenance (here a RAID check of the array under the
+    /// recording folder) is one recorder event while it runs, not repeated,
+    /// ended when it has stopped; a scheduled timer alone is no event.
+    #[test]
+    fn linux_maintenance_under_a_recording_drive_is_one_event_while_it_runs() {
+        use crate::disk_optimization::linux::{
+            Job, LinuxAssessor, LinuxDrive, LinuxObservation, MdAction, MdActivity,
+        };
+        use crate::disk_optimization::{Level, Media, Status};
+        let drive = LinuxDrive {
+            root: PathBuf::from("/srv/recordings"),
+            mount_point: Some(PathBuf::from("/srv/recordings")),
+            source: "/dev/md0".to_owned(),
+            fstype: "ext4".to_owned(),
+            devices: vec!["md0".to_owned(), "sda1".to_owned(), "sda".to_owned()],
+            media: Media::HardDisk,
+            indexed: false,
+        };
+        let round = |checking: bool| LinuxObservation {
+            jobs: Some(if checking {
+                vec![Job::Md(MdActivity {
+                    array: "md0".to_owned(),
+                    action: MdAction::Check,
+                    done_tenths: Some(123),
+                })]
+            } else {
+                Vec::new()
+            }),
+            timers: Some(vec!["mdcheck_start.timer".to_owned()]),
+            drives: vec![drive.clone()],
+            mounts: Vec::new(),
+        };
+        let warning =
+            |status: Option<Status>| status.filter(|s| s.level == Level::Running).map(|s| s.text);
+        let poll = |text: Option<String>| HealthSnapshot {
+            disk_optimization: text,
+            ..HealthSnapshot::default()
+        };
+        let mut assessor = LinuxAssessor::default();
+        let mut tracker = HealthTracker::default();
+
+        let note = assessor.observe(&round(false));
+        assert_eq!(note.as_ref().map(|s| s.level), Some(Level::Scheduled));
+        assert!(tracker.observe(&poll(warning(note))).is_empty());
+
+        let text = warning(assessor.observe(&round(true)));
+        let changes = tracker.observe(&poll(text));
+        let [HealthChange::Start(spec)] = changes.as_slice() else {
+            panic!("one event: {changes:?}");
+        };
+        assert_eq!(spec.kind, EventKind::RecordingWarning);
+        assert_eq!(spec.camera_id, None);
+        let detail = spec.detail.clone().unwrap_or_default();
+        assert!(detail.starts_with(
+            "Disk maintenance is running on this computer: RAID array md0 is checking its disks \
+             (12.3% done)."
+        ));
+        assert!(detail.contains("Recording drive: /srv/recordings on /dev/md0."));
+        assert!(detail.contains("rather than turning them off"));
+        tracker.started(spec, 34);
+        for _ in 0..5 {
+            let text = warning(assessor.observe(&round(true)));
+            assert!(tracker.observe(&poll(text)).is_empty());
+        }
+        let text = warning(assessor.observe(&round(false)));
+        assert!(tracker.observe(&poll(text)).is_empty());
+        let text = warning(assessor.observe(&round(false)));
+        assert_eq!(text, None, "the schedule's note is left");
+        assert_eq!(tracker.observe(&poll(text)), vec![HealthChange::End(34)]);
+    }
+
+    /// A check that cannot read (another system, a refusal, a time-out)
+    /// gives the health watch nothing, so no event.
+    #[test]
+    fn a_disk_maintenance_check_that_reads_nothing_raises_nothing() {
+        let mut assessor = crate::disk_optimization::Assessor::default();
+        let failed = crate::disk_optimization::Observation::default();
+        let mut linux = crate::disk_optimization::linux::LinuxAssessor::default();
+        let linux_failed = crate::disk_optimization::linux::LinuxObservation::default();
+        for _ in 0..5 {
+            assert_eq!(assessor.observe(&failed), None);
+            assert_eq!(linux.observe(&linux_failed), None);
+        }
+        // The check does not run in tests: nothing is reported.
+        assert_eq!(crate::disk_optimization::running_warning(), None);
+        let mut tracker = HealthTracker::default();
+        assert!(tracker
+            .observe(&HealthSnapshot {
+                disk_optimization: None,
+                ..HealthSnapshot::default()
+            })
+            .is_empty());
+    }
+
     #[test]
     fn a_failed_recording_counts_after_two_polls_unless_the_camera_is_offline() {
         let mut t = HealthTracker::default();
@@ -987,6 +1174,7 @@ mod tests {
             plugin_lagging: vec![],
             archive_failing: None,
             index_failing: None,
+            disk_optimization: None,
         };
         let blocked = || {
             let mut cam = camera("a", "streaming", Some("failed"));
@@ -1030,6 +1218,7 @@ mod tests {
             plugin_lagging: vec![],
             archive_failing: None,
             index_failing: None,
+            disk_optimization: None,
         };
         let mut t = HealthTracker::default();
         assert!(observe(&mut t, drive(40 * GB)).is_empty());

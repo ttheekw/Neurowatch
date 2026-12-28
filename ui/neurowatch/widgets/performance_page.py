@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from neurowatch.models.camera_health import computer_line, overview
+from neurowatch.models.disk_optimization import disk_optimization_notice
 from neurowatch.models.restream import RestreamStatus, clients_text
 from neurowatch.models.video_decoder import acceleration_notice, h265_notice
 from neurowatch.theme import (
@@ -383,6 +384,7 @@ class PerformancePage(QWidget):
             self._computer_label,
             self._decoding_label,
             self._h265_label,
+            self._disk_optimization_label,
         )
         return "\n".join(label.text() for label in labels if label.text())
 
@@ -456,6 +458,16 @@ class PerformancePage(QWidget):
         set_status_tone(self._h265_label, "warning")
         self._h265_label.setVisible(False)
         summary_layout.addWidget(self._h265_label)
+        # Disk maintenance that can reach a recording drive (Windows
+        # defragmentation, Linux RAID checks, scrubs, trims and indexing):
+        # running (a warning) or only scheduled (a note).
+        self._disk_optimization_label = QLabel("")
+        self._disk_optimization_label.setObjectName("diskOptimizationNotice")
+        self._disk_optimization_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._disk_optimization_label.setWordWrap(True)
+        set_status_tone(self._disk_optimization_label, "info")
+        self._disk_optimization_label.setVisible(False)
+        summary_layout.addWidget(self._disk_optimization_label)
         body_layout.addWidget(self._summary_container)
 
         self._technical_container = QWidget()
@@ -727,12 +739,18 @@ class PerformancePage(QWidget):
                 "work. Technical Details says what to install."
             )
         self._say(self._decoding_label, text)
+        notice = disk_optimization_notice(snap.get("disk_optimization"))
+        if notice is None:
+            self._say(self._disk_optimization_label, "")
+        else:
+            self._say(self._disk_optimization_label, notice.text, notice.tone)
 
     def _render_error(self, reason: str) -> None:
         self._say(self._headline_label, "The recorder is not answering", "error")
         self._say(self._counts_label, "")
         self._say(self._computer_label, "It may be starting. This page tries again by itself.")
         self._say(self._decoding_label, "")
+        self._say(self._disk_optimization_label, "")
         self._bottleneck_label.setText(f"Backend unavailable: {reason}")
         self._color_bottleneck(_SEVERITY_COLORS["critical"])
         for row in self._process_grid.values():
