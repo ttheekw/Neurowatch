@@ -603,3 +603,42 @@ fn the_windows_status_names_its_job_for_the_page() {
         .expect("note");
     assert_eq!(note.jobs, vec![TASK_PATH.to_owned()]);
 }
+
+/// A task limited to other drives leaves the recording drive alone: no note.
+/// Running is still told (it may have been started by hand).
+#[test]
+fn a_task_that_names_its_drives_is_a_note_only_for_those() {
+    let task = |arguments: &str| {
+        parse_task_xml(&format!(
+            "<Task><Settings><Enabled>true</Enabled><MaintenanceSettings><Period>P7D</Period>\
+             </MaintenanceSettings></Settings><Actions><Exec><Command>defrag.exe</Command>\
+             <Arguments>{arguments}</Arguments></Exec></Actions></Task>"
+        ))
+    };
+    let all = Some(Schedule::Enabled(Some(Frequency::Weekly)));
+    for every_drive in ["-c -h -o -$", "/C /H", "-e C:", r"C: \\?\Volume{1}\", "-h"] {
+        assert_eq!(task(every_drive), all, "{every_drive}");
+    }
+    let round = |schedule, defrag| Observation {
+        processes: Some(Processes {
+            defrag,
+            optimize_window: false,
+        }),
+        service: Some(Service::NotRunning),
+        schedule,
+        drives: vec![Drive {
+            root: PathBuf::from(r"E:\Record"),
+            volume: r"E:\".to_owned(),
+            media: Media::HardDisk,
+        }],
+    };
+    let level = |schedule, defrag| {
+        Assessor::default()
+            .observe(&round(schedule, defrag))
+            .map(|s| s.level)
+    };
+    assert_eq!(level(task("C: F: -h -o"), false), None);
+    assert_eq!(level(task("C: F: -h -o"), true), Some(Level::Running));
+    assert_eq!(level(task(r"c: e:\ -o"), false), Some(Level::Scheduled));
+    assert_eq!(level(all, false), Some(Level::Scheduled));
+}

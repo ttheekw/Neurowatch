@@ -135,7 +135,40 @@ pub enum Frequency {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Schedule {
     Enabled(Option<Frequency>),
+    /// Only for the drive letters the task's command names (bit 0 is `A:`).
+    EnabledOn(Option<Frequency>, u32),
     Disabled,
+}
+
+impl Schedule {
+    fn frequency(self) -> Option<Frequency> {
+        match self {
+            Self::Enabled(frequency) | Self::EnabledOn(frequency, _) => frequency,
+            Self::Disabled => None,
+        }
+    }
+
+    /// Whether the task works on `drive`.
+    fn covers(self, drive: &Drive) -> bool {
+        match self {
+            Self::Enabled(_) => true,
+            Self::EnabledOn(_, letters) => {
+                letter(&drive.volume).is_none_or(|bit| letters & bit != 0)
+            }
+            Self::Disabled => false,
+        }
+    }
+}
+
+/// The bit of a volume given as `D:` or `D:\`.
+fn letter(volume: &str) -> Option<u32> {
+    let mut chars = volume.strip_suffix('\\').unwrap_or(volume).chars();
+    match (chars.next(), chars.next(), chars.next()) {
+        (Some(c), Some(':'), None) if c.is_ascii_alphabetic() => {
+            Some(1 << (c.to_ascii_uppercase() as u32 - 'A' as u32))
+        }
+        _ => None,
+    }
 }
 
 /// What kind of drive a recording location is on.
@@ -274,26 +307,22 @@ impl Assessor {
                 self.clear_rounds = 0;
             }
         }
-        let affected: Vec<Drive> = seen
+        let mut affected: Vec<Drive> = seen
             .drives
             .iter()
             .filter(|d| d.media.affected())
             .cloned()
             .collect();
-        let level = if affected.is_empty() {
-            None
-        } else if self.running {
-            Some(Level::Running)
-        } else if matches!(seen.schedule, Some(Schedule::Enabled(_))) {
-            Some(Level::Scheduled)
-        } else {
-            None
+        if !self.running {
+            affected.retain(|d| seen.schedule.is_some_and(|s| s.covers(d)));
+        }
+        let level = match (affected.is_empty(), self.running) {
+            (true, _) => None,
+            (false, true) => Some(Level::Running),
+            (false, false) => Some(Level::Scheduled),
         };
         self.last = level.map(|level| {
-            let frequency = match seen.schedule {
-                Some(Schedule::Enabled(frequency)) => frequency,
-                _ => None,
-            };
+            let frequency = seen.schedule.and_then(Schedule::frequency);
             Status {
                 level,
                 text: text(level, frequency, &affected),
@@ -487,7 +516,30 @@ pub fn parse_task_xml(xml: &str) -> Option<Schedule> {
         .and_then(|maintenance| element(maintenance, "Period"))
         .and_then(period_days)
         .map(frequency_of);
-    Some(Schedule::Enabled(frequency))
+    Some(match element(xml, "Arguments").and_then(named_letters) {
+        Some(letters) => Schedule::EnabledOn(frequency, letters),
+        None => Schedule::Enabled(frequency),
+    })
+}
+
+/// The drives a `defrag.exe` command names (`C: F: -h -o`), when it names
+/// drives and nothing else decides: `-c` is all of them, `-e` all but those
+/// named, and a volume without a letter is not known here.
+fn named_letters(arguments: &str) -> Option<u32> {
+    let mut letters = 0;
+    for word in arguments.split_whitespace() {
+        if let Some(option) = word.strip_prefix(['-', '/']) {
+            if ["c", "allvolumes", "e", "volumesexcept"]
+                .iter()
+                .any(|all| option.eq_ignore_ascii_case(all))
+            {
+                return None;
+            }
+        } else {
+            letters |= letter(word)?;
+        }
+    }
+    (letters != 0).then_some(letters)
 }
 
 /// `schtasks.exe`'s answer: its exit code and output. A missing task, a
