@@ -1820,6 +1820,12 @@ impl RpcHandler {
             serde_json::to_value(plugin_consumers)
                 .map_err(|e| RpcError::internal(e.to_string()))?,
         );
+        // Disk maintenance (Windows defragmentation, Linux RAID checks,
+        // scrubs, trims, indexing) that can reach a recording drive, running
+        // or scheduled: a cached finding, absent when there is none.
+        if let Some(status) = crate::disk_optimization::status_json() {
+            value.set("disk_optimization", status);
+        }
         Ok(value)
     }
 

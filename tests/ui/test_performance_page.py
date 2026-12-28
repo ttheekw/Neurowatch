@@ -542,6 +542,113 @@ def test_h265_on_the_cpu_of_an_arm_board_is_said_with_the_cameras(qtbot):
     assert not other._h265_label.isVisibleTo(other), "NVDEC decodes H.265"
 
 
+def _render_next(qtbot, page):
+    """``_wait_render`` once the previous refresh's worker has finished, so
+    back-to-back renders never find a request still in flight."""
+    qtbot.waitUntil(lambda: page._active_worker is None, timeout=2000)
+    _wait_render(qtbot, page)
+
+
+def test_windows_defragmentation_is_a_warning_while_it_runs_and_a_note_when_scheduled(qtbot):
+    running = {
+        "state": "running",
+        "text": "Windows disk defragmentation (Optimize Drives) is running on this computer.",
+        "drives": [{"path": "D:\\", "media": "hard_disk"}],
+    }
+    client = _StubClient(
+        [
+            _snapshot(disk_optimization=running),
+            _snapshot(disk_optimization={"state": "scheduled", "text": "Scheduled every week."}),
+            _snapshot(),
+            RuntimeError("recorder gone"),
+        ]
+    )
+    page = PerformancePage(ipc_client=client, refresh_interval_ms=0)
+    qtbot.addWidget(page)
+    label = page._disk_optimization_label
+
+    _render_next(qtbot, page)
+    assert label.isVisibleTo(page)
+    assert label.property("tone") == "warning"
+    assert label.text() == running["text"]
+    assert running["text"] in page.summary_text()
+
+    _render_next(qtbot, page)
+    assert label.isVisibleTo(page)
+    assert label.property("tone") == "info"
+    assert label.text() == "Scheduled every week."
+
+    # An older recorder, another system, or nothing to say: no notice.
+    _render_next(qtbot, page)
+    assert not label.isVisibleTo(page)
+    assert "defragmentation" not in page.summary_text()
+
+    page._say(label, "left over", "warning")
+    _render_next(qtbot, page)
+    assert not label.isVisibleTo(page), "cleared while the recorder does not answer"
+
+
+def test_linux_maintenance_shows_the_recorders_linux_words(qtbot):
+    # The recorder's words on Linux (``linux_tests.rs`` pins them in full).
+    scheduled = (
+        "Disk maintenance is scheduled on this computer: fstrim.timer (trims the drives' "
+        "unused space). When it runs, it can interrupt or slow continuous video recording: it "
+        "keeps the disk busy, so writing video has to wait its turn and can stall. Recording "
+        "drive: /var/lib/neurowatch on /dev/nvme0n1p2. fstrim: run it less often or at a "
+        "quiet time (sudo systemctl edit fstrim.timer), or leave the recording filesystem out "
+        "by adding the mount option X-fstrim.notrim to it in /etc/fstab."
+    )
+    running = (
+        "Disk maintenance is running on this computer: RAID array md0 is checking its disks "
+        "(12.3% done). It can interrupt or slow continuous video recording: it keeps the disk "
+        "busy, so writing video has to wait its turn and can stall. Recording drive: "
+        "/srv/recordings on /dev/md0. RAID checks keep the array healthy: let this one "
+        "finish, and schedule them for a quiet time (the mdadm checkarray cron job or the "
+        "mdcheck timer) rather than turning them off."
+    )
+    client = _StubClient(
+        [
+            _snapshot(
+                disk_optimization={
+                    "state": "scheduled",
+                    "text": scheduled,
+                    "drives": [{"path": "/var/lib/neurowatch on /dev/nvme0n1p2", "media": "ssd"}],
+                    "jobs": ["fstrim.timer"],
+                }
+            ),
+            _snapshot(
+                disk_optimization={
+                    "state": "running",
+                    "text": running,
+                    "drives": [{"path": "/srv/recordings on /dev/md0", "media": "hard_disk"}],
+                    "jobs": ["RAID array md0 is checking its disks (12.3% done)"],
+                }
+            ),
+        ]
+    )
+    page = PerformancePage(ipc_client=client, refresh_interval_ms=0)
+    qtbot.addWidget(page)
+    label = page._disk_optimization_label
+
+    _render_next(qtbot, page)
+    assert label.isVisibleTo(page)
+    assert label.property("tone") == "info"
+    assert label.text() == scheduled
+    assert "X-fstrim.notrim" in page.summary_text()
+
+    _render_next(qtbot, page)
+    assert label.property("tone") == "warning"
+    assert label.text() == running
+
+
+def test_a_malformed_defragmentation_value_shows_nothing(qtbot):
+    client = _StubClient(_snapshot(disk_optimization={"state": "running", "text": 42}))
+    page = PerformancePage(ipc_client=client, refresh_interval_ms=0)
+    qtbot.addWidget(page)
+    _wait_render(qtbot, page)
+    assert not page._disk_optimization_label.isVisibleTo(page)
+
+
 def _restream(streams: list[dict[str, Any]], state: str = "running") -> dict[str, Any]:
     total = sum(s["clients"] for s in streams)
     bind = "0.0.0.0:8555" if state == "running" else None

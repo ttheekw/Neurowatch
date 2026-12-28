@@ -7,6 +7,18 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## Unreleased
 
+- **Windows: NeuroWatch tells you when disk defragmentation can disturb recording.**
+  While Windows' **Optimize Drives** defragments a recording drive's hard disk,
+  Events shows a **Recording problem** that explains why recording can stall and
+  how to keep defragmentation off that drive. It ends when defragmentation stops.
+  When defragmentation is only scheduled, **System Health** shows a note instead.
+  SSDs and network shares are left out.
+- **Linux: NeuroWatch tells you when disk maintenance can disturb recording.**
+  While a software RAID check or rebuild, a ZFS or btrfs scrub, a defragmenter,
+  or a long `fstrim` or `updatedb` run works on a recording drive, Events shows a
+  **Recording problem** that says what is running and what to change, and it ends
+  when the job stops. A quick trim or index run is not reported. When such a job is
+  only scheduled by a systemd timer, **System Health** shows a note instead.
 - **Licenses replace the separate Unlimited download.** There is one NeuroWatch
   for everyone: up to 16 cameras free forever, and licenses for 32 to 256 cameras
   (**Settings → License**, [docs/licensing.md](docs/licensing.md)). A recorder that
