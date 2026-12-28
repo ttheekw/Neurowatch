@@ -5,7 +5,7 @@ publishes each version's section as its release notes, so every version needs on
 before it is tagged (`scripts/release_notes.py`). Earlier releases are listed on
 the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
-## Unreleased
+## 0.3.0 (unreleased)
 
 - **Windows: NeuroWatch tells you when disk defragmentation can disturb recording.**
   While Windows' **Optimize Drives** defragments a recording drive's hard disk,
