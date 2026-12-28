@@ -20,6 +20,7 @@
 //! **Uninstall** runs the installer's own uninstaller (`unins000.exe` in the
 //! install folder) silently and waits until the program is gone.
 use super::catalogue;
+use super::environment;
 use super::release::ASSET_LIMIT;
 use super::Failure;
 use crate::plugin_host::provenance::{self, OfficialPlugin};
@@ -143,6 +144,8 @@ fn run(
     if let Some(folder) = program.parent() {
         command.current_dir(folder);
     }
+    // The installer starts the plugin when it ends, which inherits this.
+    environment::separate(&mut command);
     let spawned = command.spawn();
     // The process exists (or never will): the file may be let go.
     drop(protected);

@@ -29,6 +29,7 @@
 pub(crate) mod adopt;
 pub(crate) mod catalogue;
 pub(crate) mod download_dir;
+mod environment;
 #[cfg(unix)]
 pub(crate) mod install_linux;
 #[cfg(windows)]

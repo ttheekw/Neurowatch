@@ -11,6 +11,7 @@
 //!   `%LOCALAPPDATA%\Programs\<name>\bin\<program>.exe` and the launcher it
 //!   starts at sign-in; a stopped copy is started through that launcher.
 use super::catalogue::{self, Os, Platform};
+use super::environment;
 use super::Failure;
 use crate::plugin_host::provenance::{InstallPlaces, OfficialPlugin, WindowsPlaces};
 use serde::Serialize;
@@ -333,6 +334,7 @@ impl Services for SystemServices {
         if let Some(folder) = program.parent() {
             command.current_dir(folder);
         }
+        environment::separate(&mut command);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -373,6 +375,7 @@ pub(crate) fn run_check(program: &Path) -> Result<(), String> {
     if let Some(folder) = program.parent() {
         command.current_dir(folder);
     }
+    environment::separate(&mut command);
     let mut child = command
         .spawn()
         .map_err(|error| format!("It could not be run: {error}"))?;
