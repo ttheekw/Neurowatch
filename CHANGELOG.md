@@ -60,7 +60,8 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   **Plugins** and **Camera's own events**. The fields of the Camera tab line up, and
   the empty gaps between them are gone.
 - **Hide the camera names in a SMARTV:** edit it and set **Camera names in the video** to
-  **Hide**, in the app or on the web. It applies wherever that video plays. Stitched and
+  **Hide**, in the app or on the web. It applies wherever that video plays, and to
+  its camera tiles when it is opened large in the app. Stitched and
   Motion Views have it too.
 - **New events are easy to notice.** The **Events** tab shows how many are new in an
   orange badge, until you open it. Events from before the app or the computer restarted

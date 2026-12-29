@@ -34,7 +34,7 @@
 //!                     `make`: those of `ids` to make the picture of
 //!                     meanwhile though they are not set to play.
 //!                     `opened`: for `open`, laid out by the desktop, {id,
-//!                     cameras, forward, enlarged} (viewers;
+//!                     cameras, forward, enlarged, show_names} (viewers;
 //!                     [`crate::restream::wall`])
 //!   restream.place_tiles   — {tiles: [{id, position}]} → {placed}: where
 //!                     they are on the wall (operators). Nothing restarts.
@@ -638,7 +638,7 @@ mod tests {
         let mut config = config_with_cameras();
         // Restreaming stays off: the wall needs no server.
         config.restream.streams = vec![
-            json!({"id": "a", "name": "Shop", "kind": "smart", "path": "shop", "enlarged": "sub",
+            json!({"id": "a", "name": "Shop", "kind": "smart", "path": "shop", "enlarged": "sub", "show_names": false,
                 "wall": {"shown": true}}),
             json!({"id": "b", "name": "Hidden", "kind": "smart", "path": "hidden"}),
             json!({"id": "c", "name": "Grid", "kind": "stitched", "path": "grid", "wall": {"shown": true}}),
@@ -678,8 +678,8 @@ mod tests {
         }
 
         let opened = watch(json!([]), json!("a")).await["opened"].clone();
-        let calm =
-            json!({"id": "a", "cameras": ["cam-1", "cam-2"], "forward": [], "enlarged": "sub"});
+        let calm = json!({"id": "a", "cameras": ["cam-1", "cam-2"], "forward": [], "enlarged": "sub",
+            "show_names": false});
         assert_eq!(opened, calm);
         hub.start(crate::events::NewEvent::new(
             Some("cam-2".into()),

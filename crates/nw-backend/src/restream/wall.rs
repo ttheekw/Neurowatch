@@ -70,6 +70,8 @@ pub struct Opened {
     pub forward: Vec<String>,
     /// Which stream a large one shows.
     pub enlarged: EnlargedStream,
+    /// Whether the cameras' names are shown.
+    pub show_names: bool,
 }
 
 struct Lease {
@@ -191,6 +193,7 @@ impl WallScreens {
             cameras: cameras.into_iter().map(|camera| camera.id).collect(),
             forward,
             enlarged: snapshot.settings.enlarged,
+            show_names: snapshot.settings.show_names,
         })
     }
 
