@@ -755,7 +755,7 @@ impl PlaybackHandler {
             (Arc::clone(&st.db), ids)
         };
         let now = time::OffsetDateTime::now_utc();
-        let closed_before = (now.unix_timestamp_nanos() / 1_000_000) as i64 - SEGMENT_SETTLE_MS;
+        let written_until = (now.unix_timestamp_nanos() / 1_000_000) as i64 - WRITING_MARGIN_MS;
         tokio::task::spawn_blocking(move || {
             // The index is free again between two cameras: a large recorder
             // has millions of rows here.
@@ -764,7 +764,7 @@ impl PlaybackHandler {
                 .filter_map(|camera_id| {
                     let conn = db.lock().ok()?;
                     let ranges =
-                        recording_coverage(&conn, &camera_id, since_ms, closed_before, max_ranges);
+                        recording_coverage(&conn, &camera_id, since_ms, written_until, max_ranges);
                     Some((camera_id, ranges))
                 })
                 .filter(|(_, ranges)| !ranges.is_empty())
@@ -1011,34 +1011,35 @@ impl PlaybackHandler {
 
 /// Segments closer together than this are one continuous recording.
 const COVERAGE_GAP_MS: i64 = 2_000;
-/// A segment file untouched for this long is closed (no longer being written).
-const SEGMENT_SETTLE_MS: i64 = 10_000;
+/// The end of the file being written that is not offered yet: its last
+/// pictures may still be on their way to the disk.
+const WRITING_MARGIN_MS: i64 = 2_000;
 
-/// Time ranges (ms since the epoch) for which `camera_id` has closed,
-/// undeleted segments ending after `since_ms`: contiguous segments merged,
-/// newest `max_ranges` kept, oldest first.
+/// Time ranges (ms since the epoch) for which `camera_id` has undeleted
+/// segments ending after `since_ms`: contiguous segments merged, newest
+/// `max_ranges` kept, oldest first.
 ///
-/// A segment's end is its file's modification time, so the one still being
-/// written keeps ending "now"; segments ending at or after `closed_before_ms`
-/// are left out until they close, because an unfinished file is not reliably
-/// seekable.
+/// A segment's end is its file's modification time when it was last looked
+/// at, so the one still being written is there up to that moment, always. It
+/// must not come and go between two looks: playback from it would be refused
+/// off and on (regressions §60). Nothing after `written_until_ms` is offered.
 pub(crate) fn recording_coverage(
     conn: &rusqlite::Connection,
     camera_id: &str,
     since_ms: i64,
-    closed_before_ms: i64,
+    written_until_ms: i64,
     max_ranges: usize,
 ) -> Vec<(i64, i64)> {
     let Ok(mut stmt) = conn.prepare(
         "SELECT start_ts, end_ts FROM segments \
          WHERE camera_id = ?1 AND end_ts IS NOT NULL AND end_ts > ?2 AND start_ts >= ?2 \
-           AND end_ts < ?3 AND local_deleted = 0 \
+           AND start_ts < ?3 AND local_deleted = 0 \
          ORDER BY start_ts ASC, id ASC",
     ) else {
         return Vec::new();
     };
     let Ok(rows) = stmt.query_map(
-        rusqlite::params![camera_id, since_ms, closed_before_ms],
+        rusqlite::params![camera_id, since_ms, written_until_ms],
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
     ) else {
         return Vec::new();
@@ -1053,6 +1054,11 @@ pub(crate) fn recording_coverage(
             _ => ranges.push((start, end)),
         }
     }
+    // After merging, so a file that just ended leaves no gap to the next.
+    for range in &mut ranges {
+        range.1 = range.1.min(written_until_ms);
+    }
+    ranges.retain(|(start, end)| end > start);
     let excess = ranges.len().saturating_sub(max_ranges);
     ranges.drain(..excess);
     ranges
@@ -2433,7 +2439,7 @@ mod tests {
     }
 
     #[test]
-    fn coverage_merges_contiguous_closed_segments_and_keeps_the_newest_ranges() {
+    fn coverage_merges_contiguous_segments_and_keeps_the_newest_ranges() {
         let conn = Connection::open_in_memory().expect("in-memory SQLite");
         conn.execute_batch(
             "CREATE TABLE segments (
@@ -2447,7 +2453,7 @@ mod tests {
             ("cam-1", 200_000, Some(260_000), 0),
             ("cam-1", 300_000, Some(360_000), 1), // deleted: skipped
             ("cam-1", 400_000, None, 0),          // no end yet: skipped
-            ("cam-1", 460_000, Some(495_000), 0), // written to recently (still open): skipped
+            ("cam-1", 460_000, Some(495_000), 0), // written to recently (still open): up to what is on the disk
             ("cam-1", 1_000, Some(5_000), 0),     // before `since`: skipped
             ("cam-2", 10_000, Some(20_000), 0),
         ];
@@ -2462,13 +2468,40 @@ mod tests {
 
         assert_eq!(
             recording_coverage(&conn, "cam-1", 8_000, 490_000, 10),
-            vec![(10_000, 130_000), (200_000, 260_000)]
+            vec![(10_000, 130_000), (200_000, 260_000), (460_000, 490_000)]
         );
         assert_eq!(
             recording_coverage(&conn, "cam-1", 8_000, 490_000, 1),
-            vec![(200_000, 260_000)]
+            vec![(460_000, 490_000)]
         );
         assert!(recording_coverage(&conn, "cam-3", 0, 490_000, 10).is_empty());
+    }
+
+    /// The file being written is looked at every 30 s, so its recorded end is
+    /// up to 30 s old. It used to be listed only while that was over 10 s ago.
+    #[test]
+    fn the_file_being_written_never_leaves_the_coverage() {
+        let conn = schema_conn();
+        seed(
+            &conn,
+            &[
+                ("cam", 0, Some(60_000), "/a.mkv", false),
+                ("cam", 60_100, Some(90_000), "/writing.mkv", false),
+            ],
+        );
+        for since_the_look in [0, 1_000, 9_999, 10_000, 10_001, 29_000] {
+            let until = 90_000 + since_the_look - super::WRITING_MARGIN_MS;
+            assert_eq!(
+                recording_coverage(&conn, "cam", -1, until, 10),
+                vec![(0, until.min(90_000))],
+                "{since_the_look} ms after it was looked at"
+            );
+        }
+        // Begun this moment: nothing of it is offered, the file before it is.
+        assert_eq!(
+            recording_coverage(&conn, "cam", -1, 60_050, 10),
+            vec![(0, 60_000)]
+        );
     }
 
     #[test]

@@ -999,7 +999,7 @@ impl PlaybackPublication {
         match guard.0.as_mut() {
             Some(applied) if applied.revision >= control.revision => {}
             Some(applied) if steered => applied.revision = control.revision,
-            _ => self.apply_locked(&mut guard, control).await,
+            _ => self.apply_locked(&mut guard, control, false).await,
         }
     }
 
@@ -1035,17 +1035,27 @@ impl PlaybackPublication {
                     .map_err(|_| "invalid position".to_owned())?;
             next.position_at_utc = canonical_utc(at);
         }
-        self.apply_locked(&mut guard, next).await;
+        // A position from the viewer is always a jump, also to where this
+        // began: playback has moved on since.
+        self.apply_locked(&mut guard, next, message.position_at.is_some())
+            .await;
         Ok(())
     }
 
-    async fn apply_locked(&self, guard: &mut AppliedPlayback, control: PlaybackControl) {
+    /// `jump`: open at the position even when it is the one already applied.
+    async fn apply_locked(
+        &self,
+        guard: &mut AppliedPlayback,
+        control: PlaybackControl,
+        jump: bool,
+    ) {
         let (applied, run) = guard;
         // Compared as instants: the same position may be written with or
         // without fractional seconds by the browser and the control plane.
-        let seek = applied
-            .as_ref()
-            .is_none_or(|applied| applied.position().ok() != control.position().ok());
+        let seek = jump
+            || applied
+                .as_ref()
+                .is_none_or(|applied| applied.position().ok() != control.position().ok());
         match (seek, run.as_ref(), applied.as_ref()) {
             (false, Some(current), Some(previous)) => {
                 if previous.speed_percent != control.speed_percent {
@@ -6202,6 +6212,57 @@ mod tests {
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(harness.log.entries().len(), 4);
+        harness.supervisor.cancel_all().await;
+    }
+
+    /// Watched for a while, then clicked at the same second again: it used to
+    /// be taken for no change, and playback went on (regressions §59).
+    #[tokio::test]
+    async fn a_viewers_jump_to_the_same_second_opens_it_again() {
+        let harness = data_harness();
+        let start = |id: &str, control: PlaybackControl| {
+            harness
+                .supervisor
+                .start(
+                    signed_directive(&harness.signing, id, MediaAction::Playback, Some(control)),
+                    Some("node-1"),
+                )
+                .unwrap()
+        };
+        let at = OffsetDateTime::parse(
+            "2026-09-21T13:47:40Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap()
+        .unix_timestamp();
+        start("d1", control(at, 100, true, 1));
+        settle(&harness.log, 1).await;
+        for seq in [1, 2] {
+            from_viewer(
+                &harness,
+                "viewer:user-1:v1",
+                serde_json::json!({"v": 1, "type": "control", "seq": seq, "position_at": "2026-09-21T13:47:40.000Z"}),
+            )
+            .await;
+            assert_eq!(
+                settle(&harness.log, 1 + 2 * seq as usize).await[2 * seq as usize - 1..],
+                ["stop".to_owned(), format!("open camera-1 {at} 100 true")],
+                "jump {seq}"
+            );
+        }
+        // Pause and speed stay where they are, and the cloud's copies of the
+        // jumps open nothing again.
+        from_viewer(
+            &harness,
+            "viewer:user-1:v1",
+            serde_json::json!({"v": 1, "type": "control", "seq": 3, "playing": false}),
+        )
+        .await;
+        assert_eq!(settle(&harness.log, 6).await[5..], ["playing false"]);
+        start("d2", control(at, 100, true, 2));
+        start("d3", control(at, 100, true, 3));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(harness.log.entries().len(), 6);
         harness.supervisor.cancel_all().await;
     }
 

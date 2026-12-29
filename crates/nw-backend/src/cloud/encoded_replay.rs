@@ -679,6 +679,58 @@ mod tests {
         std::fs::remove_file(file).unwrap();
     }
 
+    /// The file a recorder is writing has no end and no list of keyframes yet.
+    /// The cloud offers it all the time (regressions §60), so playback has to
+    /// find a moment inside it all the same.
+    #[tokio::test]
+    async fn a_moment_in_a_file_that_is_still_being_written_is_found() {
+        gstreamer::init().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "nw-replay-open-{}.mkv",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let pipeline = builder::build(&format!(
+            "videotestsrc is-live=false ! video/x-raw,format=I420,width=160,height=120,framerate=25/1 ! \
+             x264enc key-int-max=50 bframes=0 ! h264parse ! matroskamux ! filesink buffer-mode=unbuffered location=\"{}\"",
+            path.display()
+        ))
+        .unwrap();
+        pipeline.set_state(gstreamer::State::Playing).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while pipeline
+            .query_position::<gstreamer::ClockTime>()
+            .is_none_or(|at| at < gstreamer::ClockTime::from_seconds(20))
+        {
+            assert!(Instant::now() < deadline, "20 s written");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Stopped without an end of stream: what is on the disk stays as a
+        // running recorder leaves it.
+        pipeline.set_state(gstreamer::State::Null).unwrap();
+
+        for offset_ms in [3_000, 9_400, 17_000] {
+            let (submitter, feed) = encoded_channel();
+            let replay = EncodedReplay::spawn(
+                vec![segment(&path.to_string_lossy(), 1_000_000)],
+                offset_ms,
+                100,
+                true,
+                Arc::new(submitter),
+            );
+            let got = receive(&feed, Duration::from_millis(900)).await;
+            replay.stop();
+            assert!(got[0].1.keyframe, "{offset_ms}");
+            let first_ms = got[0].1.pts_us.unwrap() / 1000;
+            assert!(
+                (offset_ms - 2_000..=offset_ms).contains(&first_ms),
+                "asked for {offset_ms} ms, started at {first_ms} ms"
+            );
+            let last_ms = got.last().unwrap().1.pts_us.unwrap() / 1000;
+            assert!(last_ms > offset_ms, "and plays on: {last_ms} ms");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// A clip starting long after its keyframe: the browser's start is sent
     /// again meanwhile, so nothing reads the queue while it fills. Dropping
     /// would lose every picture up to the next keyframe, seconds later.
