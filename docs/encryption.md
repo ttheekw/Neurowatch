@@ -49,7 +49,7 @@ on your computer, and how each of those files is protected. In short:
 | Live pictures for the video wall | Not a network connection | Shared memory on the same computer. |
 | Recorder to NeuroWatch Cloud | Yes (TLS) | Outgoing only; release builds connect only to `neurowatch.app`. NeuroWatch Cloud can read what the recorder reports. |
 | Requests from the web portal (settings, cameras with their addresses and passwords, events, plugins) | Yes, browser to recorder | Signed by an approved browser or phone and encrypted for the recorder inside the TLS connection; the cloud passes them on. See the limit under [NeuroWatch Cloud](#neurowatch-cloud). |
-| Live video, playback and Talk in the web portal | Yes (WebRTC) | Not end to end: it passes through NeuroWatch Cloud's media server, which can read it. |
+| Live video, playback and Talk in the web portal | Yes (WebRTC) | Starts only when an approved browser or phone asks the recorder. The video is not end to end encrypted: it passes through NeuroWatch Cloud's media server, which can read it. |
 | Clips exported from the web portal | Yes (HTTPS) | Uploaded to cloud storage for download. |
 | Cloud Backup | Yes (TLS 1.3) | Footage is encrypted on the recorder before it is sent, to the public key NeuroWatch Cloud gives the recorder; the backup server stores only encrypted footage. Not end to end: see [NeuroWatch Cloud](#neurowatch-cloud). |
 | Email alerts | Not sent by the recorder | NeuroWatch Cloud sends them; the recorder sends it each event's basics over the cloud link. |
@@ -212,8 +212,8 @@ nothing.
   browser's own device key (Ed25519) and encrypted by your browser for your
   recorder (ephemeral X25519, HKDF-SHA256, AES-256-GCM); the recorder encrypts
   its answer for that browser only. NeuroWatch Cloud passes them on but cannot
-  read them. Live viewing, playback, Talk, clip exports, diagnostics and
-  thumbnails are not covered by this approval yet. The recorder refuses a
+  read them. Diagnostics and thumbnails are not covered by this approval yet.
+  The recorder refuses a
   request that arrives unencrypted, that is not signed by a browser or phone on
   its own list of approved devices, that the device's role does not allow,
   that is not fresh, or that it has already received. For freshness the
@@ -400,12 +400,25 @@ nothing.
   passwords stored on the recorder: answers never include them, and pointing a
   camera at a different address from the portal needs its user name and
   password entered again.
+- **Live view, combined streams, playback, Talk and clip exports start only when
+  an approved browser or phone asks.** NeuroWatch Cloud arranges the connection,
+  but the recorder starts nothing on its word alone. It waits up to 60 seconds
+  (8 seconds for Talk) for a request signed by a device on its own list and
+  encrypted for it, that names exactly what to start: the viewing session, its
+  camera, and whether it is live or recorded (`media.watch`, any role); the one
+  viewer who may talk through a camera (`media.talk`, owner or admin); or one
+  clip with its camera and exact times (`media.export`, owner or admin). A
+  permission is kept in memory only, for at most 65 minutes. What this does not
+  cover: while an approved browser is watching, whoever controls NeuroWatch
+  Cloud could watch that same video, move that playback to another time on the
+  same camera, or replace the sound during a Talk.
 - **Live video, playback and Talk** in the web portal use WebRTC through
   NeuroWatch Cloud's media server. Each leg (recorder to media server, media
   server to browser) is encrypted, as WebRTC always is, but the video is not
   encrypted end to end: the media server that forwards it can read it.
 - **Clip exports** from the web portal are uploaded over HTTPS straight to cloud
-  storage, then deleted from the recorder.
+  storage, then deleted from the recorder. An exported clip is not encrypted end
+  to end; the portal says so where you export and share.
 - **Cloud Backup** (optional, per camera) connects over QUIC or TLS over TCP,
   both TLS 1.3. The recorder writes each minute of a camera's video (and its
   sound, if the plan includes it) as an MP4 file and encrypts it as it is

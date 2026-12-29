@@ -19,6 +19,7 @@ pub mod link;
 pub mod live_publish;
 pub mod mcp_policy;
 pub mod media_publish;
+pub mod permits;
 pub mod playback_publish;
 pub mod previews;
 pub mod recorder_checks;
@@ -365,6 +366,8 @@ fn launch(
     } else {
         nw_cloud_protocol::media_session::EndpointPolicy::PUBLIC
     };
+    // What paired browsers and phones allowed the cloud to start.
+    let permits = Arc::new(permits::Permits::default());
     let publisher = {
         let opener = playback_publish::RecordedPlaybackOpener::new(
             playback::handler::PlaybackHandler::new(Arc::clone(&state)),
@@ -381,8 +384,10 @@ fn launch(
                 .with_live_sources(Arc::new(live_sources))
                 .with_smart(Arc::new(combined_streams))
                 .with_overlays(overlays)
+                .with_permits(Arc::clone(&permits))
                 .with_talk(Arc::new(CameraSpeaker {
                     state: Arc::clone(&state),
+                    permits: Some(Arc::clone(&permits)),
                 })),
         )
     };
@@ -628,6 +633,7 @@ fn launch(
         segments,
         audit: Some(audit),
         watermark,
+        permits: Some(Arc::clone(&permits)),
     });
     {
         let publisher = Arc::clone(&publisher);
@@ -662,7 +668,8 @@ fn launch(
                 .with_discovery(Arc::clone(&discovery)),
                 Arc::clone(&state),
             )
-            .with_served_cameras(node.served_cameras()),
+            .with_served_cameras(node.served_cameras())
+            .with_permits(permits),
         );
         let portal = Arc::clone(&remote);
         let handler: link::RemoteConfigHandler = Arc::new(move |method, params, actor| {
@@ -732,6 +739,8 @@ fn launch(
 /// service with the viewer's decoded voice as its sound.
 struct CameraSpeaker {
     state: Arc<tokio::sync::RwLock<crate::app_state::AppState>>,
+    /// `None` (tests) asks for no permission.
+    permits: Option<Arc<permits::Permits>>,
 }
 
 /// A talk client id for a viewer: `web-` and their LiveKit identity, bounded.
@@ -751,7 +760,13 @@ impl media_publish::TalkSink for CameraSpeaker {
         speaker: String,
     ) -> media_publish::BoxFuture<'static, Result<std::sync::mpsc::Sender<Vec<i16>>, String>> {
         let state = Arc::clone(&self.state);
+        let permits = self.permits.clone();
         Box::pin(async move {
+            if let Some(permits) = permits {
+                if !permits.wait_for_talk(&camera_id, &speaker).await {
+                    return Err(permits::NOT_ALLOWED_BY_DEVICE.into());
+                }
+            }
             let (camera, talk) = {
                 let st = state.read().await;
                 let camera = st
@@ -1415,6 +1430,7 @@ mod tests {
         use media_publish::TalkSink;
         let speaker = CameraSpeaker {
             state: bare_state(),
+            permits: None,
         };
         let refused = speaker.start("missing".into(), "viewer".into()).await;
         assert_eq!(refused.err().as_deref(), Some("camera not found"));

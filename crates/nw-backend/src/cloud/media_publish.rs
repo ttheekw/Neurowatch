@@ -65,6 +65,8 @@ use nw_cloud_protocol::media_session::{
 };
 use nw_core::encoded::{EncodedAccessUnit, VideoCodec};
 
+use crate::cloud::permits::{Permit, Permits, WATCH_WAIT};
+
 use crate::plugin_host::OverlayStore;
 use crate::streams::transcode::{Picture, TranscodeSink};
 use std::collections::{HashMap, HashSet};
@@ -2619,6 +2621,12 @@ pub struct PublisherSupervisor {
     smart: Option<std::sync::Arc<dyn SmartSourceOpener>>,
     /// Analytics drawings for live viewers.
     overlays: Option<std::sync::Arc<OverlayStore>>,
+    /// What paired devices allowed; `None` (tests) asks for no permission.
+    permits: Option<std::sync::Arc<Permits>>,
+    /// Orders waiting for their permission, by session.
+    waiting: Mutex<HashMap<String, PublishDirective>>,
+    /// Held while one start checks and claims its session.
+    starting: Mutex<()>,
     active: Mutex<HashMap<String, ActivePublication>>,
     status: Mutex<HashMap<String, String>>,
     inactive: tokio::sync::Notify,
@@ -2734,6 +2742,9 @@ impl PublisherSupervisor {
             live_sources: None,
             smart: None,
             overlays: None,
+            permits: None,
+            waiting: Mutex::new(HashMap::new()),
+            starting: Mutex::new(()),
             active: Mutex::new(HashMap::new()),
             status: Mutex::new(HashMap::new()),
             inactive: tokio::sync::Notify::new(),
@@ -2770,6 +2781,13 @@ impl PublisherSupervisor {
     /// Send analytics plugins' drawings to live viewers ([`OVERLAY_TOPIC`]).
     pub fn with_overlays(mut self, store: std::sync::Arc<OverlayStore>) -> Self {
         self.overlays = Some(store);
+        self
+    }
+
+    /// Start a view only once a paired device allowed it ([`Permits`]).
+    /// Without this (tests), the cloud's order alone starts it.
+    pub fn with_permits(mut self, permits: std::sync::Arc<Permits>) -> Self {
+        self.permits = Some(permits);
         self
     }
 
@@ -2820,6 +2838,12 @@ impl PublisherSupervisor {
         grant
             .is_usable_at(self.clock.now())
             .map_err(|_| PublishError::Expired)?;
+        // One start at a time: an order that waited for its permission starts
+        // from its own task, beside the ones the cloud sends.
+        let _starting = self
+            .starting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let session_id = grant.session_id.clone();
         let expires = OffsetDateTime::parse(
             &grant.expires_at_utc,
@@ -2845,6 +2869,17 @@ impl PublisherSupervisor {
                     let playback = std::sync::Arc::clone(playback);
                     tokio::spawn(async move { playback.apply(control).await });
                 }
+                return Ok(());
+            }
+        }
+        if let Some(permits) = &self.permits {
+            let wanted = Permit::Watch {
+                action: grant.scope.action,
+                camera_id: grant.scope.camera_id.clone(),
+                session_id: session_id.clone(),
+            };
+            if !permits.allows(&wanted) {
+                self.hold(directive, site, wanted, std::sync::Arc::clone(permits));
                 return Ok(());
             }
         }
@@ -2980,7 +3015,48 @@ impl PublisherSupervisor {
         Ok(())
     }
 
+    /// Keep `directive` until a paired device allows `wanted`, then start it.
+    /// A newer order for the same session replaces the one held.
+    fn hold(
+        self: &std::sync::Arc<Self>,
+        directive: PublishDirective,
+        site: String,
+        wanted: Permit,
+        permits: std::sync::Arc<Permits>,
+    ) {
+        let session_id = directive.session_id.clone();
+        if self
+            .waiting()
+            .insert(session_id.clone(), directive)
+            .is_some()
+        {
+            return;
+        }
+        let supervisor = std::sync::Arc::clone(self);
+        tokio::spawn(async move {
+            let allowed = permits.wait_for(&wanted, WATCH_WAIT).await;
+            // Gone when the cloud ended the session meanwhile.
+            let Some(directive) = supervisor.waiting().remove(&session_id) else {
+                return;
+            };
+            if !allowed {
+                tracing::info!(session = %session_id, "View not started: no paired browser or phone asked for it");
+                return;
+            }
+            if let Err(error) = supervisor.start(directive, Some(&site)) {
+                tracing::warn!(session = %session_id, %error, "Publish directive refused");
+            }
+        });
+    }
+
+    fn waiting(&self) -> std::sync::MutexGuard<'_, HashMap<String, PublishDirective>> {
+        self.waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub async fn cancel_all(&self) {
+        self.waiting().clear();
         let sessions = {
             let active = self
                 .active
@@ -3012,6 +3088,8 @@ impl PublisherSupervisor {
 
     pub async fn reconcile(&self, active_session_ids: &[String]) {
         let authorized: HashSet<&str> = active_session_ids.iter().map(String::as_str).collect();
+        self.waiting()
+            .retain(|session_id, _| authorized.contains(session_id.as_str()));
         let stopping = {
             let running = self
                 .active
@@ -6549,5 +6627,80 @@ mod tests {
         assert_eq!(supervisor.active.lock().unwrap().len(), 2);
         supervisor.cancel_all().await;
         assert_eq!(settle(&log, 4).await.len(), 4, "both sources stopped");
+    }
+
+    // -- permissions of paired devices -----------------------------------------------------
+
+    fn watch(session_id: &str, action: MediaAction) -> Permit {
+        Permit::Watch {
+            action,
+            camera_id: "camera-1".into(),
+            session_id: session_id.into(),
+        }
+    }
+
+    fn guarded() -> (
+        std::sync::Arc<PublisherSupervisor>,
+        std::sync::Arc<PlaybackLog>,
+        SigningKey,
+        std::sync::Arc<Permits>,
+    ) {
+        let (supervisor, _, log, signing) = live_supervisor(None);
+        let permits = std::sync::Arc::new(Permits::default());
+        let supervisor = std::sync::Arc::into_inner(supervisor)
+            .unwrap()
+            .with_permits(std::sync::Arc::clone(&permits));
+        (std::sync::Arc::new(supervisor), log, signing, permits)
+    }
+
+    #[tokio::test]
+    async fn the_clouds_order_alone_opens_no_camera() {
+        let (supervisor, log, signing, permits) = guarded();
+        let order = || live_directive(&signing, "session-1", Representation::Main);
+        supervisor.start(order(), Some("node-1")).unwrap();
+        // Permissions for other things change nothing.
+        permits.allow(watch("session-2", MediaAction::Live));
+        permits.allow(watch("session-1", MediaAction::Playback));
+        supervisor.start(order(), Some("node-1")).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(log.entries().is_empty());
+        assert!(supervisor.active.lock().unwrap().is_empty());
+
+        // The device's own request starts the order that waited, once.
+        permits.allow(watch("session-1", MediaAction::Live));
+        assert_eq!(settle(&log, 1).await, vec!["open camera-1 main"]);
+        supervisor.start(order(), Some("node-1")).unwrap();
+        assert_eq!(log.entries().len(), 1);
+        assert!(supervisor.waiting().is_empty());
+        supervisor.cancel_all().await;
+    }
+
+    #[tokio::test]
+    async fn a_permission_that_comes_first_starts_the_order_at_once() {
+        let (supervisor, log, signing, permits) = guarded();
+        permits.allow(watch("session-1", MediaAction::Live));
+        supervisor
+            .start(
+                live_directive(&signing, "session-1", Representation::Main),
+                Some("node-1"),
+            )
+            .unwrap();
+        assert_eq!(log.entries(), vec!["open camera-1 main"]);
+        supervisor.cancel_all().await;
+    }
+
+    #[tokio::test]
+    async fn an_order_the_cloud_took_back_is_not_started_later() {
+        let (supervisor, log, signing, permits) = guarded();
+        supervisor
+            .start(
+                live_directive(&signing, "session-1", Representation::Main),
+                Some("node-1"),
+            )
+            .unwrap();
+        supervisor.reconcile(&[]).await;
+        permits.allow(watch("session-1", MediaAction::Live));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(log.entries().is_empty());
     }
 }

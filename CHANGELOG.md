@@ -7,6 +7,13 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## 0.3.0 (unreleased)
 
+- **Watching on the web needs a paired browser.** Your recorder now starts live view,
+  SMARTV, playback, Talk and clip exports only when a browser or phone paired with it
+  asks, with a signed request NeuroWatch Cloud can pass on but not make. Your account
+  password alone no longer opens a camera. Pair each browser and phone once:
+  **Settings → Cloud → Create pairing code**, or `neurowatch cloud pair` on a recorder
+  without a screen. The video itself is encrypted on the way but not end to end
+  ([docs/encryption.md](docs/encryption.md)).
 - **Windows: NeuroWatch tells you when disk defragmentation can disturb recording.**
   While Windows' **Optimize Drives** defragments a recording drive's hard disk,
   Events shows a **Recording problem** that explains why recording can stall and

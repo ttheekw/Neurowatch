@@ -32,6 +32,7 @@ pub const VIEWER_METHODS: &[&str] = &[
     "stats.stream_health",
     "playback.get_coverage",
     "picture_health.status",
+    "media.watch",
     "devices.list",
     "devices.apply",
 ];
@@ -104,6 +105,8 @@ pub const ADMIN_METHODS: &[&str] = &[
     "ptz.delete_preset",
     "ptz.save_preset",
     "talk.probe",
+    "media.talk",
+    "media.export",
     "events.bookmark",
     "events.update_bookmark",
     "events.delete_bookmark",

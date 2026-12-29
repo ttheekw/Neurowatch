@@ -94,6 +94,7 @@ use crate::cloud::link::device_trust::{
     PortalActor,
 };
 use crate::cloud::mcp_policy::{self, McpGrant, Refusal};
+use crate::cloud::permits::{Permit, Permits};
 use crate::cloud::{recorder_checks, restream_config};
 use crate::ipc::handler::{IpcTransport, RpcHandler};
 use nw_core::json::ValueExt;
@@ -112,6 +113,8 @@ pub struct RemoteConfig {
     /// One USB camera is added at a time: two requests for the same device
     /// would otherwise both find it unused.
     usb_adding: tokio::sync::Mutex<()>,
+    /// What devices allowed the cloud to start; `None`: media requests are refused.
+    permits: Option<Arc<Permits>>,
 }
 
 /// Why USB cameras are neither listed nor added.
@@ -196,7 +199,14 @@ impl RemoteConfig {
             served: crate::cloud::link::ServedCameras::default(),
             usb_salt: uuid::Uuid::new_v4(),
             usb_adding: tokio::sync::Mutex::new(()),
+            permits: None,
         }
+    }
+
+    /// Where devices' permissions to start video and exports are kept.
+    pub fn with_permits(mut self, permits: Arc<Permits>) -> Self {
+        self.permits = Some(permits);
+        self
     }
 
     pub fn with_served_cameras(mut self, served: crate::cloud::link::ServedCameras) -> Self {
@@ -611,6 +621,14 @@ impl RemoteConfig {
             m if m.starts_with("ptz.") => {
                 self.call(m, Value::Object(ptz_params(m, params)?), actor)
                     .await
+            }
+            // This device allows the cloud to start one view, talk or export.
+            "media.watch" | "media.talk" | "media.export" => {
+                let permits = self.permits.as_ref().ok_or(NOT_FROM_PORTAL)?;
+                let permit = Permit::from_request(method, params)?;
+                self.check_shown(permit.camera()).await?;
+                permits.allow(permit);
+                Ok(json!({"allowed": true}))
             }
             // Whether the camera has a speaker the browser can talk to.
             "talk.probe" => {
@@ -2110,6 +2128,59 @@ mod tests {
         async fn as_owner(&self, method: &str, params: &Value) -> Outcome {
             self.execute(method, params, &owner()).await
         }
+    }
+
+    #[tokio::test]
+    async fn media_permissions_are_kept_for_the_devices_that_may_give_them() {
+        let (remote, state, path) = remote("media-permissions");
+        let watch = json!({"action": "live", "camera_id": "cam-1", "session_id": "s1"});
+        let wanted = Permit::from_request("media.watch", watch.as_object().unwrap()).unwrap();
+        assert!(
+            remote.as_owner("media.watch", &watch).await.is_err(),
+            "nowhere to keep it"
+        );
+        let permits = Arc::new(Permits::default());
+        let remote = remote.with_permits(Arc::clone(&permits));
+        assert!(!permits.allows(&wanted));
+
+        let viewer = actor(DeviceRole::Viewer);
+        for (method, params) in [
+            (
+                "media.talk",
+                json!({"camera_id": "cam-1", "viewer_id": "v1"}),
+            ),
+            (
+                "media.export",
+                json!({"export_id": "e1", "camera_id": "cam-1", "start_ms": 1, "end_ms": 2}),
+            ),
+        ] {
+            let permit = Permit::from_request(method, params.as_object().unwrap()).unwrap();
+            assert!(
+                remote
+                    .execute_from_portal(method, &params, &viewer)
+                    .await
+                    .is_err(),
+                "{method}"
+            );
+            assert!(!permits.allows(&permit), "{method}");
+            remote
+                .execute_from_portal(method, &params, &owner())
+                .await
+                .unwrap();
+            assert!(permits.allows(&permit), "{method}");
+        }
+        let assistant = device(DeviceKind::Mcp, Some(DeviceRole::Owner));
+        assert!(remote
+            .execute_from_portal("media.watch", &watch, &assistant)
+            .await
+            .is_err());
+        assert!(!permits.allows(&wanted));
+        remote
+            .execute_from_portal("media.watch", &watch, &viewer)
+            .await
+            .unwrap();
+        assert!(permits.allows(&wanted));
+        done(&state, &path).await;
     }
 
     #[tokio::test]
