@@ -42,8 +42,9 @@ cosign verify-blob --bundle SHA256SUMS.sigstore.json \
 The first command proves the downloaded file is the one listed; the second proves
 the list was produced by this repository's release workflow for a `v*` tag. Use the
 exact tag (`...@refs/tags/v1.2.3`) in the identity to pin one release. Every
-package and the checksum list are covered. Windows Authenticode signing needs a purchased code-signing
-certificate and is not done: the installer shows an "unknown publisher" warning.
+package and the checksum list are covered. The Windows files are not Authenticode-signed: the
+release workflow's signing steps are prepared but off ([Windows code signing](code-signing.md)),
+so the installer shows an "unknown publisher" warning.
 
 The packages are workflow artifacts and GitHub Release assets; nothing is
 staged privately. Give the workflow key read/write access to `releases/` in
@@ -307,8 +308,9 @@ GStreamer release. Review upstream security updates as part of release maintenan
 
 ## Signing and local builders
 
-The Windows installer is unsigned until an Authenticode signing identity and
-CI signing step are configured. Production Windows distribution should sign
+The Windows installer and programs are unsigned until Authenticode signing is
+set up and turned on ([Windows code signing](code-signing.md)); the workflow's
+signing steps are off until then. Production Windows distribution should sign
 the application and installer before generating checksums. No signing secret
 is included in this repository. SHA-256 checksums detect file changes; they do
 not replace a publisher signature.

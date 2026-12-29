@@ -52,6 +52,9 @@ Write-Host '[1/6] Building backend (release)'
 $BackendManifest = if ($env:NW_BACKEND_MANIFEST) { $env:NW_BACKEND_MANIFEST } else { Join-Path $Root 'Cargo.toml' }
 $BackendPackage = if ($env:NW_BACKEND_PACKAGE) { $env:NW_BACKEND_PACKAGE } else { 'nw-backend' }
 $BackendTarget = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path (Split-Path -Parent $BackendManifest) 'target' }
+# The backend's Windows version information carries this release version
+# (crates/nw-backend/build.rs), the product version code signing checks.
+$env:NW_RELEASE_VERSION = $Version
 # One official build: the camera limit comes from the license at run time
 # (docs/licensing.md).
 $CargoArgs = @('build', '--manifest-path', $BackendManifest, '--release', '--locked', '-p', $BackendPackage, '--message-format=json-render-diagnostics')
@@ -76,11 +79,15 @@ Invoke-Native (Join-Path $Venv 'Scripts/uv.exe') @(
 Invoke-Native $VenvPython @('-m', 'pip', 'install', '--require-hashes', '-r', $Requirements)
 Invoke-Native $VenvPython @('-m', 'pip', 'install', '--no-deps', $Root)
 $AppIcon = Join-Path $Root 'ui/neurowatch/resources/icons/neurowatch.ico'
+$UiVersionFile = Join-Path $WorkDir 'neurowatch-ui-version.txt'
+Invoke-Native $Python @((Join-Path $Root 'scripts/windows_version_info.py'), '--version', $Version, '--output', $UiVersionFile)
 Invoke-Native (Join-Path $Venv 'Scripts/pyinstaller.exe') (@(
     '--noconfirm', '--clean', '--windowed',
     '--name', 'neurowatch-ui',
     # The app's logo on the .exe, so shortcuts and Add/Remove Programs show it.
     '--icon', $AppIcon,
+    # Product name, version and description (Properties > Details, Task Manager).
+    '--version-file', $UiVersionFile,
     '--distpath', (Join-Path $WorkDir 'pyinstaller-dist'),
     '--workpath', (Join-Path $WorkDir 'pyinstaller-build'),
     '--specpath', $WorkDir,
@@ -92,6 +99,17 @@ Invoke-Native (Join-Path $Venv 'Scripts/pyinstaller.exe') (@(
     (Join-Path $Root 'scripts/entrypoints/neurowatch_ui.py')
 ))
 Copy-Item -Recurse -Force (Join-Path $WorkDir 'pyinstaller-dist/neurowatch-ui') (Join-Path $BundleDir 'app/neurowatch-ui')
+# Both programs carry the product name and this version, which the SignPath
+# artifact configurations require (docs/code-signing.md). A backend package
+# from another workspace (NW_BACKEND_PACKAGE) brings its own resources.
+$VersionedPrograms = @('app/neurowatch-ui/neurowatch-ui.exe')
+if ($BackendPackage -eq 'nw-backend') { $VersionedPrograms += 'bin/nw-backend.exe' }
+foreach ($Program in $VersionedPrograms) {
+    $Info = (Get-Item (Join-Path $BundleDir $Program)).VersionInfo
+    if ($Info.ProductName -cne 'NeuroWatch' -or $Info.ProductVersion -cne $Version -or $Info.FileVersion -cne $Version) {
+        throw "$Program has version information '$($Info.ProductName)' '$($Info.ProductVersion)' '$($Info.FileVersion)', not 'NeuroWatch' '$Version'"
+    }
+}
 
 Write-Host '[3/6] Bundling GStreamer runtime'
 $GstDir = Join-Path $BundleDir 'gstreamer'

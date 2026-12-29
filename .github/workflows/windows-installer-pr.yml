@@ -17,6 +17,11 @@ on:
       - 'scripts/smoke_release.py'
       - 'scripts/package_windows.ps1'
       - 'scripts/collect_backend_notices.py'
+      - 'scripts/windows_version_info.py'
+      # The backend's icon and Windows version information.
+      - 'crates/nw-backend/build.rs'
+      - 'crates/nw-backend/windows.rc'
+      - 'crates/nw-backend/windows_version.rs'
       - 'scripts/entrypoints/**'
       - 'ui/neurowatch/service/**'
       - 'ui/neurowatch/app_launch.py'

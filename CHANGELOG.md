@@ -962,6 +962,11 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   camera that asks for more than its setting allows, the thumbnail is taken
   from its video stream instead, and the log says why once. The snapshot
   request also ignores proxy settings now and goes straight to the camera.
+- **Windows: NeuroWatch's programs say what they are.** `nw-backend.exe` and
+  `neurowatch-ui.exe` now carry Windows version information: product name,
+  version, description and copyright. You can see it in the file's
+  **Properties → Details**, and Task Manager lists the recorder as
+  **NeuroWatch background service**.
 
 ## 0.2.4 (2026-12-05)
 

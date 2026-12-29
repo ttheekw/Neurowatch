@@ -97,9 +97,38 @@ After SignPath has accepted the project:
 Both artifact configurations require every signed file to have the product name
 `NeuroWatch` and the release version without the `v` (for example `0.2.5` or
 `0.2.5-rc.1`) as its product version. The workflow passes that version to
-SignPath as the `version` parameter. `nw-backend.exe`, `neurowatch-ui.exe` and
-the installer do not carry product name and version information yet; it is not
-set in the build today and has to be added before signing is turned on.
+SignPath as the `version` parameter. A release candidate's tag sets that
+version, while the workspace `Cargo.toml` keeps the plain version (for example
+`0.3.0` for `v0.3.0-rc.1`). So every file takes its version from
+`package_windows.ps1 -Version`.
+
+## Version information in the files
+
+Windows shows this information in a file's **Properties → Details** and in Task
+Manager. It is added at build time, for Windows only. Linux builds and the
+programs' behaviour are unchanged.
+
+| File | Product name | Product and file version (text) | Set by |
+|---|---|---|---|
+| `bin/nw-backend.exe` | `NeuroWatch` | the release version | `crates/nw-backend/windows.rc`, compiled by `build.rs` |
+| `app/neurowatch-ui/neurowatch-ui.exe` | `NeuroWatch` | the release version | `scripts/windows_version_info.py`, passed to PyInstaller as `--version-file` |
+| `neurowatch-<version>-windows-x86_64-setup.exe` | `NeuroWatch` | product version: the release version | Inno Setup's defaults (see below) |
+
+- **The two programs** also carry a company name (`NeuroWatch Project`), the
+  copyright line from `NOTICE`, a file description (`NeuroWatch background service`
+  for the backend, `NeuroWatch` for the app) and their original file name.
+  The numeric file and product versions are `MAJOR.MINOR.PATCH.0` (each part
+  at most 65535), so a release candidate and its release have the same numbers.
+  The backend's `build.rs` reads the version from `NW_RELEASE_VERSION`, which
+  `package_windows.ps1` sets. A plain `cargo build` for Windows uses the
+  workspace version. `package_windows.ps1` stops if either program in the
+  bundle lacks the product name or the release version.
+- **The installer:** `scripts/installer/windows.iss` sets no `VersionInfo*`
+  directive, so Inno Setup fills them in from `AppName` and `AppVersion`. The
+  product name is `NeuroWatch`, the text product version is the release version
+  (`0.3.0-rc.3` in the v0.3.0-rc.3 installer), the company is `NeuroWatch`
+  (`AppPublisher`) and the description is `NeuroWatch Setup`. Its numeric
+  versions are `0.0.0.0`, and it has no copyright line.
 
 ## Testing with a manual run
 
