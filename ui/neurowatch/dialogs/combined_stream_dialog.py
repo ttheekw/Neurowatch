@@ -188,6 +188,10 @@ class CombinedStreamDialog(QDialog):
         column.addWidget(self.name_edit)
 
         self._build_cameras(column, cameras, shown)
+        self._section(column, "Camera names in the video")
+        self.show_names = Segmented((("Show", True), ("Hide", False)))
+        self.show_names.set_value(shown.show_names)
+        column.addWidget(self.show_names)
         self._build_enlarged(column, shown)
 
         self._section(column, "Address")
@@ -599,6 +603,7 @@ class CombinedStreamDialog(QDialog):
             codec=str(self.format_combo.currentData()),
             inactivity_secs=self.inactivity_spin.value(),
             enlarged=str(self.enlarged.value()),
+            show_names=self.show_names.value() is True,
             on_wall=self.on_wall.value() is True,
         )
 

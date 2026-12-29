@@ -211,6 +211,8 @@ pub struct CompositeConfig {
     /// activity.
     pub inactivity_secs: u32,
     pub enlarged: EnlargedStream,
+    /// Whether each camera's name is drawn on its picture.
+    pub show_names: bool,
     /// The cameras chosen; `None`: every camera, ones added later too.
     pub cameras: Option<Vec<CameraId>>,
 }
@@ -239,6 +241,7 @@ impl Default for CompositeConfig {
             codec: VideoFormat::Auto,
             inactivity_secs: DEFAULT_INACTIVITY_SECS,
             enlarged: EnlargedStream::Main,
+            show_names: true,
             cameras: None,
         }
     }

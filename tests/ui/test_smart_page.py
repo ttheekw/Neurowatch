@@ -75,6 +75,8 @@ def test_a_smart_stream_is_added_with_what_an_enlarged_camera_shows(
         assert not dialog.kind.isVisible(), "there is nothing to choose"
         assert dialog.enlarged.value() == "main" and dialog.enlarged_part.isVisible()
         dialog.enlarged.set_value("sub")
+        assert dialog.show_names.value() is True, "names are shown unless hidden"
+        dialog.show_names.set_value(False)
         stream = dialog.stream()
         assert (stream.kind, stream.name) == ("smart", "SMARTV")
         page._rpc("restream.add_stream", {"stream": stream.to_json()}, 1.0)
@@ -85,10 +87,14 @@ def test_a_smart_stream_is_added_with_what_an_enlarged_camera_shows(
     page.add_button.click()
     assert [row.name for row in page.rows] == ["SMARTV"]
     assert recorder.streams[0]["enlarged"] == "sub"
+    assert recorder.streams[0]["show_names"] is False
     shown: list[Any] = []
-    _dialogs(monkeypatch, lambda dialog: shown.append(dialog.enlarged.value()))
+    _dialogs(
+        monkeypatch,
+        lambda dialog: shown.append((dialog.enlarged.value(), dialog.show_names.value())),
+    )
     page.rows[0].edit_button.click()
-    assert shown == ["sub"]
+    assert shown == [("sub", False)]
 
 
 def test_removing_asks_first_and_leaves_the_others(qtbot, recorder, open_page, monkeypatch) -> None:

@@ -432,10 +432,12 @@ impl Compositor {
             Some(snapshot) => wanted(self.kind, snapshot, &self.activity, &forward),
             None => Vec::new(),
         };
-        let enlarged = self
+        let (enlarged, show_names) = self
             .snapshot
             .as_ref()
-            .map_or_else(Default::default, |snapshot| snapshot.settings.enlarged);
+            .map_or((Default::default(), true), |snapshot| {
+                (snapshot.settings.enlarged, snapshot.settings.show_names)
+            });
         let grow = !self.tiles.is_empty() && !std::mem::take(&mut self.resized);
         self.reconcile(&cameras, now);
         self.tell_uses(now);
@@ -492,8 +494,10 @@ impl Compositor {
                     art::no_picture(&mut self.canvas, &mut self.letters, inner, text);
                 }
             }
-            self.letters
-                .name(&mut self.canvas, &tile.camera().name, inner);
+            if show_names {
+                self.letters
+                    .name(&mut self.canvas, &tile.camera().name, inner);
+            }
             let framed = (tile.place.framed(now) * 255.0) as u8;
             let line = (self.canvas.height() / 240).max(2);
             self.canvas.frame(

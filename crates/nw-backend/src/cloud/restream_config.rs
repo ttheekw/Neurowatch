@@ -37,7 +37,7 @@ const STREAM_NEEDS_LOGIN: &str =
 
 /// What of a combined stream the portal sets. Not its place on the
 /// desktop's video wall.
-const STREAM_FIELDS: [&str; 11] = [
+const STREAM_FIELDS: [&str; 12] = [
     "name",
     "kind",
     "path",
@@ -48,6 +48,7 @@ const STREAM_FIELDS: [&str; 11] = [
     "codec",
     "inactivity_secs",
     "enlarged",
+    "show_names",
     "cameras",
 ];
 
@@ -228,8 +229,8 @@ mod tests {
     fn requests_keep_only_the_portals_own_fields() {
         let config = saved(false, true);
         let sent = json!({"id": "a", "extra": 1, "stream": {"name": "Shop", "kind": "smart",
-            "cameras": ["c"], "wall": {"shown": true}, "id": "b", "extra": 1}});
-        let kept = json!({"name": "Shop", "kind": "smart", "cameras": ["c"]});
+            "cameras": ["c"], "show_names": false, "wall": {"shown": true}, "id": "b", "extra": 1}});
+        let kept = json!({"name": "Shop", "kind": "smart", "cameras": ["c"], "show_names": false});
         assert_eq!(
             ask("restream.add_stream", sent.clone(), &config).unwrap(),
             json!({ "stream": kept })

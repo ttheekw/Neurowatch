@@ -104,6 +104,7 @@ fn settings() -> CompositeConfig {
         codec: VideoFormat::Auto,
         inactivity_secs: 1,
         enlarged: Default::default(),
+        show_names: true,
         cameras: None,
     }
 }
@@ -389,6 +390,32 @@ fn tiles_are_laid_out_with_placeholders_until_a_picture_comes() {
     inputs.settings.lock().unwrap().width = 640;
     view.snapshot_at = None;
     assert_eq!(view.refresh(Instant::now()), Refresh::Restart);
+}
+
+/// Camera names can be left out of the picture. Changing it needs no new
+/// stream: the next picture is drawn with or without them, in every kind.
+#[test]
+fn camera_names_are_drawn_unless_they_are_hidden() {
+    for kind in [ViewKind::Stitched, ViewKind::Smart] {
+        let inputs = inputs(vec![camera("front"), camera("yard")], None);
+        let activity = Arc::new(SharedActivity::default());
+        let mut view = compositor(kind, &inputs, &activity);
+        let start = Instant::now();
+        view.compose(start);
+        // Black pictures: only a name can light them.
+        for tile in &mut view.tiles {
+            tile.show(Canvas::new(64, 36));
+        }
+        assert!(lit(view.compose(start)) > 0, "{kind:?}: names by default");
+        inputs.settings.lock().unwrap().show_names = false;
+        view.snapshot_at = None;
+        assert_eq!(view.refresh(start), Refresh::Go, "{kind:?}");
+        assert_eq!(lit(view.compose(start)), 0, "{kind:?}: nothing written");
+        inputs.settings.lock().unwrap().show_names = true;
+        view.snapshot_at = None;
+        assert_eq!(view.refresh(start), Refresh::Go, "{kind:?}");
+        assert!(lit(view.compose(start)) > 0, "{kind:?}: and back");
+    }
 }
 
 /// Whether this computer has an encoder the views can use.
