@@ -725,10 +725,33 @@ def test_the_events_tab_counts_new_events(qtbot):
 
     bar = TitleBar()
     qtbot.addWidget(bar)
+    bar.show()
+    tab = bar._tab_btns["events"]
+
+    def orange() -> int:
+        image = tab.grab().toImage()
+        return sum(
+            image.pixelColor(x, y).name() == "#f59e0b"
+            for x in range(image.width())
+            for y in range(image.height())
+        )
+
+    plain = tab.sizeHint().width()
+    assert orange() == 0
     bar.set_tab_badge("events", 3)
-    assert bar._tab_btns["events"].text() == "Events (3)"
+    qtbot.wait(20)
+    assert (tab.text(), tab.badge_text()) == ("Events", "3")
+    assert tab.accessibleName() == "Events tab, 3 new"
+    assert orange() > 80, "noticed from any tab, not grey text"
+    assert tab.sizeHint().width() > plain, "the count has its own room beside the name"
+    bar.set_tab_badge("events", 250)
+    assert tab.badge_text() == "99+"
+    bar.show_tab("playback")
+    assert tab.badge_text() == "99+", "stays while another tab is opened"
     bar.set_tab_badge("events", 0)
-    assert bar._tab_btns["events"].text() == "Events"
+    qtbot.wait(20)
+    assert tab.badge_text() == "" and orange() == 0
+    assert tab.sizeHint().width() == plain
 
 
 # ── Playback ───────────────────────────────────────────────────────────────
