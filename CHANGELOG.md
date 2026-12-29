@@ -60,7 +60,8 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   **Plugins** and **Camera's own events**. The fields of the Camera tab line up, and
   the empty gaps between them are gone.
 - **New events are easy to notice.** The **Events** tab shows how many are new in an
-  orange badge, until you open it.
+  orange badge, until you open it. Events from before the app or the computer restarted
+  count too.
 - **Events: the Detection tag now says No alert,** because that is what it means: the
   event is recorded and listed, and no alert is sent for it. Choose what sends alerts in
   the plugin's settings for the camera (**Alerts for**).

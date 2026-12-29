@@ -84,11 +84,12 @@ from neurowatch.models.backup_status import backup_tile_marks
 from neurowatch.models.camera import CameraConfig, WallPosition
 from neurowatch.models.camera_credentials import HIDDEN_VALUE_NOT_SAVED, has_hidden_address
 from neurowatch.models.edition import CAMERA_LIMIT_REACHED, Edition, limit_message
-from neurowatch.models.events import ACTIVITY_KINDS, SYSTEM_KINDS, ActivityTracker, Event
+from neurowatch.models.events import ActivityTracker, Event
 from neurowatch.models.license import LICENSE_MENU_UNKNOWN
 from neurowatch.models.plugins import offline_plugin_names
 from neurowatch.models.preview_fps import PreviewFps
 from neurowatch.models.smart_tile import SmartScene, SmartTile, is_smart
+from neurowatch.models.unseen_events import UnseenEvents
 from neurowatch.models.video_decoder import DRIVER_MISSING_TITLE, restart_reply
 from neurowatch.models.wall_layout import Placement, square_grid
 from neurowatch.models.wall_layouts import (
@@ -847,7 +848,8 @@ class MainWindow(QMainWindow):
         self._pending_motion_cameras: set[str] = set()
         self._motion_ack_workers: dict[str, _IpcCallWorker] = {}
         self._wall.motion_acknowledge_requested.connect(self._acknowledge_motion)
-        self._unseen_events = 0
+        # Counted from when the Events tab was last open, restarts included.
+        self._unseen_events = UnseenEvents()
         # Bring alarms forward (off until switched on in the Layouts menu).
         self._alarm_view = AlarmViewController(self, self, settings=self._layouts_menu.alarm)
         self._layouts_menu.alarm_settings_changed.connect(self._alarm_view.set_settings)
@@ -1188,6 +1190,8 @@ class MainWindow(QMainWindow):
         retire(self._analytics_feed)
         self._plugins_view.shutdown()
         self._events_view.shutdown()
+        if self._content_stack.currentIndex() == 3:
+            self._unseen_events.seen()  # closed on Events: seen until now
         self._restream_page.shutdown()
         self._smart_page.shutdown()
         self._alert_actions.shutdown()
@@ -2924,6 +2928,8 @@ class MainWindow(QMainWindow):
         if tab == "settings":
             self._open_settings()
             return
+        if self._content_stack.currentIndex() == 3:
+            self._unseen_events.seen()  # leaving Events: seen until now
         # Any switch away from diagnostics stops the periodic refresh so
         # we never poll the backend while the user cannot see the page.
         if tab != "diagnostics":
@@ -2960,7 +2966,7 @@ class MainWindow(QMainWindow):
             self._content_stack.setCurrentIndex(3)
             self._toolbar.hide()
             self._page_strip.hide()
-            self._unseen_events = 0
+            self._unseen_events.seen()
             self._title_bar.set_tab_badge("events", 0)
             self._events_view.reload()
         elif tab == "floorplans":
@@ -2998,7 +3004,8 @@ class MainWindow(QMainWindow):
 
     def _on_event_notices(self, notices: list) -> None:
         events_shown = self._content_stack.currentIndex() == 3
-        new = 0
+        if events_shown:
+            self._unseen_events.seen(save=False)
         for notice in notices:
             raw = notice.get("event") if isinstance(notice, dict) else None
             event = Event.from_dict(raw) if isinstance(raw, dict) else None
@@ -3006,22 +3013,21 @@ class MainWindow(QMainWindow):
                 continue
             phase = str(notice.get("phase"))
             self._activity.apply(phase, event)
-            worth_counting = event.kind in ACTIVITY_KINDS or (
-                event.kind in SYSTEM_KINDS and event.kind != "backend_started"
-            )
-            if phase == "start" and worth_counting and not events_shown:
-                new += 1
+            if phase == "start" and not events_shown:
+                self._unseen_events.started(event)
         self._events_view.add_notices(notices)
         self._playback_view.add_notices(notices)
-        if new:
-            self._unseen_events += new
-            self._title_bar.set_tab_badge("events", self._unseen_events)
+        self._title_bar.set_tab_badge("events", self._unseen_events.count)
         self._apply_activity()
         self._alarm_view.on_notices(notices)
 
     def _on_pending_events(self, raw_events: list) -> None:
-        events = [Event.from_dict(raw) for raw in raw_events if isinstance(raw, dict)]
-        self._activity.restore_pending(event for event in events if event is not None)
+        parsed = [Event.from_dict(raw) for raw in raw_events if isinstance(raw, dict)]
+        events = [event for event in parsed if event is not None]
+        self._activity.restore_pending(events)
+        if self._content_stack.currentIndex() != 3:
+            self._unseen_events.restore(events)
+            self._title_bar.set_tab_badge("events", self._unseen_events.count)
         self._apply_activity()
 
     def _acknowledge_motion(self, camera_id: str) -> None:
