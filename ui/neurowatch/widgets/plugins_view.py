@@ -568,6 +568,7 @@ class PluginsView(QWidget):
         self._analytics = cameras
         if self._selection is not None and self._selection[1] is not None:
             self._fill_layer_boxes()
+        self._await_plugin()
         self._show_figures()
 
     def set_drawings(self, drawings: dict[str, list[Drawing]]) -> None:
@@ -1251,7 +1252,20 @@ class PluginsView(QWidget):
         if ids != self._live_ids:
             self._live_ids = ids
             self.live_wall.set_cameras(shown, page=0)
+        self._await_plugin()
         self._show_drawings()
+
+    def _await_plugin(self) -> None:
+        """The Live tab waits for a plugin that is starting, as the walls do;
+        never for one that is not connected."""
+        awaited: set[str] = set()
+        plugin, camera_id = self._selection if self._selection is not None else ("", None)
+        if camera_id is not None and any(
+            p.plugin == plugin and p.state in ("starting", "waiting")
+            for p in self._analytics.get(camera_id, [])
+        ):
+            awaited.add(camera_id)
+        self.live_wall.set_awaited_cameras(awaited)
 
     def _show_drawings(self) -> None:
         camera_id = self._selection[1] if self._selection is not None else None

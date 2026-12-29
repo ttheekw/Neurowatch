@@ -80,6 +80,8 @@ _OFFLINE_BADGE_BG = QColor(180, 50, 10)
 _TS_BG = QColor(0, 0, 0, 140)
 _TS_TEXT = QColor(220, 220, 230)
 _EMPTY_TEXT = QColor(150, 150, 175)  # >= 4.5:1 on _BG
+#: Over the still of a slow plugin's tile, the longest that fits.
+_WAITING_NOTES = ("Waiting for the plugin's first picture", "Waiting for the plugin", "Waiting…")
 _ASSIGN_TEXT = QColor(115, 115, 140)  # >= 3:1 on _BG
 _GRID_LINE = QColor(28, 28, 44)
 _BORDER = QColor(22, 22, 36)  # very subtle, barely visible
@@ -397,10 +399,11 @@ class CellWidget(QWidget):
         return self._smart.tile_id if self._smart is not None else None
 
     def set_waiting_for_analysis(self, waiting: bool) -> None:
-        """Says so on an empty tile while its first analysed picture is on its way."""
+        """Says so while the tile's first analysed picture is on its way: on an
+        empty tile, or on the still a slow plugin's tile shows meanwhile."""
         if waiting != self._waiting_for_analysis:
             self._waiting_for_analysis = waiting
-            self.update()
+            self._repaint_picture()
 
     def set_plugin_info(self, info: TileInfo) -> None:
         """What the plugins analysing this camera show on this tile."""
@@ -864,6 +867,22 @@ class CellWidget(QWidget):
         self._paint_contents(painter)
         painter.end()
 
+    def _draw_waiting_note(self, painter: QPainter, rect: QRect) -> None:
+        """Over a still: this is not live video that stopped."""
+        painter.setFont(ui_font(9))
+        metrics = painter.fontMetrics()
+        room = rect.width() - 24
+        text = next(
+            (t for t in _WAITING_NOTES if metrics.horizontalAdvance(t) <= room), _WAITING_NOTES[-1]
+        )
+        pill = QRect(0, 0, metrics.horizontalAdvance(text) + 20, metrics.height() + 10)
+        pill.moveCenter(rect.center())
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 170))
+        painter.drawRoundedRect(pill, 6, 6)
+        painter.setPen(QColor(235, 238, 245))
+        painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, text)
+
     def _paint_contents(self, painter: QPainter, gpu: bool = False) -> None:
         # Smooth scaling on every frame is expensive on dense walls.
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self._zoom > 1.0)
@@ -907,6 +926,13 @@ class CellWidget(QWidget):
                     self._drawing_history.shown(self._frame_identity, time.monotonic()),
                     frame_identity=self._frame_identity,
                 )
+
+            if (
+                self._waiting_for_analysis
+                and self._status == CellStatus.STREAMING
+                and (gpu or (self._pixmap and not self._pixmap.isNull()))
+            ):
+                self._draw_waiting_note(painter, rect)
 
             # Dim overlay for OFFLINE / RECONNECTING / NO_SUB states
             if self._status in (

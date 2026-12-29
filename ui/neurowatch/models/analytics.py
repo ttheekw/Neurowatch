@@ -450,6 +450,18 @@ _HOLD_MARGIN_US = 500_000
 #: when it sees something (Motion's boxes, Detect) shows none for a long time,
 #: and the pictures its first result describes must be held by then.
 _UNMEASURED_DELAY_US = 2_000_000
+#: Results later than this come from a slow plugin (a large model on the CPU):
+#: its pictures are held longer, and its tile shows a still, never live video,
+#: while the next one is on its way.
+_SLOW_DELAY_US = 2_000_000
+#: The longest pictures are held, however slow the plugin.
+_LONGEST_HOLD_US = 12_000_000
+#: Pictures missing for this long: the view was away (another tab).
+_AWAY_US = 3_000_000
+#: How long a tile waits for a picture with its result before it plays live
+#: video, and the longest it does for a slow plugin.
+ANALYSED_WAIT_S = 6.0
+_LONGEST_WAIT_S = 20.0
 
 
 def picture_gap_us(later: tuple[int, int], earlier: tuple[int, int]) -> int:
@@ -474,8 +486,9 @@ class AnalysedPictures:
     video then advances at the plugin's frame rate, the drawings exactly on
     what they describe. Results usually reach the UI after their picture (the
     plugin decodes and analyses it), so pictures are kept for ``keep_us``
-    (receipt clock), within ``max_bytes``. A fast plugin's result can also
-    arrive first: its picture is then still on its way to the tile.
+    (receipt clock; longer for a slow plugin, ``hold_us``), within
+    ``max_bytes``. A fast plugin's result can also arrive first: its picture
+    is then still on its way to the tile.
 
     Large pictures would fill ``max_bytes`` in less time than a slow plugin
     takes (1080p: under a second), and its results would find nothing. So
@@ -504,6 +517,10 @@ class AnalysedPictures:
     starting_since: float | None = None
     #: The size of the pictures held: another size is another of the camera's streams.
     size: tuple[int, int] | None = None
+    #: Monotonic time the picture shown now was put up.
+    shown_at: float = 0.0
+    #: A still shows while a slow plugin's first picture is on its way.
+    still: bool = False
     #: Results not shown yet. Another stream's pictures can stay behind the
     #: newest result for good (a new one arrives before they catch up), so
     #: each picture goes with the newest result it has reached, not the newest.
@@ -519,9 +536,45 @@ class AnalysedPictures:
         self._bytes += size
         newest = _clock(identity)
         while self._held and (
-            self._bytes > self.max_bytes or newest - _clock(self._held[0][0]) > self.keep_us
+            self._bytes > self.max_bytes or newest - _clock(self._held[0][0]) > self.hold_us
         ):
             self._bytes -= self._held.popleft()[2]
+
+    @property
+    def slow(self) -> bool:
+        """Results take so long that live video in between would hide them."""
+        return self._measured and self._delay_us > _SLOW_DELAY_US
+
+    @property
+    def hold_us(self) -> int:
+        """How long pictures are kept: ``keep_us``, or as long as a slow
+        plugin's results take with room for a slower one."""
+        if not self.slow:
+            return self.keep_us
+        return max(self.keep_us, min(self._span_us(), _LONGEST_HOLD_US))
+
+    @property
+    def patience_s(self) -> float:
+        """How long to wait for a picture with its result. A tile opens between
+        two results: the first one it can show may be the one after next."""
+        if not self.slow:
+            return ANALYSED_WAIT_S
+        return min(max(ANALYSED_WAIT_S, self._delay_us / 1e6 * 2 + 2), _LONGEST_WAIT_S)
+
+    def came_back(self, identity: tuple[int, int, int]) -> bool:
+        """``identity`` is the first picture after a time without any (the view
+        was away), not just the next one of a camera that sends few."""
+        if len(self._held) < 2 or not identity[1]:
+            return False
+        newest, before = _clock(self._held[-1][0]), _clock(self._held[-2][0])
+        return _clock(identity) - newest > _AWAY_US and newest - before < _AWAY_US // 2
+
+    def reopen(self) -> None:
+        """Pictures stopped and came back (the view was away): what is held is
+        old, how slow the plugin is still holds."""
+        delay, measured = self._delay_us, self._measured
+        self.clear()
+        self._delay_us, self._measured = delay, measured
 
     def note_result(self, drawing: Drawing) -> None:
         """A result is current: how far behind the newest picture it is."""
@@ -567,8 +620,10 @@ class AnalysedPictures:
 
     def _spacing_us(self, size: int) -> int:
         """The time between pictures that lets the budget cover the delay."""
-        span = min(self.keep_us, self._delay_us * 5 // 4 + _HOLD_MARGIN_US)
-        return span * size // max(1, self.max_bytes)
+        return min(self.hold_us, self._span_us()) * size // max(1, self.max_bytes)
+
+    def _span_us(self) -> int:
+        return self._delay_us * 5 // 4 + _HOLD_MARGIN_US
 
     def find(self, drawing: Drawing) -> object | None:
         """The held picture ``drawing`` describes, or the nearest one within
@@ -606,6 +661,8 @@ class AnalysedPictures:
         self.opened = False
         self.starting_since = None
         self.size = None
+        self.shown_at = 0.0
+        self.still = False
 
 
 def _clock(identity: tuple[int, int, int]) -> int:

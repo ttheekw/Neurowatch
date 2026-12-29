@@ -2065,3 +2065,22 @@ def test_a_camera_analysed_less_often_than_asked_is_a_warning() -> None:
         "success",
         "Decoding on the CPU: no driver",
     )
+
+
+def test_the_live_tab_waits_for_a_plugin_that_is_starting_only(qtbot) -> None:
+    from neurowatch.models.analytics import CameraPlugin
+    from neurowatch.widgets.plugins_view import PluginsView
+
+    view = PluginsView(None, rpc=FakeRecorder())
+    qtbot.addWidget(view)
+    view._selection = ("motion", "cam")
+    waited = []
+    for state in ("starting", "waiting", "running", "offline"):
+        view._analytics = {"cam": [CameraPlugin("motion", "Motion", state)]}
+        view._await_plugin()
+        waited.append(set(view.live_wall._awaited_ids))
+    assert waited == [{"cam"}, {"cam"}, set(), set()]
+    view._analytics = {"cam": [CameraPlugin("other", "Other", "starting")]}
+    view._await_plugin()
+    assert not view.live_wall._awaited_ids, "another plugin's start is not this page's"
+    view.stop()

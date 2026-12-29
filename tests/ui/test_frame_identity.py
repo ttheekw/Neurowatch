@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import struct
+from itertools import pairwise
 
 from neurowatch.ipc import frame_reader
 
@@ -310,7 +311,7 @@ def _opening_wall(qtbot):
 
     def arrive(n: int) -> None:
         us = n * 100_000
-        wall._on_identified_frame_ready("c1", bytes([n]) * size, 32, 18, "rgb", n, us, us)
+        wall._on_identified_frame_ready("c1", bytes([n % 256]) * size, 32, 18, "rgb", n, us, us)
         wall._flush_pending_frames()
 
     return wall, cell, shown, arrive
@@ -350,12 +351,12 @@ def test_results_that_never_match_give_way_to_live_video(qtbot, monkeypatch) -> 
     monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
     arrive(50)
     assert shown == [] and cell._waiting_for_analysis
-    now[0] += module._ANALYSED_WAIT_S - 0.1
+    now[0] += wall._analysed["c1"].patience_s - 0.1
     arrive(51)
-    assert shown == [], "still waiting"
-    now[0] += 0.2
+    assert shown == [51], "still waiting: a still of the camera, results come 5 s late"
+    now[0] += 0.4
     arrive(52)
-    assert shown == [52], "never a black tile for good: a plugin may be far too slow"
+    assert shown == [51, 52], "never a still for good: a plugin may be far too slow"
     assert not cell._waiting_for_analysis
 
 
@@ -370,7 +371,9 @@ def test_a_tile_waits_for_a_plugin_still_starting_when_the_app_opens(qtbot, monk
     assert shown == [], "results are on their way: no plain video first"
     assert cell._waiting_for_analysis
     # Later than a result's own wait: the time starting does not count against it.
-    now = [module.time.monotonic() + module._ANALYSED_WAIT_S + 1]
+    from neurowatch.models.analytics import ANALYSED_WAIT_S
+
+    now = [module.time.monotonic() + ANALYSED_WAIT_S + 1]
     monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
     arrive(12)
     assert shown == []
@@ -924,3 +927,107 @@ def test_a_main_stream_tile_shows_the_boxes_of_a_plugin_on_the_sub_stream(
             assert all("detections" not in layers for layers in quiet), what
             if "debug" in chosen:
                 assert all("debug" in layers for _at, layers in shown), f"{what}: the zone"
+
+
+def _slow_wall(qtbot, monkeypatch, *, results_late: int, every: int):
+    """A camera at ten pictures a second and a plugin that takes ``every``
+    pictures for one, its result ``results_late`` pictures after it (the user's
+    model on the CPU, 2026-12-30). ``play(first, last)`` runs it."""
+    import neurowatch.widgets.video_wall as module
+
+    wall, cell, shown, arrive = _opening_wall(qtbot)
+    now = [1000.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+
+    def play(first: int, last: int, pictures: bool = True) -> None:
+        for n in range(first, last):
+            now[0] = 1000.0 + n / 10
+            seen = n - results_late
+            if seen > 0 and seen % every == 0:
+                wall.set_drawings({"c1": [_analysed(seen, until=now[0] + 10)]})
+            if pictures:
+                arrive(n)
+
+    return wall, cell, shown, play
+
+
+def test_a_slow_plugins_tile_shows_only_analysed_pictures(qtbot, monkeypatch) -> None:
+    """Results 4.5 s late found no picture (held 4 s): the tile played live
+    video, now and then with one analysed picture in between."""
+    wall, cell, shown, play = _slow_wall(qtbot, monkeypatch, results_late=45, every=42)
+    wall.set_drawings({"c1": [_analysed(1, until=1e9)]})
+    play(100, 900)
+    still, analysed = shown[0], shown[1:]
+    assert still == 110, "a still of the camera after a second"
+    assert len(analysed) >= 15
+    assert all((b - a) % 256 == 42 for a, b in pairwise(analysed)), (
+        "then the analysed pictures, every one and nothing else"
+    )
+    assert not cell._waiting_for_analysis and not cell._drawings_paused
+
+
+def test_a_slow_plugins_tile_never_plays_live_after_another_tab(qtbot, monkeypatch) -> None:
+    wall, cell, shown, play = _slow_wall(qtbot, monkeypatch, results_late=45, every=42)
+    wall.set_drawings({"c1": [_analysed(1, until=1e9)]})
+    play(10, 200)
+    play(200, 300, pictures=False)  # ten seconds away; the plugin goes on
+    shown.clear()
+    play(300, 312)
+    assert shown == [310 % 256] and cell._waiting_for_analysis, "a still, and why"
+    play(312, 480)
+    assert len(shown) <= 5, "no live video while results keep coming"
+    assert not cell._waiting_for_analysis
+
+
+def test_a_slow_plugin_that_stops_gives_way_to_live_video(qtbot, monkeypatch) -> None:
+    wall, _cell, shown, play = _slow_wall(qtbot, monkeypatch, results_late=45, every=42)
+    wall.set_drawings({"c1": [_analysed(1, until=1e9)]})
+    play(10, 200)
+    wall.set_drawings({})
+    shown.clear()
+    wall._on_identified_frame_ready(
+        "c1", bytes([7]) * (32 * 18 * 3), 32, 18, "rgb", 201, 20_100_000, 20_100_000
+    )
+    wall._flush_pending_frames()
+    assert shown == [7], "at once"
+
+
+def test_only_a_slow_plugins_pictures_are_held_longer() -> None:
+    from neurowatch.models.analytics import AnalysedPictures
+
+    def held_for(delay: int, frames: int = 600) -> tuple[float, float]:
+        pictures = AnalysedPictures()
+        for n in range(1, frames):
+            us = n * 66_667
+            pictures.add((n, us, us), n, 640 * 360 * 3 // 2)
+            if n > delay and n % 5 == 0:
+                pictures.note_result(
+                    dataclasses.replace(
+                        _analysed(0),
+                        frame=n - delay,
+                        time_us=us - delay * 66_667,
+                        observed_us=us - delay * 66_667,
+                    )
+                )
+        first, last = pictures._held[0][0][2], pictures._held[-1][0][2]
+        return round((last - first) / 1e6, 1), pictures.patience_s
+
+    assert held_for(5) == (3.9, 6.0), "a quick plugin: as ever"
+    seconds, patience = held_for(63)  # 4.2 s
+    assert 5.5 <= seconds <= 6.0 and 10 <= patience <= 11
+    assert held_for(300)[0] <= 12.0 and held_for(300)[1] == 20.0, "with a limit"
+
+
+def test_a_camera_that_sends_few_pictures_is_not_taken_for_one_that_was_away() -> None:
+    from neurowatch.models.analytics import AnalysedPictures
+
+    pictures = AnalysedPictures()
+    for n in range(1, 4):
+        us = n * 4_000_000
+        assert not pictures.came_back((n, us, us))
+        pictures.add((n, us, us), n, 10)
+    pictures.clear()
+    for n in range(1, 4):
+        pictures.add((n, n * 100_000, n * 100_000), n, 10)
+    assert not pictures.came_back((4, 400_000, 400_000))
+    assert pictures.came_back((5, 9_000_000, 9_000_000))

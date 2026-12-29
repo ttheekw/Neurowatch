@@ -90,11 +90,12 @@ _DRAWN_A_STEP = 4
 #: A tile takes what its grid cell has: with a minimum of its own, a grid too
 #: large for the window lays tiles over each other.
 _CELL_MIN = (1, 1)
-#: How long a tile plays live without drawings waiting for its first analysed picture.
-_ANALYSED_WAIT_S = 6.0
 #: How long a tile waits for a plugin that is still starting (loading its model,
 #: opening the stream) before it plays plain video.
 _PLUGIN_START_WAIT_S = 20.0
+#: Waiting for a slow plugin this long, a tile shows a still of the camera: a quick
+#: one has opened by then, and its tile goes straight to its first result.
+_STILL_AFTER_S = 1.0
 # An analysed-pictures tile whose newest result is this much later than its
 # held picture (that result's picture was not held) shows live video again.
 _ANALYSED_BEHIND_US = 1_000_000
@@ -2535,6 +2536,9 @@ class VideoWallWidget(QWidget):
             # The stream asked for has arrived, seconds later: results have moved
             # on meanwhile, which must not read as their pictures being lost.
             pictures.clear()
+        elif pictures.slow and pictures.came_back(self._frame_identities.get(cam_id, (0, 0, 0))):
+            # Another tab was open: afresh, or it would play live until the next result.
+            pictures.reopen()
         pictures.size = (frame[1], frame[2])
         pictures.add(self._frame_identities.get(cam_id, (0, 0, 0)), frame, len(frame[0]))
         target = analysed_target(self._clock_by_id.get(cam_id, []), time.monotonic())
@@ -2561,8 +2565,10 @@ class VideoWallWidget(QWidget):
             _ANALYSED_BEHIND_US
         ):
             # Results whose pictures are no longer held (too late, or too
-            # large to keep): live video rather than a frozen picture.
-            pictures.shown = None
+            # large to keep): live video rather than a frozen picture. A slow
+            # plugin's tile stays on its picture for the next result first.
+            if not pictures.slow or time.monotonic() - pictures.shown_at > pictures.patience_s:
+                pictures.shown = None
         # Live until the first analysed picture is found, then only those.
         if pictures.shown is None:
             # What results there are describe earlier pictures: over this one
@@ -2571,11 +2577,20 @@ class VideoWallWidget(QWidget):
             now = time.monotonic()
             if pictures.live_since is None:
                 pictures.live_since = now
-            waiting = now - pictures.live_since < _ANALYSED_WAIT_S
+            waiting = now - pictures.live_since < pictures.patience_s
             if waiting and not pictures.opened:
                 # Opening a camera a plugin is drawing on: nothing yet rather than
-                # plain video that then gains its drawings a moment later.
+                # plain video that then gains its drawings a moment later. A slow
+                # plugin takes seconds: a still of the camera meanwhile.
                 self._wait_for_analysis(cam_id, True)
+                if (
+                    pictures.slow
+                    and not pictures.still
+                    and now - pictures.live_since >= _STILL_AFTER_S
+                ):
+                    pictures.still = True
+                    self._pause_drawings(cam_id, True)
+                    self._render_frame(cam_id, frame)
                 return True
             self._pause_drawings(cam_id, waiting)
             self._wait_for_analysis(cam_id, False)
@@ -2607,6 +2622,7 @@ class VideoWallWidget(QWidget):
             return
         target, frame = ready
         pictures.shown = picture_time(target)
+        pictures.shown_at = time.monotonic()
         pictures.live_since = None
         pictures.opened = True
         self._pause_drawings(cam_id, False)
