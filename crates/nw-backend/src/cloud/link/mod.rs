@@ -101,6 +101,35 @@ pub struct RemoteConfigRequest {
     pub method: String,
     #[serde(default)]
     pub params: Value,
+    /// The media session a `media.watch` opened, named by the portal beside
+    /// the envelope ([`for_its_session`]).
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+/// The session a request to watch is for. The browser signs and seals its
+/// request before the portal has made the session, so the portal names it; a
+/// session the browser itself named (it asked again) is never replaced.
+fn for_its_session(request: &RemoteConfigRequest, params: &mut Value) {
+    if request.method != nw_cloud_protocol::media_session::WATCH_METHOD {
+        return;
+    }
+    if let (Some(session_id), Some(params)) = (&request.session_id, params.as_object_mut()) {
+        params
+            .entry("session_id")
+            .or_insert_with(|| Value::String(session_id.clone()));
+    }
+}
+
+impl From<nw_cloud_protocol::media_session::WatchRequest> for RemoteConfigRequest {
+    fn from(request: nw_cloud_protocol::media_session::WatchRequest) -> Self {
+        Self {
+            request_id: request.request_id,
+            method: request.method,
+            params: request.params,
+            session_id: Some(request.session_id),
+        }
+    }
 }
 
 /// Longest the cloud holds a configuration pull open; below the cloud
@@ -3831,8 +3860,21 @@ impl CloudScheduler {
                         if self.node.status().phase == LinkPhase::Linked {
                             let Some(sink) = self.directives.as_ref() else { continue };
                             let failure = match tokio::time::timeout(budget, self.node.pull_publish_directives()).await {
-                                Ok(Ok(batch)) => {
+                                Ok(Ok(mut batch)) => {
                                     last_directive_success = Some(tokio::time::Instant::now());
+                                    // What the browsers signed came with the sessions they
+                                    // opened. Beside the sessions, not before them: sending an
+                                    // answer takes a round trip, and a start waits for its
+                                    // permission by itself.
+                                    if let Some(handler) = &self.remote_config {
+                                        for request in std::mem::take(&mut batch.requests) {
+                                            tokio::spawn(run_remote_request(
+                                                self.node.shared(),
+                                                Arc::clone(handler),
+                                                request.into(),
+                                            ));
+                                        }
+                                    }
                                     sink(batch.clone()).await;
                                     if let Err(error) = self.node.acknowledge_consumed_directives(&batch) {
                                         tracing::warn!(error = %error, "Could not persist directive acknowledgements");
@@ -3897,9 +3939,10 @@ async fn run_remote_request(
         }
         devices::Routed::Handle {
             actor,
-            params,
+            mut params,
             reply,
         } => {
+            for_its_session(&request, &mut params);
             let device_id = actor.device_id.clone();
             let outcome = handler(method.clone(), params, actor).await;
             match &outcome {
@@ -3928,6 +3971,7 @@ fn empty_publish_directive_batch() -> nw_cloud_protocol::media_session::PublishD
         protocol_version: nw_cloud_protocol::media_session::MEDIA_SESSION_PROTOCOL_VERSION,
         directives: Vec::new(),
         active_session_ids: Vec::new(),
+        requests: Vec::new(),
     }
 }
 

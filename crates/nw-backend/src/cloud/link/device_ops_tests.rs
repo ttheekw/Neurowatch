@@ -1329,6 +1329,7 @@ fn a_sealed_apply_holds_grants_to_their_time_limits() {
         request_id: request_id(212),
         method: "devices.apply".into(),
         params: json!({"ops": ops.iter().map(|o| json!({"o": o})).collect::<Vec<_>>()}),
+        session_id: None,
     };
     let devices::Routed::Done(Ok(answer)) = node.route_portal_request(&request) else {
         panic!("the relay's apply is answered unsealed");

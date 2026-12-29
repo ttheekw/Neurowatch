@@ -50,6 +50,7 @@ fn consumed_directive_acknowledgements_are_durable_and_deduplicated() {
             transcode: false,
         }],
         active_session_ids: vec!["session-1".into()],
+        requests: vec![],
     };
     node.acknowledge_consumed_directives(&batch).unwrap();
     node.acknowledge_consumed_directives(&batch).unwrap();
@@ -2422,6 +2423,7 @@ fn browser_request_with(
         request_id: request_id.into(),
         method: method.into(),
         params: json!({"sealed": envelope.to_json()}),
+        session_id: None,
     }
 }
 
@@ -2677,6 +2679,7 @@ fn portal_requests_are_served_only_for_approved_devices_within_their_role() {
             request_id: "5".repeat(32),
             method: method.into(),
             params: json!({"id": "cam-1"}),
+            session_id: None,
         };
         assert!(
             refused_plain(&node, &request, "sealed_required"),
@@ -2709,6 +2712,7 @@ fn portal_requests_are_served_only_for_approved_devices_within_their_role() {
         request_id: "6".repeat(32),
         method: "devices.apply".into(),
         params: json!({"ops": [{"o": o}]}),
+        session_id: None,
     });
     let devices::Routed::Done(Ok(applied)) = routed else {
         panic!("the relay's change was not answered");
@@ -2772,6 +2776,7 @@ fn a_device_list_behind_its_anchor_is_refused_until_it_is_reset() {
         request_id: "8".repeat(32),
         method: "events.list".into(),
         params: json!({"sealed": {}}),
+        session_id: None,
     };
     assert!(refused_plain(&node, &request, "device_list_rolled_back"));
 
@@ -2976,6 +2981,7 @@ fn relay_apply(node: &CloudNode, op_id: u8, target: device_trust::Target) -> Rem
         request_id: request_id(u64::from(op_id) + 9000),
         method: "devices.apply".into(),
         params: json!({"ops": [{"o": o}]}),
+        session_id: None,
     }
 }
 
@@ -4839,6 +4845,99 @@ async fn the_scheduler_runs_the_portals_thumbnail_settings_diagnostics_and_direc
         .collect();
     assert!(reports[0].1["snapshot_json"].is_null());
     assert!(!reports[1].1["snapshot_json"].is_null(), "{}", reports[1].1);
+    drop(seen);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The browser's signed request to watch arrives in the answer that carries
+/// its session, and runs like every other request: as the device that signed
+/// it, answered sealed. The portal names the session it opened for the
+/// request, and never replaces one the browser named itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signed_request_to_watch_comes_with_the_directives_and_is_answered() {
+    let waiting = StdArc::new(StdMutex::new(Vec::<Value>::new()));
+    let queued = StdArc::clone(&waiting);
+    let (endpoint, seen) = serve_routes(move |path, _| {
+        if path.contains("metadata-check-ins") {
+            return (
+                200,
+                json!({"node_id": NODE, "auth_epoch": 3, "checked_in_at": "2099-01-01T00:00:01Z"}),
+            );
+        }
+        if path.contains("config-results") {
+            return (204, Value::Null);
+        }
+        if path.contains("publish-directives") {
+            return (
+                200,
+                json!({
+                    "protocol_version":
+                        nw_cloud_protocol::media_session::PUBLISH_DIRECTIVE_PROTOCOL_VERSION,
+                    "directives": [], "active_session_ids": [],
+                    "requests": std::mem::take(&mut *queued.lock().unwrap()),
+                }),
+            );
+        }
+        // No request comes by the configuration pull.
+        (404, json!({}))
+    });
+    let dir = temp_dir("directive-requests");
+    let mut node = CloudNode::open(dir.clone()).unwrap();
+    let db = StdArc::new(StdMutex::new(
+        crate::db::connection::open_in_memory().unwrap(),
+    ));
+    node.attach_devices(db, None).unwrap();
+    node.install_linked_for_test(&endpoint, TENANT, NODE, 3)
+        .unwrap();
+    let viewer = browser_key(61);
+    pair_browser(
+        &node,
+        &viewer,
+        BROWSER_USER,
+        device_trust::DeviceRole::Viewer,
+    );
+    let asked = json!({"action": "live", "camera_id": "cam-1"});
+    let again = json!({"action": "live", "camera_id": "cam-1", "session_id": "session-1"});
+    for (id, params) in [(70, &asked), (71, &again)] {
+        let request = browser_request(&node, &viewer, "media.watch", &request_id(id), params);
+        waiting
+            .lock()
+            .unwrap()
+            .push(json!({"request_id": request.request_id,
+            "method": request.method, "params": request.params, "session_id": "session-2"}));
+    }
+
+    let handled = StdArc::new(StdMutex::new(Vec::<(String, Value)>::new()));
+    let log = StdArc::clone(&handled);
+    let remote: RemoteConfigHandler = Arc::new(move |method, params, _actor| {
+        log.lock().unwrap().push((method, params));
+        Box::pin(async { Ok(json!({"allowed": true})) })
+    });
+    let handle = CloudScheduler::new(
+        node.shared(),
+        Duration::from_secs(3600),
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    )
+    .with_remote_config(remote)
+    .with_directives(Arc::new(|_| Box::pin(async {})))
+    .spawn();
+    until_seen(&seen, |seen| seen_count(seen, "config-results") >= 2).await;
+    handle.shutdown().await;
+
+    let mut handled = std::mem::take(&mut *handled.lock().unwrap());
+    handled.sort_by_key(|(_, params)| params["session_id"].to_string());
+    let named = json!({"action": "live", "camera_id": "cam-1", "session_id": "session-2"});
+    assert_eq!(
+        handled,
+        [again, named].map(|params| ("media.watch".to_owned(), params))
+    );
+    let seen = seen.lock().unwrap();
+    for (_, result) in seen
+        .iter()
+        .filter(|(path, _)| path.contains("config-results"))
+    {
+        assert_eq!(result["ok"], true, "{result}");
+    }
     drop(seen);
     fs::remove_dir_all(dir).unwrap();
 }

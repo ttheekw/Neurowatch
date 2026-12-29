@@ -5,8 +5,12 @@
 //! asked for exactly that over the sealed channel (`media.watch`,
 //! `media.talk`, `media.export`; signed by the device, encrypted for this
 //! recorder, checked against the recorder's own device list and roles before
-//! it gets here). The browser asks while the portal's order is on its way, so
-//! whichever arrives first waits for the other.
+//! it gets here). A request to watch travels inside the browser's own call that
+//! opens the session, so it reaches the recorder in the same pull as the
+//! cloud's order; whichever is handled first waits for the other. The browser
+//! signs the camera and whether it is live or recorded; the session, which it
+//! cannot know yet, is the one the portal opened for it
+//! (`link::for_its_session`).
 //!
 //! A permission names one thing: a view's session, action and camera; the one
 //! viewer who may talk through a camera; one export with its exact range. It

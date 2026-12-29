@@ -634,6 +634,28 @@ pub struct PublishDirectiveBatch {
     /// delivered by an earlier pull. Absence on a later pull is cancellation.
     #[serde(default)]
     pub active_session_ids: Vec<String>,
+    /// The browsers' signed requests to watch, handed over with the sessions
+    /// they opened. The node starts a view only on one of these; the
+    /// directives alone start nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<WatchRequest>,
+}
+
+/// The one method a [`WatchRequest`] may carry.
+pub const WATCH_METHOD: &str = "media.watch";
+
+/// A browser's request to watch, exactly as it sent it: sealed for the node
+/// and signed by the browser's own device key, so the control plane can
+/// neither read nor write one. The node opens and checks it like every other
+/// relayed request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchRequest {
+    pub request_id: String,
+    pub method: String,
+    pub params: serde_json::Value,
+    /// The session this request opened or joined: it allows no other.
+    pub session_id: String,
 }
 
 /// Bound on one pull's answer, so a node's work per pull is bounded by the
@@ -649,6 +671,7 @@ impl PublishDirectiveBatch {
         require_directive_version(self.protocol_version)?;
         if self.directives.len() > MAX_DIRECTIVES_PER_BATCH
             || self.active_session_ids.len() > MAX_DIRECTIVES_PER_BATCH
+            || self.requests.len() > MAX_DIRECTIVES_PER_BATCH
         {
             return Err(MediaGrantError::new(
                 GrantDenialReason::MalformedGrant,
@@ -660,6 +683,16 @@ impl PublishDirectiveBatch {
         }
         for session_id in &self.active_session_ids {
             require_identifier(session_id)?;
+        }
+        for request in &self.requests {
+            require_identifier(&request.request_id)?;
+            require_identifier(&request.session_id)?;
+            if request.method != WATCH_METHOD {
+                return Err(MediaGrantError::new(
+                    GrantDenialReason::MalformedGrant,
+                    "a batch carries only requests to watch",
+                ));
+            }
         }
         for (index, session_id) in self.active_session_ids.iter().enumerate() {
             if self

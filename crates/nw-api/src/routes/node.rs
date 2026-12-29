@@ -407,6 +407,7 @@ pub async fn publish_directives(
         protocol_version: PUBLISH_DIRECTIVE_PROTOCOL_VERSION,
         directives,
         active_session_ids,
+        requests: Vec::new(),
     };
     batch
         .validate()

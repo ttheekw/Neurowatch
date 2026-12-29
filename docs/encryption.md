@@ -402,16 +402,19 @@ nothing.
   password entered again.
 - **Live view, combined streams, playback, Talk and clip exports start only when
   an approved browser or phone asks.** NeuroWatch Cloud arranges the connection,
-  but the recorder starts nothing on its word alone. It waits up to 60 seconds
-  (8 seconds for Talk) for a request signed by a device on its own list and
-  encrypted for it, that names exactly what to start: the viewing session, its
-  camera, and whether it is live or recorded (`media.watch`, any role); the one
-  viewer who may talk through a camera (`media.talk`, owner or admin); or one
-  clip with its camera and exact times (`media.export`, owner or admin). A
-  permission is kept in memory only, for at most 65 minutes. What this does not
-  cover: while an approved browser is watching, whoever controls NeuroWatch
-  Cloud could watch that same video, move that playback to another time on the
-  same camera, or replace the sound during a Talk.
+  but the recorder starts nothing on its word alone. It needs a request signed
+  by a device on its own list and encrypted for it, that names exactly what to
+  start: a view of one camera, live or recorded (`media.watch`, any role); the
+  one viewer who may talk through a camera (`media.talk`, owner or admin); or
+  one clip with its camera and exact times (`media.export`, owner or admin). The
+  request to watch travels inside the message that starts the view. The recorder
+  accepts it once, within a few minutes of its making, for one viewing session,
+  which NeuroWatch Cloud names. Permissions are kept in memory only, for at most
+  65 minutes. What this does not cover: once an approved browser has asked to
+  watch, and until that permission ends (also after the browser has stopped),
+  whoever controls NeuroWatch Cloud could watch that same camera live, or, for a
+  playback, its recordings at any time; and during a Talk they could replace the
+  sound.
 - **Live video, playback and Talk** in the web portal use WebRTC through
   NeuroWatch Cloud's media server. Each leg (recorder to media server, media
   server to browser) is encrypted, as WebRTC always is, but the video is not
