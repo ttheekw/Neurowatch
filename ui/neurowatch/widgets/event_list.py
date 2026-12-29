@@ -548,7 +548,8 @@ def kind_color(kind: str) -> QColor:
     return QColor(EVENT_COLORS.get(kind, "#64748b"))
 
 
-DETECTION_TAG = "Detection"
+#: On events a plugin marked as detections: recorded and listed, and no alert is sent.
+DETECTION_TAG = "No alert"
 
 
 def _tag_font(base: QFont) -> QFont:
@@ -559,7 +560,7 @@ def _tag_font(base: QFont) -> QFont:
 
 
 def detection_tag_width(base: QFont) -> int:
-    """Width of the "Detection" tag drawn after an event's kind."""
+    """Width of the "No alert" tag drawn after an event's kind."""
     return QFontMetrics(_tag_font(base)).horizontalAdvance(DETECTION_TAG) + 10
 
 

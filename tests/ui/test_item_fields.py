@@ -1,5 +1,5 @@
 """Extra per-area (``nw:zones``) and per-class (``nw:classes``) settings fields,
-and the Detection tag on events a plugin marked as detections."""
+and the "No alert" tag on events a plugin marked as detections."""
 
 from __future__ import annotations
 
@@ -262,8 +262,9 @@ def _row_image(qtbot, detection: bool) -> QImage:
 def test_a_detection_row_carries_a_tag(qtbot) -> None:
     from PySide6.QtGui import QFont
 
-    from neurowatch.widgets.event_list import detection_tag_width
+    from neurowatch.widgets.event_list import DETECTION_TAG, detection_tag_width
 
+    assert DETECTION_TAG == "No alert"
     assert detection_tag_width(QFont()) > 20
     assert _row_image(qtbot, True) != _row_image(qtbot, False)
 

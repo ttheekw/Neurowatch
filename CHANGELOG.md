@@ -59,6 +59,9 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 - **Edit Camera: the Detection tab is now called Plugins & Events,** with the boxes
   **Plugins** and **Camera's own events**. The fields of the Camera tab line up, and
   the empty gaps between them are gone.
+- **Events: the Detection tag now says No alert,** because that is what it means: the
+  event is recorded and listed, and no alert is sent for it. Choose what sends alerts in
+  the plugin's settings for the camera (**Alerts for**).
 - **Search recordings for motion shows its picture in colour,** and sharper, so it is
   easier to see where to draw the area. The search is unchanged.
 - **Playback lists more cameras:** the start and end times sit beside their labels, and
