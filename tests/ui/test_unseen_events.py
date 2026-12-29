@@ -6,7 +6,7 @@ from __future__ import annotations
 import time
 
 import pytest
-from tests.ui.test_alarm_view_window import make_win  # noqa: F401  (the main window's fixture)
+from test_alarm_view_window import make_win  # noqa: F401  (the main window's fixture)
 
 from neurowatch.models.events import Event
 from neurowatch.models.unseen_events import SAVE_EVERY_MS, UnseenEvents
