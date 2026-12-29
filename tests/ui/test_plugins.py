@@ -23,6 +23,7 @@ from neurowatch.models.plugins import (
     connection_notices,
     form_fields,
     parse_status,
+    rate_text,
     server_id_problem,
     server_text,
 )
@@ -2033,3 +2034,13 @@ def test_the_main_windows_background_never_shows_on_the_page(qtbot) -> None:
         assert "#12121c" not in colours, view.camera_tabs.tabText(index)
     view.stop()
     view.setParent(None)  # qtbot closes both
+
+
+def test_a_slow_model_is_not_shown_as_0_pictures_a_second() -> None:
+    assert [rate_text(fps) for fps in (0, 0.23, 0.5, 0.9, 5.2)] == [
+        "0 pictures a second",
+        "1 picture every 4 seconds",
+        "1 picture every 2 seconds",
+        "1 picture a second",
+        "5 pictures a second",
+    ]

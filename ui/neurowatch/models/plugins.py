@@ -619,6 +619,15 @@ def binding_note(status: BindingStatus | None) -> str:
     return note
 
 
+def rate_text(fps: float) -> str:
+    """How fast a plugin analyses. A large model takes seconds for one picture:
+    "0 pictures a second" read as if it did nothing."""
+    if 0 < fps < 0.75:
+        return f"1 picture every {max(2, round(1 / fps))} seconds"
+    count = round(fps)
+    return f"{count} picture{'' if count == 1 else 's'} a second"
+
+
 def binding_text(
     binding: PluginBinding,
     status: BindingStatus | None,
@@ -642,7 +651,7 @@ def binding_text(
         return (status.detail or "The camera's video is not reaching the plugin", "warning")
     plugin = status.plugin_state
     if plugin == "running":
-        text = f"Running · {status.fps:.0f} pictures a second"
+        text = f"Running · {rate_text(status.fps)}"
         lines = binding_decoding(status, "") if decoding else None
         if lines is not None and (status.decoder or lines.shared):
             text += f" · {lines.decoded_by}"
