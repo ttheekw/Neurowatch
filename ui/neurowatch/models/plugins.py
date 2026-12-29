@@ -614,9 +614,22 @@ def binding_note(status: BindingStatus | None) -> str:
     if status is None or status.state != "active" or status.plugin_state != "running":
         return ""
     note = status.plugin_detail.strip()
+    slow = ""
+    if note.startswith(_SLOW):
+        slow, _, note = note.partition("; ")
     if note.startswith("on the CPU: "):
         note = f"Decoding {note}"
-    return note
+    return "; ".join(part for part in (slow, note) if part)
+
+
+#: How a plugin's note begins while a camera is analysed less often than its
+#: settings ask at least ("Warn below", ``min_fps``).
+_SLOW = "Slow: "
+
+
+def is_slow(status: BindingStatus | None) -> bool:
+    """The plugin runs, but analyses this camera less often than asked."""
+    return binding_note(status).startswith(_SLOW)
 
 
 def rate_text(fps: float) -> str:
@@ -651,7 +664,8 @@ def binding_text(
         return (status.detail or "The camera's video is not reaching the plugin", "warning")
     plugin = status.plugin_state
     if plugin == "running":
-        text = f"Running · {rate_text(status.fps)}"
+        slow = is_slow(status)
+        text = f"{'Slow' if slow else 'Running'} · {rate_text(status.fps)}"
         lines = binding_decoding(status, "") if decoding else None
         if lines is not None and (status.decoder or lines.shared):
             text += f" · {lines.decoded_by}"
@@ -661,7 +675,7 @@ def binding_text(
                 text += f" · detection on {lines.detection}"
         if status.dropped:
             text += f" · {status.dropped} frames dropped"
-        return (text, "success")
+        return (text, "warning" if slow else "success")
     if plugin == "settling":
         # Outside the camera's times the plugin says until when.
         until = status.plugin_detail.startswith("Paused until ")

@@ -15,10 +15,12 @@ from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QCheckBox, QLabel, QPushButton, QWidget
 
 from neurowatch.models.plugins import (
+    BindingStatus,
     PluginBinding,
     PluginsConfig,
     PluginServer,
     address_problem,
+    binding_note,
     binding_text,
     connection_notices,
     form_fields,
@@ -2044,3 +2046,22 @@ def test_a_slow_model_is_not_shown_as_0_pictures_a_second() -> None:
         "1 picture a second",
         "5 pictures a second",
     ]
+
+
+def test_a_camera_analysed_less_often_than_asked_is_a_warning() -> None:
+    slow = "Slow: 0.3 pictures a second, below the minimum of 1 set for this camera. Help."
+
+    def shown(detail: str) -> tuple[str, str, str]:
+        status = BindingStatus(
+            state="active", plugin_state="running", plugin_detail=detail, fps=0.25
+        )
+        binding = PluginBinding(server="nw.detect", camera_id="cam-1")
+        return (*binding_text(binding, status, True), binding_note(status))
+
+    assert shown(slow) == ("Slow · 1 picture every 4 seconds", "warning", slow)
+    assert shown(f"{slow}; on the CPU: no driver")[2] == f"{slow}; Decoding on the CPU: no driver"
+    assert shown("on the CPU: no driver") == (
+        "Running · 1 picture every 4 seconds",
+        "success",
+        "Decoding on the CPU: no driver",
+    )

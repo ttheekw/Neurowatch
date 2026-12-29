@@ -12,6 +12,9 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   schedule. Outside those times the camera shows "Paused until 22:00".
 - **A plugin with a large model says how slow it is**: "1 picture every 4 seconds"
   instead of "0 pictures a second".
+- **A warning when a plugin can't keep up**: set the fewest pictures a second a
+  camera must be analysed at (Motion and Detect, "Warn below"). Under it the
+  Plugins page shows the camera as Slow, with why.
 - **Watching on the web needs a paired browser.** Your recorder now starts live view,
   SMARTV, playback, Talk and clip exports only when a browser or phone paired with it
   asks, with a signed request NeuroWatch Cloud can pass on but not make. Your account
