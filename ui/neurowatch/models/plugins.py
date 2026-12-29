@@ -947,7 +947,7 @@ class FormField:
     """One setting of a plugin's configuration, as its JSON Schema describes it."""
 
     key: str
-    kind: str  # "int", "float", "bool", "choice", "text", "zones", "lanes", "classes"
+    kind: str  # "int", "float", "bool", "choice", "text", "zones", "lanes", "classes", "week"
     title: str
     default: Any = None
     minimum: float | None = None
@@ -1014,6 +1014,8 @@ def form_fields(schema: object) -> list[FormField]:
             shown = "lines"
         elif prop.get("x-nw-widget") == "nw:areas":
             shown = "areas"
+        elif prop.get("x-nw-widget") == "nw:week":
+            shown = "week"
         elif prop.get("x-nw-widget") == "nw:classes" and isinstance(
             _dict_at(prop, "items", "properties", "id").get("enum"), list
         ):

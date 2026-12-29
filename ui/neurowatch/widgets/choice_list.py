@@ -286,8 +286,10 @@ class FieldGrid(QWidget):
     def relayout(self) -> None:
         columns = self.columns_for(self.width() if self.width() > 1 else 10_000)
         self._columns = columns
-        while self._grid.count():
-            self._grid.takeAt(0)
+        for cell in self._cells:
+            # Not takeAt(): its item would live on and stay the one Qt tells about
+            # a new height, so a cell that grows later would be squashed.
+            self._grid.removeWidget(cell)
         row = column = 0
         for cell in self._cells:
             if cell.isHidden():

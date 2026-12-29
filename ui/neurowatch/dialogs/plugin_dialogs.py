@@ -76,6 +76,7 @@ from neurowatch.widgets.choice_list import ChoiceList, FieldGrid, setting_block,
 from neurowatch.widgets.extra_fields import connect_changed, get_value, make_input, set_value
 from neurowatch.widgets.form_parts import Fold, Segmented, chevron_icon, settings_card
 from neurowatch.widgets.shape_editor import ShapeEditor
+from neurowatch.widgets.week_schedule import WeekSchedule
 from neurowatch.widgets.wheel_guard import guard_wheel
 from neurowatch.widgets.window_chrome import install_dialog_chrome, resize_window
 from neurowatch.widgets.zone_editor import ZoneEditor
@@ -1034,7 +1035,7 @@ class _ClassesPicker(QWidget):
 
 def _value_of(widget: QWidget) -> Any:
     """What an input of the settings form holds."""
-    if isinstance(widget, (_ClassesPicker, _ManyChoices)):
+    if isinstance(widget, (_ClassesPicker, _ManyChoices, WeekSchedule)):
         return widget.values()
     if isinstance(widget, QCheckBox):
         return widget.isChecked()
@@ -1054,7 +1055,7 @@ def _default_of(item: FormField) -> Any:
 
 def _on_edit(widget: QWidget, slot: Callable[[], None]) -> None:
     """Call ``slot`` when the user changes an input of the settings form."""
-    if isinstance(widget, (_ClassesPicker, _ManyChoices)):
+    if isinstance(widget, (_ClassesPicker, _ManyChoices, WeekSchedule)):
         widget.changed.connect(slot)
     elif isinstance(widget, QCheckBox):
         widget.toggled.connect(lambda _on: slot())
@@ -1285,7 +1286,7 @@ class BindingEditor(QWidget):
             fold = Fold(title, about=titles_text([item.title for item in items]))
             grid = FieldGrid(cell_width=360, max_columns=2)
             for item in items:
-                grid.add(self._block(item, config))
+                grid.add(self._block(item, config), wide=item.kind == "week")
             fold.body.addWidget(grid)
             fold.setMaximumWidth(SETTINGS_WIDTH if zones_field is None else 16_777_215)
             self._folds.append((fold, [(f, _default_of(f)) for f in items]))
@@ -1339,7 +1340,7 @@ class BindingEditor(QWidget):
             widget = self._input(item, value)
         if isinstance(widget, _ClassesPicker):
             widget.changed.connect(self._suggest_kinds)
-        elif item.description:
+        elif item.description and item.kind != "week":
             widget.setToolTip(item.description)
         self._inputs[item.key] = widget
         if isinstance(widget, QSpinBox):
@@ -1404,6 +1405,8 @@ class BindingEditor(QWidget):
             return box
         if item.kind == "many":
             return _ManyChoices(item, value)
+        if item.kind == "week":
+            return WeekSchedule(value)
         if item.kind == "classes":
             return _ClassesPicker(item, value)
         if item.kind == "choice":
@@ -1467,6 +1470,12 @@ class BindingEditor(QWidget):
 
     def problem(self) -> str | None:
         """Why these settings cannot be saved (shown where the problem is)."""
+        for key, widget in self._inputs.items():
+            if isinstance(widget, WeekSchedule) and (week := widget.problem()) is not None:
+                for fold, items in self._folds:
+                    if any(item.key == key for item, _start in items):
+                        fold.set_open(True)
+                return week
         if self._shapes is not None:
             shapes_problem = self._shapes.problem()
             if shapes_problem is not None:
