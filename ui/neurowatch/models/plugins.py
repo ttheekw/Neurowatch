@@ -654,7 +654,9 @@ def binding_text(
             text += f" · {status.dropped} frames dropped"
         return (text, "success")
     if plugin == "settling":
-        return ("Paused while the camera moves", "info")
+        # Outside the camera's times the plugin says until when.
+        until = status.plugin_detail.startswith("Paused until ")
+        return (status.plugin_detail if until else "Paused while the camera moves", "info")
     if plugin == "error":
         return (status.plugin_detail or "The plugin reports a problem", "error")
     return ("Waiting for video…", "info")

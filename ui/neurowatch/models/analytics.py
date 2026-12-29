@@ -218,7 +218,7 @@ def marker_text(plugins: list[CameraPlugin]) -> str | None:
         return None
     words = {
         "running": "running",
-        "settling": "paused while the camera moves",
+        "settling": "paused",
         "waiting": "waiting for video",
         "starting": "starting",
         "error": "has a problem",

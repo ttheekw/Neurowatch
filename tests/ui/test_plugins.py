@@ -169,6 +169,10 @@ def test_status_reads_as_plain_text() -> None:
     )
     assert binding_text(binding, views["c2"], True) == ("Refused: No capacity", "error")
     assert binding_text(binding, views["c3"], True)[0] == "Paused while the camera moves"
+    paused = dataclasses.replace(views["c3"], plugin_detail="Paused until Monday 22:00")
+    assert binding_text(binding, paused, True) == ("Paused until Monday 22:00", "info")
+    noted = dataclasses.replace(views["c3"], plugin_detail="on the CPU: no graphics card")
+    assert binding_text(binding, noted, True)[0] == "Paused while the camera moves"
     assert binding_text(binding, None, False)[0] == "Waiting for the plugin"
     assert binding_text(PluginBinding("motion", "c1", enabled=False), None, True)[0] == "Off"
 
@@ -627,6 +631,8 @@ def test_drawings_and_markers_reach_the_tiles(qtbot) -> None:
     assert marker_text(cameras["c1"]) == "Analysed by Motion detection (running)"
     assert marker_text(cameras["c2"]) == "Analysed by Motion detection (not connected)"
     assert marker_text([]) is None
+    paused = dataclasses.replace(cameras["c1"][0], state="settling")
+    assert marker_text([paused]) == "Analysed by Motion detection (paused)"
 
     drawings = parse_overlays(
         {

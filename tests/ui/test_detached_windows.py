@@ -834,6 +834,22 @@ def test_only_a_plugin_that_will_draw_and_is_starting_is_waited_for(win, monkeyp
     assert window._wall._awaited_ids == set(), "its drawings are off on this tile"
 
 
+def test_a_tile_does_not_wait_for_a_plugin_outside_its_times(win, monkeypatch) -> None:
+    """A plugin paused by its camera's schedule draws nothing for hours: its
+    tile plays at once instead of holding its video back."""
+    import dataclasses
+
+    window = win
+    window._cameras = [CameraConfig(id="door", name="Door", url="rtsp://x")]
+    window._refresh_all()
+    _no_worker_saves(window, monkeypatch)
+    paused = dataclasses.replace(_counting(), state="settling")
+    window._on_analytics_cameras({"door": [paused]})
+    assert window._wall._awaited_ids == set()
+    window._on_analytics_cameras({"door": [dataclasses.replace(paused, state="waiting")]})
+    assert window._wall._awaited_ids == {"door"}
+
+
 def test_a_tile_has_its_buttons_in_its_menu_too(win, monkeypatch) -> None:
     window = win
     window._cameras = [CameraConfig(id="door", name="Door", url="rtsp://x")]

@@ -7,6 +7,9 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## 0.3.0 (unreleased)
 
+- **A plugin can run only at chosen times.** Motion 0.5.0 and Detect 0.4.0 have **When
+  it runs** in each camera's plugin settings. Outside those times the camera shows
+  "Paused until 22:00".
 - **Watching on the web needs a paired browser.** Your recorder now starts live view,
   SMARTV, playback, Talk and clip exports only when a browser or phone paired with it
   asks, with a signed request NeuroWatch Cloud can pass on but not make. Your account
