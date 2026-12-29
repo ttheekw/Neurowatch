@@ -14,6 +14,12 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   **Settings → Cloud → Create pairing code**, or `neurowatch cloud pair` on a recorder
   without a screen. The video itself is encrypted on the way but not end to end
   ([docs/encryption.md](docs/encryption.md)).
+- **Camera tile pictures and diagnostics on the web are encrypted for your browser.**
+  The recorder no longer uploads them: a paired browser asks, and NeuroWatch Cloud
+  passes on what it cannot open. The cloud gets a short health summary instead.
+- **An owner approves the Cloud Backup key and hosted plugins** in a paired browser.
+  The recorder encrypts backups only to that key, and gives a plugin NeuroWatch hosts
+  only the cameras you approved. NeuroWatch Cloud alone can change neither.
 - **Windows: NeuroWatch tells you when disk defragmentation can disturb recording.**
   While Windows' **Optimize Drives** defragments a recording drive's hard disk,
   Events shows a **Recording problem** that explains why recording can stall and

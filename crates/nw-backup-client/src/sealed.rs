@@ -11,7 +11,8 @@
 //! # The key, and failing closed
 //!
 //! The only key sealed to is a [`CustomerSealKey`], taken from the ticket
-//! ([`TicketKeys`] with [`SealKeyPolicy::portal_ticket`]). The ingest checks
+//! ([`TicketKeys`] with [`Config::seal_keys`](crate::Config): on a recorder,
+//! only the key an owner approved). The ingest checks
 //! every object's start against the key in the ticket the track was opened
 //! with, and keeps that key until the track opens again. So:
 //!
@@ -71,6 +72,9 @@ use crate::{
 
 /// A camera's problem while its ticket has no usable key for it.
 pub const NO_KEY: &str = "No valid Cloud Backup key for this camera: set it up in the portal";
+/// The ticket names a key no owner approved on this recorder.
+pub const NOT_APPROVED: &str =
+    "Waiting for an owner to approve the backup key for this recorder: Cloud Backup in NeuroWatch Cloud";
 /// Why nothing is backed up while the backup server does not take sealed
 /// tracks (it does not speak protocol 2).
 pub const NEEDS_UPDATE: &str = "The backup server needs an update.";
@@ -163,13 +167,21 @@ pub(crate) fn usable_prefix(prefix: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"/._-~".contains(&b))
 }
 
-/// The key a ticket names for a camera, as this recorder accepts it.
-pub(crate) fn key_in(ticket: &Ticket, camera_id: &str) -> Result<CustomerSealKey, SealKeyError> {
-    TicketKeys {
-        ticket,
-        policy: SealKeyPolicy::portal_ticket(),
+/// The key a ticket names for a camera, if this recorder accepts it.
+pub(crate) fn key_in(
+    ticket: &Ticket,
+    camera_id: &str,
+    policy: SealKeyPolicy,
+) -> Result<CustomerSealKey, SealKeyError> {
+    TicketKeys { ticket, policy }.key_for(camera_id)
+}
+
+/// Why a camera's ticket gives no key to seal to, in plain words.
+pub(crate) fn why_no_key(error: &SealKeyError) -> &'static str {
+    match error {
+        SealKeyError::NotApproved => NOT_APPROVED,
+        _ => NO_KEY,
     }
-    .key_for(camera_id)
 }
 
 fn key_changed(old: &CustomerSealKey, new: &CustomerSealKey) -> String {
@@ -242,9 +254,12 @@ impl SealState {
         }
     }
 
-    /// [`NO_KEY`] while the newest ticket has no usable key.
+    /// [`NO_KEY`] or [`NOT_APPROVED`] while the newest ticket has no usable key.
     pub(crate) fn problem(&self) -> Option<&'static str> {
-        matches!(self.latest, Some(Err(_))).then_some(NO_KEY)
+        match &self.latest {
+            Some(Err(error)) => Some(why_no_key(error)),
+            _ => None,
+        }
     }
 
     pub(crate) fn notice(&self) -> Option<String> {
@@ -588,7 +603,7 @@ pub(crate) fn learn_keys(shared: &Shared, claims: &Ticket) {
     let tracks: Vec<Arc<TrackState>> = lock(&shared.tracks).values().cloned().collect();
     for track in tracks {
         if let Some(seal) = &track.seal {
-            lock(seal).set_latest(key_in(claims, &track.camera_id));
+            lock(seal).set_latest(key_in(claims, &track.camera_id, shared.config.seal_keys));
         }
     }
 }
@@ -600,7 +615,8 @@ pub(crate) fn key_moved(track: &TrackState, renewed: &Ticket) -> bool {
     if track.kind != TrackKind::Sealed {
         return false;
     }
-    let Ok(new) = key_in(renewed, &track.camera_id) else {
+    // Any key: whether it is accepted is decided when the track opens again.
+    let Ok(new) = key_in(renewed, &track.camera_id, SealKeyPolicy::portal_ticket()) else {
         return false;
     };
     lock(&track.opened_key)

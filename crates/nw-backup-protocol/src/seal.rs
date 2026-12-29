@@ -127,11 +127,8 @@ impl OpenError {
 
 /// Where a customer key came from.
 ///
-/// More sources are planned: a key signed by one of the customer's own
-/// devices, taken from a verified entry of their device log. Such a key will
-/// be built only from a value that the log verifier alone can create, so it
-/// cannot be made from unchecked input, and [`SealKeyPolicy`] will say
-/// whether it is accepted.
+/// The ticket only says which key to use. Whether the recorder accepts it is
+/// [`SealKeyPolicy`]'s: an owner approves the key on the recorder itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum KeyProvenance {
@@ -147,27 +144,46 @@ pub enum KeyProvenance {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SealKeyPolicy {
-    accept_portal_ticket: bool,
+    accept: Accept,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Accept {
+    /// Whatever key a verified ticket names.
+    Ticket,
+    /// A ticket's key only when it is this one (`None`: no key yet).
+    Approved(Option<[u8; 32]>),
+    Nothing,
 }
 
 impl SealKeyPolicy {
-    /// Accepts a key carried by a camera grant in a verified portal ticket.
+    /// Accepts any key carried by a camera grant in a verified portal ticket:
+    /// for tests and development tools. A recorder uses
+    /// [`SealKeyPolicy::approved`].
     pub const fn portal_ticket() -> Self {
         Self {
-            accept_portal_ticket: true,
+            accept: Accept::Ticket,
+        }
+    }
+
+    /// Accepts a ticket's key only when it is `key`, the one an owner of the
+    /// recorder approved; `None`: none was, so nothing is sealed.
+    pub const fn approved(key: Option<[u8; 32]>) -> Self {
+        Self {
+            accept: Accept::Approved(key),
         }
     }
 
     /// Accepts no key from any source: nothing can be sealed under it.
     pub const fn refuse_all() -> Self {
         Self {
-            accept_portal_ticket: false,
+            accept: Accept::Nothing,
         }
     }
 
-    /// Whether a key carried by a portal ticket is accepted.
+    /// Whether a key can come from a portal ticket at all.
     pub const fn accepts_portal_ticket(&self) -> bool {
-        self.accept_portal_ticket
+        !matches!(self.accept, Accept::Nothing)
     }
 }
 
@@ -183,6 +199,8 @@ pub enum SealKeyError {
     LowOrder,
     #[error("the backup key was not accepted: {0}")]
     NotAccepted(&'static str),
+    #[error("no owner of this recorder approved the backup key")]
+    NotApproved,
 }
 
 /// The customer's X25519 public key, checked, with where it came from. The
@@ -215,8 +233,12 @@ impl CustomerSealKey {
         if text.is_empty() {
             return Err(SealKeyError::Missing);
         }
+        let public = checked_public_key(text)?;
+        if matches!(policy.accept, Accept::Approved(approved) if approved != Some(public)) {
+            return Err(SealKeyError::NotApproved);
+        }
         Ok(Self {
-            public: checked_public_key(text)?,
+            public,
             provenance: KeyProvenance::PortalTicket {
                 ticket_id: ticket.id.clone(),
             },
@@ -259,7 +281,8 @@ impl KeySource for TicketKeys<'_> {
     }
 }
 
-fn checked_public_key(text: &str) -> Result<[u8; 32], SealKeyError> {
+/// A backup key as tickets write it (hex), checked.
+pub fn checked_public_key(text: &str) -> Result<[u8; 32], SealKeyError> {
     if !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(SealKeyError::Malformed);
     }

@@ -36,8 +36,8 @@ use super::pairing::{
     MAX_PAIRING_FAILURES, PAIRING_CODE_CHARS, PAIRING_CODE_LIFETIME, PAIR_URL,
 };
 use super::roles::{
-    all_mapped_methods, allowed_for_actor, min_role_for_method, ADMIN_METHODS, PAIR_METHOD,
-    RECOVERY_METHODS, VIEWER_METHODS,
+    all_mapped_methods, allowed_for_actor, min_role_for_method, ADMIN_METHODS, OWNER_METHODS,
+    PAIR_METHOD, RECOVERY_METHODS, VIEWER_METHODS,
 };
 use super::sealing_key::{
     startup_key, SealingKey, SealingKeyError, SealingKeyStatement, SealingKeys,
@@ -3299,8 +3299,9 @@ fn the_role_map_has_no_duplicates() {
     let all: Vec<&str> = all_mapped_methods().collect();
     let unique: BTreeSet<&str> = all.iter().copied().collect();
     assert_eq!(all.len(), unique.len());
-    assert_eq!(VIEWER_METHODS.len(), 17);
-    assert_eq!(ADMIN_METHODS.len(), 69);
+    assert_eq!(VIEWER_METHODS.len(), 19);
+    assert_eq!(ADMIN_METHODS.len(), 73);
+    assert_eq!(OWNER_METHODS.len(), 2);
     assert!(!unique.contains(PAIR_METHOD));
     for method in RECOVERY_METHODS {
         assert_eq!(min_role_for_method(method), Some(DeviceRole::Viewer));
@@ -3333,6 +3334,12 @@ fn methods_need_their_role() {
         assert!(!allowed_for_actor(&viewer, method), "{method}");
         assert!(allowed_for_actor(&admin, method), "{method}");
         assert!(allowed_for_actor(&owner, method), "{method}");
+    }
+    for method in OWNER_METHODS {
+        assert!(!allowed_for_actor(&viewer, method), "{method}");
+        assert!(!allowed_for_actor(&admin, method), "{method}");
+        assert!(allowed_for_actor(&owner, method), "{method}");
+        assert!(!allowed_for_actor(&recovery, method), "{method}");
     }
     for method in crate::cloud::mcp_policy::ASSISTANT_METHODS {
         assert!(min_role_for_method(method).is_some(), "{method}");
@@ -3428,7 +3435,7 @@ fn every_relayed_method_has_a_role_and_every_role_entry_is_relayed() {
         .map(str::to_owned)
         .collect();
     assert_eq!(relayed, mapped);
-    assert_eq!(relayed.len(), 84);
+    assert_eq!(relayed.len(), 92);
 }
 
 // The parameters and results of the `devices.*` methods.

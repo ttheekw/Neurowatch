@@ -1,9 +1,9 @@
 //! Hosted plugin services on the recorder. Every [`CHECK_INTERVAL`] the portal
 //! says which services this recorder should use (`link::services`); each
 //! plugin service becomes a **managed** plugin server. Its address and key
-//! come from the portal's reply, so it needs no local approval (the
-//! permissions the catalog lists for it count as approved), and nobody edits
-//! it here. A service no longer offered is removed, or switched off if
+//! come from the portal's reply, but only what a paired owner approved is
+//! used (`approvals`: the server's key, its permissions and its cameras); the
+//! rest is reported as waiting. Nobody edits it here. A service no longer offered is removed, or switched off if
 //! cameras are bound to it, so their settings are there if it returns.
 //!
 //! The portal also names the cameras each plugin is for, and those are bound
@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use tokio::sync::{watch, RwLock};
 
+use super::approvals::Approvals;
 use super::link::services::{ServiceEntry, ServiceProblem, ServicesReply, BACKUP_SERVICE};
 use super::link::{CloudError, CloudNode};
 use crate::app_state::AppState;
@@ -68,7 +69,7 @@ pub fn backoff(failures: u32) -> Duration {
 }
 
 /// The catalog's name for a hosted plugin, if it is one fit to show.
-fn label(entry: &ServiceEntry) -> Option<String> {
+pub(super) fn label(entry: &ServiceEntry) -> Option<String> {
     let label = entry.label.as_deref()?.trim();
     (!label.is_empty() && !label.chars().any(char::is_control))
         .then(|| label.chars().take(MAX_LABEL).collect())
@@ -102,7 +103,7 @@ fn unusable(entry: &ServiceEntry) -> Option<&'static str> {
 
 /// What this entry's plugin is approved for: the hosted baseline and what
 /// the catalog lists (known permissions only), in a fixed order.
-fn approved_permissions(entry: &ServiceEntry) -> Vec<String> {
+pub(super) fn approved_permissions(entry: &ServiceEntry) -> Vec<String> {
     let mut permissions: Vec<String> = HOSTED_PERMISSIONS.map(str::to_owned).to_vec();
     for permission in &entry.permissions {
         if KNOWN_PERMISSIONS.contains(&permission.as_str()) && !permissions.contains(permission) {
@@ -509,9 +510,11 @@ enum Check {
 pub(crate) async fn run_loop(
     node: CloudNode,
     state: Arc<RwLock<AppState>>,
+    approvals: Arc<Approvals>,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut failures = 0u32;
+    let mut approved = approvals.changes();
     loop {
         let identity = node.link_identity();
         let mut pause = CHECK_INTERVAL;
@@ -520,7 +523,7 @@ pub(crate) async fn run_loop(
             None => {
                 node.forget_services();
                 failures = 0;
-                apply(&state, Check::Removed, None).await;
+                apply(&state, &approvals, Check::Removed, None).await;
             }
             Some((tenant, _, _)) => {
                 let check = match node.hosted_services_checked().await {
@@ -544,21 +547,22 @@ pub(crate) async fn run_loop(
                         pause = REMOVED_RECHECK;
                     }
                 }
-                apply(&state, check, Some(tenant)).await;
+                apply(&state, &approvals, check, Some(tenant)).await;
             }
         }
-        if !wait(&node, &identity, pause, &mut stop).await {
+        if !wait(&node, &identity, pause, &mut approved, &mut stop).await {
             break;
         }
     }
 }
 
 /// Sleep for `pause`, but not past a change of the link (unlinked, linked
-/// again). `false` when asked to stop.
+/// again) or of what is approved. `false` when asked to stop.
 async fn wait(
     node: &CloudNode,
     identity: &Option<(String, String, u64)>,
     pause: Duration,
+    approved: &mut watch::Receiver<u64>,
     stop: &mut watch::Receiver<bool>,
 ) -> bool {
     let deadline = tokio::time::Instant::now() + pause;
@@ -566,6 +570,7 @@ async fn wait(
         let step = WATCH_TICK.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
         tokio::select! {
             _ = tokio::time::sleep(step) => {}
+            _ = approved.changed() => return true,
             changed = stop.changed() => {
                 if changed.is_err() || *stop.borrow() {
                     return false;
@@ -582,14 +587,28 @@ async fn wait(
     }
 }
 
-async fn apply(state: &RwLock<AppState>, check: Check, tenant: Option<&str>) {
-    let (entries, problems, phase) = match check {
-        Check::Reply(reply) => (
-            reply.entries,
-            hosted_problems(reply.problems),
-            HostedPhase::Ready,
-        ),
-        Check::Removed => (Vec::new(), Vec::new(), HostedPhase::Removed),
+async fn apply(
+    state: &RwLock<AppState>,
+    approvals: &Approvals,
+    check: Check,
+    tenant: Option<&str>,
+) {
+    let (entries, problems, waiting, phase) = match check {
+        Check::Reply(reply) => {
+            // Only what an owner approved goes any further: not even the
+            // ticket of anything else is kept.
+            let (entries, waiting) = approvals.review(reply.entries);
+            (
+                entries,
+                hosted_problems(reply.problems),
+                waiting,
+                HostedPhase::Ready,
+            )
+        }
+        Check::Removed => {
+            approvals.forget_offers();
+            (Vec::new(), Vec::new(), Vec::new(), HostedPhase::Removed)
+        }
         Check::Unreachable => {
             state
                 .read()
@@ -607,7 +626,7 @@ async fn apply(state: &RwLock<AppState>, check: Check, tenant: Option<&str>) {
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let (next, problems) = plan(
+    let (next, mut problems) = plan(
         &st.config.plugins,
         &entries,
         problems,
@@ -615,6 +634,12 @@ async fn apply(state: &RwLock<AppState>, check: Check, tenant: Option<&str>) {
         unix_now(),
         tenant,
     );
+    // Said after planning: a plugin named in a problem before it would keep
+    // running as it was.
+    problems.extend(waiting.into_iter().map(|(service, detail)| HostedProblem {
+        service: Some(service),
+        detail,
+    }));
     st.plugins.set_hosted(phase, problems);
     let Some(next) = next else {
         return;
@@ -1317,5 +1342,86 @@ mod tests {
         }];
         let (next, _) = plan(&config, &[], problem, &known(), NOW, None);
         assert_eq!(next, None);
+    }
+
+    /// The portal offers a plugin: it runs only once an owner approved its
+    /// server key, for the cameras they approved, and stops when the portal
+    /// names another server.
+    #[tokio::test]
+    async fn a_hosted_plugin_runs_only_as_an_owner_approved_it() {
+        let dir = std::env::temp_dir().join(format!("nw-hosted-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::config::AppConfig {
+            cameras: ["a", "b"]
+                .map(|id| {
+                    serde_json::from_value(serde_json::json!({
+                        "id": id, "name": id, "url": "rtsp://camera.example.com/main",
+                        "transport": "tcp", "notes": "",
+                    }))
+                    .unwrap()
+                })
+                .to_vec(),
+            ..Default::default()
+        };
+        let state = RwLock::new(AppState::with_database(
+            config,
+            dir.join("config.json"),
+            crate::pipeline::hwaccel::HwAccelKind::Software,
+            crate::db::connection::open_in_memory().unwrap(),
+        ));
+        let trust = || {
+            Some(super::super::approvals::Trust {
+                node_id: "node".into(),
+                list: Some("list".into()),
+            })
+        };
+        let approvals = Approvals::new(dir.clone(), Box::new(trust), None);
+        let offer = |key: &str| {
+            let mut entry = entry("count", "plugin.example.com");
+            entry.cameras = vec!["a".into(), "b".into()];
+            entry.public_key = Some(key.repeat(32));
+            Check::Reply(ServicesReply {
+                entries: vec![entry],
+                problems: Vec::new(),
+            })
+        };
+        let running = || async {
+            let st = state.read().await;
+            let bound: Vec<String> = st
+                .config
+                .plugins
+                .bindings
+                .iter()
+                .filter(|binding| binding.enabled)
+                .map(|binding| binding.camera_id.clone())
+                .collect();
+            let said: Vec<String> = st
+                .plugins
+                .hosted()
+                .problems
+                .into_iter()
+                .map(|problem| problem.detail)
+                .collect();
+            (bound, said)
+        };
+
+        apply(&state, &approvals, offer("ab"), Some("org")).await;
+        let waiting = super::super::approvals::WAITING.to_owned();
+        assert_eq!(running().await, (vec![], vec![waiting]));
+
+        let approval = serde_json::json!({"service": "count", "public_key": "ab".repeat(32),
+            "permissions": HOSTED_PERMISSIONS, "cameras": ["a"]});
+        let caller = crate::audit::Caller::portal();
+        approvals
+            .set_plugin(approval.as_object().unwrap(), &caller, "device")
+            .unwrap();
+        apply(&state, &approvals, offer("ab"), Some("org")).await;
+        let more = super::super::approvals::MORE_CAMERAS.to_owned();
+        assert_eq!(running().await, (vec!["a".to_owned()], vec![more]));
+
+        apply(&state, &approvals, offer("cd"), Some("org")).await;
+        let changed = super::super::approvals::CHANGED.to_owned();
+        assert_eq!(running().await, (vec![], vec![changed]));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -23,7 +23,6 @@ UNCOVERED = {
     "metadata_check_in",
     "inventory_snapshot",
     "recording_coverage",
-    "thumbnail_demand",
     "config_pull",
     "diagnostics_report",
     "export_pull",

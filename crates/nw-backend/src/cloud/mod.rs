@@ -1,6 +1,6 @@
 //! NeuroWatch Cloud: linking with an enrollment code, signed check-ins and
 //! the WebSocket control plane, browser live view and playback over LiveKit,
-//! portal clip export, thumbnails, diagnostics and (headless) portal-managed
+//! portal clip export, camera pictures, diagnostics and (headless) portal-managed
 //! settings. Local live view, recording and playback never depend on it.
 //!
 //! The runtime calls it at three points: [`Cloud::prepare`] before any camera
@@ -8,6 +8,7 @@
 //! the local services run and before the IPC server accepts connections, and
 //! [`RunningCloud::shutdown`] when the backend stops, before the cameras stop.
 
+pub mod approvals;
 pub mod backup;
 pub mod backup_events;
 pub mod backup_sound;
@@ -20,6 +21,7 @@ pub mod live_publish;
 pub mod mcp_policy;
 pub mod media_publish;
 pub mod permits;
+pub mod pictures;
 pub mod playback_publish;
 pub mod previews;
 pub mod recorder_checks;
@@ -366,6 +368,12 @@ fn launch(
     } else {
         nw_cloud_protocol::media_session::EndpointPolicy::PUBLIC
     };
+    // What a paired owner approved the cloud to use: the backup key and the
+    // hosted plugins.
+    let approvals = Arc::new(approvals::Approvals::of_node(
+        node.shared(),
+        Some(Arc::clone(&audit)),
+    ));
     // What paired browsers and phones allowed the cloud to start.
     let permits = Arc::new(permits::Permits::default());
     let publisher = {
@@ -484,63 +492,40 @@ fn launch(
     )
     .with_inventory(inventory)
     .with_coverage(coverage);
-    let preview_state = Arc::clone(&state);
-    // Thumbnails never start a decoder that keeps running: a camera a
-    // desktop view is already decoding gives its current frame; any other
-    // its recording's latest keyframe, its own JPEG snapshot (ONVIF), or
-    // one keyframe from its stream (see `thumbnails`).
+    // Pictures for a paired browser's tiles never start a decoder that keeps
+    // running: a camera a desktop view is already decoding gives its current
+    // frame; any other its recording's latest keyframe, its own JPEG snapshot
+    // (ONVIF), or one keyframe from its stream (see `thumbnails`).
+    let picture_state = Arc::clone(&state);
     let snapshots = Arc::new(thumbnails::Thumbnails::new(Arc::clone(&keyframes)));
-    let preview_source: link::PreviewSource = Arc::new(move |camera_ids| {
+    let pictures = Arc::new(pictures::CameraPictures::new(Arc::new(move |camera_id| {
         let hub = Arc::clone(&preview_hub);
-        let state = Arc::clone(&preview_state);
+        let state = Arc::clone(&picture_state);
         let snapshots = Arc::clone(&snapshots);
         Box::pin(async move {
-            let (states, decoding, cameras, streams) = {
+            let (states, decoded, camera, streams) = {
                 let st = state.read().await;
                 (
                     st.supervisor_states(),
-                    st.viewed_cameras(),
-                    st.config.cameras.clone(),
+                    st.viewed_cameras().contains(&camera_id),
+                    st.config
+                        .cameras
+                        .iter()
+                        .find(|camera| camera.id == camera_id)
+                        .cloned(),
                     (*st.streams).clone(),
                 )
             };
-            let mut jobs = tokio::task::JoinSet::new();
-            for camera_id in previews::streaming_only(camera_ids, &states) {
-                let hub = Arc::clone(&hub);
-                let snapshots = Arc::clone(&snapshots);
-                let camera = cameras
-                    .iter()
-                    .find(|camera| camera.id == camera_id)
-                    .cloned();
-                let decoded = decoding.contains(&camera_id);
-                let streams = streams.clone();
-                jobs.spawn(async move {
-                    let jpeg_b64 = if decoded {
-                        hub.capture(&camera_id, std::time::Duration::from_secs(4))
-                            .await
-                    } else {
-                        match camera {
-                            Some(camera) => snapshots.fetch(&camera, &streams).await,
-                            None => None,
-                        }
-                    };
-                    jpeg_b64.map(|jpeg_b64| link::ThumbnailImage {
-                        camera_id,
-                        jpeg_b64,
-                    })
-                });
+            let camera_id = previews::streaming_only(vec![camera_id], &states).pop()?;
+            if decoded {
+                hub.capture(&camera_id, std::time::Duration::from_secs(4))
+                    .await
+            } else {
+                snapshots.fetch(&camera?, &streams).await
             }
-            let mut images = Vec::new();
-            while let Some(result) = jobs.join_next().await {
-                if let Ok(Some(image)) = result {
-                    images.push(image);
-                }
-            }
-            images
         })
-    });
-    scheduler = scheduler.with_preview(preview_source);
-    // Live diagnostics for a watching portal page: the same figures as the
+    })));
+    // Live diagnostics for a paired manager's browser: the same figures as the
     // desktop Performance page, plus disk space. Desktop and headless alike.
     let diagnostics_state = Arc::clone(&state);
     let diagnostics_aggregator = Arc::clone(&aggregator);
@@ -604,7 +589,12 @@ fn launch(
             snapshot
         })
     });
-    scheduler = scheduler.with_diagnostics(diagnostics);
+    // The cloud itself is told a short summary of them only.
+    let whole = Arc::clone(&diagnostics);
+    scheduler = scheduler.with_diagnostics(Arc::new(move || {
+        let snapshot = whole();
+        Box::pin(async move { link::diagnostics_summary(&snapshot.await) })
+    }));
     // Clips the web portal asks for: cut here from the recordings (the
     // video copied), uploaded to the presigned URL the portal gives.
     let export_lookup = Arc::new(playback::handler::PlaybackHandler::new(Arc::clone(&state)));
@@ -669,7 +659,10 @@ fn launch(
                 Arc::clone(&state),
             )
             .with_served_cameras(node.served_cameras())
-            .with_permits(permits),
+            .with_permits(permits)
+            .with_approvals(Arc::clone(&approvals))
+            .with_pictures(pictures)
+            .with_diagnostics(diagnostics),
         );
         let portal = Arc::clone(&remote);
         let handler: link::RemoteConfigHandler = Arc::new(move |method, params, actor| {
@@ -690,6 +683,7 @@ fn launch(
     tokio::spawn(services::run_loop(
         node.shared(),
         Arc::clone(&state),
+        Arc::clone(&approvals),
         backup_stopped.clone(),
     ));
     // Email alerts: the events an email rule asks for, as kind, camera and time.
@@ -715,6 +709,7 @@ fn launch(
             state: Arc::clone(&state),
             outage_dir: backup::default_outage_dir(),
             status: Arc::clone(&backup_status),
+            approvals,
         },
         backup_stopped,
     ));

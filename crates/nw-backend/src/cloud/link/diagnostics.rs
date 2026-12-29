@@ -1,4 +1,6 @@
-//! Live diagnostics sent to NeuroWatch Cloud while a portal page watches.
+//! Live diagnostics for the web portal: the whole snapshot sealed to a paired
+//! manager's browser (`stats.diagnostics`), and a short readable summary for
+//! the cloud itself ([`diagnostics_summary`]).
 //!
 //! Only what the desktop Performance page shows leaves the node: resource
 //! use, the video decoder, per-camera stream health and disk space. Cameras
@@ -198,6 +200,39 @@ pub fn diagnostics_snapshot(
     })
 }
 
+/// The readable summary: all the cloud is told of a snapshot. The version,
+/// whether anything is under pressure, each camera's state and the drives'
+/// free space, for a health check by an assistant and to tell which recorder
+/// version a problem belongs to. Never processes, folders, hardware names,
+/// network use, streams or plugins.
+pub fn diagnostics_summary(snapshot: &Value) -> Value {
+    fn only(value: &Value, names: &[&str]) -> Value {
+        names
+            .iter()
+            .filter_map(|name| Some(((*name).to_owned(), value.get(name)?.clone())))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
+    let each = |list: &str, names: &[&str]| -> Vec<Value> {
+        snapshot[list]
+            .as_array()
+            .map(|rows| rows.iter().map(|row| only(row, names)).collect())
+            .unwrap_or_default()
+    };
+    json!({
+        "captured_at_utc": snapshot["captured_at_utc"],
+        "app_version": snapshot["app_version"],
+        "gpu": only(&snapshot["gpu"], &["status"]),
+        "video_acceleration": only(&snapshot["video_acceleration"], &["label", "hardware"]),
+        "bottleneck": only(&snapshot["bottleneck"], &["kind", "severity"]),
+        "cameras": each("cameras", &["camera_id", "state"]),
+        "drives": each(
+            "drives",
+            &["recording", "total_bytes", "available_bytes", "cleanup_stuck"],
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,6 +326,35 @@ mod tests {
         assert_eq!(cameras.len(), 1);
         assert_eq!(cameras[0]["camera_id"], "camera-1");
         assert_eq!(cameras[0]["decoder_drops"], 2);
+    }
+
+    /// What the cloud may read, name by name: a new field of the snapshot does
+    /// not reach it by itself.
+    #[test]
+    fn the_summary_names_everything_the_cloud_can_read() {
+        let ids = HashMap::from([("front door".to_owned(), "camera-1".to_owned())]);
+        let mut snapshot = diagnostics_snapshot(
+            perf(),
+            json!({"kind": "vaapi", "label": "VA-API", "hardware": true}),
+            &ids,
+            SystemInfo::default(),
+            &[drive("/srv/nvr", true)],
+        );
+        with_cleanup(&mut snapshot, 90, false);
+        snapshot["stream_connections"] = json!([{"camera_id": "camera-1"}]);
+        assert_eq!(
+            diagnostics_summary(&snapshot),
+            json!({
+                "captured_at_utc": "2026-10-02T10:00:00Z",
+                "app_version": env!("CARGO_PKG_VERSION"),
+                "gpu": {"status": "available"},
+                "video_acceleration": {"label": "VA-API", "hardware": true},
+                "bottleneck": {"kind": "none", "severity": "ok"},
+                "cameras": [{"camera_id": "camera-1", "state": "streaming"}],
+                "drives": [{"recording": true, "total_bytes": 500, "available_bytes": 200,
+                            "cleanup_stuck": false}],
+            })
+        );
     }
 
     #[test]

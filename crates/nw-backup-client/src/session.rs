@@ -6,7 +6,7 @@
 //! never sent to it unsealed instead.
 use crate::{
     lock, now_us,
-    sealed::{self, NEEDS_UPDATE, NO_KEY},
+    sealed::{self, NEEDS_UPDATE},
     transport::{self, Connected, Link},
     Assigner, Shared, TrackState,
 };
@@ -287,12 +287,12 @@ async fn connected_session(
             if track.kind == TrackKind::Sealed {
                 // Opened with the key the ticket names now; the ingest checks
                 // every object against it. No valid key: not opened at all.
-                match sealed::key_in(claims, &track.camera_id) {
+                match sealed::key_in(claims, &track.camera_id, shared.config.seal_keys) {
                     Ok(key) => *lock(&track.opened_key) = Some(key),
                     Err(error) => {
                         tracing::info!(camera = %track.camera_id, %error, "cloud backup: track not opened: no valid backup key");
                         *lock(&track.opened_key) = None;
-                        *lock(&track.refused) = Some((None, NO_KEY.into()));
+                        *lock(&track.refused) = Some((None, sealed::why_no_key(&error).into()));
                         retry_at.insert(number, Instant::now() + REFUSAL_RETRY);
                         continue;
                     }
@@ -758,7 +758,7 @@ mod tests {
     // Sessions against a scripted stand-in ingest (TLS over TCP, loopback)
     // ------------------------------------------------------------------
 
-    use crate::{tls_config, AssignFuture, Backup, Config, Status};
+    use crate::{tls_config, AssignFuture, Backup, Config, SealKeyPolicy, Status};
     use ed25519_dalek::SigningKey;
     use nw_backup_protocol::{
         frame::{self, flags, MediaUnit},
@@ -1040,6 +1040,7 @@ mod tests {
                 node_key: SigningKey::from_bytes(&[7; 32]),
                 recorder: "test".into(),
                 tls: tls_config(Some(ca)).unwrap(),
+                seal_keys: SealKeyPolicy::portal_ticket(),
                 outage_dir: None,
                 memory_bytes_per_track: 1 << 20,
                 disk_bytes_per_track: 0,

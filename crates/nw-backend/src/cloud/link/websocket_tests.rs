@@ -300,19 +300,19 @@ async fn heartbeat_detects_a_half_open_connection_and_clears_reachability() {
         let mut ws = accept_async(stream).await.unwrap();
         handshake(&mut ws, &public).await;
         let demand = read_request(&mut ws).await;
-        assert_eq!(demand["body"]["operation"], THUMBNAIL_DEMAND_OPERATION);
+        assert_eq!(demand["body"]["operation"], DIAGNOSTICS_REPORT_OPERATION);
         respond(
             &mut ws,
             &demand,
             201,
             json!({"protocol_version":1,"audience":NODE_AUDIENCE,
-            "operation":THUMBNAIL_DEMAND_OPERATION,"challenge":"demand-once",
+            "operation":DIAGNOSTICS_REPORT_OPERATION,"challenge":"demand-once",
             "expires_at":fmt_time(OffsetDateTime::now_utc()+TimeDuration::seconds(120)).unwrap()}),
         )
         .await;
         let demand = read_request(&mut ws).await;
-        assert_eq!(demand["method"], THUMBNAIL_DEMAND_OPERATION);
-        respond(&mut ws, &demand, 200, json!({"camera_ids":[]})).await;
+        assert_eq!(demand["method"], DIAGNOSTICS_REPORT_OPERATION);
+        respond(&mut ws, &demand, 200, json!({"wanted":false})).await;
         let heartbeat = read_request(&mut ws).await;
         assert_eq!(heartbeat["method"], "heartbeat");
         heartbeat_tx.send(()).unwrap();
@@ -323,12 +323,7 @@ async fn heartbeat_detects_a_half_open_connection_and_clears_reachability() {
             }
         }
     });
-    assert_eq!(
-        node.pull_thumbnail_demands(Duration::ZERO, &[])
-            .await
-            .unwrap(),
-        Vec::<String>::new()
-    );
+    assert!(!node.push_diagnostics(None, Duration::ZERO).await.unwrap());
     assert!(node.report().unwrap().cloud_reachable);
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(21)).await;
@@ -383,21 +378,6 @@ async fn websocket_real_portal_contract() {
         .active_session_ids
         .is_empty());
     assert!(!node.push_diagnostics(None, Duration::ZERO).await.unwrap());
-    assert_eq!(
-        node.pull_thumbnail_demands(Duration::ZERO, &[])
-            .await
-            .unwrap(),
-        vec!["cam-1"]
-    );
-    assert_eq!(
-        node.push_thumbnail_batch(vec![ThumbnailImage {
-            camera_id: "cam-1".into(),
-            jpeg_b64: base64::engine::general_purpose::STANDARD.encode([255, 216, 255, 217]),
-        }])
-        .await
-        .unwrap(),
-        1
-    );
     let requests = node.pull_config_requests(Duration::ZERO).await.unwrap();
     assert_eq!(requests.len(), 1);
     node.push_config_result(&requests[0].request_id, &Ok(json!({"enabled":true})))
@@ -748,7 +728,7 @@ async fn the_node_asks_for_events_and_an_event_wakes_only_its_loop() {
     // Connecting asks every loop once, for anything missed while disconnected.
     for notify in [
         &node.signals.directives,
-        &node.signals.thumbnails,
+        &node.signals.exports,
         &node.signals.config,
         &node.signals.diagnostics,
     ] {
@@ -1079,7 +1059,7 @@ async fn event_notice_operations_have_their_own_websocket_methods_and_wake_topic
     assert_eq!(demand.generation, "g2");
     // Connecting woke every loop once, the demand loop included.
     assert!(woken(&node.signals.event_notices, Duration::from_millis(200)).await);
-    assert!(woken(&node.signals.thumbnails, Duration::from_millis(200)).await);
+    assert!(woken(&node.signals.exports, Duration::from_millis(200)).await);
     let receipt = node
         .push_event_notices(&[event_notices::EventNoticeOut {
             id: 77,
@@ -1096,7 +1076,7 @@ async fn event_notice_operations_have_their_own_websocket_methods_and_wake_topic
     assert_eq!(receipt.through_id, 77);
     // The portal's demand-changed event wakes the demand loop and no other.
     assert!(woken(&node.signals.event_notices, Duration::from_secs(2)).await);
-    assert!(!woken(&node.signals.thumbnails, Duration::from_millis(100)).await);
+    assert!(!woken(&node.signals.exports, Duration::from_millis(100)).await);
     node.close_websocket().await;
     server.abort();
     fs::remove_dir_all(dir).unwrap();

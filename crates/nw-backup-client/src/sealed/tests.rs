@@ -65,7 +65,7 @@ fn ticket_for(secret: &[u8; 32]) -> Ticket {
 }
 
 fn key_of(secret: &[u8; 32]) -> CustomerSealKey {
-    key_in(&ticket_for(secret), "cam-1").unwrap()
+    key_in(&ticket_for(secret), "cam-1", SealKeyPolicy::portal_ticket()).unwrap()
 }
 
 /// Picture `n` of a 25-a-second stream from [`START_US`], a keyframe every
@@ -116,6 +116,7 @@ fn backup(outage_dir: Option<std::path::PathBuf>) -> Backup {
             node_key: SigningKey::from_bytes(&[7; 32]),
             recorder: "test".into(),
             tls: crate::tls_config(None).unwrap(),
+            seal_keys: SealKeyPolicy::portal_ticket(),
             disk_bytes_per_track: if outage_dir.is_some() { 1 << 30 } else { 0 },
             outage_dir,
             memory_bytes_per_track: 1 << 26,
@@ -304,7 +305,10 @@ async fn without_a_valid_key_nothing_is_sealed_or_kept() {
         (Some(low_order), SealKeyError::LowOrder),
     ] {
         let claims = ticket(seal_key);
-        assert_eq!(key_in(&claims, "cam-1"), Err(error.clone()));
+        assert_eq!(
+            key_in(&claims, "cam-1", SealKeyPolicy::portal_ticket()),
+            Err(error.clone())
+        );
         let backup = backup(None);
         lock(&backup.shared.prefixes).insert("cam-1".into(), PREFIX.into());
         learn_keys(&backup.shared, &claims);
@@ -320,7 +324,11 @@ async fn without_a_valid_key_nothing_is_sealed_or_kept() {
     }
     // No ticket for another camera's key either.
     assert_eq!(
-        key_in(&ticket_for(&SECRET), "cam-2"),
+        key_in(
+            &ticket_for(&SECRET),
+            "cam-2",
+            SealKeyPolicy::portal_ticket()
+        ),
         Err(SealKeyError::Missing)
     );
 }
@@ -489,6 +497,7 @@ async fn when_not_even_a_picture_group_fits_the_next_keyframe_starts_again() {
             node_key: SigningKey::from_bytes(&[7; 32]),
             recorder: "test".into(),
             tls: crate::tls_config(None).unwrap(),
+            seal_keys: SealKeyPolicy::portal_ticket(),
             outage_dir: None,
             memory_bytes_per_track: 4096,
             disk_bytes_per_track: 0,

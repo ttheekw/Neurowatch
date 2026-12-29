@@ -89,12 +89,14 @@ use serde_json::{json, Map, Value};
 use tokio::sync::RwLock;
 
 use crate::app_state::AppState;
+use crate::cloud::approvals::Approvals;
 use crate::cloud::link::device_trust::{
     allowed_for_actor, min_role_for_method, strip_recorder_context, DeviceKind, DeviceRole,
     PortalActor,
 };
 use crate::cloud::mcp_policy::{self, McpGrant, Refusal};
 use crate::cloud::permits::{Permit, Permits};
+use crate::cloud::pictures::{CameraPictures, PER_REQUEST};
 use crate::cloud::{recorder_checks, restream_config};
 use crate::ipc::handler::{IpcTransport, RpcHandler};
 use nw_core::json::ValueExt;
@@ -115,6 +117,12 @@ pub struct RemoteConfig {
     usb_adding: tokio::sync::Mutex<()>,
     /// What devices allowed the cloud to start; `None`: media requests are refused.
     permits: Option<Arc<Permits>>,
+    /// What owners approved the cloud to use; `None`: refused.
+    approvals: Option<Arc<Approvals>>,
+    /// Where the pictures of a browser's camera tiles come from.
+    pictures: Option<Arc<CameraPictures>>,
+    /// The whole live diagnostics snapshot.
+    diagnostics: Option<crate::cloud::link::DiagnosticsSource>,
 }
 
 /// Why USB cameras are neither listed nor added.
@@ -200,12 +208,31 @@ impl RemoteConfig {
             usb_salt: uuid::Uuid::new_v4(),
             usb_adding: tokio::sync::Mutex::new(()),
             permits: None,
+            approvals: None,
+            pictures: None,
+            diagnostics: None,
         }
     }
 
     /// Where devices' permissions to start video and exports are kept.
     pub fn with_permits(mut self, permits: Arc<Permits>) -> Self {
         self.permits = Some(permits);
+        self
+    }
+
+    /// Where owners' approvals of the backup key and hosted plugins are kept.
+    pub fn with_approvals(mut self, approvals: Arc<Approvals>) -> Self {
+        self.approvals = Some(approvals);
+        self
+    }
+
+    pub fn with_pictures(mut self, pictures: Arc<CameraPictures>) -> Self {
+        self.pictures = Some(pictures);
+        self
+    }
+
+    pub fn with_diagnostics(mut self, source: crate::cloud::link::DiagnosticsSource) -> Self {
+        self.diagnostics = Some(source);
         self
     }
 
@@ -603,6 +630,11 @@ impl RemoteConfig {
             // Several event pictures in one answer (2026-11-16): a page of
             // events asks for its pictures in a few requests, not one each.
             "events.thumbnails" => self.event_thumbnails(params, actor).await,
+            "camera.pictures" => self.camera_pictures(params).await,
+            "stats.diagnostics" => {
+                let source = self.diagnostics.as_ref().ok_or(NOT_FROM_PORTAL)?;
+                Ok(source().await)
+            }
             "events.thumbnail" => {
                 if !self.hidden_cameras().await.is_empty() {
                     let event = self
@@ -629,6 +661,27 @@ impl RemoteConfig {
                 self.check_shown(permit.camera()).await?;
                 permits.allow(permit);
                 Ok(json!({"allowed": true}))
+            }
+            // Which key Cloud Backup is encrypted to and which hosted plugins
+            // get cameras: the portal's word alone is not enough.
+            "approvals.get" | "approvals.set_backup_key" | "approvals.set_plugin" => {
+                let approvals = self.approvals.as_ref().ok_or(NOT_FROM_PORTAL)?;
+                match method {
+                    "approvals.set_backup_key" => {
+                        approvals.set_backup_key(params, &caller_of(actor), &actor.device_id)?;
+                    }
+                    "approvals.set_plugin" => {
+                        approvals.set_plugin(params, &caller_of(actor), &actor.device_id)?;
+                    }
+                    _ => {}
+                }
+                let names: std::collections::HashMap<String, String> = {
+                    let state = self.state.read().await;
+                    let (running, held) = (&state.config.cameras, &state.config.cameras_over_limit);
+                    let cameras = running.iter().chain(held);
+                    cameras.map(|c| (c.id.clone(), c.name.clone())).collect()
+                };
+                Ok(approvals.get(|id| names.get(id).cloned()))
             }
             // Whether the camera has a speaker the browser can talk to.
             "talk.probe" => {
@@ -914,6 +967,30 @@ impl RemoteConfig {
             }
             Ok(json!({"cameras":cameras}))
         }).await.map_err(|e| e.to_string())?
+    }
+
+    /// `camera_ids` (at most [`PER_REQUEST`]) → their latest small pictures
+    /// ([`CameraPictures::answer`]); a camera past the plan has none.
+    async fn camera_pictures(&self, params: &Map<String, Value>) -> Outcome {
+        let pictures = self.pictures.as_ref().ok_or(NOT_FROM_PORTAL)?;
+        let ids: std::collections::BTreeSet<String> = params
+            .get("camera_ids")
+            .and_then(Value::as_array)
+            .ok_or("Missing 'camera_ids'")?
+            .iter()
+            .map(|id| id.as_str().map(str::to_owned).ok_or("invalid camera id"))
+            .collect::<Result<_, _>>()?;
+        if ids.is_empty() || ids.len() > PER_REQUEST {
+            return Err(format!("ask for 1 to {PER_REQUEST} cameras"));
+        }
+        let hidden = self.hidden_cameras().await;
+        let (past_plan, shown): (Vec<_>, Vec<_>) =
+            ids.into_iter().partition(|id| hidden.contains(id));
+        let mut answer = pictures.answer(shown, THUMBNAIL_BYTES).await;
+        if let Some(missing) = answer.get_mut("missing").and_then(Value::as_array_mut) {
+            missing.extend(past_plan.into_iter().map(Value::from));
+        }
+        Ok(answer)
     }
 
     /// `ids` (at most [`THUMBNAILS_PER_ANSWER`]) → `images {id: picture}` as
@@ -2180,6 +2257,115 @@ mod tests {
             .await
             .unwrap();
         assert!(permits.allows(&wanted));
+        done(&state, &path).await;
+    }
+
+    /// Tile pictures for anyone paired, the whole diagnostics for managers
+    /// only, and nothing of a camera the plan does not cover.
+    #[tokio::test]
+    async fn pictures_and_diagnostics_are_answered_only_to_a_paired_browser_that_may() {
+        let (remote, state, path) = remote("pictures");
+        let ask = |ids: &[&str]| json!({ "camera_ids": ids });
+        let viewer = actor(DeviceRole::Viewer);
+        assert!(remote
+            .execute_from_portal("camera.pictures", &ask(&["cam-1"]), &viewer)
+            .await
+            .is_err());
+        let served = crate::cloud::link::ServedCameras::default();
+        *served.write().unwrap() = Some(std::iter::once("cam-1".to_owned()).collect());
+        state.write().await.config.cameras = ["cam-1", "cam-2"]
+            .map(|id| {
+                serde_json::from_value(
+                    json!({"id": id, "name": id, "url": "rtsp://camera.invalid/1",
+                    "transport": "tcp", "notes": ""}),
+                )
+                .unwrap()
+            })
+            .to_vec();
+        let remote = remote
+            .with_served_cameras(served)
+            .with_pictures(Arc::new(CameraPictures::new(Arc::new(|id| {
+                Box::pin(async move { Some(format!("picture of {id}")) })
+            }))))
+            .with_diagnostics(Arc::new(|| Box::pin(async { json!({"drives": []}) })));
+        let answer = remote
+            .execute_from_portal("camera.pictures", &ask(&["cam-1", "cam-2"]), &viewer)
+            .await
+            .unwrap();
+        assert_eq!(answer["images"]["cam-1"]["jpeg_b64"], "picture of cam-1");
+        assert_eq!(answer["missing"], json!(["cam-2"]), "past the plan");
+        let many: Vec<String> = (0..17).map(|n| format!("c{n}")).collect();
+        for bad in [
+            ask(&[]),
+            json!({ "camera_ids": many }),
+            json!({"camera_ids": [1]}),
+            json!({}),
+        ] {
+            assert!(remote
+                .execute_from_portal("camera.pictures", &bad, &viewer)
+                .await
+                .is_err());
+        }
+        assert!(remote
+            .execute_from_portal("stats.diagnostics", &json!({}), &viewer)
+            .await
+            .is_err());
+        assert!(remote
+            .execute_from_portal("stats.diagnostics", &json!({}), &actor(DeviceRole::Admin))
+            .await
+            .unwrap()["drives"]
+            .is_array());
+        drop(state);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Only an owner says which backup key and hosted plugins this recorder
+    /// accepts; an admin sees it, a viewer nothing.
+    #[tokio::test]
+    async fn only_owners_approve_the_backup_key_and_hosted_plugins() {
+        let (remote, state, path) = remote("approvals");
+        let dir = std::env::temp_dir().join(format!("nw-approve-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let trust = || {
+            Some(crate::cloud::approvals::Trust {
+                node_id: "node".into(),
+                list: Some("list".into()),
+            })
+        };
+        let approvals = Arc::new(Approvals::new(dir.clone(), Box::new(trust), None));
+        let key = "0900000000000000000000000000000000000000000000000000000000000000";
+        let approve = json!({"public_key": key});
+        assert!(remote
+            .execute_from_portal("approvals.set_backup_key", &approve, &owner())
+            .await
+            .is_err());
+        let remote = remote.with_approvals(approvals.clone());
+        for method in ["approvals.set_backup_key", "approvals.set_plugin"] {
+            for role in [DeviceRole::Viewer, DeviceRole::Admin] {
+                assert!(remote
+                    .execute_from_portal(method, &approve, &actor(role))
+                    .await
+                    .is_err());
+            }
+        }
+        assert!(remote
+            .execute_from_portal("approvals.get", &json!({}), &actor(DeviceRole::Viewer))
+            .await
+            .is_err());
+        assert_eq!(approvals.backup_key(), None);
+
+        let answer = remote
+            .execute_from_portal("approvals.set_backup_key", &approve, &owner())
+            .await
+            .unwrap();
+        assert_eq!(answer["backup_key"]["approved"], key);
+        assert!(approvals.backup_key().is_some());
+        let seen = remote
+            .execute_from_portal("approvals.get", &json!({}), &actor(DeviceRole::Admin))
+            .await
+            .unwrap();
+        assert_eq!(seen, answer);
+        std::fs::remove_dir_all(&dir).unwrap();
         done(&state, &path).await;
     }
 
