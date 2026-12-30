@@ -364,6 +364,18 @@ considered, and only the chosen stream is set up. AAC is sent as MPEG4-GENERIC
 that asks only for another format (Opus, for example) is refused with a message
 naming it. No SOAP call is made for Talk.
 
+Some cameras need the sound sent another way. The same tab has **Connection**:
+
+- **Automatic** opens a connection for the sound alone. If the camera refuses it,
+  NeuroWatch opens one that also carries the camera's video.
+- **Together with video** always does the second. The camera's main stream is
+  received a second time while you talk, and thrown away.
+- **Doorbell** sends G.711 in larger packets without a running time, which some
+  Reolink doorbells need.
+
+Cameras that take sound only through their maker's own app cannot be talked
+through.
+
 About a minute after it starts, NeuroWatch asks each camera once, over the same
 kind of RTSP session, whether it has a speaker: no sound is sent and no stream is
 set up. The Talk button is hidden for a camera that has none.

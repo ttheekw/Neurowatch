@@ -4,11 +4,12 @@
 //! The camera describes one or more send-only audio streams (`a=sendonly`),
 //! each listing the sound formats its speaker takes. Every format of every
 //! such stream is read from the description (`offer`) and one is chosen: the
-//! format picked for the camera (`talk.set_format`), or by default the one its
+//! format picked for the camera (`talk.choose`), or by default the one its
 //! own microphone uses, since some cameras list formats their speaker stays
 //! silent with; else G.711 µ-law, then G.711 A-law (the lowest delay and widest
 //! support), then AAC; among equals, the first listed. Only the chosen stream
-//! is set up, so no video or sound is received. Sound from the chosen source — this computer's
+//! is set up, so no video or sound is received; a camera that takes sound only
+//! beside its video gets both, on this connection of its own ([`Way`]). Sound from the chosen source — this computer's
 //! microphone, a test tone, or PCM samples a client pushes (the web portal's
 //! microphone) — is encoded to that format, packed as RTP with the camera's
 //! payload type and pushed into the backchannel (`push-backchannel-sample`).
@@ -56,7 +57,8 @@ const TALK_SOURCE: &str = "talk_src";
 pub const SAMPLE_RATE: u32 = 48_000;
 
 /// How often setting the speaker up is tried. Some cameras now and then answer
-/// with a session number GStreamer cannot read, and work on the next try.
+/// with a session number GStreamer cannot read, and work on the next try. The
+/// last try asks for the camera's video too ([`Way::Automatic`]).
 const TRIES: usize = 3;
 const BETWEEN_TRIES: Duration = Duration::from_millis(300);
 
@@ -67,9 +69,32 @@ pub enum Format {
     /// What the camera's own microphone uses, else G.711.
     #[default]
     Automatic,
-    G711,
+    /// G.711 µ-law.
+    #[serde(alias = "g711")]
+    Pcmu,
+    /// G.711 A-law.
+    Pcma,
     Aac,
 }
+
+/// How a camera is sent sound, as chosen for that camera.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Way {
+    /// A connection for the sound alone; when the camera refuses it, one with
+    /// its video as well.
+    #[default]
+    Automatic,
+    /// Some cameras take sound only on a connection that also carries their
+    /// video. It is received while somebody talks, and thrown away.
+    Video,
+    /// G.711 in packets of 1024 samples, all with timestamp 0: Reolink
+    /// doorbells play no other.
+    Doorbell,
+}
+
+/// Samples in one packet to a doorbell.
+const DOORBELL_SAMPLES: u32 = 1024;
 
 /// Why talking, or asking about a speaker, failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +243,15 @@ fn sound_description(source: &TalkSource, back: &Backchannel, encode: &str) -> S
     )
 }
 
+/// A G.711 `description` with [`DOORBELL_SAMPLES`] in each packet.
+fn in_doorbell_packets(description: &str, rate: u32) -> String {
+    let ns = u64::from(DOORBELL_SAMPLES) * 1_000_000_000 / u64::from(rate.max(8000));
+    let time = format!("min-ptime={ns} max-ptime={ns}");
+    description
+        .replace("rtppcmupay", &format!("rtppcmupay {time}"))
+        .replace("rtppcmapay", &format!("rtppcmapay {time}"))
+}
+
 fn sound_pipeline(source: &TalkSource, back: &Backchannel) -> Result<String, String> {
     Ok(sound_description(source, back, &encoder(back)?))
 }
@@ -296,11 +330,11 @@ impl TalkService {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         {
             let camera = camera.clone();
-            let format = self.memory.known(&camera).format;
+            let Known { format, way, .. } = self.memory.known(&camera);
             let stop = Arc::clone(&stop);
             std::thread::Builder::new()
                 .name("talk".into())
-                .spawn(move || run(camera, format, Some(source), stop, ready_tx))
+                .spawn(move || run(camera, format, way, Some(source), stop, ready_tx))
                 .map_err(|e| e.to_string())?;
         }
         let codec =
@@ -342,12 +376,18 @@ impl TalkService {
         self.memory.known(camera)
     }
 
-    /// Choose the sound format for `camera`, from its next session on.
-    pub async fn set_format(&self, camera: &CameraConfig, format: Format) -> Result<Known, String> {
+    /// Choose how `camera` is sent sound, from its next session on; what is
+    /// `None` stays as it is.
+    pub async fn choose(
+        &self,
+        camera: &CameraConfig,
+        format: Option<Format>,
+        way: Option<Way>,
+    ) -> Result<Known, String> {
         self.memory
-            .set_format(camera, format)
+            .choose(camera, format, way)
             .await
-            .map_err(|error| format!("the sound format was not saved: {error}"))?;
+            .map_err(|error| format!("the choice was not saved: {error}"))?;
         Ok(self.known(camera))
     }
 
@@ -408,7 +448,7 @@ async fn ask(camera: &CameraConfig, format: Format) -> Result<String, Failed> {
     let stop = Arc::new(AtomicBool::new(false));
     std::thread::Builder::new()
         .name("talk-probe".into())
-        .spawn(move || run(camera, format, None, stop, ready_tx))
+        .spawn(move || run(camera, format, Way::Automatic, None, stop, ready_tx))
         .map_err(|e| e.to_string())?;
     match tokio::time::timeout(START_TIMEOUT + Duration::from_secs(1), ready_rx).await {
         Ok(Ok(result)) => result,
@@ -522,6 +562,7 @@ type Answer = Result<String, Failed>;
 fn run(
     camera: CameraConfig,
     format: Format,
+    way: Way,
     source: Option<TalkSource>,
     stop: Arc<AtomicBool>,
     ready: tokio::sync::oneshot::Sender<Answer>,
@@ -533,7 +574,7 @@ fn run(
             let _ = ready.send(result);
         }
     };
-    let outcome = talk(&camera, format, source, &stop, &mut answer);
+    let outcome = talk(&camera, format, way, source, &stop, &mut answer);
     if let Err(mut error) = outcome {
         error.message = crate::pipeline::sanitize_credentials(&error.message);
         if talking {
@@ -557,12 +598,24 @@ impl Drop for Connection {
     }
 }
 
-/// Connect to `camera`'s speaker: until it plays, or with `only_ask` until the
-/// format is known, with nothing set up. `None`: stopped meanwhile.
+/// What a connection to a camera's speaker is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// Only its format: nothing is set up.
+    Ask,
+    /// The speaker's stream alone.
+    Sound,
+    /// The speaker's stream and the camera's video, which is thrown away.
+    SoundWithVideo,
+}
+
+/// Connect to `camera`'s speaker: until it plays, or to [`Purpose::Ask`] until
+/// the format is known. `None`: stopped meanwhile.
 fn connect(
     camera: &CameraConfig,
     format: Format,
-    only_ask: bool,
+    way: Way,
+    purpose: Purpose,
     stop: &AtomicBool,
     deadline: Instant,
 ) -> Result<Option<Connection>, Failed> {
@@ -610,7 +663,8 @@ fn connect(
             tracing::debug!(cam_id = %cam_id, ?offers, "The camera's speaker formats");
             let wish = Wish {
                 format,
-                microphone: offer::microphone(&text),
+                // The doorbells' packets are G.711.
+                microphone: offer::microphone(&text).filter(|_| way != Way::Doorbell),
                 aac: aac_encoder().is_some(),
             };
             let choice = offer::choose_for(&offers, wish);
@@ -633,18 +687,33 @@ fn connect(
         let decision = Arc::clone(&decision);
         let selected = Arc::clone(&selected);
         let offered = Arc::clone(&offered);
-        // Only the chosen send-only stream: nothing is received from the camera.
+        let has_video = AtomicBool::new(false);
+        // Only the chosen send-only stream, and the first video stream when
+        // the camera wants one: nothing else is received from it.
         rtsp.connect("select-stream", false, move |args| {
             *lock(&offered) = Some(Instant::now());
             let stream = args.get(1).and_then(|v| v.get::<u32>().ok()).unwrap_or(0);
             let caps = args.get(2).and_then(|v| v.get::<gstreamer::Caps>().ok());
             tracing::debug!(stream, caps = ?caps, "Camera offers a stream");
+            let video = purpose == Purpose::SoundWithVideo
+                && caps.as_ref().is_some_and(is_video)
+                && !has_video.swap(true, Ordering::SeqCst);
             let from_caps = caps.and_then(|caps| caps_offer(stream, &caps));
-            let take = select(&mut lock(&decision), &selected, stream, from_caps);
-            Some((take && !only_ask).to_value())
+            let speaker = select(&mut lock(&decision), &selected, stream, from_caps);
+            Some((video || (speaker && purpose != Purpose::Ask)).to_value())
         });
     }
     pipeline.add(&rtsp).map_err(|e| e.to_string())?;
+    if purpose == Purpose::SoundWithVideo {
+        let pipeline = pipeline.downgrade();
+        rtsp.connect_pad_added(move |_, pad| {
+            if let Some(pipeline) = pipeline.upgrade() {
+                if let Err(error) = throw_away(&pipeline, pad) {
+                    tracing::warn!(%error, "The camera's video was not taken while talking");
+                }
+            }
+        });
+    }
     let mut connection = Connection {
         pipeline,
         rtsp,
@@ -677,7 +746,7 @@ fn connect(
             // Nothing NeuroWatch can send to: said at once, and before the
             // source's own complaint that no stream was set up.
             Some(Err(refusal)) => return Err(refusal.into()),
-            Some(Ok(back)) if chosen && (only_ask || (plays && error.is_none())) => {
+            Some(Ok(back)) if chosen && (purpose == Purpose::Ask || (plays && error.is_none())) => {
                 connection.back = back;
                 return Ok(Some(connection));
             }
@@ -703,9 +772,51 @@ fn connect(
     }
 }
 
+fn is_video(caps: &gstreamer::Caps) -> bool {
+    caps.structure(0)
+        .and_then(|s| s.get::<String>("media").ok())
+        .is_some_and(|media| media == "video")
+}
+
+/// Receive what `pad` sends and drop it.
+fn throw_away(
+    pipeline: &gstreamer::Pipeline,
+    pad: &gstreamer::Pad,
+) -> Result<(), gstreamer::glib::BoolError> {
+    let sink = gstreamer::ElementFactory::make("fakesink")
+        .property("sync", false)
+        .property("async", false)
+        .build()?;
+    pipeline.add(&sink)?;
+    sink.sync_state_with_parent()?;
+    let input = sink
+        .static_pad("sink")
+        .ok_or_else(|| gstreamer::glib::bool_error!("no sink pad"))?;
+    pad.link(&input)
+        .map(|_| ())
+        .map_err(|error| gstreamer::glib::bool_error!("{error}"))
+}
+
+/// `sample`, an RTP packet, as a doorbell takes it: marked, at timestamp 0.
+fn for_doorbell(sample: &gstreamer::Sample) -> Option<gstreamer::Sample> {
+    let mut buffer = sample.buffer_owned()?;
+    {
+        let mut packet = buffer.make_mut().map_writable().ok()?;
+        *packet.get_mut(1)? |= 0x80;
+        packet.get_mut(4..8)?.fill(0);
+    }
+    let mut changed = gstreamer::Sample::builder().buffer(&buffer);
+    let caps = sample.caps_owned();
+    if let Some(caps) = &caps {
+        changed = changed.caps(caps);
+    }
+    Some(changed.build())
+}
+
 fn talk(
     camera: &CameraConfig,
     format: Format,
+    way: Way,
     source: Option<TalkSource>,
     stop: &AtomicBool,
     answer: &mut impl FnMut(Answer),
@@ -714,7 +825,13 @@ fn talk(
     let mut tries = 0;
     let connection = loop {
         tries += 1;
-        match connect(camera, format, source.is_none(), stop, deadline) {
+        let purpose = match way {
+            _ if source.is_none() => Purpose::Ask,
+            Way::Video => Purpose::SoundWithVideo,
+            Way::Automatic if tries == TRIES => Purpose::SoundWithVideo,
+            Way::Automatic | Way::Doorbell => Purpose::Sound,
+        };
+        match connect(camera, format, way, purpose, stop, deadline) {
             Ok(Some(connection)) => break connection,
             Ok(None) => return Ok(()),
             Err(error)
@@ -736,7 +853,12 @@ fn talk(
         return Ok(());
     };
     let bus = connection.pipeline.bus().ok_or("no bus")?;
-    let sound = builder::build(&sound_pipeline(&source, back)?).map_err(|e| e.to_string())?;
+    let doorbell = way == Way::Doorbell && back.codec != Codec::Aac;
+    let mut description = sound_pipeline(&source, back)?;
+    if doorbell {
+        description = in_doorbell_packets(&description, back.rate);
+    }
+    let sound = builder::build(&description).map_err(|e| e.to_string())?;
     let appsink = sound
         .by_name("talk_out")
         .and_then(|e| e.downcast::<gstreamer_app::AppSink>().ok())
@@ -750,7 +872,10 @@ fn talk(
     appsink.set_callbacks(
         gstreamer_app::AppSinkCallbacks::builder()
             .new_sample(move |sink| {
-                let sample = sink.pull_sample().map_err(|_| gstreamer::FlowError::Eos)?;
+                let mut sample = sink.pull_sample().map_err(|_| gstreamer::FlowError::Eos)?;
+                if doorbell {
+                    sample = for_doorbell(&sample).ok_or(gstreamer::FlowError::Error)?;
+                }
                 if borrows {
                     let _ = rtsp_for_sink.emit_by_name::<gstreamer::FlowReturn>(
                         "push-backchannel-sample",
@@ -822,7 +947,9 @@ mod tests {
     use super::*;
 
     use super::memory::Speaker;
-    use super::mock_camera::{mock_camera, padding_camera, recording_camera, Seen};
+    use super::mock_camera::{
+        mock_camera, padding_camera, recording_camera, video_first_camera, Seen,
+    };
 
     fn back(codec: Codec, payload: u32, rate: u32, channels: u32) -> Backchannel {
         Backchannel {
@@ -1504,7 +1631,10 @@ mod tests {
         let service = Arc::new(TalkService::default());
         let (url, seen) = recording_camera(MIXED_SPEAKER);
         let camera = CameraConfig::new("Gate", url);
-        let known = service.set_format(&camera, Format::Aac).await.unwrap();
+        let known = service
+            .choose(&camera, Some(Format::Aac), None)
+            .await
+            .unwrap();
         assert_eq!(known.format, Format::Aac);
         let codec = service
             .start(&camera, "desk", TalkSource::Tone)
@@ -1517,5 +1647,67 @@ mod tests {
         .await;
         assert!(seen.lock().unwrap().sound().iter().all(|p| p.pt == 97));
         service.stop("desk");
+    }
+
+    #[tokio::test]
+    async fn a_camera_that_takes_sound_only_beside_its_video_gets_both() {
+        let _ = gstreamer::init();
+        for way in [Way::Automatic, Way::Video] {
+            let service = Arc::new(TalkService::default());
+            let (url, seen) = video_first_camera(MIXED_SPEAKER);
+            let camera = CameraConfig::new("Gate", url);
+            service.choose(&camera, None, Some(way)).await.unwrap();
+            service
+                .start(&camera, "desk", TalkSource::Tone)
+                .await
+                .unwrap();
+            // It goes on while the camera's video arrives and is thrown away.
+            wait_until(&service, "desk", "a second of sound", || {
+                let seen = seen.lock().unwrap();
+                seen.rtp.iter().filter(|p| p.pt == 0).count() >= 40
+            })
+            .await;
+            assert!(service.status().is_some(), "{way:?}");
+            service.stop("desk");
+            let setups = seen.lock().unwrap().setups();
+            let last: Vec<bool> = setups
+                .iter()
+                .rev()
+                .take(2)
+                .map(|url| url.ends_with("trackID=2"))
+                .collect();
+            assert_eq!(last, [true, false], "video, then the speaker: {setups:?}");
+            // Chosen, it is not refused first.
+            assert_eq!(setups.len() == 2, way == Way::Video, "{setups:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_doorbell_gets_1024_samples_a_packet_at_timestamp_0() {
+        let _ = gstreamer::init();
+        for (format, pt) in [(Format::Automatic, 0), (Format::Pcma, 8)] {
+            let service = Arc::new(TalkService::default());
+            let (url, seen) = recording_camera(MIXED_SPEAKER);
+            let camera = CameraConfig::new("Door", url);
+            let chosen = service.choose(&camera, Some(format), Some(Way::Doorbell));
+            assert_eq!(chosen.await.unwrap().way, Way::Doorbell);
+            service
+                .start(&camera, "desk", TalkSource::Tone)
+                .await
+                .unwrap();
+            wait_until(&service, "desk", "3 packets", || {
+                seen.lock().unwrap().sound().len() >= 3
+            })
+            .await;
+            service.stop("desk");
+            let packets = seen.lock().unwrap().sound();
+            for packet in &packets {
+                assert_eq!((packet.pt, packet.timestamp), (pt, 0), "{packet:?}");
+                assert!(packet.marker, "{packet:?}");
+            }
+            for packet in packets.iter().take(3) {
+                assert_eq!(packet.len, 12 + 1024, "{packet:?}");
+            }
+        }
     }
 }

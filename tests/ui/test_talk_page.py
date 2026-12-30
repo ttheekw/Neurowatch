@@ -64,7 +64,7 @@ def page(qtbot, monkeypatch):
     return page
 
 
-KNOWN = {"speaker": "yes", "format": "automatic", "codec": "AAC"}
+KNOWN = {"speaker": "yes", "format": "automatic", "way": "automatic", "codec": "AAC"}
 
 
 def test_it_shows_what_the_recorder_knows_without_asking_the_camera(page):
@@ -84,17 +84,49 @@ def test_a_chosen_format_is_kept_at_once_and_a_failure_puts_it_back(page):
     Call.made[-1].answer(KNOWN)
     page.format.setCurrentIndex(1)
     page.format.activated.emit(1)
-    assert Call.made[-1].method == "talk.set_format"
-    assert Call.made[-1].params == {"camera_id": "gate", "format": "g711"}
+    assert Call.made[-1].method == "talk.choose"
+    assert Call.made[-1].params == {
+        "camera_id": "gate",
+        "format": "pcmu",
+        "way": "automatic",
+    }
     Call.made[-1].answer(RuntimeError("disk full"))
     assert page.format.currentData() == "automatic"
     assert "disk full" in page.status.text()
-    page.format.setCurrentIndex(2)
-    page.format.activated.emit(2)
+    page.format.setCurrentIndex(3)
+    page.format.activated.emit(3)
     Call.made[-1].answer({"speaker": "yes", "format": "aac", "codec": None})
     assert page.format.currentData() == "aac"
     assert page.format.itemText(0) == "Automatic"
     assert page.status.text() == "Saved."
+    # The connection is kept with it; choosing the same again asks nothing.
+    page.way.setCurrentIndex(1)
+    page.way.activated.emit(1)
+    assert Call.made[-1].params == {"camera_id": "gate", "format": "aac", "way": "video"}
+    Call.made[-1].answer({"speaker": "yes", "format": "aac", "way": "video", "codec": None})
+    assert page.way.currentText() == "Together with video"
+    asked = len(Call.made)
+    page.way.activated.emit(1)
+    assert len(Call.made) == asked
+
+
+def test_every_format_the_recorder_sends_can_be_chosen(page):
+    choices = [page.format.itemData(i) for i in range(page.format.count())]
+    assert choices == ["automatic", "pcmu", "pcma", "aac"]
+    assert [page.way.itemData(i) for i in range(page.way.count())] == [
+        "automatic",
+        "video",
+        "doorbell",
+    ]
+
+
+def test_a_format_the_camera_does_not_offer_is_said(page):
+    Call.made[-1].answer({**KNOWN, "format": "pcma", "codec": None})
+    page.test.click()
+    Talk.made[-1].state.emit("talking", "AAC")
+    assert page.status.text() == "This camera does not offer G.711 A-law: playing AAC instead."
+    Talk.made[-1].state.emit("talking", "G.711 A-law")
+    assert "Do you hear it?" in page.status.text()
 
 
 def test_the_test_sound_plays_until_stopped_and_ends_by_itself(page, qtbot):

@@ -111,13 +111,23 @@ const MAX_PACKETS: usize = 2000;
 /// A camera that describes `sdp`, sets up and plays whatever it is asked to,
 /// and records the requests and the interleaved packets it receives.
 pub(super) fn recording_camera(sdp: &'static str) -> (String, Arc<Mutex<Seen>>) {
-    padding_camera(sdp, 0)
+    camera_with(sdp, 0, false)
+}
+
+/// A [`recording_camera`] that takes sound only on a connection that carries
+/// its video (`trackID=1`) too, and sends some once it plays.
+pub(super) fn video_first_camera(sdp: &'static str) -> (String, Arc<Mutex<Seen>>) {
+    camera_with(sdp, 0, true)
 }
 
 /// A [`recording_camera`] whose first `padded` answers to `SETUP` carry a
 /// session number with a space in it, as an EZVIZ does for a short one.
 /// Asked again on the same connection it refuses.
 pub(super) fn padding_camera(sdp: &'static str, padded: usize) -> (String, Arc<Mutex<Seen>>) {
+    camera_with(sdp, padded, false)
+}
+
+fn camera_with(sdp: &'static str, padded: usize, wants_video: bool) -> (String, Arc<Mutex<Seen>>) {
     let padded = Arc::new(AtomicUsize::new(padded));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -126,15 +136,23 @@ pub(super) fn padding_camera(sdp: &'static str, padded: usize) -> (String, Arc<M
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let (seen, padded) = (Arc::clone(&shared), Arc::clone(&padded));
-            std::thread::spawn(move || serve(stream, sdp, port, &seen, &padded));
+            std::thread::spawn(move || serve(stream, sdp, port, &seen, &padded, wants_video));
         }
     });
     (format!("rtsp://127.0.0.1:{port}/cam"), seen)
 }
 
 /// One connection: RTSP requests and `$`-framed interleaved packets mixed.
-fn serve(stream: TcpStream, sdp: &str, port: u16, seen: &Mutex<Seen>, padded: &AtomicUsize) {
+fn serve(
+    stream: TcpStream,
+    sdp: &str,
+    port: u16,
+    seen: &Mutex<Seen>,
+    padded: &AtomicUsize,
+    wants_video: bool,
+) {
     let mut refuses = false;
+    let mut has_video = false;
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
     loop {
@@ -203,6 +221,8 @@ fn serve(stream: TcpStream, sdp: &str, port: u16, seen: &Mutex<Seen>, padded: &A
         if reader.read_exact(&mut ignored).is_err() {
             return;
         }
+        has_video |= method == "SETUP" && url.ends_with("trackID=1");
+        let refuses_sound = wants_video && !has_video;
         seen.lock().unwrap().requests.push((method.clone(), url));
         let reply = match method.as_str() {
             "OPTIONS" => format!(
@@ -212,7 +232,7 @@ fn serve(stream: TcpStream, sdp: &str, port: u16, seen: &Mutex<Seen>, padded: &A
                 "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Base: rtsp://127.0.0.1:{port}/cam/\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
                 sdp.len()
             ),
-            "SETUP" if refuses => format!("RTSP/1.0 403 Forbidden\r\nCSeq: {cseq}\r\n\r\n"),
+            "SETUP" if refuses || refuses_sound => format!("RTSP/1.0 403 Forbidden\r\nCSeq: {cseq}\r\n\r\n"),
             "SETUP" if padded.load(Ordering::SeqCst) > 0 => {
                 padded.fetch_sub(1, Ordering::SeqCst);
                 refuses = true;
@@ -230,6 +250,17 @@ fn serve(stream: TcpStream, sdp: &str, port: u16, seen: &Mutex<Seen>, padded: &A
         };
         if writer.write_all(reply.as_bytes()).is_err() {
             return;
+        }
+        if method == "PLAY" && wants_video {
+            for seq in 0..50u8 {
+                // An H.264 access unit delimiter in one RTP packet.
+                let video = [
+                    b'$', 0, 0, 14, 0x80, 0xe0, 0, seq, 0, 0, seq, 0, 0, 0, 0, 1, 0x09, 0x10,
+                ];
+                if writer.write_all(&video).is_err() {
+                    return;
+                }
+            }
         }
     }
 }

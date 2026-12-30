@@ -1,5 +1,6 @@
-"""Edit camera → Talk: the sound format sent to the camera's speaker, a test
-sound to choose it by, and whether the camera has a speaker at all.
+"""Edit camera → Talk: the sound format and the connection used for the
+camera's speaker, a test sound to choose them by, and whether the camera has a
+speaker at all.
 
 It keeps itself: each choice is saved at once by the recorder (``talk.*``),
 apart from the camera's own settings and the dialog's Save Changes."""
@@ -10,7 +11,7 @@ import logging
 import uuid
 from typing import Any
 
-from PySide6.QtCore import QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QShowEvent
 from PySide6.QtWidgets import (
     QComboBox,
@@ -29,7 +30,23 @@ from neurowatch.widgets.form_parts import settings_card, settings_form
 
 logger = logging.getLogger(__name__)
 
-FORMATS = (("Automatic", "automatic"), ("G.711", "g711"), ("AAC", "aac"))
+#: As the recorder names the format it agreed with the camera (``codec``).
+FORMATS = (
+    ("Automatic", "automatic"),
+    ("G.711 µ-law", "pcmu"),
+    ("G.711 A-law", "pcma"),
+    ("AAC", "aac"),
+)
+WAYS = (
+    ("Automatic", "automatic", "Sound alone; with the video if the camera refuses that"),
+    (
+        "Together with video",
+        "video",
+        "For cameras that take sound only beside their video. While you talk, the video is "
+        "received a second time",
+    ),
+    ("Doorbell", "doorbell", "Larger sound packets, as some Reolink doorbells need (G.711)"),
+)
 #: The test sound stops by itself after this long.
 TEST_MS = 10_000
 #: The recorder gives a camera 10 s to answer.
@@ -66,6 +83,7 @@ class TalkPage(QWidget):
         self.setObjectName("cameraTalkPage")
         self._endpoint, self._camera_id = endpoint, camera_id
         self._format = "automatic"
+        self._way = "automatic"
         self._codec = ""
         self._loaded = False
         self._call: _Call | None = None
@@ -95,8 +113,16 @@ class TalkPage(QWidget):
             self.format.addItem(text, value)
         self.format.setAccessibleName("Sound format")
         self.format.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
-        self.format.activated.connect(lambda _index: self._choose(self.format.currentData()))
+        self.format.activated.connect(self._choose)
         form.addRow("Sound format:", self.format)
+        self.way = QComboBox()
+        for text, value, tip in WAYS:
+            self.way.addItem(text, value)
+            self.way.setItemData(self.way.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+        self.way.setAccessibleName("Connection")
+        self.way.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.way.activated.connect(self._choose)
+        form.addRow("Connection:", self.way)
         test = QHBoxLayout()
         test.setSpacing(12)
         self.test = QPushButton("Play Test Sound")
@@ -109,8 +135,9 @@ class TalkPage(QWidget):
         form.addRow("Test:", test)
         hint = QLabel(
             "Listen at the camera while the test sound plays. A camera does not say whether "
-            "it played it: if you hear nothing, choose the other format and try again. "
-            "Automatic sends what the camera's own microphone uses, or else G.711."
+            "it played it: if you hear nothing, choose another format and try again, then "
+            "another connection. If none of them works, the camera may only take sound from "
+            "its maker's own app."
         )
         hint.setWordWrap(True)
         set_label_role(hint, "hint")
@@ -145,7 +172,7 @@ class TalkPage(QWidget):
     # ------------------------------------------------------------------
 
     def _enable(self, enabled: bool) -> None:
-        for widget in (self.check, self.format, self.test):
+        for widget in (self.check, self.format, self.way, self.test):
             widget.setEnabled(enabled)
 
     def _say(self, text: str, tone: str = "muted") -> None:
@@ -165,37 +192,40 @@ class TalkPage(QWidget):
         self.speaker.setText("Asking the camera…")
         self._request("talk.probe", {})
 
-    def _choose(self, value: str) -> None:
-        if value != self._format:
+    def _choose(self) -> None:
+        chosen = {"format": self.format.currentData(), "way": self.way.currentData()}
+        if chosen != {"format": self._format, "way": self._way}:
             self._stop_test()
-            self._request("talk.set_format", {"format": value})
+            self._request("talk.choose", chosen)
 
     def _answered(self, method: str, answer: object) -> None:
         self._call = None
         self._enable(True)
         if isinstance(answer, Exception):
             logger.debug("%s: %s", method, answer)
-            self._show_format()
-            if method == "talk.set_format":
+            self._show_choices()
+            if method == "talk.choose":
                 self._say(f"Not saved: {answer}", "error")
             else:
                 self.speaker.setText(f"Not known: {answer}")
         elif isinstance(answer, dict) and "speaker" in answer:
-            if method == "talk.set_format":
+            if method == "talk.choose":
                 self._say("Saved.", "success")
             self._loaded = True
             self._format = str(answer.get("format") or "automatic")
+            self._way = str(answer.get("way") or "automatic")
             self._codec = str(answer.get("codec") or "")
             self.speaker.setText(
                 _SPEAKER.get(str(answer["speaker"]), "NeuroWatch has not asked this camera yet.")
             )
-            self._show_format()
+            self._show_choices()
         elif isinstance(answer, dict):  # the camera itself was asked
             self._codec = str(answer.get("codec") or "")
             self.speaker.setText(_SPEAKER["yes"])
-            self._show_format()
+            self._show_choices()
 
-    def _show_format(self) -> None:
+    def _show_choices(self) -> None:
+        self.way.setCurrentIndex(max(0, self.way.findData(self._way)))
         self.format.setCurrentIndex(max(0, self.format.findData(self._format)))
         used = f"Automatic ({self._codec})" if self._codec else "Automatic"
         self.format.setItemText(0, used if self._format == "automatic" else "Automatic")
@@ -232,7 +262,15 @@ class TalkPage(QWidget):
             return
         if state == "talking":
             self._limit.start()
-            self._say(f"Playing ({detail}). Do you hear it?" if detail else "Playing…", "success")
+            wanted = next(text for text, value in FORMATS if value == self._format)
+            if detail and self._format != "automatic" and detail != wanted:
+                self._say(
+                    f"This camera does not offer {wanted}: playing {detail} instead.", "warning"
+                )
+            else:
+                self._say(
+                    f"Playing ({detail}). Do you hear it?" if detail else "Playing…", "success"
+                )
         elif state == "error":
             self._limit.stop()
             self._ended(f"Could not play it: {detail}", "error")

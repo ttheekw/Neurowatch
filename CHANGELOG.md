@@ -16,7 +16,8 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 - **Talk works on more cameras, and you can choose how it sounds.** Some cameras list
   G.711 sound but stay silent with it: NeuroWatch now sends what the camera's own
   microphone uses, when its speaker takes that. Edit a camera → **Talk** lets you play a
-  test sound and choose the format yourself.
+  test sound and choose the format yourself, and the connection: together with the video,
+  for cameras that take sound only that way, or as some Reolink doorbells need it.
 - **The Talk button is hidden on cameras without a speaker**, in the app and on the web.
   NeuroWatch asks each camera once, in the background.
 - **Talk no longer fails now and then on some EZVIZ cameras**, and it says you are talking

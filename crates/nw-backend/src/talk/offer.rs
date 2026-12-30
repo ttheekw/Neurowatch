@@ -484,7 +484,8 @@ impl Wish {
             // Cameras may list formats their speaker stays silent with; the
             // one the camera itself sends is one it can play.
             (Format::Automatic, codec) => self.microphone == Some(codec),
-            (Format::G711, codec) => codec != Codec::Aac,
+            (Format::Pcmu, codec) => codec == Codec::Pcmu,
+            (Format::Pcma, codec) => codec == Codec::Pcma,
             (Format::Aac, codec) => codec == Codec::Aac,
         }
     }
@@ -936,7 +937,8 @@ mod tests {
 
     #[test]
     fn a_format_chosen_for_the_camera_wins_where_its_speaker_takes_it() {
-        assert_eq!(picked(EZVIZ, Format::G711, true), Codec::Pcmu);
+        assert_eq!(picked(EZVIZ, Format::Pcmu, true), Codec::Pcmu);
+        assert_eq!(picked(MIXED, Format::Pcma, true), Codec::Pcma);
         assert_eq!(picked(MIXED, Format::Aac, true), Codec::Aac);
         assert_eq!(picked(MIXED, Format::Aac, false), Codec::Pcmu);
         let only = "m=audio 0 RTP/AVP 8\r\na=sendonly\r\n";

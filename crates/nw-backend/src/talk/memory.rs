@@ -11,7 +11,7 @@ use nw_core::camera::CameraConfig;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{lock, Format};
+use super::{lock, Format, Way};
 
 /// The file in the recorder's state folder.
 pub const FILE_NAME: &str = "camera-talk.json";
@@ -29,11 +29,12 @@ pub enum Speaker {
     Unknown,
 }
 
-/// The answer to `talk.probe` with `known`, and to `talk.set_format`.
+/// The answer to `talk.probe` with `known`, and to `talk.choose`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Known {
     pub speaker: Speaker,
     pub format: Format,
+    pub way: Way,
     /// The sound format last agreed with the camera.
     pub codec: Option<String>,
 }
@@ -42,6 +43,7 @@ pub struct Known {
 #[serde(default)]
 struct Entry {
     format: Format,
+    way: Way,
     speaker: Speaker,
     codec: Option<String>,
     /// The address the answer came from (a digest: addresses may hold secrets).
@@ -146,6 +148,7 @@ impl Memory {
         let same = entry.address == address(camera);
         Known {
             format: entry.format,
+            way: entry.way,
             speaker: if same {
                 entry.speaker
             } else {
@@ -162,6 +165,7 @@ impl Memory {
             let entry = cameras.entry(camera.id.clone()).or_default();
             let next = Entry {
                 format: entry.format,
+                way: entry.way,
                 speaker: match codec {
                     Some(_) => Speaker::Yes,
                     None => Speaker::No,
@@ -180,12 +184,20 @@ impl Memory {
         }
     }
 
-    pub async fn set_format(&self, camera: &CameraConfig, format: Format) -> std::io::Result<()> {
+    /// Keep the user's choices; what is `None` stays as it is.
+    pub async fn choose(
+        &self,
+        camera: &CameraConfig,
+        format: Option<Format>,
+        way: Option<Way>,
+    ) -> std::io::Result<()> {
         {
             let mut cameras = lock(&self.0.cameras);
             let entry = cameras.entry(camera.id.clone()).or_default();
-            if entry.format != format {
-                entry.format = format;
+            let format = format.unwrap_or(entry.format);
+            let way = way.unwrap_or(entry.way);
+            if (entry.format, entry.way) != (format, way) {
+                (entry.format, entry.way) = (format, way);
                 entry.codec = None; // agreed for the choice before
             }
         }
@@ -226,7 +238,8 @@ mod tests {
         let memory = Memory::default();
         memory.load(path.clone()).await;
         assert_eq!(memory.known(&gate), Known::default());
-        memory.set_format(&gate, Format::Aac).await.unwrap();
+        memory.choose(&gate, Some(Format::Aac), None).await.unwrap();
+        memory.choose(&gate, None, Some(Way::Video)).await.unwrap();
         memory.learn(&gate, Some("AAC")).await;
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(
@@ -239,6 +252,7 @@ mod tests {
         let known = Known {
             speaker: Speaker::Yes,
             format: Format::Aac,
+            way: Way::Video,
             codec: Some("AAC".into()),
         };
         assert_eq!(again.known(&gate), known);

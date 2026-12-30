@@ -711,8 +711,9 @@ impl RpcHandler {
     ///   talk.status — {} → {camera_id, client_id} or null
     ///   talk.probe  — {camera_id} → {codec} when the camera has a usable speaker;
     ///                 with `known: true` the camera is not asked, and the answer is
-    ///                 what is remembered: {speaker: "yes" | "no" | "unknown", format, codec}
-    ///   talk.set_format — {camera_id, format: "automatic" | "g711" | "aac"} → as `known`
+    ///                 what is remembered: {speaker: "yes" | "no" | "unknown", format, way, codec}
+    ///   talk.choose — {camera_id, format?: "automatic" | "pcmu" | "pcma" | "aac",
+    ///                 way?: "automatic" | "video" | "doorbell"} → as `known`
     ///
     /// `codec` is the sound format sent to the camera's speaker: "G.711 µ-law",
     /// "G.711 A-law" or "AAC".
@@ -759,7 +760,7 @@ impl RpcHandler {
                     .map_err(RpcError::invalid_params)?;
                 Ok(json!({ "codec": codec }))
             }
-            "talk.probe" | "talk.set_format" => {
+            "talk.probe" | "talk.choose" => {
                 let camera = {
                     let st = self.state.read().await;
                     let id = params
@@ -773,12 +774,13 @@ impl RpcHandler {
                         .cloned()
                         .ok_or_else(|| RpcError::invalid_params("Camera not found"))?
                 };
-                if method == "talk.set_format" {
-                    let format =
-                        serde_json::from_value(params.at("format").clone()).map_err(|_| {
-                            RpcError::invalid_params("'format' is automatic, g711 or aac")
-                        })?;
-                    let known = talk.set_format(&camera, format).await;
+                if method == "talk.choose" {
+                    let format = serde_json::from_value(params.at("format").clone());
+                    let way = serde_json::from_value(params.at("way").clone());
+                    let (Ok(format), Ok(way)) = (format, way) else {
+                        return Err(RpcError::invalid_params("unknown 'format' or 'way'"));
+                    };
+                    let known = talk.choose(&camera, format, way).await;
                     return to_value(&known.map_err(RpcError::invalid_params)?);
                 }
                 if params.at("known").as_bool() == Some(true) {
