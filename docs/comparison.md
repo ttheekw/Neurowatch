@@ -8,8 +8,6 @@ The same comparison is on the website: [neurowatch.app/compare](https://neurowat
 
 > This comparison is the NeuroWatch team's own reading of each project's public documentation, written in good faith. If you find anything wrong or out of date, please email hello@neurowatch.app and we will correct it.
 
-<!-- Generated from the web app's frontend/src/features/home/comparison-catalog.ts: change that file, then regenerate this one. -->
-
 ## Side by side
 
 ✅ yes · 🟡 partly · ❌ no
@@ -17,7 +15,7 @@ The same comparison is on the website: [neurowatch.app/compare](https://neurowat
 | | NeuroWatch | Frigate | Shinobi | Bluecherry | ZoneMinder | Agent DVR | Viseron | Scrypted | Blue Iris |
 |---|---|---|---|---|---|---|---|---|---|
 | **Licence** | Apache-2.0, business use included | MIT | Its own licence, free for personal use; the older GPL Community Edition is no longer updated | GPL | GPLv2 or later | Proprietary, free for private local use | MIT | Open-source hub under several licences (ISC, MIT, Apache-2.0); the paid recorder is separate | Proprietary |
-| **Cost** | Free for up to 16 cameras; Unlimited USD 0 (normally USD 50) with sign-up; cloud portal optional, with a free plan | Free; optional paid Frigate+ detection models | Free for personal use; paid licence for business use | Free (version 3); version 4, in preview: four cameras free, then USD 10 per camera, paid once | Free | Free for private local use; subscription for remote access, built-in AI and business use | Free | Free hub; recorder by subscription | Paid licence |
+| **Cost** | Free for up to 16 cameras; one-time licenses from USD 99 for higher camera caps; optional cloud portal with a free plan | Free; optional paid Frigate+ detection models | Free for personal use; paid licence for business use | Free (version 3); version 4, in preview: four cameras free, then USD 10 per camera, paid once | Free | Free for private local use; subscription for remote access, built-in AI and business use | Free | Free hub; recorder by subscription | Paid licence |
 | **Runs on** | Windows 10 and 11, Linux on 64-bit PCs and ARM, Docker | Docker on Linux, or on macOS with Apple Silicon; Home Assistant app | Linux, macOS, FreeBSD, or Docker | Linux server; clients for Windows, macOS, Linux and phones | Linux, or Docker | Windows, macOS, Linux, Docker | Docker | Windows, macOS, Linux, Docker | Windows |
 | **Installs like a desktop app** | ✅ Installer, or .deb, .rpm and Arch packages; Docker images too | ❌ Docker, set up in its web settings or a configuration file | ❌ Install script on a Linux server | 🟡 Server packages plus client apps | ❌ Server packages and a web server | ✅ Installer | ❌ Docker | 🟡 Desktop app with a paid licence; otherwise a script or Docker | ✅ Installer |
 | **Desktop video wall** | ✅ Multi-monitor walls with drag-and-drop layouts, paging and hardware decoding | ❌ Web interface | ❌ Web interface | ✅ Desktop client | 🟡 Web montage, or the zmNinjaNg desktop app | ❌ Web interface | ❌ Web interface | 🟡 Through its apps and smart-home apps | ✅ Windows console |
@@ -37,7 +35,7 @@ The same comparison is on the website: [neurowatch.app/compare](https://neurowat
 - **Light on the computer.** Recording, watching in a browser and exporting clips never decode the video, except to convert H.265 for a browser that can't play it. The recorder decodes only the cameras on screen, on the graphics card where it can, and motion analysis reuses those pictures instead of decoding again.
 - **Watch from anywhere, if you want to.** Link the recorder to NeuroWatch Cloud with a one-time code and watch live or recorded video in a browser, H.264 and H.265 alike. The recorder connects out, so no ports are opened, and camera passwords are sealed for the recorder.
 - **Your footage stays safe.** It refuses to record into an empty folder when a drive or network share is missing, archives older footage to a NAS and checks every copy, keeps bookmarked footage from cleanup, and can back cameras up off-site with a key only you hold.
-- **Open source with a permissive licence.** Apache-2.0, business use included, with no contributor agreement. Local recording is free and Apache-licensed, and it will stay that way. Free forever for up to 16 cameras; licenses for 32 to 256 cameras.
+- **Open source with a permissive licence.** Apache-2.0, business use included, with no contributor agreement. Local recording is free and Apache-licensed, and it will stay that way. The official build is free for up to 16 cameras. One-time licenses unlock higher camera caps on the same build.
 
 ## NeuroWatch beside each one
 

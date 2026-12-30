@@ -14,12 +14,8 @@ There is one official build of every package, attached to the GitHub Release.
 The camera limit is not a build choice: it comes from the license at run time
 (Free: 16 cameras, free forever; licenses for 32, 64, 96, 128 or 256 cameras;
 see [Licensing](licensing.md)). The smoke checks assert that a new install is
-the Free tier (`camera_limit` 16, no license). The `publish-downloads` job
-uploads `releases/<tag>/manifest.json` (`scripts/release_manifest.py`: every
-package, linking to the GitHub Release) to the downloads bucket, and adds a
-stable release to `releases/index.json`, the list of versions the downloads
-page offers. A release candidate is never added to that list. The downloads
-page (`https://neurowatch.app/downloads`, the web portal) reads the bucket.
+the Free tier (`camera_limit` 16, no license). A release candidate
+is never offered on the downloads page (`https://neurowatch.app/downloads`).
 
 ## Checking a release
 
@@ -45,55 +41,12 @@ exact tag (`...@refs/tags/v1.2.3`) in the identity to pin one release. Every
 package and the checksum list are covered. Windows Authenticode signing needs a purchased code-signing
 certificate and is not done: the installer shows an "unknown publisher" warning.
 
-The packages are workflow artifacts and GitHub Release assets; nothing is
-staged privately. Give the workflow key read/write access to `releases/` in
-the downloads bucket.
-
-The README's download links open the downloads page
-(`?version=latest&platform=…&arch=…&kind=…`). Each download is also
+The packages are workflow artifacts and GitHub Release assets. Each is also
 published under a version-free name (for example
-`neurowatch-windows-x86_64-setup.exe`), so older
-`https://github.com/ttheekw/Neurowatch/releases/latest/download/<name>` links
-keep working.
-
-| Repository secret | Value |
-|---|---|
-| `DOWNLOADS_S3_BUCKET` | Bucket the downloads page reads (the portal's `NEUROWATCH_DOWNLOADS_S3_BUCKET`) |
-| `DOWNLOADS_S3_ENDPOINT` | S3-compatible endpoint, e.g. Cloudflare R2's `https://<account>.r2.cloudflarestorage.com` or Wasabi's `https://s3.<region>.wasabisys.com` (host only, no bucket in the path); empty for AWS |
-| `DOWNLOADS_S3_REGION` | Region (`auto` for R2, the default; anything else needs its real region, e.g. `ap-southeast-1`) |
-| `DOWNLOADS_S3_ACCESS_KEY_ID`, `DOWNLOADS_S3_SECRET_ACCESS_KEY` | A key that may write to the bucket |
-
-Without these secrets (forks) the `publish-downloads` job only warns.
-
-The Docker images can also be copied to Docker Hub. The `mirror-docker-hub` job
-is skipped until `DOCKERHUB_USERNAME` is set. It then copies every tag
-`publish-docker` made, without rebuilding, and checks that each one is the same
-image and can be pulled without a login. Nothing waits for it, so a failure
-there does not hold up a release; rerun the job on its own. To switch it on,
-create a public `neurowatch` repository on Docker Hub, then set (Settings →
-Secrets and variables → Actions):
-
-| Name | Kind | Value |
-|---|---|---|
-| `DOCKERHUB_USERNAME` | Variable | The Docker Hub account that signs in |
-| `DOCKERHUB_TOKEN` | Secret | An access token of that account with read and write access |
-| `DOCKERHUB_IMAGE` | Variable, optional | The repository, when it is not `<DOCKERHUB_USERNAME>/neurowatch` (an organization's, for example) |
-
-Check the values before setting the secrets: `scripts/check_downloads_bucket.sh`
-asks for any that are not in the environment, flags stray spaces, `s3://`
-prefixes and a region that does not match the endpoint, checks that the bucket
-exists, and lists, writes, reads back and deletes a test object under
-`staging/` with the key (`--read-only` for the portal's key). It prints the
-values to copy into the secrets. It needs only bash and curl.
-
-Before offering downloads, deploy the webapp's downloads page and configure
-its read-only bucket credentials (see the web portal's downloads
-documentation). Publish a release and verify that every download works signed
-out. Licenses (32 cameras $99, 64 cameras $299, 96 cameras $499, 128 cameras
-$699, 256 cameras $999; more than 256: contact sales) are sold at
-[neurowatch.app/pricing](https://neurowatch.app/pricing) and activated in the
-app (**Settings → License**); they need no other download. Optional Cloud
-plans are separate.
+`neurowatch-windows-x86_64-setup.exe`), so
+`https://github.com/ttheekw/Neurowatch/releases/latest/download/<name>` always
+gives the latest one. In a fork, the jobs that need the project's own accounts
+(the downloads page, Docker Hub) are skipped or only warn.
 
 Ordinary branch pushes run CI. A `vMAJOR.MINOR.PATCH` tag (a stable release) or
 a `vMAJOR.MINOR.PATCH-rc.N` tag (a release candidate) runs the release build; any
@@ -158,18 +111,9 @@ Every version goes out twice, from the same commit:
    GitHub **prerelease**: never marked Latest, never on the downloads page or
    offered as an update by the desktop app, no Docker `latest`, `headless` or
    `gui` tag. Its notes say it is a candidate.
-2. **Checked on real devices.** The candidate is installed over the existing
-   setup on the test devices (a Linux PC, a Windows PC and a Raspberry Pi). On
-   each, within a minute of the upgrade, it must report the new version with the
-   same settings, cameras and cloud identity, record every camera, be connected
-   to NeuroWatch Cloud with its inventory accepted, and still export an old
-   recording. A failure stops the release: fix it and tag `-rc.N+1`.
-3. **24-hour soak.** The candidate runs for a day on the Windows PC and the
-   Raspberry Pi. It passes with no crash or restart, no refused cloud request, no
-   recording gap over 2 seconds outside camera dropouts, every cloud link drop
-   back within a minute, the recording drive under its threshold, and CPU and
-   memory within 20% of the previous version's.
-4. **Release**, tag `vX.Y.Z` on the **same commit**. The workflow builds it
+2. **Tested** on real Linux, Windows and Raspberry Pi recorders. A problem found
+   there is fixed in the next candidate, `-rc.N+1`.
+3. **Release**, tag `vX.Y.Z` on the **same commit**. The workflow builds it
    again (same code), marks it Latest, and the downloads page and the desktop
    update check offer it.
 
@@ -178,9 +122,7 @@ Every version goes out twice, from the same commit:
 | Release candidate | `v0.3.0-rc.1` | prerelease | not offered | `:0.3.0-rc.1`, `:0.3.0-rc.1-gui` |
 | Stable | `v0.3.0` | Latest | offered as the latest version | also `:latest`, `:headless`, `:gui` |
 
-Release CI runs its install and media checks automatically on every build. For
-a stable release, the [release qualification record](release-qualification.md)
-on the downloaded artifacts of this exact commit is recommended as well.
+Release CI runs its install and media checks automatically on every build.
 
 The pipeline builds GStreamer and the Rust backend, so allow time for a full
 native build on all three hosted runners. The media source downloads are pinned
@@ -196,9 +138,7 @@ by SHA-256; Python runtime dependencies come from `uv.lock` and Cargo uses
    and a link to the downloads page (`scripts/release_notes.py`), followed by
    GitHub's list of merged pull requests. The release fails at once without a
    section, and a test checks the current version has one. Never write a price
-   into the notes: the downloads page states it. For a stable release, complete the
-   qualification record from the non-publishing workflow on this exact commit
-   if you can. The tag sets the artifact filenames; it does not rewrite the
+   into the notes: the downloads page states it. The tag sets the artifact filenames; it does not rewrite the
    application version.
 2. Push the release commit to `main` and tag that exact commit as a release
    candidate:
@@ -211,7 +151,7 @@ by SHA-256; Python runtime dependencies come from `uv.lock` and Cargo uses
 3. The workflow waits for the commit's CI to pass, builds and checks all
    packages, generates checksums and creates a GitHub prerelease with the
    downloads attached.
-4. Check the candidate on the devices and let it soak for 24 hours (see above).
+4. Test the candidate (see above).
 5. Tag the same commit as the release:
 
    ```bash
@@ -263,10 +203,8 @@ manually publishing while its run is in progress.
   run only on the disposable Actions account because Rust uses Windows Known
   Folders for its database directory.
 
-These are installation/runtime checks, not GPU, monitor, camera or long-running
-recording qualification. For a stable release, testing real Windows and Linux
-desktops, VA/NVIDIA decoding, page cycling, recording through UI closure,
-playback/audio, upgrades and uninstall is recommended (see the table above).
+These are installation and runtime checks: they use no real GPU, monitor or
+camera.
 Windows ARM, macOS, Alpine, RHEL and openSUSE are not qualified by this
 workflow.
 
@@ -286,7 +224,6 @@ GStreamer was moved from 1.24.13 to 1.28.8 for the parser, RTP and RTSP security
 fixes that exist only in the 1.28 series. See
 [`scripts/build_release_gstreamer.sh`](../scripts/build_release_gstreamer.sh) and
 [`scripts/packaging/media-sources.sha256`](../scripts/packaging/media-sources.sha256).
-The private checkout VA workaround is not used in release builds.
 
 Windows uses the upstream MSVC **1.28.8** Inno Setup installer (one `.exe`
 since 1.28, no MSIs; installed silently with `/TYPE=devel` into

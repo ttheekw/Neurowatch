@@ -431,35 +431,8 @@ configuration and Qt aborts ("Could not initialize GLX").
 Manual workflow runs build and check the images without pushing. There is one
 official build, so the published images serve every license tier.
 
-### First publication: enable public pulls
+## Platforms
 
-GHCR creates packages as **private**, even when the source repository is public.
-A successful authenticated push does not mean users can pull the image.
-After the first push, open the
-[NeuroWatch package](https://github.com/users/ttheekw/packages/container/package/neurowatch)
-(forks: use your owner's package page), then **Package settings → Danger Zone →
-Change visibility → Public**. Confirm with the package name `neurowatch`.
-This applies to all tags, including `latest` and `gui`; no rebuild is needed.
-See [GitHub's package visibility documentation](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility#configuring-visibility-of-packages-for-your-personal-account).
-
-If `publish-docker` failed its anonymous access check, rerun that job after the
-visibility change. You can verify access locally without using saved logins:
-
-```bash
-anonymous_config="$(mktemp -d)"
-docker --config "$anonymous_config" manifest inspect ghcr.io/ttheekw/neurowatch:latest
-rm -rf "$anonymous_config"
-```
-
-## Not tested
-
-The images are checked with no cameras, on Xvfb, on GitHub's runners.
-VA-API was checked by hand on an Intel UHD 620 (headless image: the backend
-chose VA-API, `vah264dec` decoded H.264 to NV12; also after a first run
-without the GPU). NVIDIA (NVDEC and OpenGL), hardware OpenGL in the gui
-window, sound through the PulseAudio socket, the Wayland path, X11 native
-overlays and real cameras have not been tested in a container. `storage list`
-and `storage set` were checked with mount tables that include ZFS, NFS and SMB
-entries and with local folders, not on a real ZFS dataset or NAS share. Docker
-Desktop (macOS, Windows) has no usable host networking or host display for
-these images. The Unraid template has not been run on an Unraid server.
+Docker Desktop on macOS and Windows is not supported: it has no usable host
+networking or host display for these images. Hardware decoding in a container
+is confirmed for VA-API on Intel graphics; NVIDIA in a container is untested.

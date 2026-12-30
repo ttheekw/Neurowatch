@@ -249,20 +249,6 @@ configure_cxx() {
     return 1
 }
 
-# Development links to a local web portal when NW_WEBAPP_DIR names its checkout:
-# its settings file names the cloud (http://127.0.0.1:8000) and LiveKit.
-# Settings already in the environment win; release builds ignore all of these.
-load_portal_settings() {
-    [[ -n "${NW_WEBAPP_DIR:-}" ]] || return 0
-    local portal_env="$NW_WEBAPP_DIR/.env.node-dev"
-    [[ -z "${NW_CLOUD_ENDPOINT:-}" && -f "$portal_env" ]] || return 0
-    set -a
-    # shellcheck disable=SC1090
-    . "$portal_env"
-    set +a
-    printf 'Cloud: %s (local web portal settings from %s)\n' "${NW_CLOUD_ENDPOINT:-not set}" "$portal_env" >&2
-}
-
 check_tools() {
     local failed=0
     require_command cargo || failed=1
@@ -535,7 +521,6 @@ case "$MODE" in
         (( INSTALL_SYSTEM == 0 && CONFIRM_SYSTEM == 0 )) || fail '--system/--yes require --bootstrap'
         check_dependencies
         sync_python
-        load_portal_settings
         configure_ipc_endpoint
         if (( ! FOREGROUND )); then
             # Build here, where its output and errors are visible; the dev

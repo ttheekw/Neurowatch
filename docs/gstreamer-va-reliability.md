@@ -1,4 +1,4 @@
-# VA decoder reliability and release qualification
+# VA decoder reliability
 
 GStreamer 1.24.0–1.24.5's `va` plugin can leak DMA-BUF descriptors while
 discovering a surface's DRM modifier. Page cycling, playback segment changes and
@@ -9,32 +9,16 @@ The upstream fix closes exported descriptors both after successful modifier
 discovery and on export setup failures. It shipped in
 [GStreamer 1.24.6](https://gstreamer.freedesktop.org/releases/1.24/#1.24.6).
 
-## Deployment
+## What NeuroWatch does
 
-1. Deploy the backend guard. At startup it loads the `va` plugin, checks its
-   version and removes affected factories from the process registry. Both
-   `decodebin` and explicit factory selection then exclude them. Local desktop
-   live view, native overlays and decoded camera-test previews are blocked until
-   the runtime is updated; the status and Diagnostics UI report the reason.
-   Recording and compressed browser live view continue because neither creates
-   a video decoder. Non-live decoding can use another safe decoder after the
-   unsafe plugin has been removed.
-2. Restore VA acceleration using a maintained, matched GStreamer runtime that
-   contains the upstream fix and reports version 1.24.6 or later. That is the
-   minimum for this defect, not a recommendation to deploy an old release with
-   other unfixed issues. Use trusted distribution packages, or a reproducible
-   private runtime built and distributed with the application. Keep libraries,
-   plugins and their dependencies consistent; replacing one installed `.so` or
-   intercepting an internal function is not the supported deployment path.
-3. Check `gst-inspect-1.0 va` in the service's runtime environment. Its plugin
-   version matters; `gst-inspect-1.0 --version` only identifies the core. Confirm
-   the backend startup log and Diagnostics after a planned restart. Release
-   packages now bundle matched GStreamer 1.28.8; source checkouts still need
-   their own fixed runtime (see below and [release packaging](releasing.md)). Vendor backports
-   retaining a 1.24.0–1.24.5 plugin version remain conservatively excluded.
-4. Qualify the actual runtime before advertising hardware acceleration for that
-   OS/GPU combination. Keep a rollback package and verify recorded footage
-   around the maintenance restart.
+At startup the backend checks the version of the `va` plugin and excludes an
+affected one from decoder selection. Desktop live view then stays blocked until
+the runtime is updated, and the status and Diagnostics pages say why. Recording
+and browser live view continue. Release packages bundle GStreamer 1.28.8, which
+has the fix. A source checkout needs its own fixed runtime: 1.24.6 or later
+(`gst-inspect-1.0 va` shows the plugin's version, which is the one that counts).
+
+## Source checkouts
 
 Ubuntu 24.04's official repositories currently retain the affected 1.24.2 VA
 plugin. For a source checkout on that release, install the verified private
@@ -84,7 +68,8 @@ CXX=clang++-21 cargo test -p nw-backend --bin nw-backend pipeline::hwaccel::test
 CXX=clang++-21 cargo test -p nw-backend --bin nw-backend resource_limits::tests
 ```
 
-Run the lifecycle qualification test alone on each target GPU/driver/runtime:
+To check that repeated decoder creation leaks no open files on your GPU, driver
+and runtime, run this test alone:
 
 ```bash
 CXX=clang++-21 cargo test -p nw-backend --bin nw-backend \
@@ -92,26 +77,6 @@ CXX=clang++-21 cargo test -p nw-backend --bin nw-backend \
   -- --exact --ignored --nocapture
 ```
 
-It decodes generated H.264 video through `decodebin`, recreates the pipeline
-1,000 times after warmup, and fails if open descriptors grow by more than eight.
-It prints the actual decoder factories and descriptor counts. Override
-`NW_DECODER_SOAK_CYCLES` for longer runs. It does not start the backend, open
-camera URLs, or access recordings. It needs `x264enc`, `h264parse`, a working
-decoder and, for hardware validation, access to the GPU. A passing software run
-does not validate VA-API. Confirm the printed factory is the intended hardware
-decoder when qualifying a patched runtime.
-
-Before a production release, also run a 24-hour isolated NVR soak with the
-intended camera count, page cycle intervals, codecs, playback seeks and portal
-thumbnail requests. Record the package/driver versions, actual decoders, open
-descriptor counts, process memory, GPU memory where available, CPU load,
-backend restarts and recording continuity. Descriptors and memory should
-stabilize after warmup; all recordings must remain playable with no unexplained
-gaps. Exercise camera disconnects and reconnections as well. This hardware and
-end-to-end qualification is separate from unit tests and is not implied by
-their passing.
-
-Longer term, isolating desktop decoders in a separate process would contain
-native decoder crashes and protect the recording process from that failure
-class. The current backend still shares a process with GStreamer decoders;
-this guard addresses the identified leak, not every possible native crash.
+It decodes generated H.264 video, recreates the pipeline 1,000 times and fails
+if open files grow by more than eight. It prints the decoder it used. It needs
+`x264enc`, `h264parse` and a working decoder; it opens no camera or recording.

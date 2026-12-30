@@ -2,7 +2,7 @@
 
 `media-sources.sha256` pins the source archives used by the Linux runtime builder.
 Update it together with the versions in `build_release_gstreamer.sh` and the
-Windows workflow, then repeat the release qualification checks.
+Windows workflow, then run the Release workflow without publishing.
 
 `smoke.h264` and `smoke.h265` contain two generated 64×64 grey video frames.
 They have no camera/user content. The release smoke check decodes both with the

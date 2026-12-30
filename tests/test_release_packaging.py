@@ -23,7 +23,6 @@ WORKFLOWS = ROOT / ".github/workflows"
 RELEASE_WORKFLOW = WORKFLOWS / "release.yml"
 LINUX_SCRIPT = ROOT / "scripts/package_release_linux.sh"
 WINDOWS_SCRIPT = ROOT / "scripts/package_windows.ps1"
-QUALIFICATION_DOC = ROOT / "docs/release-qualification.md"
 
 
 def _block(text: str, key: str, indent: int) -> str:
@@ -640,23 +639,6 @@ def test_release_requires_install_checks(workflow):
     assert "scripts/smoke_windows_installer.ps1" in jobs["package-windows"]
     assert "scripts/smoke_linux_package.sh" in jobs["install-linux"]
     assert "dist/release/*-setup.exe" in jobs["package-windows"]
-
-
-def test_production_qualification_is_tied_to_exact_artifacts() -> None:
-    releasing = (ROOT / "docs/releasing.md").read_text()
-    qualification = QUALIFICATION_DOC.read_text()
-    assert "release-qualification.md" in releasing
-    for requirement in (
-        "Commit SHA",
-        "SHA256SUMS",
-        "24-hour soak",
-        "VA-API",
-        "NVDEC",
-        "Open files or handles",
-        "Closing the UI leaves the service running and recording",
-        "Upgrade from the previous production version",
-    ):
-        assert requirement in qualification
 
 
 def test_every_linux_package_format_has_native_install_coverage(workflow: str) -> None:

@@ -75,7 +75,7 @@ node it no longer accepts. Misbehaviour is programmed per method (`rule`), the c
 It is a stand-in, so it is checked against the shared fixtures
 (`crates/nw-backend/src/cloud/link/fixtures`, which the portal keeps copies of): the challenge
 reply and the claim parameters are compared key for key (`test_fakecloud.py`). **Not covered by
-any fixture** (built from the portal's source, not recorded answers): the `authenticate` reply,
+any fixture**: the `authenticate` reply,
 inventory, check-in, coverage, thumbnail/config/diagnostics/export/event-notice pulls, publish
 directives, backup and service tickets, the heartbeat reply and the WebSocket envelope. Request
 signatures are **not verified** (the Rust tests and `node-auth-v1.json` cover signing). DNS

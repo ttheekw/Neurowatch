@@ -12,8 +12,7 @@ The Linux minimums come from the build machine (see [How the minimums are
 set](#how-the-minimums-are-set)). "Tested in CI" means the release workflow
 installs the package in a clean container, starts the service, decodes
 generated test streams and uninstalls it. CI uses no real GPU, monitor, camera or
-Raspberry Pi; [release qualification](release-qualification.md) covers those
-(for the Pi, see [below](#raspberry-pi)).
+Raspberry Pi (for the Pi, see [below](#raspberry-pi)).
 
 ## Supported downloads
 
@@ -93,9 +92,6 @@ What to know before using one:
 | Hardware decoding varies by model | The backend tries VA-API, NVDEC, then V4L2 (`v4l2h264dec`), then the CPU. A Pi 4 has a V4L2 H.264 decoder, which the backend tries before the CPU (untested, see below). A **Pi 5 has no H.264 hardware decoder**, so every H.264 camera decodes on the CPU. H.265 hardware decoding on a Pi 4/5 uses stateless V4L2 decoders, which are not in the bundled GStreamer, so H.265 also decodes on the CPU. The V4L2 path has never been tested in a release build. A stream the hardware decoder fails on before its first picture (a Pi 4's decoder takes at most 1080p H.264) is decoded on the CPU from then on, for that camera only. |
 | CPU and memory | With CPU decoding, a dense wall can saturate a Pi. Recording does not decode, so it is less affected: a Pi 3 B+ recorded six 1080p cameras on about 37% of one core and under 75 MB of memory ([measured run](technical/performance.md#continuous)). Live view on a Pi has not been measured. |
 | Not the CI environment | CI tests a plain `debian:13` container on a GitHub arm64 server. Raspberry Pi OS has its own kernel, Mesa (VideoCore), Wayland compositor (labwc) and firmware. Qt's OpenGL tiles, the NV12 GPU path and audio output on Pi hardware are unverified. |
-
-To qualify a Pi, run the [release qualification](release-qualification.md)
-record on a Pi 4 and a Pi 5 with 64-bit Trixie.
 
 ## Arch Linux ARM
 

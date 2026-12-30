@@ -31,8 +31,9 @@ the `neurowatch cloud` commands and the local assistant server,
 
 Every build is the same. How many cameras can be added comes from the license
 at run time (`crates/nw-backend/src/license`, [Licensing](docs/licensing.md)):
-16 without one (`FREE_CAMERA_LIMIT`), 32 to 256 with one. Cameras already
-configured always keep running, whatever the license says.
+16 without one (`FREE_CAMERA_LIMIT`), 32 to 256 with one. A license only
+limits adding cameras; the one exception is the end of a trial, 14 days after
+which cameras over the limit stop.
 
 Keep the app working without the cloud: it must never be required for local
 recording, live view or playback.
