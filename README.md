@@ -33,7 +33,8 @@
   <a href="https://neurowatch.app">Website: neurowatch.app</a> ·
   <a href="https://github.com/ttheekw/Neurowatch/releases/latest">Release notes and checksums</a> ·
   <a href="#installing">Installation help</a> ·
-  <a href="docs/system-requirements.md">System requirements</a>
+  <a href="docs/system-requirements.md">System requirements</a> ·
+  <a href="#64-cameras-recording-and-live-cpu-memory-and-graphics-card-use">64-camera benchmark</a>
 </p>
 
 <p align="center">
@@ -73,6 +74,7 @@ NeuroWatch is **free and open source** ([Apache-2.0](LICENSE)), including its Ne
 - [Features](#features)
 - [How it works](#how-it-works)
 - [Performance and reliability](#performance-and-reliability)
+  - [64 cameras recording and live: CPU, memory and graphics card use](#64-cameras-recording-and-live-cpu-memory-and-graphics-card-use)
 - [Installing](#installing)
 - [Getting started](#getting-started)
 - [Everyday use](#everyday-use)
@@ -353,6 +355,45 @@ Load figures for your setup are not something a README can give: the load depend
 ---
 
 ## Performance and reliability
+
+### 64 cameras recording and live: CPU, memory and graphics card use
+
+**Measured and published with live viewing included.** On 31 December 2026, NeuroWatch recorded 64 cameras and showed all 64 live on one 8×8 video wall. NeuroWatch used 33.8% of the CPU with Direct3D 12, 34.0% with NVIDIA NVDEC and 47.4% with CPU-only decoding.
+
+How it was measured: the same 64-camera setup was run in three decoding modes, with all 64 cameras recording and displayed live at the same time. Resource use was recorded for NeuroWatch recording and decoding, for drawing the video wall, for NeuroWatch memory, and for the whole system. Results apply to this machine and setup.
+
+*The machine and the cameras*
+
+|  |  |
+|---|---|
+| Processor | Intel Core i7-8750H, 6 cores, 12 threads |
+| Memory | 16 GB RAM |
+| Graphics card | NVIDIA GTX 1060 6 GB |
+| System | Windows 11 |
+| Cameras | 64: 32 H.264 cameras and 32 H.265 cameras |
+| Recording | each camera recorded at 1920×1080, 15 fps |
+| Live view | each camera shown live at 640×360, 15 fps, all 64 together on one 8×8 video wall |
+
+CPU percentages are shares of the whole machine. 100% CPU means the whole machine.
+
+*Results in three decoding modes*
+
+| Measurement | CPU only | Direct3D 12 | NVIDIA NVDEC |
+|---|---|---|---|
+| Decoded by CPU / graphics card | 64 / 0 | 0 / 64 | 8 / 56 |
+| CPU: recording + decoding | 34.9% | 21.5% | 22.0% |
+| CPU: drawing the video wall | 12.5% | 12.3% | 12.1% |
+| CPU: NeuroWatch in total | 47.4% | 33.8% | 34.0% |
+| CPU: whole system, everything running | 60% | 46% | 53% |
+| Memory: recorder | 0.96 GB | 2.19 GB | 4.11 GB |
+| Memory: video wall window | 0.62 GB | 0.55 GB | 0.56 GB |
+| Memory: NeuroWatch in total | 1.6 GB | 2.7 GB | 4.7 GB |
+| Graphics card: video decoder load | 0% | 24% | 22% |
+| Graphics card: memory used | Not measured | 1.1 GB | 4.3 GB |
+
+The benchmark is also published at [neurowatch.app/benchmarks/64-cameras](https://neurowatch.app/benchmarks/64-cameras/). Earlier runs are in [Performance and reliability](docs/technical/performance.md).
+
+### Earlier runs, 3 to 5 December 2026
 
 Measured runs on real machines; the full figures are in
 [Performance and reliability](docs/technical/performance.md), also at

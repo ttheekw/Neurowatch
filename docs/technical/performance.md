@@ -12,6 +12,8 @@ Measured runs on real machines: 64 cameras recorded and viewed live at the same 
 - **A Windows laptop recorded five 1080p cameras** for 13 hours on about **half of one core** (4% of the laptop) and **under 90 MB of memory**, with no restart.
 - **Overnight on 0.2.3, every camera that stayed online was recorded 100% of the time.**
 
+> **Note: The 64-camera benchmark of 31 December 2026.** 64 cameras recording and shown live on one 8×8 video wall, in three decoding modes, with CPU, memory and graphics card use: [64-camera benchmark](https://neurowatch.app/benchmarks/64-cameras). The runs below are earlier tests.
+
 > **Why runs, not a camera count.** The load depends on your cameras, their codecs and bit rates, your graphics hardware and how many cameras are on screen, so one figure for "how many cameras" would mislead. A named machine, a date and a version let you compare a run with your own setup. Diagnostics shows the real numbers for your own recorder.
 
 <a id="continuous"></a>
