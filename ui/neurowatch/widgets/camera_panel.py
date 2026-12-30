@@ -261,6 +261,7 @@ class CameraPanel(QWidget):
         layout.addWidget(self._make_list(), stretch=1)
         layout.addWidget(self._make_filter_row())
         layout.addWidget(self._make_action_row())
+        self._layout = layout
 
     # ------------------------------------------------------------------
     # Public API
@@ -299,6 +300,22 @@ class CameraPanel(QWidget):
         self._motion_ids = {cam_id: tuple(names) for cam_id, names in cameras.items() if names}
         for cam_id, widget in self._item_widgets.items():
             widget.set_motion(self._motion_ids.get(cam_id, ()))
+
+    def add_controls(self, controls: QWidget) -> None:
+        """The box for the tile picked on the wall, under everything else: the
+        list gives it its room."""
+        self._layout.addWidget(controls)
+
+    def select(self, cam_id: str | None) -> None:
+        """Mark the camera picked elsewhere (on the wall), telling nobody."""
+        self._selected_id = cam_id
+        self._list.clearSelection()
+        for index in range(self._list.count() if cam_id else 0):
+            item = self._list.item(index)
+            if item.data(Qt.ItemDataRole.UserRole) == cam_id:
+                self._list.setCurrentItem(item)
+                self._list.scrollToItem(item)
+                break
 
     @property
     def selected_id(self) -> str | None:

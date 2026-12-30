@@ -7,6 +7,14 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## 0.3.0 (unreleased)
 
+- **The controls of the tile you click are under the camera list**: move and zoom,
+  saved views, sound and Talk; Play and Stop for a SMARTV. With the panels hidden, and in
+  extra windows, they appear over the video while you move the mouse. The PTZ window is
+  still there for saving and renaming views.
+- **PTZ opens at once.** NeuroWatch asks each camera what it can do shortly after it
+  starts, and shows the controls only on cameras that can move.
+- **Sound on the sub stream.** Some cameras announce sound on their sub stream but send
+  none. The web's live view now plays the main stream's sound then.
 - **A plugin can run only at chosen times.** Motion 0.5.0 and Detect 0.4.0 have **When
   it runs** in each camera's plugin settings: a week you paint, like the recording
   schedule. Outside those times the camera shows "Paused until 22:00".

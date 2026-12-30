@@ -88,7 +88,7 @@ from neurowatch.models.events import ActivityTracker, Event
 from neurowatch.models.license import LICENSE_MENU_UNKNOWN
 from neurowatch.models.plugins import offline_plugin_names
 from neurowatch.models.preview_fps import PreviewFps
-from neurowatch.models.smart_tile import SmartScene, SmartTile, is_smart
+from neurowatch.models.smart_tile import SMART_PREFIX, SmartScene, SmartTile, is_smart
 from neurowatch.models.unseen_events import UnseenEvents
 from neurowatch.models.video_decoder import DRIVER_MISSING_TITLE, restart_reply
 from neurowatch.models.wall_layout import Placement, square_grid
@@ -130,8 +130,10 @@ from neurowatch.utils.threads import Worker, retire, wait_for_retired
 from neurowatch.widgets.alarm_view import AlarmViewController
 from neurowatch.widgets.alert_toasts import AlertToasts
 from neurowatch.widgets.backup_notice import BackupIndicator
+from neurowatch.widgets.camera_controls import CameraControls, ControlsOverlay, ControlsTarget
 from neurowatch.widgets.camera_move_notice import CameraMoveController, CameraMoveNotice
 from neurowatch.widgets.camera_panel import CameraPanel
+from neurowatch.widgets.cell_widget import AUDIO_AVAILABLE, AUDIO_NONE, AUDIO_ON
 from neurowatch.widgets.compact_bar import CompactTitleBar
 from neurowatch.widgets.decoder_notice import DecoderDriverNotice
 from neurowatch.widgets.detached_wall import DEFAULT_CYCLE_INTERVAL, DetachedWallWindow
@@ -702,6 +704,17 @@ class MainWindow(QMainWindow):
         self._camera_panel.picture_health_requested.connect(self._on_picture_health)
         self._wall.camera_status_changed.connect(self._camera_panel.set_camera_status)
         live_layout.addWidget(self._camera_panel)
+        # The tile picked on a wall, a camera's or a SMARTV's, and its controls:
+        # under the camera list, or over the video where there is no list.
+        self._selected_tile: str | None = None
+        self._controls = CameraControls(self._ipc_endpoint)
+        self._controls.hide()
+        self._controls.close_requested.connect(lambda: self._select_tile(None))
+        self._camera_panel.add_controls(self._controls)
+        self._wire_controls(self._controls)
+        self._wall.cell_single_click.connect(self._select_tile)
+        self._wall.smart_clicked.connect(self._select_tile)
+        self._controls_overlay = self._make_controls_overlay(self._wall, lambda: self._compact)
 
         self._playback_view = PlaybackView(self._ipc, self._cameras)
         self._playback_view.export_requested.connect(self._export_event)
@@ -1056,6 +1069,7 @@ class MainWindow(QMainWindow):
         self._floor_plans_view.set_cameras(self._cameras)
         self._performance_page.set_camera_names({c.id: c.name or c.id for c in self._cameras})
         self._alarm_view.cameras_changed(c.id for c in self._cameras)
+        self._sync_controls()  # renamed, or gone
 
     def _playback_cameras(self) -> list[CameraConfig]:
         """The cameras Playback lists: also those held over the camera limit,
@@ -1086,6 +1100,76 @@ class MainWindow(QMainWindow):
     def _on_camera_selected(self, cam_id: str) -> None:
         self._selected_cam_id = cam_id if cam_id else None
         self._toolbar.set_camera_selected(bool(cam_id))
+        self._selected_tile = self._selected_cam_id
+        self._sync_controls()
+
+    def _select_tile(self, tile_id: str | None) -> None:
+        """A tile clicked on a wall, in any window (None: nothing is picked)."""
+        if tile_id is not None and tile_id == self._selected_tile:
+            self._controls.ask_again()
+            return
+        self._selected_tile = tile_id
+        self._selected_cam_id = None if tile_id is None or is_smart(tile_id) else tile_id
+        self._camera_panel.select(self._selected_cam_id)
+        self._toolbar.set_camera_selected(self._selected_cam_id is not None)
+        self._sync_controls()
+
+    # ------------------------------------------------------------------
+    # The picked tile's controls
+    # ------------------------------------------------------------------
+
+    def _wire_controls(self, controls: CameraControls) -> None:
+        controls.listen_toggled.connect(self._toggle_listen)
+        controls.play_requested.connect(self._play_smart)
+        controls.views_requested.connect(self._on_ptz)
+
+    def _make_controls_overlay(
+        self, wall: VideoWallWidget, active: Callable[[], bool] = lambda: True
+    ) -> ControlsOverlay:
+        controls = CameraControls(self._ipc_endpoint, over_video=True)
+        self._wire_controls(controls)
+        overlay = ControlsOverlay(wall, controls, lambda: self._overlay_target(wall), active)
+        overlay.showing.connect(lambda: self._sync_controls_sound(controls))
+        return overlay
+
+    def _controls_target(self, tile_id: str | None) -> ControlsTarget | None:
+        if tile_id is None:
+            return None
+        if (tile := self._smart_tiles.get(tile_id)) is not None:
+            return ControlsTarget(tile_id, tile.name, smart=True, play=tile.play)
+        camera = next((cam for cam in self._cameras if cam.id == tile_id), None)
+        return None if camera is None else ControlsTarget(tile_id, camera.name or "Camera")
+
+    def _overlay_target(self, wall: VideoWallWidget) -> ControlsTarget | None:
+        """The tile shown large on ``wall``, else the picked one if it is there."""
+        opened = wall.smart_open or wall.smart_made
+        if opened is not None:
+            return self._controls_target(SMART_PREFIX + opened)
+        if wall.solo_camera_id is not None:
+            return self._controls_target(wall.solo_camera_id)
+        shown = wall.visible_camera_ids() | {SMART_PREFIX + key for key in wall.smart_demand()}
+        return self._controls_target(self._selected_tile) if self._selected_tile in shown else None
+
+    def _sync_controls(self) -> None:
+        """The box under the camera list follows the picked tile."""
+        target = self._controls_target(self._selected_tile)
+        self._controls.set_target(target)
+        self._sync_controls_sound(self._controls)
+        self._controls.setVisible(target is not None)
+
+    def _sync_controls_sound(self, controls: CameraControls) -> None:
+        """Sound is offered where the tile's speaker is: on a camera with
+        audio that a wall shows now."""
+        target = controls.target
+        state = AUDIO_NONE
+        if target is not None and not target.smart:
+            shown = any(
+                wall.has_audio(target.tile_id) and target.tile_id in wall.visible_camera_ids()
+                for wall in self._walls()
+            )
+            if shown:
+                state = AUDIO_ON if self._listening == target.tile_id else AUDIO_AVAILABLE
+        controls.set_sound(state)
 
     def _ipc_endpoint(self) -> str:
         return str(getattr(self._ipc, "endpoint", getattr(self._ipc, "_endpoint", "")))
@@ -1195,6 +1279,8 @@ class MainWindow(QMainWindow):
         self._restream_page.shutdown()
         self._smart_page.shutdown()
         self._alert_actions.shutdown()
+        self._controls.shutdown()
+        self._controls_overlay.shutdown()
         for dialog in list(self._ptz_dialogs.values()):
             dialog.close()
         self._ptz_dialogs.clear()
@@ -1265,11 +1351,16 @@ class MainWindow(QMainWindow):
         if camera.id not in self._ptz_dialogs:
             dialog = PtzDialog(self._ipc_endpoint(), camera.id, camera.name, self)
             self._ptz_dialogs[camera.id] = dialog
-            dialog.closed.connect(lambda: self._ptz_dialogs.pop(camera.id, None))
+            dialog.closed.connect(lambda: self._on_ptz_closed(camera.id))
         dialog = self._ptz_dialogs[camera.id]
         dialog.show()
         dialog.raise_()
         dialog.activateWindow()
+
+    def _on_ptz_closed(self, cam_id: str) -> None:
+        self._ptz_dialogs.pop(cam_id, None)
+        if not self._shutting_down:
+            self._controls.refresh_views()  # saved or deleted there
 
     def _on_picture_health(self, cam_id: str | None) -> None:
         """One modeless Picture Health window per camera; nothing is asked of
@@ -1531,8 +1622,7 @@ class MainWindow(QMainWindow):
             show_message(self, "Backend Error", e.message, kind="warning")
             return
         if self._selected_cam_id == cam_id:
-            self._selected_cam_id = None
-            self._toolbar.set_camera_selected(False)
+            self._select_tile(None)
         self._refresh_all()
 
     # ------------------------------------------------------------------
@@ -2120,6 +2210,10 @@ class MainWindow(QMainWindow):
         window.wall.cell_picture_health_requested.connect(self._on_picture_health)
         window.wall.cell_bookmark_requested.connect(self._on_bookmark)
         window.wall.cell_talk_requested.connect(self._on_talk)
+        window.wall.cell_single_click.connect(self._select_tile)
+        window.wall.smart_clicked.connect(self._select_tile)
+        overlay = self._make_controls_overlay(window.wall)
+        window.closed.connect(lambda _window, box=overlay: box.shutdown())
         window.wall.cell_remove_requested.connect(self._on_remove_camera)
         window.wall.cell_find_requested.connect(self._on_find_camera)
         window.wall.camera_arrival_requested.connect(
@@ -2665,6 +2759,7 @@ class MainWindow(QMainWindow):
         logger.debug("Entering solo mode for cam_id=%s", cam_id)
         # The wall's own tiles show it: no set_grid (it rebuilds them all).
         self._wall.set_solo_camera(cam_id)
+        self._select_tile(cam_id)
         self._update_page_display()
         if not self.isFullScreen():
             # One camera full screen: the extra windows stay as they are.
@@ -2688,6 +2783,7 @@ class MainWindow(QMainWindow):
             if self._pre_solo_grid is not None and not self._wall.solo:
                 self._exit_solo()  # the one shown alone was switched off
             self._update_page_display()
+        self._sync_controls()  # played, stopped or switched off
         if self._smart_watch.shown:
             self._wall.check_smart()
         for window in self._detached:
@@ -3138,6 +3234,7 @@ class MainWindow(QMainWindow):
         for wall in self._walls():
             wall.set_listening(cam_id)
         self._view_lease.set_audio_camera(cam_id)
+        self._sync_controls_sound(self._controls)
 
     def changeEvent(self, event: QEvent) -> None:
         if event.type() == QEvent.Type.WindowStateChange:
@@ -3180,6 +3277,7 @@ class MainWindow(QMainWindow):
             elif isinstance(info, str):
                 for wall in self._walls():
                     wall.set_camera_codec(cam_id, info)
+        self._sync_controls_sound(self._controls)
         self._rec_states = {k: v for k, v in rec_states.items() if isinstance(v, str)}
         for cam_id, rec_state in self._rec_states.items():
             for wall in self._walls():
