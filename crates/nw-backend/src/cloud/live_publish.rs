@@ -29,7 +29,8 @@
 //! The camera's sound, decoded to samples for the publication's audio track
 //! (only the sound is decoded, never the video), comes from the same shared
 //! connection; watching the sub stream of a camera whose sub stream has no
-//! sound, it comes from the main stream's (the recording's) connection. On a
+//! sound, or that promises some and sends none (`SILENT_AFTER`), it comes
+//! from the main stream's (the recording's) connection. On a
 //! dedicated connection a camera known to send audio gets an audio-only
 //! connection to its main stream ([`crate::pipeline::audio::LiveAudio`]).
 //!
@@ -341,6 +342,10 @@ impl Drop for SharedRun {
 const CONFIG_CHECK: Duration = Duration::from_secs(2);
 /// Longest wait for a unit, so a stop is observed promptly.
 const RECV_SLICE: Duration = Duration::from_millis(100);
+/// A sub stream that says it has sound and sent none this long after its first
+/// picture is taken to be silent: some cameras describe the main stream's
+/// sound on both and send it on one.
+const SILENT_AFTER: Duration = Duration::from_secs(3);
 
 enum Forwarded {
     Stopped,
@@ -406,6 +411,43 @@ impl Sound {
     /// The stream restarted: its timeline starts again.
     fn reset(&mut self) {
         self.decoder = None;
+    }
+}
+
+/// Where a publication's sound comes from: its own stream, or for a sub
+/// stream without any, the main stream's (the recording's) connection.
+#[derive(Default)]
+struct SoundFrom {
+    /// This stream's first picture.
+    since: Option<Instant>,
+    /// This stream has sound that can be played.
+    own: bool,
+    main: Option<Subscription>,
+    /// When the main stream was last asked for.
+    asked: Option<Instant>,
+}
+
+impl SoundFrom {
+    /// Whether to ask the main stream for its sound now. `described`: what
+    /// this stream says about its sound (`None`: not known yet).
+    fn wants_main(&self, described: Option<Option<&str>>, now: Instant) -> bool {
+        let Some(since) = self.since else {
+            return false;
+        };
+        if self.own || self.main.is_some() {
+            return false;
+        }
+        if self
+            .asked
+            .is_some_and(|at| now.saturating_duration_since(at) < CONFIG_CHECK)
+        {
+            return false;
+        }
+        let promised = match described {
+            Some(label) => label.is_some_and(audio::recordable),
+            None => true,
+        };
+        !promised || now.saturating_duration_since(since) >= SILENT_AFTER
     }
 }
 
@@ -491,35 +533,26 @@ impl SharedSource {
         Ok((subscription, url))
     }
 
-    /// Where the sound comes from: this stream, when it has a track the hub
-    /// keeps; for the sub stream without one, the main stream's connection.
-    fn sound_source(&self, subscription: &Subscription) -> (bool, Option<Subscription>) {
-        let own = subscription
-            .audio_label()
-            .flatten()
-            .is_some_and(|label| audio::recordable(&label));
-        if own || self.representation != Representation::Sub {
-            return (own, None);
-        }
+    /// The main stream's sound, on the connection it already has; `None`
+    /// while the main stream is not known to have any that can be played.
+    fn main_sound(&self) -> Option<Subscription> {
         let state = self.state.blocking_read();
-        let main_has_sound = state
+        if !state
             .camera_audio(&self.camera_id)
-            .is_some_and(|label| audio::recordable(&label));
-        let main = main_has_sound
-            .then(|| {
-                state
-                    .subscribe_stream(
-                        &self.camera_id,
-                        "main",
-                        SubscriberPolicy {
-                            consumer: crate::streams::queue::ConsumerKind::Browser,
-                            ..SubscriberPolicy::live_sound()
-                        },
-                    )
-                    .ok()
-            })
-            .flatten();
-        (false, main)
+            .is_some_and(|label| audio::recordable(&label))
+        {
+            return None;
+        }
+        state
+            .subscribe_stream(
+                &self.camera_id,
+                "main",
+                SubscriberPolicy {
+                    consumer: crate::streams::queue::ConsumerKind::Browser,
+                    ..SubscriberPolicy::live_sound()
+                },
+            )
+            .ok()
     }
 
     /// Join (starting it if need be) the transcode of this camera stream,
@@ -548,8 +581,7 @@ impl SharedSource {
 
     fn forward(&self, subscription: &Subscription, url: &str) -> Forwarded {
         let mut converter: Option<(gstreamer::Caps, AnnexB)> = None;
-        // Decided at the first picture, once the stream was described.
-        let mut sound_from: Option<(bool, Option<Subscription>)> = None;
+        let mut sound_from = SoundFrom::default();
         let mut sound = Sound::default();
         // Joined once the stream proves to be H.265 and this session asked
         // for a transcode; the video then comes from it, the sound as ever
@@ -596,9 +628,7 @@ impl SharedSource {
                             }
                         }
                     }
-                    if sound_from.is_none() {
-                        sound_from = Some(self.sound_source(subscription));
-                    }
+                    sound_from.since.get_or_insert_with(Instant::now);
                     let h265 = converter
                         .as_ref()
                         .is_some_and(|(_, convert)| convert.codec == VideoCodec::H265);
@@ -620,15 +650,18 @@ impl SharedSource {
                     }
                 }
                 Some(Delivery::Unit { unit, .. }) => {
-                    if matches!(sound_from, Some((true, _))) {
+                    if sound_from.main.is_none() {
                         sound.push(&unit, &self.units, &self.camera_id);
+                        sound_from.own |= sound.decoder.is_some();
                     }
                 }
                 Some(Delivery::Discontinuity { .. }) => {
                     // The connection is being rebuilt; the viewer restarts at
                     // its next keyframe, the sound with its new timeline.
                     self.units.resync();
-                    sound.reset();
+                    if sound_from.main.is_none() {
+                        sound.reset();
+                    }
                     converter = None;
                 }
                 None if subscription.state().phase == Phase::Closed => {
@@ -636,7 +669,20 @@ impl SharedSource {
                 }
                 None => {}
             }
-            if let Some((_, Some(main))) = &sound_from {
+            if self.representation == Representation::Sub
+                && sound_from.wants_main(
+                    subscription.audio_label().as_ref().map(Option::as_deref),
+                    Instant::now(),
+                )
+            {
+                sound_from.asked = Some(Instant::now());
+                sound_from.main = self.main_sound();
+                if sound_from.main.is_some() {
+                    tracing::info!(cam_id = %self.camera_id, "The sub stream sends no sound; live view plays the main stream's");
+                    sound = Sound::default();
+                }
+            }
+            if let Some(main) = &sound_from.main {
                 while let Some(item) = main.recv(Duration::ZERO) {
                     match item {
                         Delivery::Unit { unit, .. } => {
@@ -1145,6 +1191,70 @@ mod tests {
         assert!(sound.failed);
         sound.reset();
         assert!(sound.decoder.is_none());
+    }
+
+    #[test]
+    fn a_sub_stream_without_sound_borrows_the_main_streams() {
+        let now = Instant::now();
+        let later = |ms| now + Duration::from_millis(ms);
+        let aac = Some(Some("AAC"));
+        let mut from = SoundFrom::default();
+        assert!(!from.wants_main(Some(None), now), "no picture yet");
+        from.since = Some(now);
+        // It says it has none, or none that can be played: at once.
+        assert!(from.wants_main(Some(None), now));
+        assert!(from.wants_main(Some(Some("G.726")), now));
+        // It says it has some: given a moment, then taken to be silent.
+        assert!(!from.wants_main(aac, later(2_900)));
+        assert!(from.wants_main(aac, later(3_000)));
+        assert!(from.wants_main(None, later(3_000)));
+        // The main stream had none to give: asked again, not all the time.
+        from.asked = Some(later(3_000));
+        assert!(!from.wants_main(aac, later(3_100)));
+        assert!(from.wants_main(aac, later(5_000)));
+        // Its own sound is always kept.
+        from.own = true;
+        assert!(!from.wants_main(aac, later(60_000)));
+    }
+
+    /// Real camera connections: `tests/core/nwcore/rtsp_camera.py --audio on`
+    /// at `NW_E2E_MAIN_URL`, `--audio silent` at `NW_E2E_SUB_URL`.
+    #[test]
+    #[ignore = "needs the two test cameras above"]
+    fn a_silent_sub_stream_is_heard_through_the_main_stream() {
+        let url = |name| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+        let (main, sub) = (url("NW_E2E_MAIN_URL"), url("NW_E2E_SUB_URL"));
+        gstreamer::init().unwrap();
+        let camera = camera(&main, Some(&sub));
+        let state = state_with(vec![camera.clone()]);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let entered = rt.enter();
+        state.blocking_write().restart_ingest(&camera);
+        let opener = CameraLiveSourceOpener::new(Arc::clone(&state), Arc::default());
+        let (units, feed) = channel();
+        let mut samples = feed.take_audio().unwrap();
+        let run = opener
+            .open("cam-1", Representation::Sub, units)
+            .unwrap_or_else(|_| panic!("the sub stream can be forwarded"));
+        let second = Duration::from_secs(1);
+        let heard = rt.block_on(async {
+            tokio::time::timeout(20 * second, feed.next()).await.ok()?;
+            let picture = Instant::now();
+            Some(
+                tokio::time::timeout(15 * second, samples.recv())
+                    .await
+                    .map(|_| picture.elapsed()),
+            )
+        });
+        run.stop();
+        let known = state.blocking_read().camera_audio("cam-1");
+        drop(entered);
+        rt.shutdown_background(); // the ingest never ends by itself
+        assert_eq!(known.as_deref(), Some("G.711 A-law"), "the main stream");
+        let heard = heard
+            .expect("a picture arrives")
+            .expect("the sound of the main stream arrives");
+        assert!(heard < 8 * second, "heard after {heard:?}");
     }
 
     #[test]

@@ -18,9 +18,12 @@ a few checkout-local locations are tried too.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import signal
+import socket
 import sys
+import threading
 from pathlib import Path
 
 
@@ -47,10 +50,56 @@ def _import_gi():  # type: ignore[no-untyped-def]
     import gi
 
     gi.require_version("Gst", "1.0")
+    gi.require_version("GstRtsp", "1.0")
     gi.require_version("GstRtspServer", "1.0")
-    from gi.repository import GLib, Gst, GstRtspServer
+    from gi.repository import GLib, Gst, GstRtsp, GstRtspServer
 
-    return GLib, Gst, GstRtspServer
+    return GLib, Gst, GstRtsp, GstRtspServer
+
+
+def _without_sound(port: int, camera: int) -> int:
+    """Listen on ``port`` for the camera on ``camera`` and hold back its sound.
+
+    Over TCP every RTP packet carries its channel; the sound, set up second, is
+    channel 2.
+    """
+
+    def upstream(client: socket.socket, server: socket.socket) -> None:
+        with contextlib.suppress(OSError):
+            while data := client.recv(65536):
+                server.sendall(data)
+        with contextlib.suppress(OSError):
+            server.shutdown(socket.SHUT_RDWR)
+
+    def downstream(client: socket.socket, server: socket.socket) -> None:
+        with contextlib.suppress(OSError), client, server, server.makefile("rb") as stream:
+            while first := stream.read(1):
+                if first == b"$":
+                    header = stream.read(3)
+                    packet = stream.read(int.from_bytes(header[1:], "big"))
+                    if header[0] != 2:
+                        client.sendall(first + header + packet)
+                    continue
+                head = first + stream.readline()
+                while (line := stream.readline()).strip():
+                    head += line
+                length = 0
+                for line in head.lower().splitlines():
+                    if line.startswith(b"content-length:"):
+                        length = int(line.split(b":")[1])
+                client.sendall(head + b"\r\n" + stream.read(length))
+
+    listener = socket.create_server(("127.0.0.1", port))
+
+    def accept() -> None:
+        while True:
+            client, _ = listener.accept()
+            server = socket.create_connection(("127.0.0.1", camera))
+            for relay in (upstream, downstream):
+                threading.Thread(target=relay, args=(client, server), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    return listener.getsockname()[1]
 
 
 def main() -> None:
@@ -63,25 +112,41 @@ def main() -> None:
     parser.add_argument("--fps", type=int, default=15)
     parser.add_argument("--gop", type=int, default=30, help="frames between keyframes")
     parser.add_argument("--pattern", default="ball")
+    parser.add_argument(
+        "--audio",
+        choices=("none", "on", "silent"),
+        default="none",
+        help="G.711 sound; silent: described like it, never sent (some cameras' sub streams)",
+    )
     options = parser.parse_args()
     try:
-        GLib, Gst, GstRtspServer = _import_gi()  # noqa: N806 (GObject module names)
+        GLib, Gst, GstRtsp, GstRtspServer = _import_gi()  # noqa: N806 (GObject module names)
     except (ImportError, ValueError):
         _reexec_with_runtime()
-        GLib, Gst, GstRtspServer = _import_gi()  # noqa: N806 (GObject module names)
+        GLib, Gst, GstRtsp, GstRtspServer = _import_gi()  # noqa: N806 (GObject module names)
     Gst.init(None)
     server = GstRtspServer.RTSPServer()
     server.set_address("127.0.0.1")
-    server.set_service(str(options.port))
+    silent = options.audio == "silent"
+    server.set_service("0" if silent else str(options.port))
     factory = GstRtspServer.RTSPMediaFactory()
     factory.set_launch(
         f"( videotestsrc is-live=true pattern={options.pattern} ! "
         f"video/x-raw,width={options.width},height={options.height},framerate={options.fps}/1 ! "
         f"videoconvert ! x264enc tune=zerolatency speed-preset=ultrafast bitrate={options.kbps} "
         f"key-int-max={options.gop} threads=1 ! h264parse name=parse ! "
-        "rtph264pay name=pay0 pt=96 config-interval=1 )"
+        "rtph264pay name=pay0 pt=96 config-interval=1"
+        + (
+            " audiotestsrc is-live=true wave=ticks samplesperbuffer=160 ! "
+            "audio/x-raw,rate=8000,channels=1 ! alawenc ! rtppcmapay name=pay1 pt=8"
+            if options.audio != "none"
+            else ""
+        )
+        + " )"
     )
     factory.set_shared(True)
+    if silent:
+        factory.set_protocols(GstRtsp.RTSPLowerTrans.TCP)
     keyframes = {"send": True}
 
     def without_keyframes(_pad, info):  # type: ignore[no-untyped-def]
@@ -106,7 +171,10 @@ def main() -> None:
     if not server.attach(None):
         print("could not attach the RTSP server", file=sys.stderr)
         sys.exit(2)
-    print(f"ready {server.get_bound_port()}", flush=True)
+    port = server.get_bound_port()
+    if silent:
+        port = _without_sound(options.port, port)
+    print(f"ready {port}", flush=True)
     GLib.MainLoop().run()
 
 
