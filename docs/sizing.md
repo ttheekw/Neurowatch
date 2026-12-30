@@ -70,13 +70,13 @@ The **Space limit** and the **Storage calculator** (**Settings → Recording**) 
 
 Each column is one machine, copied from the [Performance and reliability](technical/performance.md) page. Processor figures are the recorder's own; one core means one processor core fully busy.
 
-| | Raspberry Pi | Windows laptop | 64 cameras |
+| | Raspberry Pi | Intel Core i7-8750H | 64 cameras |
 |---|---|---|---|
-| Machine | Raspberry Pi 3 Model B+: Cortex-A53, 4 cores, 1.4 GHz; 1 GB memory; 64 GB SD card; Debian 13 (Raspberry Pi OS), 64-bit, headless | ASUS Strix GL703GM: Intel Core i7-8750H, 6 cores, 12 threads; 16 GB memory; 1 TB SATA hard disk; Windows 11 Home | Intel Core i7-8650U: 4 cores, 8 threads, 1.9 GHz base; Intel UHD Graphics 620 (integrated), decoding with VA-API; 16 GB memory; NVMe SSD; Ubuntu 26.04; two monitors |
+| Machine | Raspberry Pi 3 Model B+: Cortex-A53, 4 cores, 1.4 GHz; 1 GB memory; 64 GB SD card; Debian 13 (Raspberry Pi OS), 64-bit, headless | Intel Core i7-8750H, 6 cores, 12 threads; 16 GB memory; 1 TB SATA hard disk; Windows 11 Home | Intel Core i7-8650U: 4 cores, 8 threads, 1.9 GHz base; Intel UHD Graphics 620 (integrated), decoding with VA-API; 16 GB memory; NVMe SSD; Ubuntu 26.04; two monitors |
 | NeuroWatch | 0.2.2 for 21 hours; 0.2.3 for a night | 0.2.2 for 13 hours; 0.2.3 for a night | 0.2.3, built without the 16-camera limit |
 | Cameras | 6 at 1920×1080: four H.265, two H.264 | 5 at 1920×1080: four H.265, one H.264 | 64, half H.264 and half H.265: main stream 1920×1080 at 15 fps and about 2.2 Mbit/s (recorded), sub stream 640×360 at 15 fps (shown on the wall) |
 | Video received | 10 to 19 Mbit/s | 6 to 12 Mbit/s | about 2.2 Mbit/s for each camera's main stream |
-| Recording | median 37% of one core (9% of the Pi); memory 36 to 70 MB | median 50% of one core (4% of the laptop); memory 68 to 85 MB | about 1.4 to 1.5 cores; memory 0.20 GB; graphics chip 2% busy; 18 to 19 MB/s written |
+| Recording | median 37% of one core (9% of the Pi); memory 36 to 70 MB | median 50% of one core (4% of the whole machine); memory 68 to 85 MB | about 1.4 to 1.5 cores; memory 0.20 GB; graphics chip 2% busy; 18 to 19 MB/s written |
 | Live view | not measured (headless) | not measured | 41 on screen, up to 64: recorder 2.20 cores, desktop app 0.96 cores; graphics chip 83% busy; memory 1.96 GB and 1.57 GB; 19 MB/s written |
 | Reliability | no restart or crash in 21 hours; overnight on 0.2.3, every camera that stayed online was recorded 100% of the time | no restart or crash in 13 hours; overnight on 0.2.3, every camera that stayed online was recorded 100% of the time | every camera on screen decoded at its full 15 fps, with no decoder drops |
 | Details | [Continuous recording](technical/performance.md#continuous), [A night of recording](technical/performance.md#overnight) | [Continuous recording](technical/performance.md#continuous), [A night of recording](technical/performance.md#overnight) | [64 cameras on one machine](technical/performance.md#sixty-four) |
@@ -131,7 +131,7 @@ No camera count is given for any of these:
 
 - Raspberry Pi 4 and Pi 5, and live view on any Raspberry Pi.
 - NVIDIA or AMD graphics. The only graphics chip measured is the Intel UHD Graphics 620.
-- Windows with live view, or with many cameras. The Windows laptop recorded 5.
+- Windows with live view, or with many cameras. The Windows PC with an Intel Core i7-8750H recorded 5.
 - The plugins, NeuroWatch Motion and NeuroWatch Detect, at scale.
 - 25 fps cameras, sharper sub streams or higher bit rates at the 64-camera scale.
 - Playback, export and browser viewing while many cameras record.

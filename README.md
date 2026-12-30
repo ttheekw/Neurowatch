@@ -34,7 +34,7 @@
   <a href="https://github.com/ttheekw/Neurowatch/releases/latest">Release notes and checksums</a> ·
   <a href="#installing">Installation help</a> ·
   <a href="docs/system-requirements.md">System requirements</a> ·
-  <a href="#64-cameras-recording-and-live-cpu-memory-and-graphics-card-use">64-camera benchmark</a>
+  <a href="#how-many-cameras-can-a-6-core-pc-handle-64-cameras-recording-and-live">64-camera benchmark</a>
 </p>
 
 <p align="center">
@@ -74,7 +74,7 @@ NeuroWatch is **free and open source** ([Apache-2.0](LICENSE)), including its Ne
 - [Features](#features)
 - [How it works](#how-it-works)
 - [Performance and reliability](#performance-and-reliability)
-  - [64 cameras recording and live: CPU, memory and graphics card use](#64-cameras-recording-and-live-cpu-memory-and-graphics-card-use)
+  - [How many cameras can a 6-core PC handle? 64 cameras recording and live](#how-many-cameras-can-a-6-core-pc-handle-64-cameras-recording-and-live)
 - [Installing](#installing)
 - [Getting started](#getting-started)
 - [Everyday use](#everyday-use)
@@ -356,9 +356,11 @@ Load figures for your setup are not something a README can give: the load depend
 
 ## Performance and reliability
 
-### 64 cameras recording and live: CPU, memory and graphics card use
+### How many cameras can a 6-core PC handle? 64 cameras recording and live
 
-**Measured and published with live viewing included.** On 31 December 2026, NeuroWatch recorded 64 cameras and showed all 64 live on one 8×8 video wall. NeuroWatch used 33.8% of the CPU with Direct3D 12, 34.0% with NVIDIA NVDEC and 47.4% with CPU-only decoding.
+**About a third of a 6-core CPU recorded 64 cameras and showed all 64 live.**
+
+On 31 December 2026, NeuroWatch recorded 64 cameras and showed all 64 live on one 8×8 video wall. The PC had an Intel Core i7-8750H (6 cores, 12 threads), 16 GB RAM, an NVIDIA GTX 1060 6 GB and Windows 11. NeuroWatch used 33.8% of the CPU with Direct3D 12, 34.0% with NVIDIA NVDEC and 47.4% with CPU-only decoding. 100% CPU means the whole machine. This 6-core PC with a GTX 1060 handled a 64-camera site while every camera was recording and shown live.
 
 How it was measured: the same 64-camera setup was run in three decoding modes, with all 64 cameras recording and displayed live at the same time. Resource use was recorded for NeuroWatch recording and decoding, for drawing the video wall, for NeuroWatch memory, and for the whole system. Results apply to this machine and setup.
 
@@ -403,7 +405,7 @@ Results are for these machines and cameras; other setups differ.
 | Run | Machine | What it used |
 |---|---|---|
 | 21 hours, 6 cameras recording (1080p, H.264 and H.265) | Raspberry Pi 3 B+, 1 GB, SD card | about 37% of one core (9% of the Pi), under 75 MB of memory, no restart |
-| 13 hours, 5 cameras recording (1080p) | Windows laptop, Core i7-8750H, 16 GB | about half of one core (4% of the laptop), under 90 MB of memory, no restart |
+| 13 hours, 5 cameras recording (1080p) | Intel Core i7-8750H, 6 cores, 12 threads, 16 GB, Windows 11 | about half of one core (4% of the whole machine), under 90 MB of memory, no restart |
 | A night on 0.2.3, checked camera by camera | both of the above | every camera that stayed online recorded 100% of the time |
 | **64 cameras recorded and viewed live at the same time**, across two monitors | Core i7-8650U, 16 GB, integrated graphics, two monitors | recording alone about 1.5 cores and 66 GB of disk an hour; with cameras on both screens the graphics chip was the first limit (83% busy), then memory |
 

@@ -2,14 +2,14 @@
 
 # Performance and reliability
 
-Measured runs on real machines: 64 cameras recorded and viewed live at the same time on one machine with two monitors, continuous recording on a Raspberry Pi 3 and a Windows laptop, and a night of recording checked camera by camera. Results are for these machines and cameras; other setups differ.
+Measured runs on real machines: 64 cameras recorded and viewed live at the same time on one machine with two monitors, continuous recording on a Raspberry Pi 3 and a Windows PC with an Intel Core i7-8750H, and a night of recording checked camera by camera. Results are for these machines and cameras; other setups differ.
 
 <a id="in-short"></a>
 ## In short
 
 - **One machine recorded 64 cameras and showed them live at the same time** across **two monitors**, up to all 64 on screen at once: recording took about **1.5 processor cores** and wrote **66 GB an hour**, and the graphics chip, not the processor, was the first limit.
 - **A Raspberry Pi 3 recorded six 1080p cameras** for 21 hours on about **37% of one core** (9% of the Pi) and **under 75 MB of memory**, with no restart.
-- **A Windows laptop recorded five 1080p cameras** for 13 hours on about **half of one core** (4% of the laptop) and **under 90 MB of memory**, with no restart.
+- **A Windows PC with an Intel Core i7-8750H (6 cores, 12 threads) and 16 GB recorded five 1080p cameras** for 13 hours on about **half of one core** (4% of the whole machine) and **under 90 MB of memory**, with no restart.
 - **Overnight on 0.2.3, every camera that stayed online was recorded 100% of the time.**
 
 > **Note: The 64-camera benchmark of 31 December 2026.** 64 cameras recording and shown live on one 8×8 video wall, in three decoding modes, with CPU, memory and graphics card use: [64-camera benchmark](https://neurowatch.app/benchmarks/64-cameras). The runs below are earlier tests.
@@ -23,9 +23,9 @@ NeuroWatch 0.2.2 recording every camera continuously, in one-minute files, on 3 
 
 *The two machines*
 
-|  | Raspberry Pi | Windows laptop |
+|  | Raspberry Pi | Intel Core i7-8750H PC |
 |---|---|---|
-| Model | Raspberry Pi 3 Model B+ | ASUS Strix GL703GM |
+| Machine | Raspberry Pi 3 Model B+ | Windows PC |
 | Processor | Cortex-A53, 4 cores, 1.4 GHz | Intel Core i7-8750H, 6 cores, 12 threads |
 | Memory | 1 GB | 16 GB |
 | Recording drive | 64 GB SD card | 1 TB SATA hard disk |
@@ -35,9 +35,9 @@ NeuroWatch 0.2.2 recording every camera continuously, in one-minute files, on 3 
 
 *Results*
 
-|  | Raspberry Pi (6 cameras, 21 hours) | Windows laptop (5 cameras, 13 hours) |
+|  | Raspberry Pi (6 cameras, 21 hours) | Intel Core i7-8750H PC (5 cameras, 13 hours) |
 |---|---|---|
-| Processor | median 37% of one core (9% of the Pi) | median 50% of one core (4% of the laptop) |
+| Processor | median 37% of one core (9% of the Pi) | median 50% of one core (4% of the whole machine) |
 | Memory | 36 to 70 MB | 68 to 85 MB |
 | Threads | 74 to 78 | 66 to 74 |
 | Restarts and crashes | none | none |
@@ -49,7 +49,7 @@ NeuroWatch 0.2.3 on the same two machines, from 23:20 on 4 December to about 10:
 
 *Recording coverage*
 
-|  | Windows laptop (5 cameras) | Raspberry Pi (6 cameras) |
+|  | Intel Core i7-8750H PC (5 cameras) | Raspberry Pi (6 cameras) |
 |---|---|---|
 | Time covered by saved video | 100% | 100% |
 | Crashes, self-restarts, recordings that failed | none | none |

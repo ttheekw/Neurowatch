@@ -24,5 +24,5 @@ Technical documentation for engineers: which process does what, how video moves 
 
 ## Engineering
 
-- [Performance and reliability](performance.md): 64 cameras recorded and viewed live at the same time on one machine with two monitors, and a day of recording on a Raspberry Pi 3 and a Windows laptop.
+- [Performance and reliability](performance.md): 64 cameras recorded and viewed live at the same time on one machine with two monitors, and a day of recording on a Raspberry Pi 3 and an Intel Core i7-8750H PC.
 - [Engineering in Rust](rust.md): Why the NeuroWatch recorder is written in Rust, the rules its code follows for locks, errors and streaming threads, how it is tested, and its licence.
