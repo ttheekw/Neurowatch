@@ -1,5 +1,9 @@
 //! On-demand ONVIF PTZ sessions. Short camera timeouts plus expiring backend
 //! leases stop continuous movement even if the desktop or connection vanishes.
+//!
+//! What each camera can do is asked ahead of the first use ([`ahead`]) and
+//! remembered with its session.
+pub mod ahead;
 mod parse;
 #[cfg(test)]
 mod tests;
@@ -11,9 +15,9 @@ use nw_core::camera::CameraConfig;
 use parse::{escape, Options, Profile};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -36,15 +40,18 @@ struct Remote {
     owner: String,
     until: Instant,
 }
+/// The camera answered: it has nothing to move.
+const FIXED: &str = "This camera does not advertise a PTZ service";
 impl Remote {
-    async fn connect(camera: &CameraConfig) -> Result<Self, OnvifError> {
+    /// `None`: the camera answered, and has nothing to move.
+    async fn connect(camera: &CameraConfig) -> Result<Option<Self>, OnvifError> {
         let found =
             tokio::time::timeout(Duration::from_secs(12), crate::onvif_events::detect(camera))
                 .await
                 .map_err(|_| OnvifError::Unreachable("ONVIF detection timed out".into()))??;
-        let url = found.endpoint.ptz_url.clone().ok_or_else(|| {
-            OnvifError::Invalid("This camera does not advertise a PTZ service".into())
-        })?;
+        let Some(url) = found.endpoint.ptz_url.clone() else {
+            return Ok(None);
+        };
         let credentials = crate::onvif_events::credentials(camera);
         let capabilities = found
             .client
@@ -60,7 +67,10 @@ impl Remote {
             .client
             .call(&media, "<trt:GetProfiles/>", credentials.as_ref())
             .await?;
-        let profile = parse::profile(&profiles)?;
+        let profile = match parse::profile(&profiles) {
+            Err(OnvifError::Invalid(why)) if why == parse::NO_PTZ_PROFILE => return Ok(None),
+            found => found?,
+        };
         let options_body=format!("<tptz:GetConfigurationOptions><tptz:ConfigurationToken>{}</tptz:ConfigurationToken></tptz:GetConfigurationOptions>",escape(&profile.config));
         let options = parse::options(
             &found
@@ -82,7 +92,7 @@ impl Remote {
         } else {
             (false, true)
         };
-        Ok(Self {
+        Ok(Some(Self {
             client: found.client,
             credentials,
             url,
@@ -92,7 +102,7 @@ impl Remote {
             presets,
             owner: String::new(),
             until: Instant::now(),
-        })
+        }))
     }
     fn body(&self, operation: &str, extra: &str) -> String {
         format!(
@@ -132,11 +142,46 @@ impl Remote {
 struct Entry {
     fingerprint: String,
     remote: tokio::sync::Mutex<Option<Remote>>,
+    /// The camera answered that it has nothing to move.
+    fixed: AtomicBool,
     generation: AtomicU64,
+}
+impl Entry {
+    fn new(fingerprint: String) -> Arc<Self> {
+        Arc::new(Self {
+            fingerprint,
+            remote: tokio::sync::Mutex::new(None),
+            fixed: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+        })
+    }
+}
+/// The settings a session was opened with: another address or login is
+/// another session.
+fn fingerprint(camera: &CameraConfig) -> String {
+    format!(
+        "{}|{:?}|{:?}|{:?}",
+        camera.url, camera.username, camera.password_b64, camera.onvif
+    )
+}
+/// The address and login a camera is asked with.
+type Login = (String, Option<String>, Option<String>);
+fn login(camera: &CameraConfig) -> Option<Login> {
+    let host = crate::onvif_events::url_host(&camera.url)?;
+    let credentials = crate::onvif_events::credentials(camera);
+    Some((
+        host,
+        credentials.as_ref().map(|c| c.username.clone()),
+        credentials.map(|c| c.password),
+    ))
 }
 #[derive(Default)]
 pub struct PtzService {
     sessions: Mutex<HashMap<String, Arc<Entry>>>,
+    /// Logins a camera refused. Sent again only when somebody asks for it
+    /// (`refresh`): cameras lock an account after a few, video included, and
+    /// the controls ask by themselves whenever they are opened.
+    refused: Mutex<HashSet<Login>>,
 }
 impl PtzService {
     pub fn forget(&self, id: &str, hub: Arc<EventHub>) {
@@ -151,6 +196,29 @@ impl PtzService {
                     }
                 }
             });
+        }
+    }
+    /// Whether this camera, with these settings, has said what it can do.
+    fn asked(&self, camera: &CameraConfig) -> bool {
+        self.sessions.lock().is_ok_and(|sessions| {
+            sessions.get(&camera.id).is_some_and(|entry| {
+                entry.fingerprint == fingerprint(camera)
+                    && (entry.fixed.load(Ordering::SeqCst)
+                        // Locked: a session in use, or being opened now.
+                        || entry.remote.try_lock().map_or(true, |remote| remote.is_some()))
+            })
+        })
+    }
+    fn refused(&self, camera: &CameraConfig) -> bool {
+        login(camera).is_some_and(|login| self.refused.lock().is_ok_and(|r| r.contains(&login)))
+    }
+    fn set_refused(&self, camera: &CameraConfig, refused: bool) {
+        if let (Some(login), Ok(mut known)) = (login(camera), self.refused.lock()) {
+            if refused {
+                known.insert(login);
+            } else {
+                known.remove(&login);
+            }
         }
     }
     pub fn shutdown(&self, hub: Arc<EventHub>) {
@@ -222,22 +290,15 @@ impl PtzService {
         if !parse::token(owner) {
             return Err(OnvifError::Invalid("Invalid PTZ client id".into()));
         }
-        let fingerprint = format!(
-            "{}|{:?}|{:?}|{:?}",
-            camera.url, camera.username, camera.password_b64, camera.onvif
-        );
+        let fingerprint = fingerprint(camera);
         let entry = {
             let mut sessions = self
                 .sessions
                 .lock()
                 .map_err(|_| OnvifError::Invalid("PTZ sessions unavailable".into()))?;
-            let entry = sessions.entry(camera.id.clone()).or_insert_with(|| {
-                Arc::new(Entry {
-                    fingerprint: fingerprint.clone(),
-                    remote: tokio::sync::Mutex::new(None),
-                    generation: AtomicU64::new(0),
-                })
-            });
+            let entry = sessions
+                .entry(camera.id.clone())
+                .or_insert_with(|| Entry::new(fingerprint.clone()));
             if entry.fingerprint != fingerprint
                 || (method == "ptz.capabilities" && params["refresh"] == true)
             {
@@ -252,11 +313,7 @@ impl PtzService {
                         }
                     }
                 });
-                *entry = Arc::new(Entry {
-                    fingerprint,
-                    remote: tokio::sync::Mutex::new(None),
-                    generation: AtomicU64::new(0),
-                });
+                *entry = Entry::new(fingerprint);
             }
             Arc::clone(entry)
         };
@@ -264,12 +321,29 @@ impl PtzService {
         if method == "ptz.stop" && session.is_none() && params["force"] != true {
             return Ok(json!({"ok":true}));
         }
+        if session.is_none() && !entry.fixed.load(Ordering::SeqCst) {
+            if method == "ptz.capabilities" && params["refresh"] == true {
+                self.set_refused(camera, false);
+            } else if self.refused(camera) {
+                return Err(OnvifError::Unauthorized);
+            }
+            let found = tokio::time::timeout(Duration::from_secs(18), Remote::connect(camera))
+                .await
+                .map_err(|_| OnvifError::Unreachable("PTZ discovery timed out".into()))?;
+            if matches!(found, Err(OnvifError::Unauthorized)) {
+                self.set_refused(camera, true);
+            }
+            *session = found?;
+            entry.fixed.store(session.is_none(), Ordering::SeqCst);
+        }
         if session.is_none() {
-            *session = Some(
-                tokio::time::timeout(Duration::from_secs(18), Remote::connect(camera))
-                    .await
-                    .map_err(|_| OnvifError::Unreachable("PTZ discovery timed out".into()))??,
-            );
+            return if method == "ptz.capabilities" {
+                Ok(
+                    json!({"pan_tilt":false,"zoom":false,"relative_pan_tilt":false,"relative_zoom":false,"home":false,"presets":false}),
+                )
+            } else {
+                Err(OnvifError::Invalid(FIXED.into()))
+            };
         }
         let remote = session
             .as_mut()

@@ -320,7 +320,14 @@ keyframe of the camera's video stream.
 
 ### PTZ
 
-**PTZ Controls…** (right-click a live camera) finds the camera's PTZ service
+NeuroWatch asks a camera whether it can move shortly after the camera's video
+starts, a few cameras at a time, so the controls are ready when you open them.
+A camera that refuses the sign-in is not asked again until its address, user
+name or password changes, or you press **Detect / refresh** in the PTZ window;
+one that does not answer is asked again later, less and less often.
+
+The controls are under the camera list when you click a live camera, and in
+**PTZ Controls…** (right-click it). NeuroWatch finds the camera's PTZ service
 through `GetCapabilities`, the PTZ profile through `GetProfiles`, the axes and
 speeds the camera supports through `GetConfigurationOptions`, and whether it
 has a home position and presets through `GetNode`. Then:

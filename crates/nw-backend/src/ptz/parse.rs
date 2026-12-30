@@ -30,6 +30,8 @@ pub struct Profile {
     pub config: String,
     pub node: Option<String>,
 }
+/// What [`profile`] says of a camera whose profiles all lack PTZ.
+pub const NO_PTZ_PROFILE: &str = "This camera has no PTZ-enabled media profile";
 pub fn profile(reply: &str) -> Result<Profile, OnvifError> {
     let doc = document(reply)?;
     for p in doc
@@ -54,9 +56,7 @@ pub fn profile(reply: &str) -> Result<Profile, OnvifError> {
             }
         }
     }
-    Err(OnvifError::Invalid(
-        "This camera has no PTZ-enabled media profile".into(),
-    ))
+    Err(OnvifError::Invalid(NO_PTZ_PROFILE.into()))
 }
 #[derive(Debug, Clone)]
 pub struct Space {

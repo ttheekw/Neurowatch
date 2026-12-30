@@ -517,6 +517,13 @@ async fn run() -> anyhow::Result<()> {
         shutdown_tx.subscribe(),
     ));
 
+    // What each camera can do (pan, tilt, zoom), asked in the background so
+    // its controls open at once.
+    tokio::spawn(crate::ptz::ahead::run(
+        Arc::clone(&state),
+        shutdown_tx.subscribe(),
+    ));
+
     // Build stats collectors: real system/GPU probes + shared per-camera
     // health registry + shared IPC recorder.
     let ipc_recorder = IpcMetricsRecorder::new();

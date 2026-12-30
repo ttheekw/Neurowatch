@@ -38,15 +38,19 @@ fn ptz_parsing_advertises_only_safe_supported_axes_and_escapes_camera_values() {
 }
 
 #[derive(Default)]
-struct DeviceState {
+pub(super) struct DeviceState {
+    /// A camera with an ONVIF service and nothing to move.
+    pub(super) fixed: bool,
+    /// Takes no login (401).
+    pub(super) refuses: bool,
     fail_commands: bool,
-    calls: Vec<(String, String)>,
+    pub(super) calls: Vec<(String, String)>,
     position: (f64, f64, f64),
     presets: HashMap<String, (String, (f64, f64, f64))>,
 }
-struct Device {
-    camera: CameraConfig,
-    state: Arc<Mutex<DeviceState>>,
+pub(super) struct Device {
+    pub(super) camera: CameraConfig,
+    pub(super) state: Arc<Mutex<DeviceState>>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Device {
@@ -54,7 +58,7 @@ impl Drop for Device {
         self.task.abort();
     }
 }
-async fn device() -> Device {
+pub(super) async fn device() -> Device {
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = socket.local_addr().unwrap().port();
     let state = Arc::new(Mutex::new(DeviceState::default()));
@@ -100,6 +104,7 @@ async fn device() -> Device {
                     .unwrap()
                     .tag_name()
                     .name();
+                let refuses = state.lock().unwrap().refuses && operation != "GetSystemDateAndTime";
                 let response = {
                     let mut state = state.lock().unwrap();
                     state.calls.push((operation.into(), xml.to_string()));
@@ -109,6 +114,7 @@ async fn device() -> Device {
                         "GetSystemDateAndTime"=>"<GetSystemDateAndTimeResponse/>".into(),
                         // Advertised host is deliberately wrong: the client must pin it.
                         "GetCapabilities"=>format!("<GetCapabilitiesResponse><Capabilities><Media><XAddr>http://192.0.2.8:{port}/media</XAddr></Media><PTZ><XAddr>http://192.0.2.8:{port}/ptz</XAddr></PTZ></Capabilities></GetCapabilitiesResponse>"),
+                        "GetProfiles" if state.fixed =>"<GetProfilesResponse><Profiles token='video-only'/></GetProfilesResponse>".into(),
                         "GetProfiles"=>"<GetProfilesResponse><Profiles token='video-only'/><Profiles token='main'><PTZConfiguration token='cfg'><NodeToken>node</NodeToken></PTZConfiguration></Profiles></GetProfilesResponse>".into(),
                         "GetConfigurationOptions"=>options_xml("PT0.1S"),
                         "GetNode"=>"<Node><HomeSupported>true</HomeSupported><MaximumNumberOfPresets>8</MaximumNumberOfPresets></Node>".into(),
@@ -132,7 +138,9 @@ async fn device() -> Device {
                     }
                 };
                 let body = soap(&response);
-                let status = if response.contains("<s:Fault>") {
+                let status = if refuses {
+                    401
+                } else if response.contains("<s:Fault>") {
                     500
                 } else {
                     200
@@ -156,7 +164,7 @@ async fn device() -> Device {
         task,
     }
 }
-fn hub() -> Arc<EventHub> {
+pub(super) fn hub() -> Arc<EventHub> {
     Arc::new(EventHub::new(Arc::new(Mutex::new(
         crate::db::connection::open_in_memory().unwrap(),
     ))))
