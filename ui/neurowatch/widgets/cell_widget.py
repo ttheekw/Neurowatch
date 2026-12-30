@@ -242,6 +242,7 @@ class CellWidget(QWidget):
         self._motion_alert_click_at = -1.0
         self._mode: str = "live"  # "live" | "playback"
         self._info_shown = True  # the live bottom strip: clock, codec, rate
+        self._name_shown = True
         # Stream picked for this view from the context menu; None = Auto.
         self._stream_choice: str | None = None
         # slot -> (what it shows, rendered strip); see _cached_strip().
@@ -700,6 +701,13 @@ class CellWidget(QWidget):
         tile. A playback tile always shows it: its clock is the recording's."""
         if shown != self._info_shown:
             self._info_shown = shown
+            self.update()
+
+    def set_name_shown(self, shown: bool) -> None:
+        """Whether the label says the camera's name (a SMARTV opened large can
+        hide it). The recording dot and the badges stay."""
+        if shown != self._name_shown:
+            self._name_shown = shown
             self.update()
 
     def set_aspect(self, mode: str) -> None:
@@ -1499,7 +1507,7 @@ class CellWidget(QWidget):
         shown = self._camera or self._smart
         if shown is None:
             return
-        name = shown.name or "Camera"
+        name = (shown.name or "Camera") if self._name_shown else ""
         badge_label, badge_bg = self._badge()
         dpr = self.devicePixelRatioF()
         motion = self._motion
@@ -1597,7 +1605,8 @@ class CellWidget(QWidget):
         fonts = _overlay_fonts()
         padding_x = 6
         fm = QFontMetrics(fonts["name"])
-        text_w = fm.horizontalAdvance(name) + padding_x * 2
+        text_w = fm.horizontalAdvance(name) + padding_x * 2 if name else 0
+        gap = 3 if name else 0  # between the name and the status badge
         text_h = _TOP_HEIGHT
         dot = {"recording": _REC_DOT_RED, "scheduled": _REC_DOT_AMBER}.get(recording_state)
         dot_w = text_h + 1 if dot is not None else 0
@@ -1624,14 +1633,14 @@ class CellWidget(QWidget):
                 mw = _TOP_HEIGHT
             if motion and max_width < dot_w + bw + mw + 6 + name_least:
                 motion = False
-            fixed_width = dot_w + 3 + bw + (3 + mw if motion else 0)
+            fixed_width = dot_w + gap + bw + (3 + mw if motion else 0)
             available = max(0, max_width - fixed_width)
             if available < text_w:
                 text_w = available
                 name = fm.elidedText(
                     name, Qt.TextElideMode.ElideRight, max(0, text_w - 2 * padding_x)
                 )
-        width = dot_w + text_w + 3 + bw + (3 + mw if motion else 0)
+        width = dot_w + text_w + gap + bw + (3 + mw if motion else 0)
         if max_width is not None:
             width = min(width, max_width)
 
@@ -1656,13 +1665,13 @@ class CellWidget(QWidget):
             name,
         )
         # Status badge right of name
-        badge_rect = QRect(dot_w + text_w + 3, 0, bw, text_h)
+        badge_rect = QRect(dot_w + text_w + gap, 0, bw, text_h)
         painter.fillRect(badge_rect, badge_bg)
         painter.setPen(_LIVE_TEXT)
         painter.setFont(fonts["badge"])
         painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_label)
         if motion:
-            mx = dot_w + text_w + 3 + bw + 3
+            mx = dot_w + text_w + gap + bw + 3
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(_MOTION_BG)

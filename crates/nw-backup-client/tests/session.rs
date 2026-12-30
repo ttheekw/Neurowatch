@@ -23,8 +23,8 @@ use std::time::Duration;
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use ed25519_dalek::SigningKey;
 use nw_backup_client::{
-    tls_config, AssignFuture, Assigner, Assignment, Backup, Config, SealedTrack, SealedTrackSpec,
-    Status, NEEDS_UPDATE, NO_KEY,
+    tls_config, AssignFuture, Assigner, Assignment, Backup, Config, SealKeyPolicy, SealedTrack,
+    SealedTrackSpec, Status, NEEDS_UPDATE, NO_KEY,
 };
 use nw_backup_protocol::frame::{self, flags, Frame, MediaKind, MediaUnit, SealedPiece};
 use nw_backup_protocol::messages::{
@@ -348,6 +348,7 @@ fn config(ca: &[u8]) -> Config {
         node_key: SigningKey::from_bytes(&[7; 32]),
         recorder: "test".into(),
         tls: tls_config(Some(ca)).unwrap(),
+        seal_keys: SealKeyPolicy::portal_ticket(),
         outage_dir: None,
         memory_bytes_per_track: 1 << 20,
         disk_bytes_per_track: 0,

@@ -521,7 +521,8 @@ def test_the_tab_is_named_floor_plans(win) -> None:
     assert tab_label("floorplans") == "Floor plans"
     assert win._title_bar._tab_btns["floorplans"].text() == "Floor plans"
     win._title_bar.set_tab_badge("floorplans", 2)
-    assert win._title_bar._tab_btns["floorplans"].text() == "Floor plans (2)"
+    assert win._title_bar._tab_btns["floorplans"].text() == "Floor plans"
+    assert win._title_bar._tab_btns["floorplans"].badge_text() == "2"
 
 
 def test_right_click_sets_the_direction_and_takes_a_camera_off(qtbot, monkeypatch) -> None:

@@ -58,7 +58,7 @@ A conversion is shared by every such viewer of that stream: one decoder, then on
 <a id="thumbnails"></a>
 ## Thumbnails and connection tests
 
-A portal thumbnail comes from the recording's latest keyframe, decoded once; else from the camera's own ONVIF JPEG snapshot; else from one keyframe of its stream. A picture never opens a camera connection while one of the camera's streams is already open. Testing a camera from the portal reads its codec, size and frame rate from the stream parser, without decoding.
+A camera tile's picture is taken only when a paired browser asks, and is encrypted for that browser. It comes from the picture a desktop view already shows; else from the recording's latest keyframe, decoded once; else from the camera's own ONVIF JPEG snapshot; else from one keyframe of its stream. A picture never opens a camera connection while one of the camera's streams is already open. Testing a camera from the portal reads its codec, size and frame rate from the stream parser, without decoding.
 
 > **Not done or not measured.** The cloud's side (accounts, relaying, the media server) is not described in these pages. The recorder links to it outbound only; no port is opened on your network.
 

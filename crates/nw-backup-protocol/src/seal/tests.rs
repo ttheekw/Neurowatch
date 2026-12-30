@@ -668,6 +668,31 @@ fn a_policy_can_refuse_portal_keys() {
     ));
 }
 
+/// A recorder accepts the ticket's key only when it is the one its owner
+/// approved; the portal cannot put another in its place.
+#[test]
+fn only_the_approved_key_is_taken_from_a_ticket() {
+    let from = |seal_key, approved| {
+        TicketKeys {
+            ticket: &ticket(seal_key),
+            policy: SealKeyPolicy::approved(approved),
+        }
+        .key_for("cam-1")
+    };
+    let approved = Some(unhex32(PUBLIC_HEX));
+    assert_eq!(
+        from(Some(PUBLIC_HEX), approved).unwrap().public(),
+        &unhex32(PUBLIC_HEX)
+    );
+    assert_eq!(from(Some(PUBLIC_HEX), None), Err(SealKeyError::NotApproved));
+    let another = "09".to_owned() + &"00".repeat(31);
+    assert_eq!(
+        from(Some(&another), approved),
+        Err(SealKeyError::NotApproved)
+    );
+    assert_eq!(from(None, approved), Err(SealKeyError::Missing));
+}
+
 #[test]
 fn a_grant_from_another_ticket_is_refused() {
     let ticket_a = ticket(Some(PUBLIC_HEX));

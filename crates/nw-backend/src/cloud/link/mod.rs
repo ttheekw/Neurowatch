@@ -25,8 +25,6 @@ const OPERATION: &str = "metadata_check_in";
 pub const INVENTORY_OPERATION: &str = "inventory_snapshot";
 pub const PUBLISH_DIRECTIVES_OPERATION: &str = "publish_directives";
 pub const COVERAGE_OPERATION: &str = "recording_coverage";
-pub const THUMBNAIL_DEMAND_OPERATION: &str = "thumbnail_demand";
-pub const THUMBNAIL_BATCH_OPERATION: &str = "thumbnail_batch";
 pub const EVENT_NOTICE_DEMAND_OPERATION: &str = "event_notice_demand";
 pub const EVENT_NOTICES_OPERATION: &str = "event_notices";
 pub const DEPARTURE_OPERATION: &str = "departure";
@@ -51,7 +49,9 @@ pub mod services;
 mod websocket;
 mod windows_zone;
 pub use clock::CloudClock;
-pub use diagnostics::{diagnostics_snapshot, with_cleanup, SystemInfo, MAX_DIAGNOSTICS_BYTES};
+pub use diagnostics::{
+    diagnostics_snapshot, diagnostics_summary, with_cleanup, SystemInfo, MAX_DIAGNOSTICS_BYTES,
+};
 pub use exports::{
     ExportSource, SegmentLookup, WatermarkLookup, EXPORT_PULL_OPERATION, EXPORT_REPORT_OPERATION,
 };
@@ -101,6 +101,35 @@ pub struct RemoteConfigRequest {
     pub method: String,
     #[serde(default)]
     pub params: Value,
+    /// The media session a `media.watch` opened, named by the portal beside
+    /// the envelope ([`for_its_session`]).
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+/// The session a request to watch is for. The browser signs and seals its
+/// request before the portal has made the session, so the portal names it; a
+/// session the browser itself named (it asked again) is never replaced.
+fn for_its_session(request: &RemoteConfigRequest, params: &mut Value) {
+    if request.method != nw_cloud_protocol::media_session::WATCH_METHOD {
+        return;
+    }
+    if let (Some(session_id), Some(params)) = (&request.session_id, params.as_object_mut()) {
+        params
+            .entry("session_id")
+            .or_insert_with(|| Value::String(session_id.clone()));
+    }
+}
+
+impl From<nw_cloud_protocol::media_session::WatchRequest> for RemoteConfigRequest {
+    fn from(request: nw_cloud_protocol::media_session::WatchRequest) -> Self {
+        Self {
+            request_id: request.request_id,
+            method: request.method,
+            params: request.params,
+            session_id: Some(request.session_id),
+        }
+    }
 }
 
 /// Longest the cloud holds a configuration pull open; below the cloud
@@ -135,100 +164,6 @@ const DIAGNOSTICS_MIN_CYCLE: Duration = Duration::from_secs(4);
 const DIAGNOSTICS_UNSUPPORTED_RETRY: Duration = Duration::from_secs(300);
 /// Longest collecting one snapshot may take before the report goes without it.
 const DIAGNOSTICS_COLLECT_BUDGET: Duration = Duration::from_secs(2);
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ThumbnailImage {
-    pub camera_id: String,
-    pub jpeg_b64: String,
-}
-
-/// Longest the cloud holds a thumbnail-demand poll open waiting for a page
-/// to ask for snapshots; it answers the moment demand changes. Below the
-/// cloud client's 20 s request timeout.
-pub const THUMBNAIL_DEMAND_WAIT: Duration = Duration::from_secs(15);
-/// How often a camera that stays on screen gets a new snapshot.
-pub const THUMBNAIL_REFRESH: Duration = Duration::from_secs(30);
-/// A snapshot counts as due this much early, so it is not late by the time
-/// it has been captured and uploaded.
-pub const THUMBNAIL_DUE_SLACK: Duration = Duration::from_secs(1);
-/// Retry interval for a camera on screen that could not be captured (for
-/// example because it is not streaming).
-pub const THUMBNAIL_MISSED_RETRY: Duration = Duration::from_secs(5);
-/// A demand poll that came back quickly is not repeated sooner than this,
-/// so the node never spins against a cloud that does not wait.
-const THUMBNAIL_MIN_CYCLE: Duration = Duration::from_secs(4);
-
-/// When each demanded camera next needs a snapshot: new demand at once, then
-/// every [`THUMBNAIL_REFRESH`]. Cameras that leave the demand are forgotten,
-/// so coming back on screen counts as new demand.
-#[derive(Default)]
-pub(crate) struct ThumbnailSchedule {
-    next_at: std::collections::HashMap<String, std::time::Instant>,
-}
-
-impl ThumbnailSchedule {
-    pub(crate) fn due(&mut self, demand: &[String], now: std::time::Instant) -> Vec<String> {
-        self.next_at.retain(|id, _| demand.contains(id));
-        demand
-            .iter()
-            .filter(|id| {
-                self.next_at
-                    .get(*id)
-                    .is_none_or(|at| now + THUMBNAIL_DUE_SLACK >= *at)
-            })
-            .cloned()
-            .collect()
-    }
-
-    /// How long a demand poll may wait before a demanded camera is due.
-    pub(crate) fn next_due_in(
-        &self,
-        demand: &[String],
-        now: std::time::Instant,
-    ) -> Option<Duration> {
-        demand
-            .iter()
-            .map(|id| {
-                self.next_at.get(id).map_or(Duration::ZERO, |at| {
-                    at.saturating_duration_since(now + THUMBNAIL_DUE_SLACK)
-                })
-            })
-            .min()
-    }
-
-    pub(crate) fn uploaded(&mut self, ids: &[String], now: std::time::Instant) {
-        for id in ids {
-            self.next_at.insert(id.clone(), now + THUMBNAIL_REFRESH);
-        }
-    }
-
-    pub(crate) fn missed(&mut self, ids: &[String], now: std::time::Instant) {
-        for id in ids {
-            self.next_at
-                .insert(id.clone(), now + THUMBNAIL_MISSED_RETRY);
-        }
-    }
-}
-
-/// `v1/nodes/{node_id}/thumbnail-demands?wait=…&known=…`, where `known` is
-/// the demand the node already has (sorted ids joined by ","). Both only
-/// shape how long the cloud holds the answer; authorization is the proof.
-pub(crate) fn thumbnail_demand_url(
-    endpoint: &reqwest::Url,
-    node_id: &str,
-    wait: Duration,
-    known: &[String],
-) -> Result<reqwest::Url> {
-    let mut url = endpoint
-        .join(&format!("v1/nodes/{node_id}/thumbnail-demands"))
-        .map_err(|e| CloudError::Invalid(e.to_string()))?;
-    let mut sorted = known.to_vec();
-    sorted.sort();
-    url.query_pairs_mut()
-        .append_pair("wait", &wait.as_secs().to_string())
-        .append_pair("known", &sorted.join(","));
-    Ok(url)
-}
 
 /// How often the node looks for camera status changes to report early.
 pub const INVENTORY_CHANGE_CHECK: Duration = Duration::from_secs(2);
@@ -331,14 +266,6 @@ pub(crate) fn inventory_change_due(
     })
 }
 
-pub type PreviewSource = Arc<
-    dyn Fn(
-            Vec<String>,
-        )
-            -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<ThumbnailImage>> + Send>>
-        + Send
-        + Sync,
->;
 pub type DirectiveSink = Arc<
     dyn Fn(
             nw_cloud_protocol::media_session::PublishDirectiveBatch,
@@ -1138,7 +1065,7 @@ pub struct CloudStatusReport {
     pub devices: Value,
 }
 
-/// A linked node talks to the cloud at least every [`THUMBNAIL_DEMAND_WAIT`]
+/// A linked node talks to the cloud at least every [`CONFIG_PULL_WAIT`]
 /// (15 s); three missed rounds mean the cloud is not reachable.
 pub const CLOUD_REACHABLE_WITHIN: Duration = Duration::from_secs(45);
 
@@ -1367,7 +1294,6 @@ impl Inner {
 #[derive(Default)]
 pub(crate) struct CloudSignals {
     directives: tokio::sync::Notify,
-    thumbnails: tokio::sync::Notify,
     event_notices: tokio::sync::Notify,
     config: tokio::sync::Notify,
     diagnostics: tokio::sync::Notify,
@@ -1386,7 +1312,6 @@ impl CloudSignals {
     fn wake(&self, topic: &str) -> Option<&'static str> {
         let (notify, name) = match topic {
             PUBLISH_DIRECTIVES_OPERATION => (&self.directives, PUBLISH_DIRECTIVES_OPERATION),
-            THUMBNAIL_DEMAND_OPERATION => (&self.thumbnails, THUMBNAIL_DEMAND_OPERATION),
             EVENT_NOTICE_DEMAND_OPERATION => (&self.event_notices, EVENT_NOTICE_DEMAND_OPERATION),
             CONFIG_PULL_OPERATION => (&self.config, CONFIG_PULL_OPERATION),
             DIAGNOSTICS_REPORT_OPERATION => (&self.diagnostics, DIAGNOSTICS_REPORT_OPERATION),
@@ -1411,7 +1336,6 @@ impl CloudSignals {
         self.pushing.store(id, Ordering::Release);
         for notify in [
             &self.directives,
-            &self.thumbnails,
             &self.event_notices,
             &self.config,
             &self.diagnostics,
@@ -1666,6 +1590,23 @@ impl CloudNode {
             status.node_id.clone()?,
             status.auth_epoch?,
         ))
+    }
+
+    /// The folder of the node's key and link state.
+    pub(crate) fn state_dir(&self) -> PathBuf {
+        self.lock().map(|i| i.dir.clone()).unwrap_or_default()
+    }
+
+    /// The link and the device list an owner's approvals belong to, while
+    /// linked (`cloud::approvals`).
+    pub(crate) fn trust(&self) -> Option<crate::cloud::approvals::Trust> {
+        let (_, node_id, _) = self.link_identity()?;
+        let list = self
+            .with_devices(|devices, _, _, _| devices.head_mark())
+            .ok()
+            .flatten()
+            .map(|(list, _)| device_trust::wire::b64(&list));
+        Some(crate::cloud::approvals::Trust { node_id, list })
     }
 
     /// Note a successful signed request, for [`CloudStatusReport::cloud_reachable`].
@@ -2107,8 +2048,6 @@ impl CloudNode {
                     "inventory-snapshots" => INVENTORY_OPERATION,
                     "recording-coverage" => COVERAGE_OPERATION,
                     "publish-directives" => PUBLISH_DIRECTIVES_OPERATION,
-                    "thumbnail-demands" => THUMBNAIL_DEMAND_OPERATION,
-                    "thumbnail-batches" => THUMBNAIL_BATCH_OPERATION,
                     "event-notice-demands" => EVENT_NOTICE_DEMAND_OPERATION,
                     "event-notices" => EVENT_NOTICES_OPERATION,
                     "pull" => CONFIG_PULL_OPERATION,
@@ -2443,144 +2382,6 @@ impl CloudNode {
             }
         }
         Ok(response.at("accepted").as_bool() == Some(true))
-    }
-
-    /// Ask the cloud which cameras have a currently viewing browser page.
-    /// Cameras browsers are looking at. The cloud holds the answer for up to
-    /// `wait` while it still equals `known`, and answers at once on a change.
-    pub async fn pull_thumbnail_demands(
-        &self,
-        wait: Duration,
-        known: &[String],
-    ) -> Result<Vec<String>> {
-        let outcome = self.request_thumbnail_demands(wait, known).await;
-        self.note(&outcome);
-        outcome
-    }
-
-    async fn request_thumbnail_demands(
-        &self,
-        wait: Duration,
-        known: &[String],
-    ) -> Result<Vec<String>> {
-        let (endpoint, key, status) = {
-            let i = self.lock()?;
-            (
-                i.active_endpoint()?,
-                i.key.clone(),
-                i.persisted.status.clone(),
-            )
-        };
-        if status.phase != LinkPhase::Linked {
-            return Err(CloudError::State);
-        }
-        let client = self.control_client(&endpoint).await?;
-        let challenge = self
-            .node_challenge(
-                &client,
-                &endpoint,
-                &key,
-                &status,
-                THUMBNAIL_DEMAND_OPERATION,
-            )
-            .await?;
-        let node_id = status.node_id.clone().ok_or(CloudError::State)?;
-        let issued = self.clock.now();
-        let mut proof = json!({
-            "protocol_version":1,"tenant_id":status.tenant_id,"node_id":node_id,
-            "audience":NODE_AUDIENCE,"auth_epoch":status.auth_epoch,
-            "issued_at":fmt_time(issued)?,"expires_at":fmt_time(issued+TimeDuration::seconds(60))?,
-            "challenge":challenge,"signature":""
-        });
-        proof.set(
-            "signature",
-            Value::String(sign_value(&key, &without_signature(&proof))?),
-        );
-        let response = self
-            .control_post_json(
-                &endpoint,
-                &client,
-                thumbnail_demand_url(&endpoint.0, &node_id, wait, known)?,
-                &proof,
-            )
-            .await?;
-        let ids = response
-            .at("camera_ids")
-            .as_array()
-            .ok_or_else(|| CloudError::Network("invalid thumbnail demand".into()))?;
-        self.mark_contact();
-        if ids.len() > 256 {
-            return Err(CloudError::Network("too many thumbnails requested".into()));
-        }
-        let mut cameras = Vec::with_capacity(ids.len());
-        for id in ids {
-            let id = id
-                .as_str()
-                .ok_or_else(|| CloudError::Network("invalid camera id".into()))?;
-            if id.is_empty()
-                || id.len() > 64
-                || !id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            {
-                return Err(CloudError::Network("invalid camera id".into()));
-            }
-            if !cameras.iter().any(|seen| seen == id) {
-                cameras.push(id.to_owned());
-            }
-        }
-        Ok(cameras)
-    }
-
-    /// Send only viewer-requested JPEGs, signed over the exact image bytes.
-    pub async fn push_thumbnail_batch(&self, images: Vec<ThumbnailImage>) -> Result<usize> {
-        if images.is_empty() || images.len() > 16 {
-            return Err(CloudError::State);
-        }
-        let (endpoint, key, status) = {
-            let i = self.lock()?;
-            (
-                i.active_endpoint()?,
-                i.key.clone(),
-                i.persisted.status.clone(),
-            )
-        };
-        if status.phase != LinkPhase::Linked {
-            return Err(CloudError::State);
-        }
-        let client = self.control_client(&endpoint).await?;
-        let challenge = self
-            .node_challenge(&client, &endpoint, &key, &status, THUMBNAIL_BATCH_OPERATION)
-            .await?;
-        let node_id = status.node_id.clone().ok_or(CloudError::State)?;
-        let issued = self.clock.now();
-        let mut batch = json!({
-            "protocol_version":1,"tenant_id":status.tenant_id,"node_id":node_id,
-            "audience":NODE_AUDIENCE,"auth_epoch":status.auth_epoch,
-            "issued_at":fmt_time(issued)?,"expires_at":fmt_time(issued+TimeDuration::seconds(60))?,
-            "challenge":challenge,"images":images,"signature":""
-        });
-        batch.set(
-            "signature",
-            Value::String(sign_value(&key, &without_signature(&batch))?),
-        );
-        let response = self
-            .control_post_json(
-                &endpoint,
-                &client,
-                endpoint.join(&format!("v1/nodes/{node_id}/thumbnail-batches"))?,
-                &batch,
-            )
-            .await?;
-        let accepted = response
-            .at("accepted")
-            .as_u64()
-            .ok_or_else(|| CloudError::Network("invalid thumbnail response".into()))?
-            as usize;
-        if accepted > images.len() {
-            return Err(CloudError::Network("invalid thumbnail response".into()));
-        }
-        Ok(accepted)
     }
 
     /// Report when each camera has recordings, for the cloud playback timeline.
@@ -3345,7 +3146,6 @@ pub struct CloudScheduler {
     inventory: Option<InventorySource>,
     coverage: Option<CoverageSource>,
     directives: Option<DirectiveSink>,
-    preview: Option<PreviewSource>,
     remote_config: Option<RemoteConfigHandler>,
     diagnostics: Option<DiagnosticsSource>,
     exports: Option<ExportSource>,
@@ -3364,7 +3164,6 @@ impl CloudScheduler {
             inventory: None,
             coverage: None,
             directives: None,
-            preview: None,
             remote_config: None,
             diagnostics: None,
             exports: None,
@@ -3378,7 +3177,8 @@ impl CloudScheduler {
         self
     }
 
-    /// Send live diagnostics while a portal page watches this node.
+    /// Send the short, readable summary ([`diagnostics_summary`]): once after
+    /// connecting, then while the cloud asks.
     pub fn with_diagnostics(mut self, source: DiagnosticsSource) -> Self {
         self.diagnostics = Some(source);
         self
@@ -3401,11 +3201,6 @@ impl CloudScheduler {
     /// Also report when each camera has recordings, after each inventory.
     pub fn with_coverage(mut self, source: CoverageSource) -> Self {
         self.coverage = Some(source);
-        self
-    }
-
-    pub fn with_preview(mut self, source: PreviewSource) -> Self {
-        self.preview = Some(source);
         self
     }
 
@@ -3444,83 +3239,6 @@ impl CloudScheduler {
 
     pub fn spawn(self) -> SchedulerHandle {
         let (tx, mut rx) = tokio::sync::watch::channel(false);
-        // Snapshots run in their own loop: the check-in cycle (check-in,
-        // inventory, recording coverage) and directive pulls must never hold
-        // back a snapshot that a viewer is waiting for.
-        let preview_loop = self.preview.clone().map(|source| {
-            let node = self.node.shared();
-            let mut stop = rx.clone();
-            tokio::spawn(async move {
-                let mut schedule = ThumbnailSchedule::default();
-                let mut known: Vec<String> = Vec::new();
-                let signals = Arc::clone(&node.signals);
-                loop {
-                    let started = tokio::time::Instant::now();
-                    // With events, ask at once and then wait for one instead of long-polling.
-                    let pushed = node.events_pushed();
-                    if node.status().phase == LinkPhase::Linked {
-                        let wait = if pushed {
-                            Duration::ZERO
-                        } else {
-                            schedule
-                                .next_due_in(&known, std::time::Instant::now())
-                                .map_or(THUMBNAIL_DEMAND_WAIT, |due| due.min(THUMBNAIL_DEMAND_WAIT))
-                        };
-                        let pull = tokio::time::timeout(
-                            THUMBNAIL_DEMAND_WAIT + Duration::from_secs(5),
-                            node.pull_thumbnail_demands(wait, &known),
-                        );
-                        let pulled = tokio::select! {
-                            pulled = pull => pulled,
-                            changed = stop.changed() => {
-                                if changed.is_err() || *stop.borrow() { break; }
-                                continue;
-                            }
-                        };
-                        match pulled {
-                            Ok(Ok(demand)) => {
-                                let due = schedule.due(&demand, std::time::Instant::now());
-                                known = demand;
-                                if !due.is_empty() {
-                                    let images = source(due.clone()).await;
-                                    let mut sent = Vec::new();
-                                    for batch in images.chunks(16) {
-                                        match node.push_thumbnail_batch(batch.to_vec()).await {
-                                            Ok(_) => sent.extend(batch.iter().map(|image| image.camera_id.clone())),
-                                            Err(error) => {
-                                                tracing::warn!(error = %error, "Cloud thumbnail upload failed");
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    let now = std::time::Instant::now();
-                                    schedule.uploaded(&sent, now);
-                                    let missed: Vec<String> =
-                                        due.into_iter().filter(|id| !sent.contains(id)).collect();
-                                    schedule.missed(&missed, now);
-                                }
-                            }
-                            Ok(Err(error)) => tracing::warn!(error = %error, "Cloud thumbnail demand poll failed"),
-                            Err(_) => tracing::warn!("Cloud thumbnail demand poll timed out"),
-                        }
-                    }
-                    // An answer that came back at once (demand changed, or a
-                    // cloud that does not wait) is not immediately repeated.
-                    let earliest = started + THUMBNAIL_MIN_CYCLE;
-                    let deadline = if pushed {
-                        let due = schedule
-                            .next_due_in(&known, std::time::Instant::now())
-                            .map_or(EVENT_FALLBACK, |due| due.min(EVENT_FALLBACK));
-                        tokio::time::Instant::now() + due
-                    } else {
-                        earliest
-                    };
-                    if !rest(earliest, deadline, pushed.then_some(&signals.thumbnails), &mut stop).await {
-                        break;
-                    }
-                }
-            })
-        });
         let export_loop = self
             .exports
             .clone()
@@ -3620,13 +3338,15 @@ impl CloudScheduler {
                 }
             })
         });
-        // Diagnostics run in their own loop too: idle, one long-poll asks the
-        // cloud whether a page watches; watched, a snapshot every few seconds.
+        // The readable summary runs in its own loop too: idle, one long-poll
+        // asks the cloud whether something wants it; then one every few seconds.
         let diagnostics_loop = self.diagnostics.clone().map(|source| {
             let node = self.node.shared();
             let mut stop = rx.clone();
             tokio::spawn(async move {
-                let mut wanted = false;
+                // The first one goes unasked: the cloud keeps this recorder's
+                // version from it.
+                let mut wanted = true;
                 let mut unsupported_logged = false;
                 let signals = Arc::clone(&node.signals);
                 loop {
@@ -3831,8 +3551,21 @@ impl CloudScheduler {
                         if self.node.status().phase == LinkPhase::Linked {
                             let Some(sink) = self.directives.as_ref() else { continue };
                             let failure = match tokio::time::timeout(budget, self.node.pull_publish_directives()).await {
-                                Ok(Ok(batch)) => {
+                                Ok(Ok(mut batch)) => {
                                     last_directive_success = Some(tokio::time::Instant::now());
+                                    // What the browsers signed came with the sessions they
+                                    // opened. Beside the sessions, not before them: sending an
+                                    // answer takes a round trip, and a start waits for its
+                                    // permission by itself.
+                                    if let Some(handler) = &self.remote_config {
+                                        for request in std::mem::take(&mut batch.requests) {
+                                            tokio::spawn(run_remote_request(
+                                                self.node.shared(),
+                                                Arc::clone(handler),
+                                                request.into(),
+                                            ));
+                                        }
+                                    }
                                     sink(batch.clone()).await;
                                     if let Err(error) = self.node.acknowledge_consumed_directives(&batch) {
                                         tracing::warn!(error = %error, "Could not persist directive acknowledgements");
@@ -3856,9 +3589,6 @@ impl CloudScheduler {
                         if changed.is_err() || *rx.borrow() { break; }
                     }
                 }
-            }
-            if let Some(task) = preview_loop {
-                task.abort();
             }
             if let Some(task) = config_loop {
                 task.abort();
@@ -3897,9 +3627,10 @@ async fn run_remote_request(
         }
         devices::Routed::Handle {
             actor,
-            params,
+            mut params,
             reply,
         } => {
+            for_its_session(&request, &mut params);
             let device_id = actor.device_id.clone();
             let outcome = handler(method.clone(), params, actor).await;
             match &outcome {
@@ -3909,6 +3640,10 @@ async fn run_remote_request(
                     error = %error,
                     "Web portal configuration request refused"
                 ),
+                // Asked again every few seconds while a page shows them.
+                Ok(_) if matches!(method.as_str(), "stats.diagnostics" | "camera.pictures") => {
+                    tracing::debug!(method = %method, device_id = %device_id, "Web portal request answered")
+                }
                 Ok(_) => tracing::info!(
                     method = %method,
                     device_id = %device_id,
@@ -3928,6 +3663,7 @@ fn empty_publish_directive_batch() -> nw_cloud_protocol::media_session::PublishD
         protocol_version: nw_cloud_protocol::media_session::MEDIA_SESSION_PROTOCOL_VERSION,
         directives: Vec::new(),
         active_session_ids: Vec::new(),
+        requests: Vec::new(),
     }
 }
 
@@ -4064,7 +3800,7 @@ mod config_result_contract {
 mod diagnostics_report_contract {
     use super::*;
 
-    const FIXTURE: &str = "src/cloud/fixtures/diagnostics-report-v1.json";
+    const FIXTURE: &str = "src/cloud/link/fixtures/diagnostics-report-v1.json";
 
     /// Deterministic signed reports. The web portal verifies this exact
     /// fixture (`tests/test_diagnostics_contract_fixture.py`), so both sides
@@ -4083,24 +3819,12 @@ mod diagnostics_report_contract {
         let snapshot = json!({
             "captured_at_utc": "2026-09-21T13:46:40Z",
             "app_version": "1.0.0",
-            "process": {"cpu_percent": 12.5, "rss_bytes": 210_000_000_u64, "memory_percent": 2.6,
-                        "system_cpu_percent": 31.0, "system_memory_percent": null,
-                        "siblings": [{"label": "nw-backend", "pid": 4242, "cpu_percent": 12.5, "rss_bytes": 210_000_000_u64}]},
-            "system": {"cpu_cores": 8, "memory_total_bytes": 16_000_000_000_u64,
-                       "memory_available_bytes": 8_300_000_000_u64, "uptime_seconds": 86_400,
-                       "load_average": [1.2, 0.9, 0.7]},
-            "gpu": {"status": "unavailable", "reason": "Intel GPU — no counters (\"VA-API\")"},
-            "video_acceleration": {"kind": "vaapi", "label": "VA-API", "hardware": true},
-            "ipc": {"requests_total": 10, "messages_total": 10, "bytes_in_total": 900,
-                    "bytes_out_total": 4000, "avg_latency_ms": 1.5, "p95_latency_ms": 3.0,
-                    "drops_total": 0, "backpressure_events_total": 0, "inflight": 0},
-            "cameras": [{"camera_id": "cam-1", "renderer_fps": null, "decoder_fps": 14.9,
-                         "renderer_drops": 0, "decoder_drops": 2, "end_to_end_latency_ms": null,
-                         "state": "streaming"}],
-            "bottleneck": {"kind": "none", "severity": "ok", "explanation": "No resource is under pressure."},
-            "drives": [{"mount_point": "/media/Données", "filesystem": "ext4",
-                        "total_bytes": 500_000_000_000_u64, "available_bytes": 200_000_000_000_u64,
-                        "recording": true}]
+            "gpu": {"status": "unavailable"},
+            "video_acceleration": {"label": "VA-API — Données", "hardware": true},
+            "bottleneck": {"kind": "none", "severity": "ok"},
+            "cameras": [{"camera_id": "cam-1", "state": "streaming"}],
+            "drives": [{"recording": true, "total_bytes": 500_000_000_000_u64,
+                        "available_bytes": 200_000_000_000_u64, "cleanup_stuck": false}]
         });
         let watched = diagnostics_report_body(
             &key,

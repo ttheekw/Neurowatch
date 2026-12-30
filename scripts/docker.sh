@@ -269,6 +269,7 @@ cmd_run() {
     echo "  stop:       scripts/docker.sh stop"
     if [[ "$variant" == headless ]]; then
         echo "  link to NeuroWatch Cloud: scripts/docker.sh exec cloud link CODE --name NAME"
+        echo "  then pair your browser:   scripts/docker.sh exec cloud pair"
     fi
 }
 

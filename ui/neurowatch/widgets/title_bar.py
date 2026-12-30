@@ -5,8 +5,8 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 
-from PySide6.QtCore import QPoint, QSize, Qt, Signal
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtCore import QPoint, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QMouseEvent, QPainter, QPaintEvent
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -49,7 +49,7 @@ QPushButton {{
     /* The transparent top line balances the underline: text stays centred. */
     border-top: 2px solid transparent;
     border-bottom: 2px solid {border};
-    padding: 0 18px;
+    padding: 0 {right}px 0 18px;
     font-size: 13px;
 }}
 QPushButton:hover {{ background: {hover}; }}
@@ -81,6 +81,67 @@ _TAB_LABELS = {"floorplans": "Floor plans", "smart": "SMARTV"}
 def tab_label(key: str) -> str:
     """The name shown on a tab."""
     return _TAB_LABELS.get(key, key.capitalize())
+
+
+#: The count of new things on a tab: orange, so it is noticed from any tab.
+_BADGE_BG = "#f59e0b"
+_BADGE_TEXT = "#1a1206"
+_BADGE_HEIGHT = 16
+_TAB_PADDING = 18
+_BADGE_GAP = 6
+_BADGE_MOST = 99
+
+
+class _TabButton(QPushButton):
+    """A tab's name, with an orange count beside it while something is new."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self.badge = 0
+
+    def badge_text(self) -> str:
+        """What the orange pill says; empty without one."""
+        if self.badge <= 0:
+            return ""
+        return f"{_BADGE_MOST}+" if self.badge > _BADGE_MOST else str(self.badge)
+
+    def _badge_font(self) -> QFont:
+        font = QFont(self.font())
+        font.setPixelSize(11)
+        font.setWeight(QFont.Weight.Bold)
+        return font
+
+    def badge_width(self) -> int:
+        text = self.badge_text()
+        if not text:
+            return 0
+        return max(_BADGE_HEIGHT, QFontMetrics(self._badge_font()).horizontalAdvance(text) + 10)
+
+    def right_padding(self) -> int:
+        """Room right of the name: the pill's, while there is one."""
+        width = self.badge_width()
+        return _TAB_PADDING + (width + _BADGE_GAP if width else 0)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        super().paintEvent(event)
+        width = self.badge_width()
+        if not width:
+            return
+        pill = QRectF(
+            self.width() - _TAB_PADDING - width,
+            (self.height() - _BADGE_HEIGHT) / 2,
+            width,
+            _BADGE_HEIGHT,
+        )
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(_BADGE_BG))
+        painter.drawRoundedRect(pill, _BADGE_HEIGHT / 2, _BADGE_HEIGHT / 2)
+        painter.setPen(QColor(_BADGE_TEXT))
+        painter.setFont(self._badge_font())
+        painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, self.badge_text())
+        painter.end()
 
 
 class TitleBar(QWidget):
@@ -154,16 +215,16 @@ class TitleBar(QWidget):
         layout.addWidget(self._site_label)
 
         # Tab buttons
-        self._tab_btns: dict[str, QPushButton] = {}
+        self._tab_btns: dict[str, _TabButton] = {}
         for key in TABS:
-            btn = QPushButton(tab_label(key))
-            btn.setFixedHeight(_HEIGHT)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setAccessibleName(f"{tab_label(key)} tab")
-            btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-            btn.clicked.connect(lambda _c, k=key: self._activate(k))
-            layout.addWidget(btn)
-            self._tab_btns[key] = btn
+            tab = _TabButton(tab_label(key))
+            tab.setFixedHeight(_HEIGHT)
+            tab.setCursor(Qt.CursorShape.PointingHandCursor)
+            tab.setAccessibleName(f"{tab_label(key)} tab")
+            tab.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            tab.clicked.connect(lambda _c, k=key: self._activate(k))
+            layout.addWidget(tab)
+            self._tab_btns[key] = tab
 
         self._update_tab_styles()
 
@@ -327,13 +388,17 @@ class TitleBar(QWidget):
         self._activate(key)
 
     def set_tab_badge(self, key: str, count: int) -> None:
-        """A count after a tab's name (``Events (3)``); 0 shows the name only."""
+        """An orange count after a tab's name; 0 shows the name only."""
         btn = self._tab_btns.get(key)
         if btn is None:
             return
         name = tab_label(key)
-        btn.setText(f"{name} ({count})" if count > 0 else name)
         btn.setAccessibleName(f"{name} tab, {count} new" if count > 0 else f"{name} tab")
+        shown = btn.badge_text()
+        btn.badge = max(0, count)
+        if btn.badge_text() != shown:
+            self._style_tab(key)
+            btn.update()
 
     def set_site_name(self, name: str) -> None:
         self._site_label.setText(name or "My Site")
@@ -428,12 +493,17 @@ class TitleBar(QWidget):
         self._tab_btns["plugins"].setVisible(may("admin"))
 
     def _update_tab_styles(self) -> None:
-        for key, btn in self._tab_btns.items():
-            active = key == self._current_tab
-            btn.setStyleSheet(
-                _TAB_STYLE.format(
-                    fg=_ACCENT if active else _TEXT,
-                    border=_ACCENT if active else "transparent",
-                    hover=_TAB_HOVER_BG,
-                )
+        for key in self._tab_btns:
+            self._style_tab(key)
+
+    def _style_tab(self, key: str) -> None:
+        btn = self._tab_btns[key]
+        active = key == self._current_tab
+        btn.setStyleSheet(
+            _TAB_STYLE.format(
+                fg=_ACCENT if active else _TEXT,
+                border=_ACCENT if active else "transparent",
+                hover=_TAB_HOVER_BG,
+                right=btn.right_padding(),
             )
+        )

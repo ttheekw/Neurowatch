@@ -851,6 +851,8 @@ class VideoWallWidget(QWidget):
         elif before is not None and before != scene:
             self._request_streams()
             self._retune()
+            for cell in self._cells:
+                cell.set_name_shown(scene.show_names)
             self._arrange_scene(glide=True)
 
     def _set_guests(self, guests: list[CameraConfig]) -> None:
@@ -1468,7 +1470,11 @@ class VideoWallWidget(QWidget):
         # Assign cameras to cells
         self._cell_by_cam_id.clear()
         self._cell_by_smart.clear()
+        # A SMARTV opened large may hide its cameras' names; every other view
+        # shows them.
+        names = not scene or self._scene is None or self._scene.show_names
         for i, cell in enumerate(self._cells):
+            cell.set_name_shown(names)
             tile_id = page_tiles[i] if i < len(page_tiles) else ""
             if tile_id in self._smart:
                 self._assign_smart(i, self._smart[tile_id], editable)

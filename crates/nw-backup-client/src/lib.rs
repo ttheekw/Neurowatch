@@ -42,7 +42,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub use sealed::{SealedTrack, SealedTrackSpec, NEEDS_UPDATE, NO_KEY};
+pub use nw_backup_protocol::seal::SealKeyPolicy;
+pub use sealed::{SealedTrack, SealedTrackSpec, NEEDS_UPDATE, NOT_APPROVED, NO_KEY};
 use tokio::{
     sync::{watch, Notify},
     task::JoinHandle,
@@ -77,6 +78,8 @@ pub struct Config {
     /// The recorder's version, for the ingest's logs.
     pub recorder: String,
     pub tls: Arc<rustls::ClientConfig>,
+    /// Which keys of the portal's tickets footage may be sealed to.
+    pub seal_keys: SealKeyPolicy,
     /// The outage folder; `None` keeps unconfirmed units in memory only.
     pub outage_dir: Option<PathBuf>,
     pub memory_bytes_per_track: usize,
@@ -294,7 +297,7 @@ impl Backup {
         let epoch = random_epoch();
         let latest = lock(&self.shared.claims)
             .as_ref()
-            .map(|claims| sealed::key_in(claims, camera_id));
+            .map(|claims| sealed::key_in(claims, camera_id, self.shared.config.seal_keys));
         let prefix = lock(&self.shared.prefixes).get(camera_id).cloned();
         let format = spec.format();
         let seal = SealState::new(camera_id, epoch, spec, prefix, latest);

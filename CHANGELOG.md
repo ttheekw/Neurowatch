@@ -7,6 +7,19 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## 0.3.0 (unreleased)
 
+- **Watching on the web needs a paired browser.** Your recorder now starts live view,
+  SMARTV, playback, Talk and clip exports only when a browser or phone paired with it
+  asks, with a signed request NeuroWatch Cloud can pass on but not make. Your account
+  password alone no longer opens a camera. Pair each browser and phone once:
+  **Settings → Cloud → Create pairing code**, or `neurowatch cloud pair` on a recorder
+  without a screen. The video itself is encrypted on the way but not end to end
+  ([docs/encryption.md](docs/encryption.md)).
+- **Camera tile pictures and diagnostics on the web are encrypted for your browser.**
+  The recorder no longer uploads them: a paired browser asks, and NeuroWatch Cloud
+  passes on what it cannot open. The cloud gets a short health summary instead.
+- **An owner approves the Cloud Backup key and hosted plugins** in a paired browser.
+  The recorder encrypts backups only to that key, and gives a plugin NeuroWatch hosts
+  only the cameras you approved. NeuroWatch Cloud alone can change neither.
 - **Windows: NeuroWatch tells you when disk defragmentation can disturb recording.**
   While Windows' **Optimize Drives** defragments a recording drive's hard disk,
   Events shows a **Recording problem** that explains why recording can stall and
@@ -46,6 +59,16 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 - **Edit Camera: the Detection tab is now called Plugins & Events,** with the boxes
   **Plugins** and **Camera's own events**. The fields of the Camera tab line up, and
   the empty gaps between them are gone.
+- **Hide the camera names in a SMARTV:** edit it and set **Camera names in the video** to
+  **Hide**, in the app or on the web. It applies wherever that video plays, and to
+  its camera tiles when it is opened large in the app. Stitched and
+  Motion Views have it too.
+- **New events are easy to notice.** The **Events** tab shows how many are new in an
+  orange badge, until you open it. Events from before the app or the computer restarted
+  count too.
+- **Events: the Detection tag now says No alert,** because that is what it means: the
+  event is recorded and listed, and no alert is sent for it. Choose what sends alerts in
+  the plugin's settings for the camera (**Alerts for**).
 - **Search recordings for motion shows its picture in colour,** and sharper, so it is
   easier to see where to draw the area. The search is unchanged.
 - **Playback lists more cameras:** the start and end times sit beside their labels, and
@@ -967,6 +990,11 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   version, description and copyright. You can see it in the file's
   **Properties → Details**, and Task Manager lists the recorder as
   **NeuroWatch background service**.
+- **Fixed: watching a very recent recording on the web.** A clip less than about a minute
+  old was sometimes refused and played a few seconds later. The newest recording now stays
+  listed while it is being written.
+- **Fixed: jumping to the same moment again on the web.** Clicking the second you had
+  already jumped to did nothing; it now goes back there.
 
 ## 0.2.4 (2026-12-05)
 

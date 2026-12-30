@@ -16,7 +16,7 @@ use nw_cloud_protocol::media_session::{
     contains_local_material, EndpointPolicy, GrantDenialReason, GrantScope, IceServer, MediaAction,
     MediaGrant, MediaSessionHandoff, PlaybackControl, PublishDirective, PublishDirectiveBatch,
     Representation, SfuEndpoint, MAX_GRANT_TTL_SECONDS, MEDIA_SESSION_PROTOCOL_VERSION,
-    PLAYBACK_SPEEDS_PERCENT, PUBLISH_DIRECTIVE_PROTOCOL_VERSION,
+    PLAYBACK_SPEEDS_PERCENT, PUBLISH_DIRECTIVE_PROTOCOL_VERSION, WATCH_METHOD,
 };
 
 const VECTOR: &str = include_str!("../../crates/nw-cloud-protocol/fixtures/media_grant_v1.json");
@@ -438,6 +438,7 @@ fn a_directive_batch_round_trips_and_validates_every_member() {
         protocol_version: PUBLISH_DIRECTIVE_PROTOCOL_VERSION,
         directives: vec![directive("sess-1"), directive("sess-2")],
         active_session_ids: vec!["sess-1".into(), "sess-2".into()],
+        requests: vec![],
     };
     batch.validate().expect("batch is valid");
     let encoded = serde_json::to_string(&batch).expect("encode");
@@ -450,8 +451,34 @@ fn a_directive_batch_round_trips_and_validates_every_member() {
         protocol_version: PUBLISH_DIRECTIVE_PROTOCOL_VERSION,
         directives: vec![],
         active_session_ids: vec![],
+        requests: vec![],
     };
     idle.validate().expect("an empty batch is valid");
+}
+
+#[test]
+fn a_batch_carries_the_browsers_signed_requests_to_watch_and_nothing_else() {
+    // As the portal sends it (`take_watch`): the request exactly as the browser sealed it.
+    let sealed =
+        serde_json::json!({"sealed": {"v": 2, "gen": 1, "epk": "A", "nonce": "B", "ct": "C"}});
+    let answer = |method: &str, id: &str| -> PublishDirectiveBatch {
+        serde_json::from_value(serde_json::json!({
+            "protocol_version": PUBLISH_DIRECTIVE_PROTOCOL_VERSION,
+            "directives": [directive("sess-1")],
+            "active_session_ids": ["sess-1"],
+            "requests": [{"request_id": id, "method": method, "params": sealed, "session_id": "sess-1"}],
+        }))
+        .expect("decode")
+    };
+    let batch = answer(WATCH_METHOD, "0123456789abcdef0123456789abcdef");
+    batch.validate().expect("batch is valid");
+    assert_eq!(batch.requests[0].params, sealed);
+    for refused in [
+        answer("camera.add", "0123456789abcdef0123456789abcdef"),
+        answer(WATCH_METHOD, ""),
+    ] {
+        assert!(refused.validate().is_err());
+    }
 }
 
 #[test]
@@ -462,6 +489,7 @@ fn a_directive_batch_is_rejected_whole_when_one_member_is_unsafe() {
         protocol_version: PUBLISH_DIRECTIVE_PROTOCOL_VERSION,
         directives: vec![directive("sess-1"), directive("sess-2")],
         active_session_ids: vec!["sess-1".into(), "sess-2".into()],
+        requests: vec![],
     };
     batch.directives[1].sfu.signaling_url = "wss://192.168.4.4:7880".into();
     assert_eq!(
@@ -483,6 +511,7 @@ fn a_directive_batch_may_not_repeat_a_session() {
         protocol_version: PUBLISH_DIRECTIVE_PROTOCOL_VERSION,
         directives: vec![directive("sess-1"), directive("sess-1")],
         active_session_ids: vec!["sess-1".into()],
+        requests: vec![],
     };
     assert_eq!(
         batch.validate().map_err(|e| e.reason()),
@@ -519,6 +548,7 @@ fn a_loopback_sfu_is_refused_unless_development_explicitly_allows_it() {
         protocol_version: PUBLISH_DIRECTIVE_PROTOCOL_VERSION,
         directives: vec![directive],
         active_session_ids: vec!["sess-9a2c".into()],
+        requests: vec![],
     };
     assert!(batch.validate().is_err());
     batch

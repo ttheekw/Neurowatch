@@ -178,7 +178,7 @@ People, cars, animals and other objects are found by a second free plugin, **[Ne
 
 | Setting | Default | What it does |
 |---|---|---|
-| What to detect | Person and Car | The kinds in use, one row each; search, or **Show all**, to add another. **Confidence** (10–95%, starting at 50%) is how sure the detector must be: higher makes fewer mistakes, and small or distant objects can be missed. **Alert** on: the kind raises alerts; off: it is a detection, recorded and listed in **Events** with a **Detection** tag, never sending an alert. **Fine-tune** opens **Confirmed at** (10–99%, starting at 70%: an object counts once the middle of its recent scores reaches this, so one lucky sighting cannot start an event) and the box limits: **Smallest** and **Largest** (the box's share of the picture, 0–100%) and **Narrowest** and **Widest** (its width ÷ height, 0–20). Boxes outside them are ignored, such as a "person" that is really a distant sign |
+| What to detect | Person and Car | The kinds in use, one row each; search, or **Show all**, to add another. **Confidence** (10–95%, starting at 50%) is how sure the detector must be: higher makes fewer mistakes, and small or distant objects can be missed. **Alert** on: the kind raises alerts; off: it is a detection, recorded and listed in **Events** with a **No alert** tag, never sending an alert. **Fine-tune** opens **Confirmed at** (10–99%, starting at 70%: an object counts once the middle of its recent scores reaches this, so one lucky sighting cannot start an event) and the box limits: **Smallest** and **Largest** (the box's share of the picture, 0–100%) and **Narrowest** and **Widest** (its width ÷ height, 0–20). Boxes outside them are ignored, such as a "person" that is really a distant sign |
 | Minimum duration | 1 s | Something seen for less than this is not reported |
 | Watched areas | whole picture | Draw areas on the camera's picture: **+ Watch Area** where movement counts, **+ Ignore Area** where it never does |
 | Ends after | 10 s | An event ends once none of its kind has been seen for this long |
@@ -189,7 +189,7 @@ People, cars, animals and other objects are found by a second free plugin, **[Ne
 | Video decoder | Automatic | A hardware decoder where one works, else the processor |
 | Watched areas | whole picture | Areas to watch or ignore; an object counts where it stands, at the bottom of its box |
 
-**3. Use it.** Each ticked kind is its own event: the **Events** tab shows "Car", "Dog" and so on (what a camera sees together as one item, "Person, Car"), and recording can keep only the moments something was found. Alerts come only from the kinds with **Alert** on (Person and Car to start with): for those, [alerts](#alert-notifications) can send "Car detected · Driveway" (and what the camera sees in the seconds after its first alert as one more, "Person, Car · Driveway"), and the NeuroWatch Detect sensor that [Home Assistant](#home-assistant-and-mqtt) gets for each camera turns on, its `label` saying what was found. The other ticked kinds are detections: recorded and listed, with a **Detection** tag, and never alerting. Switch on a kind's **Alert** to be alerted about it.
+**3. Use it.** Each ticked kind is its own event: the **Events** tab shows "Car", "Dog" and so on (what a camera sees together as one item, "Person, Car"), and recording can keep only the moments something was found. Alerts come only from the kinds with **Alert** on (Person and Car to start with): for those, [alerts](#alert-notifications) can send "Car detected · Driveway" (and what the camera sees in the seconds after its first alert as one more, "Person, Car · Driveway"), and the NeuroWatch Detect sensor that [Home Assistant](#home-assistant-and-mqtt) gets for each camera turns on, its `label` saying what was found. The other ticked kinds are detections: recorded and listed, with a **No alert** tag, and never alerting. Switch on a kind's **Alert** to be alerted about it.
 
 - **What to expect:** the built-in model is small. It is good on people and vehicles at normal camera distances in daylight, and weaker on small, distant or night-time objects. Where it reports things that are not there, raise that kind's confidence, limit its box size or shape, or use watched areas. A larger model with its own list of kinds can be used instead; see its [models guide](https://github.com/ttheekw/Neurowatch-Detector/blob/main/models/README.md).
 - **Tuning:** **Plugins** → **NeuroWatch Detect** → a camera → **Settings** → **Tune Detection…** shows a camera's recent events of one kind as their saved pictures, each with its score (the highest the detector gave the object) and its box: size as a share of the picture (width × height) and shape (width ÷ height). Sort them by score, size or shape, preview limits to see how many events they would keep or hide, and mark false alarms to have a **Confidence**, **Smallest**, **Largest**, **Narrowest** or **Widest** value or an ignore area suggested that would hide them. It only shows: set the values you choose in the same settings. Double-click a picture to play the event.
@@ -294,8 +294,8 @@ NeuroWatch Cloud is an optional online service for browser access. Its plans are
 - Link NeuroWatch to your NeuroWatch Cloud account with a one-time code (**Settings → Cloud**, or click **Cloud** in the status bar).
 - Then watch live video and recordings from a web browser, with camera thumbnails.
 - Manage it from the web portal, with or without a screen: add and edit cameras, turn recording on or off, and choose the recording drive. The desktop app shows changes made there at once. You can also see the same diagnostics as in the desktop app.
-- The portal's settings, camera management, event and plugin requests (camera addresses and passwords included) are encrypted between your browser and your recorder, so the cloud only passes them along and can't read them, and the recorder answers them only for browsers and phones it approved with a one-time pairing code made at the recorder, each with its own role. Live viewing, playback, Talk, clip exports, diagnostics and thumbnails are not covered by this approval yet. See [Encryption in NeuroWatch](docs/encryption.md#neurowatch-cloud).
-- Linking sends camera names and status, recording availability, the recorder's time zone and requested thumbnails to the cloud. If you set up email alerts in NeuroWatch Cloud, the recorder also sends the kind, camera, time and number of the events those rules ask for (no pictures or detail text). Live viewing, playback, diagnostics and clip exports send the data needed for those features; a clip export uploads the requested MP4.
+- The portal's settings, camera management, event and plugin requests (camera addresses and passwords included) are encrypted between your browser and your recorder, so the cloud only passes them along and can't read them, and the recorder answers them only for browsers and phones it approved with a one-time pairing code made at the recorder, each with its own role. Live viewing, playback, Talk, clip exports, camera tile pictures and diagnostics also need such a browser or phone; the video itself is encrypted on the way but not end to end. See [Encryption in NeuroWatch](docs/encryption.md#neurowatch-cloud).
+- Linking sends camera names and status, recording availability, the recorder's time zone and a short health summary to the cloud. If you set up email alerts in NeuroWatch Cloud, the recorder also sends the kind, camera, time and number of the events those rules ask for (no pictures or detail text). Live viewing, playback and clip exports send the data needed for those features; a clip export uploads the requested MP4.
 - **Cloud Backup** (coming soon) copies chosen cameras off site as they record: everything they send, or only **event clips** around their motion and detections (5 seconds before and 15 after each by default). See [Cloud Backup](docs/cloud-backup.md).
 - Without linking, NeuroWatch does not send recorder data to NeuroWatch Cloud. External alerts, if configured, send data to the destinations you choose independently.
 
@@ -507,7 +507,15 @@ sudo dnf install ./neurowatch*.rpm       # Fedora 43+
 neurowatch --headless --link CODE --name "Head Office"
 ```
 
-**3. Add cameras from your browser:** open the recorder in NeuroWatch Cloud, then **Settings**, to search for cameras, turn on recording and choose the drive.
+**3. Pair your browser.** A recorder takes changes, and starts video, only for browsers and phones paired with it. In another terminal on the recorder:
+
+```bash
+neurowatch cloud pair
+```
+
+Signed in to NeuroWatch Cloud, scan the QR code or open the link it prints, then press **Pair this browser**; check that the page shows the same fingerprint as the terminal. A code works for one browser or phone and lasts 10 minutes. Pairing needs NeuroWatch 0.3.0 or newer.
+
+**4. Add cameras from your browser:** open the recorder in NeuroWatch Cloud, then **Settings**, to search for cameras, turn on recording and choose the drive.
 
 Without NeuroWatch Cloud, start it with just:
 
@@ -524,7 +532,7 @@ The recorder uses the computer's time zone (or `TZ`) unless you choose another: 
 With NeuroWatch Cloud:
 - Once linked, manage its cameras, recording and drive from the web portal (open the recorder, then **Settings**).
 - From another terminal: `neurowatch cloud status`, `neurowatch cloud link CODE --name NAME`, `neurowatch cloud unlink --yes`.
-- Approve the browsers and phones that may change settings from the web portal: `neurowatch cloud pair` prints a one-time pairing code with its QR code, and `neurowatch cloud devices` lists the approved ones (`neurowatch cloud revoke DEVICE_ID` and `neurowatch cloud set-role DEVICE_ID ROLE` change them). In the desktop app: **Settings → Cloud**. See [Encryption in NeuroWatch](docs/encryption.md#neurowatch-cloud).
+- Approve the browsers and phones that may watch and change settings from the web portal: `neurowatch cloud pair` prints a one-time pairing code with its QR code, and `neurowatch cloud devices` lists the approved ones (`neurowatch cloud revoke DEVICE_ID` and `neurowatch cloud set-role DEVICE_ID ROLE` change them). In the desktop app: **Settings → Cloud**. See [Encryption in NeuroWatch](docs/encryption.md#neurowatch-cloud).
 - Let an AI app on this computer (an MCP client) use the recorder within limits you choose: `neurowatch mcp enable [--access view|manage] [--pictures]` turns on the local assistant server, which is off by default, and the AI app then starts `neurowatch mcp` (over SSH from another computer: `ssh HOST neurowatch mcp`). `neurowatch mcp status`, `neurowatch mcp policy` and `neurowatch mcp disable` show, change and turn it off; in the desktop app: **Settings → Cloud → AI assistant on this computer**. Its requests stay on this computer, and changes that need a one-time confirmation (removing a camera, making a camera record or keep less, or removing, turning off or narrowing an alert rule) are done in the desktop app. It needs a recorder linked to NeuroWatch Cloud, and the Windows app cannot be started by an AI app this way yet. See [Encryption in NeuroWatch](docs/encryption.md#neurowatch-cloud).
 - Opening the desktop app on the same computer switches NeuroWatch back to desktop mode.
 
@@ -558,6 +566,14 @@ Link it to NeuroWatch Cloud with an enrollment code from the web portal:
 ```bash
 docker exec --user "$(id -u):$(id -g)" neurowatch neurowatch-docker cloud link CODE --name "Head Office"
 ```
+
+Then pair your browser, so it can watch, add cameras and change settings (NeuroWatch 0.3.0 or newer):
+
+```bash
+docker exec --user "$(id -u):$(id -g)" neurowatch neurowatch-docker cloud pair
+```
+
+Signed in to NeuroWatch Cloud, scan the QR code or open the link it prints, then press **Pair this browser**; check that the page shows the same fingerprint as the terminal.
 
 **With the window** (run from your desktop session; on Wayland desktops this uses XWayland):
 
@@ -635,8 +651,8 @@ From a copy of this repository, `scripts/docker.sh headless` or `scripts/docker.
 
 ## Privacy and responsible use
 
-- Recordings are stored on your own drives. Linking NeuroWatch Cloud sends camera names and status, recording availability, the recorder's time zone and requested thumbnails, and supports remote video, diagnostics and clip exports. Exported clips are uploaded for download through the portal.
-- **Cloud Backup** (coming soon: new backups can't be started yet; optional, per camera, paid in the portal) is the one feature that stores your video in the cloud. It sends only cameras with a plan, as they record: everything they send, or only event clips around their motion and detections if the plan says so ([Cloud Backup](docs/cloud-backup.md)). Footage stays on the backup server for the package's instant-playback time, then in archive storage for its archive days. Clips you keep, and footage held after a recorder goes offline without warning, are kept 7 days. The recorder encrypts each minute of video (and sound, if the plan includes it) before it leaves, to a key your browser makes: NeuroWatch Cloud gives the recorder only the key's public half, and the backup server stores only encrypted footage. Without the secret half, stored footage cannot be opened or recovered. Footage waiting on the recorder while the backup server can't be reached is kept encrypted too. A camera without a valid backup key is not backed up, and nothing is sent to a backup server that is not up to date. It is not end-to-end encrypted: the recorder uses the public key the cloud gives it, so a cloud that handed out a different key could have new footage encrypted to that key instead. See [Encryption](docs/encryption.md#neurowatch-cloud).
+- Recordings are stored on your own drives. Linking NeuroWatch Cloud sends camera names and status, recording availability, the recorder's time zone and a short health summary, and supports remote video, diagnostics and clip exports for paired browsers. Exported clips are uploaded for download through the portal.
+- **Cloud Backup** (coming soon: new backups can't be started yet; optional, per camera, paid in the portal) is the one feature that stores your video in the cloud. It sends only cameras with a plan, as they record: everything they send, or only event clips around their motion and detections if the plan says so ([Cloud Backup](docs/cloud-backup.md)). Footage stays on the backup server for the package's instant-playback time, then in archive storage for its archive days. Clips you keep, and footage held after a recorder goes offline without warning, are kept 7 days. The recorder encrypts each minute of video (and sound, if the plan includes it) before it leaves, to a key your browser makes and an owner approves on the recorder from a paired browser: NeuroWatch Cloud has only the key's public half, and the backup server stores only encrypted footage. Without the secret half, stored footage cannot be opened or recovered. Footage waiting on the recorder while the backup server can't be reached is kept encrypted too. A camera without a valid, approved backup key is not backed up, and nothing is sent to a backup server that is not up to date. The backup server still sees each file's times and size. See [Encryption](docs/encryption.md#neurowatch-cloud).
 - **Email alerts** (optional, set up in NeuroWatch Cloud, which sends the email): for events an email rule asks for, the recorder sends the cloud each event's kind, camera, start time and number, and nothing else (no picture, detail text or camera-supplied text). With no email rules it sends none.
 - External alerts do not require a cloud link. ntfy, Telegram and webhook channels send event details and, if enabled, pictures to their configured destinations.
 - **Checking for new versions:** while it is open, the desktop window checks `neurowatch.app` for a new NeuroWatch version, sending nothing about you or your recorder; see [desktop update notices](docs/desktop-updates.md), which also says how to switch it off.

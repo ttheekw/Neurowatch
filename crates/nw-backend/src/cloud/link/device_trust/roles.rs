@@ -25,6 +25,7 @@ pub const VIEWER_METHODS: &[&str] = &[
     "events.acknowledge",
     "events.thumbnail",
     "events.thumbnails",
+    "camera.pictures",
     "plugins.pages",
     "plugins.web.request",
     "plugins.web.read",
@@ -32,6 +33,7 @@ pub const VIEWER_METHODS: &[&str] = &[
     "stats.stream_health",
     "playback.get_coverage",
     "picture_health.status",
+    "media.watch",
     "devices.list",
     "devices.apply",
 ];
@@ -45,6 +47,7 @@ pub const ADMIN_METHODS: &[&str] = &[
     "camera.update",
     "camera.remove",
     "camera.snapshot",
+    "stats.diagnostics",
     "camera.discovery.interfaces",
     "camera.discovery.start",
     "camera.discovery.results",
@@ -104,10 +107,17 @@ pub const ADMIN_METHODS: &[&str] = &[
     "ptz.delete_preset",
     "ptz.save_preset",
     "talk.probe",
+    "media.talk",
+    "media.export",
     "events.bookmark",
     "events.update_bookmark",
     "events.delete_bookmark",
+    "approvals.get",
 ];
+
+/// Methods only an owner may call: which key Cloud Backup is encrypted to,
+/// and which hosted plugins get cameras (`cloud::approvals`).
+pub const OWNER_METHODS: &[&str] = &["approvals.set_backup_key", "approvals.set_plugin"];
 
 /// The only methods a recovery key may call.
 pub const RECOVERY_METHODS: &[&str] = &["devices.apply", "devices.list"];
@@ -118,7 +128,11 @@ pub const PAIR_METHOD: &str = "devices.pair";
 
 /// Every method with a role entry.
 pub fn all_mapped_methods() -> impl Iterator<Item = &'static str> {
-    VIEWER_METHODS.iter().chain(ADMIN_METHODS.iter()).copied()
+    VIEWER_METHODS
+        .iter()
+        .chain(ADMIN_METHODS)
+        .chain(OWNER_METHODS)
+        .copied()
 }
 
 /// The lowest role that may call `method`, or `None` when it is never
@@ -128,6 +142,8 @@ pub fn min_role_for_method(method: &str) -> Option<DeviceRole> {
         Some(DeviceRole::Viewer)
     } else if ADMIN_METHODS.contains(&method) {
         Some(DeviceRole::Admin)
+    } else if OWNER_METHODS.contains(&method) {
+        Some(DeviceRole::Owner)
     } else {
         None
     }

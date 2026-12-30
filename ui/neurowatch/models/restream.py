@@ -349,6 +349,8 @@ class CombinedStream:
     inactivity_secs: int = DEFAULT_INACTIVITY_SECS
     #: One of :data:`ENLARGED`.
     enlarged: str = "main"
+    #: Each camera's name is drawn on its picture.
+    show_names: bool = True
     #: Shown on the desktop's video wall (SMARTV only).
     on_wall: bool = False
 
@@ -382,6 +384,7 @@ class CombinedStream:
                 DEFAULT_INACTIVITY_SECS,
             ),
             enlarged="sub" if data.get("enlarged") == "sub" else "main",
+            show_names=data.get("show_names") is not False,
             on_wall=_dict(data.get("wall")).get("shown") is True,
         )
 
@@ -404,6 +407,7 @@ class CombinedStream:
             "codec": self.codec,
             "inactivity_secs": self.inactivity_secs,
             "enlarged": self.enlarged,
+            "show_names": self.show_names,
             # Its place on the wall is left out, so it stays.
             "wall": {"shown": self.on_wall and self.kind == "smart"},
         }

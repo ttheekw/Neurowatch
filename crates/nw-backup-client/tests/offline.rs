@@ -19,7 +19,8 @@ use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use nw_backup_client::{
-    tls_config, AssignFuture, Assigner, Assignment, Backup, Config, SealedTrackSpec, Status, NO_KEY,
+    tls_config, AssignFuture, Assigner, Assignment, Backup, Config, SealKeyPolicy, SealedTrackSpec,
+    Status, NO_KEY,
 };
 use nw_backup_protocol::frame::{flags, MediaKind, MediaUnit};
 use nw_backup_protocol::messages::{Codec, TrackFormat, TrackKind};
@@ -40,6 +41,7 @@ fn config(outage_dir: Option<std::path::PathBuf>) -> Config {
         node_key: SigningKey::from_bytes(&[7; 32]),
         recorder: "test".into(),
         tls: tls_config(None).unwrap(),
+        seal_keys: SealKeyPolicy::portal_ticket(),
         outage_dir,
         memory_bytes_per_track: 1 << 20,
         disk_bytes_per_track: 4 << 20,

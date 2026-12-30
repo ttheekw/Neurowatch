@@ -50,6 +50,7 @@ fn consumed_directive_acknowledgements_are_durable_and_deduplicated() {
             transcode: false,
         }],
         active_session_ids: vec!["session-1".into()],
+        requests: vec![],
     };
     node.acknowledge_consumed_directives(&batch).unwrap();
     node.acknowledge_consumed_directives(&batch).unwrap();
@@ -2059,105 +2060,6 @@ async fn an_unlinked_node_announces_no_departure() {
 }
 
 #[test]
-fn a_newly_visible_camera_gets_a_snapshot_at_once_then_every_thirty_seconds() {
-    let start = std::time::Instant::now();
-    let at = |secs: u64| start + Duration::from_secs(secs);
-    let ids = |list: &[&str]| list.iter().map(|id| id.to_string()).collect::<Vec<_>>();
-    let mut schedule = ThumbnailSchedule::default();
-
-    assert_eq!(schedule.due(&ids(&["a", "b"]), at(0)), ids(&["a", "b"]));
-    schedule.uploaded(&ids(&["a", "b"]), at(0));
-    assert!(schedule.due(&ids(&["a", "b"]), at(5)).is_empty());
-    // Paging to a new camera must not wait for the others' refresh.
-    assert_eq!(schedule.due(&ids(&["a", "c"]), at(10)), ids(&["c"]));
-    schedule.uploaded(&ids(&["c"]), at(10));
-    assert_eq!(schedule.due(&ids(&["a", "c"]), at(30)), ids(&["a"]));
-    // A camera that left the page and came back is fresh demand again.
-    assert_eq!(schedule.due(&ids(&["b"]), at(31)), ids(&["b"]));
-}
-
-#[test]
-fn a_failed_capture_is_retried_on_the_next_poll() {
-    let start = std::time::Instant::now();
-    let mut schedule = ThumbnailSchedule::default();
-    let demand = vec!["a".to_string()];
-    assert_eq!(schedule.due(&demand, start), demand);
-    // Nothing recorded as uploaded: still due five seconds later.
-    assert_eq!(
-        schedule.due(&demand, start + Duration::from_secs(5)),
-        demand
-    );
-}
-
-#[test]
-fn a_waiting_demand_poll_ends_before_the_http_client_gives_up() {
-    // The cloud client times requests out after 20 s.
-    assert!(THUMBNAIL_DEMAND_WAIT < Duration::from_secs(20));
-    assert_eq!(THUMBNAIL_REFRESH, Duration::from_secs(30));
-}
-
-#[test]
-fn the_demand_poll_waits_only_until_the_next_snapshot_is_due() {
-    let start = std::time::Instant::now();
-    let demand = vec!["a".to_string(), "b".to_string()];
-    let mut schedule = ThumbnailSchedule::default();
-    assert_eq!(schedule.next_due_in(&[], start), None, "nothing on screen");
-    assert_eq!(
-        schedule.next_due_in(&demand, start),
-        Some(Duration::ZERO),
-        "new cameras"
-    );
-    schedule.uploaded(&demand, start);
-    assert_eq!(
-        schedule.next_due_in(&demand, start + Duration::from_secs(10)),
-        Some(THUMBNAIL_REFRESH - THUMBNAIL_DUE_SLACK - Duration::from_secs(10))
-    );
-}
-
-#[test]
-fn a_camera_that_could_not_be_captured_is_retried_every_few_seconds_not_every_poll() {
-    let start = std::time::Instant::now();
-    let demand = vec!["down".to_string()];
-    let mut schedule = ThumbnailSchedule::default();
-    assert_eq!(schedule.due(&demand, start), demand);
-    schedule.missed(&demand, start);
-    assert!(schedule
-        .due(&demand, start + Duration::from_secs(1))
-        .is_empty());
-    assert_eq!(
-        schedule.due(&demand, start + THUMBNAIL_MISSED_RETRY),
-        demand
-    );
-}
-
-#[test]
-fn the_demand_request_says_how_long_to_wait_and_what_the_node_already_has() {
-    let url = thumbnail_demand_url(
-        &reqwest::Url::parse("http://127.0.0.1:8000/").unwrap(),
-        "node-1",
-        Duration::from_secs(15),
-        &["cam-b".to_string(), "cam-a".to_string()],
-    )
-    .unwrap();
-    assert_eq!(
-        url.as_str(),
-        "http://127.0.0.1:8000/v1/nodes/node-1/thumbnail-demands?wait=15&known=cam-a%2Ccam-b"
-    );
-}
-
-#[test]
-fn a_snapshot_uploaded_just_after_a_poll_is_still_refreshed_on_the_thirty_second_poll() {
-    let start = std::time::Instant::now();
-    let demand = vec!["a".to_string()];
-    let mut schedule = ThumbnailSchedule::default();
-    schedule.uploaded(&demand, start + Duration::from_millis(600));
-    assert!(schedule
-        .due(&demand, start + THUMBNAIL_REFRESH - Duration::from_secs(5))
-        .is_empty());
-    assert_eq!(schedule.due(&demand, start + THUMBNAIL_REFRESH), demand);
-}
-
-#[test]
 fn a_camera_status_change_is_reported_within_seconds_but_not_more_than_every_ten() {
     let start = std::time::Instant::now();
     let snap = |status: &'static str| {
@@ -2265,13 +2167,13 @@ async fn the_cloud_counts_as_reachable_only_after_a_recent_successful_request() 
     let challenge = json!({
         "protocol_version": 1,
         "audience": NODE_AUDIENCE,
-        "operation": THUMBNAIL_DEMAND_OPERATION,
+        "operation": DIAGNOSTICS_REPORT_OPERATION,
         "expires_at": "2099-01-01T00:01:00+00:00",
         "challenge": "server-one-time-challenge"
     });
     let (endpoint, _captured, server) = serve_scripted(vec![
         (201, Some(challenge.clone())),
-        (200, Some(json!({"camera_ids": []}))),
+        (200, Some(json!({"wanted": false}))),
         (201, Some(challenge)),
         (500, Some(json!({"message": "down"}))),
     ]);
@@ -2281,16 +2183,11 @@ async fn the_cloud_counts_as_reachable_only_after_a_recent_successful_request() 
         .unwrap();
     assert!(!node.report().unwrap().cloud_reachable, "nothing heard yet");
 
-    node.pull_thumbnail_demands(Duration::ZERO, &[])
-        .await
-        .unwrap();
+    node.push_diagnostics(None, Duration::ZERO).await.unwrap();
     assert!(node.report().unwrap().cloud_reachable);
 
     // A failure does not refresh it, and it lapses once the last success is old.
-    assert!(node
-        .pull_thumbnail_demands(Duration::ZERO, &[])
-        .await
-        .is_err());
+    assert!(node.push_diagnostics(None, Duration::ZERO).await.is_err());
     server.join().unwrap();
     node.lock().unwrap().last_contact =
         Some(std::time::Instant::now() - CLOUD_REACHABLE_WITHIN - Duration::from_secs(1));
@@ -2306,14 +2203,14 @@ async fn a_cloud_that_refuses_this_node_is_reported_as_a_link_problem_until_it_a
     let challenge = json!({
         "protocol_version": 1,
         "audience": NODE_AUDIENCE,
-        "operation": THUMBNAIL_DEMAND_OPERATION,
+        "operation": DIAGNOSTICS_REPORT_OPERATION,
         "expires_at": "2099-01-01T00:01:00+00:00",
         "challenge": "server-one-time-challenge"
     });
     let (endpoint, _captured, server) = serve_scripted(vec![
         (401, Some(json!({"code": "unauthenticated"}))),
         (201, Some(challenge)),
-        (200, Some(json!({"camera_ids": []}))),
+        (200, Some(json!({"wanted": false}))),
     ]);
     let dir = temp_dir("refused");
     let mut node = CloudNode::open(dir.clone()).unwrap();
@@ -2321,7 +2218,7 @@ async fn a_cloud_that_refuses_this_node_is_reported_as_a_link_problem_until_it_a
         .unwrap();
     assert_eq!(node.report().unwrap().cloud_problem, None);
 
-    let refused = node.pull_thumbnail_demands(Duration::ZERO, &[]).await;
+    let refused = node.push_diagnostics(None, Duration::ZERO).await;
     assert!(
         matches!(refused, Err(CloudError::Refused(401))),
         "{refused:?}"
@@ -2330,9 +2227,7 @@ async fn a_cloud_that_refuses_this_node_is_reported_as_a_link_problem_until_it_a
     assert_eq!(report.cloud_problem, Some("link_refused"));
     assert!(!report.cloud_reachable);
 
-    node.pull_thumbnail_demands(Duration::ZERO, &[])
-        .await
-        .unwrap();
+    node.push_diagnostics(None, Duration::ZERO).await.unwrap();
     server.join().unwrap();
     let report = node.report().unwrap();
     assert_eq!(report.cloud_problem, None);
@@ -2422,6 +2317,7 @@ fn browser_request_with(
         request_id: request_id.into(),
         method: method.into(),
         params: json!({"sealed": envelope.to_json()}),
+        session_id: None,
     }
 }
 
@@ -2677,6 +2573,7 @@ fn portal_requests_are_served_only_for_approved_devices_within_their_role() {
             request_id: "5".repeat(32),
             method: method.into(),
             params: json!({"id": "cam-1"}),
+            session_id: None,
         };
         assert!(
             refused_plain(&node, &request, "sealed_required"),
@@ -2709,6 +2606,7 @@ fn portal_requests_are_served_only_for_approved_devices_within_their_role() {
         request_id: "6".repeat(32),
         method: "devices.apply".into(),
         params: json!({"ops": [{"o": o}]}),
+        session_id: None,
     });
     let devices::Routed::Done(Ok(applied)) = routed else {
         panic!("the relay's change was not answered");
@@ -2772,6 +2670,7 @@ fn a_device_list_behind_its_anchor_is_refused_until_it_is_reset() {
         request_id: "8".repeat(32),
         method: "events.list".into(),
         params: json!({"sealed": {}}),
+        session_id: None,
     };
     assert!(refused_plain(&node, &request, "device_list_rolled_back"));
 
@@ -2976,6 +2875,7 @@ fn relay_apply(node: &CloudNode, op_id: u8, target: device_trust::Target) -> Rem
         request_id: request_id(u64::from(op_id) + 9000),
         method: "devices.apply".into(),
         params: json!({"ops": [{"o": o}]}),
+        session_id: None,
     }
 }
 
@@ -4649,83 +4549,8 @@ fn seen_count(seen: &[(String, Value)], part: &str) -> usize {
     seen.iter().filter(|(path, _)| path.contains(part)).count()
 }
 
-#[tokio::test]
-async fn thumbnail_demand_is_read_and_batches_are_counted() {
-    let (endpoint, seen) = serve_routes(|path, body| {
-        if path.contains("thumbnail-demands") {
-            return (200, json!({"camera_ids": ["cam-a", "cam-a", "cam-b_1"]}));
-        }
-        if path.contains("thumbnail-batches") {
-            let sent = body["images"].as_array().map_or(0, Vec::len);
-            return (200, json!({ "accepted": sent }));
-        }
-        (404, json!({}))
-    });
-    let (node, dir) = linked_export_node(&endpoint, "thumbnail-demand");
-    let demand = node
-        .pull_thumbnail_demands(Duration::from_secs(0), &["cam-a".to_owned()])
-        .await
-        .unwrap();
-    assert_eq!(demand, ["cam-a", "cam-b_1"], "duplicates dropped");
-    let images = vec![
-        ThumbnailImage {
-            camera_id: "cam-a".into(),
-            jpeg_b64: "/9g=".into(),
-        },
-        ThumbnailImage {
-            camera_id: "cam-b_1".into(),
-            jpeg_b64: "/9g=".into(),
-        },
-    ];
-    assert_eq!(node.push_thumbnail_batch(images).await.unwrap(), 2);
-    // Nothing to send, or too much at once, never reaches the cloud.
-    assert!(node.push_thumbnail_batch(vec![]).await.is_err());
-    let many = (0..17)
-        .map(|n| ThumbnailImage {
-            camera_id: format!("c{n}"),
-            jpeg_b64: "/9g=".into(),
-        })
-        .collect();
-    assert!(node.push_thumbnail_batch(many).await.is_err());
-    assert_eq!(seen_count(&seen.lock().unwrap(), "thumbnail-demands"), 1);
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[tokio::test]
-async fn bad_thumbnail_replies_are_refused() {
-    let replies = StdArc::new(StdMutex::new(vec![
-        json!({"camera_ids": ["../etc"]}),
-        json!({"camera_ids": [7]}),
-        json!({"nothing": true}),
-        json!({"camera_ids": (0..257).map(|n| format!("c{n}")).collect::<Vec<_>>()}),
-        json!({"accepted": 9}),
-        json!({"accepted": "many"}),
-    ]));
-    let queue = StdArc::clone(&replies);
-    let (endpoint, _) = serve_routes(move |_, _| {
-        let mut queue = queue.lock().unwrap();
-        (200, queue.remove(0))
-    });
-    let (node, dir) = linked_export_node(&endpoint, "thumbnail-bad");
-    for _ in 0..4 {
-        assert!(node
-            .pull_thumbnail_demands(Duration::from_secs(0), &[])
-            .await
-            .is_err());
-    }
-    let one = || {
-        vec![ThumbnailImage {
-            camera_id: "cam-a".into(),
-            jpeg_b64: "/9g=".into(),
-        }]
-    };
-    assert!(node.push_thumbnail_batch(one()).await.is_err());
-    assert!(node.push_thumbnail_batch(one()).await.is_err());
-    fs::remove_dir_all(dir).unwrap();
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_scheduler_runs_the_portals_thumbnail_settings_diagnostics_and_directive_loops() {
+async fn the_scheduler_runs_the_portals_settings_diagnostics_and_directive_loops() {
     let diagnostics_asked = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
     let config_asked = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
     let (asked, pulled) = (
@@ -4741,12 +4566,6 @@ async fn the_scheduler_runs_the_portals_thumbnail_settings_diagnostics_and_direc
                 json!({"node_id": node_id, "auth_epoch": 7, "checked_in_at": "2099-01-01T00:00:01Z"}),
             );
         }
-        if path.contains("thumbnail-demands") {
-            return (200, json!({"camera_ids": ["cam-a"]}));
-        }
-        if path.contains("thumbnail-batches") {
-            return (200, json!({"accepted": 1}));
-        }
         if path.contains("config-requests/pull") {
             let requests = if pulled.fetch_add(1, SeqCst) == 0 {
                 json!([{"request_id": "0123456789abcdef0123456789abcdef",
@@ -4760,8 +4579,8 @@ async fn the_scheduler_runs_the_portals_thumbnail_settings_diagnostics_and_direc
             return (204, Value::Null);
         }
         if path.contains("diagnostics-reports") {
-            // A page opens on the first report, and closes after the second.
-            return (200, json!({"wanted": asked.fetch_add(1, SeqCst) == 0}));
+            // Nothing asks at first; then something does, once.
+            return (200, json!({"wanted": asked.fetch_add(1, SeqCst) == 1}));
         }
         if path.contains("publish-directives") {
             return (
@@ -4773,20 +4592,6 @@ async fn the_scheduler_runs_the_portals_thumbnail_settings_diagnostics_and_direc
     });
     let (node, dir) = linked_export_node(&endpoint, "scheduler-loops");
 
-    let photographed = StdArc::new(StdMutex::new(Vec::<Vec<String>>::new()));
-    let log = StdArc::clone(&photographed);
-    let preview: PreviewSource = Arc::new(move |cameras| {
-        log.lock().unwrap().push(cameras.clone());
-        Box::pin(async move {
-            cameras
-                .into_iter()
-                .map(|camera_id| ThumbnailImage {
-                    camera_id,
-                    jpeg_b64: "/9g=".into(),
-                })
-                .collect()
-        })
-    });
     let methods = StdArc::new(StdMutex::new(Vec::<String>::new()));
     let handled = StdArc::clone(&methods);
     let remote: RemoteConfigHandler = Arc::new(move |method, _params, _actor| {
@@ -4806,21 +4611,18 @@ async fn the_scheduler_runs_the_portals_thumbnail_settings_diagnostics_and_direc
         Duration::from_secs(3600),
         Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     )
-    .with_preview(preview)
     .with_remote_config(remote)
     .with_diagnostics(diagnostics)
     .with_directives(sink)
     .spawn();
     until_seen(&seen, |seen| {
-        seen_count(seen, "thumbnail-batches") >= 1
-            && seen_count(seen, "config-results") >= 1
-            && seen_count(seen, "diagnostics-reports") >= 2
+        seen_count(seen, "config-results") >= 1
+            && seen_count(seen, "diagnostics-reports") >= 3
             && seen_count(seen, "publish-directives") >= 1
     })
     .await;
     handle.shutdown().await;
 
-    assert_eq!(photographed.lock().unwrap()[0], ["cam-a"]);
     // An unsealed request never reaches the handler; it is answered refused.
     assert!(methods.lock().unwrap().is_empty());
     assert!(batches.load(std::sync::atomic::Ordering::SeqCst) >= 1);
@@ -4832,19 +4634,116 @@ async fn the_scheduler_runs_the_portals_thumbnail_settings_diagnostics_and_direc
     assert_eq!(result.1["request_id"], "0123456789abcdef0123456789abcdef");
     assert_eq!(result.1["ok"], false);
     assert_eq!(result.1["error"], "sealed_required");
-    // The second diagnostics report carried a snapshot; the first did not.
-    let reports: Vec<_> = seen
+    // Reports carry a snapshot once after connecting (the cloud keeps this
+    // recorder's version from it), then only while something asks.
+    let carried: Vec<_> = seen
         .iter()
         .filter(|(path, _)| path.contains("diagnostics-reports"))
+        .map(|(_, body)| !body["snapshot_json"].is_null())
         .collect();
-    assert!(reports[0].1["snapshot_json"].is_null());
-    assert!(!reports[1].1["snapshot_json"].is_null(), "{}", reports[1].1);
+    assert_eq!(carried[..3], [true, false, true]);
+    // No picture leaves the recorder by itself (2026-12-29): only a paired
+    // browser gets one, sealed to it.
+    assert_eq!(seen_count(&seen, "thumbnail"), 0);
+    drop(seen);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The browser's signed request to watch arrives in the answer that carries
+/// its session, and runs like every other request: as the device that signed
+/// it, answered sealed. The portal names the session it opened for the
+/// request, and never replaces one the browser named itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signed_request_to_watch_comes_with_the_directives_and_is_answered() {
+    let waiting = StdArc::new(StdMutex::new(Vec::<Value>::new()));
+    let queued = StdArc::clone(&waiting);
+    let (endpoint, seen) = serve_routes(move |path, _| {
+        if path.contains("metadata-check-ins") {
+            return (
+                200,
+                json!({"node_id": NODE, "auth_epoch": 3, "checked_in_at": "2099-01-01T00:00:01Z"}),
+            );
+        }
+        if path.contains("config-results") {
+            return (204, Value::Null);
+        }
+        if path.contains("publish-directives") {
+            return (
+                200,
+                json!({
+                    "protocol_version":
+                        nw_cloud_protocol::media_session::PUBLISH_DIRECTIVE_PROTOCOL_VERSION,
+                    "directives": [], "active_session_ids": [],
+                    "requests": std::mem::take(&mut *queued.lock().unwrap()),
+                }),
+            );
+        }
+        // No request comes by the configuration pull.
+        (404, json!({}))
+    });
+    let dir = temp_dir("directive-requests");
+    let mut node = CloudNode::open(dir.clone()).unwrap();
+    let db = StdArc::new(StdMutex::new(
+        crate::db::connection::open_in_memory().unwrap(),
+    ));
+    node.attach_devices(db, None).unwrap();
+    node.install_linked_for_test(&endpoint, TENANT, NODE, 3)
+        .unwrap();
+    let viewer = browser_key(61);
+    pair_browser(
+        &node,
+        &viewer,
+        BROWSER_USER,
+        device_trust::DeviceRole::Viewer,
+    );
+    let asked = json!({"action": "live", "camera_id": "cam-1"});
+    let again = json!({"action": "live", "camera_id": "cam-1", "session_id": "session-1"});
+    for (id, params) in [(70, &asked), (71, &again)] {
+        let request = browser_request(&node, &viewer, "media.watch", &request_id(id), params);
+        waiting
+            .lock()
+            .unwrap()
+            .push(json!({"request_id": request.request_id,
+            "method": request.method, "params": request.params, "session_id": "session-2"}));
+    }
+
+    let handled = StdArc::new(StdMutex::new(Vec::<(String, Value)>::new()));
+    let log = StdArc::clone(&handled);
+    let remote: RemoteConfigHandler = Arc::new(move |method, params, _actor| {
+        log.lock().unwrap().push((method, params));
+        Box::pin(async { Ok(json!({"allowed": true})) })
+    });
+    let handle = CloudScheduler::new(
+        node.shared(),
+        Duration::from_secs(3600),
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    )
+    .with_remote_config(remote)
+    .with_directives(Arc::new(|_| Box::pin(async {})))
+    .spawn();
+    until_seen(&seen, |seen| seen_count(seen, "config-results") >= 2).await;
+    handle.shutdown().await;
+
+    let mut handled = std::mem::take(&mut *handled.lock().unwrap());
+    handled.sort_by_key(|(_, params)| params["session_id"].to_string());
+    let named = json!({"action": "live", "camera_id": "cam-1", "session_id": "session-2"});
+    assert_eq!(
+        handled,
+        [again, named].map(|params| ("media.watch".to_owned(), params))
+    );
+    let seen = seen.lock().unwrap();
+    for (_, result) in seen
+        .iter()
+        .filter(|(path, _)| path.contains("config-results"))
+    {
+        assert_eq!(result["ok"], true, "{result}");
+    }
     drop(seen);
     fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_cloud_without_these_services_is_not_pestered_and_a_failed_batch_is_retried_later() {
+async fn a_cloud_without_these_services_is_not_pestered() {
     let (endpoint, seen) = serve_routes(move |path, _| {
         if path.contains("metadata-check-ins") {
             return (
@@ -4853,24 +4752,10 @@ async fn a_cloud_without_these_services_is_not_pestered_and_a_failed_batch_is_re
                     "checked_in_at": "2099-01-01T00:00:01Z"}),
             );
         }
-        if path.contains("thumbnail-demands") {
-            return (200, json!({"camera_ids": ["cam-a"]}));
-        }
-        // Batches are refused; config and diagnostics do not exist here.
+        // Config and diagnostics do not exist here.
         (404, json!({}))
     });
     let (node, dir) = linked_export_node(&endpoint, "scheduler-404");
-    let preview: PreviewSource = Arc::new(|cameras| {
-        Box::pin(async move {
-            cameras
-                .into_iter()
-                .map(|camera_id| ThumbnailImage {
-                    camera_id,
-                    jpeg_b64: "/9g=".into(),
-                })
-                .collect()
-        })
-    });
     let remote: RemoteConfigHandler = Arc::new(|_, _, _| Box::pin(async { Ok(json!({})) }));
     let diagnostics: DiagnosticsSource = Arc::new(|| Box::pin(async { json!({}) }));
     let handle = CloudScheduler::new(
@@ -4878,13 +4763,11 @@ async fn a_cloud_without_these_services_is_not_pestered_and_a_failed_batch_is_re
         Duration::from_secs(3600),
         Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     )
-    .with_preview(preview)
     .with_remote_config(remote)
     .with_diagnostics(diagnostics)
     .spawn();
     until_seen(&seen, |seen| {
-        seen_count(seen, "thumbnail-batches") >= 1
-            && seen_count(seen, "config-requests/pull") >= 1
+        seen_count(seen, "config-requests/pull") >= 1
             && seen_count(seen, "diagnostics-reports") >= 1
     })
     .await;

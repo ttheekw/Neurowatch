@@ -82,6 +82,11 @@ folder you chose.
    (`… cloud link CODE --name "Unraid"`), but then it is visible in the
    server's process list while the command runs.
 3. Check the link: `docker exec --user 99:100 NeuroWatch neurowatch-docker cloud status`.
+4. Pair your browser, so it can add cameras and change settings (NeuroWatch
+   0.3.0 or newer): run
+   `docker exec --user 99:100 NeuroWatch neurowatch-docker cloud pair`, then,
+   signed in to NeuroWatch Cloud, scan the QR code or open the link it prints
+   and press **Pair this browser**. A code works once and lasts 10 minutes.
 
 Then add your cameras in the portal (open the recorder, then **Settings**).
 

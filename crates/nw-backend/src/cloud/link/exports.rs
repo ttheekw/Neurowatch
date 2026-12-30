@@ -35,6 +35,7 @@ use super::{
     fmt_time, sign_value, validate_host, validate_resolved_ips, without_signature, CloudError,
     CloudNode, CloudStatus, LinkPhase, Result, NODE_AUDIENCE,
 };
+use crate::cloud::permits::{Permit, Permits, EXPORT_WAIT, NOT_ALLOWED_BY_DEVICE};
 use crate::export::{ExportRequest, ExportService, ExportStatus, TimelapseOptions};
 use crate::playback::session::PlaybackSegment;
 use nw_core::json::ValueExt;
@@ -133,6 +134,8 @@ pub struct ExportSource {
     /// Where each finished job is recorded (`crate::audit`); None in tests.
     pub audit: Option<Arc<crate::audit::AuditLog>>,
     pub watermark: WatermarkLookup,
+    /// What paired devices allowed; `None` (tests) asks for no permission.
+    pub permits: Option<Arc<Permits>>,
 }
 
 fn valid_job(job: &ExportJob) -> bool {
@@ -520,6 +523,21 @@ async fn run_job_steps(
     watermark: Option<crate::export::watermark::Watermark>,
 ) -> Outcome {
     let export_id = job.export_id.clone();
+    if let Some(permits) = &source.permits {
+        // The cloud's order alone cuts nothing: a paired device must have
+        // asked for this very clip.
+        let wanted = Permit::Export {
+            export_id: export_id.clone(),
+            camera_id: job.camera_id.clone(),
+            start_ms: job.start_ms,
+            end_ms: job.end_ms,
+            timelapse: job.timelapse,
+        };
+        if !permits.wait_for(&wanted, EXPORT_WAIT).await {
+            report_final(node, &export_id, failed(NOT_ALLOWED_BY_DEVICE)).await;
+            return Outcome::Failed(NOT_ALLOWED_BY_DEVICE.into());
+        }
+    }
     tracing::info!(export_id = %export_id, camera_id = %job.camera_id, "Web portal export started");
     let segments = match (source.segments)(job.camera_id.clone(), job.start_ms, job.end_ms).await {
         Ok(segments) => segments,
@@ -1185,6 +1203,7 @@ mod run_tests {
             }),
             audit: None,
             watermark: Arc::new(|_| Box::pin(async { None })),
+            permits: None,
         }
     }
 

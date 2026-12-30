@@ -332,6 +332,55 @@ def test_every_way_out_gives_the_grid_back(qtbot) -> None:
         assert all(wall._grid.indexOf(cell) >= 0 for cell in wall._cells)
 
 
+def test_camera_names_are_hidden_only_while_a_smartv_that_hides_them_is_large(qtbot) -> None:
+    def names(wall: VideoWallWidget) -> set[bool]:
+        return {cell._name_shown for cell in wall._cells}
+
+    def scene(wall: VideoWallWidget, *forward: str, show_names: bool) -> None:
+        shown = SmartScene("s1", CAMS, forward, True, show_names)
+        wall.set_smart_scene(shown, wall._cameras)
+
+    ways: list[Callable[[VideoWallWidget], object]] = [
+        _close,
+        lambda wall: wall.set_solo_camera("cam-1"),
+        lambda wall: wall.set_smart_tiles([]),
+        lambda wall: scene(wall, show_names=True),
+    ]
+    for leave in ways:
+        wall = _smart_wall(qtbot)
+        assert names(wall) == {True}
+        _open(wall)
+        scene(wall, show_names=False)
+        assert names(wall) == {False}
+        scene(wall, "cam-1", show_names=False)
+        assert names(wall) == {False}, "one that comes forward stays without its name"
+        leave(wall)
+        assert names(wall) == {True}
+    wall = _smart_wall(qtbot)
+    _open(wall)
+    scene(wall, show_names=True)
+    cells = list(wall._cells)
+    scene(wall, show_names=False)
+    assert names(wall) == {False} and wall._cells == cells, "changed while it is large"
+
+
+def test_a_label_without_the_name_keeps_the_recording_dot_and_the_badges(qtbot) -> None:
+    wall = _smart_wall(qtbot)
+    cell = _cell(wall, "cam-1")
+    cell.set_recording("recording")
+    cell.set_motion(("Motion",))
+    cell.grab()
+    named = cell._overlay_cache["label"][1].toImage()
+    cell.set_name_shown(False)
+    cell.grab()
+    bare = cell._overlay_cache["label"][1].toImage()
+    assert 0 < bare.width() < named.width()
+    dot = bare.pixelColor(bare.height() // 2, bare.height() // 2)
+    assert dot.red() > 150 and dot.green() < 100, "still recording"
+    colours = {bare.pixelColor(x, 2).rgba() for x in range(bare.height(), bare.width())}
+    assert cell._badge()[1].rgba() in colours, "still says its state"
+
+
 def test_an_answer_for_a_closed_one_changes_nothing(qtbot) -> None:
     wall = _smart_wall(qtbot)
     _scene(wall, "cam-1")
@@ -489,6 +538,8 @@ def test_a_borrowed_picture_for_the_graphics_card_is_painted(qtbot, monkeypatch)
 def test_the_opened_stream_of_an_answer_is_read() -> None:
     raw = {"id": "s1", "cameras": ["a", 7, "b"], "forward": ["b"], "enlarged": "main"}
     assert smart_scene({"opened": raw}) == SmartScene("s1", ("a", "b"), ("b",), True)
+    hidden = smart_scene({"opened": {**raw, "show_names": False}})
+    assert hidden == SmartScene("s1", ("a", "b"), ("b",), True, show_names=False)
     for junk in (None, {}, {"opened": None}, {"opened": {"id": 3}}):
         assert smart_scene(junk) is None
 

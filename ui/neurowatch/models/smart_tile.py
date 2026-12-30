@@ -51,12 +51,14 @@ class SmartTile:
 class SmartScene:
     """What an opened SMARTV shows, for the app to lay out from its own camera
     tiles: its cameras in order, those ``forward`` (large, in the order they
-    came), and whether a large one shows its main stream."""
+    came), whether a large one shows its main stream, and whether the tiles
+    show the cameras' names."""
 
     stream_id: str
     cameras: tuple[str, ...]
     forward: tuple[str, ...] = ()
     main_stream: bool = False
+    show_names: bool = True
 
 
 def smart_scene(reply: object) -> SmartScene | None:
@@ -68,7 +70,8 @@ def smart_scene(reply: object) -> SmartScene | None:
         tuple(i for i in raw.get(part) or () if isinstance(i, str))
         for part in ("cameras", "forward")
     )
-    return SmartScene(raw["id"], cameras, forward, raw.get("enlarged") == "main")
+    main_stream, show_names = raw.get("enlarged") == "main", raw.get("show_names") is not False
+    return SmartScene(raw["id"], cameras, forward, main_stream, show_names)
 
 
 def is_smart(tile_id: str) -> bool:

@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 
 use nw_backup_client::{
     fmp4::AudioConfig, AssignFuture, Assigner, Assignment, Backup, Config as ClientConfig,
-    SealedTrack, SealedTrackSpec,
+    SealKeyPolicy, SealedTrack, SealedTrackSpec,
 };
 use nw_backup_protocol::{
     frame::{flags, MediaKind, MediaUnit},
@@ -53,6 +53,7 @@ use nw_core::event::{EventNotice, EventPhase, EventRecord};
 use serde::Serialize;
 use tokio::sync::{broadcast, watch, RwLock};
 
+use super::approvals::Approvals;
 use super::backup_events::{ClipSettings, EventGate, Output};
 use super::backup_sound::{SoundFrame, SoundPath};
 use super::link::backup::{parse_backup_reply, BackupAssignment};
@@ -92,6 +93,8 @@ pub struct BackupSource {
     /// Unconfirmed units during an outage.
     pub outage_dir: PathBuf,
     pub status: Arc<BackupStatus>,
+    /// The key an owner approved: the only one footage is sealed to.
+    pub approvals: Arc<Approvals>,
 }
 
 /// A camera not backed up for this long is failing (an event, a red symbol);
@@ -424,7 +427,17 @@ pub(crate) async fn run_loop(
     let mut running: Option<Running> = None;
     let mut next_check = tokio::time::Instant::now();
     let mut off: Option<String> = None;
+    let mut approved = source.approvals.changes();
+    let mut key = source.approvals.backup_key();
     loop {
+        // Approved, withdrawn or replaced (also by an unlink or a reset of
+        // the device list): the client starts again under the new key.
+        let now = source.approvals.backup_key();
+        if now != key {
+            key = now;
+            stop_running(&mut running).await;
+            next_check = tokio::time::Instant::now();
+        }
         if tokio::time::Instant::now() >= next_check {
             next_check = tokio::time::Instant::now() + CHECK_INTERVAL;
             let linked =
@@ -467,6 +480,7 @@ pub(crate) async fn run_loop(
         source.status.set(report(&running, off.as_deref()));
         tokio::select! {
             _ = tokio::time::sleep(STATUS_INTERVAL) => {}
+            _ = approved.changed() => {}
             changed = stop.changed() => {
                 if changed.is_err() || *stop.borrow() {
                     break;
@@ -475,6 +489,16 @@ pub(crate) async fn run_loop(
         }
     }
     stop_running(&mut running).await;
+}
+
+/// Which key of a ticket footage may be sealed to: the approved one. A
+/// development assignment file (debug builds) has no link to approve it on.
+fn seal_keys(approvals: &Approvals) -> SealKeyPolicy {
+    if dev_assignment_file().is_some() {
+        SealKeyPolicy::portal_ticket()
+    } else {
+        SealKeyPolicy::approved(approvals.backup_key())
+    }
 }
 
 /// Start or update backing up for an assignment's cameras.
@@ -486,6 +510,12 @@ fn apply(
 ) -> Result<(), String> {
     let claims =
         ticket::read_claims(&assignment.ticket).ok_or("The backup ticket could not be read.")?;
+    source.approvals.offered_backup_key(
+        claims
+            .cameras
+            .iter()
+            .find_map(|grant| grant.seal_key.clone()),
+    );
     if running.is_none() {
         let key = node
             .identity_key()
@@ -506,6 +536,7 @@ fn apply(
                 node_key: key,
                 recorder: env!("CARGO_PKG_VERSION").into(),
                 tls,
+                seal_keys: seal_keys(&source.approvals),
                 outage_dir: Some(source.outage_dir.clone()),
                 memory_bytes_per_track: MEMORY_PER_TRACK,
                 disk_bytes_per_track: DISK_PER_TRACK,
@@ -1612,6 +1643,79 @@ mod run_tests {
         }
     }
 
+    fn approvals_in(dir: &std::path::Path) -> Arc<Approvals> {
+        let trust = || {
+            Some(super::super::approvals::Trust {
+                node_id: "node".into(),
+                list: Some("list".into()),
+            })
+        };
+        Arc::new(Approvals::new(dir.join("node"), Box::new(trust), None))
+    }
+
+    fn nothing_approved(dir: &std::path::Path) -> Arc<Approvals> {
+        approvals_in(dir)
+    }
+
+    fn approve(approvals: &Approvals, key: serde_json::Value) {
+        let params = serde_json::json!({"public_key": key});
+        let caller = crate::audit::Caller::portal();
+        approvals
+            .set_backup_key(params.as_object().unwrap(), &caller, "device")
+            .unwrap();
+    }
+
+    /// The portal's ticket names a key, but footage is sealed only to the one
+    /// an owner approved on this recorder; the camera says it is waiting.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn footage_is_sealed_only_to_the_key_an_owner_approved() {
+        let _env = DEV_ASSIGNMENT_ENV.lock().await;
+        const ANOTHER: &str = "0a00000000000000000000000000000000000000000000000000000000000000";
+        let dir = temp_dir("approved-key");
+        let node = CloudNode::open(dir.join("node")).unwrap();
+        let approvals = approvals_in(&dir);
+        let source = BackupSource {
+            state: state_with(vec![]),
+            outage_dir: dir.join("outage"),
+            status: Arc::new(BackupStatus::default()),
+            approvals: approvals.clone(),
+        };
+        let ticket = ticket_for(vec![keyed("cam-a", Limits::P1080_10)]);
+        for (key, problem) in [
+            (None, Some(nw_backup_client::NOT_APPROVED)),
+            (Some(ANOTHER), Some(nw_backup_client::NOT_APPROVED)),
+            (Some(SEAL_KEY), None),
+        ] {
+            approve(&approvals, key.into());
+            let mut running: Option<Running> = None;
+            apply(
+                &node,
+                &source,
+                &mut running,
+                assignment(ticket.clone(), None),
+            )
+            .unwrap();
+            let backup = running.as_ref().unwrap().backup.clone();
+            // The client reads the ticket when it tries to connect.
+            until(|| {
+                backup
+                    .status()
+                    .problem
+                    .is_some_and(|why| why.contains("could not be reached"))
+            })
+            .await;
+            let track = backup.sealed_track(
+                "cam-a",
+                SealedTrackSpec::new(Codec::H264, 160, 120, 25.0, false),
+            );
+            assert_eq!(track.refusal().as_deref(), problem, "{key:?}");
+            drop(track);
+            stop_running(&mut running).await;
+        }
+        assert_eq!(approvals.get(|_| None)["backup_key"]["offered"], SEAL_KEY);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The fixture's 25 pictures a second fit.
     fn roomy() -> Limits {
         Limits {
@@ -1625,6 +1729,7 @@ mod run_tests {
             node_key: ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]),
             recorder: "test".into(),
             tls: nw_backup_client::tls_config(None).unwrap(),
+            seal_keys: SealKeyPolicy::portal_ticket(),
             outage_dir: None,
             memory_bytes_per_track: 1 << 20,
             disk_bytes_per_track: 0,
@@ -2041,6 +2146,7 @@ mod run_tests {
             state: state_with(vec![]),
             outage_dir: dir.join("outage"),
             status: Arc::new(BackupStatus::default()),
+            approvals: nothing_approved(&dir),
         };
         let mut running: Option<Running> = None;
         let main = Limits::P1080_10;
@@ -2219,6 +2325,7 @@ mod run_tests {
             state: state_with(vec![]),
             outage_dir: dir.join("outage"),
             status: Arc::new(BackupStatus::default()),
+            approvals: nothing_approved(&dir),
         };
         let mut running: Option<Running> = None;
         let continuous = grant("cam-a", Some("main"), false, Limits::P1080_10);
@@ -2481,6 +2588,7 @@ mod run_tests {
                     state: state_with(vec![]),
                     outage_dir: dir.join("outage"),
                     status: status.clone(),
+                    approvals: nothing_approved(&dir),
                 };
                 let (stop, stopped) = watch::channel(false);
                 let task = tokio::spawn(run_loop(node, source, stopped));

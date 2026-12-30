@@ -20,6 +20,7 @@ right Docker options:
 ```bash
 scripts/docker.sh headless                       # recorder in the background, restarts with Docker
 scripts/docker.sh exec cloud link CODE --name "Head Office"   # link it to NeuroWatch Cloud
+scripts/docker.sh exec cloud pair                # then pair your browser (prints a QR code and a link)
 scripts/docker.sh gui                            # desktop window (X11, or XWayland on Wayland desktops)
 scripts/docker.sh gui --wayland                  # desktop window on the Wayland socket
 scripts/docker.sh status | logs | stop           # the running one
@@ -38,6 +39,7 @@ docker run -d --name neurowatch --restart unless-stopped --network host \
   -v ~/neurowatch/data:/data -v ~/neurowatch/recordings:/recordings \
   ghcr.io/ttheekw/neurowatch:latest
 docker exec --user "$(id -u):$(id -g)" neurowatch neurowatch-docker cloud link CODE --name "Head Office"
+docker exec --user "$(id -u):$(id -g)" neurowatch neurowatch-docker cloud pair   # then pair your browser
 # gui (X11 / XWayland)
 xhost +SI:localuser:$(id -un)
 docker run -d --name neurowatch-gui --network host \

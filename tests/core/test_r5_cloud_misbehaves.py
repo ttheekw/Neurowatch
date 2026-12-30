@@ -106,14 +106,14 @@ def test_r5_recording_and_the_link_survive_a_misbehaving_cloud(
         15,
     )
 
-    def without_thumbnails() -> None:
-        cloud.operations = [o for o in fakecloud.ALLOWED_OPERATIONS if o != "thumbnail_demand"]
+    def without_diagnostics() -> None:
+        cloud.operations = [o for o in fakecloud.ALLOWED_OPERATIONS if o != "diagnostics_report"]
         cloud.drop_connections()
 
     asked = time.monotonic()
-    phase("operation-not-offered", without_thumbnails, 25)
-    assert not cloud.seen("request", "thumbnail_demand", since=asked) or all(
-        s.at < asked + 5 for s in cloud.seen("request", "thumbnail_demand", since=asked)
+    phase("operation-not-offered", without_diagnostics, 25)
+    assert not cloud.seen("request", "diagnostics_report", since=asked) or all(
+        s.at < asked + 5 for s in cloud.seen("request", "diagnostics_report", since=asked)
     ), "the recorder asked for an operation the portal does not list"
     assert not cloud.seen("answer", status=404, since=asked), "a 404 unknown_operation was provoked"
 

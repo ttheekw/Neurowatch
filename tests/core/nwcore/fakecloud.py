@@ -65,8 +65,6 @@ ALLOWED_OPERATIONS = [
     "publish_directives",
     "recording_coverage",
     "service_tickets",
-    "thumbnail_batch",
-    "thumbnail_demand",
     "unlink",
 ]
 # Pulls the portal holds open for up to `wait`; the fake holds them this long.
@@ -542,9 +540,6 @@ class FakeCloud:
                 "accepted": True,
                 "camera_count": len(body.get("cameras", [])),
             }
-        if method == "thumbnail_demand":
-            await asyncio.sleep(wait)
-            return 200, {"camera_ids": []}
         if method == "config_pull":
             await asyncio.sleep(wait)
             return 200, {"requests": []}
@@ -569,8 +564,6 @@ class FakeCloud:
             return 200, {"accepted": True}
         if method in ("config_result", "departure", "unlink"):
             return 204, None
-        if method == "thumbnail_batch":
-            return 200, {"accepted": len(body.get("images", []))}
         return 404, {"code": "unknown_operation"}
 
     def _challenge(self, operation: str, challenge: str) -> dict[str, Any]:

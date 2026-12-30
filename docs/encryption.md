@@ -10,9 +10,9 @@ on your computer, and how each of those files is protected. In short:
   `rtsps://` streams and HTTPS. Plain `rtsp://` and `http://` cameras send video
   and sign-in details unencrypted over your network.
 - **Cloud Backup footage is encrypted on the recorder** before it is sent (or
-  kept waiting for the backup server), to the public backup key NeuroWatch
-  Cloud gives the recorder; the backup server stores only encrypted footage.
-  It is not end-to-end encryption. See [NeuroWatch Cloud](#neurowatch-cloud).
+  kept waiting for the backup server), only to a backup key an owner approved
+  in a paired browser; the backup server stores only encrypted footage.
+  See [NeuroWatch Cloud](#neurowatch-cloud).
 - **NeuroWatch does not encrypt recordings, exports, event pictures or its
   settings file on disk.** To protect footage on a stolen or discarded drive,
   use disk encryption: BitLocker on Windows, LUKS on Linux, or encrypted
@@ -41,7 +41,7 @@ on your computer, and how each of those files is protected. In short:
 | Camera video, `rtsps://` | Yes (TLS) | A self-signed camera certificate is trusted on first use and pinned. With the camera's transport on TCP (the default), the video travels inside the TLS connection. See [Cameras](#cameras). |
 | Camera video over `http://` or `https://` (MJPEG) | Only with `https://` | |
 | ONVIF (finding cameras, loading streams, events, PTZ) | Only when the camera offers HTTPS | The password is sent as a digest. The password itself is sent only over HTTPS, or when you allow it for that camera. |
-| Camera's own snapshot for portal thumbnails | Only over HTTPS | Digest sign-in. The password itself is sent only over HTTPS or when you allow it; otherwise the thumbnail comes from the video stream. |
+| Camera's own snapshot for the portal's camera tiles | Only over HTTPS | Digest sign-in. The password itself is sent only over HTTPS or when you allow it; otherwise the thumbnail comes from the video stream. |
 | Events a camera pushes to the recorder | No (HTTP, port 7681) | Carries event details, no password. Accepted only from that camera. |
 | Two-way audio (Talk) | Only with `rtsps://` | Uses the camera's RTSP connection. |
 | Desktop app and tray to the recorder, Linux | No (stays on this computer) | A socket only your user can open. |
@@ -49,7 +49,7 @@ on your computer, and how each of those files is protected. In short:
 | Live pictures for the video wall | Not a network connection | Shared memory on the same computer. |
 | Recorder to NeuroWatch Cloud | Yes (TLS) | Outgoing only; release builds connect only to `neurowatch.app`. NeuroWatch Cloud can read what the recorder reports. |
 | Requests from the web portal (settings, cameras with their addresses and passwords, events, plugins) | Yes, browser to recorder | Signed by an approved browser or phone and encrypted for the recorder inside the TLS connection; the cloud passes them on. See the limit under [NeuroWatch Cloud](#neurowatch-cloud). |
-| Live video, playback and Talk in the web portal | Yes (WebRTC) | Not end to end: it passes through NeuroWatch Cloud's media server, which can read it. |
+| Live video, playback and Talk in the web portal | Yes (WebRTC) | Starts only when an approved browser or phone asks the recorder. The video is not end to end encrypted: it passes through NeuroWatch Cloud's media server, which can read it. |
 | Clips exported from the web portal | Yes (HTTPS) | Uploaded to cloud storage for download. |
 | Cloud Backup | Yes (TLS 1.3) | Footage is encrypted on the recorder before it is sent, to the public key NeuroWatch Cloud gives the recorder; the backup server stores only encrypted footage. Not end to end: see [NeuroWatch Cloud](#neurowatch-cloud). |
 | Email alerts | Not sent by the recorder | NeuroWatch Cloud sends them; the recorder sends it each event's basics over the cloud link. |
@@ -188,11 +188,10 @@ nothing.
     codecs, picture size, frame rate and bitrate, and the camera's maker,
     model, serial number and network hardware (MAC) address;
   - which times have recordings, and the recorder's time zone;
-  - thumbnails the portal asks for;
-  - diagnostics while a portal page shows them: the app version and operating
-    system (`linux`, `windows`, …), resource use, the video decoder, each
-    camera's stream health, and the drives with their mount points and free
-    space;
+  - a short summary of the recorder's health, sent once after it connects and
+    while an AI assistant's health check asks: the app version, whether anything
+    is under pressure, the video decoder's name, each camera's state, and each
+    drive's size and free space (no names, folders or programs);
   - event notices for email alerts (see
     [Alert channels and email](#alert-channels-and-email));
   - the recorder's current public encryption key, and a statement of its
@@ -208,12 +207,16 @@ nothing.
 - **The web portal's settings, camera management, event and plugin requests
   are encrypted end to end, and served only for approved browsers and
   phones.** These requests (settings and alert channels, cameras and PTZ,
-  events, plugins, and the approved devices themselves) are signed with your
+  events, plugins, camera tile pictures, live diagnostics, and the approved
+  devices themselves) are signed with your
   browser's own device key (Ed25519) and encrypted by your browser for your
   recorder (ephemeral X25519, HKDF-SHA256, AES-256-GCM); the recorder encrypts
   its answer for that browser only. NeuroWatch Cloud passes them on but cannot
-  read them. Live viewing, playback, Talk, clip exports, diagnostics and
-  thumbnails are not covered by this approval yet. The recorder refuses a
+  read them. The small pictures on a recorder's page and its diagnostics are
+  answers to such requests; the recorder never uploads them by itself. Your
+  browser keeps the last picture of each camera until you sign out, unless your
+  organization turns that off.
+  The recorder refuses a
   request that arrives unencrypted, that is not signed by a browser or phone on
   its own list of approved devices, that the device's role does not allow,
   that is not fresh, or that it has already received. For freshness the
@@ -400,27 +403,57 @@ nothing.
   passwords stored on the recorder: answers never include them, and pointing a
   camera at a different address from the portal needs its user name and
   password entered again.
+- **Live view, combined streams, playback, Talk and clip exports start only when
+  an approved browser or phone asks.** NeuroWatch Cloud arranges the connection,
+  but the recorder starts nothing on its word alone. It needs a request signed
+  by a device on its own list and encrypted for it, that names exactly what to
+  start: a view of one camera, live or recorded (`media.watch`, any role); the
+  one viewer who may talk through a camera (`media.talk`, owner or admin); or
+  one clip with its camera and exact times (`media.export`, owner or admin). The
+  request to watch travels inside the message that starts the view. The recorder
+  accepts it once, within a few minutes of its making, for one viewing session,
+  which NeuroWatch Cloud names. Permissions are kept in memory only, for at most
+  65 minutes. What this does not cover: once an approved browser has asked to
+  watch, and until that permission ends (also after the browser has stopped),
+  whoever controls NeuroWatch Cloud could watch that same camera live, or, for a
+  playback, its recordings at any time; and during a Talk they could replace the
+  sound.
+- **Which key backups are encrypted to, and which hosted plugins get your
+  cameras, are approved by an owner** in a browser or phone paired as owner. The
+  recorder takes neither on NeuroWatch Cloud's word. For a plugin NeuroWatch
+  hosts, the approval names the plugin's server key, what it may do and each
+  camera; another key, more rights or another camera waits for a new approval. It
+  is per recorder, is kept until an owner withdraws it (also when the device that
+  gave it is removed), and ends when the recorder is unlinked or its device list
+  is reset. Two limits: the plugin itself sees the video you approved it for, and
+  your browser learns the plugin server's key from NeuroWatch Cloud, so it shows
+  you which key you approve but cannot prove whose it is.
 - **Live video, playback and Talk** in the web portal use WebRTC through
   NeuroWatch Cloud's media server. Each leg (recorder to media server, media
   server to browser) is encrypted, as WebRTC always is, but the video is not
   encrypted end to end: the media server that forwards it can read it.
 - **Clip exports** from the web portal are uploaded over HTTPS straight to cloud
-  storage, then deleted from the recorder.
+  storage, then deleted from the recorder. An exported clip is not encrypted end
+  to end; the portal says so where you export and share.
 - **Cloud Backup** (optional, per camera) connects over QUIC or TLS over TCP,
   both TLS 1.3. The recorder writes each minute of a camera's video (and its
   sound, if the plan includes it) as an MP4 file and encrypts it as it is
   written, before anything leaves the recorder (AES-256-GCM with a new key for
   every file, that key encrypted to the camera's backup key with X25519). The
   backup key is one your browser makes; NeuroWatch Cloud keeps only its public
-  half and puts it in the ticket the recorder gets for the backup. The backup
+  half and names it in the ticket the recorder gets for the backup. The recorder
+  uses it only once an owner has approved that key in a paired browser, which
+  needs the key itself. The backup
   server stores only encrypted footage, and without the secret half the
   footage cannot be opened or recovered.
   - **Nothing is sent unencrypted.** A camera whose ticket has no valid backup
     key is not backed up, and its status says **No valid Cloud Backup key for
     this camera: set it up in the portal** (after a while this raises a Cloud
-    Backup failed event). A backup server that does not take encrypted footage
+    Backup failed event). One whose key no owner has approved on this recorder
+    is not backed up either, and says so. A backup server that does not take encrypted footage
     gets nothing, and the status says **The backup server needs an update.**
-  - **A new key** in a later ticket is used from the next keyframe: the file
+  - **A new key** in a later ticket is used, once an owner has approved it,
+    from the next keyframe: the file
     being written ends under the old key, the next one starts under the new
     key, and the camera's backup status shows the change with both keys'
     fingerprints.
@@ -440,11 +473,9 @@ nothing.
     footage waiting to be sent on its own disk, already encrypted. Footage an
     earlier version kept there unencrypted is deleted when the recorder starts,
     not sent, and reported to the backup server as missing.
-  - **Not end-to-end encryption.** The recorder encrypts to the public key
-    NeuroWatch Cloud gives it, and has no way yet to check that the key is
-    yours: a cloud that handed out a different key could have new footage
-    encrypted to that key instead. Checking the key against a device you
-    approve is planned.
+  - **What this does not cover:** the page where you make and approve the key is
+    served by NeuroWatch Cloud (see the limit above), and what the backup server
+    sees is listed above.
 
   See [Privacy and responsible use](../README.md#privacy-and-responsible-use).
 
@@ -497,7 +528,9 @@ without encryption, as the data does not leave the computer. A plugin on
 another computer connects with `quic:` or `tls:`, both TLS 1.3. An
 administrator must approve its key and permissions before it receives any
 video. Plain TCP is accepted only on `127.0.0.1` or `::1`. See
-[Identity and approval](technical/plugins.md#identity-and-approval).
+[Identity and approval](technical/plugins.md#identity-and-approval). A plugin
+that NeuroWatch hosts gets a camera's video only after an owner approved it from
+a paired browser: see [NeuroWatch Cloud](#neurowatch-cloud).
 
 ### Updates and downloads
 
@@ -538,7 +571,7 @@ NeuroWatch keeps its files in a few folders. On Linux, `~/.config/neurowatch`
 | Local connection token (Windows, or a TCP `NW_IPC_ENDPOINT`) | Local data folder, `ipc-token-…` | No | Owner-only on Linux; on Windows, an access list naming only your account. |
 | Floor plans (your site pictures, not camera pictures) | Settings folder, `floor-plans` | No | Owner-only on Linux. See [Where plans are kept](floor-plans.md#where-plans-are-kept). |
 | Logs | Linux `~/.local/state/neurowatch/logs`, Windows `%LOCALAPPDATA%\Neurowatch\logs`, and the desktop app's log in the local data folder | No | Owner-only on Linux. Logs can contain camera addresses, so check a log before you share it. |
-| Portal thumbnails and previews | Memory only | | Not written to disk. |
+| Pictures for the web portal's camera tiles | Memory only | | Not written to disk. |
 
 DPAPI ties a key file to your Windows account: copied to another computer or
 account, it cannot be opened. It does not keep the key from programs running
@@ -614,16 +647,13 @@ After turning it on, check that recording keeps up in **≡ → Diagnostics**.
 - **Plain `rtsp://` and `http://` cameras** send video and sign-in details
   unencrypted. NeuroWatch cannot add encryption the camera does not offer.
 - **NeuroWatch Cloud can read what the recorder reports to it** (camera names,
-  status and hardware, diagnostics, thumbnails and event notices). See
+  status and hardware, a short health summary and event notices). See
   [NeuroWatch Cloud](#neurowatch-cloud).
 - **Video in the web portal is not encrypted end to end:** NeuroWatch Cloud's
   media server can read live video.
-- **Cloud Backup relies on the backup key NeuroWatch Cloud gives the
-  recorder.** Footage is encrypted on the recorder and the backup server stores
-  only encrypted footage, but the recorder cannot yet check that the public key
-  it encrypts to is yours, so this is not end-to-end encryption. The backup
-  server also sees when each backed-up minute starts and ends, its size, and
-  its codec and picture size. See [NeuroWatch Cloud](#neurowatch-cloud).
+- **Cloud Backup hides the footage, not its outline.** The backup server sees
+  when each backed-up minute starts and ends, its size, and its codec and picture
+  size. If you lose the backup key, nobody can open the footage.
 - **End-to-end encryption of portal requests relies on the portal page that
   NeuroWatch Cloud gives your browser.** See the limit under
   [NeuroWatch Cloud](#neurowatch-cloud).

@@ -446,7 +446,7 @@ mod store {
 
 // Files beside node.key (also `node.pub`, see `identity`).
 
-pub(super) fn read_private(path: &Path) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read_private(path: &Path) -> Result<Option<Vec<u8>>> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -467,7 +467,7 @@ pub(super) fn read_private(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 /// Replace `dir/name` with `bytes` atomically (a private file).
-pub(super) fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let path = dir.join(name);
     let tmp = dir.join(format!(".{name}-{}.tmp", uuid::Uuid::new_v4()));
     let mut options = OpenOptions::new();
