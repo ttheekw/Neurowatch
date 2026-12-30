@@ -59,6 +59,7 @@ pub struct RpcHandler {
     /// could not start, and in the web portal's own handler.
     cloud: Option<CloudMethods>,
     discovery: Arc<DiscoveryService>,
+    first_password: super::first_password_handler::FirstPasswordHandler,
     /// Stops the whole backend (`system.shutdown`); None in tests.
     shutdown: Option<tokio::sync::broadcast::Sender<()>>,
     started: std::time::Instant,
@@ -325,6 +326,7 @@ impl RpcHandler {
             stats,
             cloud: None,
             discovery: Arc::new(DiscoveryService::new()),
+            first_password: Default::default(),
             shutdown: None,
             started: std::time::Instant::now(),
             #[cfg(test)]
@@ -432,6 +434,11 @@ impl RpcHandler {
             m if m.starts_with("camera.setup.") => self.setup_dispatch(m, params).await,
             m if m.starts_with("camera.discovery.") => {
                 self.discovery_dispatch(m, params, caller).await
+            }
+            m if m.starts_with("camera.first_password.") => {
+                let from_portal = params.at("_portal").as_bool().unwrap_or(false);
+                let local = local_desktop(caller, from_portal);
+                self.first_password.dispatch(m, params, local).await
             }
             m if m.starts_with("camera.relocate.") => self.relocate_dispatch(m, params).await,
             m if m.starts_with("ptz.") => {
@@ -3885,6 +3892,62 @@ mod tests {
             portal_done["result"]["outcome"], "credentials_needed",
             "{portal_done}"
         );
+    }
+
+    /// A new camera's first password: this recorder's desktop only, whoever
+    /// asks and however the request is marked.
+    #[tokio::test]
+    async fn a_first_password_is_for_this_recorders_desktop_only() {
+        use super::NOT_ALLOWED;
+        use crate::audit::Caller;
+        use crate::first_password::LOCAL_ONLY;
+        let (state, handler, cfg_path) =
+            handler_with_config("first-password-local", AppConfig::default());
+        let callers = [
+            Caller::portal(),
+            Caller {
+                actor: "ana".into(),
+                source: "192.168.1.40".into(),
+                label: None,
+            },
+            Caller {
+                actor: "unknown".into(),
+                source: "local".into(),
+                label: Some("assistant".into()),
+            },
+        ];
+        let params = json!({"family": "none", "address": "192.0.2.1", "saved": true,
+                            "mac": "bc:ba:c2:01:02:03", "password_b64": "R2FyZGVuLTd0cmVl",
+                            "job_id": "j"});
+        let mut refused = Vec::new();
+        let mut local = Vec::new();
+        for name in ["plan", "start", "status", "cancel"] {
+            let method = format!("camera.first_password.{name}");
+            let request =
+                json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params.clone()});
+            for caller in &callers {
+                refused.push(
+                    handler
+                        .dispatch_as(&request, IpcTransport::Protected, caller)
+                        .await,
+                );
+            }
+            let mut portal = params.clone();
+            portal["_portal"] = json!(true);
+            refused.push(dispatch(&handler, &method, portal).await);
+            local.push(dispatch(&handler, &method, params.clone()).await);
+        }
+        teardown(&state, &cfg_path).await;
+
+        for answer in &refused {
+            assert_eq!(answer["error"]["code"], NOT_ALLOWED, "{answer}");
+            assert_eq!(answer["error"]["message"], LOCAL_ONLY, "{answer}");
+        }
+        // Here it gets through, to the check of what was asked.
+        for answer in &local {
+            assert_ne!(answer["error"]["message"], LOCAL_ONLY, "{answer}");
+            assert!(!answer.to_string().contains("R2FyZGVuLTd0cmVl"), "{answer}");
+        }
     }
 
     /// Changing a wrong-subnet camera's address: this recorder's desktop

@@ -4068,6 +4068,25 @@ mod tests {
         assert!(event.get("thumbnail").is_none());
     }
 
+    /// A new camera's first password is set at the recorder, even by an owner.
+    #[tokio::test]
+    async fn the_portal_cannot_set_a_cameras_first_password() {
+        let (remote, state, path) = remote("first-password");
+        let mut answers = Vec::new();
+        for name in ["plan", "start", "status", "cancel"] {
+            let method = format!("camera.first_password.{name}");
+            let params = json!({"family": "hikvision", "address": "192.0.2.1",
+                                "mac": "bc:ba:c2:01:02:03", "job_id": "j"});
+            answers.push(remote.execute_from_portal(&method, &params, &owner()).await);
+        }
+        done(&state, &path).await;
+        for answer in answers {
+            assert!(answer
+                .expect_err("refused")
+                .contains("not allowed from the web portal"));
+        }
+    }
+
     #[tokio::test]
     async fn portal_searches_stay_private_and_cannot_pass_hidden_fields() {
         let (remote, state, path) = remote("discovery");

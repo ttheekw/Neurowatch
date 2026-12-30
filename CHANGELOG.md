@@ -10,6 +10,10 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 - **A plugin can run only at chosen times.** Motion 0.5.0 and Detect 0.4.0 have **When
   it runs** in each camera's plugin settings: a week you paint, like the recording
   schedule. Outside those times the camera shows "Paused until 22:00".
+- **Give a new Hikvision or EZVIZ camera its first password.** Search Network marks a
+  camera without one "Not activated"; select it, press **Set First Password…** and choose
+  one. For other makes the window shows the steps: the code on the label, the camera's web
+  page, or its maker's tool.
 - **Detect 0.4.0 follows moving objects by their speed**, so a car seen every few
   seconds by a large model is one object and gets its event. **One sighting is enough
   at** (off by default) accepts a single very sure sighting of a car seen only once.

@@ -80,7 +80,7 @@ network:
   own tool sends it; Xiongmai-family cameras get the maker's password hash.
   Other devices on the same network could see the message.
 - A camera that was never activated (Hikvision) or initialised (Dahua) is not
-  changed: activate it first with its maker's tool or web page.
+  changed: give it its first password first (below).
 - A password the camera refuses counts against the same limit as camera
   checks (two refused passwords per address in ten minutes), and a camera is
   sent at most three refused changes in ten minutes whatever the password,
@@ -91,6 +91,22 @@ network:
 - The change runs in the background and can be stopped. When it is done the
   search runs again, and the camera, found by its MAC address at its new
   address, is selected and ticked, ready to add.
+
+### New cameras without a password
+
+Many new cameras have no password until someone sets one. The search marks them
+**Not activated** or **Not initialised**, and they cannot be added yet. Select
+one and press **Set First Password…** (administrators, in the desktop app on
+the recorder):
+
+- **Hikvision-family cameras** (EZVIZ and others that Hikvision's SADP finds):
+  NeuroWatch sets the password you choose for the user `admin`, also when the
+  camera is on the wrong subnet. The password is encrypted for that camera.
+  Save it first: a lost password means a factory reset. The camera is then
+  ticked, ready to add.
+- **Other makes**, and a camera that does not take it: the window shows the
+  steps for its make, such as the code on its label, its web page or its
+  maker's tool.
 
 ### Loading a camera's streams (Automatic)
 

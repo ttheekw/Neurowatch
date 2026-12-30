@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (
 )
 
 from neurowatch.dialogs.confirm import confirm_action
+from neurowatch.dialogs.first_password_dialog import SET, FirstPasswordDialog
 from neurowatch.dialogs.ip_fix_dialog import IpFixDialog
 from neurowatch.ipc.auth import may
 from neurowatch.ipc.sync_client import BackendOfflineError, IpcError, SyncIpcClient
@@ -60,6 +61,8 @@ from neurowatch.models.camera import (
     hardware_identity,
 )
 from neurowatch.models.camera_credentials import HIDDEN_VALUE_NOT_SAVED, has_hidden_address
+from neurowatch.models.camera_first_password import USERNAME as FIRST_USERNAME
+from neurowatch.models.camera_first_password import needs_first_password
 from neurowatch.models.camera_move import AUTO_FOLLOW_TEXT, AUTO_FOLLOW_TIP
 from neurowatch.models.certificate import (
     SKIP_CHECK_DETAIL,
@@ -835,6 +838,8 @@ class AddEditCameraDialog(QDialog):
         self._fix_worker: _IpFixWorker | None = None
         self._fix_plan: IpFixPlan | None = None
         self._fixed_mac: str | None = None
+        # A camera that just got its first password, until it is found again.
+        self._new_password_mac: str | None = None
         self._fix_status_is_hint = False
         self._interfaces_worker: _RpcWorker | None = None
         # The USB cameras on this computer, asked for by "USB camera…".
@@ -1180,6 +1185,12 @@ class AddEditCameraDialog(QDialog):
         self._fix_btn.setVisible(may("admin"))
         self._fix_btn.clicked.connect(self._on_fix_ip)
         use_row.addWidget(self._fix_btn)
+        # Only there for a camera that nobody has given a password.
+        self._first_password_btn = QPushButton("Set First Password…")
+        set_button_variant(self._first_password_btn, "secondary")
+        self._first_password_btn.hide()
+        self._first_password_btn.clicked.connect(self._on_first_password)
+        use_row.addWidget(self._first_password_btn)
         self._use_btn = QPushButton("Set Up Manually…")
         self._use_btn.setToolTip("Choose the streams of the selected camera yourself")
         set_button_variant(self._use_btn, "secondary")
@@ -1729,6 +1740,8 @@ class AddEditCameraDialog(QDialog):
             )
         if self._fixed_mac:
             self._offer_fixed_camera(found)
+        elif self._new_password_mac:
+            self._tick_only_new_camera(found)
 
     def _search_failed(self, message: str) -> None:
         set_status_tone(self._search_status, "error")
@@ -1746,6 +1759,7 @@ class AddEditCameraDialog(QDialog):
     def _on_result_selected(self) -> None:
         candidate = self._selected_candidate()
         self._use_btn.setEnabled(bool(candidate and candidate.can_set_up))
+        self._first_password_btn.setVisible(needs_first_password(candidate) and may("admin"))
         self._sync_fix_button()
         if self._fix_worker is None and self._fix_plan_worker is None:
             hint = candidate.ip_fix_hint if candidate else None
@@ -1758,6 +1772,82 @@ class AddEditCameraDialog(QDialog):
             elif self._fix_status_is_hint:
                 # Another device: its hint goes (a Fix IP result stays).
                 self._show_fix_status("muted", "")
+
+    # -- A new camera without a password -----------------------------------
+
+    def _on_first_password(self) -> None:
+        candidate = self._selected_candidate()
+        if candidate is None or not needs_first_password(candidate):
+            return
+        dialog = FirstPasswordDialog(candidate, self._endpoint, self)
+        run_dialog(dialog)
+        if dialog.outcome == SET:
+            # Found again with its password, it is added as any other.
+            self._bulk_user.setText(FIRST_USERNAME)
+            self._bulk_pass.setText(dialog.password())
+            self._new_password_mac = candidate.mac
+            self._show_fix_status("success", "The camera has its password. Searching again…")
+            QTimer.singleShot(self.RESCAN_DELAY_MS, self._rescan_after_first_password)
+        elif dialog.outcome is not None:
+            self._sign_in_with_label_code(candidate)
+
+    def _rescan_after_first_password(self) -> None:
+        if self._scan_worker is None and self._new_password_mac and self.isVisible():
+            self._start_scan(dict(self._net_combo.currentData() or {"scope": "current"}))
+
+    def _tick_only_new_camera(self, found: list[Candidate]) -> None:
+        """Its password is in the login row: no other camera may get it."""
+        mac = self._new_password_mac
+        ready = away = False
+        for row, candidate in self._rows():
+            title = self._results_table.item(row, 0)
+            new = same_mac(candidate.mac, mac)
+            if new and candidate.can_fix_ip:
+                away = True
+                self._results_table.selectRow(row)
+            if title is None or not title.flags() & Qt.ItemFlag.ItemIsUserCheckable:
+                continue
+            title.setCheckState(Qt.CheckState.Checked if new else Qt.CheckState.Unchecked)
+            if new:
+                ready = True
+                self._results_table.selectRow(row)
+        if ready:
+            self._new_password_mac = None
+            self._show_fix_status(
+                "success", "The camera has its password and is ticked. Click Add to add it."
+            )
+        elif away:
+            self._new_password_mac = None
+            self._show_fix_status(
+                "success",
+                "The camera has its password. Its address is on another network: press Fix IP "
+                "and use the password you just set.",
+            )
+        else:
+            self._show_fix_status(
+                "warning",
+                "The camera has its password but has not answered yet. It may be restarting: "
+                "search again in a minute.",
+            )
+
+    def _sign_in_with_label_code(self, candidate: Candidate) -> None:
+        """The Camera tab with its address and user: only the code is missing."""
+        self._candidate = None
+        self._search_pick = None
+        self._show_stream_choices([], None, None)
+        self._clear_guidance()
+        found = camera_brands.guide_for_name(candidate.model)
+        self._set_detected_brand(found.brand_id if found else None)
+        self._s_host.setText(candidate.address)
+        if not self._name.text().strip():
+            self._name.setText(candidate.title)
+        self._user.setText(FIRST_USERNAME)
+        self._show_camera_tab("onvif")
+        set_status_tone(self._discover_status, "info")
+        self._discover_status.setText(
+            "Type the code from the camera's label as the password, then Load Streams."
+        )
+        self._pass.setFocus()
 
     # -- Fix IP: a camera on another subnet ------------------------------
 
@@ -3694,6 +3784,7 @@ class AddEditCameraDialog(QDialog):
             retire(plan)
             self._fix_plan_worker = None
         self._fixed_mac = None
+        self._new_password_mac = None
         scan = self._scan_worker
         if scan is not None:
             try:

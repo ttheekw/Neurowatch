@@ -25,6 +25,7 @@ pub mod edition;
 pub mod event_sources;
 pub mod events;
 pub mod export;
+pub mod first_password;
 pub mod floor_plans;
 pub mod ipc;
 pub mod license;
