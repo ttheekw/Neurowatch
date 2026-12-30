@@ -49,6 +49,7 @@ from PySide6.QtWidgets import (
 from neurowatch.dialogs.confirm import confirm_action
 from neurowatch.dialogs.first_password_dialog import SET, FirstPasswordDialog
 from neurowatch.dialogs.ip_fix_dialog import IpFixDialog
+from neurowatch.dialogs.talk_page import TalkPage
 from neurowatch.ipc.auth import may
 from neurowatch.ipc.sync_client import BackendOfflineError, IpcError, SyncIpcClient
 from neurowatch.models import bulk_add, camera_brands, watermark
@@ -259,6 +260,7 @@ USB_TAB = "USB Camera"
 #: "&&" is one "&" on screen: Qt reads a single one as a keyboard shortcut.
 PLUGINS_TAB = "Plugins && Events"
 DECODING_TAB = "Decoding"
+TALK_TAB = "Talk"
 PRIVACY_TAB = "Privacy"
 
 
@@ -924,6 +926,11 @@ class AddEditCameraDialog(QDialog):
         self._camera_tab = self._build_camera_tab()
         self._tabs.addTab(self._camera_tab, "Camera")
         self._tabs.addTab(self._build_recording_tab(), "Recording")
+        # Only for a camera that is there to talk through; it saves by itself.
+        self._talk_page: TalkPage | None = None
+        if camera is not None and camera.url.startswith(("rtsp://", "rtsps://")):
+            self._talk_page = TalkPage(self._endpoint, camera.id)
+            self._tabs.addTab(_page_scroll(self._talk_page), TALK_TAB)
         self._tabs.addTab(self._build_privacy_tab(camera), PRIVACY_TAB)
         # What the camera detects itself (ONVIF events) and the analytics
         # plugins that analyse it; decoding for plugins is a tab of its own.
@@ -3732,6 +3739,8 @@ class AddEditCameraDialog(QDialog):
 
     def _stop_background_work(self) -> None:
         self._motion_timer.stop()
+        if self._talk_page is not None:
+            self._talk_page.shutdown()
         self._privacy.stop()
         for attribute, callback in (
             ("_policy_worker", self._on_policy_status),

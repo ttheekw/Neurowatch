@@ -92,6 +92,11 @@ def box(qtbot) -> CameraControls:
     return box
 
 
+def moves(worker: Ptz) -> list:
+    """What was asked of the camera; not the recorder's memory of its speaker."""
+    return [call for call in worker.calls if call[0] != "talk.probe"]
+
+
 def answer(caps=CAPS, views=()) -> Ptz:
     worker = Ptz.made[-1]
     worker.result.emit("ptz.capabilities", dict(caps))
@@ -101,7 +106,7 @@ def answer(caps=CAPS, views=()) -> Ptz:
 
 
 def test_only_what_the_camera_can_do_is_shown(box):
-    assert Ptz.made[0].calls == [("ptz.capabilities", {})]
+    assert moves(Ptz.made[0]) == [("ptz.capabilities", {})]
     assert not box.pad.isVisible() and "Asking" in box.note.text()
     answer()
     assert box.pad.isVisible() and box.views.isVisible() and not box.note.isVisible()
@@ -127,7 +132,7 @@ def test_a_camera_that_did_not_answer_is_asked_when_picked_again(box):
     worker.result.emit("ptz.capabilities", RuntimeError("no answer from the camera"))
     assert box.note.isVisible() and "no answer" in box.note.toolTip()
     box.ask_again()
-    assert worker.calls == [("ptz.capabilities", {})] * 2
+    assert moves(worker) == [("ptz.capabilities", {})] * 2
     answer()
     box.ask_again()
     assert [method for method, _ in worker.calls].count("ptz.capabilities") == 2
@@ -359,3 +364,36 @@ def test_an_extra_window_has_its_own_box(win, qtbot):
     boxes = window.findChildren(CameraControls)
     assert len(boxes) == 1 and boxes[0].isHidden()
     window.close()
+
+
+def test_talk_is_offered_until_the_recorder_knows_there_is_no_speaker(qtbot):
+    box = CameraControls(lambda: None)
+    qtbot.addWidget(box)
+    box.set_target(GATE)
+    assert ("talk.probe", {"known": True}) in Ptz.made[-1].calls  # the camera is not asked
+    assert not box.talk.isHidden()
+    for answer, hidden in (
+        (RuntimeError("Method not found"), False),
+        ({"speaker": "unknown"}, False),
+        ({"speaker": "yes", "codec": "AAC"}, False),
+        ({"speaker": "no"}, True),
+    ):
+        Ptz.made[-1].result.emit("talk.probe", answer)
+        assert box.talk.isHidden() is hidden, answer
+        assert "Asking" in box.note.text()  # only whether it can move
+    # The next camera starts afresh.
+    box.set_target(YARD)
+    assert not box.talk.isHidden()
+
+
+def test_a_camera_that_refuses_talk_is_looked_up_again(qtbot):
+    box = CameraControls(lambda: None)
+    qtbot.addWidget(box)
+    box.set_target(GATE)
+    Ptz.made[-1].calls.clear()
+    box.talk.pressed.emit()
+    Talk.made[-1].state.emit("error", "this camera does not accept sound")
+    assert Ptz.made[-1].calls == [("talk.probe", {"known": True})]
+    Ptz.made[-1].result.emit("talk.probe", {"speaker": "no"})
+    assert box.talk.isHidden()
+    assert "does not accept sound" in box.note.text()

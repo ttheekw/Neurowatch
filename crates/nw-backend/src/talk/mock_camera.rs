@@ -2,6 +2,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A camera that answers RTSP `OPTIONS` and `DESCRIBE` with `sdp` (or 404
@@ -110,21 +111,30 @@ const MAX_PACKETS: usize = 2000;
 /// A camera that describes `sdp`, sets up and plays whatever it is asked to,
 /// and records the requests and the interleaved packets it receives.
 pub(super) fn recording_camera(sdp: &'static str) -> (String, Arc<Mutex<Seen>>) {
+    padding_camera(sdp, 0)
+}
+
+/// A [`recording_camera`] whose first `padded` answers to `SETUP` carry a
+/// session number with a space in it, as an EZVIZ does for a short one.
+/// Asked again on the same connection it refuses.
+pub(super) fn padding_camera(sdp: &'static str, padded: usize) -> (String, Arc<Mutex<Seen>>) {
+    let padded = Arc::new(AtomicUsize::new(padded));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Seen::default()));
     let shared = Arc::clone(&seen);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let seen = Arc::clone(&shared);
-            std::thread::spawn(move || serve(stream, sdp, port, &seen));
+            let (seen, padded) = (Arc::clone(&shared), Arc::clone(&padded));
+            std::thread::spawn(move || serve(stream, sdp, port, &seen, &padded));
         }
     });
     (format!("rtsp://127.0.0.1:{port}/cam"), seen)
 }
 
 /// One connection: RTSP requests and `$`-framed interleaved packets mixed.
-fn serve(stream: TcpStream, sdp: &str, port: u16, seen: &Mutex<Seen>) {
+fn serve(stream: TcpStream, sdp: &str, port: u16, seen: &Mutex<Seen>, padded: &AtomicUsize) {
+    let mut refuses = false;
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
     loop {
@@ -202,6 +212,14 @@ fn serve(stream: TcpStream, sdp: &str, port: u16, seen: &Mutex<Seen>) {
                 "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Base: rtsp://127.0.0.1:{port}/cam/\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
                 sdp.len()
             ),
+            "SETUP" if refuses => format!("RTSP/1.0 403 Forbidden\r\nCSeq: {cseq}\r\n\r\n"),
+            "SETUP" if padded.load(Ordering::SeqCst) > 0 => {
+                padded.fetch_sub(1, Ordering::SeqCst);
+                refuses = true;
+                format!(
+                    "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nTransport: {transport};ssrc= 2856eeb\r\nSession: 1234;timeout=60\r\n\r\n"
+                )
+            }
             "SETUP" => format!(
                 "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nTransport: {transport}\r\nSession: 1234;timeout=60\r\n\r\n"
             ),

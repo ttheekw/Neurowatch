@@ -687,7 +687,10 @@ impl RemoteConfig {
             "talk.probe" => {
                 self.call(
                     "talk.probe",
-                    json!({"camera_id": id_of_camera(params)?}),
+                    json!({
+                        "camera_id": id_of_camera(params)?,
+                        "known": params.get("known").and_then(Value::as_bool) == Some(true),
+                    }),
                     actor,
                 )
                 .await

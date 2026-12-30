@@ -1165,7 +1165,8 @@ QLabel#settingsPageTitle {{
     color: {c.text}; font-size: 18px; font-weight: 600; background: transparent;
 }}
 QWidget#cameraRecordingPage, QWidget#cameraPrivacyPage, QWidget#cameraMotionPage,
-QWidget#cameraDecodingPage {{
+QWidget#cameraDecodingPage,
+QWidget#cameraTalkPage {{
     background-color: {c.surface};
 }}
 """ + _scrollbar_rules(c)

@@ -3,10 +3,12 @@
 //!
 //! The camera describes one or more send-only audio streams (`a=sendonly`),
 //! each listing the sound formats its speaker takes. Every format of every
-//! such stream is read from the description (`offer`) and one is chosen:
-//! G.711 µ-law, then G.711 A-law (the lowest delay and widest support), then
-//! AAC; among equals, the first listed. Only the chosen stream is set up, so no
-//! video or sound is received. Sound from the chosen source — this computer's
+//! such stream is read from the description (`offer`) and one is chosen: the
+//! format picked for the camera (`talk.set_format`), or by default the one its
+//! own microphone uses, since some cameras list formats their speaker stays
+//! silent with; else G.711 µ-law, then G.711 A-law (the lowest delay and widest
+//! support), then AAC; among equals, the first listed. Only the chosen stream
+//! is set up, so no video or sound is received. Sound from the chosen source — this computer's
 //! microphone, a test tone, or PCM samples a client pushes (the web portal's
 //! microphone) — is encoded to that format, packed as RTP with the camera's
 //! payload type and pushed into the backchannel (`push-backchannel-sample`).
@@ -19,8 +21,14 @@
 //!
 //! Push-to-talk: one talker at a time per recorder, holding a lease it renews
 //! while the button is held ([`LEASE`]); a lapsed lease, `talk.stop` or a
-//! failure ends the session and frees the camera's speaker.
+//! failure ends the session and frees the camera's speaker. A session counts as
+//! started once the camera answered `PLAY`.
+//!
+//! Which cameras have a speaker is asked in the background and remembered
+//! ([`ahead`], [`memory`]).
 
+pub mod ahead;
+pub mod memory;
 #[cfg(test)]
 mod mock_camera;
 mod offer;
@@ -31,9 +39,11 @@ use std::time::{Duration, Instant};
 
 use gstreamer::prelude::*;
 use nw_core::camera::CameraConfig;
+use serde::{Deserialize, Serialize};
 
 use crate::pipeline::builder;
-use offer::{Backchannel, Codec, Offer, Refusal};
+use memory::{Known, Memory};
+use offer::{Backchannel, Codec, Offer, Refusal, Wish};
 
 /// A talk session ends this long after its last renewal.
 pub const LEASE: Duration = Duration::from_secs(3);
@@ -44,6 +54,88 @@ const POLL: Duration = Duration::from_millis(100);
 const TALK_SOURCE: &str = "talk_src";
 /// Rate of PCM samples a client pushes (`TalkSource::Samples`).
 pub const SAMPLE_RATE: u32 = 48_000;
+
+/// How often setting the speaker up is tried. Some cameras now and then answer
+/// with a session number GStreamer cannot read, and work on the next try.
+const TRIES: usize = 3;
+const BETWEEN_TRIES: Duration = Duration::from_millis(300);
+
+/// The sound format sent to a camera's speaker, as chosen for that camera.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Format {
+    /// What the camera's own microphone uses, else G.711.
+    #[default]
+    Automatic,
+    G711,
+    Aac,
+}
+
+/// Why talking, or asking about a speaker, failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// The camera said it has no speaker NeuroWatch can talk to.
+    NoSpeaker,
+    /// The camera refused to describe a speaker: it has none, or it is in use.
+    NoAnswer,
+    /// The camera refused the username and password.
+    Login,
+    /// The camera refused to set the speaker up.
+    SetUp,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+struct Failed {
+    why: Why,
+    message: String,
+}
+
+impl From<String> for Failed {
+    fn from(message: String) -> Self {
+        Self {
+            why: Why::Other,
+            message,
+        }
+    }
+}
+
+impl From<&str> for Failed {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl From<Refusal> for Failed {
+    fn from(refusal: Refusal) -> Self {
+        Self {
+            why: Why::NoSpeaker,
+            message: refusal.message(),
+        }
+    }
+}
+
+/// What the source's error means; `chosen`: the speaker's stream was being set up.
+fn failure(error: &gstreamer::glib::Error, chosen: bool) -> Failed {
+    let (why, message) = if error.matches(gstreamer::ResourceError::NotAuthorized) {
+        let message = "the camera refused the username and password".to_owned();
+        (Why::Login, message)
+    } else if chosen {
+        let message = "the camera refused the sound (its speaker may be in use)".to_owned();
+        (Why::SetUp, message)
+    } else if error.matches(gstreamer::ResourceError::Settings) {
+        // No description, only when asked for the speaker: its video plays.
+        let message = "this camera did not describe a speaker (it may have none, or it is in use)";
+        (Why::NoAnswer, message.to_owned())
+    } else {
+        (Why::Other, error.to_string())
+    };
+    Failed { why, message }
+}
+
+fn is_rtsp(camera: &CameraConfig) -> bool {
+    camera.url.starts_with("rtsp://") || camera.url.starts_with("rtsps://")
+}
 
 /// Where the sound comes from.
 pub enum TalkSource {
@@ -82,14 +174,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The encoder and payloader for the chosen backchannel.
 fn encoder(back: &Backchannel) -> Result<String, String> {
     let aac = match back.codec {
-        Codec::Aac => crate::export::installed_aac_encoder_description().filter(|_| {
-            ["aacparse", "rtpmp4gpay"]
-                .iter()
-                .all(|name| gstreamer::ElementFactory::find(name).is_some())
-        }),
+        Codec::Aac => aac_encoder(),
         Codec::Pcmu | Codec::Pcma => None,
     };
     encoder_with(back, aac)
+}
+
+/// This installation's AAC encoder, when it can also pack AAC for a camera.
+fn aac_encoder() -> Option<String> {
+    crate::export::installed_aac_encoder_description().filter(|_| {
+        ["aacparse", "rtpmp4gpay"]
+            .iter()
+            .all(|name| gstreamer::ElementFactory::find(name).is_some())
+    })
 }
 
 /// [`encoder`] with `aac`, the installed AAC encoder's description, if any.
@@ -136,6 +233,7 @@ struct Active {
 #[derive(Default)]
 pub struct TalkService {
     active: Mutex<Option<Active>>,
+    memory: Memory,
 }
 
 impl TalkService {
@@ -191,17 +289,18 @@ impl TalkService {
             }
             self.stop(client_id);
         }
-        if !(camera.url.starts_with("rtsp://") || camera.url.starts_with("rtsps://")) {
+        if !is_rtsp(camera) {
             return Err("talking needs an RTSP camera".into());
         }
         let stop = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         {
             let camera = camera.clone();
+            let format = self.memory.known(&camera).format;
             let stop = Arc::clone(&stop);
             std::thread::Builder::new()
                 .name("talk".into())
-                .spawn(move || run(camera, Some(source), stop, ready_tx))
+                .spawn(move || run(camera, format, Some(source), stop, ready_tx))
                 .map_err(|e| e.to_string())?;
         }
         let codec =
@@ -209,7 +308,10 @@ impl TalkService {
                 Ok(Ok(Ok(codec))) => codec,
                 Ok(Ok(Err(error))) => {
                     stop.store(true, Ordering::SeqCst);
-                    return Err(error);
+                    if error.why == Why::NoSpeaker {
+                        self.memory.learn(camera, None).await;
+                    }
+                    return Err(error.message);
                 }
                 _ => {
                     stop.store(true, Ordering::SeqCst);
@@ -231,25 +333,45 @@ impl TalkService {
             }
         });
         tracing::info!(cam_id = %camera.id, codec = %codec, "Talking through the camera");
+        self.memory.learn(camera, Some(&codec)).await;
         Ok(codec)
     }
 
-    /// Whether `camera` has a speaker NeuroWatch can talk to (its codec),
-    /// asked without sending any sound.
-    pub async fn probe(camera: &CameraConfig) -> Result<String, String> {
-        if !(camera.url.starts_with("rtsp://") || camera.url.starts_with("rtsps://")) {
-            return Err("talking needs an RTSP camera".into());
+    /// What is remembered of `camera`'s speaker; the camera is not asked.
+    pub fn known(&self, camera: &CameraConfig) -> Known {
+        self.memory.known(camera)
+    }
+
+    /// Choose the sound format for `camera`, from its next session on.
+    pub async fn set_format(&self, camera: &CameraConfig, format: Format) -> Result<Known, String> {
+        self.memory
+            .set_format(camera, format)
+            .await
+            .map_err(|error| format!("the sound format was not saved: {error}"))?;
+        Ok(self.known(camera))
+    }
+
+    /// Ask `camera` whether it has a speaker NeuroWatch can talk to (its
+    /// codec), and remember the answer.
+    pub async fn check(&self, camera: &CameraConfig) -> Result<String, String> {
+        self.ask(camera).await.map_err(|error| error.message)
+    }
+
+    async fn ask(&self, camera: &CameraConfig) -> Result<String, Failed> {
+        let answer = ask(camera, self.memory.known(camera).format).await;
+        match &answer {
+            Ok(codec) => self.memory.learn(camera, Some(codec)).await,
+            Err(error) if error.why == Why::NoSpeaker => self.memory.learn(camera, None).await,
+            Err(_) => {}
         }
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let camera = camera.clone();
-        std::thread::Builder::new()
-            .name("talk-probe".into())
-            .spawn(move || run(camera, None, Arc::new(AtomicBool::new(false)), ready_tx))
-            .map_err(|e| e.to_string())?;
-        match tokio::time::timeout(START_TIMEOUT + Duration::from_secs(1), ready_rx).await {
-            Ok(Ok(result)) => result,
-            _ => Err("the camera did not answer in time".into()),
-        }
+        answer
+    }
+
+    /// [`TalkService::check`] without remembering anything.
+    #[cfg(test)]
+    async fn probe(camera: &CameraConfig) -> Result<String, String> {
+        let answer = ask(camera, Format::Automatic).await;
+        answer.map_err(|error| error.message)
     }
 
     pub fn renew(&self, client_id: &str) -> Result<(), String> {
@@ -272,6 +394,25 @@ impl TalkService {
                 tracing::info!(cam_id = %talk.camera_id, "Stopped talking");
             }
         }
+    }
+}
+
+/// Whether `camera` has a speaker NeuroWatch can talk to (its codec), asked
+/// without setting it up or sending any sound.
+async fn ask(camera: &CameraConfig, format: Format) -> Result<String, Failed> {
+    if !is_rtsp(camera) {
+        return Err("talking needs an RTSP camera".into());
+    }
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let camera = camera.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    std::thread::Builder::new()
+        .name("talk-probe".into())
+        .spawn(move || run(camera, format, None, stop, ready_tx))
+        .map_err(|e| e.to_string())?;
+    match tokio::time::timeout(START_TIMEOUT + Duration::from_secs(1), ready_rx).await {
+        Ok(Ok(result)) => result,
+        _ => Err("the camera did not answer in time".into()),
     }
 }
 
@@ -374,41 +515,63 @@ fn select(
     }
 }
 
+type Answer = Result<String, Failed>;
+
 /// The talk session's thread: connect, push sound until stopped or failed.
 /// Without a source it only checks the camera's speaker (`talk.probe`).
 fn run(
     camera: CameraConfig,
+    format: Format,
     source: Option<TalkSource>,
     stop: Arc<AtomicBool>,
-    ready: tokio::sync::oneshot::Sender<Result<String, String>>,
+    ready: tokio::sync::oneshot::Sender<Answer>,
 ) {
+    let talking = source.is_some();
     let mut ready = Some(ready);
-    let mut answer = |result: Result<String, String>| {
+    let mut answer = |result: Answer| {
         if let Some(ready) = ready.take() {
             let _ = ready.send(result);
         }
     };
-    let outcome = talk(&camera, source, &stop, &mut answer);
-    if let Err(error) = &outcome {
-        let error = crate::pipeline::sanitize_credentials(error);
-        tracing::warn!(cam_id = %camera.id, error = %error, "Talking failed");
+    let outcome = talk(&camera, format, source, &stop, &mut answer);
+    if let Err(mut error) = outcome {
+        error.message = crate::pipeline::sanitize_credentials(&error.message);
+        if talking {
+            tracing::warn!(cam_id = %camera.id, error = %error.message, "Talking failed");
+        }
         answer(Err(error));
     }
     stop.store(true, Ordering::SeqCst);
 }
 
-fn talk(
+/// The RTSP session to a camera's speaker; closed when dropped.
+struct Connection {
+    pipeline: gstreamer::Pipeline,
+    rtsp: gstreamer::Element,
+    back: Backchannel,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gstreamer::State::Null);
+    }
+}
+
+/// Connect to `camera`'s speaker: until it plays, or with `only_ask` until the
+/// format is known, with nothing set up. `None`: stopped meanwhile.
+fn connect(
     camera: &CameraConfig,
-    source: Option<TalkSource>,
+    format: Format,
+    only_ask: bool,
     stop: &AtomicBool,
-    answer: &mut impl FnMut(Result<String, String>),
-) -> Result<(), String> {
+    deadline: Instant,
+) -> Result<Option<Connection>, Failed> {
     let location = builder::url_with_credentials_str(
         &camera.url,
         camera.username.as_deref(),
         camera.password_b64.as_deref(),
     );
-    let connection = gstreamer::Pipeline::with_name("talk");
+    let pipeline = gstreamer::Pipeline::with_name("talk");
     let rtsp = gstreamer::ElementFactory::make("rtspsrc")
         .name(TALK_SOURCE)
         .property("location", &location)
@@ -445,7 +608,12 @@ fn talk(
             };
             let offers = offer::offers(&text);
             tracing::debug!(cam_id = %cam_id, ?offers, "The camera's speaker formats");
-            let choice = offer::choose(&offers);
+            let wish = Wish {
+                format,
+                microphone: offer::microphone(&text),
+                aac: aac_encoder().is_some(),
+            };
+            let choice = offer::choose_for(&offers, wish);
             if let Ok(back) = &choice {
                 tracing::info!(
                     cam_id = %cam_id,
@@ -473,151 +641,188 @@ fn talk(
             tracing::debug!(stream, caps = ?caps, "Camera offers a stream");
             let from_caps = caps.and_then(|caps| caps_offer(stream, &caps));
             let take = select(&mut lock(&decision), &selected, stream, from_caps);
-            Some(take.to_value())
+            Some((take && !only_ask).to_value())
         });
     }
-    connection.add(&rtsp).map_err(|e| e.to_string())?;
-    let result = (|| {
-        connection
-            .set_state(gstreamer::State::Playing)
-            .map_err(|_| "could not connect to the camera".to_owned())?;
-        let bus = connection.bus().ok_or("no bus")?;
-        let deadline = Instant::now() + START_TIMEOUT;
-        // Wait until the session plays with its backchannel set up.
-        let back = loop {
-            if stop.load(Ordering::SeqCst) {
-                return Ok(());
+    pipeline.add(&rtsp).map_err(|e| e.to_string())?;
+    let mut connection = Connection {
+        pipeline,
+        rtsp,
+        back: Backchannel::default(),
+    };
+    connection
+        .pipeline
+        .set_state(gstreamer::State::Playing)
+        .map_err(|_| "could not connect to the camera".to_owned())?;
+    let bus = connection.pipeline.bus().ok_or("no bus")?;
+    // The camera answered `PLAY`: it takes the sound now.
+    let mut plays = false;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let message = bus.timed_pop(gstreamer::ClockTime::from_mseconds(POLL.as_millis() as u64));
+        let mut error = None;
+        match message.as_ref().map(|message| message.view()) {
+            Some(gstreamer::MessageView::Error(found)) => error = Some(found.error()),
+            Some(gstreamer::MessageView::Progress(progress)) => {
+                let (kind, code, _) = progress.get();
+                plays |= kind == gstreamer::ProgressType::Complete && code == "request";
             }
-            let message =
-                bus.timed_pop(gstreamer::ClockTime::from_mseconds(POLL.as_millis() as u64));
-            let error = message.as_ref().and_then(|message| match message.view() {
-                gstreamer::MessageView::Error(error) => Some(error.error().to_string()),
-                _ => None,
-            });
-            let state = lock(&decision).clone();
+            _ => {}
+        }
+        let state = lock(&decision).clone();
+        let chosen = selected.load(Ordering::SeqCst);
+        match state.clone() {
             // Nothing NeuroWatch can send to: said at once, and before the
             // source's own complaint that no stream was set up.
-            if let Some(Err(refusal)) = &state {
-                return Err(refusal.message());
+            Some(Err(refusal)) => return Err(refusal.into()),
+            Some(Ok(back)) if chosen && (only_ask || (plays && error.is_none())) => {
+                connection.back = back;
+                return Ok(Some(connection));
             }
-            if let Some(error) = error {
-                return Err(error);
+            _ => {}
+        }
+        if let Some(error) = error {
+            tracing::debug!(cam_id = %camera.id, %error, chosen, "The camera's speaker session failed");
+            return Err(failure(&error, chosen));
+        }
+        let last_offer = *lock(&offered);
+        if !chosen && last_offer.is_some_and(|at| at.elapsed() > OFFER_SETTLE) {
+            return Err(match state {
+                Some(_) => NOT_SET_UP.into(),
+                None => Refusal::NoBackchannel.into(),
+            });
+        }
+        if Instant::now() >= deadline {
+            return Err(match state {
+                Some(_) => "the camera did not start the audio session".into(),
+                None => "the camera did not answer in time".into(),
+            });
+        }
+    }
+}
+
+fn talk(
+    camera: &CameraConfig,
+    format: Format,
+    source: Option<TalkSource>,
+    stop: &AtomicBool,
+    answer: &mut impl FnMut(Answer),
+) -> Result<(), Failed> {
+    let deadline = Instant::now() + START_TIMEOUT;
+    let mut tries = 0;
+    let connection = loop {
+        tries += 1;
+        match connect(camera, format, source.is_none(), stop, deadline) {
+            Ok(Some(connection)) => break connection,
+            Ok(None) => return Ok(()),
+            Err(error)
+                if error.why == Why::SetUp
+                    && tries < TRIES
+                    && Instant::now() + BETWEEN_TRIES < deadline =>
+            {
+                std::thread::sleep(BETWEEN_TRIES);
             }
-            if let Some(Ok(back)) = &state {
-                if selected.load(Ordering::SeqCst) {
-                    break back.clone();
-                }
-            }
-            let last_offer = *lock(&offered);
-            if last_offer.is_some_and(|at| at.elapsed() > OFFER_SETTLE) {
-                return Err(match state {
-                    Some(_) => NOT_SET_UP.into(),
-                    None => Refusal::NoBackchannel.message(),
-                });
-            }
-            if Instant::now() >= deadline {
-                return Err(match state {
-                    Some(_) => "the camera did not start the audio session".into(),
-                    None => "the camera did not answer in time".into(),
-                });
-            }
-        };
-        let Some(source) = source else {
-            // A probe: the camera has a speaker NeuroWatch can talk to (and
-            // this installation has the encoder for it).
-            encoder(&back)?;
-            answer(Ok(back.codec.label().to_owned()));
-            return Ok(());
-        };
-        let sound = builder::build(&sound_pipeline(&source, &back)?).map_err(|e| e.to_string())?;
-        let appsink = sound
-            .by_name("talk_out")
-            .and_then(|e| e.downcast::<gstreamer_app::AppSink>().ok())
-            .ok_or("no sound output")?;
-        let rtsp_for_sink = rtsp.clone();
-        let stream = back.stream;
-        // GStreamer 1.24 added `push-backchannel-sample`, which borrows the
-        // sample; the older `push-backchannel-buffer` takes it over, so it is
-        // handed a reference of its own (else it is freed twice).
-        let borrows = gstreamer::version() >= (1, 24, 0, 0);
-        appsink.set_callbacks(
-            gstreamer_app::AppSinkCallbacks::builder()
-                .new_sample(move |sink| {
-                    let sample = sink.pull_sample().map_err(|_| gstreamer::FlowError::Eos)?;
-                    if borrows {
-                        let _ = rtsp_for_sink.emit_by_name::<gstreamer::FlowReturn>(
-                            "push-backchannel-sample",
-                            &[&stream, &sample],
-                        );
-                    } else {
-                        let handed_over = sample.clone();
-                        let _ = rtsp_for_sink.emit_by_name::<gstreamer::FlowReturn>(
-                            "push-backchannel-buffer",
-                            &[&stream, &handed_over],
-                        );
-                        std::mem::forget(handed_over);
-                    }
-                    Ok(gstreamer::FlowSuccess::Ok)
-                })
-                .build(),
-        );
-        // Samples a client pushes go into the appsrc on their own thread.
-        let feeder = if let TalkSource::Samples(samples) = source {
-            let appsrc = sound
-                .by_name("talk_in")
-                .and_then(|e| e.downcast::<gstreamer_app::AppSrc>().ok())
-                .ok_or("no sound input")?;
-            Some(std::thread::spawn(move || {
-                while let Ok(chunk) = samples.recv() {
-                    let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
-                    if appsrc
-                        .push_buffer(gstreamer::Buffer::from_mut_slice(bytes))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                let _ = appsrc.end_of_stream();
-            }))
-        } else {
-            None
-        };
-        sound
-            .set_state(gstreamer::State::Playing)
-            .map_err(|_| "the microphone could not start".to_owned())?;
+            Err(error) => return Err(error),
+        }
+    };
+    let back = &connection.back;
+    let Some(source) = source else {
+        // The camera has a speaker NeuroWatch can talk to (and this
+        // installation has the encoder for it).
+        encoder(back)?;
         answer(Ok(back.codec.label().to_owned()));
-        let sound_bus = sound.bus().ok_or("no bus")?;
-        let outcome = 'session: loop {
-            if stop.load(Ordering::SeqCst) {
-                break Ok(());
-            }
-            for bus in [&bus, &sound_bus] {
-                while let Some(message) = bus.pop() {
-                    match message.view() {
-                        gstreamer::MessageView::Error(error) => {
-                            break 'session Err(error.error().to_string());
-                        }
-                        // The pushed samples ended, or the camera closed.
-                        gstreamer::MessageView::Eos(_) => break 'session Ok(()),
-                        _ => {}
-                    }
+        return Ok(());
+    };
+    let bus = connection.pipeline.bus().ok_or("no bus")?;
+    let sound = builder::build(&sound_pipeline(&source, back)?).map_err(|e| e.to_string())?;
+    let appsink = sound
+        .by_name("talk_out")
+        .and_then(|e| e.downcast::<gstreamer_app::AppSink>().ok())
+        .ok_or("no sound output")?;
+    let rtsp_for_sink = connection.rtsp.clone();
+    let stream = back.stream;
+    // GStreamer 1.24 added `push-backchannel-sample`, which borrows the
+    // sample; the older `push-backchannel-buffer` takes it over, so it is
+    // handed a reference of its own (else it is freed twice).
+    let borrows = gstreamer::version() >= (1, 24, 0, 0);
+    appsink.set_callbacks(
+        gstreamer_app::AppSinkCallbacks::builder()
+            .new_sample(move |sink| {
+                let sample = sink.pull_sample().map_err(|_| gstreamer::FlowError::Eos)?;
+                if borrows {
+                    let _ = rtsp_for_sink.emit_by_name::<gstreamer::FlowReturn>(
+                        "push-backchannel-sample",
+                        &[&stream, &sample],
+                    );
+                } else {
+                    let handed_over = sample.clone();
+                    let _ = rtsp_for_sink.emit_by_name::<gstreamer::FlowReturn>(
+                        "push-backchannel-buffer",
+                        &[&stream, &handed_over],
+                    );
+                    std::mem::forget(handed_over);
+                }
+                Ok(gstreamer::FlowSuccess::Ok)
+            })
+            .build(),
+    );
+    // Samples a client pushes go into the appsrc on their own thread.
+    let feeder = if let TalkSource::Samples(samples) = source {
+        let appsrc = sound
+            .by_name("talk_in")
+            .and_then(|e| e.downcast::<gstreamer_app::AppSrc>().ok())
+            .ok_or("no sound input")?;
+        Some(std::thread::spawn(move || {
+            while let Ok(chunk) = samples.recv() {
+                let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
+                if appsrc
+                    .push_buffer(gstreamer::Buffer::from_mut_slice(bytes))
+                    .is_err()
+                {
+                    break;
                 }
             }
-            std::thread::sleep(POLL);
-        };
-        let _ = sound.set_state(gstreamer::State::Null);
-        drop(feeder);
-        outcome
-    })();
-    let _ = connection.set_state(gstreamer::State::Null);
-    result
+            let _ = appsrc.end_of_stream();
+        }))
+    } else {
+        None
+    };
+    sound
+        .set_state(gstreamer::State::Playing)
+        .map_err(|_| "the microphone could not start".to_owned())?;
+    answer(Ok(back.codec.label().to_owned()));
+    let sound_bus = sound.bus().ok_or("no bus")?;
+    let outcome = 'session: loop {
+        if stop.load(Ordering::SeqCst) {
+            break Ok(());
+        }
+        for bus in [&bus, &sound_bus] {
+            while let Some(message) = bus.pop() {
+                match message.view() {
+                    gstreamer::MessageView::Error(error) => {
+                        break 'session Err(error.error().to_string().into());
+                    }
+                    // The pushed samples ended, or the camera closed.
+                    gstreamer::MessageView::Eos(_) => break 'session Ok(()),
+                    _ => {}
+                }
+            }
+        }
+        std::thread::sleep(POLL);
+    };
+    let _ = sound.set_state(gstreamer::State::Null);
+    drop(feeder);
+    outcome
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use super::mock_camera::{mock_camera, recording_camera};
+    use super::memory::Speaker;
+    use super::mock_camera::{mock_camera, padding_camera, recording_camera, Seen};
 
     fn back(codec: Codec, payload: u32, rate: u32, channels: u32) -> Backchannel {
         Backchannel {
@@ -1177,7 +1382,7 @@ mod tests {
             assert!(service.status().is_none(), "{error}");
         }
         // The service still talks to the next camera.
-        let camera = CameraConfig::new("Gate", mock_camera(Some(PCMU_SPEAKER)));
+        let camera = CameraConfig::new("Gate", recording_camera(PCMU_SPEAKER).0);
         let codec = service
             .start(&camera, "desk", TalkSource::Tone)
             .await
@@ -1191,17 +1396,13 @@ mod tests {
     async fn a_talk_session_starts_renews_and_stops_on_the_clients_say_so() {
         let _ = gstreamer::init();
         let service = Arc::new(TalkService::default());
-        let camera = CameraConfig::new("Gate", mock_camera(Some(PCMU_SPEAKER)));
+        let camera = CameraConfig::new("Gate", recording_camera(PCMU_SPEAKER).0);
         let codec = service
             .start(&camera, "desk", TalkSource::Tone)
             .await
             .unwrap();
         assert_eq!(codec, "G.711 µ-law");
-        // The mock camera refuses to set the stream up, which may end the
-        // session by itself; renewing is checked only while it holds.
-        if service.status().is_some() {
-            let _ = service.renew("desk");
-        }
+        assert!(service.renew("desk").is_ok());
         service.stop("desk");
         assert!(service.status().is_none());
         assert!(service.renew("desk").is_err());
@@ -1211,7 +1412,7 @@ mod tests {
     async fn pushed_samples_end_the_session_when_the_sender_closes() {
         let _ = gstreamer::init();
         let service = Arc::new(TalkService::default());
-        let camera = CameraConfig::new("Gate", mock_camera(Some(PCMA_SPEAKER)));
+        let camera = CameraConfig::new("Gate", recording_camera(PCMA_SPEAKER).0);
         let (samples, input) = std::sync::mpsc::channel();
         let codec = service
             .start(&camera, "web-1", TalkSource::Samples(input))
@@ -1221,11 +1422,100 @@ mod tests {
         samples.send(vec![0i16; 960]).unwrap();
         samples.send(vec![100i16; 960]).unwrap();
         drop(samples);
-        // End of the pushed sound (or the refused stream) ends the session.
+        // End of the pushed sound ends the session.
         let deadline = Instant::now() + Duration::from_secs(10);
         while service.status().is_some() {
             assert!(Instant::now() < deadline, "the session never ended");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn talking_starts_only_once_the_camera_takes_the_sound() {
+        let _ = gstreamer::init();
+        let service = Arc::new(TalkService::default());
+        // It describes a speaker and refuses to set it up.
+        let camera = CameraConfig::new("Gate", mock_camera(Some(PCMU_SPEAKER)));
+        let error = service
+            .start(&camera, "desk", TalkSource::Tone)
+            .await
+            .unwrap_err();
+        assert!(error.contains("refused the sound"), "{error}");
+        assert!(service.status().is_none());
+        assert_eq!(service.known(&camera).speaker, Speaker::Unknown);
+        // When it does start, the camera has answered PLAY.
+        let (url, seen) = recording_camera(PCMU_SPEAKER);
+        let camera = CameraConfig::new("Gate", url);
+        service
+            .start(&camera, "desk", TalkSource::Tone)
+            .await
+            .unwrap();
+        let played = |seen: &Seen| seen.requests.iter().any(|(m, _)| m == "PLAY");
+        assert!(played(&seen.lock().unwrap()));
+        service.stop("desk");
+    }
+
+    #[tokio::test]
+    async fn a_session_number_with_a_space_is_tried_again() {
+        let _ = gstreamer::init();
+        let service = Arc::new(TalkService::default());
+        let (url, seen) = padding_camera(PCMU_SPEAKER, 2);
+        let camera = CameraConfig::new("Gate", url);
+        let codec = service
+            .start(&camera, "desk", TalkSource::Tone)
+            .await
+            .unwrap();
+        assert_eq!(codec, "G.711 µ-law");
+        wait_until(&service, "desk", "sound", || {
+            !seen.lock().unwrap().sound().is_empty()
+        })
+        .await;
+        service.stop("desk");
+    }
+
+    #[tokio::test]
+    async fn asking_sets_nothing_up_and_the_answer_is_remembered() {
+        let _ = gstreamer::init();
+        let service = TalkService::default();
+        let (url, seen) = recording_camera(PCMU_SPEAKER);
+        let camera = CameraConfig::new("Gate", url);
+        assert_eq!(service.known(&camera).speaker, Speaker::Unknown);
+        assert_eq!(service.check(&camera).await.as_deref(), Ok("G.711 µ-law"));
+        assert!(seen.lock().unwrap().setups().is_empty());
+        let known = service.known(&camera);
+        assert_eq!(known.speaker, Speaker::Yes);
+        assert_eq!(known.codec.as_deref(), Some("G.711 µ-law"));
+        let video = CameraConfig::new("Yard", mock_camera(Some(VIDEO_ONLY)));
+        assert!(service.check(&video).await.is_err());
+        assert_eq!(service.known(&video).speaker, Speaker::No);
+        // A camera that is not there says nothing about its speaker.
+        let gone = CameraConfig::new("Gone", "rtsp://127.0.0.1:1/x");
+        assert!(service.check(&gone).await.is_err());
+        assert_eq!(service.known(&gone).speaker, Speaker::Unknown);
+    }
+
+    #[tokio::test]
+    async fn the_format_chosen_for_a_camera_is_the_one_sent() {
+        let _ = gstreamer::init();
+        if !aac_here() {
+            eprintln!("no AAC encoder here: skipped");
+            return;
+        }
+        let service = Arc::new(TalkService::default());
+        let (url, seen) = recording_camera(MIXED_SPEAKER);
+        let camera = CameraConfig::new("Gate", url);
+        let known = service.set_format(&camera, Format::Aac).await.unwrap();
+        assert_eq!(known.format, Format::Aac);
+        let codec = service
+            .start(&camera, "desk", TalkSource::Tone)
+            .await
+            .unwrap();
+        assert_eq!(codec, "AAC");
+        wait_until(&service, "desk", "AAC packets", || {
+            seen.lock().unwrap().sound().len() >= 3
+        })
+        .await;
+        assert!(seen.lock().unwrap().sound().iter().all(|p| p.pt == 97));
+        service.stop("desk");
     }
 }

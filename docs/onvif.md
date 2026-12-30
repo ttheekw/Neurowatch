@@ -353,13 +353,20 @@ leaves it unclear whether the camera acted.
 **Talk…** uses the ONVIF audio backchannel: an RTSP session to the camera's
 stream address with `Require: www.onvif.org/ver20/backchannel`, set up for the
 camera's send-only audio stream only. NeuroWatch sends G.711 (µ-law or A-law)
-or AAC, whichever the camera asks for, preferring G.711 when it offers both.
-Every sound format on every send-only audio stream the camera describes is
-considered, so a camera that lists AAC first and G.711 after it still gets
-G.711, and only the chosen stream is set up. AAC is sent as MPEG4-GENERIC
+or AAC, whichever the camera asks for. When it offers both, NeuroWatch sends the
+one the camera's own microphone uses, because some cameras list G.711 and then
+stay silent with it; without a microphone to go by, it sends G.711. You can
+choose the format yourself: edit the camera → **Talk**, play the test sound and
+listen at the camera (a camera does not report whether it played it). Every
+sound format on every send-only audio stream the camera describes is
+considered, and only the chosen stream is set up. AAC is sent as MPEG4-GENERIC
 (AAC-hbr) at the sampling rate and channel count the camera asks for. A camera
 that asks only for another format (Opus, for example) is refused with a message
 naming it. No SOAP call is made for Talk.
+
+About a minute after it starts, NeuroWatch asks each camera once, over the same
+kind of RTSP session, whether it has a speaker: no sound is sent and no stream is
+set up. The Talk button is hidden for a camera that has none.
 
 ### Camera snapshots (NeuroWatch Cloud thumbnails)
 

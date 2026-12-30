@@ -107,7 +107,7 @@ pub fn required_role(method: &str) -> Role {
         Role::Viewer
     } else if OPERATOR.contains(&method)
         || method.starts_with("ptz.")
-        || method.starts_with("talk.")
+        || (method.starts_with("talk.") && method != "talk.set_format")
         || method.starts_with("export.")
     {
         Role::Operator
@@ -485,6 +485,7 @@ mod tests {
         assert_eq!(required_role("export.start"), Role::Operator);
         assert_eq!(required_role("events.bookmark"), Role::Operator);
         assert_eq!(required_role("talk.start"), Role::Operator);
+        assert_eq!(required_role("talk.set_format"), Role::Admin);
         for admin in [
             "camera.add",
             "config.set",

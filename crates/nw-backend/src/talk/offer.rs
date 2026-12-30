@@ -2,13 +2,16 @@
 //! description (the answer to `DESCRIBE`), and the one NeuroWatch sends.
 //!
 //! Every format of every send-only audio section is an offer: `rtspsrc` itself
-//! only reports the first format of each section. G.711 µ-law is preferred,
-//! then A-law (both the lowest delay and the widest support), then AAC; among
-//! equals the first in the description wins.
+//! only reports the first format of each section. The format chosen for the
+//! camera wins, or by default the one its own microphone uses; else G.711
+//! µ-law, then A-law (both the lowest delay and the widest support), then AAC;
+//! among equals the first in the description.
 //!
 //! Camera input is untrusted: nothing here panics or indexes, every loop is
 //! bounded, and names taken from the description are cut short and keep only
 //! printable ASCII.
+
+use super::Format;
 
 /// Lines of a description read.
 const MAX_LINES: usize = 1024;
@@ -50,8 +53,9 @@ pub(super) struct Offer {
 }
 
 /// A sound format NeuroWatch sends, best first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Codec {
+    #[default]
     Pcmu,
     Pcma,
     Aac,
@@ -69,7 +73,7 @@ impl Codec {
 }
 
 /// The chosen backchannel: the stream to set up and how to encode for it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Backchannel {
     pub stream: u32,
     pub codec: Codec,
@@ -262,7 +266,37 @@ fn payload_and_rest(value: &str) -> Option<(u32, &str)> {
 
 /// Every format of every send-only audio section of `sdp`, in description order.
 pub(super) fn offers(sdp: &str) -> Vec<Offer> {
+    let (session, sections) = sections(sdp);
     let mut out = Vec::new();
+    for section in sections {
+        section.offers(session, &mut out);
+    }
+    out
+}
+
+/// The format the camera sends its own microphone's sound in: that of its
+/// first audio line that is not its speaker's.
+pub(super) fn microphone(sdp: &str) -> Option<Codec> {
+    let (session, sections) = sections(sdp);
+    let own = sections
+        .iter()
+        .find(|s| s.audio && s.direction.or(session) != Some(Direction::SendOnly))?;
+    let payload = *own.formats.first()?;
+    let name = own
+        .rtpmap
+        .iter()
+        .find(|(pt, ..)| *pt == payload)
+        .map_or_else(|| static_payload(payload).0, |(_, name, ..)| name.clone());
+    match name.as_str() {
+        "PCMU" => Some(Codec::Pcmu),
+        "PCMA" => Some(Codec::Pcma),
+        "MPEG4-GENERIC" | "MP4A-LATM" => Some(Codec::Aac),
+        _ => None,
+    }
+}
+
+/// The description's direction for all lines, and its media lines.
+fn sections(sdp: &str) -> (Option<Direction>, Vec<Section>) {
     let mut session: Option<Direction> = None;
     let mut sections: Vec<Section> = Vec::new();
     let mut current: Option<Section> = None;
@@ -317,10 +351,7 @@ pub(super) fn offers(sdp: &str) -> Vec<Offer> {
     if let Some(done) = current {
         sections.push(done);
     }
-    for section in sections {
-        section.offers(session, &mut out);
-    }
-    out
+    (session, sections)
 }
 
 /// What an AAC `config` (AudioSpecificConfig, in hex) says: object type,
@@ -430,26 +461,52 @@ fn aac(offer: &Offer) -> Result<(Codec, u32, u32), String> {
     Ok((Codec::Aac, rate, channels))
 }
 
-/// The best offer NeuroWatch can send, or why there is none.
+/// The best offer with nothing wished for.
 pub(super) fn choose(offers: &[Offer]) -> Result<Backchannel, Refusal> {
+    choose_for(offers, Wish::default())
+}
+
+/// What decides between the formats a speaker accepts.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Wish {
+    /// Chosen for this camera.
+    pub format: Format,
+    /// The format of the camera's own microphone.
+    pub microphone: Option<Codec>,
+    /// This installation can encode AAC.
+    pub aac: bool,
+}
+
+impl Wish {
+    fn wants(self, codec: Codec) -> bool {
+        match (self.format, codec) {
+            (_, Codec::Aac) if !self.aac => false,
+            // Cameras may list formats their speaker stays silent with; the
+            // one the camera itself sends is one it can play.
+            (Format::Automatic, codec) => self.microphone == Some(codec),
+            (Format::G711, codec) => codec != Codec::Aac,
+            (Format::Aac, codec) => codec == Codec::Aac,
+        }
+    }
+}
+
+/// The best offer NeuroWatch can send, or why there is none: one that is
+/// wished for, else G.711 µ-law, A-law and AAC in that order.
+pub(super) fn choose_for(offers: &[Offer], wish: Wish) -> Result<Backchannel, Refusal> {
     if offers.is_empty() {
         return Err(Refusal::NoBackchannel);
     }
-    let mut best: Option<Backchannel> = None;
+    let mut usable: Vec<Backchannel> = Vec::new();
     let mut refused: Vec<String> = Vec::new();
     for offer in offers {
         match codec_of(offer) {
-            Ok((codec, rate, channels)) => {
-                if best.as_ref().is_none_or(|b| codec < b.codec) {
-                    best = Some(Backchannel {
-                        stream: offer.stream,
-                        codec,
-                        payload: offer.payload,
-                        rate,
-                        channels,
-                    });
-                }
-            }
+            Ok((codec, rate, channels)) => usable.push(Backchannel {
+                stream: offer.stream,
+                codec,
+                payload: offer.payload,
+                rate,
+                channels,
+            }),
             Err(name) => {
                 if refused.len() <= MAX_NAMED && !refused.contains(&name) {
                     refused.push(name);
@@ -457,7 +514,10 @@ pub(super) fn choose(offers: &[Offer]) -> Result<Backchannel, Refusal> {
             }
         }
     }
-    best.ok_or(Refusal::Unsupported(refused))
+    usable
+        .into_iter()
+        .min_by_key(|back| (!wish.wants(back.codec), back.codec))
+        .ok_or(Refusal::Unsupported(refused))
 }
 
 #[cfg(test)]
@@ -837,5 +897,49 @@ mod tests {
             let _ = choose(&offers(&text)).map_err(|refusal| refusal.message());
             let _ = aac_config(&text);
         }
+    }
+
+    /// A real EZVIZ camera's description, shortened: its speaker line lists G.711 as
+    /// well, but stays silent with it; its microphone sends AAC.
+    const EZVIZ: &str = "m=video 0 RTP/AVP 96\r\na=rtpmap:96 H265/90000\r\na=recvonly\r\nm=audio 0 RTP/AVP 104\r\na=rtpmap:104 mpeg4-generic/16000/1\r\na=recvonly\r\nm=audio 0 RTP/AVP 0 104\r\na=rtpmap:0 PCMU/8000/1\r\na=rtpmap:104 mpeg4-generic/16000/1\r\na=fmtp:104 profile-level-id=15; streamtype=5; mode=AAC-hbr; config=1408; SizeLength=13; IndexLength=3; IndexDeltaLength=3\r\na=sendonly\r\n";
+
+    fn picked(body: &str, format: Format, aac: bool) -> Codec {
+        let text = sdp(body);
+        let microphone = microphone(&text);
+        let wish = Wish {
+            format,
+            microphone,
+            aac,
+        };
+        choose_for(&offers(&text), wish).unwrap().codec
+    }
+
+    #[test]
+    fn the_speaker_gets_the_format_of_the_cameras_own_microphone() {
+        assert_eq!(microphone(&sdp(EZVIZ)), Some(Codec::Aac));
+        assert_eq!(picked(EZVIZ, Format::Automatic, true), Codec::Aac);
+        let alaw = EZVIZ
+            .replace(
+                "RTP/AVP 104\r\na=rtpmap:104 mpeg4-generic/16000/1",
+                "RTP/AVP 8",
+            )
+            .replace("RTP/AVP 0 104", "RTP/AVP 0 8 104");
+        assert_eq!(picked(&alaw, Format::Automatic, true), Codec::Pcma);
+        // No microphone, one in a format of its own, or no AAC encoder here:
+        // G.711 as ever.
+        assert_eq!(microphone(&sdp(MIXED)), None);
+        assert_eq!(picked(MIXED, Format::Automatic, true), Codec::Pcmu);
+        let opus = EZVIZ.replacen("mpeg4-generic/16000", "opus/48000", 1);
+        assert_eq!(picked(&opus, Format::Automatic, true), Codec::Pcmu);
+        assert_eq!(picked(EZVIZ, Format::Automatic, false), Codec::Pcmu);
+    }
+
+    #[test]
+    fn a_format_chosen_for_the_camera_wins_where_its_speaker_takes_it() {
+        assert_eq!(picked(EZVIZ, Format::G711, true), Codec::Pcmu);
+        assert_eq!(picked(MIXED, Format::Aac, true), Codec::Aac);
+        assert_eq!(picked(MIXED, Format::Aac, false), Codec::Pcmu);
+        let only = "m=audio 0 RTP/AVP 8\r\na=sendonly\r\n";
+        assert_eq!(picked(only, Format::Aac, true), Codec::Pcma);
     }
 }

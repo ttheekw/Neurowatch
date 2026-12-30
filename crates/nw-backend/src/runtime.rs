@@ -524,6 +524,14 @@ async fn run() -> anyhow::Result<()> {
         shutdown_tx.subscribe(),
     ));
 
+    // Which cameras have a speaker, asked in the background so Talk is offered
+    // only on those.
+    tokio::spawn(crate::talk::ahead::run(
+        Arc::clone(&state),
+        crate::logging::state_dir().join(crate::talk::memory::FILE_NAME),
+        shutdown_tx.subscribe(),
+    ));
+
     // Build stats collectors: real system/GPU probes + shared per-camera
     // health registry + shared IPC recorder.
     let ipc_recorder = IpcMetricsRecorder::new();

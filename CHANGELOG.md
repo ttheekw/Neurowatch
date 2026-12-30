@@ -13,6 +13,14 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   still there for saving and renaming views.
 - **PTZ opens at once.** NeuroWatch asks each camera what it can do shortly after it
   starts, and shows the controls only on cameras that can move.
+- **Talk works on more cameras, and you can choose how it sounds.** Some cameras list
+  G.711 sound but stay silent with it: NeuroWatch now sends what the camera's own
+  microphone uses, when its speaker takes that. Edit a camera → **Talk** lets you play a
+  test sound and choose the format yourself.
+- **The Talk button is hidden on cameras without a speaker**, in the app and on the web.
+  NeuroWatch asks each camera once, in the background.
+- **Talk no longer fails now and then on some EZVIZ cameras**, and it says you are talking
+  only once the camera takes the sound.
 - **Sound on the sub stream.** Some cameras announce sound on their sub stream but send
   none. The web's live view now plays the main stream's sound then.
 - **A plugin can run only at chosen times.** Motion 0.5.0 and Detect 0.4.0 have **When

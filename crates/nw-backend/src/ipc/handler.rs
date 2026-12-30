@@ -709,7 +709,10 @@ impl RpcHandler {
     ///   talk.renew  — {client_id} → {} (within `talk::LEASE` while the button is held)
     ///   talk.stop   — {client_id} → {}
     ///   talk.status — {} → {camera_id, client_id} or null
-    ///   talk.probe  — {camera_id} → {codec} when the camera has a usable speaker
+    ///   talk.probe  — {camera_id} → {codec} when the camera has a usable speaker;
+    ///                 with `known: true` the camera is not asked, and the answer is
+    ///                 what is remembered: {speaker: "yes" | "no" | "unknown", format, codec}
+    ///   talk.set_format — {camera_id, format: "automatic" | "g711" | "aac"} → as `known`
     ///
     /// `codec` is the sound format sent to the camera's speaker: "G.711 µ-law",
     /// "G.711 A-law" or "AAC".
@@ -756,7 +759,7 @@ impl RpcHandler {
                     .map_err(RpcError::invalid_params)?;
                 Ok(json!({ "codec": codec }))
             }
-            "talk.probe" => {
+            "talk.probe" | "talk.set_format" => {
                 let camera = {
                     let st = self.state.read().await;
                     let id = params
@@ -770,7 +773,19 @@ impl RpcHandler {
                         .cloned()
                         .ok_or_else(|| RpcError::invalid_params("Camera not found"))?
                 };
-                let codec = crate::talk::TalkService::probe(&camera)
+                if method == "talk.set_format" {
+                    let format =
+                        serde_json::from_value(params.at("format").clone()).map_err(|_| {
+                            RpcError::invalid_params("'format' is automatic, g711 or aac")
+                        })?;
+                    let known = talk.set_format(&camera, format).await;
+                    return to_value(&known.map_err(RpcError::invalid_params)?);
+                }
+                if params.at("known").as_bool() == Some(true) {
+                    return to_value(&talk.known(&camera));
+                }
+                let codec = talk
+                    .check(&camera)
                     .await
                     .map_err(RpcError::invalid_params)?;
                 Ok(json!({ "codec": codec }))
