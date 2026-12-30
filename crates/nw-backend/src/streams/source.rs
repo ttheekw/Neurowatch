@@ -21,10 +21,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gstreamer::prelude::*;
 use nw_core::camera::{CameraConfig, Transport};
 
+use super::queue::ConsumerKind;
 use super::{local, lock, privacy, Hub, Media, Phase, SharedUnit};
 use crate::pipeline::builder::{self, gst_quote, is_local_file_url, url_with_credentials_str};
 use crate::pipeline::supervisor::{
-    backoff_slice, camera_was_unreachable, probe_source, retry_delay, NO_FRAME_TIMEOUT,
+    backoff_slice, camera_was_unreachable, probe_source, retry_delay, source_endpoint,
+    NO_FRAME_TIMEOUT,
 };
 
 const VIDEO_SINK: &str = "hub_video";
@@ -46,6 +48,11 @@ pub(crate) const KEYFRAME_TIMEOUT: Duration = Duration::from_secs(60);
 // taken for a writer that does not write.
 const _: () =
     assert!(crate::pipeline::ingest::WRITE_STALL_TIMEOUT.as_secs() > KEYFRAME_TIMEOUT.as_secs());
+/// How long a camera's first try gets to send its first video unit when
+/// somebody only watches: doubled with each failure, up to
+/// [`NO_FRAME_TIMEOUT`]. Some cameras now and then accept a connection and
+/// send nothing on it, and answer the next one at once.
+const FIRST_VIDEO: Duration = Duration::from_secs(5);
 /// How often a hub resting after "camera unreachable" checks whether the
 /// camera answers again (one connection attempt to its port).
 const RETURN_PROBE_EVERY: Duration = Duration::from_secs(2);
@@ -71,7 +78,8 @@ struct Arrived {
 /// Why a connection that is up counts as failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stall {
-    /// No video unit at all for [`NO_FRAME_TIMEOUT`].
+    /// No video unit at all for [`NO_FRAME_TIMEOUT`], or no first one for
+    /// [`first_video_limit`].
     NoVideo,
     /// Units arrive, none of them a keyframe, for the keyframe limit.
     NoKeyframe,
@@ -84,6 +92,8 @@ struct Progress {
     last_unit: Instant,
     last_keyframe: Instant,
     keyframe_limit: Duration,
+    /// Longest wait for the first unit.
+    first_limit: Duration,
 }
 
 impl Progress {
@@ -94,6 +104,7 @@ impl Progress {
             last_unit: now,
             last_keyframe: now,
             keyframe_limit,
+            first_limit: NO_FRAME_TIMEOUT,
         }
     }
 
@@ -107,12 +118,37 @@ impl Progress {
             self.keyframes = keyframes;
             self.last_keyframe = now;
         }
-        if now.duration_since(self.last_unit) >= NO_FRAME_TIMEOUT {
+        let limit = if self.units == 0 {
+            self.first_limit
+        } else {
+            NO_FRAME_TIMEOUT
+        };
+        if now.duration_since(self.last_unit) >= limit {
             // The keyframe clock runs only while video arrives.
             return Some(Stall::NoVideo);
         }
         (now.duration_since(self.last_keyframe) >= self.keyframe_limit).then_some(Stall::NoKeyframe)
     }
+}
+
+/// Longest wait for a connection's first video after `failures` failed ones.
+fn first_video_limit(failures: u32) -> Duration {
+    (FIRST_VIDEO * (1 << failures.min(4))).min(NO_FRAME_TIMEOUT)
+}
+
+/// Whether a silent connection to `hub`'s camera may be given up early: a
+/// network camera that is only watched. One whose footage is kept gets the
+/// whole [`NO_FRAME_TIMEOUT`], as does one whose pictures are encoded here,
+/// where the encoder has to start as well.
+fn only_watched(hub: &Hub) -> bool {
+    if hub.camera.is_masked()
+        || local::is_device(&hub.camera)
+        || source_endpoint(&hub.camera.url).is_none()
+    {
+        return false;
+    }
+    let (roles, ..) = lock(&hub.core).metrics(Instant::now());
+    !roles.contains_key(&ConsumerKind::Recording) && !roles.contains_key(&ConsumerKind::CloudBackup)
 }
 
 /// The pipeline for `camera`'s URL up to its appsinks, and whether a file
@@ -307,7 +343,7 @@ pub(super) fn run(hub: Arc<Hub>) {
             break;
         }
         hub.set_state(Phase::Connecting, failures, None, false);
-        match connect(&hub) {
+        match connect(&hub, failures) {
             Outcome::Closed => break,
             Outcome::Failed { reason, .. }
                 if reason == local::NO_ENCODER && local::is_device(&hub.camera) =>
@@ -394,7 +430,8 @@ fn test_capture_source(hub: &Hub) -> Option<String> {
     }
 }
 
-fn connect(hub: &Arc<Hub>) -> Outcome {
+/// One connection, after `failures` failed ones in a row.
+fn connect(hub: &Arc<Hub>, failures: u32) -> Outcome {
     let failed = |reason: String| Outcome::Failed {
         reason,
         delivered: false,
@@ -502,7 +539,7 @@ fn connect(hub: &Arc<Hub>) -> Outcome {
         }
         None => *lock(&hub.audio_label) = Some(None),
     }
-    let outcome = stream(hub, &pipeline, &arrived);
+    let outcome = stream(hub, &pipeline, &arrived, failures);
     let _ = pipeline.set_state(gstreamer::State::Null);
     let _ = pipeline.state(Some(gstreamer::ClockTime::from_seconds(5)));
     if let (Some(encoder), Outcome::Failed { reason, .. }) = (encoder, &outcome) {
@@ -541,7 +578,12 @@ fn note_encoder_error(
     }
 }
 
-fn stream(hub: &Arc<Hub>, pipeline: &gstreamer::Pipeline, arrived: &Arrived) -> Outcome {
+fn stream(
+    hub: &Arc<Hub>,
+    pipeline: &gstreamer::Pipeline,
+    arrived: &Arrived,
+    failures: u32,
+) -> Outcome {
     // "Delivered" is video that can be used: a connection that only ever
     // sent units without a keyframe counts towards "offline" like one that
     // sent nothing.
@@ -604,8 +646,23 @@ fn stream(hub: &Arc<Hub>, pipeline: &gstreamer::Pipeline, arrived: &Arrived) -> 
             lock(&hub.audio_label).get_or_insert(None);
             hub.set_state(Phase::Streaming, 0, None, true);
         }
+        if units == 0 {
+            // Asked every time: a recording may have joined meanwhile.
+            progress.first_limit = if only_watched(hub) {
+                first_video_limit(failures)
+            } else {
+                NO_FRAME_TIMEOUT
+            };
+        }
         match progress.observe(units, keyframes, Instant::now()) {
             Some(Stall::NoVideo) => {
+                if units == 0 && progress.first_limit < NO_FRAME_TIMEOUT {
+                    tracing::info!(
+                        cam_id = %hub.camera.id,
+                        waited_secs = progress.first_limit.as_secs(),
+                        "The camera accepted a connection and sent no video; connecting again"
+                    );
+                }
                 return failed(
                     if units == 0 {
                         "No video received from camera".into()
@@ -677,6 +734,155 @@ mod tests {
         // Nothing at all is the other failure, and it comes first.
         assert_eq!(progress.observe(1810, 61, at(200)), None);
         assert_eq!(progress.observe(1810, 61, at(201)), Some(Stall::NoVideo));
+    }
+
+    #[test]
+    fn the_wait_for_the_first_picture_doubles_up_to_the_usual_limit() {
+        let waits: Vec<u64> = (0..6).map(|n| first_video_limit(n).as_secs()).collect();
+        assert_eq!(waits, [5, 10, 20, 20, 20, 20]);
+        assert_eq!(first_video_limit(u32::MAX), NO_FRAME_TIMEOUT);
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut progress = Progress::new(start, Duration::from_secs(60));
+        progress.first_limit = first_video_limit(0);
+        assert_eq!(progress.observe(0, 0, at(4)), None);
+        assert_eq!(progress.observe(0, 0, at(5)), Some(Stall::NoVideo));
+        // Once video came, a pause in it gets the usual time.
+        let mut progress = Progress::new(start, Duration::from_secs(60));
+        progress.first_limit = first_video_limit(0);
+        assert_eq!(progress.observe(1, 1, at(4)), None);
+        assert_eq!(progress.observe(1, 1, at(23)), None);
+        assert_eq!(progress.observe(1, 1, at(24)), Some(Stall::NoVideo));
+    }
+
+    /// An RTSP camera that accepts everything and sends no video on its first
+    /// `silent` connections; and how many it was asked to play.
+    fn silent_camera(silent: usize) -> (CameraConfig, Arc<AtomicU64>) {
+        use std::io::{BufRead, BufReader, Write};
+        const SDP: &str = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=cam\r\nt=0 0\r\n\
+            m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n\
+            a=fmtp:96 packetization-mode=1\r\na=control:trackID=1\r\n";
+        // A 128x96 picture: its parameter sets and the start of a slice.
+        const NALS: [&[u8]; 3] = [
+            &[0x67, 0x42, 0x00, 0x0a, 0xf8, 0x41, 0xa2],
+            &[0x68, 0xce, 0x38, 0x80],
+            &[0x65, 0x88, 0x84, 0x21, 0xa0, 0x11, 0x22, 0x33, 0x44, 0x80],
+        ];
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let plays = Arc::new(AtomicU64::new(0));
+        let played = Arc::clone(&plays);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let played = Arc::clone(&played);
+                std::thread::spawn(move || {
+                    let mut writer = stream.try_clone().unwrap();
+                    let mut lines = BufReader::new(stream).lines();
+                    loop {
+                        let mut request = Vec::new();
+                        loop {
+                            match lines.next() {
+                                Some(Ok(line)) if line.is_empty() => break,
+                                Some(Ok(line)) => request.push(line),
+                                _ => return,
+                            }
+                        }
+                        let Some(first) = request.first() else {
+                            continue;
+                        };
+                        let method = first.split(' ').next().unwrap_or("");
+                        let cseq = request
+                            .iter()
+                            .find_map(|line| line.strip_prefix("CSeq:"))
+                            .unwrap_or("0")
+                            .trim();
+                        let rest = match method {
+                            "DESCRIBE" => format!(
+                                "Content-Base: rtsp://127.0.0.1:{port}/cam/\r\n\
+                                 Content-Type: application/sdp\r\n\
+                                 Content-Length: {}\r\n\r\n{SDP}",
+                                SDP.len()
+                            ),
+                            "SETUP" => "Session: 7\r\n\
+                                 Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n\r\n"
+                                .into(),
+                            "OPTIONS" => {
+                                "Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN\r\n\r\n".into()
+                            }
+                            _ => "Session: 7\r\n\r\n".to_owned(),
+                        };
+                        let reply = format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n{rest}");
+                        if writer.write_all(reply.as_bytes()).is_err() {
+                            return;
+                        }
+                        if method != "PLAY" || played.fetch_add(1, Ordering::SeqCst) < silent as u64
+                        {
+                            continue;
+                        }
+                        let mut seq = 0u16;
+                        for picture in 0u32.. {
+                            for (index, nal) in NALS.iter().enumerate() {
+                                let last = if index == NALS.len() - 1 { 0x80 } else { 0 };
+                                let mut packet = vec![b'$', 0, 0, 12 + nal.len() as u8];
+                                packet.extend([0x80, 96 | last]);
+                                packet.extend(seq.to_be_bytes());
+                                packet.extend((picture * 3600).to_be_bytes());
+                                packet.extend([0, 0, 0, 1]);
+                                packet.extend(*nal);
+                                seq = seq.wrapping_add(1);
+                                if writer.write_all(&packet).is_err() {
+                                    return;
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(40));
+                        }
+                    }
+                });
+            }
+        });
+        let mut camera = CameraConfig::new("Cam", format!("rtsp://127.0.0.1:{port}/cam"));
+        camera.transport = Transport::Tcp;
+        (camera, plays)
+    }
+
+    #[test]
+    fn a_silent_camera_that_is_only_watched_is_asked_again_soon() {
+        use crate::streams::{StreamHubs, SubscriberPolicy};
+        let _ = gstreamer::init();
+        let (camera, plays) = silent_camera(1);
+        let hubs = StreamHubs::default();
+        let asked = Instant::now();
+        let view = hubs
+            .subscribe(&camera, SubscriberPolicy::live_video(), None)
+            .unwrap();
+        let streaming = hub_state(&view, Duration::from_secs(12), |state| {
+            state.phase == Phase::Streaming
+        });
+        assert!(streaming.is_some(), "the second connection has video");
+        assert!(asked.elapsed() >= FIRST_VIDEO, "the first got its time");
+        assert_eq!(plays.load(Ordering::SeqCst), 2);
+        hubs.shutdown();
+    }
+
+    #[test]
+    fn a_recorded_camera_keeps_its_whole_time_to_send_a_first_picture() {
+        use crate::streams::{StreamHubs, SubscriberPolicy};
+        let _ = gstreamer::init();
+        let (camera, plays) = silent_camera(1);
+        let hubs = StreamHubs::default();
+        let _view = hubs
+            .subscribe(&camera, SubscriberPolicy::live_video(), None)
+            .unwrap();
+        // Joins the connection the view opened.
+        let recording = hubs
+            .subscribe(&camera, SubscriberPolicy::recorder(), None)
+            .unwrap();
+        let failed = hub_state(&recording, FIRST_VIDEO + Duration::from_secs(4), |state| {
+            state.phase == Phase::Retrying
+        });
+        assert!(failed.is_none(), "given up early: {failed:?}");
+        assert_eq!(plays.load(Ordering::SeqCst), 1);
+        hubs.shutdown();
     }
 
     /// Wait for `hub`'s state to satisfy `wanted`.

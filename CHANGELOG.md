@@ -22,6 +22,9 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   NeuroWatch asks each camera once, in the background.
 - **Talk no longer fails now and then on some EZVIZ cameras**, and it says you are talking
   only once the camera takes the sound.
+- **Live view starts sooner when a camera stays silent.** Some cameras now and then accept
+  a connection and send no video. NeuroWatch now asks again after 5 seconds, then 10, instead
+  of 20 each time. Recording keeps its longer wait.
 - **Sound on the sub stream.** Some cameras announce sound on their sub stream but send
   none. The web's live view now plays the main stream's sound then.
 - **A plugin can run only at chosen times.** Motion 0.5.0 and Detect 0.4.0 have **When
