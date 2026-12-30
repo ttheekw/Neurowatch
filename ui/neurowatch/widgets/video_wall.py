@@ -17,6 +17,7 @@ from PySide6.QtGui import (
     QDrag,
     QFont,
     QFontMetrics,
+    QHideEvent,
     QKeyEvent,
     QMouseEvent,
     QPainter,
@@ -24,6 +25,7 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
     QResizeEvent,
+    QShowEvent,
 )
 from PySide6.QtWidgets import QGridLayout, QLayout, QWidget
 
@@ -767,6 +769,12 @@ class VideoWallWidget(QWidget):
             if tile_id in self._smart
         )
 
+    def smart_kept(self) -> list[str]:
+        """The smart streams played in a tile of this wall, on whatever page:
+        they go on, or the page would come back with their cameras appearing
+        one by one."""
+        return sorted(tile.stream_id for tile in self._smart.values() if tile.play)
+
     def _smart_played(self, changed: Iterable[str]) -> None:
         """Somebody began or stopped playing these: only their tiles change."""
         for tile_id in changed:
@@ -1029,17 +1037,35 @@ class VideoWallWidget(QWidget):
             age = time.monotonic() - self._smart_frame_at.get(tile_id, -math.inf)
             cell.set_refreshing(age > _FRESH_FRAME_S)
 
-    def _run_smart_readers(self, fps: float) -> None:
-        """One reader each, as smooth as in a small wall however many tiles
-        there are: the picture is made at its own rate anyway. None for other
-        pages: the recorder hands over only what is on screen."""
-        fps = max(fps, self._target_ui_fps(1))
-        for tile_id in [i for i in self._smart_readers if i not in self._cell_by_smart]:
+    def _smart_fps(self, tile_id: str) -> float:
+        """As smooth as in a small wall however many tiles there are: the
+        picture is made at its own rate anyway. One nobody sees is only kept
+        warm, as a hidden page's cameras are."""
+        if tile_id not in self._cell_by_smart or not self.isVisible():
+            return float(self._preview_fps.hidden)
+        target = self._target_ui_fps(self._shown_count, single_view=self._single_view)
+        return max(target, self._target_ui_fps(1))
+
+    def _warm_smart_readers(self) -> None:
+        for tile_id, reader in self._smart_readers.items():
+            reader.set_max_emit_fps(self._smart_fps(tile_id))
+
+    def _run_smart_readers(self) -> None:
+        """One reader each. For another page only of one that is played there:
+        the recorder hands over no other."""
+        wanted = {
+            tile_id
+            for tile_id, tile in self._smart.items()
+            if tile.playing and (tile.play or tile_id in self._cell_by_smart)
+        }
+        for tile_id in [i for i in self._smart_readers if i not in wanted]:
             self._smart_readers.pop(tile_id).stop()
-            self._smart_pending.pop(tile_id, None)
+        for tile_id in [i for i in self._smart_pending if i not in self._cell_by_smart]:
+            self._smart_pending.pop(tile_id)
         for tile_id, tile in self._smart.items():
-            if not tile.playing or tile_id not in self._cell_by_smart:
+            if tile_id not in wanted:
                 continue  # there is no picture to read
+            fps = self._smart_fps(tile_id)
             reader = self._smart_readers.get(tile_id)
             if reader is not None:
                 reader.set_max_emit_fps(fps)
@@ -1181,7 +1207,7 @@ class VideoWallWidget(QWidget):
 
     def _publish_demand(self) -> None:
         demand = tuple(self.desktop_demand())
-        smart = (*self.smart_demand(), self.smart_open, self.smart_made)
+        smart = (*self.smart_demand(), self.smart_open, self.smart_made, *self.smart_kept())
         if (demand, smart) != (self._demand, self._smart_demand):
             self._demand, self._smart_demand = demand, smart
             self.view_demand_changed.emit(list(demand))
@@ -1626,7 +1652,7 @@ class VideoWallWidget(QWidget):
         self._render_timer.setInterval(max(8, round(500.0 / fastest)))
         for cam_id, reader in self._readers.items():
             reader.set_max_emit_fps(self._reader_fps(cam_id))
-        self._run_smart_readers(target)
+        self._run_smart_readers()
 
     # ------------------------------------------------------------------
     # Layout editing: drag a tile to swap/move it, drag its corner to resize
@@ -2123,6 +2149,14 @@ class VideoWallWidget(QWidget):
         spare_w = m.left() + m.right() - 2 * _GRID_MARGIN
         spare_h = m.top() + m.bottom() - 2 * _GRID_MARGIN
         return QSize(max(0, hint.width() - spare_w), max(0, hint.height() - spare_h))
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self._warm_smart_readers()
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        super().hideEvent(event)  # another tab: a played SMARTV goes on
+        self._warm_smart_readers()
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)

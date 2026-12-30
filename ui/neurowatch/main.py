@@ -3097,6 +3097,11 @@ class MainWindow(QMainWindow):
         if self._content_stack.currentIndex() == 4 and not self.isMinimized():
             demand.update(self._plugins_view.desktop_demand())
         self._view_lease.set_cameras(demand)
+        # One that is played goes on behind another page or tab.
+        kept = set(() if self.isMinimized() else self._wall.smart_kept())
+        for window in self._detached:
+            if window.isVisible() and not window.isMinimized():
+                kept.update(window.wall.smart_kept())
         self._smart_watch.set_shown(
             self._wall.smart_demand() if shown else [],
             self._wall.smart_open if shown else None,
@@ -3106,6 +3111,7 @@ class MainWindow(QMainWindow):
                 if window.isVisible() and not window.isMinimized()
             },
             [wall.smart_made for wall in self._walls() if wall.smart_made is not None],
+            kept,
         )
         # Live audio follows the camera on screen: a page change, another
         # tab, a minimized window or a closed one ends it.

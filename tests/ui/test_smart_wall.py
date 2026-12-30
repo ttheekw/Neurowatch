@@ -13,7 +13,12 @@ from typing import Any
 
 import pytest
 from PySide6.QtCore import QPoint
-from test_wall_layout_edit import _cams, _wall, fake_readers  # noqa: F401
+from test_wall_layout_edit import (  # noqa: F401
+    _cams,
+    _FakeFrameReaderThread,
+    _wall,
+    fake_readers,
+)
 from test_wall_layouts_window import (  # noqa: F401
     _FakeClient,
     _load,
@@ -165,6 +170,74 @@ def test_only_a_page_that_is_shown_is_drawn(qtbot) -> None:
     assert wall._cells[0].tile_id == TILE
 
 
+def _rates(monkeypatch) -> dict[str, float]:
+    """Ring -> the pictures a second its newest reader is asked for."""
+    rates: dict[str, float] = {}
+
+    class Reader(_FakeFrameReaderThread):
+        def __init__(self, key: str, max_emit_fps: float, parent=None) -> None:
+            super().__init__(key, max_emit_fps, parent)
+            self.key = key
+            rates[key] = max_emit_fps
+
+        def set_max_emit_fps(self, value: float) -> None:
+            rates[self.key] = value
+
+        def stop(self) -> None:
+            rates.pop(self.key, None)
+
+    monkeypatch.setattr("neurowatch.widgets.video_wall.FrameReaderThread", Reader)
+    return rates
+
+
+def test_a_played_tile_goes_on_while_its_page_is_hidden(qtbot, monkeypatch) -> None:
+    """2026-12-30: with its page it stopped, and its cameras came back one by one."""
+    rates = _rates(monkeypatch)
+    tile = SmartTile("s1", "Shop", "smart_s1", (1, 0, 0, 1, 1), playing=True, play=True)
+    wall = _smart_wall(qtbot, 4, tile, rows=2, cols=2)
+    asked: list[object] = []
+    wall.view_demand_changed.connect(asked.append)
+    hidden = float(wall._preview_fps.hidden)
+    assert wall.smart_demand() == [] and wall.smart_kept() == ["s1"]
+    assert rates[tile.key] == hidden, "kept warm as a hidden page's cameras are"
+    _picture(wall)
+    wall.set_page(1)
+    assert not _cell(wall).shows_card and rates[tile.key] > hidden, "whole at once"
+    reader = wall._smart_readers[TILE]
+    wall.set_page(0)
+    assert wall._smart_readers == {TILE: reader} and rates[tile.key] == hidden
+    # Behind a camera shown alone, and behind another tab.
+    wall.set_solo_camera("cam-0")
+    assert wall.smart_kept() == ["s1"] and wall._smart_readers == {TILE: reader}
+    wall.set_solo_camera(None)
+    wall.set_page(1)
+    assert rates[tile.key] > hidden
+    wall.hide()
+    assert rates[tile.key] == hidden and wall._smart_readers == {TILE: reader}
+    wall.show()
+    assert rates[tile.key] > hidden
+    # Stop, on a page nobody sees: nothing is asked for any more, and that is said.
+    wall.set_page(0)
+    asked.clear()
+    wall.set_smart_tiles([replace(tile, play=False)])
+    assert wall.smart_kept() == [] and asked and not wall._smart_readers
+    # Played again, then taken off the wall.
+    wall.set_smart_tiles([tile])
+    asked.clear()
+    wall.set_smart_tiles([])
+    assert wall.smart_kept() == [] and asked and not wall._smart_readers
+
+
+def test_one_nobody_plays_here_does_not_go_on(qtbot, monkeypatch) -> None:
+    rates = _rates(monkeypatch)
+    tile = SmartTile("s1", "Shop", "smart_s1", (1, 0, 0, 1, 1), playing=True)
+    wall = _smart_wall(qtbot, 4, tile, rows=2, cols=2)
+    wall.set_page(1)
+    assert tile.key in rates, "a player has it made: it is shown"
+    wall.set_page(0)
+    assert wall.smart_kept() == [] and tile.key not in rates
+
+
 # -- one opened large --------------------------------------------------------
 
 
@@ -250,7 +323,7 @@ def test_a_played_tile_comes_back_with_its_page_on_its_last_picture(qtbot) -> No
     _picture(wall)
     assert not _cell(wall).shows_card
     wall.set_page(0)
-    assert wall.smart_demand() == [], "nothing is made for a page nobody sees"
+    assert wall.smart_demand() == [] and wall.smart_kept() == ["s1"], "it goes on unseen"
     wall.set_smart_tiles([replace(tile, playing=False)])
     assert not wall._smart_readers
     wall._smart_frame_at[TILE] -= 60
@@ -618,6 +691,28 @@ def test_play_reaches_the_recorder_and_the_tile_at_once(win, monkeypatch) -> Non
     assert asked == [("s1", True)]
 
 
+def test_the_recorder_is_told_to_go_on_with_a_played_one(win, monkeypatch) -> None:  # noqa: F811
+    asked: list[Any] = []
+    monkeypatch.setattr(win._smart_watch, "set_shown", lambda *what: asked.append(what))
+    _load(win, 4)
+    _show(win)
+    win._sync_view_demand()
+    assert asked[-1][4] == set(), "not one that nobody plays"
+    win._wall.smart_play_requested.emit(TILE, True)
+    for tab in ("events", "live"):
+        win._title_bar.select_tab(tab)
+        win._sync_view_demand()
+        assert asked[-1][0] == ([] if tab == "events" else ["s1"])
+        assert asked[-1][4] == {"s1"}, tab
+    win.showMinimized()
+    win._sync_view_demand()
+    assert asked[-1][0] == [] and asked[-1][4] == set(), "not for a minimized window"
+    win.showNormal()
+    win._wall.smart_play_requested.emit(TILE, False)
+    win._sync_view_demand()
+    assert asked[-1][4] == set()
+
+
 def test_the_setting_reaches_every_window_and_the_recorder(win, monkeypatch) -> None:  # noqa: F811
     asked: list[object] = []
     monkeypatch.setattr(win._smart_watch, "set_shown", lambda *what: asked.append(what))
@@ -728,6 +823,19 @@ def test_the_worker_says_which_to_make_while_on_screen(qtbot, watch) -> None:
     assert asked == {"ui-1": [], "ui-1-2": ["s2"]}
     worker.set_shown(["s1"], None, {"2": (["s2"], None)})
     qtbot.waitUntil(lambda: recorder.calls[-1][1]["make"] == [] and len(recorder.calls) >= 4)
+
+
+def test_the_worker_goes_on_asking_for_a_played_one_off_screen(qtbot, watch, monkeypatch) -> None:
+    monkeypatch.setattr("neurowatch.ipc.smart_watch.RENEW_INTERVAL_S", 0.02)
+    worker, recorder = watch
+    worker.set_shown([], None, None, (), ["s1"])
+    assert worker.shown == (), "it is not on screen"
+    worker.start()
+    qtbot.waitUntil(lambda: sum(c[1].get("ids") == ["s1"] for c in recorder.calls) >= 3)
+    worker.set_shown(["s1", "s2"], None, None, (), ["s1"])
+    qtbot.waitUntil(lambda: recorder.calls[-1][1]["ids"] == ["s1", "s2"])
+    worker.set_shown([])
+    qtbot.waitUntil(lambda: recorder.calls[-1][1]["ids"] == [])
 
 
 def test_a_recorder_that_is_away_costs_nothing(qtbot, watch) -> None:

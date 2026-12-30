@@ -3,10 +3,11 @@
 A stream being made anyway, or that the user plays in its tile, is shown as it
 is. One opened large is laid out by the app from its own camera tiles, the
 recorder saying which cameras are forward, or shown as one video, which the
-recorder then makes for as long (the setting ``ui.smartv_large``). It is asked
-while a desktop shows them (``restream.watch``), as the view lease does for
-cameras (``view_lease.py``), but apart from it: a smart stream is no camera, and
-a problem with one must not cost a camera its picture.
+recorder then makes for as long (the setting ``ui.smartv_large``). One that is
+played goes on while its page is hidden, so that it is whole when the page comes
+back. It is asked while a desktop shows them (``restream.watch``), as the view
+lease does for cameras (``view_lease.py``), but apart from it: a smart stream is
+no camera, and a problem with one must not cost a camera its picture.
 """
 
 from __future__ import annotations
@@ -72,6 +73,8 @@ class SmartWatchWorker(Worker):
         self._views: dict[str, _View] = {_MAIN: ((), None)}
         #: Those on screen to make a picture of though they are not played.
         self._make: frozenset[str] = frozenset()
+        #: Those played in a tile, on screen or not: they go on.
+        self._keep: frozenset[str] = frozenset()
         self._places: dict[str, tuple[int, ...]] = {}
         self._plays: dict[str, bool] = {}
         self._generation = 0
@@ -98,20 +101,23 @@ class SmartWatchWorker(Worker):
         opened: str | None = None,
         windows: Mapping[str, tuple[Iterable[str], str | None]] | None = None,
         make: Iterable[str] = (),
+        keep: Iterable[str] = (),
     ) -> None:
         """Exactly these are on screen in the main window, and ``opened`` is
         laid out large; ``windows``: the same for each extra window with any.
-        ``make``: those of them all shown large as one video. Sent at once. Safe from any thread."""
+        ``make``: those of them all shown large as one video. ``keep``: those
+        played in a tile of any window, also of a page that is not shown.
+        Sent at once. Safe from any thread."""
         views: dict[str, _View] = {_MAIN: (tuple(sorted(set(stream_ids))), opened)}
         for key, (ids, large) in (windows or {}).items():
             shown = tuple(sorted(set(ids)))
             if shown or large is not None:
                 views[key] = (shown, large)
-        made = frozenset(make)
+        made, kept = frozenset(make), frozenset(keep)
         with self._lock:
-            if (views, made) == (self._views, self._make):
+            if (views, made, kept) == (self._views, self._make, self._keep):
                 return
-            self._views, self._make = views, made
+            self._views, self._make, self._keep = views, made, kept
         self._wake.set()
 
     def place(self, places: Mapping[str, tuple[int, ...]]) -> None:
@@ -161,6 +167,9 @@ class SmartWatchWorker(Worker):
             places, self._places = self._places, {}
             plays, self._plays = self._plays, {}
             generation, views, make = self._generation, dict(self._views), self._make
+            # Asked for with the main window's, whichever window has them.
+            shown, opened = views[_MAIN]
+            views[_MAIN] = (tuple(sorted(self._keep.union(shown))), opened)
         if places:
             tiles = [
                 {"id": stream_id, "position": dict(zip(_PLACE_KEYS, place, strict=True))}
