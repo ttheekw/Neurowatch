@@ -141,8 +141,9 @@ class CameraControls(QWidget):
         self._talking = False
         self._talk_pressed_at: float | None = None
         self._talk_ends = False
-        #: "yes", "no" or "unknown": has the camera a speaker?
-        self._speaker = "unknown"
+        #: "yes", "no" or "unknown": has the camera a speaker? Empty until the
+        #: recorder answered, so Talk never shows and then goes away.
+        self._speaker = ""
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 6, 8, 8)
@@ -245,13 +246,13 @@ class CameraControls(QWidget):
         ):
             self._let_go()
             self._sound = AUDIO_NONE
-            self._speaker = "unknown"
+            self._speaker = ""
             if target is not None and not target.smart and may("operator"):
                 self._ptz = PtzWorker(self._endpoint() or None, target.tile_id, str(uuid.uuid4()))
                 self._ptz.result.connect(self._result)
                 self._ptz.start()
+                self._ask_speaker()  # first: answered from memory, at once
                 self._ask()
-                self._ask_speaker()
         self._show()
 
     def ask_again(self) -> None:
@@ -332,7 +333,7 @@ class CameraControls(QWidget):
         self.sound.setVisible(camera and self._sound != AUDIO_NONE)
         self.sound.setText("Sound on" if self._sound == AUDIO_ON else "Sound off")
         self._mark(self.sound, "on", self._sound == AUDIO_ON)
-        self.talk.setVisible(camera and operator and self._speaker != "no")
+        self.talk.setVisible(camera and operator and self._speaker not in ("", "no"))
         self.play.setVisible(target is not None and target.smart and operator)
         if target is not None:
             self.play.setText("Stop" if target.play else "Play")
@@ -384,9 +385,9 @@ class CameraControls(QWidget):
         if self.sender() is not None and self.sender() is not self._ptz:
             return  # of the camera picked before
         if method == "talk.probe":
-            if isinstance(value, dict):
-                self._speaker = str(value.get("speaker") or "unknown")
-                self._show()
+            known = value.get("speaker") if isinstance(value, dict) else None
+            self._speaker = str(known or "unknown")
+            self._show()
             return
         if method == "ptz.capabilities":
             self._asking = False
