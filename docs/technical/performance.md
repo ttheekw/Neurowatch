@@ -2,17 +2,39 @@
 
 # Performance and reliability
 
-Measured runs on real machines: 64 cameras recorded and viewed live at the same time on one machine with two monitors, continuous recording on a Raspberry Pi 3 and a Windows PC with an Intel Core i7-8750H, and a night of recording checked camera by camera. Results are for these machines and cameras; other setups differ.
+Measured runs on real machines: 64 cameras recorded and shown live on one 8×8 video wall on 31 December 2026, in three decoding modes. Earlier runs: 64 cameras recorded and viewed live at the same time on one machine with two monitors, continuous recording on a Raspberry Pi 3 and a Windows PC with an Intel Core i7-8750H, and a night of recording checked camera by camera. Results are for these machines and cameras; other setups differ.
+
+<a id="benchmark-2026-12-31"></a>
+## 64 cameras recording and live, 31 December 2026
+
+On 31 December 2026, NeuroWatch recorded 64 cameras and showed all 64 live on one 8×8 video wall, on Windows 11 with an Intel Core i7-8750H (6 cores, 12 threads), 16 GB RAM and an NVIDIA GTX 1060 6 GB. The cameras were 32 H.264 and 32 H.265. Each was recorded at 1920×1080, 15 fps and shown live at 640×360, 15 fps.
+
+*All 64 cameras recording and shown live, in three decoding modes*
+
+| Measurement | CPU only | Direct3D 12 | NVIDIA NVDEC |
+|---|---|---|---|
+| Decoded by CPU / graphics card | 64 / 0 | 0 / 64 | 8 / 56 |
+| CPU: recording + decoding | 34.9% | 21.5% | 22.0% |
+| CPU: drawing the video wall | 12.5% | 12.3% | 12.1% |
+| CPU: NeuroWatch in total | 47.4% | 33.8% | 34.0% |
+| CPU: whole system, everything running | 60% | 46% | 53% |
+| Memory: recorder | 0.96 GB | 2.19 GB | 4.11 GB |
+| Memory: video wall window | 0.62 GB | 0.55 GB | 0.56 GB |
+| Memory: NeuroWatch in total | 1.6 GB | 2.7 GB | 4.7 GB |
+| Graphics card: video decoder load | 0% | 24% | 22% |
+| Graphics card: memory used | Not measured | 1.1 GB | 4.3 GB |
+
+CPU figures are shares of the whole machine: 100% CPU means the whole machine. Results apply to this machine and setup. How it was measured, and questions it answers: [64-camera benchmark](https://neurowatch.app/benchmarks/64-cameras).
+
+The runs below are earlier tests, each with its own date, machine and setup.
 
 <a id="in-short"></a>
-## In short
+## Earlier runs in short
 
 - **One machine recorded 64 cameras and showed them live at the same time** across **two monitors**, up to all 64 on screen at once: recording took about **1.5 processor cores** and wrote **66 GB an hour**, and the graphics chip, not the processor, was the first limit.
 - **A Raspberry Pi 3 recorded six 1080p cameras** for 21 hours on about **37% of one core** (9% of the Pi) and **under 75 MB of memory**, with no restart.
 - **A Windows PC with an Intel Core i7-8750H (6 cores, 12 threads) and 16 GB recorded five 1080p cameras** for 13 hours on about **half of one core** (4% of the whole machine) and **under 90 MB of memory**, with no restart.
 - **Overnight on 0.2.3, every camera that stayed online was recorded 100% of the time.**
-
-> **Note: The 64-camera benchmark of 31 December 2026.** 64 cameras recording and shown live on one 8×8 video wall, in three decoding modes, with CPU, memory and graphics card use: [64-camera benchmark](https://neurowatch.app/benchmarks/64-cameras). The runs below are earlier tests.
 
 > **Why runs, not a camera count.** The load depends on your cameras, their codecs and bit rates, your graphics hardware and how many cameras are on screen, so one figure for "how many cameras" would mislead. A named machine, a date and a version let you compare a run with your own setup. Diagnostics shows the real numbers for your own recorder.
 
