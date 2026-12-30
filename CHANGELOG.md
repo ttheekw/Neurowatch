@@ -10,6 +10,9 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 - **A plugin can run only at chosen times.** Motion 0.5.0 and Detect 0.4.0 have **When
   it runs** in each camera's plugin settings: a week you paint, like the recording
   schedule. Outside those times the camera shows "Paused until 22:00".
+- **Detect 0.4.0 follows moving objects by their speed**, so a car seen every few
+  seconds by a large model is one object and gets its event. **One sighting is enough
+  at** (off by default) accepts a single very sure sighting of a car seen only once.
 - **A plugin with a large model says how slow it is**: "1 picture every 4 seconds"
   instead of "0 pictures a second".
 - **A warning when a plugin can't keep up**: set the fewest pictures a second a
