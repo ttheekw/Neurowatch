@@ -5,7 +5,8 @@ has steps that send the Windows program files and installer to
 [SignPath](https://signpath.io) for Authenticode signing. They do nothing until
 SignPath is set up as described below and the repository variable
 `SIGNPATH_ENABLED` is `true`. Until then the Windows packages are built, tested
-and published as before, without a signature.
+and published as before, without a signature. Even then, only the build of a
+release tag sends signing requests; manual runs never do.
 
 ## When a run signs
 
@@ -14,11 +15,22 @@ of these hold:
 
 - the repository variable `SIGNPATH_ENABLED` is `true`;
 - the run is in `ttheekw/Neurowatch` (forks never sign);
-- the run is not for a pull request.
+- the run is not for a pull request;
+- the run was started by the push of a tag or by a published release
+  (`push` or `release`), never by hand (`workflow_dispatch`), not even on a tag;
+- the run is for that release tag itself: the `version` job's `release-build`
+  output is `true` only when the ref is `refs/tags/<tag>` and the tag is
+  `vMAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH-rc.N` (any other tag stops the
+  whole run in that job);
+- CI passed on the tagged commit: the `ci-passed` job succeeded and its
+  `passed` output, written only after `scripts/release_ci_gate.py` accepted the
+  commit's CI run, is `true`. When CI failed, was cancelled or has no run, the
+  job fails and nothing is built.
 
 Every signing step has `if: env.SIGNPATH_SIGN == 'true'`. When it is `false` the
 steps are skipped and no SignPath secret or variable is read, so a missing
-secret cannot fail the run. A signing run gets a job time limit of 360 minutes
+secret cannot fail the run: the packages are built, tested and uploaded unsigned,
+exactly as with signing off. A signing run gets a job time limit of 360 minutes
 instead of 90, to leave time for approvals.
 
 ## What a signing run does
@@ -53,7 +65,9 @@ file itself (the files in it are).
 
 Each request waits up to 2 hours for SignPath. If the signing policy requires
 approval, an approver approves each request in SignPath while the job waits:
-two approvals per release (there is one official build).
+two approvals per release build (there is one official build), first the
+program files, then the installer. Approve only requests from this
+repository's release workflow for a release tag; deny anything else.
 
 SignPath reads the files from a workflow artifact of the run. In this public
 repository such an artifact is public for the day it is kept; the files are the
@@ -130,13 +144,19 @@ programs' behaviour are unchanged.
   (`AppPublisher`) and the description is `NeuroWatch Setup`. Its numeric
   versions are `0.0.0.0`, and it has no copyright line.
 
-## Testing with a manual run
+## Manual runs and the first signed build
 
-In **Actions > Release > Run workflow**, choose the branch and enter a test
-version such as `v0.2.5-rc.1`. A manual run publishes nothing. Approve both
-requests in SignPath when they appear. The log of the signing steps lists each
-file with `Valid` and the certificate subject, and the
-`release-windows-x86_64` artifact holds the signed zip and installer.
+A manual run (**Actions > Release > Run workflow**, on a branch or a tag) never
+signs, even with `SIGNPATH_ENABLED` set to `true`: it sends nothing to SignPath,
+skips the SignPath settings check, and builds and tests the usual unsigned zip
+and installer as the `release-windows-x86_64` artifact. It publishes nothing.
+
+The first signed build is therefore a release candidate: push a
+`vMAJOR.MINOR.PATCH-rc.N` tag as in [Publish a version](releasing.md#publish-a-version).
+Once CI has passed on its commit, approve both requests in SignPath when they
+appear. The log of the signing steps lists each file with `Valid` and the
+certificate subject, and the candidate's prerelease carries the signed zip and
+installer.
 
 ## Turning it off
 

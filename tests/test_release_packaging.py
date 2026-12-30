@@ -1691,8 +1691,14 @@ def test_the_version_job_tells_a_release_candidate_from_a_stable_release(
         assert result.returncode != 0 and "rc.N" in result.stdout
         return
     assert result.returncode == 0, result.stdout + result.stderr
-    assert output.read_text().splitlines() == [f"tag={tag}", f"prerelease={prerelease}"]
+    # Not the tag's own build (no event here): never a release build.
+    assert output.read_text().splitlines() == [
+        f"tag={tag}",
+        f"prerelease={prerelease}",
+        "release-build=false",
+    ]
     assert "prerelease: ${{ steps.version.outputs.prerelease }}" in job
+    assert "release-build: ${{ steps.version.outputs.release-build }}" in job
 
 
 @pytest.mark.parametrize("prerelease", [True, False])
