@@ -1,3 +1,3 @@
 """Neurowatch NVR — Python/PySide6 frontend."""
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
