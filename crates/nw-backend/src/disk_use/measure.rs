@@ -182,6 +182,17 @@ impl Walk {
     }
 }
 
+/// The size of the file at `path`. Windows lists a file that is open (a
+/// database, a log) with the size it had when it was opened: it is asked for
+/// itself there. Not pictures: they are many, and never written to again.
+fn size_of(path: &Path, listed: &std::fs::Metadata, kind: Item) -> u64 {
+    if cfg!(windows) && kind != Item::Pictures {
+        std::fs::metadata(path).map_or(listed.len(), |meta| meta.len())
+    } else {
+        listed.len()
+    }
+}
+
 /// Which kind a file of the data or state folder is, by its place there.
 fn kind_of(relative: &Path) -> Item {
     let mut parts = relative.components();
@@ -381,7 +392,10 @@ pub fn measure(source: &Source) -> Measured {
         walk.folder(root, 0, &skip, &mut |path, meta| {
             let relative = path.strip_prefix(root).unwrap_or(path);
             let kind = if *own { kind_of(relative) } else { Item::Other };
-            sizes.entry(kind).or_default().add(meta.len(), 1);
+            sizes
+                .entry(kind)
+                .or_default()
+                .add(size_of(path, meta, kind), 1);
             if kind == Item::Pictures {
                 let folder = relative
                     .parent()

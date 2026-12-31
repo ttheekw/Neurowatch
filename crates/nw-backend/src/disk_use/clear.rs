@@ -2,7 +2,7 @@
 //! while it holds a database, with a pause after it.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -20,6 +20,9 @@ const DRAWINGS_A_STEP: usize = 1000;
 /// Between two steps: longer than a step, so recording and playback come
 /// first.
 const PAUSE: Duration = Duration::from_millis(25);
+/// Before a picture that could not be deleted is tried once more: on Windows
+/// a virus scanner or the search index can have it open for a moment.
+const SECOND_TRY: Duration = Duration::from_secs(1);
 
 /// Remove what is older than `months` of `items`, and say how it went.
 pub(super) fn run(job: &DiskUse, source: &Source, items: &[Item], months: u32) {
@@ -133,6 +136,27 @@ fn change(db: &Mutex<Connection>, rows: &[Row], whole: bool) -> rusqlite::Result
 
 /// Remove events with their pictures (`whole`), or only the pictures.
 fn events(job: &DiskUse, source: &Source, cutoff: i64, whole: bool) -> Result<(), String> {
+    let mut left = Vec::new();
+    let result = events_and_pictures(job, source, cutoff, whole, &mut left);
+    // Their events are gone already: nothing would find them later.
+    if !left.is_empty() {
+        std::thread::sleep(SECOND_TRY);
+    }
+    for path in left {
+        let (bytes, failed) = remove_file(&path).map_or((0, 1), |bytes| (bytes, 0));
+        job.progress(Amount { bytes, count: 0 }, failed);
+    }
+    result
+}
+
+/// The steps of [`events`]; pictures that could not be deleted go to `left`.
+fn events_and_pictures(
+    job: &DiskUse,
+    source: &Source,
+    cutoff: i64,
+    whole: bool,
+    left: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     let root = source.places.data.join("events");
     let reader = Reader::of(&source.db);
     let mut after = (i64::MIN, i64::MIN);
@@ -146,7 +170,6 @@ fn events(job: &DiskUse, source: &Source, cutoff: i64, whole: bool) -> Result<()
         after = (last.ts, last.id);
         let changed = change(&source.db, &rows, whole).map_err(|error| error.to_string())?;
         let mut amount = Amount::default();
-        let mut failed = 0;
         for row in rows.iter().filter(|row| changed.contains(&row.id)) {
             if whole {
                 amount.count += 1;
@@ -162,10 +185,10 @@ fn events(job: &DiskUse, source: &Source, cutoff: i64, whole: bool) -> Result<()
             amount.count += 1;
             match remove_file(&path) {
                 Ok(bytes) => amount.bytes += bytes,
-                Err(_) => failed += 1,
+                Err(_) => left.push(path),
             }
         }
-        job.progress(amount, failed);
+        job.progress(amount, 0);
         std::thread::sleep(PAUSE);
     }
     Ok(())

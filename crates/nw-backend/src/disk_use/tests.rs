@@ -579,3 +579,64 @@ fn recordings_and_the_audit_log_are_nothing_to_clear() {
     clear::run(&disk, &recorder.source, &[Item::Recordings, Item::Other], 0);
     assert!(recording.exists());
 }
+
+#[test]
+fn a_file_still_open_counts_with_what_it_holds_now() {
+    let recorder = Recorder::new();
+    let logs = recorder.source.places.state.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let mut log = std::fs::File::create(logs.join("service.log")).unwrap();
+    std::io::Write::write_all(&mut log, &[b'x'; 50_000]).unwrap();
+    let measured = measure(&recorder.source);
+    let total = |item| measured.usage(item).unwrap().total.unwrap().bytes;
+    assert_eq!(total(Item::Logs), 50_000);
+    // The recorder's database is always open.
+    let in_database = total(Item::Index) + total(Item::Events) + total(Item::Audit);
+    let database = std::fs::metadata(recorder.data("neurowatch.db"))
+        .unwrap()
+        .len();
+    assert!(in_database >= database, "{in_database} of {database}");
+    drop(log);
+}
+
+#[test]
+fn a_picture_another_program_has_open_is_tried_again() {
+    let recorder = Recorder::new();
+    let busy = recorder.event(1, 40, false, false);
+    let stuck = recorder.event(2, 40, false, false);
+    // A program that shares neither reading nor deleting. Elsewhere an open
+    // file can be deleted: a folder in its place cannot.
+    let hold = |path: &Path| -> Option<std::fs::File> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut alone = std::fs::File::options();
+            Some(alone.read(true).share_mode(0).open(path).unwrap())
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::remove_file(path).unwrap();
+            std::fs::create_dir(path).unwrap();
+            None
+        }
+    };
+    let holding = hold(&busy);
+    let stuck_holding = hold(&stuck);
+    let job = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !recorder.event_ids().is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(holding);
+            #[cfg(not(windows))]
+            {
+                std::fs::remove_dir(&busy).unwrap();
+                std::fs::write(&busy, vec![0; 1000]).unwrap();
+            }
+        });
+        recorder.clear(&[Item::Events], 1)
+    });
+    assert_eq!((job.done, job.freed, job.failed), (4, 1000, 1));
+    assert!(!busy.exists() && stuck.exists());
+    drop(stuck_holding);
+}
