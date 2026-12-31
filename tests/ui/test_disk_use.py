@@ -276,7 +276,7 @@ def test_other_words() -> None:
     assert ClearJob(done=0).summary == "Done. There was nothing to delete."
     assert ClearJob(done=1, failed=1).summary == "Done. 1 item deleted. 1 could not be deleted."
     room = DiskItem("drawings", size=5 * MB, reusable=3 * MB)
-    assert room.hint.endswith("3.0 MB of it is free for new data")
+    assert room.hint.endswith("3.0 MB of it is empty space")
 
 
 def test_a_delete_during_another_request_counts_and_tells_of_itself_only(
@@ -302,3 +302,30 @@ def test_a_delete_during_another_request_counts_and_tells_of_itself_only(
     held.set()
     qtbot.waitUntil(lambda: bool(told))
     assert told == ["Done. 7 items deleted."]
+
+
+def test_empty_space_in_a_file_is_called_that(qtbot, recorder, monkeypatch) -> None:
+    asked = _confirm(monkeypatch, agree=True)
+    size = 441 * MB
+    drawings = {
+        "key": "drawings",
+        "bytes": size,
+        "reusable_bytes": size,
+        "clearable": True,
+        "older": [[size, 0], [size, 0]],
+    }
+    recorder.answer = answer(items=[drawings])
+    panel = DiskUsePanel(rpc=recorder)
+    qtbot.addWidget(panel)
+    panel.show()
+    qtbot.waitUntil(lambda: bool(panel._rows) and panel._worker is None)
+    assert panel.summary_label.text() == (
+        "Frees about 441.0 MB of empty space. Nothing is that old, so nothing is deleted."
+    )
+    recorder.answer = answer(items=[], job={"running": False, "done": 0, "freed_bytes": size})
+    panel.delete_button.click()
+    assert "Plugin drawings: about 441.0 MB of empty space" in asked[0][0]
+    qtbot.waitUntil(lambda: not panel.result_label.isHidden())
+    assert panel.result_label.text() == (
+        "Done. 441.0 MB of empty space freed; nothing was deleted."
+    )

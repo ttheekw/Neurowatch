@@ -71,7 +71,7 @@ class DiskItem:
         hint = HINTS.get(self.key, "")
         # Small gaps in a database are nothing to tell anyone.
         if self.reusable >= 1024 * 1024:
-            room = f"{format_size(self.reusable)} of it is free for new data"
+            room = f"{format_size(self.reusable)} of it is empty space"
             hint = f"{hint} · {room}" if hint else room
         return hint
 
@@ -105,6 +105,8 @@ class ClearJob:
         start = "Stopped." if self.cancelled else "Done."
         if not self.done and not self.freed:
             return f"{start} There was nothing to delete."
+        if not self.done and not self.failed:
+            return f"{start} {format_size(self.freed)} of empty space freed; nothing was deleted."
         text = f"{start} {self.done:,} {'item' if self.done == 1 else 'items'} deleted"
         if self.freed:
             text += f", {format_size(self.freed)} freed"
@@ -188,6 +190,20 @@ class DiskUse:
             if item.clearable and item.key in wanted and (size or count):
                 found.append((item, size, count))
         return found
+
+
+def frees_text(found: list[tuple[DiskItem, int, int]]) -> str:
+    """What :meth:`DiskUse.chosen` frees. A file can hold empty space only."""
+    size = format_size(sum(size for _, size, _ in found))
+    if any(count for _, _, count in found):
+        return f"Frees about {size}."
+    return f"Frees about {size} of empty space. Nothing is that old, so nothing is deleted."
+
+
+def part_text(item: DiskItem, size: int, count: int) -> str:
+    """One line of what goes, for the question before it does."""
+    line = f"{item.name}: about {format_size(size)}"
+    return line if count else f"{line} of empty space"
 
 
 def age_text(months: int) -> str:

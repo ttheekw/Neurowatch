@@ -37,7 +37,9 @@ from neurowatch.models.disk_use import (
     DiskItem,
     DiskUse,
     age_text,
+    frees_text,
     measured_text,
+    part_text,
 )
 from neurowatch.theme import set_button_variant, set_label_role, set_status_tone
 from neurowatch.utils import recorder_time
@@ -274,7 +276,7 @@ class DiskUsePanel(QWidget):
         elif not found:
             text = "There is nothing that old."
         else:
-            text = f"Frees about {format_size(sum(size for _, size, _ in found))}."
+            text = frees_text(found)
         self.summary_label.setText(text)
         self.delete_button.setEnabled(bool(found) and not running)
         self.delete_button.setVisible(not running)
@@ -332,7 +334,7 @@ class DiskUsePanel(QWidget):
         if months is None or not items:
             return
         found = self._use.chosen(items, months)
-        lines = "\n".join(f"•  {item.name}: about {format_size(size)}" for item, size, _ in found)
+        lines = "\n".join(f"•  {part_text(*part)}" for part in found)
         what = "everything" if months == EVERYTHING else f"what is older than {age_text(months)}"
         if not confirm_action(
             self,
