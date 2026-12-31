@@ -18,6 +18,10 @@
       "purpose": "Introduce this part of NeuroWatch and link its pages: Analytics plugins, Events and integrations."
     },
     {
+      "title": "Security",
+      "purpose": "Introduce this part of NeuroWatch and link its pages: Browser and recorder security."
+    },
+    {
       "title": "Engineering",
       "purpose": "Introduce this part of NeuroWatch and link its pages: Performance and reliability, Engineering in Rust."
     },
@@ -65,6 +69,11 @@
       "title": "Events and integrations",
       "purpose": "How NeuroWatch handles events: an EventHub that never waits on the database, ONVIF push and pull, plugin events, pictures, alerts and MQTT. Follow docs/technical/events.md (from https://neurowatch.app/docs/events) and the code it names.",
       "parent": "Analytics and events"
+    },
+    {
+      "title": "Browser and recorder security",
+      "purpose": "Why NeuroWatch Cloud can't control your recorder: the key stays in your browser, the recorder approves it, and requests are encrypted between the two. Follow docs/technical/security.md (from https://neurowatch.app/docs/security) and the code it names.",
+      "parent": "Security"
     },
     {
       "title": "Performance and reliability",

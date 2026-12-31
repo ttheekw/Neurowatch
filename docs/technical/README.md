@@ -22,6 +22,10 @@ Technical documentation for engineers: which process does what, how video moves 
 - [Analytics plugins](plugins.md): How NeuroWatch analytics plugins work: separate processes over sockets, TLS or QUIC, signed keys, compressed or shared pictures, drawings tied to pictures.
 - [Events and integrations](events.md): How NeuroWatch handles events: an EventHub that never waits on the database, ONVIF push and pull, plugin events, pictures, alerts and MQTT.
 
+## Security
+
+- [Browser and recorder security](security.md): Why NeuroWatch Cloud can't control your recorder: the key stays in your browser, the recorder approves it, and requests are encrypted between the two.
+
 ## Engineering
 
 - [Performance and reliability](performance.md): 64 cameras recorded and viewed live at the same time on one machine with two monitors, and a day of recording on a Raspberry Pi 3 and an Intel Core i7-8750H PC.

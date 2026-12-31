@@ -114,4 +114,4 @@ With **Encrypted connection (TLS)** the broker's certificate is checked against 
 
 ---
 
-Previous: [Analytics plugins](plugins.md) · Next: [Performance and reliability](performance.md) · [All pages](README.md)
+Previous: [Analytics plugins](plugins.md) · Next: [Browser and recorder security](security.md) · [All pages](README.md)
