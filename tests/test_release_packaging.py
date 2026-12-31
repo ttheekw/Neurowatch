@@ -1095,6 +1095,163 @@ def test_windows_exe_and_installer_carry_the_app_logo() -> None:
     assert 'WINDOWS_APP_ID = "NeuroWatch.NeuroWatch"' in main
 
 
+def _windows_version_info():
+    spec = importlib.util.spec_from_file_location(
+        "windows_version_info", ROOT / "scripts/windows_version_info.py"
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# PyInstaller 6.16's version file classes and their constructor parameters:
+# `pyinstaller --version-file` evaluates the file with these names.
+_PYINSTALLER_VERSION_CLASSES = {
+    "VSVersionInfo": ("ffi", "kids"),
+    "FixedFileInfo": (
+        "filevers",
+        "prodvers",
+        "mask",
+        "flags",
+        "OS",
+        "fileType",
+        "subtype",
+        "date",
+    ),
+    "StringFileInfo": ("kids",),
+    "StringTable": ("name", "kids"),
+    "StringStruct": ("name", "val"),
+    "VarFileInfo": ("kids",),
+    "VarStruct": ("name", "kids"),
+}
+
+
+def _evaluate_version_file(text: str) -> dict:
+    """The version file as PyInstaller reads it (eval), each class call as a dict."""
+
+    def record(kind: str, parameters: tuple[str, ...]):
+        def make(*args, **kwargs):
+            assert len(args) <= len(parameters), (kind, args)
+            values = dict(zip(parameters, args, strict=False))
+            assert not set(kwargs) - set(parameters), (kind, kwargs)
+            assert not set(values) & set(kwargs), (kind, values, kwargs)
+            return {"class": kind, **values, **kwargs}
+
+        return make
+
+    names = {
+        kind: record(kind, parameters) for kind, parameters in _PYINSTALLER_VERSION_CLASSES.items()
+    }
+    info = eval(text, {"__builtins__": {}}, names)
+    assert info["class"] == "VSVersionInfo"
+    return info
+
+
+def test_windows_ui_version_file_is_what_pyinstaller_reads() -> None:
+    module = _windows_version_info()
+    info = _evaluate_version_file(module.version_file("0.3.0-rc.1"))
+    ffi = info["ffi"]
+    assert ffi["class"] == "FixedFileInfo"
+    assert ffi["filevers"] == ffi["prodvers"] == (0, 3, 0, 0)
+    assert (ffi["OS"], ffi["fileType"]) == (0x40004, 0x1)
+    string_info, var_info = info["kids"]
+    [table] = string_info["kids"]
+    assert table["name"] == "040904B0"
+    strings = {s["name"]: s["val"] for s in table["kids"]}
+    assert strings == {
+        "CompanyName": "NeuroWatch Project",
+        "FileDescription": "NeuroWatch",
+        "FileVersion": "0.3.0-rc.1",
+        "InternalName": "neurowatch-ui",
+        "LegalCopyright": "Copyright 2026 NeuroWatch Project",
+        "OriginalFilename": "neurowatch-ui.exe",
+        "ProductName": "NeuroWatch",
+        "ProductVersion": "0.3.0-rc.1",
+    }
+    [translation] = var_info["kids"]
+    assert (translation["name"], translation["kids"]) == ("Translation", [0x0409, 1200])
+
+
+def test_windows_version_info_takes_the_release_version_or_the_workspace_one(
+    tmp_path: Path,
+) -> None:
+    module = _windows_version_info()
+    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]
+    assert module.workspace_version() == workspace["version"]
+    assert module.text_version(None, "0.3.0") == "0.3.0"
+    assert module.text_version(" ", "0.3.0") == "0.3.0"
+    assert module.text_version("v0.3.0-rc.1", "0.3.0") == "0.3.0-rc.1"
+    assert module.text_version("0.0.0-pr.42", "0.3.0") == "0.0.0-pr.42"
+    assert module.numeric_version("65535.65535.65535") == (65535, 65535, 65535, 0)
+    malformed = ("", "v", "1.2", "1.2.3.4", "1.2.3-", "1.2.3-rc..1", "1.2.3+b", "1.2.3 ")
+    for bad in (*malformed, "\u0661.2.3"):
+        with pytest.raises(ValueError):
+            module.numeric_version(bad)
+    with pytest.raises(ValueError, match="65535"):
+        module.text_version("1.65536.0", "0.3.0")
+
+    output = tmp_path / "version.txt"
+    assert module.main(["--output", str(output)]) == 0
+    strings = str(_evaluate_version_file(output.read_text(encoding="utf-8")))
+    assert f"'val': '{workspace['version']}'" in strings
+    assert module.main(["--version", "v1.2.3-rc.4", "--output", str(output)]) == 0
+    info = _evaluate_version_file(output.read_text(encoding="utf-8"))
+    assert info["ffi"]["prodvers"] == (1, 2, 3, 0)
+    assert "'val': '1.2.3-rc.4'" in str(info)
+
+
+def test_both_windows_programs_carry_the_same_version_information() -> None:
+    module = _windows_version_info()
+    rc = (ROOT / "crates/nw-backend/windows.rc").read_text()
+    backend = dict(re.findall(r'^\s*VALUE "(\w+)", "([^"]*)"$', rc, re.MULTILINE))
+    ui = module.string_values("0.3.0")
+    assert set(backend) | {"FileVersion", "ProductVersion"} == set(ui)
+    for name in ("CompanyName", "LegalCopyright", "ProductName"):
+        assert backend[name] == ui[name], name
+    assert backend["OriginalFilename"] == "nw-backend.exe"
+    assert backend["FileDescription"] == "NeuroWatch background service"
+    # The copyright line of NOTICE, the product name the installer (AppName)
+    # and the SignPath artifact configurations use.
+    assert ui["LegalCopyright"] == (ROOT / "NOTICE").read_text().splitlines()[1]
+    assert "\nAppName=NeuroWatch\n" in (ROOT / "scripts/installer/windows.iss").read_text()
+    for configuration in (ROOT / ".signpath/artifact-configurations").glob("*.xml"):
+        assert 'product-name="NeuroWatch" product-version="${version}"' in (
+            configuration.read_text()
+        )
+    # The same translation block and numeric layout as the PyInstaller file.
+    assert 'BLOCK "040904b0"' in rc and 'VALUE "Translation", 0x409, 1200' in rc
+    assert "FILEOS 0x40004L" in rc and "FILETYPE 0x1L" in rc
+
+
+def test_windows_package_gives_both_programs_the_release_version() -> None:
+    script = WINDOWS_SCRIPT.read_text()
+    # The backend: build.rs reads NW_RELEASE_VERSION (the -Version without its v).
+    assert script.index("$Version = $Version -replace '^v', ''") < script.index(
+        "$env:NW_RELEASE_VERSION = $Version"
+    )
+    assert script.index("$env:NW_RELEASE_VERSION = $Version") < script.index(
+        "Invoke-Native 'cargo' $CargoArgs"
+    )
+    # The UI: a PyInstaller version file for the same version.
+    generate = (
+        "Invoke-Native $Python @((Join-Path $Root 'scripts/windows_version_info.py'), "
+        "'--version', $Version, '--output', $UiVersionFile)"
+    )
+    assert generate in script
+    pyinstaller = script.index("Invoke-Native (Join-Path $Venv 'Scripts/pyinstaller.exe')")
+    assert script.index(generate) < pyinstaller
+    assert script.index("'--version-file', $UiVersionFile,") > pyinstaller
+    # Checked on the bundle's copies before the zip and installer are made.
+    check = script[script.index("$VersionedPrograms = ") : script.index("[3/6]")]
+    assert "@('app/neurowatch-ui/neurowatch-ui.exe')" in check
+    backend = "{ $VersionedPrograms += 'bin/nw-backend.exe' }"
+    assert f"if ($BackendPackage -eq 'nw-backend') {backend}" in check
+    assert "$Info.ProductName -cne 'NeuroWatch'" in check
+    assert "$Info.ProductVersion -cne $Version" in check
+    assert "throw" in check
+
+
 def test_windows_icon_has_classic_dibs_and_a_256_pixel_png() -> None:
     data = (ROOT / "ui/neurowatch/resources/icons/neurowatch.ico").read_bytes()
     reserved, kind, count = struct.unpack_from("<HHH", data)
@@ -1516,8 +1673,14 @@ def test_the_version_job_tells_a_release_candidate_from_a_stable_release(
         assert result.returncode != 0 and "rc.N" in result.stdout
         return
     assert result.returncode == 0, result.stdout + result.stderr
-    assert output.read_text().splitlines() == [f"tag={tag}", f"prerelease={prerelease}"]
+    # Not the tag's own build (no event here): never a release build.
+    assert output.read_text().splitlines() == [
+        f"tag={tag}",
+        f"prerelease={prerelease}",
+        "release-build=false",
+    ]
     assert "prerelease: ${{ steps.version.outputs.prerelease }}" in job
+    assert "release-build: ${{ steps.version.outputs.release-build }}" in job
 
 
 @pytest.mark.parametrize("prerelease", [True, False])

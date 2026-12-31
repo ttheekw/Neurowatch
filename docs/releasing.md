@@ -38,8 +38,9 @@ cosign verify-blob --bundle SHA256SUMS.sigstore.json \
 The first command proves the downloaded file is the one listed; the second proves
 the list was produced by this repository's release workflow for a `v*` tag. Use the
 exact tag (`...@refs/tags/v1.2.3`) in the identity to pin one release. Every
-package and the checksum list are covered. Windows Authenticode signing needs a purchased code-signing
-certificate and is not done: the installer shows an "unknown publisher" warning.
+package and the checksum list are covered. The Windows files are not Authenticode-signed: the
+release workflow's signing steps are prepared but off ([Windows code signing](code-signing.md)),
+so the installer shows an "unknown publisher" warning.
 
 The packages are workflow artifacts and GitHub Release assets. Each is also
 published under a version-free name (for example
@@ -62,8 +63,8 @@ pushed together with its commit waits there while CI runs (up to 100 minutes).
 It fails when CI failed or was cancelled, and when the commit has no CI run at
 all after 10 minutes (CI runs on pushes to `main` and `develop`: push the commit
 there first). After a failure, fix the commit and tag a new one, or re-run the
-failed CI jobs and then the release. Manual runs (below) publish nothing and are
-not gated.
+failed CI jobs and then the release. Manual runs (below) publish nothing, are
+never code-signed and are not gated.
 
 ## Stores
 
@@ -90,7 +91,8 @@ Commit that, then follow each README's submitting steps.
 Commit and push the packaging changes. In **Actions → Release → Run workflow**,
 select the branch and enter a version such as `v0.1.0-rc.1`. A manual run uploads
 the packages as workflow artifacts; it never creates or modifies a GitHub
-Release.
+Release, and its Windows files are never Authenticode-signed, even with signing
+turned on.
 
 ## Official builds and NeuroWatch Cloud
 
@@ -244,10 +246,13 @@ GStreamer release. Review upstream security updates as part of release maintenan
 
 ## Signing and local builders
 
-The Windows installer is unsigned until an Authenticode signing identity and
-CI signing step are configured. Production Windows distribution should sign
-the application and installer before generating checksums. No signing secret
-is included in this repository. SHA-256 checksums detect file changes; they do
+The Windows installer and programs are unsigned until Authenticode signing is
+set up and turned on ([Windows code signing](code-signing.md)); the workflow's
+signing steps are off until then. Once on, only the build of a release tag
+(`vMAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH-rc.N`, pushed or published) whose
+commit passed CI is signed; manual runs, forks and pull requests are not.
+Production Windows distribution should sign the application and installer
+before generating checksums. No signing secret is included in this repository. SHA-256 checksums detect file changes; they do
 not replace a publisher signature.
 
 For local Linux builds, install the build prerequisites listed in the workflow,

@@ -1,6 +1,7 @@
 name: Release
 
-# Tags publish after all package checks pass. Manual runs only build artifacts.
+# Tags publish after all package checks pass. Manual runs only build unsigned
+# artifacts.
 on:
   push:
     tags:
@@ -27,6 +28,7 @@ jobs:
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       prerelease: ${{ steps.version.outputs.prerelease }}
+      release-build: ${{ steps.version.outputs.release-build }}
     steps:
       # vX.Y.Z is a stable release; vX.Y.Z-rc.N a release candidate, published
       # as a GitHub prerelease: never Latest, never the downloads page's latest
@@ -46,8 +48,17 @@ jobs:
             echo "Expected vMAJOR.MINOR.PATCH (stable) or vMAJOR.MINOR.PATCH-rc.N (release candidate), not $tag"
             exit 1
           fi
+          # A release build is the tag's own build: the push of the tag or its
+          # published release, for that very tag. Only a release build may be
+          # code-signed; a manual run never is, on a branch or on a tag.
+          release_build=false
+          if [[ ( "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == release ) &&
+                -z "$INPUT_VERSION" && "$GITHUB_REF" == "refs/tags/$tag" ]]; then
+            release_build=true
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "release-build=$release_build" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # Every release's notes are its CHANGELOG.md section: fail here, before
       # an hour of builds, when the version has none.
@@ -63,7 +74,8 @@ jobs:
   # Nothing is built for a tag whose commit did not pass CI (ci.yml, every
   # job): changes go to main directly, so this is where a broken commit is
   # stopped. A tag pushed with its commit waits here while CI runs. Manual
-  # runs publish nothing and are not gated.
+  # runs publish nothing, sign nothing and are not gated. `passed` is 'true'
+  # only when the check ran and CI passed; signing requires it.
   ci-passed:
     name: CI passed on this commit
     runs-on: ubuntu-24.04
@@ -71,13 +83,18 @@ jobs:
     permissions:
       actions: read
       contents: read
+    outputs:
+      passed: ${{ steps.ci.outputs.passed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Wait for CI on this commit and require it passed
+        id: ci
         if: github.event_name != 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/release_ci_gate.py --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --workflow ci.yml
+        run: |
+          python3 scripts/release_ci_gate.py --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --workflow ci.yml
+          echo "passed=true" >> "$GITHUB_OUTPUT"
 
   # One official build of every package, published on GitHub Releases. The
   # camera limit comes from the license at run time (docs/licensing.md).
@@ -148,12 +165,30 @@ jobs:
     needs: [version, ci-passed]
     # Signing waits for up to two SignPath approvals, so a signing run may take
     # longer. The condition is SIGNPATH_SIGN's below (env is not available here).
-    timeout-minutes: ${{ (vars.SIGNPATH_ENABLED == 'true' && github.repository == 'ttheekw/Neurowatch' && !startsWith(github.event_name, 'pull_request')) && 360 || 90 }}
+    timeout-minutes: >-
+      ${{ (vars.SIGNPATH_ENABLED == 'true' &&
+      github.repository == 'ttheekw/Neurowatch' &&
+      !startsWith(github.event_name, 'pull_request') &&
+      (github.event_name == 'push' || github.event_name == 'release') &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.version.outputs.release-build == 'true' &&
+      needs.ci-passed.result == 'success' && needs.ci-passed.outputs.passed == 'true') && 360 || 90 }}
     env:
       # Windows code signing through SignPath (docs/code-signing.md). Off
-      # unless the repository variable SIGNPATH_ENABLED is 'true'; forks never
-      # sign. SignPath reads the files from a workflow artifact.
-      SIGNPATH_SIGN: ${{ vars.SIGNPATH_ENABLED == 'true' && github.repository == 'ttheekw/Neurowatch' && !startsWith(github.event_name, 'pull_request') }}
+      # unless the repository variable SIGNPATH_ENABLED is 'true'. Only the
+      # build of a release tag (vX.Y.Z or vX.Y.Z-rc.N, pushed or published)
+      # in this repository signs, once CI passed on its commit: never a
+      # manual run, a fork or a pull request. Everything else builds the
+      # same packages unsigned. SignPath reads the files from a workflow
+      # artifact.
+      SIGNPATH_SIGN: >-
+        ${{ vars.SIGNPATH_ENABLED == 'true' &&
+        github.repository == 'ttheekw/Neurowatch' &&
+        !startsWith(github.event_name, 'pull_request') &&
+        (github.event_name == 'push' || github.event_name == 'release') &&
+        startsWith(github.ref, 'refs/tags/v') &&
+        needs.version.outputs.release-build == 'true' &&
+        needs.ci-passed.result == 'success' && needs.ci-passed.outputs.passed == 'true' }}
     steps:
       # Before the build, so a signing run without its settings stops early.
       - name: Check the SignPath settings
