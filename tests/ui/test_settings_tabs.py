@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtWidgets import QLabel, QWidget
 
 from neurowatch.dialogs import settings_dialog
@@ -152,7 +154,7 @@ def test_extended_debug_logging_is_a_setting(qtbot, monkeypatch, tmp_path) -> No
         settings_dialog.QDesktopServices, "openUrl", lambda url: opened.append(url.toLocalFile())
     )
     dlg._open_log_folder()
-    assert opened == [str(log_path.parent)]
+    assert [Path(folder) for folder in opened] == [log_path.parent]
 
 
 def test_an_older_recorder_without_a_debug_log_path_shows_no_folder(qtbot, monkeypatch) -> None:
