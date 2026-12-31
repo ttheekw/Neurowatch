@@ -19,7 +19,7 @@
     },
     {
       "title": "Security",
-      "purpose": "Introduce this part of NeuroWatch and link its pages: Browser and recorder security."
+      "purpose": "Introduce this part of NeuroWatch and link its pages: Browser and recorder security, AI assistants (MCP)."
     },
     {
       "title": "Engineering",
@@ -73,6 +73,11 @@
     {
       "title": "Browser and recorder security",
       "purpose": "Why NeuroWatch Cloud can't control your recorder: the key stays in your browser, the recorder approves it, and requests are encrypted between the two. Follow docs/technical/security.md (from https://neurowatch.app/docs/security) and the code it names.",
+      "parent": "Security"
+    },
+    {
+      "title": "AI assistants (MCP)",
+      "purpose": "Connect Claude, ChatGPT or another AI app to NeuroWatch over MCP: what it can do, what it can never do, and how you stay in control. Follow docs/technical/ai-assistants.md (from https://neurowatch.app/docs/ai-assistants) and the code it names.",
       "parent": "Security"
     },
     {

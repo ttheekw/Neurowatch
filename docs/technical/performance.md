@@ -121,4 +121,4 @@ One machine recording 64 cameras around the clock and showing them live on **two
 
 ---
 
-Previous: [Browser and recorder security](security.md) · Next: [Engineering in Rust](rust.md) · [All pages](README.md)
+Previous: [AI assistants (MCP)](ai-assistants.md) · Next: [Engineering in Rust](rust.md) · [All pages](README.md)

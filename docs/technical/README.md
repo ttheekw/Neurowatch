@@ -25,6 +25,7 @@ Technical documentation for engineers: which process does what, how video moves 
 ## Security
 
 - [Browser and recorder security](security.md): Why NeuroWatch Cloud can't control your recorder: the key stays in your browser, the recorder approves it, and requests are encrypted between the two.
+- [AI assistants (MCP)](ai-assistants.md): Connect Claude, ChatGPT or another AI app to NeuroWatch over MCP: what it can do, what it can never do, and how you stay in control.
 
 ## Engineering
 

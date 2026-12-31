@@ -2,7 +2,7 @@
 
 # Browser and recorder security
 
-NeuroWatch Cloud connects your browser to your recorder, but it can't act for you. Your browser holds a private key, and your recorder keeps its own list of the keys it has approved. Without one of those keys, the cloud can't read your settings, change them, move a camera or start a video.
+NeuroWatch Cloud connects your browser to your recorder, but it can't act for you. Your browser holds a private key, and your recorder keeps its own list of the keys it has approved. Without a key your recorder approved, the cloud can't read your settings, change them, move a camera or start a video.
 
 <a id="two-keys"></a>
 ## One key in your browser, one list on your recorder
@@ -90,6 +90,7 @@ Live view, playback and Talk start only when someone with a paired browser or ph
 
 - **While a paired browser is watching, the video isn't encrypted end to end.** It is encrypted on the way, but it passes through our media server, which can read it. The same goes for Talk.
 - **The permission a paired browser gives lasts a while.** When it opens a camera, the recorder allows that one camera for at most 65 minutes, even if the person stops watching earlier. Until that ends, whoever controls the cloud could watch the same camera, or its recordings if playback was opened. During Talk they could replace the sound. Without a request from a paired browser, there is no such permission.
+- **An AI app you connect acts through our server.** AI assistants are off until an owner turns them on. If you connect one, our server holds that app's own key and reads the recorder's answers to pass them on. The key can do only what you allowed on that recorder, for at most 30 days at a time. See [AI assistants](ai-assistants.md).
 - **Exported clips aren't end to end encrypted.** They are stored for 7 days so you can download or share them.
 - **The page itself comes from us.** The encryption runs in the page your browser loads from neurowatch.app. If our website were taken over, it could serve a page that misuses your key while it is open. It still wouldn't get the camera passwords stored on your recorder, because the recorder never sends them back.
 
@@ -105,4 +106,4 @@ If you lose a device, remove it under **Settings → Cloud** on the recorder, or
 
 ---
 
-Previous: [Events and integrations](events.md) · Next: [Performance and reliability](performance.md) · [All pages](README.md)
+Previous: [Events and integrations](events.md) · Next: [AI assistants (MCP)](ai-assistants.md) · [All pages](README.md)
