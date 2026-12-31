@@ -359,9 +359,9 @@ Load figures for your setup are not something a README can give: the load depend
 
 ### How many cameras can a 6-core PC handle? 64 cameras recording and live
 
-**About a third of a 6-core CPU recorded 64 cameras and showed all 64 live.**
+**About a third of a 6-core CPU recorded 64 cameras while all 64 were decoded and shown live.**
 
-On 31 December 2026, NeuroWatch recorded 64 cameras and showed all 64 live on one 8×8 video wall. The PC had an Intel Core i7-8750H (6 cores, 12 threads), 16 GB RAM, an NVIDIA GTX 1060 6 GB and Windows 11. NeuroWatch used 33.8% of the CPU with Direct3D 12, 34.0% with NVIDIA NVDEC and 47.4% with CPU-only decoding. 100% CPU means the whole machine. This 6-core PC with a GTX 1060 handled a 64-camera site while every camera was recording and shown live.
+On 31 December 2026, NeuroWatch recorded 64 cameras and, at the same time, decoded all 64 and showed them live on one 8×8 video wall. The PC had an Intel Core i7-8750H (6 cores, 12 threads), 16 GB RAM, an NVIDIA GTX 1060 6 GB and Windows 11. NeuroWatch used 33.8% of the CPU with Direct3D 12, 34.0% with NVIDIA NVDEC and 47.4% with CPU-only decoding. 100% CPU means the whole machine. This 6-core PC with a GTX 1060 handled 64 simulated camera streams, decoding every one for live view while recording them all.
 
 How it was measured: the same 64-camera setup was run in three decoding modes, with all 64 cameras recording and displayed live at the same time. Resource use was recorded for NeuroWatch recording and decoding, for drawing the video wall, for NeuroWatch memory, and for the whole system. Results apply to this machine and setup.
 
@@ -373,9 +373,9 @@ How it was measured: the same 64-camera setup was run in three decoding modes, w
 | Memory | 16 GB RAM |
 | Graphics card | NVIDIA GTX 1060 6 GB |
 | System | Windows 11 |
-| Cameras | 64: 32 H.264 cameras and 32 H.265 cameras |
+| Cameras | 64 simulated cameras: 32 H.264 cameras and 32 H.265 cameras |
 | Recording | each camera recorded at 1920×1080, 15 fps |
-| Live view | each camera shown live at 640×360, 15 fps, all 64 together on one 8×8 video wall |
+| Live view | each camera decoded and shown live at 640×360, 15 fps, all 64 together on one 8×8 video wall |
 
 CPU percentages are shares of the whole machine. 100% CPU means the whole machine.
 

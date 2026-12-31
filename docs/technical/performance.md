@@ -7,7 +7,7 @@ Measured runs on real machines: 64 cameras recorded and shown live on one 8×8 v
 <a id="benchmark-2026-12-31"></a>
 ## 64 cameras recording and live, 31 December 2026
 
-On 31 December 2026, NeuroWatch recorded 64 cameras and showed all 64 live on one 8×8 video wall, on Windows 11 with an Intel Core i7-8750H (6 cores, 12 threads), 16 GB RAM and an NVIDIA GTX 1060 6 GB. The cameras were 32 H.264 and 32 H.265. Each was recorded at 1920×1080, 15 fps and shown live at 640×360, 15 fps.
+On 31 December 2026, NeuroWatch recorded 64 cameras and decoded all 64 for live view on one 8×8 video wall at the same time, on Windows 11 with an Intel Core i7-8750H (6 cores, 12 threads), 16 GB RAM and an NVIDIA GTX 1060 6 GB. The cameras were simulated: 32 H.264 and 32 H.265. Each was recorded at 1920×1080, 15 fps and decoded and shown live at 640×360, 15 fps.
 
 *All 64 cameras recording and shown live, in three decoding modes*
 

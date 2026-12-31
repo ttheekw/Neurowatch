@@ -57,7 +57,7 @@ def test_the_benchmark_section_names_the_machine_and_links_the_benchmark() -> No
         "Intel Core i7-8750H (6 cores, 12 threads)",
         "16 GB RAM",
         "NVIDIA GTX 1060 6 GB",
-        "32 H.264 and 32 H.265",
+        "The cameras were simulated: 32 H.264 and 32 H.265",
         "100% CPU means the whole machine",
         BENCHMARK_URL,
     ):
