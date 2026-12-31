@@ -5,7 +5,7 @@ publishes each version's section as its release notes, so every version needs on
 before it is tagged (`scripts/release_notes.py`). Earlier releases are listed on
 the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
-## 0.3.0 (unreleased)
+## 0.3.0 (2026-12-31)
 
 - **See what takes disk space, and clear the old part of it.** **Settings → Disk Space**
   (and the recorder's settings on the web) lists recordings, events, pictures, plugin
