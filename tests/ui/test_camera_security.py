@@ -107,7 +107,40 @@ def test_each_camera_shows_its_status_findings_and_fix_steps(qtbot, online):
     assert all(card.expanded for card in section.cards())
 
 
-def test_new_reports_change_the_cards_in_place_and_build_only_what_is_open(qtbot, online):
+def test_256_cameras_are_a_page_at_a_time_the_worst_first(qtbot, online):
+    reports = {f"cam-{i:03}": _report(f"cam-{i:03}", "ok") for i in range(256)}
+    reports["cam-200"] = _report("cam-200", "critical")
+    section = _section(qtbot, _Recorder(report_all=[reports, reports]))
+    _load(qtbot, section)
+    assert len(section.cards()) == camera_security.PAGE_SIZE == 24
+    assert section.cards()[0].camera_id == "cam-200" and section.cards()[0].expanded
+    assert section.summary().startswith("1 of 256 cameras"), "the summary counts them all"
+    assert section.pager.isVisible()
+    assert section.pager.label.text() == "1–24 of 256 cameras"
+    section.pager.next.click()
+    assert section.pager.label.text() == "25–48 of 256 cameras"
+    assert section.cards()[0].camera_id == "cam-023" and not section.cards()[0].expanded
+    # The same page stays when the reports come again.
+    _load(qtbot, section)
+    assert section.pager.label.text() == "25–48 of 256 cameras"
+
+
+def test_a_page_that_is_gone_shows_the_last_one_and_few_cameras_have_no_pages(qtbot, online):
+    many = {f"cam-{i:03}": _report(f"cam-{i:03}", "ok") for i in range(60)}
+    few = dict(list(many.items())[:6])
+    section = _section(qtbot, _Recorder(report_all=[many, few]))
+    _load(qtbot, section)
+    section.pager.next.click()
+    section.pager.next.click()
+    assert len(section.cards()) == 12 and not section.pager.next.isEnabled()
+    _load(qtbot, section)
+    assert len(section.cards()) == 6 and not section.pager.isVisible()
+
+
+def test_new_reports_change_the_cards_in_place_and_build_only_what_is_open(
+    qtbot, online, monkeypatch
+):
+    monkeypatch.setattr(camera_security, "PAGE_SIZE", 40)  # all of them on one page
     first = {f"cam-{i}": _report(f"cam-{i}", "critical") for i in range(40)}
     second = dict(first, **{"cam-7": _report("cam-7", "ok")})
     second.pop("cam-39")

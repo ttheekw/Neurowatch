@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from neurowatch.models.plugins import chosen_first, needs_scroll, short_list
 from neurowatch.theme import set_button_variant, set_label_role
+from neurowatch.utils.forms import name_box
 
 
 class _FlowBody(QWidget):
@@ -174,7 +175,7 @@ class ChoiceList(QWidget):
             picked = set(self._initial)
             boxes: dict[str, QCheckBox] = {}
             for choice in self._choices:
-                box = QCheckBox(self._labels.get(choice, choice))
+                box = self._box(choice)
                 box.setChecked(choice in picked)
                 box.toggled.connect(self._toggled)
                 boxes[choice] = box
@@ -219,6 +220,13 @@ class ChoiceList(QWidget):
             self._summarise()
         self.changed.emit()
 
+    def _box(self, choice: str) -> QCheckBox:
+        return QCheckBox(self._labels.get(choice, choice))
+
+    def _matches(self, choice: str, needle: str) -> bool:
+        label = self._labels.get(choice, choice)
+        return needle in label.casefold() or needle in choice.casefold()
+
     def _summarise(self) -> None:
         self.summary.setText(f"{len(self.values())} chosen")
 
@@ -228,7 +236,7 @@ class ChoiceList(QWidget):
         shown = 0
         for choice, box in self.boxes.items():
             if needle:
-                visible = needle in box.text().casefold() or needle in choice.casefold()
+                visible = self._matches(choice, needle)
             else:
                 visible = everything or choice in self._shown
             box.setVisible(visible)
@@ -241,6 +249,41 @@ class ChoiceList(QWidget):
         self._scroll.setFixedHeight(
             min(self.LIST_HEIGHT, max(1, rows) * (self.ROW_HEIGHT + 6) + 14)
         )
+
+
+class CameraChoiceList(ChoiceList):
+    """The cameras something applies to, the chosen ones first. More than a few
+    get a search and scroll in their own box, so a window stays as tall with 256
+    cameras as with a dozen. ``boxes`` and ``values`` go by camera id."""
+
+    #: Longer names end in "…"; the tooltip has all of it.
+    NAME_WIDTH = 120
+
+    def __init__(
+        self,
+        cameras: Sequence[tuple[str, str]],
+        chosen: Sequence[str] = (),
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(
+            [camera_id for camera_id, _name in cameras],
+            dict(cameras),
+            chosen,
+            noun="cameras",
+            parent=parent,
+        )
+        if self.scrolls:
+            # Every camera is a likely choice: none waits behind "Show all".
+            self.show_all.setChecked(True)
+            self.show_all.hide()
+            self._fit(len(cameras))
+        self.setContentsMargins(24, 0, 0, 0)
+
+    def _box(self, choice: str) -> QCheckBox:
+        return name_box(self._labels[choice], self.NAME_WIDTH)
+
+    def _matches(self, choice: str, needle: str) -> bool:
+        return needle in self._labels[choice].casefold()  # its id means nothing to people
 
 
 def show_all_button(count: int) -> QPushButton:

@@ -12,6 +12,9 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   drawings, exported clips and logs, largest first. Choose an age, from one month to ten
   years, and delete what is older. Recordings, bookmarks that keep their footage and the
   last 24 hours always stay.
+- **Windows stay usable with many cameras.** Editing a user's cameras no longer pushes
+  **Save** off the screen: the cameras scroll in a list you can search, the chosen ones
+  first. Alert rules use the same list, and **Camera security** shows 24 cameras at a time.
 - **The controls of the tile you click are under the camera list**: move and zoom,
   saved views, sound and Talk; Play and Stop for a SMARTV. With the panels hidden, and in
   extra windows, they appear over the video while you move the mouse. The PTZ window is

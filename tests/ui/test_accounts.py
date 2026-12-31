@@ -130,7 +130,7 @@ def test_user_editor_checks_names_passwords_and_cameras(qtbot):
     dialog.confirm.setText("password-1")
     dialog.some_cameras.setChecked(True)
     assert "camera" in dialog.request()
-    dialog.camera_boxes["cam-2"].setChecked(True)
+    dialog.camera_list.boxes["cam-2"].setChecked(True)
     assert dialog.request() == {"username": "guard", "role": "viewer", "cameras": ["cam-2"],
                                 "password": "password-1"}
     dialog.role.setCurrentIndex(dialog.role.findData("admin"))

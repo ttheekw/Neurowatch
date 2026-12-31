@@ -55,8 +55,8 @@ from neurowatch.theme import (
     set_status_tone,
     style_button_box,
 )
-from neurowatch.utils.forms import name_box
 from neurowatch.utils.threads import Worker
+from neurowatch.widgets.choice_list import CameraChoiceList
 from neurowatch.widgets.window_chrome import install_dialog_chrome
 
 QUIET_CHOICES: tuple[tuple[str, int], ...] = (
@@ -349,19 +349,11 @@ class RuleDialog(QDialog):
         group.addButton(self._some_cameras)
         layout.addWidget(self._all_cameras)
         layout.addWidget(self._some_cameras)
-        self._cameras: dict[str, QCheckBox] = {}
-        camera_grid = QGridLayout()
-        camera_grid.setContentsMargins(24, 0, 0, 0)
-        for index, (camera_id, name) in enumerate(cameras):
-            box = name_box(name, 120)
-            box.setChecked(camera_id in rule.cameras)
-            self._cameras[camera_id] = box
-            camera_grid.addWidget(box, index // 3, index % 3)
-        layout.addLayout(camera_grid)
+        self._cameras = CameraChoiceList(cameras, rule.cameras)
+        layout.addWidget(self._cameras)
         (self._some_cameras if rule.cameras else self._all_cameras).setChecked(True)
         self._some_cameras.toggled.connect(self._sync_cameras)
-        for box in self._cameras.values():
-            box.toggled.connect(lambda _on: self._refresh_choices())
+        self._cameras.changed.connect(self._refresh_choices)
         self._sync_cameras()
         self._refresh_choices()
 
@@ -441,8 +433,7 @@ class RuleDialog(QDialog):
         return label
 
     def _sync_cameras(self) -> None:
-        for box in self._cameras.values():
-            box.setEnabled(self._some_cameras.isChecked())
+        self._cameras.setEnabled(self._some_cameras.isChecked())
         if hasattr(self, "_choice_groups"):
             self._refresh_choices()
 
@@ -500,7 +491,7 @@ class RuleDialog(QDialog):
     def _chosen_cameras(self) -> list[str]:
         if not self._some_cameras.isChecked():
             return []
-        return [cid for cid, box in self._cameras.items() if box.isChecked()]
+        return self._cameras.values()
 
     def _refresh_choices(self) -> None:
         """Offer what the chosen cameras can raise; a choice they cannot stays,
@@ -565,11 +556,7 @@ class RuleDialog(QDialog):
         rule.enabled = self._enabled.isChecked()
         rule.kinds = [kind for kind, box in self._kinds.items() if box.isChecked()]
         rule.plugins = [pid for pid, box in self._plugin_boxes.items() if box.isChecked()]
-        rule.cameras = (
-            [cid for cid, box in self._cameras.items() if box.isChecked()]
-            if self._some_cameras.isChecked()
-            else []
-        )
+        rule.cameras = self._cameras.values() if self._some_cameras.isChecked() else []
         rule.schedule = (
             [row.value() for row in self._window_rows] if self._hours.isChecked() else []
         )

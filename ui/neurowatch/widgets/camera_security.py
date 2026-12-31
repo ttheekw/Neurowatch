@@ -49,6 +49,7 @@ from neurowatch.models.security_check import (
 from neurowatch.theme import set_label_role
 from neurowatch.utils.threads import Worker, retire
 from neurowatch.widgets.camera_diagnostics import themed
+from neurowatch.widgets.pager import Pager
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,8 @@ MAX_POLLS = 10
 #: Cameras needing attention opened by themselves; the others show their status
 #: and open with a click.
 _OPEN_AT_FIRST = 5
+#: Cameras shown at a time, as in the list of cameras above it.
+PAGE_SIZE = 24
 
 
 class _SecurityWorker(Worker):
@@ -242,6 +245,7 @@ class CameraSecuritySection(QFrame):
         self._polls_left = 0
         self._unavailable = False
         self._cards: list[_CameraCard] = []
+        self._page = 0
         self._shown_severity = ""
         self._stale = False
 
@@ -284,6 +288,9 @@ class CameraSecuritySection(QFrame):
         self._cards_layout.setContentsMargins(0, 0, 0, 0)
         self._cards_layout.setSpacing(6)
         layout.addWidget(self._cards_box)
+        self.pager = Pager()
+        self.pager.turned.connect(self._turn_page)
+        layout.addWidget(self.pager)
 
         note = _plain(
             "Passwords are compared with a list of well-known defaults on this computer; "
@@ -447,12 +454,19 @@ class CameraSecuritySection(QFrame):
             reports.values(),
             key=lambda r: (-severity_rank(r.overall), self._name(r.camera_id).lower()),
         )
+        pages = max(1, -(-len(ordered) // PAGE_SIZE))
+        self._page = min(self._page, pages - 1)
+        start = self._page * PAGE_SIZE
+        shown = ordered[start : start + PAGE_SIZE]
+        self.pager.label.setText(f"{start + 1}–{start + len(shown)} of {len(ordered)} cameras")
+        self.pager.show_page(self._page, pages)
+        self.pager.setVisible(pages > 1)
         old = {card.camera_id: card for card in self._cards}
         cards = []
-        for index, report in enumerate(ordered):
+        for index, report in enumerate(shown):
             name = self._name(report.camera_id)
             expanded = self._expanded.get(
-                report.camera_id, report.needs_attention and index < _OPEN_AT_FIRST
+                report.camera_id, report.needs_attention and start + index < _OPEN_AT_FIRST
             )
             card = old.pop(report.camera_id, None)
             if card is None:
@@ -470,6 +484,10 @@ class CameraSecuritySection(QFrame):
             card.setParent(None)
             card.deleteLater()
         self._cards = cards
+
+    def _turn_page(self, step: int) -> None:
+        self._page = max(0, self._page + step)
+        self._render()
 
     def _on_card_toggled(self, camera_id: str, expanded: bool) -> None:
         self._expanded[camera_id] = expanded

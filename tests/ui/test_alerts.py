@@ -117,7 +117,7 @@ def test_rule_editor_reads_cameras_hours_channels_and_quiet_time(qtbot):
     dialog._name.setText("Yard at night")
     dialog._kinds["tamper"].setChecked(True)
     dialog._some_cameras.setChecked(True)
-    dialog._cameras["cam-2"].setChecked(True)
+    dialog._cameras.boxes["cam-2"].setChecked(True)
     dialog._hours.setChecked(True)
     dialog._channels["desk"].setChecked(True)
     dialog._quiet.setCurrentIndex(dialog._quiet.findData(900))

@@ -23,7 +23,6 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFormLayout,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -46,9 +45,10 @@ from neurowatch.theme import (
     style_button_box,
 )
 from neurowatch.utils.dialogs import run_dialog
-from neurowatch.utils.forms import align_labels, name_box
+from neurowatch.utils.forms import align_labels
 from neurowatch.utils.screens import screen_of
 from neurowatch.utils.threads import Worker
+from neurowatch.widgets.choice_list import CameraChoiceList
 from neurowatch.widgets.form_parts import SectionMenu
 from neurowatch.widgets.window_chrome import install_dialog_chrome, resize_window
 
@@ -194,16 +194,9 @@ class UserDialog(QDialog):
         group.addButton(self.some_cameras)
         cameras_layout.addWidget(self.all_cameras)
         cameras_layout.addWidget(self.some_cameras)
-        grid = QGridLayout()
-        grid.setContentsMargins(24, 0, 0, 0)
         allowed = (user or {}).get("cameras") or []
-        self.camera_boxes: dict[str, QCheckBox] = {}
-        for index, (camera_id, name) in enumerate(cameras):
-            box = name_box(name, 120)
-            box.setChecked(camera_id in allowed)
-            self.camera_boxes[camera_id] = box
-            grid.addWidget(box, index // 3, index % 3)
-        cameras_layout.addLayout(grid)
+        self.camera_list = CameraChoiceList(cameras, allowed)
+        cameras_layout.addWidget(self.camera_list)
         (self.some_cameras if allowed else self.all_cameras).setChecked(True)
         self.some_cameras.toggled.connect(self._sync)
         layout.addWidget(self.cameras_box)
@@ -246,8 +239,7 @@ class UserDialog(QDialog):
         self.role_help.setText(next(text for key, _, text in ROLES if key == role))
         # Admins manage every camera.
         self.cameras_box.setVisible(role != "admin")
-        for box in self.camera_boxes.values():
-            box.setEnabled(self.some_cameras.isChecked())
+        self.camera_list.setEnabled(self.some_cameras.isChecked())
 
     def request(self) -> dict[str, Any] | str:
         """``accounts.set_user`` parameters, or what is wrong."""
@@ -259,9 +251,7 @@ class UserDialog(QDialog):
             return problem
         role = str(self.role.currentData())
         cameras = (
-            [cid for cid, box in self.camera_boxes.items() if box.isChecked()]
-            if role != "admin" and self.some_cameras.isChecked()
-            else []
+            self.camera_list.values() if role != "admin" and self.some_cameras.isChecked() else []
         )
         if role != "admin" and self.some_cameras.isChecked() and not cameras:
             return "Choose at least one camera, or Every camera."
