@@ -22,8 +22,10 @@
 //!
 //! Push-to-talk: one talker at a time per recorder, holding a lease it renews
 //! while the button is held ([`LEASE`]); a lapsed lease, `talk.stop` or a
-//! failure ends the session and frees the camera's speaker. A session counts as
-//! started once the camera answered `PLAY`.
+//! failure ends the session and frees the camera's speaker. The talker holds
+//! the speaker from the moment they ask for it ([`Starting`]), so of two who
+//! ask together one is refused at once. A session counts as started once the
+//! camera answered `PLAY`.
 //!
 //! Which cameras have a speaker is asked in the background and remembered
 //! ([`ahead`], [`memory`]).
@@ -50,6 +52,10 @@ use offer::{Backchannel, Codec, Offer, Refusal, Wish};
 pub const LEASE: Duration = Duration::from_secs(3);
 /// How long starting may take (connect, describe, set up, play).
 const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a start is waited for, and how long it holds the speaker at most.
+const START_WAIT: Duration = Duration::from_secs(START_TIMEOUT.as_secs() + 1);
+const START_HOLD: Duration = Duration::from_secs(START_TIMEOUT.as_secs() + 2);
+const STOPPED_MEANWHILE: &str = "talking was stopped before the camera was ready";
 const POLL: Duration = Duration::from_millis(100);
 /// Name of the backchannel `rtspsrc`.
 const TALK_SOURCE: &str = "talk_src";
@@ -270,6 +276,51 @@ pub struct TalkService {
     memory: Memory,
 }
 
+/// A talker holding the speaker while the camera is being connected. Dropped
+/// before [`Starting::talking`] (the start failed, timed out or was given up),
+/// it ends the attempt and frees the speaker, unless someone else has it by then.
+struct Starting<'a> {
+    service: &'a TalkService,
+    stop: Arc<AtomicBool>,
+    started: bool,
+}
+
+impl Starting<'_> {
+    /// Whether the speaker is still this talker's.
+    fn holds(&self, active: &Option<Active>) -> bool {
+        active
+            .as_ref()
+            .is_some_and(|a| Arc::ptr_eq(&a.stop, &self.stop))
+    }
+
+    /// The camera takes the sound: hold the speaker by the talk lease from now
+    /// on. `false` when it was stopped or taken over meanwhile.
+    fn talking(mut self) -> bool {
+        let mut active = self.service.lock();
+        if !self.holds(&active) || self.stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        if let Some(talk) = active.as_mut() {
+            talk.until = Instant::now() + LEASE;
+        }
+        self.started = true;
+        true
+    }
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        if self.started {
+            return;
+        }
+        self.stop.store(true, Ordering::SeqCst);
+        let mut active = self.service.lock();
+        if self.holds(&active) {
+            *active = None;
+        }
+    }
+}
+
 impl TalkService {
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Active>> {
         self.active.lock().unwrap_or_else(|p| p.into_inner())
@@ -286,7 +337,8 @@ impl TalkService {
         });
     }
 
-    /// The current talker: (camera, client), if their lease holds.
+    /// The current talker: (camera, client), if their lease holds; one whose
+    /// camera is still being connected counts.
     pub fn status(&self) -> Option<(String, String)> {
         let mut active = self.lock();
         if active
@@ -302,6 +354,39 @@ impl TalkService {
             .map(|a| (a.camera_id.clone(), a.client_id.clone()))
     }
 
+    /// Take the speaker for `client_id`, before the camera is asked anything:
+    /// refused while another client has it; their own earlier session ends.
+    fn reserve(&self, camera_id: &str, client_id: &str) -> Result<Starting<'_>, String> {
+        let now = Instant::now();
+        let mut active = self.lock();
+        if let Some(talk) = active.as_ref() {
+            let holds = talk.until >= now && !talk.stop.load(Ordering::SeqCst);
+            if holds && talk.client_id != client_id {
+                return Err(format!(
+                    "someone else is talking through {}; try again when they stop",
+                    if talk.camera_id == camera_id {
+                        "this camera"
+                    } else {
+                        "a camera"
+                    }
+                ));
+            }
+            talk.stop.store(true, Ordering::SeqCst);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        *active = Some(Active {
+            camera_id: camera_id.to_owned(),
+            client_id: client_id.to_owned(),
+            until: now + START_HOLD,
+            stop: Arc::clone(&stop),
+        });
+        Ok(Starting {
+            service: self,
+            stop,
+            started: false,
+        })
+    }
+
     /// Start talking through `camera`'s speaker; the codec once the camera
     /// accepted the backchannel.
     pub async fn start(
@@ -310,23 +395,11 @@ impl TalkService {
         client_id: &str,
         source: TalkSource,
     ) -> Result<String, String> {
-        if let Some((camera_id, client)) = self.status() {
-            if client != client_id {
-                return Err(format!(
-                    "someone else is talking through {}; try again when they stop",
-                    if camera_id == camera.id {
-                        "this camera"
-                    } else {
-                        "a camera"
-                    }
-                ));
-            }
-            self.stop(client_id);
-        }
+        let starting = self.reserve(&camera.id, client_id)?;
         if !is_rtsp(camera) {
             return Err("talking needs an RTSP camera".into());
         }
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&starting.stop);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         {
             let camera = camera.clone();
@@ -337,27 +410,21 @@ impl TalkService {
                 .spawn(move || run(camera, format, way, Some(source), stop, ready_tx))
                 .map_err(|e| e.to_string())?;
         }
-        let codec =
-            match tokio::time::timeout(START_TIMEOUT + Duration::from_secs(1), ready_rx).await {
-                Ok(Ok(Ok(codec))) => codec,
-                Ok(Ok(Err(error))) => {
-                    stop.store(true, Ordering::SeqCst);
-                    if error.why == Why::NoSpeaker {
-                        self.memory.learn(camera, None).await;
-                    }
-                    return Err(error.message);
+        let codec = match tokio::time::timeout(START_WAIT, ready_rx).await {
+            Ok(Ok(Ok(codec))) => codec,
+            Ok(Ok(Err(error))) => {
+                if error.why == Why::NoSpeaker {
+                    self.memory.learn(camera, None).await;
                 }
-                _ => {
-                    stop.store(true, Ordering::SeqCst);
-                    return Err("the camera did not answer in time".into());
-                }
-            };
-        *self.lock() = Some(Active {
-            camera_id: camera.id.clone(),
-            client_id: client_id.to_owned(),
-            until: Instant::now() + LEASE,
-            stop: Arc::clone(&stop),
-        });
+                return Err(error.message);
+            }
+            // The attempt ended without an answer: it was told to stop.
+            Ok(Err(_)) => return Err(STOPPED_MEANWHILE.into()),
+            Err(_) => return Err("the camera did not answer in time".into()),
+        };
+        if !starting.talking() {
+            return Err(STOPPED_MEANWHILE.into());
+        }
         // End the session when its lease lapses.
         let service = Arc::clone(self);
         tokio::spawn(async move {
@@ -418,7 +485,8 @@ impl TalkService {
         let mut active = self.lock();
         match active.as_mut() {
             Some(talk) if talk.client_id == client_id && !talk.stop.load(Ordering::SeqCst) => {
-                talk.until = Instant::now() + LEASE;
+                // Never shorter: a start may hold it longer than the lease.
+                talk.until = talk.until.max(Instant::now() + LEASE);
                 Ok(())
             }
             _ => Err("not talking (the session ended)".into()),
@@ -450,7 +518,7 @@ async fn ask(camera: &CameraConfig, format: Format) -> Result<String, Failed> {
         .name("talk-probe".into())
         .spawn(move || run(camera, format, Way::Automatic, None, stop, ready_tx))
         .map_err(|e| e.to_string())?;
-    match tokio::time::timeout(START_TIMEOUT + Duration::from_secs(1), ready_rx).await {
+    match tokio::time::timeout(START_WAIT, ready_rx).await {
         Ok(Ok(result)) => result,
         _ => Err("the camera did not answer in time".into()),
     }
@@ -1167,6 +1235,135 @@ mod tests {
             stop: Arc::clone(&lapsed),
         });
         assert!(service.status().is_none() && lapsed.load(Ordering::SeqCst));
+    }
+
+    /// A camera that takes the connection and never answers.
+    fn silent_camera() -> CameraConfig {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for stream in listener.incoming().flatten() {
+                open.push(stream);
+            }
+        });
+        let url = format!("rtsp://127.0.0.1:{port}/cam");
+        CameraConfig::new("Gate", url)
+    }
+
+    /// `client` starting on `camera`, once it holds the speaker.
+    async fn starting(
+        service: &Arc<TalkService>,
+        camera: &CameraConfig,
+        client: &'static str,
+    ) -> tokio::task::JoinHandle<Result<String, String>> {
+        let (talk, camera) = (Arc::clone(service), camera.clone());
+        let task = tokio::spawn(async move { talk.start(&camera, client, TalkSource::Tone).await });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while service.status().is_none_or(|(_, holder)| holder != client) {
+            assert!(Instant::now() < deadline, "{client} never got the speaker");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        task
+    }
+
+    #[tokio::test]
+    async fn of_two_who_ask_together_one_is_refused_and_the_other_talks() {
+        let _ = gstreamer::init();
+        let service = Arc::new(TalkService::default());
+        let (url, seen) = recording_camera(PCMU_SPEAKER);
+        let camera = CameraConfig::new("Gate", url);
+        let (a, b) = tokio::join!(
+            service.start(&camera, "web-1", TalkSource::Tone),
+            service.start(&camera, "web-2", TalkSource::Tone),
+        );
+        assert_eq!(a.as_deref(), Ok("G.711 µ-law"));
+        let refused = b.unwrap_err();
+        assert!(refused.contains("through this camera"), "{refused}");
+        assert_eq!(service.status(), Some((camera.id.clone(), "web-1".into())));
+        assert_eq!(seen.lock().unwrap().setups().len(), 1, "one session only");
+        service.stop("web-1");
+        assert!(service.status().is_none());
+    }
+
+    #[tokio::test]
+    async fn the_speaker_is_held_while_the_camera_is_connected_and_freed_by_letting_go() {
+        let _ = gstreamer::init();
+        let service = Arc::new(TalkService::default());
+        let camera = silent_camera();
+        let first = starting(&service, &camera, "web-1").await;
+        // Renewing never shortens the hold, and nobody else gets in or stops it.
+        assert!(service.renew("web-1").is_ok());
+        let left = service.lock().as_ref().map(|a| a.until - Instant::now());
+        assert!(left.is_some_and(|left| left > START_TIMEOUT), "{left:?}");
+        let other = CameraConfig::new("Yard", "rtsp://127.0.0.1:1/x");
+        let busy = service.start(&other, "desk", TalkSource::Tone).await;
+        assert!(busy.unwrap_err().contains("through a camera"));
+        service.stop("desk");
+        assert!(service.status().is_some());
+        // Letting go ends the attempt long before the camera's time is up.
+        let asked = Instant::now();
+        service.stop("web-1");
+        assert!(service.status().is_none());
+        assert_eq!(first.await.unwrap().unwrap_err(), STOPPED_MEANWHILE);
+        assert!(asked.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn letting_go_just_as_the_camera_is_ready_starts_nothing() {
+        let service = TalkService::default();
+        let late = service.reserve("cam", "web-1").unwrap();
+        service.stop("web-1");
+        let next = service.reserve("cam", "web-2").unwrap();
+        assert!(!late.talking());
+        assert_eq!(service.status(), Some(("cam".into(), "web-2".into())));
+        // Once talking, the ordinary lease holds the speaker.
+        assert!(next.talking());
+        let left = service.lock().as_ref().map(|a| a.until - Instant::now());
+        assert!(left.is_some_and(|left| left <= LEASE), "{left:?}");
+    }
+
+    #[tokio::test]
+    async fn a_start_given_up_or_failed_frees_the_speaker_for_the_next() {
+        let _ = gstreamer::init();
+        let service = Arc::new(TalkService::default());
+        let camera = silent_camera();
+        // The viewer left: the task waiting for the start is dropped.
+        let gone = starting(&service, &camera, "web-1").await;
+        let stop = service.lock().as_ref().map(|a| Arc::clone(&a.stop));
+        gone.abort();
+        assert!(gone.await.unwrap_err().is_cancelled());
+        assert!(service.status().is_none());
+        assert!(stop.unwrap().load(Ordering::SeqCst), "the attempt ends");
+        // Not a camera with a speaker connection at all.
+        let file = CameraConfig::new("Web", "http://127.0.0.1:1/x");
+        assert!(service
+            .start(&file, "web-1", TalkSource::Tone)
+            .await
+            .is_err());
+        assert!(service.lock().is_none());
+        let next = CameraConfig::new("Gate", recording_camera(PCMU_SPEAKER).0);
+        assert!(service
+            .start(&next, "web-2", TalkSource::Tone)
+            .await
+            .is_ok());
+        service.stop("web-2");
+    }
+
+    #[tokio::test]
+    async fn a_new_start_by_the_same_talker_ends_their_first_and_keeps_the_speaker() {
+        let _ = gstreamer::init();
+        let service = Arc::new(TalkService::default());
+        let camera = silent_camera();
+        let first = starting(&service, &camera, "web-1").await;
+        let next = CameraConfig::new("Gate", recording_camera(PCMU_SPEAKER).0);
+        let second = service.start(&next, "web-1", TalkSource::Tone).await;
+        assert_eq!(second.as_deref(), Ok("G.711 µ-law"));
+        assert_eq!(first.await.unwrap().unwrap_err(), STOPPED_MEANWHILE);
+        // The first one's end does not take the speaker from the second.
+        assert_eq!(service.status(), Some((next.id.clone(), "web-1".into())));
+        assert!(service.renew("web-1").is_ok());
+        service.stop("web-1");
     }
 
     const PCMU_SPEAKER: &str = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=Test\r\nt=0 0\r\nm=audio 0 RTP/AVP 0\r\na=control:trackID=1\r\na=rtpmap:0 PCMU/8000\r\na=sendonly\r\n";
