@@ -1,15 +1,16 @@
 # Sizing a recorder
 
-NeuroWatch is an open-source NVR (network video recorder) for IP cameras on Linux and Windows. This page helps you plan one recorder: how much disk each camera needs, what runs out first, which machines have been measured, and how to check your own. It uses only the measured runs on the [Performance and reliability](technical/performance.md) page and the arithmetic shown here.
+NeuroWatch is an open-source NVR (network video recorder) for IP cameras on Linux and Windows. This page helps you plan one recorder: how much disk each camera needs, what runs out first, which machines have been measured, and how to check your own. It uses only the measured runs on the [Performance and reliability](technical/performance.md) page, the [64-camera benchmark of 31 December 2026](https://neurowatch.app/benchmarks/64-cameras/) and the arithmetic shown here.
 
 There is no single "how many cameras" figure. The load depends on your cameras, their codecs and bit rates, your graphics hardware and how many cameras are on screen ([why runs, not a camera count](technical/performance.md#in-short)). Plan from the runs below, then check your own machine with Diagnostics.
 
-Without a license NeuroWatch runs up to 16 cameras; a license raises the limit to 32, 64, 96, 128 or 256 cameras (see [Licensing](licensing.md)). The 64-camera run below used a build without the limit.
+Without a license NeuroWatch runs up to 16 cameras; a license raises the limit to 32, 64, 96, 128 or 256 cameras (see [Licensing](licensing.md)). The 64-camera run of 5 December 2026 below used a build without the limit.
 
 ## Contents
 
 - [Storage](#storage)
 - [Measured machines](#measured-machines)
+  - [64 cameras on Windows with an NVIDIA graphics card, 31 December 2026](#64-cameras-on-windows-with-an-nvidia-graphics-card-31-december-2026)
 - [What runs out first](#what-runs-out-first)
 - [Size your own recorder](#size-your-own-recorder)
 - [Not measured yet](#not-measured-yet)
@@ -25,7 +26,7 @@ The arithmetic, in decimal units as drives are sold (1 GB = 1000 MB):
 - GB in 30 days = GB a day × 30 = Mbit/s × 324
 - Written to disk, in MB/s = Mbit/s ÷ 8
 
-One camera, recording all the time. The bit rates are examples; 2.2 Mbit/s is the rate of the cameras in the 64-camera run.
+One camera, recording all the time. The bit rates are examples; 2.2 Mbit/s is the rate of the cameras in the 64-camera run of 5 December 2026.
 
 | Main stream | An hour | A day | 30 days | Written to disk |
 |---|---|---|---|---|
@@ -46,7 +47,7 @@ One camera, recording all the time. The bit rates are examples; 2.2 Mbit/s is th
 
 ### Check against the 64-camera run
 
-The formula is close to what the [64-camera run](technical/performance.md#sixty-four) measured:
+The formula is close to what the [64-camera run of 5 December 2026](technical/performance.md#sixty-four) measured:
 
 - Formula: 64 × 2.2 = 140.8 Mbit/s. An hour: 140.8 × 0.45 = 63.36 GB, about 63 GB. A day: 63.36 × 24 = 1,520.64 GB, about 1.5 TB. Written: 140.8 ÷ 8 = 17.6 MB/s.
 - Measured: 18 to 19 MB/s written. At MB/s × 3.6 that is 64.8 to 68.4 GB an hour. The run gives it as about 66 GB an hour and 1.6 TB a day (66 × 24 = 1,584 GB).
@@ -70,20 +71,43 @@ The **Space limit** and the **Storage calculator** (**Settings → Recording**) 
 
 Each column is one machine, copied from the [Performance and reliability](technical/performance.md) page. Processor figures are the recorder's own; one core means one processor core fully busy.
 
-| | Raspberry Pi | Windows laptop | 64 cameras |
+| | Raspberry Pi | Intel Core i7-8750H | 64 cameras |
 |---|---|---|---|
-| Machine | Raspberry Pi 3 Model B+: Cortex-A53, 4 cores, 1.4 GHz; 1 GB memory; 64 GB SD card; Debian 13 (Raspberry Pi OS), 64-bit, headless | ASUS Strix GL703GM: Intel Core i7-8750H, 6 cores, 12 threads; 16 GB memory; 1 TB SATA hard disk; Windows 11 Home | Intel Core i7-8650U: 4 cores, 8 threads, 1.9 GHz base; Intel UHD Graphics 620 (integrated), decoding with VA-API; 16 GB memory; NVMe SSD; Ubuntu 26.04; two monitors |
+| Machine | Raspberry Pi 3 Model B+: Cortex-A53, 4 cores, 1.4 GHz; 1 GB memory; 64 GB SD card; Debian 13 (Raspberry Pi OS), 64-bit, headless | Intel Core i7-8750H, 6 cores, 12 threads; 16 GB memory; 1 TB SATA hard disk; Windows 11 Home | Intel Core i7-8650U: 4 cores, 8 threads, 1.9 GHz base; Intel UHD Graphics 620 (integrated), decoding with VA-API; 16 GB memory; NVMe SSD; Ubuntu 26.04; two monitors |
 | NeuroWatch | 0.2.2 for 21 hours; 0.2.3 for a night | 0.2.2 for 13 hours; 0.2.3 for a night | 0.2.3, built without the 16-camera limit |
 | Cameras | 6 at 1920×1080: four H.265, two H.264 | 5 at 1920×1080: four H.265, one H.264 | 64, half H.264 and half H.265: main stream 1920×1080 at 15 fps and about 2.2 Mbit/s (recorded), sub stream 640×360 at 15 fps (shown on the wall) |
 | Video received | 10 to 19 Mbit/s | 6 to 12 Mbit/s | about 2.2 Mbit/s for each camera's main stream |
-| Recording | median 37% of one core (9% of the Pi); memory 36 to 70 MB | median 50% of one core (4% of the laptop); memory 68 to 85 MB | about 1.4 to 1.5 cores; memory 0.20 GB; graphics chip 2% busy; 18 to 19 MB/s written |
+| Recording | median 37% of one core (9% of the Pi); memory 36 to 70 MB | median 50% of one core (4% of the whole machine); memory 68 to 85 MB | about 1.4 to 1.5 cores; memory 0.20 GB; graphics chip 2% busy; 18 to 19 MB/s written |
 | Live view | not measured (headless) | not measured | 41 on screen, up to 64: recorder 2.20 cores, desktop app 0.96 cores; graphics chip 83% busy; memory 1.96 GB and 1.57 GB; 19 MB/s written |
 | Reliability | no restart or crash in 21 hours; overnight on 0.2.3, every camera that stayed online was recorded 100% of the time | no restart or crash in 13 hours; overnight on 0.2.3, every camera that stayed online was recorded 100% of the time | every camera on screen decoded at its full 15 fps, with no decoder drops |
 | Details | [Continuous recording](technical/performance.md#continuous), [A night of recording](technical/performance.md#overnight) | [Continuous recording](technical/performance.md#continuous), [A night of recording](technical/performance.md#overnight) | [64 cameras on one machine](technical/performance.md#sixty-four) |
 
+The live-view figures in this table are for those earlier runs, 3 to 5 December 2026. Live view on Windows was measured on 31 December 2026: see the next section.
+
+### 64 cameras on Windows with an NVIDIA graphics card, 31 December 2026
+
+On 31 December 2026, NeuroWatch recorded 64 cameras and showed all 64 live on one 8×8 video wall, on Windows 11 with an Intel Core i7-8750H (6 cores, 12 threads), 16 GB RAM and an NVIDIA GTX 1060 6 GB. The cameras were 32 H.264 and 32 H.265. Each was recorded at 1920×1080, 15 fps and shown live at 640×360, 15 fps.
+
+The same setup was run in three decoding modes. CPU figures here are shares of the whole machine, not of one core: 100% CPU means the whole machine.
+
+| Measurement | CPU only | Direct3D 12 | NVIDIA NVDEC |
+|---|---|---|---|
+| Decoded by CPU / graphics card | 64 / 0 | 0 / 64 | 8 / 56 |
+| CPU: recording + decoding | 34.9% | 21.5% | 22.0% |
+| CPU: drawing the video wall | 12.5% | 12.3% | 12.1% |
+| CPU: NeuroWatch in total | 47.4% | 33.8% | 34.0% |
+| CPU: whole system, everything running | 60% | 46% | 53% |
+| Memory: recorder | 0.96 GB | 2.19 GB | 4.11 GB |
+| Memory: video wall window | 0.62 GB | 0.55 GB | 0.56 GB |
+| Memory: NeuroWatch in total | 1.6 GB | 2.7 GB | 4.7 GB |
+| Graphics card: video decoder load | 0% | 24% | 22% |
+| Graphics card: memory used | Not measured | 1.1 GB | 4.3 GB |
+
+Results apply to this machine and setup. The full benchmark is at [neurowatch.app/benchmarks/64-cameras](https://neurowatch.app/benchmarks/64-cameras/).
+
 ## What runs out first
 
-In the order the 64-camera run met them:
+In the order the 64-camera run of 5 December 2026 met them:
 
 1. **Recording is light.** NeuroWatch stores video as the camera sent it, so recording a camera costs a parse and a disk write, not a decode. 64 cameras recording with nothing on screen used about 1.4 to 1.5 cores, 0.20 GB of recorder memory and 2% of the graphics chip.
 2. **Live view is the cost that varies, and the graphics chip was the first limit.** Only the cameras on screen are decoded: the desktop app asks for them, the recorder decodes them and the app paints the pictures ([how live view is decoded](technical/hardware-decoding.md#view-leases)). Grids use smaller sub streams. With 41 to 64 sub streams on screen, the recorder went from about 1.4 to 1.5 cores to 2.20 cores and from 0.20 GB to 1.96 GB of memory, and the integrated graphics chip was 83% busy. A larger wall, sharper sub streams or 25 fps cameras need more. Without a graphics driver, video is decoded on the processor, and on a Raspberry Pi a dense wall can saturate it.
@@ -130,8 +154,7 @@ With **Keep at least** set (for all cameras or for one), a shortfall is shown wi
 No camera count is given for any of these:
 
 - Raspberry Pi 4 and Pi 5, and live view on any Raspberry Pi.
-- NVIDIA or AMD graphics. The only graphics chip measured is the Intel UHD Graphics 620.
-- Windows with live view, or with many cameras. The Windows laptop recorded 5.
+- AMD graphics.
 - The plugins, NeuroWatch Motion and NeuroWatch Detect, at scale.
 - 25 fps cameras, sharper sub streams or higher bit rates at the 64-camera scale.
 - Playback, export and browser viewing while many cameras record.

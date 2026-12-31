@@ -68,7 +68,7 @@
     },
     {
       "title": "Performance and reliability",
-      "purpose": "64 cameras recorded and viewed live at the same time on one machine with two monitors, and a day of recording on a Raspberry Pi 3 and a Windows laptop. Follow docs/technical/performance.md (from https://neurowatch.app/docs/performance) and the code it names.",
+      "purpose": "64 cameras recorded and viewed live at the same time on one machine with two monitors, and a day of recording on a Raspberry Pi 3 and an Intel Core i7-8750H PC. Follow docs/technical/performance.md (from https://neurowatch.app/docs/performance) and the code it names.",
       "parent": "Engineering"
     },
     {
