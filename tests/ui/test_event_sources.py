@@ -73,7 +73,7 @@ def test_rule_editor_shows_four_groups_and_only_what_the_cameras_raise(qtbot):
         "NeuroWatch Cloud",
     ]
     dialog._some_cameras.setChecked(True)
-    dialog._cameras["cam-2"].setChecked(True)
+    dialog._cameras.boxes["cam-2"].setChecked(True)
     assert not dialog._kinds["intrusion"].isVisibleTo(dialog)
     assert not dialog._plugin_boxes["neurowatch-detect"].isVisibleTo(dialog)
     assert dialog._kinds["tamper"].isVisibleTo(dialog)
