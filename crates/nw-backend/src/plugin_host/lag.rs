@@ -1,6 +1,6 @@
-//! Plugins over the network that cannot keep up (2026-11-16, the user's rule:
+//! Plugins over the network that cannot keep up:
 //! a delay sending video to a hosted or remote plugin raises an event and a
-//! notification). The recorder never waits for a plugin: when the connection
+//! notification. The recorder never waits for a plugin: when the connection
 //! is too slow, the binding's queue skips to the next keyframe and counts what
 //! it gave up (`BindingView::dropped`). A binding that lost at least
 //! [`LAG_FRACTION`] of its video over the last [`LAG_WINDOW`] is lagging until

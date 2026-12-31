@@ -11,12 +11,8 @@ recorder. It records up to 16 cameras for free; a license adds more.
 | `neurowatch.xml` | The container template |
 | `ca_profile.xml` | The maintainer profile Community Applications shows for a template repository |
 
-These files are the source. They are copied to the template repository
-[ttheekw/unraid-templates](https://github.com/ttheekw/unraid-templates), which
-Community Applications reads: `ca_profile.xml` to its root and
-`neurowatch.xml` to `neurowatch/neurowatch.xml`. Change them here, then copy
-them there (see [Submitting to Community
-Applications](#submitting-to-community-applications)).
+The files here are the source; [ttheekw/unraid-templates](https://github.com/ttheekw/unraid-templates)
+carries copies of them.
 
 ## Install the template
 
@@ -186,25 +182,3 @@ The recorder reports the time zone it follows (the setting, else `TZ`) to
 NeuroWatch Cloud, for the times in email alerts and the day of the daily email
 allowance, unless the recorder has its own **Time zone for email alerts** in
 the portal.
-
-## Submitting to Community Applications
-
-For the maintainer; the submission is done by the project owner.
-
-Community Applications scans a public GitHub repository with
-`ca_profile.xml` at its **root** and one XML file per app in a folder. For
-NeuroWatch that is [ttheekw/unraid-templates](https://github.com/ttheekw/unraid-templates):
-
-```
-ca_profile.xml              ← packaging/unraid/ca_profile.xml
-neurowatch/neurowatch.xml   ← packaging/unraid/neurowatch.xml
-```
-
-1. Check the files here: `scripts/unraid_lint.sh`.
-2. Copy them to the template repository as above, unchanged, and push to its
-   `main` branch. The template's `<TemplateURL>` already names that copy
-   (`https://raw.githubusercontent.com/ttheekw/unraid-templates/main/neurowatch/neurowatch.xml`).
-3. The first time, submit the template repository at
-   <https://ca.unraid.net/submit> (new submission, then validate and scan).
-   Later changes need only steps 1 and 2: Community Applications scans the
-   repository again by itself.

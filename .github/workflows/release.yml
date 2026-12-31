@@ -33,7 +33,7 @@ jobs:
       # vX.Y.Z is a stable release; vX.Y.Z-rc.N a release candidate, published
       # as a GitHub prerelease: never Latest, never the downloads page's latest
       # version, no Docker `latest`. The stable tag goes on the same commit once
-      # the candidate passed its device checks and soak (docs/releasing.md).
+      # the candidate passed its checks.
       - id: version
         env:
           INPUT_VERSION: ${{ inputs.version }}
@@ -666,7 +666,7 @@ jobs:
 
   # The same images on Docker Hub, copied from GHCR tag by tag (no rebuild: the
   # digests are the same). Off until the repository variable DOCKERHUB_USERNAME
-  # is set (docs/releasing.md). Last, and nothing needs it: a Docker Hub problem
+  # is set. Last, and nothing needs it: a Docker Hub problem
   # never holds up a release, and the job can be rerun on its own.
   mirror-docker-hub:
     name: Mirror Docker images to Docker Hub

@@ -37,13 +37,3 @@ cd truenas-apps
 ```
 
 The tests need Docker and write under `/opt/tests/mnt/neurowatch`.
-
-## Submitting (the project owner)
-
-1. Fork truenas/apps, run `build_app.py` on the fork, commit
-   `ix-dev/community/neurowatch` and open a pull request.
-2. The icon address in `app.yaml` is on TrueNAS's own server: attach
-   `scripts/installer/linux/icons/neurowatch-256.png` to the pull request and ask
-   the reviewer to upload it.
-
-After that TrueNAS's own bot proposes new image versions.

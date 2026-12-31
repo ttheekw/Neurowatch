@@ -1,5 +1,5 @@
 //! Analytics plugins: daemons this node connects to over
-//! `nw-analytics-protocol` (design: `docs/plans/2026-10-27-analytics-plugins.md`).
+//! `nw-analytics-protocol`.
 //!
 //! The node does no analysis for a plugin: each binding (plugin × camera)
 //! subscribes to the camera's shared connection and forwards its compressed

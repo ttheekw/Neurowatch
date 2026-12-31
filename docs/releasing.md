@@ -1,4 +1,4 @@
-# Building and publishing releases
+# Release builds
 
 The [release workflow](../.github/workflows/release.yml) produces these downloads:
 
@@ -38,9 +38,8 @@ cosign verify-blob --bundle SHA256SUMS.sigstore.json \
 The first command proves the downloaded file is the one listed; the second proves
 the list was produced by this repository's release workflow for a `v*` tag. Use the
 exact tag (`...@refs/tags/v1.2.3`) in the identity to pin one release. Every
-package and the checksum list are covered. The Windows files are not Authenticode-signed: the
-release workflow's signing steps are prepared but off ([Windows code signing](code-signing.md)),
-so the installer shows an "unknown publisher" warning.
+package and the checksum list are covered. The Windows files are not Authenticode-signed,
+so the installer shows an "unknown publisher" warning ([Windows code signing](code-signing.md)).
 
 The packages are workflow artifacts and GitHub Release assets. Each is also
 published under a version-free name (for example
@@ -55,44 +54,14 @@ other tag fails at once. No self-hosted runner is required. GitHub Actions must
 be enabled, with repository policy allowing the publish job's `contents: write`
 permission. Only that job receives write permission.
 
-**A release needs a passing CI run of its commit.** Changes go to `main`
-directly, so the release workflow is where a broken commit is stopped: its first
-job (`ci-passed`, `scripts/release_ci_gate.py`) looks up the CI workflow's runs
-for the tagged commit and builds nothing unless the newest one passed. A tag
-pushed together with its commit waits there while CI runs (up to 100 minutes).
-It fails when CI failed or was cancelled, and when the commit has no CI run at
-all after 10 minutes (CI runs on pushes to `main` and `develop`: push the commit
-there first). After a failure, fix the commit and tag a new one, or re-run the
-failed CI jobs and then the release. Manual runs (below) publish nothing, are
-never code-signed and are not gated.
+**A release needs a passing CI run of its commit.** The workflow's first job
+(`ci-passed`, `scripts/release_ci_gate.py`) looks up the CI workflow's runs for
+the tagged commit and builds nothing unless the newest one passed. Manual runs
+publish nothing, are never code-signed and are not gated.
 
-## Stores
-
-| Store | Folder | What it carries |
-|---|---|---|
-| Chocolatey | `packaging/chocolatey/` | Downloads the Windows installer |
-| Snap Store | `packaging/snap/` | The .deb, strictly confined |
-| Flathub | `packaging/flathub/` | The .deb on the freedesktop runtime |
-| TrueNAS apps | `packaging/truenas/` | The headless Docker image |
-| Unraid | `packaging/unraid/` | The headless Docker image (`:latest`, nothing to update) |
-
-Each folder's README says how to build, try and submit it. Stores carry stable
-releases only. After publishing one, check its `SHA256SUMS` (above), then:
-
-```bash
-python3 scripts/update_store_packages.py X.Y.Z SHA256SUMS
-```
-
-It writes the version, download links and checksums into the first four.
-Commit that, then follow each README's submitting steps.
-
-## First run without publishing
-
-Commit and push the packaging changes. In **Actions → Release → Run workflow**,
-select the branch and enter a version such as `v0.1.0-rc.1`. A manual run uploads
-the packages as workflow artifacts; it never creates or modifies a GitHub
-Release, and its Windows files are never Authenticode-signed, even with signing
-turned on.
+A release candidate (`vX.Y.Z-rc.N`) is a GitHub prerelease: it is not marked
+Latest, not offered by the downloads page or the app's update check, and gets no
+Docker `latest`, `headless` or `gui` tag.
 
 ## Official builds and NeuroWatch Cloud
 
@@ -102,78 +71,7 @@ clang 21, which the cloud's libwebrtc needs.
 
 Every release build links to NeuroWatch Cloud at `https://neurowatch.app`
 and nowhere else (`NEUROWATCH_CLOUD` in `crates/nw-backend/src/cloud/link/mod.rs`);
-there is no build or run-time setting for it. Only development (debug)
-builds read `NW_CLOUD_ENDPOINT`, to link to a development portal.
-
-## Release candidates first, then the release
-
-Every version goes out twice, from the same commit:
-
-1. **Release candidate**, tag `vX.Y.Z-rc.N`. The workflow publishes it as a
-   GitHub **prerelease**: never marked Latest, never on the downloads page or
-   offered as an update by the desktop app, no Docker `latest`, `headless` or
-   `gui` tag. Its notes say it is a candidate.
-2. **Tested** on real Linux, Windows and Raspberry Pi recorders. A problem found
-   there is fixed in the next candidate, `-rc.N+1`.
-3. **Release**, tag `vX.Y.Z` on the **same commit**. The workflow builds it
-   again (same code), marks it Latest, and the downloads page and the desktop
-   update check offer it.
-
-| Release | Tag | GitHub | Downloads page, update check | Docker |
-|---|---|---|---|---|
-| Release candidate | `v0.3.0-rc.1` | prerelease | not offered | `:0.3.0-rc.1`, `:0.3.0-rc.1-gui` |
-| Stable | `v0.3.0` | Latest | offered as the latest version | also `:latest`, `:headless`, `:gui` |
-
-Release CI runs its install and media checks automatically on every build.
-
-The pipeline builds GStreamer and the Rust backend, so allow time for a full
-native build on all three hosted runners. The media source downloads are pinned
-by SHA-256; Python runtime dependencies come from `uv.lock` and Cargo uses
-`--locked`. Updating the lockfiles is a separate deliberate change.
-
-## Publish a version
-
-1. Update the application version in the workspace `Cargo.toml` and
-   `pyproject.toml` and `ui/neurowatch/__init__.py` and refresh the corresponding
-   lockfiles. Add the version's section to [`CHANGELOG.md`](../CHANGELOG.md)
-   (`## 0.2.1 (date)`, breaking changes first): the release notes are that section
-   and a link to the downloads page (`scripts/release_notes.py`), followed by
-   GitHub's list of merged pull requests. The release fails at once without a
-   section, and a test checks the current version has one. Never write a price
-   into the notes: the downloads page states it. The tag sets the artifact filenames; it does not rewrite the
-   application version.
-2. Push the release commit to `main` and tag that exact commit as a release
-   candidate:
-
-   ```bash
-   git tag -a v0.1.0-rc.1 -m "NeuroWatch 0.1.0 release candidate 1"
-   git push origin main v0.1.0-rc.1
-   ```
-
-3. The workflow waits for the commit's CI to pass, builds and checks all
-   packages, generates checksums and creates a GitHub prerelease with the
-   downloads attached.
-4. Test the candidate (see above).
-5. Tag the same commit as the release:
-
-   ```bash
-   git tag -a v0.1.0 -m "NeuroWatch 0.1.0" v0.1.0-rc.1^{}
-   git push origin v0.1.0
-   ```
-
-   The workflow builds it again and creates the GitHub Release (and its
-   version-free copies), marked Latest; the downloads page lists it.
-
-Alternatively, publish a release for a `v*` tag through GitHub's Releases UI.
-The `release: published` event builds and attaches the same files to that
-release (a release candidate published this way is made a prerelease). In that
-flow the release is visible while the builds run; the tag-push flow publishes
-only after the checks pass. Branch pushes never publish.
-
-For failures, inspect the failed Actions job. Do not move an already distributed
-version tag. Existing asset names are not overwritten; remove a failed draft or
-use a new version for changed binaries. Prefer the tag-push flow instead of
-manually publishing while its run is in progress.
+there is no build or run-time setting for it.
 
 ## What the checks cover
 
@@ -242,18 +140,9 @@ break compatibility. Notices are included under `gstreamer/share/licenses`.
 Keep the source versions, checksums, build recipe, dependency notices and any
 required corresponding-source distribution together when updating the runtime.
 The pin is a fixed, tested version, not a claim that 1.28.8 is the newest
-GStreamer release. Review upstream security updates as part of release maintenance.
+GStreamer release.
 
-## Signing and local builders
-
-The Windows installer and programs are unsigned until Authenticode signing is
-set up and turned on ([Windows code signing](code-signing.md)); the workflow's
-signing steps are off until then. Once on, only the build of a release tag
-(`vMAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH-rc.N`, pushed or published) whose
-commit passed CI is signed; manual runs, forks and pull requests are not.
-Production Windows distribution should sign the application and installer
-before generating checksums. No signing secret is included in this repository. SHA-256 checksums detect file changes; they do
-not replace a publisher signature.
+## Building packages yourself
 
 For local Linux builds, install the build prerequisites listed in the workflow,
 then use `scripts/package_release_linux.sh --version v0.1.0 --arch x86_64

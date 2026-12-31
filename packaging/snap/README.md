@@ -32,19 +32,3 @@ for plug in network-observe mount-observe system-observe hardware-observe remova
 done
 neurowatch
 ```
-
-Check before submitting: a camera shows and records, closing the window keeps
-recording, reopening it shows live pictures, and
-`sudo journalctl -k | grep 'DENIED.*snap.neurowatch'` lists nothing that matters.
-
-## Submitting (the project owner)
-
-1. Create an account at <https://snapcraft.io> and accept its terms.
-2. `snapcraft login`, then `snapcraft register neurowatch`.
-3. `snapcraft upload --release=edge neurowatch_<version>_amd64.snap` (the same
-   for arm64), then promote to `stable` once it is checked.
-4. Ask for the automatic connections on <https://forum.snapcraft.io>
-   (category *store-requests*).
-
-For each later release, run `scripts/update_store_packages.py`
-([releasing](../../docs/releasing.md#stores)), then build and upload.

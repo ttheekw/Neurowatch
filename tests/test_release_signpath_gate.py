@@ -828,38 +828,35 @@ def test_installer_configuration_matches_the_upload(steps: list[Step]) -> None:
 # --- documentation -------------------------------------------------------------
 
 
-def test_the_docs_name_every_setting_the_workflow_reads(job: str) -> None:
-    docs = DOCS.read_text()
-    names = set(re.findall(r"(?:vars|secrets)\.(SIGNPATH_\w+)", job))
-    assert names == {
+def test_the_workflow_reads_only_these_settings(job: str) -> None:
+    assert set(re.findall(r"(?:vars|secrets)\.(SIGNPATH_\w+)", job)) == {
         "SIGNPATH_ENABLED",
         "SIGNPATH_API_TOKEN",
         "SIGNPATH_ORGANIZATION_ID",
         "SIGNPATH_PROJECT_SLUG",
         "SIGNPATH_POLICY_SLUG",
     }
-    for name in names | {"SIGNPATH_SIGN", "windows-program-files", "windows-installer"}:
-        assert f"`{name}`" in docs, name
-    for default in ("`neurowatch`", "`release-signing`", "GitHub.com", "SignPath GitHub App"):
-        assert default in docs, default
-    assert "**Status: prepared, off.**" in docs
-    assert "(docs/code-signing.md)" in (ROOT / "README.md").read_text()
 
 
-def test_the_docs_say_only_release_tag_builds_sign() -> None:
+def test_the_docs_say_what_is_signed_and_when() -> None:
     docs = DOCS.read_text()
-    # Manual runs used to be the way to test signing; they no longer sign.
-    assert "Testing with a manual run" not in docs
+    for name in ("SIGNPATH_SIGN", "windows-program-files", "windows-installer"):
+        assert f"`{name}`" in docs, name
     for phrase in (
-        "manual runs never do",
-        "never by hand (`workflow_dispatch`), not even on a tag",
-        "`release-build`",
+        "not Authenticode-signed",
         "`vMAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH-rc.N`",
-        "`passed`",
-        "A manual run (**Actions > Release > Run workflow**, on a branch or a tag) never\nsigns",
-        "first the\nprogram files, then the installer",
+        "commit passed CI",
+        "Forks, pull requests and manual runs never sign",
     ):
         assert phrase in docs, phrase
-    releasing = (ROOT / "docs/releasing.md").read_text()
-    assert "never code-signed" in releasing
-    assert "never Authenticode-signed, even with signing\nturned on" in releasing
+    assert "(docs/code-signing.md)" in (ROOT / "README.md").read_text()
+    assert "never code-signed" in (ROOT / "docs/releasing.md").read_text()
+
+
+def test_the_docs_leave_out_the_owners_setup() -> None:
+    """Public documents carry what users and contributors need; setting signing
+    up in SignPath and in the repository is neither."""
+    for path in ("docs/code-signing.md", "docs/releasing.md", "README.md"):
+        text = (ROOT / path).read_text()
+        for setting in ("SIGNPATH_API_TOKEN", "SIGNPATH_ENABLED", "prepared, off"):
+            assert setting not in text, f"{path}: {setting}"

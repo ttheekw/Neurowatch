@@ -1,7 +1,7 @@
 //! Motion was bundled with NeuroWatch before 0.1.8: the recorder started its
 //! own `nw-motion` child as the server [`ID`]. Motion is now a separate
-//! plugin, installed from its own release and added like any other
-//! (2026-11-16, the user's choice). This keeps configurations from both eras
+//! plugin, installed from its own release and added like any other.
+//! This keeps configurations from both eras
 //! working:
 //!
 //! - [`migrate_document`]: the much older detector built into the recorder

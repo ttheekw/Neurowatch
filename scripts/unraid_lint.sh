@@ -177,7 +177,7 @@ for invented in ("**Nodes**", "Create enrollment"):
 
 # --- links stay on public project addresses -------------------------------
 # The published template's address: the template repository Community
-# Applications reads (README: Submitting to Community Applications).
+# Applications reads.
 TEMPLATES_REPO = "https://github.com/ttheekw/unraid-templates"
 TEMPLATE_URL = "https://raw.githubusercontent.com/ttheekw/unraid-templates/main/neurowatch/neurowatch.xml"
 # The source copy the README's manual install downloads (this repository).

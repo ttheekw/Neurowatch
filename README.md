@@ -313,8 +313,8 @@ NeuroWatch Cloud is an optional online service for browser access. Its plans are
 - **Camera security** (in Diagnostics, for admins) checks each camera and says in plain words what to fix: a default, empty or short saved password (compared with a list on this computer; nothing is tried on the camera), streams or camera control without encryption (`rtsp://`, `http://`), a changed or unchecked RTSPS certificate, the firmware version and when it changed (from ONVIF), and a camera set up at a public internet address. It cannot see port forwarding on your router. USB cameras and checks that do not apply are marked N/A. **Check Again** runs in the background; passwords never appear in the report.
 - Light and dark themes.
 
-### Coming later
-A local web interface, a multi-site desktop dashboard and native mobile apps remain planned.
+### Not included
+There is no local web interface, multi-site desktop dashboard or native mobile app.
 
 ---
 
@@ -746,8 +746,8 @@ When launched from a source checkout, the desktop app stops the development reco
 More detail:
 - [docs/system-requirements.md](docs/system-requirements.md): minimum OS version for each download
 - [docs/sizing.md](docs/sizing.md): planning disk space and hardware for a recorder
-- [docs/releasing.md](docs/releasing.md): building and publishing releases (pushing a `v*` tag builds and publishes one)
-- [docs/code-signing.md](docs/code-signing.md): Windows code signing through SignPath (prepared, off until configured)
+- [docs/releasing.md](docs/releasing.md): what the release workflow builds and checks, and how to verify a download
+- [docs/code-signing.md](docs/code-signing.md): which Windows files the release workflow can sign, and their version information
 
 **Tests.** Pushes to `main` or `develop`, and pull requests targeting those branches, run Rust formatting, lints and workspace tests (with an 85% line-coverage gate on the Rust code), and Python lint, format, type and app tests, plus release and CI contract checks. Every push also runs the core guarantee scenarios: the real recorder against mock cameras and a fake cloud, checking that footage keeps being recorded and the cloud link survives. Optional media tests are separate. The **Rust** and **UI** badges at the top show how many of the tests that ran in the last run on `main` passed (UI: the desktop app's tests with the release and CI contract checks; skipped tests are not counted) and turn red when any failed; the **coverage** badge shows the Rust code's line coverage. Open a [run](https://github.com/ttheekw/Neurowatch/actions/workflows/ci.yml) to see its summary, a table of passed, failed and skipped tests per suite with the names of any failures, and the coverage report. To run the checks locally, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
