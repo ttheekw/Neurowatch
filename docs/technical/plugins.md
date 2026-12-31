@@ -96,7 +96,7 @@ They limit their analysis rate with a timestamp check on the decoder's output, n
 
 They scale down on the GPU before downloading the picture, when the stream is larger than the analysis size: `vapostproc` for VA-API, `cudaconvertscale` and `cudadownload` for NVDEC, `d3d11convert` or `d3d12convert` and a download for Direct3D. Quick Sync, the legacy plugins and V4L2 scale on the CPU. A GPU scaler that fails its trial is dropped and the same hardware decoder is rebuilt with CPU scaling; only after that does the decoder fallback move on.
 
-> **Not done or not measured.** GPU scaling has not been run on real GPU scalers in development: the development machine's driver registers no `vapostproc`. The fallback to CPU scaling is what keeps an untested scaler from costing a camera.
+> **Not done or not measured.** GPU scaling has not been measured on real GPU scalers. If one fails, the pictures are scaled on the CPU, so it does not cost a camera.
 
 **How a plugin analyses a camera.** The recorder sends the plugin video; the plugin sends back events, drawings tied to the picture it analysed, and its status.
 

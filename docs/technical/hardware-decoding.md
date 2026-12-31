@@ -134,7 +134,7 @@ sequenceDiagram
     Note over owner,cpu: Plugins also scale on the GPU: a scaler that fails moves to CPU scaling first, keeping the hardware decoder.
 ```
 
-> **Not done or not measured.** The running fallback covers desktop views and always-on decoders. It does not yet cover native X11 overlay views, desktop playback, sources not on a shared connection, or thumbnails. It has not been run on a Raspberry Pi in development; it is checked by a test that forces CPU decoding on a VA-API machine. A format error further down the pipeline can name the decoder as its source and be counted against it; the two-in-ten-minutes rule bounds what that costs.
+> **Not done or not measured.** The running fallback covers desktop views and always-on decoders. It does not cover native X11 overlay views, desktop playback, sources not on a shared connection, or thumbnails. It has not been checked on a Raspberry Pi. A format error further down the pipeline can name the decoder as its source and be counted against it; the two-in-ten-minutes rule bounds what that costs.
 
 <a id="decode-once"></a>
 ## Decode once, share the pictures
