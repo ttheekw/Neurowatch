@@ -58,6 +58,11 @@ pub enum Pending {
     EventDelete {
         ids: Vec<i64>,
     },
+    /// Older data removed to free disk space (`disk_use.clear`).
+    DiskSpace {
+        items: Vec<String>,
+        months: Option<i64>,
+    },
     /// A local admin's change to the web portal's approved devices
     /// (`cloud.devices.revoke`, `.set_role`, `.reset`).
     Devices {
@@ -140,6 +145,7 @@ pub async fn before(
                 | "export.start"
                 | "export.pack_start"
                 | "events.delete"
+                | "disk_use.clear"
                 | "cloud.devices.revoke"
                 | "cloud.devices.set_role"
                 | "cloud.devices.reset"
@@ -254,6 +260,18 @@ pub async fn before(
                 }),
             })
         }
+        "disk_use.clear" => Some(Pending::DiskSpace {
+            items: params
+                .get("items")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .take(16)
+                .map(scrub_text)
+                .collect(),
+            months: params.get("older_than_months").and_then(Value::as_i64),
+        }),
         "events.delete" => Some(Pending::EventDelete {
             ids: params
                 .get("ids")
@@ -509,6 +527,19 @@ pub async fn after(
                 caller,
                 Action::EventDeleted,
                 target,
+                details,
+                ok,
+            ));
+        }
+        Pending::DiskSpace { items, months } => {
+            let mut details = json!({ "items": items, "older_than_months": months });
+            if let Err(error) = result {
+                details.set("error", json!(scrub_text(&error.message)));
+            }
+            audit.record(NewEntry::new(
+                caller,
+                Action::DiskSpaceFreed,
+                items.join(", "),
                 details,
                 ok,
             ));

@@ -796,6 +796,9 @@ impl RemoteConfig {
                 self.recorder_check(method, params, actor).await
             }
             "storage.retention_forecast" => self.recorder_check(method, params, actor).await,
+            "disk_use.get" | "disk_use.clear" | "disk_use.cancel" => {
+                self.recorder_check(method, params, actor).await
+            }
             "alerts.explain" | "alerts.snooze" | "alerts.unsnooze" => {
                 self.recorder_check(method, params, actor).await
             }

@@ -25,6 +25,7 @@ def test_settings_are_split_into_pages(qtbot, monkeypatch) -> None:
         "Video Wall",
         "Recording",
         "Archive",
+        "Disk Space",
         "Startup",
         "Cloud",
         "Home Assistant",
@@ -39,8 +40,8 @@ def test_settings_are_split_into_pages(qtbot, monkeypatch) -> None:
     assert page(1).isAncestorOf(dlg._fps_wall)
     assert page(2).isAncestorOf(dlg._rec_storage) and page(2).isAncestorOf(dlg._calc_cams)
     assert page(3).isAncestorOf(dlg._archive_path)
-    assert page(4).isAncestorOf(dlg._start_fullscreen)
-    assert page(9).isAncestorOf(dlg._gst_log)
+    assert page(5).isAncestorOf(dlg._start_fullscreen)
+    assert page(10).isAncestorOf(dlg._gst_log)
 
 
 def test_startup_choices_round_trip(qtbot, monkeypatch) -> None:
@@ -68,7 +69,10 @@ def test_startup_that_cannot_be_changed_here_says_why(qtbot, monkeypatch) -> Non
     dlg = _dialog(qtbot, monkeypatch, startup_note="Running from source: …")
     assert not dlg._at_login.isEnabled()
     assert dlg.startup_prefs() is None, "nothing to apply"
-    notes = [label.text() for label in dlg._stack.widget(4).findChildren(QLabel)]
+    notes = [
+        label.text()
+        for label in dlg._stack.widget(list(TABS).index("startup")).findChildren(QLabel)
+    ]
     assert "Running from source: …" in notes
 
 
@@ -98,7 +102,10 @@ def test_the_cloud_tab_opens_directly_and_links_there(qtbot, monkeypatch) -> Non
     assert direct.current_page() == "cloud" and made == ["unix:/tmp/nw.sock"]
 
     offline = _dialog(qtbot, monkeypatch, tab="cloud")
-    texts = [label.text() for label in offline._stack.widget(5).findChildren(QLabel)]
+    texts = [
+        label.text()
+        for label in offline._stack.widget(list(TABS).index("cloud")).findChildren(QLabel)
+    ]
     assert any("Connect to the recorder" in text for text in texts)
     assert settings_dialog.TABS["cloud"] == "Cloud"
 
@@ -152,7 +159,10 @@ def test_an_older_recorder_without_a_debug_log_path_shows_no_folder(qtbot, monke
     dlg = _dialog(qtbot, monkeypatch, {"debug": {"gst_log": "debug", "extended": True}})
     assert dlg._extended_debug.isChecked() and dlg._gst_log.isEnabled()
     assert dlg.log_folder() is None
-    labels = [label.text() for label in dlg._stack.widget(6).findChildren(QLabel)]
+    labels = [
+        label.text()
+        for label in dlg._stack.widget(list(TABS).index("home_assistant")).findChildren(QLabel)
+    ]
     assert "Debug Log:" not in labels
 
 
@@ -200,8 +210,14 @@ def test_record_from_boot_is_offered_on_windows_too(qtbot, monkeypatch) -> None:
         monkeypatch.setattr(settings_dialog.sys, "platform", platform)
         dlg = _dialog(qtbot, monkeypatch, startup=StartupPrefs(at_login=True, at_boot=True))
         assert dlg._at_boot.isChecked()
-        assert dlg._at_boot.parentWidget().isVisibleTo(dlg._stack.widget(4)) is shown, platform
-        hints = [label.text() for label in dlg._stack.widget(4).findChildren(QLabel)]
+        assert (
+            dlg._at_boot.parentWidget().isVisibleTo(dlg._stack.widget(list(TABS).index("startup")))
+            is shown
+        ), platform
+        hints = [
+            label.text()
+            for label in dlg._stack.widget(list(TABS).index("startup")).findChildren(QLabel)
+        ]
         assert settings_dialog.boot_hint_text(platform) in hints
 
 
@@ -211,7 +227,7 @@ def test_cloud_before_sign_in_is_a_windows_option_of_recording_from_boot(
     for platform, shown in (("win32", True), ("linux", False)):
         monkeypatch.setattr(settings_dialog.sys, "platform", platform)
         dlg = _dialog(qtbot, monkeypatch, startup=StartupPrefs(at_login=True, at_boot=False))
-        page = dlg._stack.widget(4)
+        page = dlg._stack.widget(list(TABS).index("startup"))
         assert dlg._cloud_at_boot.isVisibleTo(page) is shown, platform
         # Off by default, and only with recording from boot on.
         assert not dlg._cloud_at_boot.isChecked() and not dlg._cloud_at_boot.isEnabled()

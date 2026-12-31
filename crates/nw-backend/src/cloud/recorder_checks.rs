@@ -3,7 +3,8 @@
 //! Anyone who sees the recorder's cameras in the portal reads each camera's
 //! stream health, picture health and recording gaps. Its owners and admins
 //! also read the latest recording proof and how many days of footage are
-//! kept, run "Test My System", read why an event alerted or did not, and
+//! kept, run "Test My System", see what takes disk space and remove the older
+//! part of it (never recordings), read why an event alerted or did not, and
 //! snooze a camera's alerts. Everything else about these (their settings,
 //! confirming a camera's view, sending the digest) stays in the app on the
 //! recorder's computer, and so does the camera security check.
@@ -26,11 +27,14 @@ pub const VIEWER_METHODS: [&str; 3] = [
 ];
 
 /// Owners and admins only.
-pub const MANAGER_METHODS: [&str; 7] = [
+pub const MANAGER_METHODS: [&str; 10] = [
     "recording.proof.last_report",
     "recording.proof.start",
     "recording.proof.status",
     "storage.retention_forecast",
+    "disk_use.get",
+    "disk_use.clear",
+    "disk_use.cancel",
     "alerts.explain",
     "alerts.snooze",
     "alerts.unsnooze",
@@ -88,6 +92,18 @@ pub fn request(method: &str, params: &Map<String, Value>) -> Result<Map<String, 
         }
         "recording.proof.start" => {
             for key in ["window", "verify_playback", "check_clocks"] {
+                if let Some(value) = params.get(key) {
+                    out.insert(key.into(), value.clone());
+                }
+            }
+        }
+        "disk_use.get" => {
+            if let Some(refresh) = params.get("refresh").and_then(Value::as_bool) {
+                out.insert("refresh".into(), json!(refresh));
+            }
+        }
+        "disk_use.clear" => {
+            for key in ["items", "older_than_months"] {
                 if let Some(value) = params.get(key) {
                     out.insert(key.into(), value.clone());
                 }

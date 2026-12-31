@@ -159,6 +159,8 @@ pub enum Action {
     CameraRemoved,
     RecordingExported,
     EventDeleted,
+    /// Older data was removed to free disk space (`disk_use`).
+    DiskSpaceFreed,
     AuditExported,
     /// A browser or phone was approved for web-portal requests.
     DeviceAdded,
@@ -208,6 +210,7 @@ impl Action {
         Self::CameraRemoved,
         Self::RecordingExported,
         Self::EventDeleted,
+        Self::DiskSpaceFreed,
         Self::AuditExported,
         Self::DeviceAdded,
         Self::DeviceRevoked,
@@ -242,6 +245,7 @@ impl Action {
             Self::CameraRemoved => "camera_removed",
             Self::RecordingExported => "recording_exported",
             Self::EventDeleted => "event_deleted",
+            Self::DiskSpaceFreed => "disk_space_freed",
             Self::AuditExported => "audit_exported",
             Self::DeviceAdded => "device_added",
             Self::DeviceRevoked => "device_revoked",
@@ -484,6 +488,7 @@ mod tests {
                 "camera_removed",
                 "recording_exported",
                 "event_deleted",
+                "disk_space_freed",
                 "audit_exported",
                 "device_added",
                 "device_revoked",

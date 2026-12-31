@@ -779,3 +779,54 @@ async fn the_retention_forecast_is_a_cached_read_for_admins_only() {
     );
     let _ = std::fs::remove_file(path);
 }
+
+/// Disk space is seen and freed by admins only; the request is checked, and
+/// what was removed is in the audit log.
+#[tokio::test]
+async fn disk_space_is_for_admins_and_a_removal_is_audited() {
+    let (state, handler, path) = security_handler("disk-use");
+    let methods = ["disk_use.get", "disk_use.clear", "disk_use.cancel"];
+    for user in ["viewer", "operator"] {
+        let token = security_login(&handler, user).await;
+        for method in methods {
+            let denied = security_call(&handler, &token, method, json!({})).await;
+            assert_eq!(denied["error"]["code"], NOT_ALLOWED, "{user}: {denied}");
+        }
+    }
+    let admin = security_login(&handler, "admin").await;
+    let first = security_call(&handler, &admin, "disk_use.get", json!({})).await;
+    assert!(first["result"]["items"].is_array(), "{first}");
+    for bad in [
+        json!({}),
+        json!({"items": [], "older_than_months": 1}),
+        json!({"items": ["recordings"], "older_than_months": 1}),
+        json!({"items": ["audit"], "older_than_months": 1}),
+        json!({"items": ["logs"]}),
+        json!({"items": ["logs"], "older_than_months": -1}),
+        json!({"items": ["logs"], "older_than_months": 121}),
+    ] {
+        let refused = security_call(&handler, &admin, "disk_use.clear", bad.clone()).await;
+        assert!(refused.get("error").is_some(), "{bad}: {refused}");
+    }
+    let cleared = security_call(
+        &handler,
+        &admin,
+        "disk_use.clear",
+        json!({"items": ["logs"], "older_than_months": 3}),
+    )
+    .await;
+    assert_eq!(cleared["result"]["job"]["items"], json!(["logs"]), "{cleared}");
+    let entries = security_call(
+        &handler,
+        &admin,
+        "audit.list",
+        json!({"action": "disk_space_freed"}),
+    )
+    .await;
+    let entries = entries["result"]["entries"].as_array().unwrap();
+    assert_eq!(entries[0]["actor"], "admin");
+    assert_eq!(entries[0]["result"], "ok", "{}", entries[0]);
+    assert_eq!(entries[0]["target"], "logs");
+    let _ = std::fs::remove_dir_all(state.read().await.config_path.with_extension("places"));
+    let _ = std::fs::remove_file(path);
+}

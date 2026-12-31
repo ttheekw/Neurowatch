@@ -40,6 +40,7 @@ pub struct RpcHandler {
     state: Arc<RwLock<AppState>>,
     recording: RecordingHandler,
     storage: StorageHandler,
+    disk_use: super::disk_use_handler::DiskUseHandler,
     playback: PlaybackHandler,
     export: ExportHandler,
     alerts: super::alerts_handler::AlertsHandler,
@@ -291,6 +292,7 @@ impl RpcHandler {
     ) -> Self {
         let recording = RecordingHandler::new(Arc::clone(&state));
         let storage = StorageHandler::new(Arc::clone(&state));
+        let disk_use = super::disk_use_handler::DiskUseHandler::new(Arc::clone(&state));
         let playback = PlaybackHandler::new(Arc::clone(&state));
         let export = ExportHandler::new(Arc::clone(&state));
         let alerts = super::alerts_handler::AlertsHandler::new(Arc::clone(&state));
@@ -309,6 +311,7 @@ impl RpcHandler {
             state,
             recording,
             storage,
+            disk_use,
             playback,
             export,
             alerts,
@@ -467,6 +470,7 @@ impl RpcHandler {
             m if m.starts_with("recording.proof.") => self.proof.dispatch(m, params).await,
             m if m.starts_with("recording.") => self.recording.dispatch(m, params).await,
             m if m.starts_with("storage.") => self.storage.dispatch(m, params).await,
+            m if m.starts_with("disk_use.") => self.disk_use.dispatch(m, params).await,
             m if m.starts_with("playback.") => self.playback.dispatch(m, params).await,
             m if m.starts_with("export.") => self.export.dispatch(m, params).await,
             m if m.starts_with("alerts.") => self.alerts.dispatch(m, params).await,

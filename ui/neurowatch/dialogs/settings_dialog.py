@@ -261,6 +261,7 @@ TABS = {
     "wall": "Video Wall",
     "recording": "Recording",
     "archive": "Archive",
+    "disk": "Disk Space",
     "startup": "Startup",
     "cloud": "Cloud",
     "home_assistant": "Home Assistant",
@@ -286,7 +287,8 @@ _BUILD_EVERY_MS = 25
 class SettingsDialog(QDialog):
     """Settings pages (``TABS``), picked in a sidebar: General, Video Wall
     (with the live preview frame rates), Recording (with the storage
-    calculator), Archive, Startup (what starts at sign-in and at boot,
+    calculator), Archive, Disk Space (what NeuroWatch keeps, and deleting the
+    older part of it), Startup (what starts at sign-in and at boot,
     fullscreen), Cloud (link to NeuroWatch Cloud), Home Assistant, License
     (the camera limit's tier, activation), Recording Proof (the daily digest,
     and "Test my system…", which asks the window through
@@ -329,6 +331,7 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Settings")
         self._proof_panel: QWidget | None = None
+        self._disk_panel: QWidget | None = None
         screen = screen_of(parent)
         available = screen.availableGeometry() if screen is not None else None
         minimum = _MIN_WIDTH
@@ -411,6 +414,7 @@ class SettingsDialog(QDialog):
             ("recording", self._build_watermark),
             ("recording", self._build_calculator),
             ("archive", lambda: self._build_archive(archive)),
+            ("disk", self._build_disk),
             ("startup", lambda: self._build_startup(prefs, startup_note)),
             ("cloud", self._build_cloud),
             ("home_assistant", self._build_home_assistant),
@@ -1409,6 +1413,15 @@ class SettingsDialog(QDialog):
         if changed is not None:
             changed.connect(self.license_changed)
 
+    def _build_disk(self) -> None:
+        """The disk space panel is made when the page is first shown (it asks
+        the recorder for ``disk_use.get``); without a recorder, a hint."""
+        if self._endpoint is None:
+            hint = QLabel("Connect to the recorder to see what takes its disk space.")
+            hint.setWordWrap(True)
+            set_label_role(hint, "hint")
+            self._pages["disk"].addWidget(hint)
+
     def _build_proof(self) -> None:
         """The daily proof panel is made when the tab is first shown (it asks
         the recorder for ``recording.proof.config.get``); without a recorder,
@@ -1440,6 +1453,12 @@ class SettingsDialog(QDialog):
 
             self._mqtt_panel = MqttPanel(endpoint=self._endpoint)
             self._pages["home_assistant"].insertWidget(1, self._mqtt_panel)  # under the title
+            return
+        if list(TABS)[index] == "disk" and self._disk_panel is None and self._endpoint is not None:
+            from neurowatch.widgets.disk_use_panel import DiskUsePanel
+
+            self._disk_panel = DiskUsePanel(endpoint=self._endpoint)
+            self._pages["disk"].insertWidget(1, self._disk_panel)  # under the page's title
             return
         if (
             list(TABS)[index] == "proof"
@@ -2362,8 +2381,11 @@ class SettingsDialog(QDialog):
                 worker.done.disconnect(slot)
             except (RuntimeError, TypeError):
                 pass
-            if worker.isRunning():
-                worker.wait(2000)
+            try:
+                if worker.isRunning():
+                    worker.wait(2000)
+            except RuntimeError:  # it ended before every page was built, and is gone
+                continue
             retire(worker)  # still running: kept until it finishes, never destroyed running
         self._scan_worker = None
         self._archive_worker = None

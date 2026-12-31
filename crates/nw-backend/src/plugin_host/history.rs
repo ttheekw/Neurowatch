@@ -1,7 +1,7 @@
 //! Durable drawing history. Producers only try a bounded queue; SQLite and
 //! readers run separately, so a slow disk cannot stall plugin media or cameras.
 use nw_analytics_protocol::messages::OverlayItem;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::sync::{mpsc, Arc, Mutex};
 
@@ -9,6 +9,9 @@ const QUEUE: usize = 256;
 pub const PAGE: usize = 128;
 const MAX_RECORD_BYTES: usize = 64 * 1024;
 const MAX_DATABASE_PAGES: u32 = 131_072; // 512 MiB at the default 4 KiB page size
+/// Empty room worth giving back, and the most that is rewritten for it.
+const COMPACT_EMPTY_BYTES: u64 = 4 * 1024 * 1024;
+const COMPACT_USED_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HistoryError {
@@ -187,6 +190,105 @@ impl History {
         Ok(total)
     }
 
+    /// The cameras with stored drawings, each found by one step on the index.
+    fn cameras(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+        let mut query = conn.prepare_cached(
+            "SELECT camera_id FROM analytics_drawings WHERE camera_id > ?1 \
+             ORDER BY camera_id LIMIT 1",
+        )?;
+        let mut cameras: Vec<String> = Vec::new();
+        loop {
+            let after = cameras.last().map_or("", String::as_str);
+            match query.query_row([after], |row| row.get(0)).optional()? {
+                Some(camera) => cameras.push(camera),
+                None => return Ok(cameras),
+            }
+        }
+    }
+
+    /// Bytes and drawings older than each of `cutoffs_ms` (latest first), and
+    /// the bytes of the database that are empty; those count as freed too
+    /// where [`Self::compact`] would give them back. On a connection of its own,
+    /// in short reads: the writer waits for none of it.
+    pub fn older_than(&self, cutoffs_ms: &[i64]) -> Result<(Vec<(u64, u64)>, u64), String> {
+        let reader = crate::recording::proof::index::Reader::of(&self.db);
+        let number =
+            |sql: &str| reader.with(|conn| conn.query_row(sql, [], |r| r.get::<_, u64>(0)));
+        let page = number("PRAGMA page_size")?;
+        let empty = number("PRAGMA freelist_count")?;
+        let used = number("PRAGMA page_count")?.saturating_sub(empty) * page;
+        let mut counts = vec![0u64; cutoffs_ms.len()];
+        let mut all = 0u64;
+        for camera in reader.with(Self::cameras)? {
+            // From the latest cutoff back, until none is older.
+            let before = |cutoff_us: i64| {
+                reader.with(|conn| {
+                    conn.prepare_cached(
+                        "SELECT COUNT(*) FROM analytics_drawings WHERE camera_id=?1 AND time_us<?2",
+                    )?
+                    .query_row(params![camera, cutoff_us], |row| row.get::<_, u64>(0))
+                })
+            };
+            all += before(i64::MAX)?;
+            for (count, cutoff) in counts.iter_mut().zip(cutoffs_ms) {
+                let older = before(cutoff.saturating_mul(1000))?;
+                if older == 0 {
+                    break;
+                }
+                *count += older;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        // Their share of what the database holds.
+        let bytes = |count: u64| {
+            let older = (used as f64 * count as f64 / all.max(1) as f64) as u64;
+            if worth_compacting(older + empty * page, used.saturating_sub(older)) {
+                older + empty * page
+            } else {
+                older
+            }
+        };
+        Ok((
+            counts.into_iter().map(|n| (bytes(n), n)).collect(),
+            empty.saturating_mul(page),
+        ))
+    }
+
+    /// Remove at most `limit` drawings of one camera from before `before_us`;
+    /// how many. 0: there are none left.
+    pub fn remove_older(&self, before_us: i64, limit: usize) -> Result<usize, HistoryError> {
+        let conn = self.db.lock().map_err(|_| HistoryError::Unavailable)?;
+        for camera in Self::cameras(&conn)? {
+            let removed = conn
+                .prepare_cached(
+                    "DELETE FROM analytics_drawings WHERE id IN (SELECT id FROM analytics_drawings \
+                     WHERE camera_id=?1 AND time_us<?2 ORDER BY time_us LIMIT ?3)",
+                )?
+                .execute(params![camera, before_us, limit])?;
+            if removed > 0 {
+                return Ok(removed);
+            }
+        }
+        Ok(0)
+    }
+
+    /// Give the database's empty room back to the drive, when there is much
+    /// of it and little to rewrite (new drawings wait meanwhile, and are
+    /// dropped if it takes long); the bytes given back. Otherwise the room
+    /// stays for new drawings.
+    pub fn compact(&self) -> Result<u64, HistoryError> {
+        let conn = self.db.lock().map_err(|_| HistoryError::Unavailable)?;
+        let number = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, u64>(0));
+        let page = number("PRAGMA page_size")?;
+        let empty = number("PRAGMA freelist_count")?.saturating_mul(page);
+        let size = number("PRAGMA page_count")?.saturating_mul(page);
+        if !worth_compacting(empty, size.saturating_sub(empty)) {
+            return Ok(0);
+        }
+        conn.execute_batch("VACUUM;")?;
+        Ok(size.saturating_sub(number("PRAGMA page_count")?.saturating_mul(page)))
+    }
+
     /// A streaming JSON Lines sidecar in capture time. Rows never require the
     /// video to be decoded or altered. The footer reports the bounded size cap.
     pub fn write_sidecar(
@@ -292,6 +394,10 @@ impl History {
         }
         result
     }
+}
+
+fn worth_compacting(empty: u64, used: u64) -> bool {
+    empty >= COMPACT_EMPTY_BYTES && used <= COMPACT_USED_BYTES
 }
 
 fn insert(conn: &Connection, drawing: &DrawingRecord) -> rusqlite::Result<()> {

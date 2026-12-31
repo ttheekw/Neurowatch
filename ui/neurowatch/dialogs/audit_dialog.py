@@ -66,6 +66,7 @@ ACTION_LABELS = {
     "camera_removed": "Camera removed",
     "recording_exported": "Clip exported",
     "event_deleted": "Event deleted",
+    "disk_space_freed": "Disk space freed",
     "audit_exported": "Audit log exported",
     "device_added": "Device approved",
     "device_revoked": "Device removed",

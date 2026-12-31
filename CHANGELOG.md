@@ -7,6 +7,11 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
 ## 0.3.0 (unreleased)
 
+- **See what takes disk space, and clear the old part of it.** **Settings → Disk Space**
+  (and the recorder's settings on the web) lists recordings, events, pictures, plugin
+  drawings, exported clips and logs, largest first. Choose an age, from one month to ten
+  years, and delete what is older. Recordings, bookmarks that keep their footage and the
+  last 24 hours always stay.
 - **The controls of the tile you click are under the camera list**: move and zoom,
   saved views, sound and Talk; Play and Stop for a SMARTV. With the panels hidden, and in
   extra windows, they appear over the video while you move the mouse. The PTZ window is

@@ -171,6 +171,9 @@ pub struct AppState {
     /// The latest retention forecast (`recording::retention_forecast`),
     /// measured in the background and read by `storage.retention_forecast`.
     pub retention_forecast: Arc<crate::recording::retention_forecast::ForecastCache>,
+    /// What NeuroWatch keeps on this computer, as last measured, and the
+    /// removal under way (`disk_use`).
+    pub disk_use: Arc<crate::disk_use::DiskUse>,
 }
 
 impl AppState {
@@ -281,6 +284,7 @@ impl AppState {
             proof: Arc::default(),
             security: Arc::default(),
             retention_forecast: Arc::default(),
+            disk_use: Arc::default(),
         };
         state.sync_pool();
         state
