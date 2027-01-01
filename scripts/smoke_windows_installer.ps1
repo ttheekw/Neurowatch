@@ -68,6 +68,17 @@ $TaskArguments = Get-TaskValue $Action 'Arguments' ''
 if ($TaskCommand -ne (Join-Path $Destination 'app\neurowatch-ui\neurowatch-ui.exe') -or $TaskArguments -ne 'service boot') {
     throw "The startup task runs $TaskCommand $TaskArguments"
 }
+# The administrator step above made NeuroWatch's folders: the user's own app,
+# which does not run as administrator, must be let in by name.
+$Sid = [System.Security.Principal.SecurityIdentifier]
+foreach ($Folder in @((Join-Path $env:LOCALAPPDATA 'Neurowatch'), (Join-Path $env:LOCALAPPDATA 'Neurowatch\logs'))) {
+    if (-not (Test-Path $Folder)) { throw "The startup task's registration made no $Folder" }
+    $Mine = @((Get-Acl $Folder).GetAccessRules($true, $true, $Sid) | Where-Object {
+        $_.IdentityReference.Value -eq $Me.User.Value -and $_.AccessControlType -eq 'Allow' -and
+        ($_.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::Modify) -eq [System.Security.AccessControl.FileSystemRights]::Modify
+    })
+    if ($Mine.Count -eq 0) { throw "The user's own app cannot write to $Folder" }
+}
 # The build SDK must not satisfy missing runtime DLLs or plugins during testing.
 $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notmatch 'gstreamer' }) -join ';'
 $Sdk = $env:GSTREAMER_1_0_ROOT_MSVC_X86_64

@@ -22,6 +22,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from neurowatch.utils.private_files import make_private_dir
+
 #: What the plugin takes (``models::MAX_ID``, ``library::MAX_BYTES``).
 MAX_NAME = 64
 MAX_BYTES = 512 * 1024 * 1024
@@ -149,7 +151,7 @@ def hand_over(folder: Path, file: Path, name: str, classes: Path | None = None) 
     """Copy a model in for the plugin to check; its token. The request comes
     last, so the plugin never sees half a model."""
     incoming = folder / "incoming"
-    incoming.mkdir(mode=0o700, parents=True, exist_ok=True)
+    make_private_dir(incoming)
     token = uuid.uuid4().hex
     model = incoming / f"{token}.onnx"
     names = incoming / f"{token}.classes.json"

@@ -1,7 +1,8 @@
 """Files and folders only their owner can read: copies of the config (it has
 camera passwords), and the logs (camera names and addresses, event history).
 
-On Windows these are plain calls: per-user folders there are already private.
+On Windows these are plain calls: what is created in the user's own folders
+takes their permissions, which let in that user, administrators and the system.
 """
 
 from __future__ import annotations
@@ -14,6 +15,23 @@ from typing import IO, Any
 PRIVATE_FILE_MODE = 0o600
 PRIVATE_DIR_MODE = 0o700
 _CHUNK = 1 << 20
+_WINDOWS = os.name == "nt"
+
+
+def make_private_dir(path: str | os.PathLike[str]) -> Path:
+    """Create ``path`` (and its parents), owner-only when it is new.
+
+    Never with a mode on Windows: Python turns 0o700 there into "the folder's
+    owner only", and what an elevated program creates belongs to Administrators.
+    A folder made by setup's administrator step, or by the startup task, then
+    kept the user's own app out of its logs and database.
+    """
+    folder = Path(path)
+    if _WINDOWS:
+        folder.mkdir(parents=True, exist_ok=True)
+    else:
+        folder.mkdir(mode=PRIVATE_DIR_MODE, parents=True, exist_ok=True)
+    return folder
 
 
 def private_dir(path: str | os.PathLike[str]) -> Path:
@@ -22,9 +40,8 @@ def private_dir(path: str | os.PathLike[str]) -> Path:
     Parents are left as they are; a folder made loose by an earlier version is
     tightened.
     """
-    folder = Path(path)
-    folder.mkdir(mode=PRIVATE_DIR_MODE, parents=True, exist_ok=True)
-    if os.name != "nt":
+    folder = make_private_dir(path)
+    if not _WINDOWS:
         os.chmod(folder, PRIVATE_DIR_MODE)
     return folder
 

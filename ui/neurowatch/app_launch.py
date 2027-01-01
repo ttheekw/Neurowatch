@@ -22,7 +22,7 @@ import os
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import IO, Any
 
 from PySide6.QtCore import QEventLoop, QObject, QThread, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -173,10 +173,15 @@ def start_tray() -> bool:
     if not probe_lock.acquire():
         return False  # the tray holds it
     probe_lock.release()
+    try:
+        log: IO[Any] | None = open_private(log_path("tray"))  # the child keeps its own copy
+    except OSError:
+        logger.warning("The tray runs without its log", exc_info=True)
+        log = None
     kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
-        "stderr": open_private(log_path("tray")),  # owner only; the child keeps its own copy
+        "stderr": subprocess.DEVNULL if log is None else log,
         "close_fds": True,
     }
     if IS_WINDOWS:
@@ -189,7 +194,8 @@ def start_tray() -> bool:
         logger.exception("Could not start the NeuroWatch tray")
         return False
     finally:
-        kwargs["stderr"].close()
+        if log is not None:
+            log.close()
     return True
 
 

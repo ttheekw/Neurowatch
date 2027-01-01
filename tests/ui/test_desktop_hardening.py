@@ -6,14 +6,16 @@ from __future__ import annotations
 import io
 import logging
 import os
+import re
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from neurowatch import headless, tray
+from neurowatch import app_launch, headless, tray
 from neurowatch.cloud import headless as cloud
 from neurowatch.service import paths
 from neurowatch.service.manager import (
@@ -22,9 +24,11 @@ from neurowatch.service.manager import (
     systemd_unit,
     tray_desktop_entry,
 )
+from neurowatch.utils import private_files
 from neurowatch.utils.private_files import (
     PrivateRotatingFileHandler,
     copy_private,
+    make_private_dir,
     open_private,
     private_dir,
 )
@@ -294,3 +298,51 @@ def test_a_checkout_keeps_the_backend_overrides(
     monkeypatch.delattr(sys, "frozen", raising=False)
     monkeypatch.setenv("NW_BACKEND_BIN", str(tmp_path / "mine"))
     assert paths.packaged_backend() == tmp_path / "mine"
+
+
+# -- folders made by an administrator step on Windows -------------------------
+
+
+def test_windows_folders_take_the_users_own_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Python makes 0o700 "the owner only" on Windows, and setup's administrator
+    step made the folders Administrators': the app could not open (2027-01-01)."""
+    modes: list[object] = []
+    real = Path.mkdir
+
+    def mkdir(self: Path, *args: object, **kwargs: object) -> None:
+        modes.append(args[0] if args else kwargs.get("mode"))
+        real(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(private_files, "_WINDOWS", True)
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+    private_dir(tmp_path / "state" / "logs")
+    make_private_dir(tmp_path / "other")
+    assert (tmp_path / "state" / "logs").is_dir() and (tmp_path / "other").is_dir()
+    assert modes and all(mode in (None, 0o777) for mode in modes)
+
+
+def test_folders_are_made_private_in_one_place() -> None:
+    package = Path(private_files.__file__).parents[1]
+    made = [
+        str(file.relative_to(package))
+        for file in package.rglob("*.py")
+        if re.search(r"(mkdir|makedirs)\([^)]*(mode=|0o7)", file.read_text(encoding="utf-8"))
+    ]
+    assert made == [str(Path("utils") / "private_files.py")], "use make_private_dir"
+
+
+def test_the_tray_starts_without_its_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A log that cannot be opened closed the whole app at its first start."""
+    started: list[dict[str, object]] = []
+
+    def refused(*_args: object, **_kwargs: object) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(app_launch, "lock_path", lambda name: tmp_path / f"{name}.lock")
+    monkeypatch.setattr(app_launch, "log_path", lambda name: tmp_path / f"{name}.log")
+    monkeypatch.setattr(app_launch, "open_private", refused)
+    monkeypatch.setattr(app_launch.subprocess, "Popen", lambda _cmd, **kw: started.append(kw))
+    assert app_launch.start_tray()
+    assert started[0]["stderr"] == subprocess.DEVNULL

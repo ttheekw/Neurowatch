@@ -61,6 +61,7 @@ from neurowatch.cloud.cloud_link import (
     device_error,
     unix_time,
 )
+from neurowatch.utils.private_files import make_private_dir
 
 logger = logging.getLogger(__name__)
 
@@ -369,7 +370,7 @@ class AssistantStore:
         """Write the settings at once (a new owner-only file put in place)."""
         path = self.path
         folder = path.parent
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        make_private_dir(folder)
         text = json.dumps(state.to_json(), indent=2, sort_keys=True) + "\n"
         fd, temporary = tempfile.mkstemp(prefix=".local-assistant-", dir=folder)
         try:
