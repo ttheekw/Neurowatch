@@ -309,6 +309,23 @@ fn set_session_end(fixture: &Fixture, session_id: &str, session_expires_at: &str
     assert_eq!(changed, 1, "expected exactly one session row to age");
 }
 
+/// Move a session's stored grant expiry, in the database the running server reads.
+///
+/// The same reasoning as [`set_session_end`]: a test that needs a grant to have
+/// lapsed ages its row rather than issuing a short TTL and sleeping past it.
+/// Grants are issued on a whole-second clock, so a grant's real lifetime is
+/// anywhere from one second less than its TTL up to the TTL — for a one-second
+/// TTL, possibly no time at all before the edge gets to spend it.
+fn set_grant_expiry(fixture: &Fixture, session_id: &str, grant_expires_at: &str) {
+    let changed = database_connection(fixture)
+        .execute(
+            "UPDATE media_sessions SET grant_expires_at=?2 WHERE session_id=?1",
+            rusqlite::params![session_id, grant_expires_at],
+        )
+        .expect("age the grant");
+    assert_eq!(changed, 1, "expected exactly one session row to age");
+}
+
 async fn set_policy(fixture: &Fixture, allow_main: bool, max_sessions: u32) {
     let (status, body) = fixture
         .server
@@ -809,14 +826,19 @@ async fn a_renewal_the_policy_no_longer_permits_frees_its_concurrency_slot() {
 
 #[tokio::test]
 async fn adversarial_grant_denials_are_audited_without_presented_material() {
-    let fixture = fixture(
-        "grant-denial-audit",
-        MediaSetup::default().with_grant_ttl(1),
-    )
-    .await;
+    // The default TTL, not a one-second one: with a whole-second clock a
+    // one-second grant can lapse before the edge spends it, so the fresh-grant
+    // spend and its replay below would race the clock. Expiry is produced
+    // deterministically instead (see below); real, waited-out expiry is
+    // `an_expired_grant_cannot_be_spent`.
+    let fixture = fixture("grant-denial-audit", MediaSetup::default()).await;
     let (status, handoff) = fixture.open_session(VIEWER, "sub").await;
     assert_eq!(status, 201, "{handoff}");
     let grant = handoff["grant"].as_str().expect("grant").to_owned();
+    let session_id = handoff["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_owned();
 
     let mut forged_segments: Vec<String> = grant.split('.').map(str::to_owned).collect();
     let replacement = if forged_segments[2].starts_with('A') {
@@ -886,13 +908,32 @@ async fn adversarial_grant_denials_are_audited_without_presented_material() {
         .await;
     assert_eq!(status, 400, "malformed open: {body}");
 
-    tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
-    let (status, body) = fixture.consume(&grant).await;
-    assert_eq!(status, 410, "expired grant: {body}");
+    // The control plane enforces expiry in two places, and both must deny and
+    // audit. First the window signed into the grant: a genuinely signed grant
+    // for this session whose window has already closed.
+    let (_, lapsed_start) = canonical_utc(-120);
+    let (_, lapsed_end) = canonical_utc(-60);
+    let mut lapsed_payload = decode_grant_payload(&grant);
+    lapsed_payload["issued_at_utc"] = json!(lapsed_start);
+    lapsed_payload["not_before_utc"] = json!(lapsed_start);
+    lapsed_payload["expires_at_utc"] = json!(lapsed_end);
+    let lapsed = signed_grant_payload(&lapsed_payload);
+    let (status, body) = fixture.consume(&lapsed).await;
+    assert_eq!(status, 410, "grant past its signed window: {body}");
+    assert_eq!(body["error"], "grant_expired");
 
-    let (_, fresh) = fixture.open_session(VIEWER, "sub").await;
+    // Then the expiry stored with the session, which the one-time spend checks
+    // even when the grant's own signed window is still open.
+    set_grant_expiry(&fixture, &session_id, &lapsed_end);
+    let (status, body) = fixture.consume(&grant).await;
+    assert_eq!(status, 410, "grant past its stored expiry: {body}");
+    assert_eq!(body["error"], "grant_expired");
+
+    let (status, fresh) = fixture.open_session(VIEWER, "sub").await;
+    assert_eq!(status, 201, "fresh session: {fresh}");
     let fresh_grant = fresh["grant"].as_str().expect("fresh grant");
-    assert_eq!(fixture.consume(fresh_grant).await.0, 200);
+    let (status, body) = fixture.consume(fresh_grant).await;
+    assert_eq!(status, 200, "fresh grant: {body}");
     let (status, body) = fixture.consume(fresh_grant).await;
     assert_eq!(status, 409, "replayed grant: {body}");
 
@@ -919,10 +960,20 @@ async fn adversarial_grant_denials_are_audited_without_presented_material() {
             "missing safe denial {expected}: {rows:?}"
         );
     }
+    // One expiry denial per enforcement point, so neither can go unaudited
+    // behind the other.
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.0 == "grant_denied" && row.1.as_deref() == Some("grant_expired"))
+            .count(),
+        2,
+        "both expiry checks must audit their denial: {rows:?}"
+    );
     let rendered = format!("{rows:?}");
     for forbidden in [
         &forged,
         &malformed_scope,
+        &lapsed,
         VIEWER,
         "secret",
         "192.168",
