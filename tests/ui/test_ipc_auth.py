@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 import json
+import os
 import socket
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -246,3 +249,24 @@ def test_the_trays_status_reads_send_the_token_with_every_request(data_home: Pat
     assert methods[0] == "system.status"
     assert "camera.status_all" in methods and "cloud.status" in methods
     assert {r.get("auth") for r in received} == {"tray-token"}
+
+
+def test_windows_libraries_are_not_shared_between_threads() -> None:
+    """``ctypes.windll`` keeps one set of argument types for the whole app: two
+    threads looking up the token's folder at once broke each other's call
+    (2027-01-01). ``ctypes.WinDLL(...)`` gives each caller its own."""
+    package = Path(auth.__file__).parents[1]
+    shared = [
+        f"{file.relative_to(package)}:{node.lineno}"
+        for file in package.rglob("*.py")
+        for node in ast.walk(ast.parse(file.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Attribute) and node.attr in ("windll", "oledll")
+    ]
+    assert shared == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="asks Windows")
+def test_many_threads_find_the_folder_at_once() -> None:
+    with ThreadPoolExecutor(8) as pool:
+        found = list(pool.map(lambda _n: auth._known_local_app_data(), range(2000)))
+    assert found[0] is not None and set(found) == {found[0]}

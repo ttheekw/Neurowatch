@@ -12,6 +12,7 @@ the [releases page](https://github.com/ttheekw/Neurowatch/releases).
   Windows' administrators only, and the app stopped with "Permission denied". An install
   that has this keeps the folder: uninstall NeuroWatch, delete
   `%LOCALAPPDATA%\Neurowatch`, and install this version.
+- **Windows: a desktop alert check no longer fails now and then** while the app starts.
 
 ## 0.3.2 (2027-01-01)
 

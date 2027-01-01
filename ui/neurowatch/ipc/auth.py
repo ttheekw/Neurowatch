@@ -27,35 +27,30 @@ def _known_local_app_data() -> Path | None:
     import uuid
     from ctypes import wintypes
 
-    class _Guid(ctypes.Structure):
-        _fields_ = [
-            ("data1", wintypes.DWORD),
-            ("data2", wintypes.WORD),
-            ("data3", wintypes.WORD),
-            ("data4", ctypes.c_ubyte * 8),
-        ]
-
-    folder = uuid.UUID("F1B32785-6FBA-4FCF-9D55-7B8E7F157091")
-    guid = _Guid(folder.time_low, folder.time_mid, folder.time_hi_version)
-    guid.data4[:] = list(folder.bytes[8:])
+    # FOLDERID_LocalAppData, in the memory layout of a Windows GUID.
+    folder = uuid.UUID("F1B32785-6FBA-4FCF-9D55-7B8E7F157091").bytes_le
     found = ctypes.c_void_p()
     try:
-        windll = ctypes.windll  # type: ignore[attr-defined]
-        windll.shell32.SHGetKnownFolderPath.argtypes = [
-            ctypes.POINTER(_Guid),
+        # Libraries of this call's own: ``ctypes.windll`` is shared by every
+        # thread, and two looking the folder up at once changed each other's
+        # argument types.
+        shell32 = ctypes.WinDLL("shell32")  # type: ignore[attr-defined]
+        ole32 = ctypes.WinDLL("ole32")  # type: ignore[attr-defined]
+        shell32.SHGetKnownFolderPath.argtypes = [
+            ctypes.c_char_p,
             wintypes.DWORD,
             wintypes.HANDLE,
             ctypes.POINTER(ctypes.c_void_p),
         ]
-        result = windll.shell32.SHGetKnownFolderPath(
-            ctypes.byref(guid), 0, None, ctypes.byref(found)
-        )
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ole32.CoTaskMemFree.restype = None
+        result = shell32.SHGetKnownFolderPath(folder, 0, None, ctypes.byref(found))
         try:
             if result != 0 or not found.value:
                 return None
             return Path(ctypes.wstring_at(found.value))
         finally:
-            windll.ole32.CoTaskMemFree(found)
+            ole32.CoTaskMemFree(found)
     except (AttributeError, OSError, ValueError):
         return None
 
