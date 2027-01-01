@@ -66,8 +66,11 @@ def test_the_faster_of_two_walls_is_asked_for_whoever_came_last(qtbot, ring, ord
 
 
 def test_one_that_stops_leaves_the_others_wish(qtbot, ring) -> None:
-    stays, goes = _Reading(4), _Reading(15)
+    stays = _Reading(4)
     try:
+        # It has asked before the other one comes: its thread may start late.
+        qtbot.waitUntil(lambda: _asked(ring) == (4_000, True))
+        goes = _Reading(15)
         qtbot.waitUntil(lambda: _asked(ring) == (15_000, True))
         goes.stop()
         assert _asked(ring) == (4_000, True), "not without a limit, and still NV12"
