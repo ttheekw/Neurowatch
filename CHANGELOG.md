@@ -5,6 +5,14 @@ publishes each version's section as its release notes, so every version needs on
 before it is tagged (`scripts/release_notes.py`). Earlier releases are listed on
 the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
+## 0.3.2 (2027-01-01)
+
+- **Windows: uninstalling removes everything.** The tray icon and an open NeuroWatch
+  window are closed first; before, the icon stayed and kept some program files in place.
+  Your settings and recordings are still kept.
+- **Windows: recording goes on until you confirm the uninstall.** Answering No no longer
+  leaves the cameras unrecorded.
+
 ## 0.3.1 (2027-01-01)
 
 - **Two people pressing Talk at the same moment** no longer both reach the camera's
