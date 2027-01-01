@@ -5,6 +5,14 @@ publishes each version's section as its release notes, so every version needs on
 before it is tagged (`scripts/release_notes.py`). Earlier releases are listed on
 the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
+## 0.3.3 (2027-01-01)
+
+- **Windows: NeuroWatch opens after a new install.** With **Start recording when
+  Windows starts** ticked, the folder for its logs and recording index could belong to
+  Windows' administrators only, and the app stopped with "Permission denied". An install
+  that has this keeps the folder: uninstall NeuroWatch, delete
+  `%LOCALAPPDATA%\Neurowatch`, and install this version.
+
 ## 0.3.2 (2027-01-01)
 
 - **Windows: uninstalling removes everything.** The tray icon and an open NeuroWatch
