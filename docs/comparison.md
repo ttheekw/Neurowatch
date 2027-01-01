@@ -22,7 +22,7 @@ The same comparison is on the website: [neurowatch.app/compare](https://neurowat
 | **Watch from anywhere without opening ports** | ✅ Optional cloud portal; the recorder connects out | 🟡 Your own VPN or reverse proxy, or Home Assistant's remote access | ✅ With a paid licence, through its P2P service | 🟡 Clients reach the server through a forwarded port or VPN | 🟡 Remote access is yours to set up | ✅ With a subscription | 🟡 Remote access is yours to set up | ✅ Through its cloud and smart-home apps | 🟡 A forwarded port, VPN or third-party tunnel |
 | **AI object detection** | 🟡 People, cars, dogs and the other everyday objects its model knows (80 kinds), with the free Detect plugin, on the processor, each kind with its own confidence. It runs as its own program, so recording never waits on it; no face recognition | ✅ Its main feature, with many accelerators, plus face recognition | 🟡 Through plugins | ❌ Motion detection; detection of people and cars in the version 4 preview | 🟡 Through an add-on | ✅ Built in with a paid licence, or through a separate AI server | ✅ Objects and faces | ✅ In the paid recorder, through detection plugins | ✅ Built in since version 6, or through a separate AI server |
 | **Home Assistant or MQTT** | ✅ MQTT with Home Assistant discovery: a Motion sensor and one per plugin that raises events, camera status and event pictures | ✅ Built for it | 🟡 Optional MQTT module and its own Home Assistant integration | ❌ No | 🟡 Basic MQTT since 1.38; Home Assistant has a ZoneMinder integration | ✅ MQTT | ✅ Home Assistant and MQTT | ✅ Home Assistant, MQTT, Apple Home, Google Home, Alexa | ✅ MQTT |
-| **Mobile app** | ❌ A web portal that works on phones; no app store app yet | 🟡 Installable web app, or through the Home Assistant app | ✅ Shinobi Go, free for the basics; paid licence for more | ✅ Yes | ✅ zmNinjaNg | ✅ Yes | ❌ Web interface | ✅ Yes | 🟡 iOS app; the Android app was withdrawn in November 2026 |
+| **Mobile app** | ❌ A web portal that works on phones; no app store app yet | 🟡 Installable web app, or through the Home Assistant app | ✅ Shinobi Go, free for the basics; paid licence for more | ✅ Yes | ✅ zmNinjaNg | ✅ Yes | ❌ Web interface | ✅ Yes | 🟡 Blue Iris has an iOS app. Blue Iris withdrew its Android app in November 2026. Phones can also use the Blue Iris web interface (UI3) |
 | **Maturity** | New, first released in 2026 | Since 2019, very active | Since 2016 | Many years; open source since 2019 | Since 2002 | Successor to iSpy | Since 2020 | Several years | Many years |
 
 ## Why people choose NeuroWatch
@@ -34,7 +34,7 @@ The same comparison is on the website: [neurowatch.app/compare](https://neurowat
 - **Works with Home Assistant.** Point it at your MQTT broker and every camera appears in Home Assistant by itself, with a Motion sensor and one sensor for each plugin that raises events, whether it is online and its latest event picture. Other automation systems can read the same MQTT topics.
 - **Light on the computer.** Recording, watching in a browser and exporting clips never decode the video, except to convert H.265 for a browser that can't play it. The recorder decodes only the cameras on screen, on the graphics card where it can, and motion analysis reuses those pictures instead of decoding again.
 - **Watch from anywhere, if you want to.** Link the recorder to NeuroWatch Cloud with a one-time code and watch live or recorded video in a browser, H.264 and H.265 alike. The recorder connects out, so no ports are opened, and camera passwords are sealed for the recorder.
-- **Your footage stays safe.** It refuses to record into an empty folder when a drive or network share is missing, archives older footage to a NAS and checks every copy, keeps bookmarked footage from cleanup, and can back cameras up off-site with a key only you hold.
+- **Your footage stays safe.** It refuses to record into an empty folder when a drive or network share is missing, archives older footage to a NAS and checks every copy, and keeps bookmarked footage from cleanup.
 - **Open source with a permissive licence.** Apache-2.0, business use included, with no contributor agreement. Local recording is free and Apache-licensed, and it will stay that way. The official build is free for up to 16 cameras. One-time licenses unlock higher camera caps on the same build.
 
 ## NeuroWatch beside each one
@@ -61,7 +61,7 @@ Choose NeuroWatch if you want a desktop app on Windows or Linux, a permissive li
 
 Choose Bluecherry if you want a classic client and server setup with a Linux server, desktop clients including macOS, and mobile apps.
 
-Choose NeuroWatch if you want the recorder and the video wall on the same Windows or Linux computer, a browser portal that needs no open ports, plugin-based analysis and off-site backup.
+Choose NeuroWatch if you want the recorder and the video wall on the same Windows or Linux computer, a browser portal that needs no open ports, and plugin-based analysis.
 
 ### NeuroWatch vs ZoneMinder
 
