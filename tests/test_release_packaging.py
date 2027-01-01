@@ -887,7 +887,7 @@ def test_linux_restart_is_quiet_when_nothing_runs(tmp_path: Path) -> None:
 def test_windows_installer_starts_a_service_that_was_running_again_after_an_update() -> None:
     script = (ROOT / "scripts/installer/windows.iss").read_text()
     prepare = script[
-        script.index("function PrepareToInstall") : script.index("function InitializeUninstall")
+        script.index("function PrepareToInstall") : script.index("function AppProcesses")
     ]
     # Asked before the update stops it.
     assert prepare.index("ServiceWasRunning := ServiceRunning();") < prepare.index(
@@ -2159,7 +2159,9 @@ def test_windows_installer_registers_the_startup_task_before_restarting_the_reco
 def test_windows_uninstall_removes_the_startup_task_or_stops() -> None:
     script = (ROOT / "scripts/installer/windows.iss").read_text()
     uninstall = script[
-        script.index("function InitializeUninstall") : script.index("function InitializeSetup")
+        script.index("function StopForUninstall") : script.index(
+            "procedure CurUninstallStepChanged"
+        )
     ]
     # `service uninstall` removes the Run value and the startup task; it fails
     # (and the uninstall stops, saying why) when the task cannot be removed.
@@ -2183,7 +2185,9 @@ def test_windows_uninstall_stops_and_says_what_to_do_when_the_task_stays() -> No
     ]
     assert "ewWaitUntilTerminated, ExitCode) and (ExitCode = 0)" in run
     uninstall = script[
-        script.index("function InitializeUninstall") : script.index("function InitializeSetup")
+        script.index("function StopForUninstall") : script.index(
+            "procedure CurUninstallStepChanged"
+        )
     ]
     # Nothing sets the result to True: the uninstall goes on only when both
     # commands succeeded.
@@ -2194,7 +2198,8 @@ def test_windows_uninstall_stops_and_says_what_to_do_when_the_task_stays() -> No
         r"if not Result then\s+begin\s+SuppressibleMsgBox\('[^']*stop[^']*'.*\);\s+Exit;", stop
     )
     failed = re.search(
-        r"if not Result then\s+SuppressibleMsgBox\('((?:[^']|'')*)', mbError, MB_OK, IDOK\);",
+        r"if not Result then\s+begin\s+SuppressibleMsgBox\('((?:[^']|'')*)', "
+        r"mbError, MB_OK, IDOK\);\s+Exit;",
         remove,
     )
     assert failed is not None
@@ -2203,6 +2208,47 @@ def test_windows_uninstall_stops_and_says_what_to_do_when_the_task_stays() -> No
         " administrator's permission. Accept the prompt, or turn Record from boot off in"
         " NeuroWatch, Settings, Startup, then uninstall again."
     )
+
+
+def test_windows_uninstall_touches_nothing_before_the_user_confirms_it() -> None:
+    """InitializeUninstall runs before "Are you sure?": answering No left the
+    recorder stopped and no longer starting with Windows (2027-01-01)."""
+    script = (ROOT / "scripts/installer/windows.iss").read_text()
+    assert "function InitializeUninstall" not in script
+    step = script[script.index("procedure CurUninstallStepChanged") :]
+    step = step[: step.index("\nend;")]
+    assert "if CurUninstallStep <> usAppMutexCheck then" in step
+    # One that does not go ahead leaves the recorder as it was.
+    assert (
+        step.index("ServiceWasRunning := ServiceRunning();")
+        < step.index("if not StopForUninstall() then")
+        < step.index("RestartService();")
+        < step.index("Abort;")
+    )
+
+
+def test_windows_uninstall_closes_the_window_and_the_tray_icon() -> None:
+    """The tray icon outlived the app and kept 41 files in place (2027-01-01)."""
+    script = (ROOT / "scripts/installer/windows.iss").read_text()
+    stop = script[
+        script.index("function StopForUninstall") : script.index(
+            "procedure CurUninstallStepChanged"
+        )
+    ]
+    # After the startup entries are gone, so nothing starts them again; and a
+    # recorder the tray had started in between is stopped too.
+    assert (
+        stop.index("RunServiceCommand('uninstall')")
+        < stop.index("CloseApp();")
+        < stop.index("if ServiceRunning() then")
+    )
+    find = script[script.index("function AppProcesses") : script.index("procedure CloseApp")]
+    assert "if Lowercase(Running) = Exe then" in find, "only this installation's own"
+    assert r"{app}\app\neurowatch-ui\neurowatch-ui.exe" in find
+    smoke = (ROOT / "scripts/smoke_windows_installer.ps1").read_text()
+    assert smoke.index("-ArgumentList '--tray'") < smoke.index("'unins000.exe'")
+    for said in ("left the tray icon running", "left files behind", "did not stay running"):
+        assert said in smoke
 
 
 def test_windows_installer_smoke_checks_the_startup_task_is_registered_and_removed() -> None:

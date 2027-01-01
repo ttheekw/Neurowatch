@@ -86,12 +86,23 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Installed bundle smoke check failed' }
 } finally {
     if ($SdkMoved) { Move-Item $HiddenSdk $Sdk }
+    # The tray icon is running, as on any computer NeuroWatch is used on.
+    $Tray = Start-Process (Join-Path $Destination 'app\neurowatch-ui\neurowatch-ui.exe') -PassThru -ArgumentList '--tray'
+    $TrayRan = -not $Tray.WaitForExit(8000)
     $Uninstall = Start-Process (Join-Path $Destination 'unins000.exe') -Wait -PassThru -ArgumentList @(
         '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
     )
     if ($Uninstall.ExitCode -ne 0) { throw "Uninstall failed: $($Uninstall.ExitCode)" }
 }
 if (Test-Path (Join-Path $Destination 'bin/nw-backend.exe')) { throw 'Uninstaller left the backend installed' }
+if (-not $TrayRan) { throw 'The tray did not stay running: the uninstall was not checked with it' }
+if (-not $Tray.HasExited) { Stop-Process -Id $Tray.Id -Force; throw 'Uninstaller left the tray icon running' }
+# The uninstaller removes itself last, a moment after it ends.
+for ($Wait = 0; $Wait -lt 20 -and (Test-Path $Destination); $Wait++) { Start-Sleep -Milliseconds 500 }
+if (Test-Path $Destination) {
+    $Left = @(Get-ChildItem $Destination -Recurse -File -Force | Select-Object -First 5 -ExpandProperty FullName)
+    throw "Uninstaller left files behind: $($Left -join ', ')"
+}
 & schtasks.exe /Query /TN $BootTask 2>$null | Out-Null
 if ($LASTEXITCODE -eq 0) { throw 'Uninstaller left the startup task registered' }
 $global:LASTEXITCODE = 0

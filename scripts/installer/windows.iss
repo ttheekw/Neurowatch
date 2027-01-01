@@ -172,11 +172,66 @@ begin
   RestartService();
 end;
 
-// Stops the uninstall (False) when the recorder cannot be stopped, or when its
-// startup entries cannot be removed: `service uninstall` exits non-zero when
-// the startup task of "Record from boot" stays registered (the administrator
-// prompt was refused, or removing it failed), so it never outlives the app.
-function InitializeUninstall(): Boolean;
+// How many NeuroWatch windows, tray icons and other commands run from this
+// installation; Close ends them. Another copy, in another folder or of another
+// Windows account, is left alone.
+function AppProcesses(const Close: Boolean): Integer;
+var
+  Locator, Service, Found, Process, Path: Variant;
+  Exe, Running: String;
+  I: Integer;
+begin
+  Result := 0;
+  Exe := Lowercase(ExpandConstant('{app}\app\neurowatch-ui\neurowatch-ui.exe'));
+  try
+    Locator := CreateOleObject('WbemScripting.SWbemLocator');
+    Service := Locator.ConnectServer('.', 'root\CIMV2');
+    Found := Service.ExecQuery('SELECT * FROM Win32_Process WHERE Name = ''neurowatch-ui.exe''');
+    for I := 0 to Found.Count - 1 do
+    begin
+      Process := Found.ItemIndex(I);
+      Path := Process.ExecutablePath;
+      // Null for a process of another account.
+      if not VarIsNull(Path) then
+      begin
+        Running := Path;
+        if Lowercase(Running) = Exe then
+        begin
+          Result := Result + 1;
+          if Close then
+            Process.Terminate();
+        end;
+      end;
+    end;
+  except
+    Log('Could not look for running NeuroWatch windows: ' + GetExceptionMessage);
+  end;
+end;
+
+// The open window and the tray icon keep their own files in use: left running,
+// those files stayed behind and the icon outlived the app.
+procedure CloseApp();
+var
+  Closed, Waited: Integer;
+begin
+  Closed := AppProcesses(True);
+  if Closed = 0 then
+    Exit;
+  Waited := 0;
+  while (Waited < 10000) and (AppProcesses(False) > 0) do
+  begin
+    Sleep(250);
+    Waited := Waited + 250;
+  end;
+  Log('Closed ' + IntToStr(Closed) + ' NeuroWatch window(s) or tray icon(s)');
+end;
+
+// Stops the recorder, removes its startup entries and closes the app. False,
+// saying why, when the recorder cannot be stopped or its startup entries cannot
+// be removed: `service uninstall` exits non-zero when the startup task of
+// "Record from boot" stays registered (the administrator prompt was refused, or
+// removing it failed), so it never outlives the app.
+function StopForUninstall(): Boolean;
 begin
   Result := RunServiceCommand('stop');
   if not Result then
@@ -186,7 +241,30 @@ begin
   end;
   Result := RunServiceCommand('uninstall');
   if not Result then
+  begin
     SuppressibleMsgBox('NeuroWatch could not remove its startup entries. Removing record from boot needs an administrator''s permission. Accept the prompt, or turn Record from boot off in NeuroWatch, Settings, Startup, then uninstall again.', mbError, MB_OK, IDOK);
+    Exit;
+  end;
+  CloseApp();
+  // The tray may have started the recorder again before it was closed.
+  if ServiceRunning() then
+    Result := RunServiceCommand('stop');
+end;
+
+// Runs once the user has confirmed the uninstall, before anything is removed.
+// Not in InitializeUninstall: that runs before the question, and answering No
+// left the cameras unrecorded.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep <> usAppMutexCheck then
+    Exit;
+  ServiceWasRunning := ServiceRunning();
+  if not StopForUninstall() then
+  begin
+    Log('The uninstall does not go ahead: starting the NeuroWatch service again');
+    RestartService();
+    Abort;
+  end;
 end;
 
 function InitializeSetup(): Boolean;
