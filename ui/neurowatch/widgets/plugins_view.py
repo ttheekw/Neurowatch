@@ -352,7 +352,7 @@ class PluginsView(QWidget):
         body.addWidget(title)
         about = QLabel(
             "Plugins are separate programs that analyse cameras for this recorder: motion "
-            "detection, licence plates, counting and more. The recorder sends each one the "
+            "detection, object detection, counting and more. The recorder sends each one the "
             "cameras you choose and keeps the events it reports."
         )
         about.setWordWrap(True)
