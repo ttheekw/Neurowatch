@@ -17,6 +17,7 @@ pub(crate) mod catch_up;
 pub mod decoder_driver;
 pub(crate) mod decoder_health;
 pub mod encoded;
+pub mod first_packet;
 pub mod hwaccel;
 pub mod ingest;
 pub mod local_cameras;

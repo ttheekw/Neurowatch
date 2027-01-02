@@ -157,6 +157,7 @@ impl ViewerSession {
             })?;
         // The camera's own `rtsps://` certificate check, as every pipeline's.
         crate::camera_tls::guard(pipeline.upcast_ref());
+        crate::pipeline::first_packet::correct(pipeline.upcast_ref());
 
         let videosink = pipeline
             .by_name("viewer_sink")
