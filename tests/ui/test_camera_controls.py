@@ -195,6 +195,34 @@ def test_saved_views_are_one_click(box):
     assert asked == ["cam-0"]
 
 
+def test_opening_the_saved_views_shows_what_was_saved_elsewhere(box, monkeypatch):
+    worker = answer(views=[{"token": "1", "name": "Door"}])
+    seen = []
+
+    def names(menu):
+        return [a.text() for a in menu.actions() if a.text()][:-1]
+
+    class Menu(camera_controls.QMenu):
+        def exec(self, *_):
+            shown(self)
+
+    def shown(menu):
+        seen.append(names(menu))
+        assert worker.calls[-1] == ("ptz.presets", {}), "the camera is asked again"
+        worker.result.emit(
+            "ptz.presets", [{"token": "1", "name": "Door"}, {"token": "2", "name": "Gate"}]
+        )
+        seen.append(names(menu))
+        menu.actions()[1].trigger()
+
+    monkeypatch.setattr(camera_controls, "themed_menu", Menu)
+    box._open_views()
+    assert seen == [["Door"], ["Door", "Gate"]]
+    assert worker.calls[-1] == ("ptz.goto_preset", {"token": "2"})
+    worker.result.emit("ptz.presets", [])  # late: no menu is open any more
+    assert names(box.views_menu()) == []
+
+
 def test_a_smartv_gets_play_and_stop_only(box, qtbot):
     asked = []
     box.play_requested.connect(lambda tile, on: asked.append((tile, on)))

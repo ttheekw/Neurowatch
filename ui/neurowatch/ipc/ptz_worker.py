@@ -88,7 +88,8 @@ class PtzWorker(Worker):
                 result: Any = client.call(
                     method,
                     {**self._base, **params},
-                    timeout=5 if method == "ptz.capabilities" else 2.5,
+                    # A save also reads the camera's list before and after.
+                    timeout={"ptz.capabilities": 5, "ptz.save_preset": 8}.get(method, 2.5),
                 )
             except Exception as error:
                 result = error

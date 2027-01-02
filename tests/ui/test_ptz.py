@@ -93,31 +93,132 @@ def test_keyboard_movement_and_escape_terminate_the_worker(dialog, qtbot):
     assert dialog._worker.calls[-1][0] == "shutdown"
 
 
-def test_preset_actions_use_opaque_camera_tokens_and_delete_confirmation(dialog, monkeypatch):
+def views(dialog, *listed):
+    dialog._worker.result.emit("ptz.presets", [{"token": t, "name": n} for t, n in listed])
+
+
+def test_each_saved_view_has_its_own_go_update_and_delete(dialog, monkeypatch):
     ready(dialog)
-    dialog._worker.result.emit("ptz.presets", [{"name": "Gate", "token": "opaque&1"}])
-    assert dialog.name.text() == "Gate"
-    dialog.go.click()
+    views(dialog, ("opaque&1", "Gate"), ("2", "Door"))
+    emit = dialog._worker.result.emit
+    gate, door = dialog.rows
+    gate.go.click()
     assert dialog._worker.calls[-1] == ("ptz.goto_preset", {"token": "opaque&1"})
-    dialog._worker.result.emit("ptz.goto_preset", {"ok": True})
-    dialog.name.setText("Front yard")
-    dialog.update_preset.click()
-    assert dialog._worker.calls[-1] == (
-        "ptz.save_preset",
-        {"token": "opaque&1", "name": "Front yard"},
-    )
-    dialog._worker.result.emit("ptz.save_preset", {"ok": True})
-    assert dialog._worker.calls[-1][0] == "ptz.presets"
-    dialog.save_new.click()
-    assert dialog._worker.calls[-1] == ("ptz.save_preset", {"name": "Front yard"})
-    dialog._worker.result.emit("ptz.save_preset", {"ok": True})
+    assert not door.go.isEnabled(), "one command at a time"
+    emit("ptz.goto_preset", {"ok": True})
     monkeypatch.setattr(ptz_dialog, "ask", lambda *args, **kwargs: False)
     before = list(dialog._worker.calls)
-    dialog.delete.click()
+    door.update_here.click()
+    assert dialog._worker.calls == before, "the position it holds is not lost by one click"
+    monkeypatch.setattr(ptz_dialog, "ask", lambda *args, **kwargs: True)
+    door.update_here.click()
+    assert dialog._worker.calls[-1] == ("ptz.save_preset", {"name": "Door", "token": "2"})
+    emit("ptz.save_preset", {"ok": True})
+    assert dialog._worker.calls[-1][0] == "ptz.presets"
+    monkeypatch.setattr(ptz_dialog, "ask", lambda *args, **kwargs: False)
+    before = list(dialog._worker.calls)
+    gate.delete.click()
     assert dialog._worker.calls == before
     monkeypatch.setattr(ptz_dialog, "ask", lambda *args, **kwargs: True)
-    dialog.delete.click()
+    gate.delete.click()
     assert dialog._worker.calls[-1] == ("ptz.delete_preset", {"token": "opaque&1"})
+
+
+def test_a_new_view_needs_a_name_and_one_already_used_asks_first(dialog, qtbot, monkeypatch):
+    ready(dialog)
+    views(dialog, ("7", "Gate"))
+    emit = dialog._worker.result.emit
+    assert not dialog.save_new.isEnabled()
+    dialog.name.setText("  Yard ")
+    qtbot.keyClick(dialog.name, Qt.Key.Key_Return)
+    assert dialog._worker.calls[-1] == ("ptz.save_preset", {"name": "Yard"})
+    emit("ptz.save_preset", {"ok": True})
+    assert dialog.name.text() == ""
+    dialog.name.setText("Gate")
+    monkeypatch.setattr(ptz_dialog, "ask", lambda *args, **kwargs: False)
+    before = list(dialog._worker.calls)
+    dialog.save_new.click()
+    assert dialog._worker.calls == before, "no second view of the same name"
+    monkeypatch.setattr(ptz_dialog, "ask", lambda *args, **kwargs: True)
+    dialog.save_new.click()
+    assert dialog._worker.calls[-1] == ("ptz.save_preset", {"name": "Gate", "token": "7"})
+    emit("ptz.save_preset", RuntimeError("Camera did not answer"))
+    assert dialog.name.text() == "Gate", "what was typed stays when it was not saved"
+    assert "did not answer" in dialog.status.text()
+
+
+def test_coming_back_to_the_window_lists_views_saved_elsewhere(dialog):
+    ready(dialog)
+    views(dialog, ("1", "Door"))
+    dialog._worker.calls.clear()
+    QApplication.sendEvent(dialog, QEvent(QEvent.Type.WindowActivate))
+    assert dialog._worker.calls == [("ptz.presets", {})]
+    dialog.name.setText("Back ga")  # being typed when the list arrives
+    views(dialog, ("1", "Door"), ("2", "Gate"))
+    assert [row.name for row in dialog.rows] == ["Door", "Gate"]
+    assert dialog.name.text() == "Back ga"
+
+    dialog.save_new.click()
+    dialog._worker.calls.clear()
+    QApplication.sendEvent(dialog, QEvent(QEvent.Type.WindowActivate))
+    assert dialog._worker.calls == [], "nothing is asked while the camera saves"
+    views(dialog, ("1", "Door"))
+    assert not dialog.rows[0].go.isEnabled(), "a list does not end the save"
+    dialog._worker.result.emit("ptz.save_preset", {"ok": True})
+    assert dialog.rows[0].go.isEnabled()
+
+
+def test_a_save_says_what_the_camera_made_of_it(dialog):
+    ready(dialog)
+    emit = dialog._worker.result.emit
+    dialog.name.setText("Yard")
+    dialog.save_new.click()
+    emit("ptz.save_preset", {"ok": True, "token": "4", "replaced": None})
+    assert dialog.status.text() == "“Yard” is saved on the camera."
+    assert dialog.warning.isHidden()
+    emit("ptz.save_preset", {"ok": True, "token": "2", "position_refused": True})
+    assert "did not take the position" in dialog.warning.text.text()
+    assert "is saved" not in dialog.status.text()
+
+
+def test_a_replaced_view_is_named_until_the_warning_is_closed(dialog, qtbot):
+    """Seen on a real camera: the next click took the words away in 2 s."""
+    ready(dialog)
+    emit = dialog._worker.result.emit
+    views(dialog, ("1", "Gate"), ("2", "Door"))
+    dialog._saving = "Yard"
+    emit("ptz.save_preset", {"ok": True, "token": "1", "replaced": "Gate"})
+    assert dialog.warning.isVisible() and "over “Gate”" in dialog.warning.text.text()
+    views(dialog, ("1", "Yard"), ("2", "Door"))
+    dialog.rows[1].go.click()
+    emit("ptz.goto_preset", {"ok": True})
+    emit("ptz.stop", {"ok": True})
+    dialog._worker.result.emit("ptz.move", RuntimeError("The camera did not answer"))
+    dialog._load()
+    ready(dialog)
+    assert dialog.warning.isVisible() and "over “Gate”" in dialog.warning.text.text()
+    dialog._saving = "Lane"
+    emit("ptz.save_preset", {"ok": True, "token": "2", "replaced": "Door"})
+    text = dialog.warning.text.text()
+    assert "over “Gate”" in text and "over “Door”" in text, "one does not hide the other"
+    label = dialog.warning.text
+    qtbot.waitUntil(lambda: label.height() >= label.heightForWidth(label.width()))
+    dialog.warning.close_button.click()
+    assert dialog.warning.isHidden() and not dialog.warning.text.text()
+
+
+def test_a_camera_that_cannot_move_shows_why_and_no_dead_buttons(dialog):
+    emit = dialog._worker.result.emit
+    emit("ptz.capabilities", RuntimeError("ONVIF is turned off on this camera"))
+    assert dialog.steering.isHidden() and dialog.views.isHidden()
+    assert "ONVIF is turned off" in dialog.status.text()
+    assert not dialog.refresh.isHidden()
+    emit("ptz.capabilities", {"pan_tilt": False, "zoom": False, "presets": False})
+    assert dialog.steering.isHidden()
+    assert "cannot be moved" in dialog.status.text()
+    ready(dialog)
+    assert not dialog.steering.isHidden() and not dialog.views.isHidden()
+    assert dialog.refresh.isHidden()
 
 
 def test_move_failure_stays_visible_after_stop_and_can_refresh_capabilities(dialog):

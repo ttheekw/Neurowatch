@@ -124,6 +124,49 @@ impl Remote {
             OnvifError::Unreachable("PTZ command timed out; release the control and retry".into())
         })?
     }
+    async fn views(&self) -> Result<Vec<parse::Preset>, OnvifError> {
+        parse::presets(&self.call("GetPresets", "").await?)
+    }
+    /// What became of a view asked to be saved, checked against the camera's
+    /// own list rather than taken from its answer alone:
+    /// - `replaced`: a new view went into a place that held this one. The
+    ///   camera chooses the place, and some choose one in use.
+    /// - `position_refused`: it stored the name and answered with an error.
+    ///   Some do so when they already point where the view does.
+    async fn saved(
+        &self,
+        params: &Value,
+        before: &[parse::Preset],
+        result: Result<String, OnvifError>,
+    ) -> Result<Value, OnvifError> {
+        let asked = params["token"].as_str();
+        match (result, asked) {
+            (Ok(reply), _) => {
+                let token = parse::document(&reply)
+                    .ok()
+                    .and_then(|doc| parse::text(doc.root_element(), "PresetToken"));
+                let replaced = before
+                    .iter()
+                    .find(|view| asked.is_none() && Some(&view.token) == token.as_ref())
+                    .map(|view| &view.name);
+                Ok(json!({"ok": true, "token": token, "replaced": replaced}))
+            }
+            (Err(error @ OnvifError::Invalid(_)), Some(token)) => {
+                let name = params["name"].as_str().map(str::trim);
+                let stored = self.views().await.is_ok_and(|views| {
+                    views
+                        .iter()
+                        .any(|view| view.token == token && Some(view.name.as_str()) == name)
+                });
+                if stored {
+                    Ok(json!({"ok": true, "token": token, "position_refused": true}))
+                } else {
+                    Err(error)
+                }
+            }
+            (Err(error), _) => Err(error),
+        }
+    }
     async fn stop(&mut self, hub: &EventHub, id: &str) -> Result<(), OnvifError> {
         self.owner.clear();
         self.until = Instant::now();
@@ -354,9 +397,7 @@ impl PtzService {
             );
         }
         if method == "ptz.presets" {
-            return Ok(json!(parse::presets(
-                &remote.call("GetPresets", "").await?
-            )?));
+            return Ok(json!(remote.views().await?));
         }
         let moving = matches!(
             method,
@@ -499,6 +540,10 @@ impl PtzService {
         };
         // A timed-out reply may still have moved the camera. Arm the stop
         // watcher before returning either success or failure.
+        let before = match method {
+            "ptz.save_preset" => remote.views().await.unwrap_or_default(),
+            _ => Vec::new(),
+        };
         let result = remote.call(operation, &extra).await;
         if moving {
             watch(
@@ -508,6 +553,9 @@ impl PtzService {
                 generation,
                 (method == "ptz.move").then_some(lease),
             );
+        }
+        if method == "ptz.save_preset" {
+            return remote.saved(params, &before, result).await;
         }
         result?;
         if method == "ptz.move" {

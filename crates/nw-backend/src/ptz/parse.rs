@@ -13,7 +13,7 @@ pub fn escape(value: &str) -> String {
 pub fn token(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
 }
-fn document(reply: &str) -> Result<roxmltree::Document<'_>, OnvifError> {
+pub fn document(reply: &str) -> Result<roxmltree::Document<'_>, OnvifError> {
     roxmltree::Document::parse(reply).map_err(|_| OnvifError::Invalid("Invalid PTZ reply".into()))
 }
 pub fn text(root: roxmltree::Node<'_, '_>, name: &str) -> Option<String> {

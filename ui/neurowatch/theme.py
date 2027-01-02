@@ -1224,7 +1224,7 @@ QWidget#proofBody, QScrollArea#proofScroll, QScrollArea#proofScroll > QWidget {{
 def _picture_health_rules(c: ColorTokens) -> str:
     """The Picture Health window's "zones and masks may be off" callout."""
     return f"""
-QFrame#pictureHealthCallout[tone="warning"] {{
+QFrame#pictureHealthCallout[tone="warning"], QFrame#ptzWarning {{
     background: {_tint(c.warning, c.surface, 0.10)};
     border: 1px solid {_tint(c.warning, c.surface, 0.40)};
     border-radius: 8px;

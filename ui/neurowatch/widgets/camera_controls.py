@@ -136,6 +136,7 @@ class CameraControls(QWidget):
         self._presets: list[dict[str, Any]] = []
         self._moving = False
         self._menu_open = False
+        self._views_menu: QMenu | None = None
         self._ptz: PtzWorker | None = None
         self._talk: TalkWorker | None = None
         self._talking = False
@@ -404,6 +405,8 @@ class CameraControls(QWidget):
             self.refresh_views()
         elif method == "ptz.presets":
             self._presets = [view for view in value if view.get("token")]
+            if self._views_menu is not None:
+                self._fill_views(self._views_menu)
         else:
             if self._problem and method == "ptz.move":
                 self._problem = ""
@@ -414,12 +417,22 @@ class CameraControls(QWidget):
     def _open_views(self) -> None:
         menu = self.views_menu()
         self._menu_open = True
+        # What was known shows at once; the camera's own list replaces it while
+        # the menu is open, with views saved in a browser or another window.
+        self._views_menu = menu
+        self.refresh_views()
         menu.exec(self.views.mapToGlobal(QPoint(0, self.views.height())))
+        self._views_menu = None
         self._menu_open = False
         menu.deleteLater()
 
     def views_menu(self) -> QMenu:
         menu = themed_menu(self)
+        self._fill_views(menu)
+        return menu
+
+    def _fill_views(self, menu: QMenu) -> None:
+        menu.clear()
         for view in self._presets:
             token = view["token"]
             menu.addAction(
@@ -429,7 +442,6 @@ class CameraControls(QWidget):
         if self._presets:
             menu.addSeparator()
         menu.addAction("Save or edit views…", self._edit_views)
-        return menu
 
     def _edit_views(self) -> None:
         if self._target is not None:
