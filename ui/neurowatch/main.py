@@ -119,6 +119,7 @@ from neurowatch.service.update_prefs import (
 from neurowatch.theme import app_icon, apply_app_theme, icon_path
 from neurowatch.utils import recorder_time
 from neurowatch.utils.dialogs import run_dialog
+from neurowatch.utils.fullscreen import show_menus_over_full_screen
 from neurowatch.utils.private_files import (
     PrivateRotatingFileHandler,
     copy_private,
@@ -463,6 +464,7 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1280, 720)
         # GNOME doubles a frameless window when a dialog opens over it.
         self._size_guard = guard_window_size(self)
+        show_menus_over_full_screen(self)
         self.setWindowTitle("NeuroWatch")
 
         self._ipc = SyncIpcClient()

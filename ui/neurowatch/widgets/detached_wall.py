@@ -69,6 +69,7 @@ from neurowatch.models.wall_layout import (
 )
 from neurowatch.models.window_session import SavedGeometry, SavedTile, SavedWindow
 from neurowatch.theme import active_colors, apply_dialog_theme, themed_menu
+from neurowatch.utils.fullscreen import show_menus_over_full_screen
 from neurowatch.utils.screens import screen_of
 from neurowatch.widgets.video_wall import CameraHandover, VideoWallWidget
 from neurowatch.widgets.window_chrome import (
@@ -295,6 +296,7 @@ class DetachedWallWindow(QWidget):
             f" border: 1px solid {dark.border_strong}; }}"
         )
         self.setMinimumSize(560, 320)
+        show_menus_over_full_screen(self)
 
         self._layout = QVBoxLayout(self)
         self._layout.setSpacing(0)
