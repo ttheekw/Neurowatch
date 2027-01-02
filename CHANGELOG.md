@@ -5,6 +5,31 @@ publishes each version's section as its release notes, so every version needs on
 before it is tagged (`scripts/release_notes.py`). Earlier releases are listed on
 the [releases page](https://github.com/ttheekw/Neurowatch/releases).
 
+## 0.3.4 (2027-01-02)
+
+- **Cameras that announce a wrong packet number are recorded and heard at once.** A
+  camera says at the start of a connection which packet comes first. Some say a wrong
+  number, and their sound or picture could be missing for many minutes. Over TCP
+  NeuroWatch now uses the number of the first packet that arrives.
+- **Windows: right-click menus show over full screen through remote control programs.**
+  With the video wall in full screen the menu could open and not be visible to programs
+  like RustDesk. Full screen windows are now one pixel taller than the screen, the main
+  one and the extra ones.
+- **PTZ: a simpler window for saved views.** Each view has its own row: click its name to
+  go there, **Update** to save where the camera points now, or **Delete**. One box saves a
+  new view. A camera that cannot be moved says why instead of showing buttons that do
+  nothing.
+- **PTZ: saved views are checked with the camera.** When a camera stores a new view over
+  another one, the PTZ window names the one it replaced, in a warning that stays until you
+  close it. When it stores a view's name and refuses the position, the window says so;
+  before it showed "HTTP 500".
+- **PTZ: the desktop shows views saved elsewhere,** for example in a browser, when you
+  open **Saved views** or come back to the PTZ window.
+- **Docker: NeuroWatch Motion and Detect have their own images.** The Compose file starts
+  them beside the recorder; press **Enable** on the Plugins page and approve each once.
+- **Docker: smaller images.** The installer package and the install logs are no longer
+  kept inside the image.
+
 ## 0.3.3 (2027-01-01)
 
 - **Windows: NeuroWatch opens after a new install.** With **Start recording when
