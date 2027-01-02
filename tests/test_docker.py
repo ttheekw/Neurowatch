@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import importlib.util
+import io
+import json
 import re
 import subprocess
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -214,3 +218,42 @@ def test_every_base_image_is_pinned_by_digest() -> None:
         for line in path.read_text().splitlines():
             if re.search(r"^\s*(container|image):\s*['\"]?\w", line) and "matrix" not in line:
                 assert _DIGEST.search(line), f"{path.name}: {line.strip()}"
+
+
+def _tar(files: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for name, data in files.items():
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def test_the_image_check_finds_stray_files_and_secrets_in_any_layer() -> None:
+    spec = importlib.util.spec_from_file_location("check_image", ROOT / "scripts/check_image.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    def problems(*layers: dict[str, bytes]) -> list[str]:
+        base = {
+            "var/lib/dpkg/info/app.list": b"/opt/app/run\n/lib/app.so\n",
+            "var/cache/lock": b"",
+        }
+        files = {f"{number}.tar": _tar(layer) for number, layer in enumerate((base, *layers))}
+        manifest = [{"Config": "config.json", "Layers": list(files)}]
+        image = _tar(
+            {"manifest.json": json.dumps(manifest).encode(), "config.json": b"{}", **files}
+        )
+        with tarfile.open(fileobj=io.BytesIO(image)) as archive:
+            return module.check(archive, {"usr/local/bin/start"})[1]
+
+    wanted = {"opt/app/run": b"x", "usr/lib/app.so": b"x", "usr/local/bin/start": b"x"}
+    # Docker may store an unchanged file of the base image again.
+    assert problems({**wanted, "var/cache/lock": b""}) == []
+    assert len(problems({"var/cache/lock": b"changed"})) == 1
+    # Deleted by a later step, still in the image.
+    assert len(problems({"data/config.json": b"{}"}, {"data/.wh.config.json": b""})) == 1
+    token = b"ghp_" + b"a" * 36
+    assert problems({"opt/app/run": token}) == ["/opt/app/run (layer 1): GitHub token"]

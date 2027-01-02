@@ -7,7 +7,9 @@ Every layer above the base image is read, not only the final files: a file
 deleted by a later step is still in the image for anyone who downloads it.
 
 - Each file must belong to an installed package, be one the package tools
-  generate, or be named with --allow. Anything else fails.
+  generate, be unchanged from the base image (Docker may store such a file
+  again when a build step opened it), or be named with --allow. Anything else
+  fails.
 - No file, setting or build step may hold something shaped like a private key
   or an access token, or a camera address with a password in it.
 """
@@ -15,6 +17,7 @@ deleted by a later step is still in the image for anyone who downloads it.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -69,6 +72,7 @@ def check(archive: tarfile.TarFile, allowed: set[str]) -> tuple[int, list[str]]:
     found = secrets(member(manifest["Config"]))
     problems = [f"image settings or build steps: {kind}" for kind in found]
     files: list[tuple[int, str]] = []
+    base: dict[str, bytes] = {}
     owned: set[str] = set()
     # The first layer is the base image, pinned by digest in the Dockerfile.
     for number, layer in enumerate(manifest["Layers"]):
@@ -76,18 +80,22 @@ def check(archive: tarfile.TarFile, allowed: set[str]) -> tuple[int, list[str]]:
             for entry in contents:
                 name = plain(entry.name)
                 listing = re.fullmatch(r"var/lib/dpkg/info/.+\.(list|conffiles)", name)
-                if not entry.isfile() or (number == 0 and not listing):
+                if not entry.isfile():
                     continue
                 handle = contents.extractfile(entry)
                 data = handle.read() if handle else b""
                 if listing:
                     lines = data.decode().splitlines()
                     owned.update(plain(line) for line in lines if line.startswith("/"))
+                digest = hashlib.sha256(data).digest()
                 if number == 0:
+                    base[name] = digest
                     continue
-                files.append((number, name))
+                files.append((number, name if base.get(name) != digest else ""))
                 problems += [f"/{name} (layer {number}): {kind}" for kind in secrets(data)]
     for number, name in files:
+        if not name:  # the base image's own file, unchanged
+            continue
         # A file removed by a later step leaves an empty ".wh." mark.
         if PurePosixPath(name).name.startswith(".wh."):
             continue
