@@ -84,6 +84,29 @@ docker run -d --name neurowatch-gui --network host \
   time (they share the data folder). `docker stop` gives the backend 30 s to
   finish its recordings.
 
+### Motion and object detection
+
+NeuroWatch Motion and NeuroWatch Detect have images of their own. Each runs in
+its own container beside NeuroWatch, so one can be updated or stopped without
+touching the recorder. `docker/compose.yml` starts all three:
+
+```bash
+mkdir -p neurowatch-data neurowatch-recordings neurowatch-detect neurowatch-motion
+install -d -m 700 neurowatch-run neurowatch-run/neurowatch neurowatch-run/neurowatch/plugins
+NW_UID=$(id -u) NW_GID=$(id -g) docker compose -f compose.yml up -d
+```
+
+Create the folders next to `compose.yml` first, as above: Docker would create
+missing ones as root, and NeuroWatch does not start on a folder that is not its
+own. Then open **Plugins** in NeuroWatch, press **Enable** for one plugin after the other and
+approve it. That is needed once: the plugin's key is kept in its own folder
+(`neurowatch-detect`, `neurowatch-motion`), so an update keeps the approval.
+
+The containers talk through a private socket in `neurowatch-run` and must run as
+the same user. A plugin has no network and sees only the socket folder and its
+own folder, not your settings or recordings. To use only one plugin, name the
+services: `docker compose -f compose.yml up -d headless motion`.
+
 ### Time zone
 
 The containers run on UTC unless you pass `TZ` or choose a time zone in
@@ -406,6 +429,11 @@ Ubuntu 22.04, and with those copies Ubuntu 24.04's Mesa finds no GLX/EGL
 configuration and Qt aborts ("Could not initialize GLX").
 
 ## Release CI
+
+Before an image is uploaded, `scripts/check_image.py` reads every layer of it.
+The release stops if a file is not from an installed package (the start script
+is the one exception), or if anything looks like a key, a token or a camera
+address with a password.
 
 `.github/workflows/release.yml`:
 

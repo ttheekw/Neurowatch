@@ -18,7 +18,6 @@ LABEL org.opencontainers.image.title="NeuroWatch" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 ARG DEBIAN_FRONTEND=noninteractive
-COPY neurowatch.deb /tmp/neurowatch.deb
 # The package declares its runtime libraries; GStreamer comes from its bundle.
 # VA-API drivers (Intel's media driver exists for x86_64 only) let GPU
 # decoding work with --device /dev/dri; tini forwards signals to the entrypoint.
@@ -30,13 +29,16 @@ COPY neurowatch.deb /tmp/neurowatch.deb
 # TZ, keeps reporting no zone rather than a wrong Etc/UTC beside a TZ.
 # The packages write /etc/machine-id while the image is built: emptied, or
 # every container of this image would be the same machine (license/machine_id.rs).
-RUN set -eux; \
+# The package is only lent to this step, and the install logs are removed: the
+# image holds what it runs, nothing else (scripts/check_image.py).
+RUN --mount=type=bind,source=neurowatch.deb,target=/mnt/neurowatch.deb set -eux; \
     extra=""; \
     if [ "$(dpkg --print-architecture)" = amd64 ]; then extra="intel-media-va-driver"; fi; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-        /tmp/neurowatch.deb ca-certificates tini tzdata mesa-va-drivers $extra; \
-    rm -rf /var/lib/apt/lists/* /tmp/neurowatch.deb; \
+        /mnt/neurowatch.deb ca-certificates tini tzdata mesa-va-drivers $extra; \
+    rm -rf /var/lib/apt/lists/* /var/cache/ldconfig/* /var/cache/apt/*.bin; \
+    find /var/log -type f -delete; \
     rm -f /etc/localtime /etc/timezone; \
     rm -f /var/lib/dbus/machine-id; : > /etc/machine-id; \
     test -x /opt/neurowatch/bin/nw-backend; \
@@ -96,7 +98,8 @@ RUN set -eux; \
         libgl1-mesa-dri libegl-mesa0 libglx-mesa0 \
         libwayland-client0 libwayland-cursor0 libwayland-egl1 libxkbcommon0 \
         fonts-dejavu-core fonts-droid-fallback; \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* /var/cache/ldconfig/* /var/cache/apt/*.bin; \
+    find /var/log -type f -delete
 # The UI bundle (PyInstaller, frozen on the oldest supported Ubuntu) carries
 # that release's libX11, libxcb and libstdc++. This Mesa needs its own newer
 # ones: with the bundled copies GLX and EGL find no configuration and Qt

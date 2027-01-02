@@ -1,14 +1,23 @@
 # NeuroWatch with Docker Compose (docs/docker.md). Linux hosts.
 #
-#   headless (recorder without a window, restarts with Docker):
+# First create the folders as yourself (next to this file):
+#     mkdir -p neurowatch-data neurowatch-recordings neurowatch-detect neurowatch-motion
+#     install -d -m 700 neurowatch-run neurowatch-run/neurowatch neurowatch-run/neurowatch/plugins
+#
+#   headless (recorder without a window, with NeuroWatch Detect and Motion; restarts with Docker):
 #     NW_UID=$(id -u) NW_GID=$(id -g) docker compose -f docker/compose.yml up -d
+#   the recorder alone:
+#     NW_UID=$(id -u) NW_GID=$(id -g) docker compose -f docker/compose.yml up -d headless
 #   gui (desktop window on this computer's X11 display; run from your desktop session):
 #     xhost +SI:localuser:$(id -un)    # once per session, lets the container's user use the display
-#     NW_UID=$(id -u) NW_GID=$(id -g) docker compose -f docker/compose.yml --profile gui up -d gui
+#     NW_UID=$(id -u) NW_GID=$(id -g) docker compose -f docker/compose.yml --profile gui up -d gui detect motion
+#
+# In NeuroWatch, open Plugins, press Enable for one plugin after the other, and approve each once.
+# The containers meet in neurowatch-run; a plugin sees only its "plugins" folder.
 #
 # Settings and recordings go to NW_DATA / NW_RECORDINGS (default: ./neurowatch-data
-# and ./neurowatch-recordings next to this file); create them as yourself first.
-# Run one service at a time: both use the same data. scripts/docker.sh does
+# and ./neurowatch-recordings next to this file).
+# Run headless or gui, not both: they use the same data. scripts/docker.sh does
 # the same with less setup (GPU groups, sound, Wayland).
 
 x-neurowatch: &neurowatch
@@ -21,6 +30,7 @@ x-neurowatch: &neurowatch
   volumes:
     - ${NW_DATA:-./neurowatch-data}:/data
     - ${NW_RECORDINGS:-./neurowatch-recordings}:/recordings
+    - ${NW_RUN:-./neurowatch-run}:/tmp/neurowatch-runtime
   # GPU decoding (docs/docker.md, "Decoding on the graphics card").
   # Intel or AMD (VA-API): uncomment, and set NW_RENDER_GID=$(stat -c %g /dev/dri/renderD128).
   # devices:
@@ -35,6 +45,14 @@ x-neurowatch: &neurowatch
   #         - driver: nvidia
   #           count: all
   #           capabilities: [gpu]
+
+x-plugin: &plugin
+  user: "${NW_UID:-1000}:${NW_GID:-1000}"
+  network_mode: none  # only the private folder shared with NeuroWatch
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  restart: unless-stopped
 
 services:
   headless:
@@ -58,4 +76,21 @@ services:
     volumes:
       - ${NW_DATA:-./neurowatch-data}:/data
       - ${NW_RECORDINGS:-./neurowatch-recordings}:/recordings
+      - ${NW_RUN:-./neurowatch-run}:/tmp/neurowatch-runtime
       - /tmp/.X11-unix:/tmp/.X11-unix:ro
+
+  detect:  # people, vehicles and animals
+    <<: *plugin
+    image: ${NW_DETECT_IMAGE:-ghcr.io/ttheekw/neurowatch-detect:latest}
+    container_name: neurowatch-detect
+    volumes:
+      - ${NW_DETECT_DATA:-./neurowatch-detect}:/data  # its key: NeuroWatch's approval is for it
+      - ${NW_RUN:-./neurowatch-run}/neurowatch/plugins:/run/plugin/neurowatch/plugins
+
+  motion:  # movement
+    <<: *plugin
+    image: ${NW_MOTION_IMAGE:-ghcr.io/ttheekw/neurowatch-motion:latest}
+    container_name: neurowatch-motion
+    volumes:
+      - ${NW_MOTION_DATA:-./neurowatch-motion}:/data  # its key: NeuroWatch's approval is for it
+      - ${NW_RUN:-./neurowatch-run}/neurowatch/plugins:/run/plugin/neurowatch/plugins

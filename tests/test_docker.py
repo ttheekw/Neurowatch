@@ -35,7 +35,12 @@ def test_images_install_the_release_package_with_headless_as_the_default_target(
     assert list(stages) == ["base", "gui", "headless"]  # headless last: plain `docker build`
     # The arm64 packages need glibc 2.39.
     assert stages["base"].startswith("FROM ubuntu:24.04@sha256:")
-    assert "/tmp/neurowatch.deb" in stages["base"] and "tini" in stages["base"]
+    # Lent to the build step: a copied package would stay in the image's layers.
+    assert "--mount=type=bind,source=neurowatch.deb" in stages["base"]
+    assert re.findall(r"^(?:COPY|ADD) .*$", text, re.MULTILINE) == [
+        "COPY --chmod=0755 entrypoint.sh /usr/local/bin/neurowatch-docker"
+    ]
+    assert "/mnt/neurowatch.deb" in stages["base"] and "tini" in stages["base"]
     assert stages["gui"].startswith("FROM base") and stages["headless"].startswith("FROM base")
     assert 'CMD ["headless"]' in stages["headless"] and 'CMD ["gui"]' in stages["gui"]
     assert 'ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/neurowatch-docker"]' in text
@@ -154,6 +159,8 @@ def test_release_builds_smoke_tests_and_publishes_both_images(workflow: str) -> 
     assert "scripts/docker.sh build" in docker and "scripts/docker_smoke.sh" in docker
     assert "Xvfb :99" in docker and "if: matrix.variant == 'gui'" in docker
     assert "NW_EXPECT_EDITION: free" in docker  # a new image has no license
+    # Nothing is uploaded before the image's contents are checked.
+    assert docker.index("scripts/check_image.py") < docker.index("name: Push the image")
     push = docker[docker.index("name: Push the image") :]
     assert "startsWith(github.ref, 'refs/tags/v')" in push.split("run:", 1)[0]
     # The release waits for the image checks; the public tags follow it.
