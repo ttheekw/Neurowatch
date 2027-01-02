@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from datetime import UTC
 
 
 def _jpeg(width: int, height: int) -> bytes:
@@ -265,13 +266,25 @@ def test_detail_pane_offers_retry_only_when_the_picture_failed(qtbot, monkeypatc
     assert preview.event_id is None
 
 
-def test_model_groups_days_and_updates_rows_in_place(qtbot):
-    import time
+def _freeze_event_list_clock(monkeypatch, hour):
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from neurowatch.utils import recorder_time
+    from neurowatch.widgets import event_list
+
+    recorder_time.set_effective(recorder_time.EffectiveZone(name="UTC", source="setting"))
+    now = datetime(2027, 1, 2, hour, 0, 0, 500000, tzinfo=UTC).timestamp()
+    monkeypatch.setattr(event_list, "time", SimpleNamespace(time=lambda: now))
+    return int(now * 1000)
+
+
+def test_model_groups_days_and_updates_rows_in_place(qtbot, monkeypatch):
 
     from neurowatch.models.events import Event
     from neurowatch.widgets.event_list import EVENT_ROLE, HEADER_ROLE, EventListModel
 
-    now = int(time.time() * 1000)
+    now = _freeze_event_list_clock(monkeypatch, hour=12)
     day = 86_400_000
     model = EventListModel()
     model.set_events(
@@ -296,7 +309,23 @@ def test_model_groups_days_and_updates_rows_in_place(qtbot):
     model.upsert(Event(3, "motion", "c", now, None))
     assert inserted == [(1, 1)] and model.row_of(3) == 1 and model.row_of(2) == 2
     model.remove(1)
-    assert model.rowCount() == 3  # yesterday's heading went with its only event
+    assert model.rowCount() == 3  # The older heading went with its only event.
+
+
+def test_model_groups_days_across_midnight(qtbot, monkeypatch):
+    from neurowatch.models.events import Event
+    from neurowatch.widgets.event_list import EVENT_ROLE, HEADER_ROLE, EventListModel
+
+    now = _freeze_event_list_clock(monkeypatch, hour=0)
+    model = EventListModel()
+    model.set_events([Event(2, "motion", "c", now - 1000, None)])
+    assert model.index(0).data(HEADER_ROLE) == "Yesterday"
+    model.upsert(Event(3, "motion", "c", now, None))
+    rows = [
+        model.index(r).data(HEADER_ROLE) or model.index(r).data(EVENT_ROLE).id
+        for r in range(model.rowCount())
+    ]
+    assert rows == ["Today", 3, "Yesterday", 2]
 
 
 # ── What a saved picture shows (the recorder's note) ──────────────────────
